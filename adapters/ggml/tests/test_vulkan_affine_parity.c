@@ -215,12 +215,14 @@ int main(int argc, char **argv) {
         ok = ok && dyn_ok;
     }
 
-    /* Verify fused RMSNorm+mul -> FP16 single-WMMA affine CoopMat parity (Q4_K & Q6_K, M=16/64). */
+    /* Verify fused RMSNorm+mul -> FP16 single-WMMA affine CoopMat parity (Q4_K & Q6_K, M=16/64/256). */
     for (int t = 0; t < 2; ++t) {
         const enum ggml_type qtype = t ? GGML_TYPE_Q6_K : GGML_TYPE_Q4_K;
-        const int f16_rows[2] = {16, 64};
-        for (int ri = 0; ri < 2; ++ri) {
-            const int m = f16_rows[ri], n = 256, k = 512;
+        const int f16_rows[3] = {16, 64, 256};
+        const int f16_cols[3] = {256, 256, 2304};
+        const int f16_ks[3]   = {512, 512, 256};
+        for (int ri = 0; ri < 3; ++ri) {
+            const int m = f16_rows[ri], n = f16_cols[ri], k = f16_ks[ri];
             struct ggml_init_params p = {
                 .mem_size = ggml_tensor_overhead() * 16 + ggml_graph_overhead() * 2,
                 .no_alloc = true,
@@ -274,9 +276,10 @@ int main(int argc, char **argv) {
                         ss += v * v;
                     }
                     const double inv = 1.0 / sqrt(ss / (double) k + 1e-6);
+                    const float inv_f = (float) inv;
                     for (int i = 0; i < k; ++i) {
-                        row[i] = (float) ((double) ((float *) x->data)[(size_t) r * (size_t) k + (size_t) i] *
-                                          inv * (double) ((float *) g->data)[i]);
+                        row[i] = (((float *) x->data)[(size_t) r * (size_t) k + (size_t) i] * inv_f) *
+                                 ((float *) g->data)[i];
                     }
                     for (int col = 0; col < n; ++col) {
                         double want = 0.0;

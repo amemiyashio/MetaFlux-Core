@@ -10,19 +10,26 @@
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_control_flow_attributes : require
 
-// SpecConst-Unified Split-Load Fused FFN Gate+Up+SwiGLU -> Direct FP16 Output (BN=128, BK=32):
-//   SPEC_TILE_M in {16, 32, 64}
+// SpecConst-Unified Split-Load Fused FFN Gate+Up+SwiGLU -> Direct FP16 Output (BK=32):
+//   SPEC_TILE_M in {16, 32, 64, 128}, SPEC_TILE_N in {64, 128}
 //   SPEC_SWIZZLE_TX in {0, 4}
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(constant_id = 0) const uint SPEC_TILE_M = 64u;
 layout(constant_id = 1) const uint SPEC_SWIZZLE_TX = 4u;
+layout(constant_id = 2) const uint SPEC_TILE_N = 128u;
 
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Uvec4Buf {
   uvec4 data[];
 };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Uvec2Buf {
+  uvec2 data[];
+};
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer F16Vec4ReadBuf {
   f16vec4 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F16Vec2ReadBuf {
+  f16vec2 data[];
 };
 layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer F16WriteBuf {
   float16_t data[];
@@ -44,8 +51,8 @@ layout(push_constant, std430) uniform Push {
 const uint SA_STRIDE = 9u;
 const uint SB_STRIDE = 9u;
 shared uvec2 smemA[SPEC_TILE_M * SA_STRIDE];
-shared uvec2 smemBG[128u * SB_STRIDE];
-shared uvec2 smemBU[128u * SB_STRIDE];
+shared uvec2 smemBG[SPEC_TILE_N * SB_STRIDE];
+shared uvec2 smemBU[SPEC_TILE_N * SB_STRIDE];
 
 const float kNegLog2E = -1.4426950408889634;
 
@@ -111,7 +118,7 @@ void main() {
     }
   }
 
-  const uint tile_col = wg_x * 128u;
+  const uint tile_col = wg_x * SPEC_TILE_N;
   const uint tile_row = wg_y * SPEC_TILE_M;
   if (tile_col >= pc.N || tile_row >= pc.M) {
     return;
@@ -120,35 +127,47 @@ void main() {
   const uint tid = gl_LocalInvocationID.x;
   const uint sg_id = gl_SubgroupID;
   const uint lane = gl_SubgroupInvocationID;
-  // BM=16: 1x8 sg (16x16/sg); BM=32: 2x4 sg (16x32/sg); BM=64: 2x4 sg (32x32/sg).
-  const uint sg_row = (SPEC_TILE_M == 16u) ? 0u : ((sg_id >> 2u) * (SPEC_TILE_M >> 1u));
-  const uint sg_col = (SPEC_TILE_M == 16u) ? (sg_id * 16u) : ((sg_id & 3u) * 32u);
-  const uint sg_rows16 = (SPEC_TILE_M == 64u) ? 2u : 1u;
+  // BM=16,BN=128: 1x8 sg (16x16); BM=32,BN=128: 2x4 (16x32); BM=64,BN=128: 2x4 (32x32);
+  // BM=128,BN=64: 4x2 sg (32x32/sg, 18 KiB LDS -> 3 WGs/CU, -50% B DRAM & unpack!).
+  const uint sg_row = (SPEC_TILE_M == 128u)
+                          ? ((sg_id >> 1u) * 32u)
+                          : ((SPEC_TILE_M == 16u) ? 0u : ((sg_id >> 2u) * (SPEC_TILE_M >> 1u)));
+  const uint sg_col = (SPEC_TILE_N == 64u)
+                          ? ((sg_id & 1u) * 32u)
+                          : ((SPEC_TILE_M == 16u) ? (sg_id * 16u) : ((sg_id & 3u) * 32u));
+  const uint sg_rows16 = (SPEC_TILE_M >= 64u) ? 2u : 1u;
   const uint sg_cols16 = (SPEC_TILE_M == 16u) ? 1u : 2u;
 
   Uvec4Buf A4 = Uvec4Buf(pc.a_addr);
   const bool load_up = (tid >= 128u);
   Uvec4Buf B4 = Uvec4Buf(load_up ? pc.bu_addr : pc.bg_addr);
+  Uvec2Buf B2 = Uvec2Buf(load_up ? pc.bu_addr : pc.bg_addr);
   F16Vec4ReadBuf S4 = F16Vec4ReadBuf(load_up ? pc.su_addr : pc.sg_addr);
+  F16Vec2ReadBuf S2 = F16Vec2ReadBuf(load_up ? pc.su_addr : pc.sg_addr);
 
   const uint k_u4 = pc.K >> 3u;
   const uint n4 = pc.N >> 2u;
+  const uint n2 = pc.N >> 1u;
   const uint groups = pc.K >> 5u;
 
   const uint a_r = tid >> 2u;
   const uint a_c = tid & 3u;
-  const bool a_in = (SPEC_TILE_M == 64u) || (a_r < SPEC_TILE_M);
+  const bool a_in = (SPEC_TILE_M >= 64u) || (a_r < SPEC_TILE_M);
   const uint ga_row = tile_row + a_r;
   const bool a_valid = a_in && (ga_row < pc.M);
+  const uint ga_row_hi = tile_row + a_r + 64u;
+  const bool a_valid_hi = (SPEC_TILE_M == 128u) && (ga_row_hi < pc.M);
 
   const uint b_tid = tid & 127u;
   const uint b_q4_local = b_tid & 31u;
   const uint b_kword = b_tid >> 5u;
   const uint b_col4 = (tile_col >> 2u) + b_q4_local;
-  const bool b_valid = (b_col4 < n4);
+  const uint b_col2 = (tile_col >> 1u) + b_q4_local;
+  const bool b_valid = (SPEC_TILE_N == 128u) ? (b_col4 < n4) : (b_col2 < n2);
 
   const uint sa_off = a_r * SA_STRIDE + (a_c << 1u);
   const uint sb_c0 = (b_q4_local << 2u) * SB_STRIDE + (b_kword << 1u);
+  const uint sb_c0_64 = (b_q4_local << 1u) * SB_STRIDE + (b_kword << 1u);
 
   coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> g00 =
       coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
@@ -169,15 +188,43 @@ void main() {
       coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
 
   uvec4 pa = (groups > 0u && a_valid) ? A4.data[ga_row * k_u4 + a_c] : uvec4(0u);
-  f16vec4 psc = (groups > 0u && b_valid) ? S4.data[b_col4] : f16vec4(0.0hf);
-  uvec4 pw = (groups > 0u && b_valid) ? B4.data[b_kword * n4 + b_col4] : uvec4(0u);
+  uvec4 pa_hi = (groups > 0u && a_valid_hi) ? A4.data[ga_row_hi * k_u4 + a_c] : uvec4(0u);
+  f16vec4 psc = (SPEC_TILE_N == 128u && groups > 0u && b_valid) ? S4.data[b_col4] : f16vec4(0.0hf);
+  uvec4 pw = (SPEC_TILE_N == 128u && groups > 0u && b_valid) ? B4.data[b_kword * n4 + b_col4] : uvec4(0u);
+  f16vec2 psc2 = (SPEC_TILE_N == 64u && groups > 0u && b_valid) ? S2.data[b_col2] : f16vec2(0.0hf);
+  uvec2 pw2 = (SPEC_TILE_N == 64u && groups > 0u && b_valid) ? B2.data[b_kword * n2 + b_col2] : uvec2(0u);
 
   for (uint g = 0u; g < groups; ++g) {
     if (a_in) {
       smemA[sa_off + 0u] = pa.xy;
       smemA[sa_off + 1u] = pa.zw;
+      if (SPEC_TILE_M == 128u) {
+        smemA[sa_off + 64u * SA_STRIDE + 0u] = pa_hi.xy;
+        smemA[sa_off + 64u * SA_STRIDE + 1u] = pa_hi.zw;
+      }
     }
-    if (b_valid) {
+    if (SPEC_TILE_N == 64u) {
+      if (b_valid) {
+        uvec2 lo0, hi0, lo1, hi1;
+        unpack_w4_scaled_u2(pw2.x, psc2.x, lo0, hi0);
+        unpack_w4_scaled_u2(pw2.y, psc2.y, lo1, hi1);
+        if (!load_up) {
+          smemBG[sb_c0_64 + 0u * SB_STRIDE + 0u] = lo0; smemBG[sb_c0_64 + 0u * SB_STRIDE + 1u] = hi0;
+          smemBG[sb_c0_64 + 1u * SB_STRIDE + 0u] = lo1; smemBG[sb_c0_64 + 1u * SB_STRIDE + 1u] = hi1;
+        } else {
+          smemBU[sb_c0_64 + 0u * SB_STRIDE + 0u] = lo0; smemBU[sb_c0_64 + 0u * SB_STRIDE + 1u] = hi0;
+          smemBU[sb_c0_64 + 1u * SB_STRIDE + 0u] = lo1; smemBU[sb_c0_64 + 1u * SB_STRIDE + 1u] = hi1;
+        }
+      } else {
+        if (!load_up) {
+          smemBG[sb_c0_64 + 0u * SB_STRIDE + 0u] = uvec2(0u); smemBG[sb_c0_64 + 0u * SB_STRIDE + 1u] = uvec2(0u);
+          smemBG[sb_c0_64 + 1u * SB_STRIDE + 0u] = uvec2(0u); smemBG[sb_c0_64 + 1u * SB_STRIDE + 1u] = uvec2(0u);
+        } else {
+          smemBU[sb_c0_64 + 0u * SB_STRIDE + 0u] = uvec2(0u); smemBU[sb_c0_64 + 0u * SB_STRIDE + 1u] = uvec2(0u);
+          smemBU[sb_c0_64 + 1u * SB_STRIDE + 0u] = uvec2(0u); smemBU[sb_c0_64 + 1u * SB_STRIDE + 1u] = uvec2(0u);
+        }
+      }
+    } else if (b_valid) {
       uvec2 lo0, hi0, lo1, hi1, lo2, hi2, lo3, hi3;
       unpack_w4_scaled_u2(pw.x, psc.x, lo0, hi0);
       unpack_w4_scaled_u2(pw.y, psc.y, lo1, hi1);
@@ -213,9 +260,15 @@ void main() {
     if (has_next) {
       const uint ng = g + 1u;
       if (a_valid) pa = A4.data[ga_row * k_u4 + ng * 4u + a_c];
+      if (a_valid_hi) pa_hi = A4.data[ga_row_hi * k_u4 + ng * 4u + a_c];
       if (b_valid) {
-        psc = S4.data[ng * n4 + b_col4];
-        pw = B4.data[(ng * 4u + b_kword) * n4 + b_col4];
+        if (SPEC_TILE_N == 64u) {
+          psc2 = S2.data[ng * n2 + b_col2];
+          pw2 = B2.data[(ng * 4u + b_kword) * n2 + b_col2];
+        } else {
+          psc = S4.data[ng * n4 + b_col4];
+          pw = B4.data[(ng * 4u + b_kword) * n4 + b_col4];
+        }
       }
     }
 
@@ -272,7 +325,7 @@ void main() {
   const uint gc0 = tile_col + sg_col;
   const uint gc1 = tile_col + sg_col + 16u;
 
-  if (tile_row + SPEC_TILE_M <= pc.M && tile_col + 128u <= pc.N) {
+  if (tile_row + SPEC_TILE_M <= pc.M && tile_col + SPEC_TILE_N <= pc.N) {
     coopMatStore(o00, C1.data, gr0 * pc.N + gc0, pc.N, gl_CooperativeMatrixLayoutRowMajor);
     if (sg_cols16 == 2u) {
       coopMatStore(o01, C1.data, gr0 * pc.N + gc1, pc.N, gl_CooperativeMatrixLayoutRowMajor);

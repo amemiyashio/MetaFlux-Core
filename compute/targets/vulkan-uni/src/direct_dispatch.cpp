@@ -40,6 +40,7 @@ enum ShaderId : std::uint32_t {
   SH_ROPE_NEOX_KV,
   SH_KV_SET_ROWS,
   SH_GET_ROWS,
+  SH_GEMM_W4A16_COOPMAT128_N128,
   SH_GEMM_W4A16_COOPMAT64_N128,
   SH_GEMM_W4A16_COOPMAT64_N64,
   SH_GEMM_W4A16_COOPMAT32_N128,
@@ -49,6 +50,7 @@ enum ShaderId : std::uint32_t {
   SH_GEMM_W4A16_COOPMAT64_QKV,
   SH_GEMM_W4A16_COOPMAT32_QKV,
   SH_GEMM_W4A16_COOPMAT16_QKV,
+  SH_FFN_W4A16_COOPMAT128_64_SWIGLU,
   SH_FFN_W4A16_COOPMAT64_SWIGLU,
   SH_FFN_W4A16_COOPMAT32_SWIGLU,
   SH_FFN_W4A16_COOPMAT16_SWIGLU,
@@ -68,12 +70,14 @@ enum ShaderId : std::uint32_t {
   SH_GEMM_AFFINE_U4_COOPMAT64,
   SH_GEMM_AFFINE_U4_COOPMAT32,
   SH_GEMM_AFFINE_U4_COOPMAT16,
+  SH_GEMM_AFFINE_U4_COOPMAT128_F16,
   SH_GEMM_AFFINE_U4_COOPMAT64_F16,
   SH_GEMM_AFFINE_U4_COOPMAT32_F16,
   SH_GEMM_AFFINE_U4_COOPMAT16_F16,
   SH_GEMM_AFFINE_I6B_COOPMAT64,
   SH_GEMM_AFFINE_I6B_COOPMAT32,
   SH_GEMM_AFFINE_I6B_COOPMAT16,
+  SH_GEMM_AFFINE_I6B_COOPMAT128_F16,
   SH_GEMM_AFFINE_I6B_COOPMAT64_F16,
   SH_GEMM_AFFINE_I6B_COOPMAT32_F16,
   SH_GEMM_AFFINE_I6B_COOPMAT16_F16,
@@ -159,7 +163,9 @@ constexpr std::array<ShaderSpec, SH_COUNT> kShaderSpecs = {{
     make_shader_spec("ggml_rope_neox_kv", 64U),
     make_shader_spec("ggml_kv_set_rows", 56U),
     make_shader_spec("ggml_get_rows", 56U),
-    // W4A16 CoopMat: single SPIR-V template specialized over BM in {16,32,64} x BN in {64,128}.
+    // W4A16 CoopMat: single SPIR-V template specialized over BM in {16,32,64,128} x BN in {64,128}.
+    make_spec_shader("ggml_gemm_w4a16_coopmat_128x128", "ggml_gemm_w4a16_coopmat", 56U, 4U,
+                     {{{0U, 128U}, {1U, 128U}, {2U, 1U}, {3U, 0U}}}),
     make_spec_shader("ggml_gemm_w4a16_coopmat_64x128", "ggml_gemm_w4a16_coopmat", 56U, 4U,
                      {{{0U, 64U}, {1U, 128U}, {2U, 1U}, {3U, 0U}}}),
     make_spec_shader("ggml_gemm_w4a16_coopmat_64x64", "ggml_gemm_w4a16_coopmat", 56U, 4U,
@@ -179,13 +185,15 @@ constexpr std::array<ShaderSpec, SH_COUNT> kShaderSpecs = {{
                      {{{0U, 32U}, {1U, 0U}, {}, {}}}),
     make_spec_shader("ggml_gemm_w4a16_coopmat16_qkv", "ggml_gemm_w4a16_coopmat_qkv", 128U, 2U,
                      {{{0U, 16U}, {1U, 0U}, {}, {}}}),
-    // Fused FFN SwiGLU CoopMat: single template specialized over BM in {16,32,64} (tx=0 A-reuse).
-    make_spec_shader("ggml_ffn_w4a16_coopmat64_swiglu", "ggml_ffn_w4a16_coopmat_swiglu", 64U, 2U,
-                     {{{0U, 64U}, {1U, 0U}, {}, {}}}),
-    make_spec_shader("ggml_ffn_w4a16_coopmat32_swiglu", "ggml_ffn_w4a16_coopmat_swiglu", 64U, 2U,
-                     {{{0U, 32U}, {1U, 0U}, {}, {}}}),
-    make_spec_shader("ggml_ffn_w4a16_coopmat16_swiglu", "ggml_ffn_w4a16_coopmat_swiglu", 64U, 2U,
-                     {{{0U, 16U}, {1U, 0U}, {}, {}}}),
+    // Fused FFN SwiGLU CoopMat: single template specialized over BM in {16,32,64,128} x BN in {64,128}.
+    make_spec_shader("ggml_ffn_w4a16_coopmat128x64_swiglu", "ggml_ffn_w4a16_coopmat_swiglu", 64U, 3U,
+                     {{{0U, 128U}, {1U, 0U}, {2U, 64U}, {}}}),
+    make_spec_shader("ggml_ffn_w4a16_coopmat64_swiglu", "ggml_ffn_w4a16_coopmat_swiglu", 64U, 3U,
+                     {{{0U, 64U}, {1U, 0U}, {2U, 128U}, {}}}),
+    make_spec_shader("ggml_ffn_w4a16_coopmat32_swiglu", "ggml_ffn_w4a16_coopmat_swiglu", 64U, 3U,
+                     {{{0U, 32U}, {1U, 0U}, {2U, 128U}, {}}}),
+    make_spec_shader("ggml_ffn_w4a16_coopmat16_swiglu", "ggml_ffn_w4a16_coopmat_swiglu", 64U, 3U,
+                     {{{0U, 16U}, {1U, 0U}, {2U, 128U}, {}}}),
     // W4/W8 GEMV specialized on quant width & fused F32 activation cast.
     make_spec_shader("ggml_gemv_w4a16_m1_w4_f16", "ggml_gemv_w4a16_m1", 60U, 1U,
                      {{{0U, 1U}, {}, {}, {}}}),
@@ -217,6 +225,8 @@ constexpr std::array<ShaderSpec, SH_COUNT> kShaderSpecs = {{
                      {{{0U, 1U}, {1U, 32U}, {2U, 0U}, {3U, 0U}}}),
     make_spec_shader("ggml_gemm_affine_u4_coopmat16", "ggml_gemm_affine_coopmat", 56U, 4U,
                      {{{0U, 1U}, {1U, 16U}, {2U, 0U}, {3U, 0U}}}),
+    make_spec_shader("ggml_gemm_affine_u4_coopmat128_f16", "ggml_gemm_affine_coopmat", 56U, 4U,
+                     {{{0U, 1U}, {1U, 128U}, {2U, 0U}, {3U, 1U}}}),
     make_spec_shader("ggml_gemm_affine_u4_coopmat64_f16", "ggml_gemm_affine_coopmat", 56U, 4U,
                      {{{0U, 1U}, {1U, 64U}, {2U, 0U}, {3U, 1U}}}),
     make_spec_shader("ggml_gemm_affine_u4_coopmat32_f16", "ggml_gemm_affine_coopmat", 56U, 4U,
@@ -229,6 +239,8 @@ constexpr std::array<ShaderSpec, SH_COUNT> kShaderSpecs = {{
                      {{{0U, 3U}, {1U, 32U}, {2U, 0U}, {3U, 0U}}}),
     make_spec_shader("ggml_gemm_affine_i6b_coopmat16", "ggml_gemm_affine_coopmat", 56U, 4U,
                      {{{0U, 3U}, {1U, 16U}, {2U, 0U}, {3U, 0U}}}),
+    make_spec_shader("ggml_gemm_affine_i6b_coopmat128_f16", "ggml_gemm_affine_coopmat", 56U, 4U,
+                     {{{0U, 3U}, {1U, 128U}, {2U, 0U}, {3U, 1U}}}),
     make_spec_shader("ggml_gemm_affine_i6b_coopmat64_f16", "ggml_gemm_affine_coopmat", 56U, 4U,
                      {{{0U, 3U}, {1U, 64U}, {2U, 0U}, {3U, 1U}}}),
     make_spec_shader("ggml_gemm_affine_i6b_coopmat32_f16", "ggml_gemm_affine_coopmat", 56U, 4U,
@@ -1030,6 +1042,15 @@ SelectedCoopPlan select_w4_coopmat_plan(std::uint32_t m, std::uint32_t n, std::u
   if (s.hw_desc.batch_invariant != 0U) {
     return SelectedCoopPlan{SH_GEMM_W4A16_COOPMAT16_N128, 16U, 128U, 1U};
   }
+  static int bm128_cached = -1;
+  if (bm128_cached < 0) {
+    const char* env = std::getenv("MF_METAFLUX_W4_BM128");
+    bm128_cached = (!env || std::strcmp(env, "0") != 0) ? 1 : 0;
+  }
+  if (bm128_cached != 0 && m >= 192U && (n % 128U) == 0U &&
+      div_ceil(m, 128U) * (n / 128U) >= s.cu_count * 3U) {
+    return SelectedCoopPlan{SH_GEMM_W4A16_COOPMAT128_N128, 128U, 128U, 1U};
+  }
   static constexpr mf_gemm_tile_candidate_t kCands[6] = {
       {64U, 128U, 32U, 1U, 4U, 128U, 13824U, 8U, SH_GEMM_W4A16_COOPMAT64_N128},
       {64U, 64U, 32U, 1U, 0U, 128U, 9216U, 8U, SH_GEMM_W4A16_COOPMAT64_N64},
@@ -1056,6 +1077,15 @@ SelectedCoopPlan select_ffn_swiglu_plan(std::uint32_t m, std::uint32_t n, std::u
   const auto& s = state();
   if (s.hw_desc.batch_invariant != 0U) {
     return SelectedCoopPlan{SH_FFN_W4A16_COOPMAT16_SWIGLU, 16U, 128U, 1U};
+  }
+  static int swiglu128_cached = -1;
+  if (swiglu128_cached < 0) {
+    const char* env = std::getenv("MF_METAFLUX_SWIGLU_128X64");
+    swiglu128_cached = (!env || std::strcmp(env, "0") != 0) ? 1 : 0;
+  }
+  if (swiglu128_cached != 0 && m >= 192U && (n % 64U) == 0U &&
+      div_ceil(m, 128U) * (n / 64U) >= s.cu_count * 3U) {
+    return SelectedCoopPlan{SH_FFN_W4A16_COOPMAT128_64_SWIGLU, 128U, 64U, 1U};
   }
   static constexpr mf_gemm_tile_candidate_t kCands[3] = {
       {64U, 128U, 32U, 1U, 4U, 256U, 23040U, 1U, SH_FFN_W4A16_COOPMAT64_SWIGLU},
@@ -1090,6 +1120,12 @@ SelectedCoopPlan select_affine_coopmat_plan(bool is_u4, bool a_is_f16, std::uint
             : (a_is_f16 ? SH_GEMM_AFFINE_I6B_COOPMAT16_F16 : SH_GEMM_AFFINE_I6B_COOPMAT16);
   if (s.hw_desc.batch_invariant != 0U) {
     return SelectedCoopPlan{sh16, 16U, 128U, 1U};
+  }
+  if (a_is_f16 && m >= 192U && (n % 128U) == 0U &&
+      div_ceil(m, 128U) * (n / 128U) >= s.cu_count * 3U) {
+    return SelectedCoopPlan{
+        is_u4 ? SH_GEMM_AFFINE_U4_COOPMAT128_F16 : SH_GEMM_AFFINE_I6B_COOPMAT128_F16,
+        128U, 128U, 1U};
   }
   const std::uint32_t lds64 = a_is_f16 ? 13844U : 20224U;
   const std::uint32_t lds32 = a_is_f16 ? 11540U : 15488U;

@@ -218,7 +218,7 @@ void main() {
   const uint lane = gl_SubgroupInvocationID;
   const uint sg_row = (SPEC_TILE_M == 16u) ? 0u : ((sg_id >> 2u) * (SPEC_TILE_M >> 1u));
   const uint sg_col = (SPEC_TILE_M == 16u) ? (sg_id * 16u) : ((sg_id & 3u) * 32u);
-  const uint sg_rows16 = (SPEC_TILE_M == 64u) ? 2u : 1u;
+  const uint sg_rows16 = (SPEC_TILE_M == 128u) ? 4u : ((SPEC_TILE_M == 64u) ? 2u : 1u);
   const uint sg_cols16 = (SPEC_TILE_M == 16u) ? 1u : 2u;
 
   const uint k32_total = pc.K >> 5u;
@@ -243,9 +243,11 @@ void main() {
   const uint n2 = pc.N >> 1u;
   const uint a_r = tid >> 2u;
   const uint a_c = tid & 3u;
-  const bool a_in = (SPEC_TILE_M == 64u) || (a_r < SPEC_TILE_M);
+  const bool a_in = (SPEC_TILE_M >= 64u) || (a_r < SPEC_TILE_M);
   const uint ga_row = tile_row + a_r;
   const bool a_valid = a_in && (ga_row < pc.M);
+  const uint ga_row_hi = tile_row + a_r + 64u;
+  const bool a_valid_hi = (SPEC_TILE_M == 128u) && (ga_row_hi < pc.M);
 
   const uint b_pair_local = tid & 63u;
   const uint b_kword = tid >> 6u;
@@ -274,8 +276,17 @@ void main() {
       coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
   coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc11 =
       coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+  coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc20 =
+      coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+  coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc21 =
+      coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+  coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc30 =
+      coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+  coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc31 =
+      coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
 
   uvec2 pah0 = uvec2(0u), pah1 = uvec2(0u), pal0 = uvec2(0u), pal1 = uvec2(0u);
+  uvec2 pah0_hi = uvec2(0u), pah1_hi = uvec2(0u);
   float ps8 = 0.0;
   uvec2 pw = uvec2(0u);
   uint pw_i6_0 = 0u, pw_i6_1 = 0u, pw_i6_hi = 0u;
@@ -312,6 +323,9 @@ void main() {
       load_a8_split_u2(A4, ga_row, t_begin * 8u + a_c * 2u, k_v4, pah0, pah1, pal0, pal1, ps8);
     }
   }
+  if (SPEC_TILE_M == 128u && SPEC_A_F16 != 0u && a_valid_hi) {
+    load_a8_f16_u2(A2, ga_row_hi, t_begin * 8u + a_c * 2u, k_v4, pah0_hi, pah1_hi);
+  }
   if (SPEC_A_F16 == 0u && SPEC_QUANT_MODE == 1u) {
     ps8 += subgroupShuffleXor(ps8, 1u);
     ps8 += subgroupShuffleXor(ps8, 2u);
@@ -320,6 +334,10 @@ void main() {
   for (uint t = t_begin; t < t_end; ++t) {
     if (a_in) {
       smemAHi[sa_off0] = pah0; smemAHi[sa_off1] = pah1;
+      if (SPEC_TILE_M == 128u && SPEC_A_F16 != 0u) {
+        smemAHi[sa_off0 + 64u * SA_STRIDE] = pah0_hi;
+        smemAHi[sa_off1 + 64u * SA_STRIDE] = pah1_hi;
+      }
       if (SPEC_A_F16 == 0u) {
         smemALo[sa_off0] = pal0; smemALo[sa_off1] = pal1;
         if (SPEC_QUANT_MODE == 1u && a_c == 0u) smemASum[a_r] = ps8;
@@ -407,6 +425,9 @@ void main() {
           load_a8_split_u2(A4, ga_row, nt * 8u + a_c * 2u, k_v4, pah0, pah1, pal0, pal1, ps8);
         }
       }
+      if (SPEC_TILE_M == 128u && SPEC_A_F16 != 0u && a_valid_hi) {
+        load_a8_f16_u2(A2, ga_row_hi, nt * 8u + a_c * 2u, k_v4, pah0_hi, pah1_hi);
+      }
       if (SPEC_A_F16 == 0u && SPEC_QUANT_MODE == 1u) {
         ps8 += subgroupShuffleXor(ps8, 1u);
         ps8 += subgroupShuffleXor(ps8, 2u);
@@ -414,29 +435,47 @@ void main() {
     }
 
     if (tile_row + sg_row < pc.M) {
-      const bool has_r1 = (sg_rows16 == 2u) && (tile_row + sg_row + 16u < pc.M);
+      const bool has_r1 = (sg_rows16 >= 2u) && (tile_row + sg_row + 16u < pc.M);
       if (SPEC_A_F16 != 0u) {
-        [[unroll]] for (uint ks = 0u; ks < 2u; ++ks) {
-          const uint kv = ks * 4u;
-          coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a0;
-          coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b0;
-          coopMatLoad(a0, smemAHi, (sg_row + 0u) * SA_STRIDE + kv, SA_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-          coopMatLoad(b0, smemB, (sg_col + 0u) * SB_STRIDE + kv, SB_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
-          acc00 = coopMatMulAdd(a0, b0, acc00);
-          if (sg_cols16 == 2u) {
-            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b1;
+        if (SPEC_TILE_M == 128u) {
+          [[unroll]] for (uint ks = 0u; ks < 2u; ++ks) {
+            const uint kv = ks * 4u;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b0, b1;
+            coopMatLoad(b0, smemB, (sg_col + 0u) * SB_STRIDE + kv, SB_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
             coopMatLoad(b1, smemB, (sg_col + 16u) * SB_STRIDE + kv, SB_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
-            acc01 = coopMatMulAdd(a0, b1, acc01);
-            if (has_r1) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+            coopMatLoad(a, smemAHi, (sg_row + 0u) * SA_STRIDE + kv, SA_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+            acc00 = coopMatMulAdd(a, b0, acc00); acc01 = coopMatMulAdd(a, b1, acc01);
+            coopMatLoad(a, smemAHi, (sg_row + 16u) * SA_STRIDE + kv, SA_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+            acc10 = coopMatMulAdd(a, b0, acc10); acc11 = coopMatMulAdd(a, b1, acc11);
+            coopMatLoad(a, smemAHi, (sg_row + 32u) * SA_STRIDE + kv, SA_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+            acc20 = coopMatMulAdd(a, b0, acc20); acc21 = coopMatMulAdd(a, b1, acc21);
+            coopMatLoad(a, smemAHi, (sg_row + 48u) * SA_STRIDE + kv, SA_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+            acc30 = coopMatMulAdd(a, b0, acc30); acc31 = coopMatMulAdd(a, b1, acc31);
+          }
+        } else {
+          [[unroll]] for (uint ks = 0u; ks < 2u; ++ks) {
+            const uint kv = ks * 4u;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a0;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b0;
+            coopMatLoad(a0, smemAHi, (sg_row + 0u) * SA_STRIDE + kv, SA_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b0, smemB, (sg_col + 0u) * SB_STRIDE + kv, SB_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+            acc00 = coopMatMulAdd(a0, b0, acc00);
+            if (sg_cols16 == 2u) {
+              coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b1;
+              coopMatLoad(b1, smemB, (sg_col + 16u) * SB_STRIDE + kv, SB_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+              acc01 = coopMatMulAdd(a0, b1, acc01);
+              if (has_r1) {
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a1;
+                coopMatLoad(a1, smemAHi, (sg_row + 16u) * SA_STRIDE + kv, SA_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+                acc10 = coopMatMulAdd(a1, b0, acc10);
+                acc11 = coopMatMulAdd(a1, b1, acc11);
+              }
+            } else if (has_r1) {
               coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a1;
               coopMatLoad(a1, smemAHi, (sg_row + 16u) * SA_STRIDE + kv, SA_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
               acc10 = coopMatMulAdd(a1, b0, acc10);
-              acc11 = coopMatMulAdd(a1, b1, acc11);
             }
-          } else if (has_r1) {
-            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a1;
-            coopMatLoad(a1, smemAHi, (sg_row + 16u) * SA_STRIDE + kv, SA_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-            acc10 = coopMatMulAdd(a1, b0, acc10);
           }
         }
       } else if (SPEC_QUANT_MODE == 1u) {
@@ -595,6 +634,8 @@ void main() {
 
   const uint gr0 = tile_row + sg_row;
   const uint gr1 = tile_row + sg_row + 16u;
+  const uint gr2 = tile_row + sg_row + 32u;
+  const uint gr3 = tile_row + sg_row + 48u;
   const uint gc0 = tile_col + sg_col;
   const uint gc1 = tile_col + sg_col + 16u;
   const uint out_stride = pc.split_k * pc.N;
@@ -604,20 +645,36 @@ void main() {
     if (sg_cols16 == 2u) {
       coopMatStore(acc01, C.data, gr0 * out_stride + p_off + gc1, out_stride, gl_CooperativeMatrixLayoutRowMajor);
     }
-    if (sg_rows16 == 2u) {
+    if (sg_rows16 >= 2u) {
       coopMatStore(acc10, C.data, gr1 * out_stride + p_off + gc0, out_stride, gl_CooperativeMatrixLayoutRowMajor);
       if (sg_cols16 == 2u) {
         coopMatStore(acc11, C.data, gr1 * out_stride + p_off + gc1, out_stride, gl_CooperativeMatrixLayoutRowMajor);
       }
+    }
+    if (sg_rows16 == 4u) {
+      coopMatStore(acc20, C.data, gr2 * out_stride + p_off + gc0, out_stride, gl_CooperativeMatrixLayoutRowMajor);
+      coopMatStore(acc21, C.data, gr2 * out_stride + p_off + gc1, out_stride, gl_CooperativeMatrixLayoutRowMajor);
+      coopMatStore(acc30, C.data, gr3 * out_stride + p_off + gc0, out_stride, gl_CooperativeMatrixLayoutRowMajor);
+      coopMatStore(acc31, C.data, gr3 * out_stride + p_off + gc1, out_stride, gl_CooperativeMatrixLayoutRowMajor);
     }
   } else {
     barrier();
     if (sg_id < 4u && gr0 < pc.M) {
       store_tile(acc00, C, sg_id, lane, gr0, gc0, pc.split_k, part);
       if (sg_cols16 == 2u) store_tile(acc01, C, sg_id, lane, gr0, gc1, pc.split_k, part);
-      if (sg_rows16 == 2u && gr1 < pc.M) {
+      if (sg_rows16 >= 2u && gr1 < pc.M) {
         store_tile(acc10, C, sg_id, lane, gr1, gc0, pc.split_k, part);
         if (sg_cols16 == 2u) store_tile(acc11, C, sg_id, lane, gr1, gc1, pc.split_k, part);
+      }
+      if (sg_rows16 == 4u) {
+        if (gr2 < pc.M) {
+          store_tile(acc20, C, sg_id, lane, gr2, gc0, pc.split_k, part);
+          store_tile(acc21, C, sg_id, lane, gr2, gc1, pc.split_k, part);
+        }
+        if (gr3 < pc.M) {
+          store_tile(acc30, C, sg_id, lane, gr3, gc0, pc.split_k, part);
+          store_tile(acc31, C, sg_id, lane, gr3, gc1, pc.split_k, part);
+        }
       }
     }
     barrier();
@@ -625,9 +682,19 @@ void main() {
       const uint slot = sg_id - 4u;
       store_tile(acc00, C, slot, lane, gr0, gc0, pc.split_k, part);
       if (sg_cols16 == 2u) store_tile(acc01, C, slot, lane, gr0, gc1, pc.split_k, part);
-      if (sg_rows16 == 2u && gr1 < pc.M) {
+      if (sg_rows16 >= 2u && gr1 < pc.M) {
         store_tile(acc10, C, slot, lane, gr1, gc0, pc.split_k, part);
         if (sg_cols16 == 2u) store_tile(acc11, C, slot, lane, gr1, gc1, pc.split_k, part);
+      }
+      if (sg_rows16 == 4u) {
+        if (gr2 < pc.M) {
+          store_tile(acc20, C, slot, lane, gr2, gc0, pc.split_k, part);
+          store_tile(acc21, C, slot, lane, gr2, gc1, pc.split_k, part);
+        }
+        if (gr3 < pc.M) {
+          store_tile(acc30, C, slot, lane, gr3, gc0, pc.split_k, part);
+          store_tile(acc31, C, slot, lane, gr3, gc1, pc.split_k, part);
+        }
       }
     }
   }
