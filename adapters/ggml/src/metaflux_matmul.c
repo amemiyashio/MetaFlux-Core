@@ -487,7 +487,7 @@ bool mf_mul_mat_dispatch_fused_bias(struct ggml_tensor *node, uint64_t version,
     if (!mf_mul_mat_supported(node) || dst == NULL) return false;
     if (mf_affine_weight_selected(node->src[0])) {
         if (bias != NULL || dst != node) return false;
-        return mf_affine_matmul(node);
+        return mf_affine_matmul_versioned(node, version);
     }
     mf_weight_t *weight=mf_weight_get(node->src[0]);
     if (!weight) return false;

@@ -6,6 +6,7 @@
 bool mf_gpu_compute_enabled(void);
 bool mf_affine_weight_selected(const struct ggml_tensor *);
 bool mf_affine_matmul(struct ggml_tensor *);
+bool mf_affine_matmul_versioned(struct ggml_tensor *, uint64_t version);
 /* Decodes original GGUF integers and F32 group parameters, without rounding
  * to a new quantizer. Exported for independent round-trip regression. */
 bool mf_decode_affine_q4k(const void *,int8_t *,float *,float *,uint32_t);

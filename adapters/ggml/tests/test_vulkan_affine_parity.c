@@ -215,6 +215,95 @@ int main(int argc, char **argv) {
         ok = ok && dyn_ok;
     }
 
+    /* Verify fused RMSNorm+mul -> FP16 single-WMMA affine CoopMat parity (Q4_K & Q6_K, M=16/64). */
+    for (int t = 0; t < 2; ++t) {
+        const enum ggml_type qtype = t ? GGML_TYPE_Q6_K : GGML_TYPE_Q4_K;
+        const int f16_rows[2] = {16, 64};
+        for (int ri = 0; ri < 2; ++ri) {
+            const int m = f16_rows[ri], n = 256, k = 512;
+            struct ggml_init_params p = {
+                .mem_size = ggml_tensor_overhead() * 16 + ggml_graph_overhead() * 2,
+                .no_alloc = true,
+            };
+            struct ggml_context * c = ggml_init(p);
+            struct ggml_tensor * x = ggml_new_tensor_2d(c, GGML_TYPE_F32, k, m);
+            struct ggml_tensor * g = ggml_new_tensor_1d(c, GGML_TYPE_F32, k);
+            struct ggml_tensor * w = ggml_new_tensor_2d(c, qtype, k, n);
+            ggml_set_name(w, t ? "output.weight" : "blk.0.attn_q.weight");
+            struct ggml_tensor * rn = ggml_rms_norm(c, x, 1e-6f);
+            struct ggml_tensor * xn = ggml_mul(c, rn, g);
+            struct ggml_tensor * o = ggml_mul_mat(c, w, xn);
+            struct ggml_cgraph * gr = ggml_new_graph(c);
+            ggml_build_forward_expand(gr, o);
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(c, buft);
+            float * row = (float *) malloc((size_t) k * sizeof(float));
+            float * deq = (float *) malloc((size_t) n * (size_t) k * sizeof(float));
+            bool f16_ok = (buf != NULL && row != NULL && deq != NULL);
+            if (f16_ok) {
+                for (int col = 0; col < n; ++col) {
+                    for (int i = 0; i < k; ++i) {
+                        row[i] = 0.5f * sinf((float) i * 0.17f + (float) col * 0.31f) +
+                                 0.15f * cosf((float) i * 0.05f - (float) col * 0.29f);
+                    }
+                    void * dst = (char *) w->data + (size_t) col * w->nb[1];
+                    if (qtype == GGML_TYPE_Q4_K) {
+                        quantize_row_q4_K_ref(row, dst, k);
+                        dequantize_row_q4_K(dst, deq + (size_t) col * (size_t) k, k);
+                    } else {
+                        quantize_row_q6_K_ref(row, dst, k);
+                        dequantize_row_q6_K(dst, deq + (size_t) col * (size_t) k, k);
+                    }
+                }
+                for (int i = 0; i < k; ++i) {
+                    ((float *) g->data)[i] = 0.8f + 0.4f * sinf((float) i * 0.13f);
+                }
+                for (int r = 0; r < m; ++r) {
+                    for (int i = 0; i < k; ++i) {
+                        ((float *) x->data)[(size_t) r * (size_t) k + (size_t) i] =
+                            0.35f * sinf((float) i * 0.21f + (float) r * 0.53f) +
+                            0.12f * cosf((float) i * 0.09f);
+                    }
+                }
+                f16_ok = (ggml_backend_graph_compute(backend, gr) == GGML_STATUS_SUCCESS);
+                double worst = 0.0;
+                double worst_f16 = 0.0;
+                for (int r = 0; r < m && f16_ok; ++r) {
+                    double ss = 0.0;
+                    for (int i = 0; i < k; ++i) {
+                        const double v = (double) ((float *) x->data)[(size_t) r * (size_t) k + (size_t) i];
+                        ss += v * v;
+                    }
+                    const double inv = 1.0 / sqrt(ss / (double) k + 1e-6);
+                    for (int i = 0; i < k; ++i) {
+                        row[i] = (float) ((double) ((float *) x->data)[(size_t) r * (size_t) k + (size_t) i] *
+                                          inv * (double) ((float *) g->data)[i]);
+                    }
+                    for (int col = 0; col < n; ++col) {
+                        double want = 0.0;
+                        double want_f16 = 0.0;
+                        for (int i = 0; i < k; ++i) {
+                            const double wi = (double) deq[(size_t) col * (size_t) k + (size_t) i];
+                            want += (double) row[i] * wi;
+                            want_f16 += (double) ((_Float16) row[i]) * (double) ((_Float16) wi);
+                        }
+                        const double got = (double) ((float *) o->data)[(size_t) r * (size_t) n + (size_t) col];
+                        if (!isfinite(got)) f16_ok = false;
+                        worst = fmax(worst, fabs(got - want) / fmax(1.0, fabs(want)));
+                        worst_f16 = fmax(worst_f16, fabs(got - want_f16) / fmax(1.0, fabs(want_f16)));
+                    }
+                }
+                f16_ok = f16_ok && worst_f16 <= 1e-4;
+                printf("{\"case\":\"fused-f16-%s\",\"m\":%d,\"n\":%d,\"k\":%d,\"worst_f64\":%.9g,\"worst_f16\":%.9g,\"passed\":%s}\n",
+                       ggml_type_name(qtype), m, n, k, worst, worst_f16, f16_ok ? "true" : "false");
+            }
+            free(row);
+            free(deq);
+            if (buf) ggml_backend_buffer_free(buf);
+            ggml_free(c);
+            ok = ok && f16_ok;
+        }
+    }
+
     ggml_backend_free(backend);
     return ok ? 0 : 1;
 }

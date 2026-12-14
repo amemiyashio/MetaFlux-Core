@@ -220,7 +220,7 @@ static entry *get_weight_entry(const struct ggml_tensor *t) {
     ++count;
     return dst;
 }
-bool mf_affine_matmul(struct ggml_tensor *node) {
+bool mf_affine_matmul_versioned(struct ggml_tensor *node, uint64_t version) {
     entry *e=get_weight_entry(node->src[0]);
     if (!e) return false;
     mf_compute_affine_weight *w=&e->weight;
@@ -234,6 +234,18 @@ bool mf_affine_matmul(struct ggml_tensor *node) {
     d.a.rank=d.b.rank=d.d.rank=2;
     d.a.layout=d.b.layout=d.d.layout=MF_OPERATOR_LAYOUT_ROW_MAJOR;
     d.a.dtype=d.d.dtype=MF_OPERATOR_DTYPE_F32;d.b.dtype=MF_OPERATOR_DTYPE_I8;
+#ifdef METAFLUX_GGML_BACKEND_VULKAN
+    if (version != 0ULL) {
+        uint64_t f16_va = 0ULL;
+        if (mf_compute_lookup_activation_f16(d.a.device_address, version,
+                                             (uint32_t)d.m, (uint32_t)d.k, &f16_va)) {
+            d.a.device_address = f16_va;
+            d.a.dtype = MF_OPERATOR_DTYPE_F16;
+        }
+    }
+#else
+    (void)version;
+#endif
     d.a.shape[0]=d.m;d.a.shape[1]=d.k;d.b.shape[0]=d.k;d.b.shape[1]=d.n;
     d.d.shape[0]=d.m;d.d.shape[1]=d.n;
     mf_compute_context context=mf_runtime_amd_context();
@@ -242,6 +254,10 @@ bool mf_affine_matmul(struct ggml_tensor *node) {
     static int route_trace_cached = -1;
     if (route_trace_cached < 0) route_trace_cached = getenv("MF_REPO_ROUTE_TRACE") != NULL ? 1 : 0;
     if (ok && route_trace_cached)
-        fprintf(stderr,"MF_ROUTE_AFFINE weight=%s m=%u n=%u k=%u\n",node->src[0]->name,(unsigned)d.m,w->n,w->k);
+        fprintf(stderr,"MF_ROUTE_AFFINE weight=%s m=%u n=%u k=%u f16=%d\n",node->src[0]->name,
+                (unsigned)d.m,w->n,w->k,(int)(d.a.dtype==MF_OPERATOR_DTYPE_F16));
     return ok;
+}
+bool mf_affine_matmul(struct ggml_tensor *node) {
+    return mf_affine_matmul_versioned(node, 0ULL);
 }

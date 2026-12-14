@@ -175,6 +175,8 @@ uint64_t mf_compute_vk_activation_scratch_va(void);
 bool mf_compute_vk_reserve_activation_f16(uint32_t m, uint32_t k, uint64_t *out_f16_va);
 void mf_compute_vk_commit_activation_f16(uint64_t source_va, uint64_t version, uint32_t m,
                                          uint32_t k);
+bool mf_compute_vk_lookup_activation_f16(uint64_t source_va, uint64_t version, uint32_t m,
+                                         uint32_t k, uint64_t *out_f16_va);
 
 #ifdef __cplusplus
 }

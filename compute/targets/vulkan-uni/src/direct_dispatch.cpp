@@ -68,9 +68,15 @@ enum ShaderId : std::uint32_t {
   SH_GEMM_AFFINE_U4_COOPMAT64,
   SH_GEMM_AFFINE_U4_COOPMAT32,
   SH_GEMM_AFFINE_U4_COOPMAT16,
+  SH_GEMM_AFFINE_U4_COOPMAT64_F16,
+  SH_GEMM_AFFINE_U4_COOPMAT32_F16,
+  SH_GEMM_AFFINE_U4_COOPMAT16_F16,
   SH_GEMM_AFFINE_I6B_COOPMAT64,
   SH_GEMM_AFFINE_I6B_COOPMAT32,
   SH_GEMM_AFFINE_I6B_COOPMAT16,
+  SH_GEMM_AFFINE_I6B_COOPMAT64_F16,
+  SH_GEMM_AFFINE_I6B_COOPMAT32_F16,
+  SH_GEMM_AFFINE_I6B_COOPMAT16_F16,
   SH_GEMV_AFFINE_M1_I8,
   SH_GEMV_AFFINE_M1_U4_OFF,
   SH_GEMV_AFFINE_M1_U4_NOOFF,
@@ -204,19 +210,31 @@ constexpr std::array<ShaderSpec, SH_COUNT> kShaderSpecs = {{
     make_shader_spec("ggml_split_k_reduce_f4", 40U),
     make_shader_spec("ggml_split_k_reduce_swiglu", 40U),
     make_shader_spec("ggml_split_k_reduce_res_rmsnorm", 60U),
-    // Affine CoopMat: single template specialized over {U4, I6B} x BM in {16,32,64}.
-    make_spec_shader("ggml_gemm_affine_u4_coopmat64", "ggml_gemm_affine_coopmat", 56U, 3U,
-                     {{{0U, 1U}, {1U, 64U}, {2U, 0U}, {}}}),
-    make_spec_shader("ggml_gemm_affine_u4_coopmat32", "ggml_gemm_affine_coopmat", 56U, 3U,
-                     {{{0U, 1U}, {1U, 32U}, {2U, 0U}, {}}}),
-    make_spec_shader("ggml_gemm_affine_u4_coopmat16", "ggml_gemm_affine_coopmat", 56U, 3U,
-                     {{{0U, 1U}, {1U, 16U}, {2U, 0U}, {}}}),
-    make_spec_shader("ggml_gemm_affine_i6b_coopmat64", "ggml_gemm_affine_coopmat", 56U, 3U,
-                     {{{0U, 3U}, {1U, 64U}, {2U, 0U}, {}}}),
-    make_spec_shader("ggml_gemm_affine_i6b_coopmat32", "ggml_gemm_affine_coopmat", 56U, 3U,
-                     {{{0U, 3U}, {1U, 32U}, {2U, 0U}, {}}}),
-    make_spec_shader("ggml_gemm_affine_i6b_coopmat16", "ggml_gemm_affine_coopmat", 56U, 3U,
-                     {{{0U, 3U}, {1U, 16U}, {2U, 0U}, {}}}),
+    // Affine CoopMat: single template specialized over {U4, I6B} x BM in {16,32,64} x A in {F32,F16}.
+    make_spec_shader("ggml_gemm_affine_u4_coopmat64", "ggml_gemm_affine_coopmat", 56U, 4U,
+                     {{{0U, 1U}, {1U, 64U}, {2U, 0U}, {3U, 0U}}}),
+    make_spec_shader("ggml_gemm_affine_u4_coopmat32", "ggml_gemm_affine_coopmat", 56U, 4U,
+                     {{{0U, 1U}, {1U, 32U}, {2U, 0U}, {3U, 0U}}}),
+    make_spec_shader("ggml_gemm_affine_u4_coopmat16", "ggml_gemm_affine_coopmat", 56U, 4U,
+                     {{{0U, 1U}, {1U, 16U}, {2U, 0U}, {3U, 0U}}}),
+    make_spec_shader("ggml_gemm_affine_u4_coopmat64_f16", "ggml_gemm_affine_coopmat", 56U, 4U,
+                     {{{0U, 1U}, {1U, 64U}, {2U, 0U}, {3U, 1U}}}),
+    make_spec_shader("ggml_gemm_affine_u4_coopmat32_f16", "ggml_gemm_affine_coopmat", 56U, 4U,
+                     {{{0U, 1U}, {1U, 32U}, {2U, 0U}, {3U, 1U}}}),
+    make_spec_shader("ggml_gemm_affine_u4_coopmat16_f16", "ggml_gemm_affine_coopmat", 56U, 4U,
+                     {{{0U, 1U}, {1U, 16U}, {2U, 0U}, {3U, 1U}}}),
+    make_spec_shader("ggml_gemm_affine_i6b_coopmat64", "ggml_gemm_affine_coopmat", 56U, 4U,
+                     {{{0U, 3U}, {1U, 64U}, {2U, 0U}, {3U, 0U}}}),
+    make_spec_shader("ggml_gemm_affine_i6b_coopmat32", "ggml_gemm_affine_coopmat", 56U, 4U,
+                     {{{0U, 3U}, {1U, 32U}, {2U, 0U}, {3U, 0U}}}),
+    make_spec_shader("ggml_gemm_affine_i6b_coopmat16", "ggml_gemm_affine_coopmat", 56U, 4U,
+                     {{{0U, 3U}, {1U, 16U}, {2U, 0U}, {3U, 0U}}}),
+    make_spec_shader("ggml_gemm_affine_i6b_coopmat64_f16", "ggml_gemm_affine_coopmat", 56U, 4U,
+                     {{{0U, 3U}, {1U, 64U}, {2U, 0U}, {3U, 1U}}}),
+    make_spec_shader("ggml_gemm_affine_i6b_coopmat32_f16", "ggml_gemm_affine_coopmat", 56U, 4U,
+                     {{{0U, 3U}, {1U, 32U}, {2U, 0U}, {3U, 1U}}}),
+    make_spec_shader("ggml_gemm_affine_i6b_coopmat16_f16", "ggml_gemm_affine_coopmat", 56U, 4U,
+                     {{{0U, 3U}, {1U, 16U}, {2U, 0U}, {3U, 1U}}}),
     // Affine GEMV specialized on quant mode & offset presence.
     make_spec_shader("ggml_gemv_affine_m1_i8", "ggml_gemv_affine_m1", 60U, 2U,
                      {{{0U, 0U}, {1U, 2U}, {}, {}}}),
@@ -1058,38 +1076,42 @@ SelectedCoopPlan select_ffn_swiglu_plan(std::uint32_t m, std::uint32_t n, std::u
       use16 ? 16U : (use32 ? 32U : 64U), 128U, 1U};
 }
 
-SelectedCoopPlan select_affine_coopmat_plan(bool is_u4, std::uint32_t m, std::uint32_t n,
-                                            std::uint32_t k) noexcept {
+SelectedCoopPlan select_affine_coopmat_plan(bool is_u4, bool a_is_f16, std::uint32_t m,
+                                            std::uint32_t n, std::uint32_t k) noexcept {
   const auto& s = state();
+  const ShaderId sh64 =
+      is_u4 ? (a_is_f16 ? SH_GEMM_AFFINE_U4_COOPMAT64_F16 : SH_GEMM_AFFINE_U4_COOPMAT64)
+            : (a_is_f16 ? SH_GEMM_AFFINE_I6B_COOPMAT64_F16 : SH_GEMM_AFFINE_I6B_COOPMAT64);
+  const ShaderId sh32 =
+      is_u4 ? (a_is_f16 ? SH_GEMM_AFFINE_U4_COOPMAT32_F16 : SH_GEMM_AFFINE_U4_COOPMAT32)
+            : (a_is_f16 ? SH_GEMM_AFFINE_I6B_COOPMAT32_F16 : SH_GEMM_AFFINE_I6B_COOPMAT32);
+  const ShaderId sh16 =
+      is_u4 ? (a_is_f16 ? SH_GEMM_AFFINE_U4_COOPMAT16_F16 : SH_GEMM_AFFINE_U4_COOPMAT16)
+            : (a_is_f16 ? SH_GEMM_AFFINE_I6B_COOPMAT16_F16 : SH_GEMM_AFFINE_I6B_COOPMAT16);
   if (s.hw_desc.batch_invariant != 0U) {
-    return SelectedCoopPlan{is_u4 ? SH_GEMM_AFFINE_U4_COOPMAT16 : SH_GEMM_AFFINE_I6B_COOPMAT16,
-                            16U, 128U, 1U};
+    return SelectedCoopPlan{sh16, 16U, 128U, 1U};
   }
+  const std::uint32_t lds64 = a_is_f16 ? 13844U : 20224U;
+  const std::uint32_t lds32 = a_is_f16 ? 11540U : 15488U;
+  const std::uint32_t lds16 = a_is_f16 ? 10388U : 13120U;
   const mf_gemm_tile_candidate_t cands[3] = {
-      {64U, 128U, 32U, 1U, 4U, 256U, 20224U, 8U,
-       is_u4 ? static_cast<std::uint32_t>(SH_GEMM_AFFINE_U4_COOPMAT64)
-             : static_cast<std::uint32_t>(SH_GEMM_AFFINE_I6B_COOPMAT64)},
-      {32U, 128U, 32U, 1U, 4U, 256U, 15488U, 8U,
-       is_u4 ? static_cast<std::uint32_t>(SH_GEMM_AFFINE_U4_COOPMAT32)
-             : static_cast<std::uint32_t>(SH_GEMM_AFFINE_I6B_COOPMAT32)},
-      {16U, 128U, 32U, 1U, 0U, 256U, 13120U, 8U,
-       is_u4 ? static_cast<std::uint32_t>(SH_GEMM_AFFINE_U4_COOPMAT16)
-             : static_cast<std::uint32_t>(SH_GEMM_AFFINE_I6B_COOPMAT16)},
+      {64U, 128U, 32U, 1U, 4U, 256U, lds64, 8U, static_cast<std::uint32_t>(sh64)},
+      {32U, 128U, 32U, 1U, 4U, 256U, lds32, 8U, static_cast<std::uint32_t>(sh32)},
+      {16U, 128U, 32U, 1U, 0U, 256U, lds16, 8U, static_cast<std::uint32_t>(sh16)},
   };
+  const std::uint32_t cache_tag =
+      is_u4 ? (a_is_f16 ? 0x564B4634U : 0x564B4134U) : (a_is_f16 ? 0x564B4636U : 0x564B4136U);
   mf_gemm_cost_plan_t plan{};
   if (mf_select_gemm_plan_cached(&s.hw_desc, is_u4 ? MF_GEMM_KIND_AFFINE_U4 : MF_GEMM_KIND_AFFINE_I6B,
-                                 m, n, k, 32U, cands, 3U, is_u4 ? 0x564B4134U : 0x564B4136U,
-                                 &plan) &&
+                                 m, n, k, 32U, cands, 3U, cache_tag, &plan) &&
       plan.valid != 0U && plan.template_index < SH_COUNT) {
     return SelectedCoopPlan{static_cast<ShaderId>(plan.template_index), plan.tile_m, 128U,
                             plan.split_k};
   }
   const bool use16 = (m <= 16U);
   const bool use32 = (!use16 && m <= 32U);
-  return SelectedCoopPlan{
-      static_cast<ShaderId>(use16 ? cands[2].template_index
-                                  : (use32 ? cands[1].template_index : cands[0].template_index)),
-      use16 ? 16U : (use32 ? 32U : 64U), 128U, 1U};
+  return SelectedCoopPlan{use16 ? sh16 : (use32 ? sh32 : sh64),
+                          use16 ? 16U : (use32 ? 32U : 64U), 128U, 1U};
 }
 
 ShaderId select_w4_gemv_shader(std::uint32_t m, bool is_w4, bool fused_cast,
@@ -4242,11 +4264,12 @@ mf_backend_status_v1 dispatch_affine_gemm(mf_compute_context* ctx,
                      d->quant_group_size == 16 && d->quant_zero_address == 0U;
   const bool is_i6b = d->quant_flags == MF_GEMM_QUANT_I6_BLOCK256_GROUP16 &&
                       d->quant_group_size == 16 && d->quant_zero_address != 0U;
+  const bool a_is_f16 = (d->a.dtype == MF_OPERATOR_DTYPE_F16);
   if (d->schema_version != 1U || d->algorithm_hint != MF_GEMM_ALGO_DEFAULT ||
       !(is_i8 || is_u4 || is_i6 || is_i6b) || d->alpha != 1.0f || d->beta != 0.0f || d->trans_a ||
       d->trans_b || d->epilogue_op_id || d->epilogue_aux_address || d->c.device_address ||
       d->reserved || d->m > 4096U || d->n > 262144U || d->k > 65536U || (d->k % 256U) != 0U ||
-      (d->n % 4U) != 0U || d->a.dtype != MF_OPERATOR_DTYPE_F32 ||
+      (d->n % 4U) != 0U || (!a_is_f16 && d->a.dtype != MF_OPERATOR_DTYPE_F32) ||
       d->b.dtype != MF_OPERATOR_DTYPE_I8 || d->d.dtype != MF_OPERATOR_DTYPE_F32) {
     return MF_BACKEND_UNSUPPORTED;
   }
@@ -4269,9 +4292,12 @@ mf_backend_status_v1 dispatch_affine_gemm(mf_compute_context* ctx,
   const std::uint32_t coop_min_m = is_i6b ? ((n < 4096U) ? 8U : 16U) : 9U;
   const bool use_coop = affine_coop_cached != 0 && state().coopmat_fp16 &&
                         (m >= coop_min_m || bi_affine) && (n % 128U) == 0U && (is_u4 || is_i6b);
+  if (a_is_f16 && !use_coop) {
+    return MF_BACKEND_UNSUPPORTED;
+  }
 
   const SelectedCoopPlan aff_plan =
-      use_coop ? select_affine_coopmat_plan(is_u4, m, n, k) : SelectedCoopPlan{};
+      use_coop ? select_affine_coopmat_plan(is_u4, a_is_f16, m, n, k) : SelectedCoopPlan{};
   const std::uint32_t gemv_wg = (m == 1U) ? 256U : 64U;
   const std::uint32_t col_groups = use_coop ? (n / 128U) : div_ceil(n >> 2U, gemv_wg);
   const std::uint32_t row_groups = use_coop ? div_ceil(m, aff_plan.tile_m) : div_ceil(m, 8U);
@@ -6045,6 +6071,22 @@ void mf_compute_vk_commit_activation_f16(uint64_t source_va, uint64_t version, u
   g_mm_tls.saved_out_count = 0U;
   g_mm_tls.partials_slot = 0U;
   g_mm_tls.partials_slot_stride = 0U;
+}
+
+bool mf_compute_vk_lookup_activation_f16(uint64_t source_va, uint64_t version, uint32_t m,
+                                         uint32_t k, uint64_t* out_f16_va) {
+  if (!out_f16_va || source_va == 0U || version == 0U) {
+    return false;
+  }
+  const std::uint64_t gen = mf_vk_direct_generation();
+  if (!gen || g_mm_tls.scratch_gen != gen || !g_mm_tls.saved_cast_valid ||
+      g_mm_tls.saved_gen != gen || g_mm_tls.saved_source != source_va ||
+      g_mm_tls.saved_version != version || g_mm_tls.saved_m != m || g_mm_tls.saved_k != k ||
+      g_mm_tls.a_va == 0U) {
+    return false;
+  }
+  *out_f16_va = g_mm_tls.a_va;
+  return true;
 }
 
 mf_backend_status_v1 mf_compute_vk_execute(mf_compute_context* context,

@@ -9,6 +9,7 @@
 #include "metaflux_quant.h"
 #include "metaflux_tensor.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 static float metaflux_op_param_f32(const struct ggml_tensor * node, int index) {
@@ -363,6 +364,23 @@ bool metaflux_can_fuse_add_norm_mul(const struct ggml_cgraph * cgraph, int index
     return metaflux_can_fuse_add_norm_mul_ex(cgraph, index, n_nodes, uses, false, out_gamma);
 }
 
+#ifdef METAFLUX_GGML_BACKEND_VULKAN
+static bool metaflux_affine_f16_coop_ok(const struct ggml_tensor * weight, int64_t m) {
+    if (!weight || m < 16 || (weight->ne[1] % 128) != 0) return false;
+    if (weight->type != GGML_TYPE_Q4_K && weight->type != GGML_TYPE_Q6_K) return false;
+    static int enabled_cached = -1;
+    if (enabled_cached < 0) {
+        const char * e_wmma = getenv("MF_METAFLUX_AFFINE_WMMA");
+        const char * e_comp = getenv("MF_METAFLUX_AFFINE_COMPACT");
+        const char * e_af16 = getenv("MF_METAFLUX_AFFINE_F16");
+        enabled_cached = ((!e_wmma || strcmp(e_wmma, "0") != 0) &&
+                          (!e_comp || strcmp(e_comp, "0") != 0) &&
+                          (!e_af16 || strcmp(e_af16, "0") != 0)) ? 1 : 0;
+    }
+    return enabled_cached != 0;
+}
+#endif
+
 bool metaflux_sole_w4_matmul_consumers(const struct ggml_cgraph * cgraph, int next_index,
                                        int n_nodes, int last_exec,
                                        const struct ggml_tensor * out_tensor,
@@ -387,9 +405,14 @@ bool metaflux_sole_w4_matmul_consumers(const struct ggml_cgraph * cgraph, int ne
         if (later->view_src == out_tensor) return false;
         if (later->op == GGML_OP_MUL_MAT) {
             if (later->src[1] == out_tensor) {
+                const bool is_aff = mf_affine_weight_selected(later->src[0]);
+#ifdef METAFLUX_GGML_BACKEND_VULKAN
+                const bool aff_ok = !is_aff || metaflux_affine_f16_coop_ok(later->src[0], out_tensor->ne[1]);
+#else
+                const bool aff_ok = !is_aff;
+#endif
                 if (later->src[0] == out_tensor || !mf_mul_mat_supported(later) ||
-                    mf_affine_weight_selected(later->src[0]) ||
-                    later->src[0]->ne[0] != out_tensor->ne[0]) {
+                    !aff_ok || later->src[0]->ne[0] != out_tensor->ne[0]) {
                     return false;
                 }
                 ++matched;
