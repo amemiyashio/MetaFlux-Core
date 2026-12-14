@@ -173,7 +173,7 @@ constexpr std::array<ShaderSpec, SH_COUNT> kShaderSpecs = {{
                      {{{0U, 32U}, {1U, 4U}, {}, {}}}),
     make_spec_shader("ggml_gemm_w4a16_coopmat16_qkv", "ggml_gemm_w4a16_coopmat_qkv", 128U, 2U,
                      {{{0U, 16U}, {1U, 0U}, {}, {}}}),
-    // Fused FFN SwiGLU CoopMat: single template specialized over BM in {16,32,64}.
+    // Fused FFN SwiGLU CoopMat: single template specialized over BM in {16,32,64} (tx=4 divides 148).
     make_spec_shader("ggml_ffn_w4a16_coopmat64_swiglu", "ggml_ffn_w4a16_coopmat_swiglu", 64U, 2U,
                      {{{0U, 64U}, {1U, 4U}, {}, {}}}),
     make_spec_shader("ggml_ffn_w4a16_coopmat32_swiglu", "ggml_ffn_w4a16_coopmat_swiglu", 64U, 2U,
@@ -4100,9 +4100,9 @@ mf_backend_status_v1 dispatch_affine_gemm(mf_compute_context* ctx,
     affine_coop_cached = (!env || std::strcmp(env, "0") != 0) ? 1 : 0;
   }
   const bool bi_affine = (state().hw_desc.batch_invariant != 0U) && affine_coop_cached != 0;
-  // I6B (Q6_K, 6.56 bpw): 128-col 1x-qh deferred-ALU CoopMat16 beats scalar Wave32 ROWS16 on
-  // huge-N lm_head at M>=16 (578.8 ms vs 621 ms, 74.1 GB/s), while small-N layers stay on ROWS16.
-  const std::uint32_t coop_min_m = is_i6b ? ((n >= 4096U) ? 16U : 17U) : 9U;
+  // I6B (Q6_K, 6.56 bpw): 128-col 1x-qh deferred-ALU CoopMat16 saturates all 12 CUs via split-K on
+  // small-N V_proj at M>=8 (-np 8/-np 16) and beats scalar ROWS16 on huge-N lm_head at M>=16.
+  const std::uint32_t coop_min_m = is_i6b ? ((n < 4096U) ? 8U : 16U) : 9U;
   const bool use_coop = affine_coop_cached != 0 && state().coopmat_fp16 &&
                         (m >= coop_min_m || bi_affine) && (n % 128U) == 0U && (is_u4 || is_i6b);
 

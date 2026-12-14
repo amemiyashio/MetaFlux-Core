@@ -235,9 +235,11 @@ void main() {
       }
       if (SPEC_TILE_N == 128u) {
         if (b_valid) {
-          uvec2 lo, hi;
-          unpack_w4_scaled_u2(pw2.x, psc2.x, lo, hi); smemB[sb_c0_128 + 0u] = lo; smemB[sb_c0_128 + 1u] = hi;
-          unpack_w4_scaled_u2(pw2.y, psc2.y, lo, hi); smemB[sb_c1_128 + 0u] = lo; smemB[sb_c1_128 + 1u] = hi;
+          uvec2 lo0, hi0, lo1, hi1;
+          unpack_w4_scaled_u2(pw2.x, psc2.x, lo0, hi0);
+          unpack_w4_scaled_u2(pw2.y, psc2.y, lo1, hi1);
+          smemB[sb_c0_128 + 0u] = lo0; smemB[sb_c0_128 + 1u] = hi0;
+          smemB[sb_c1_128 + 0u] = lo1; smemB[sb_c1_128 + 1u] = hi1;
         } else {
           smemB[sb_c0_128 + 0u] = uvec2(0u); smemB[sb_c0_128 + 1u] = uvec2(0u);
           smemB[sb_c1_128 + 0u] = uvec2(0u); smemB[sb_c1_128 + 1u] = uvec2(0u);
