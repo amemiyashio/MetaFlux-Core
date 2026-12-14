@@ -549,7 +549,9 @@ static bool mf_ops_dispatch_attn_f16_ex(struct ggml_tensor * node, uint64_t dst_
         d != 128U || node->ne[3] < 1 || node->ne[3] > 32) {
         return false;
     }
-    if (had_va != 0ULL && (n_q != 1U || (had_dim != 64U && had_dim != 128U) || (had_va & 15ULL) != 0ULL)) {
+    if (had_va != 0ULL &&
+        (n_q == 0U || (had_dim != 64U && had_dim != 128U) || (n_q > 1U && had_dim != 64U) ||
+         (had_va & 15ULL) != 0ULL)) {
         return false;
     }
     const int64_t n_streams = node->ne[3];

@@ -221,17 +221,40 @@ void rescale_pair(
   subgroupBarrier();
 }
 
+void pack_pair_to_smemP(
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> m0,
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> m1,
+    uint sg_s_base, uint sg_p_base, uint sg_id, uint row_local, uint half_id, uint c_base) {
+  coopMatStore(m0, smemS, sg_s_base + 0u, 32u, gl_CooperativeMatrixLayoutRowMajor);
+  coopMatStore(m1, smemS, sg_s_base + 16u, 32u, gl_CooperativeMatrixLayoutRowMajor);
+  subgroupBarrier();
+  const float inv_l = smemRowScale[sg_id * 16u + row_local];
+  const uint s_off = sg_s_base + row_local * 32u + c_base;
+  const uint p_off = sg_p_base + row_local * P_STRIDE + half_id * 2u;
+  smemP[p_off + 0u] = uvec4(
+      packHalf2x16(vec2(smemS[s_off + 0u], smemS[s_off + 1u]) * inv_l),
+      packHalf2x16(vec2(smemS[s_off + 2u], smemS[s_off + 3u]) * inv_l),
+      packHalf2x16(vec2(smemS[s_off + 4u], smemS[s_off + 5u]) * inv_l),
+      packHalf2x16(vec2(smemS[s_off + 6u], smemS[s_off + 7u]) * inv_l));
+  smemP[p_off + 1u] = uvec4(
+      packHalf2x16(vec2(smemS[s_off + 8u], smemS[s_off + 9u]) * inv_l),
+      packHalf2x16(vec2(smemS[s_off + 10u], smemS[s_off + 11u]) * inv_l),
+      packHalf2x16(vec2(smemS[s_off + 12u], smemS[s_off + 13u]) * inv_l),
+      packHalf2x16(vec2(smemS[s_off + 14u], smemS[s_off + 15u]) * inv_l));
+  subgroupBarrier();
+}
+
 void store_output_pair(
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> m0,
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> m1,
     uint64_t out_addr, uint q_head, uint q_row_base, uint sg_s_base, uint sg_id, uint row_local,
-    uint c_base, uint d_col_off, bool out_f16) {
+    uint c_base, uint d_col_off, bool out_f16, bool apply_inv_l) {
   coopMatStore(m0, smemS, sg_s_base + 0u, 32u, gl_CooperativeMatrixLayoutRowMajor);
   coopMatStore(m1, smemS, sg_s_base + 16u, 32u, gl_CooperativeMatrixLayoutRowMajor);
   subgroupBarrier();
   const uint my_q = q_row_base + row_local;
   if (my_q < pc.n_q) {
-    const float inv_l = smemRowScale[sg_id * 16u + row_local];
+    const float inv_l = apply_inv_l ? smemRowScale[sg_id * 16u + row_local] : 1.0;
     const uint s_off = sg_s_base + row_local * 32u + c_base;
     if (out_f16) {
       const uint64_t o_row =
@@ -259,6 +282,60 @@ void store_output_pair(
   subgroupBarrier();
 }
 
+void had64_rotate_and_store_quad(
+    inout coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> m0,
+    inout coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> m1,
+    inout coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> m2,
+    inout coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> m3,
+    uint64_t out_addr, uint q_head, uint q_row_base, uint sg_s_base, uint sg_p_base,
+    uint sg_id, uint row_local, uint half_id, uint c_base, uint d_col_off, bool out_f16) {
+  coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a0, a1, a2, a3;
+  pack_pair_to_smemP(m0, m1, sg_s_base, sg_p_base, sg_id, row_local, half_id, c_base);
+  coopMatLoad(a0, smemP, sg_p_base + 0u, P_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+  coopMatLoad(a1, smemP, sg_p_base + 2u, P_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+  pack_pair_to_smemP(m2, m3, sg_s_base, sg_p_base, sg_id, row_local, half_id, c_base);
+  coopMatLoad(a2, smemP, sg_p_base + 0u, P_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+  coopMatLoad(a3, smemP, sg_p_base + 2u, P_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+
+  m0 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+  m1 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+  m2 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+  m3 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+  coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b0, b1;
+  // smemKV[0..575] holds H_64x64 (Row=out_col 0..63, Col=k 0..63, stride 9 uvec4 = 72 halfs).
+  coopMatLoad(b0, smemKV, 0u * 9u + 0u, 9u, gl_CooperativeMatrixLayoutColumnMajor);
+  coopMatLoad(b1, smemKV, 16u * 9u + 0u, 9u, gl_CooperativeMatrixLayoutColumnMajor);
+  m0 = coopMatMulAdd(a0, b0, m0); m1 = coopMatMulAdd(a0, b1, m1);
+  coopMatLoad(b0, smemKV, 32u * 9u + 0u, 9u, gl_CooperativeMatrixLayoutColumnMajor);
+  coopMatLoad(b1, smemKV, 48u * 9u + 0u, 9u, gl_CooperativeMatrixLayoutColumnMajor);
+  m2 = coopMatMulAdd(a0, b0, m2); m3 = coopMatMulAdd(a0, b1, m3);
+
+  coopMatLoad(b0, smemKV, 0u * 9u + 2u, 9u, gl_CooperativeMatrixLayoutColumnMajor);
+  coopMatLoad(b1, smemKV, 16u * 9u + 2u, 9u, gl_CooperativeMatrixLayoutColumnMajor);
+  m0 = coopMatMulAdd(a1, b0, m0); m1 = coopMatMulAdd(a1, b1, m1);
+  coopMatLoad(b0, smemKV, 32u * 9u + 2u, 9u, gl_CooperativeMatrixLayoutColumnMajor);
+  coopMatLoad(b1, smemKV, 48u * 9u + 2u, 9u, gl_CooperativeMatrixLayoutColumnMajor);
+  m2 = coopMatMulAdd(a1, b0, m2); m3 = coopMatMulAdd(a1, b1, m3);
+
+  coopMatLoad(b0, smemKV, 0u * 9u + 4u, 9u, gl_CooperativeMatrixLayoutColumnMajor);
+  coopMatLoad(b1, smemKV, 16u * 9u + 4u, 9u, gl_CooperativeMatrixLayoutColumnMajor);
+  m0 = coopMatMulAdd(a2, b0, m0); m1 = coopMatMulAdd(a2, b1, m1);
+  coopMatLoad(b0, smemKV, 32u * 9u + 4u, 9u, gl_CooperativeMatrixLayoutColumnMajor);
+  coopMatLoad(b1, smemKV, 48u * 9u + 4u, 9u, gl_CooperativeMatrixLayoutColumnMajor);
+  m2 = coopMatMulAdd(a2, b0, m2); m3 = coopMatMulAdd(a2, b1, m3);
+
+  coopMatLoad(b0, smemKV, 0u * 9u + 6u, 9u, gl_CooperativeMatrixLayoutColumnMajor);
+  coopMatLoad(b1, smemKV, 16u * 9u + 6u, 9u, gl_CooperativeMatrixLayoutColumnMajor);
+  m0 = coopMatMulAdd(a3, b0, m0); m1 = coopMatMulAdd(a3, b1, m1);
+  coopMatLoad(b0, smemKV, 32u * 9u + 6u, 9u, gl_CooperativeMatrixLayoutColumnMajor);
+  coopMatLoad(b1, smemKV, 48u * 9u + 6u, 9u, gl_CooperativeMatrixLayoutColumnMajor);
+  m2 = coopMatMulAdd(a3, b0, m2); m3 = coopMatMulAdd(a3, b1, m3);
+
+  store_output_pair(m0, m1, out_addr, q_head, q_row_base, sg_s_base, sg_id, row_local, c_base, d_col_off + 0u, out_f16, false);
+  store_output_pair(m2, m3, out_addr, q_head, q_row_base, sg_s_base, sg_id, row_local, c_base, d_col_off + 32u, out_f16, false);
+}
+
 void main() {
   const uint tid = gl_LocalInvocationID.x;
   const uint sg_id = gl_SubgroupID;          // 0..3
@@ -280,6 +357,7 @@ void main() {
   const bool is_causal = (pc.mask_pass & 16u) != 0u;
   const bool is_sparse_pages = (pc.mask_pass & 1024u) != 0u;
   const bool batched_streams = (pc.mask_pass & 2048u) != 0u;
+  const bool has_had_64 = (pc.mask_pass & 16384u) != 0u;
   const uint pack_heads =
       ((pc.mask_pass & 8192u) != 0u) ? 4u : (((pc.mask_pass & 4096u) != 0u) ? 2u : 1u);
   const uint br_eff = BR / pack_heads;
@@ -294,6 +372,7 @@ void main() {
   uint64_t ranges_addr = pc.ranges_addr;
   uint64_t step_params_addr = pc.step_params_addr;
   uint64_t sinks_addr = pc.sinks_addr;
+  const uint64_t had_addr = has_had_64 ? pc.sinks_addr : 0ul;
   if (batched_streams) {
     U64In D = U64In(pc.out_addr + uint64_t(gl_WorkGroupID.z) * 64ul);
     out_addr = D.data[0];
@@ -306,7 +385,9 @@ void main() {
     sinks_addr = D.data[7];
   }
 
-  const bool has_sinks = !is_sparse_pages && ((pc.mask_pass & 32u) != 0u) && (sinks_addr != 0ul);
+  const bool has_sinks =
+      !is_sparse_pages && ((pc.mask_pass & 32u) != 0u) && (sinks_addr != 0ul) &&
+      (batched_streams || !has_had_64);
   const uint q_tile_idx = (has_mask || is_causal) ? ((gl_NumWorkGroups.x - 1u) - gl_WorkGroupID.x)
                                                   : gl_WorkGroupID.x;
   const uint wg_q_base = q_tile_idx * br_eff;
@@ -842,10 +923,35 @@ void main() {
       }
       smemRowScale[sg_id * 16u + row_local] = inv_l;
     }
+  }
+
+  if (has_had_64 && had_addr != 0ul) {
+    // Cooperative 64x64 Hadamard epilogue reusing smemKV[0..575] (0 extra LDS, 0 extra accumulators!).
+    // All 128 threads participate in both barriers to stay 100% uniform.
+    barrier();
+    Vec4In H4 = Vec4In(had_addr);
+    const uint hk8 = tid & 7u;
+    const uint hr0 = tid >> 3u;
+    for (uint s = 0u; s < 4u; ++s) {
+      const uint hc = hr0 + s * 16u;
+      const vec4 v0 = H4.data[hc * 16u + hk8 * 2u + 0u];
+      const vec4 v1 = H4.data[hc * 16u + hk8 * 2u + 1u];
+      smemKV[hc * 9u + hk8] = uvec4(
+          packHalf2x16(v0.xy), packHalf2x16(v0.zw),
+          packHalf2x16(v1.xy), packHalf2x16(v1.zw));
+    }
+    barrier();
+    if (head_valid && q_row_base < pc.n_q) {
+      had64_rotate_and_store_quad(o0, o1, o2, o3, out_addr, q_head, q_row_base, sg_s_base, sg_p_base,
+                                  sg_id, row_local, half_id, c_base, 0u, out_f16);
+      had64_rotate_and_store_quad(o4, o5, o6, o7, out_addr, q_head, q_row_base, sg_s_base, sg_p_base,
+                                  sg_id, row_local, half_id, c_base, 64u, out_f16);
+    }
+  } else if (head_valid && q_row_base < pc.n_q) {
     subgroupBarrier();
-    store_output_pair(o0, o1, out_addr, q_head, q_row_base, sg_s_base, sg_id, row_local, c_base, 0u, out_f16);
-    store_output_pair(o2, o3, out_addr, q_head, q_row_base, sg_s_base, sg_id, row_local, c_base, 32u, out_f16);
-    store_output_pair(o4, o5, out_addr, q_head, q_row_base, sg_s_base, sg_id, row_local, c_base, 64u, out_f16);
-    store_output_pair(o6, o7, out_addr, q_head, q_row_base, sg_s_base, sg_id, row_local, c_base, 96u, out_f16);
+    store_output_pair(o0, o1, out_addr, q_head, q_row_base, sg_s_base, sg_id, row_local, c_base, 0u, out_f16, true);
+    store_output_pair(o2, o3, out_addr, q_head, q_row_base, sg_s_base, sg_id, row_local, c_base, 32u, out_f16, true);
+    store_output_pair(o4, o5, out_addr, q_head, q_row_base, sg_s_base, sg_id, row_local, c_base, 64u, out_f16, true);
+    store_output_pair(o6, o7, out_addr, q_head, q_row_base, sg_s_base, sg_id, row_local, c_base, 96u, out_f16, true);
   }
 }

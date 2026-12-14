@@ -132,6 +132,17 @@ void main() {
   const uint lane = gl_SubgroupInvocationID;
 
   // Phase 1: Coalesced vec4 NeoX RoPE in FP32 -> pack FP16 into smemA[SPEC_BM][128].
+  // Overlap initial BK=32 B^T[128, 128] prefetch with RoPE packing and use 1 integer division/thread.
+  Vec4In B4 = Vec4In(pc.b_addr);
+  const uint b_c = lid >> 3u; // 0..15 (16 cols/iter x 8 = 128 cols)
+  const uint b_k4 = lid & 7u; // 0..7  (8 vec4 = 32 floats = BK)
+  uvec2 pb[8];
+  for (uint ci = 0u; ci < 8u; ++ci) {
+    const uint col = ci * 16u + b_c;
+    const vec4 vb = B4.data[col * 32u + b_k4];
+    pb[ci] = uvec2(packHalf2x16(vb.xy), packHalf2x16(vb.zw));
+  }
+
   const uint d_vec = lid & 15u; // 0..15 -> 16 vec4 = 64 pairs
   const uint r0 = lid >> 4u;    // 0..7
   Vec4In Tbl4 = Vec4In(pc.table_addr);
@@ -139,18 +150,21 @@ void main() {
   vec4 c_vec = vec4(1.0);
   vec4 s_vec = vec4(0.0);
 
+  const uint gr_first = row_base + r0;
+  uint tok_cur = (gr_first < pc.M) ? (gr_first / pc.n_head) : 0u;
+  uint head_cur = (gr_first < pc.M) ? (gr_first - tok_cur * pc.n_head) : 0u;
+
   const uint row_iters = SPEC_BM >> 3u; // 2 for BM=16, 4 for BM=32
   for (uint s = 0u; s < row_iters; ++s) {
     const uint r = r0 + s * 8u;
     const uint gr = row_base + r;
     if (gr < pc.M) {
-      const uint tok = gr / pc.n_head;
-      if (tok != cached_tok) {
-        const vec4 cs01 = Tbl4.data[tok * 32u + d_vec * 2u + 0u];
-        const vec4 cs23 = Tbl4.data[tok * 32u + d_vec * 2u + 1u];
+      if (tok_cur != cached_tok) {
+        const vec4 cs01 = Tbl4.data[tok_cur * 32u + d_vec * 2u + 0u];
+        const vec4 cs23 = Tbl4.data[tok_cur * 32u + d_vec * 2u + 1u];
         c_vec = vec4(cs01.x, cs01.z, cs23.x, cs23.z);
         s_vec = vec4(cs01.y, cs01.w, cs23.y, cs23.w);
-        cached_tok = tok;
+        cached_tok = tok_cur;
       }
       Vec4In arow = Vec4In(pc.a_addr + uint64_t(gr) * 512ul);
       const vec4 x0 = arow.data[d_vec];
@@ -159,16 +173,16 @@ void main() {
       const vec4 r_hi = x0 * s_vec + x1 * c_vec;
       smemA[r * SA_STRIDE + d_vec] = uvec2(packHalf2x16(r_lo.xy), packHalf2x16(r_lo.zw));
       smemA[r * SA_STRIDE + d_vec + 16u] = uvec2(packHalf2x16(r_hi.xy), packHalf2x16(r_hi.zw));
+      head_cur += 8u;
+      while (head_cur >= pc.n_head) {
+        head_cur -= pc.n_head;
+        ++tok_cur;
+      }
     } else {
       smemA[r * SA_STRIDE + d_vec] = uvec2(0u);
       smemA[r * SA_STRIDE + d_vec + 16u] = uvec2(0u);
     }
   }
-
-  // Prefetch first BK=32 tile of B^T[128, 128] (8 vec4/thread, 16 cols x 8 k4 per 128 threads).
-  Vec4In B4 = Vec4In(pc.b_addr);
-  const uint b_c = lid >> 3u; // 0..15 (16 cols/iter x 8 = 128 cols)
-  const uint b_k4 = lid & 7u; // 0..7  (8 vec4 = 32 floats = BK)
 
   const uint sg_row = (SPEC_BM == 16u) ? 0u : ((sg_id >> 1u) * 16u);
   const uint sg_col = (SPEC_BM == 16u) ? (sg_id * 32u) : ((sg_id & 1u) * 64u);
@@ -182,43 +196,48 @@ void main() {
   coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc3 =
       coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
 
-  // Phase 2: 4x BK=32 tiles of WMMA (16x16x16 FP16 -> FP32), halving barriers 15 -> 7!
+  // Phase 2: 4x software-pipelined BK=32 tiles of WMMA (16x16x16 FP16 -> FP32).
   for (uint k0 = 0u; k0 < 128u; k0 += 32u) {
-    const uint k4 = k0 >> 2u;
     for (uint ci = 0u; ci < 8u; ++ci) {
-      const uint col = ci * 16u + b_c;
-      const vec4 vb = B4.data[col * 32u + k4 + b_k4];
-      smemB[col * SB_STRIDE + b_k4] = uvec2(packHalf2x16(vb.xy), packHalf2x16(vb.zw));
+      smemB[(ci * 16u + b_c) * SB_STRIDE + b_k4] = pb[ci];
     }
     barrier();
+
+    const bool has_next = (k0 + 32u < 128u);
+    if (has_next) {
+      const uint nk4 = (k0 + 32u) >> 2u;
+      for (uint ci = 0u; ci < 8u; ++ci) {
+        const uint col = ci * 16u + b_c;
+        const vec4 vb = B4.data[col * 32u + nk4 + b_k4];
+        pb[ci] = uvec2(packHalf2x16(vb.xy), packHalf2x16(vb.zw));
+      }
+    }
 
     for (uint ks = 0u; ks < 2u; ++ks) {
       const uint kv = ks * 4u;
       coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a0;
-      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> bf;
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> bf0, bf1;
       coopMatLoad(a0, smemA, sg_row * SA_STRIDE + ((k0 >> 2u) + kv), SA_STRIDE,
                   gl_CooperativeMatrixLayoutRowMajor);
 
-      coopMatLoad(bf, smemB, (sg_col + 0u) * SB_STRIDE + kv, SB_STRIDE,
+      coopMatLoad(bf0, smemB, (sg_col + 0u) * SB_STRIDE + kv, SB_STRIDE,
                   gl_CooperativeMatrixLayoutColumnMajor);
-      acc0 = coopMatMulAdd(a0, bf, acc0);
-
-      coopMatLoad(bf, smemB, (sg_col + 16u) * SB_STRIDE + kv, SB_STRIDE,
+      coopMatLoad(bf1, smemB, (sg_col + 16u) * SB_STRIDE + kv, SB_STRIDE,
                   gl_CooperativeMatrixLayoutColumnMajor);
-      acc1 = coopMatMulAdd(a0, bf, acc1);
+      acc0 = coopMatMulAdd(a0, bf0, acc0);
+      acc1 = coopMatMulAdd(a0, bf1, acc1);
 
       if (SPEC_BM == 32u) {
-        coopMatLoad(bf, smemB, (sg_col + 32u) * SB_STRIDE + kv, SB_STRIDE,
+        coopMatLoad(bf0, smemB, (sg_col + 32u) * SB_STRIDE + kv, SB_STRIDE,
                     gl_CooperativeMatrixLayoutColumnMajor);
-        acc2 = coopMatMulAdd(a0, bf, acc2);
-
-        coopMatLoad(bf, smemB, (sg_col + 48u) * SB_STRIDE + kv, SB_STRIDE,
+        coopMatLoad(bf1, smemB, (sg_col + 48u) * SB_STRIDE + kv, SB_STRIDE,
                     gl_CooperativeMatrixLayoutColumnMajor);
-        acc3 = coopMatMulAdd(a0, bf, acc3);
+        acc2 = coopMatMulAdd(a0, bf0, acc2);
+        acc3 = coopMatMulAdd(a0, bf1, acc3);
       }
     }
 
-    if (k0 + 32u < 128u) {
+    if (has_next) {
       barrier();
     }
   }

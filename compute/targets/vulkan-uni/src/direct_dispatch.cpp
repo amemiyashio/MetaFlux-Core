@@ -2652,8 +2652,14 @@ bool dispatch_attention(const mf_compute_attention_request* req,
      * 16..31-token multi-turn / RAG follow-up suffixes never fall into the
      * un-split scalar dead zone between Split-KV (n_q <= 15) and CoopMat (>= 32).
      * For n_q <= 32, pack 2..4 GQA query heads sharing kv_head into one WG to cut
-     * K/V loads & Q8_0/Q4_0 dequantizations by 2x-4x! */
-    if (had_addr == 0U && coop_attn_cached != 0 && state().coopmat_fp16 && req->n_q >= 16U &&
+     * K/V loads & Q8_0/Q4_0 dequantizations by 2x-4x!
+     * Supports fused 64x64 Hadamard epilogue (bit14 = 16384U) when sinks_va == 0. */
+    const bool dense_had64_ok =
+        (had_addr == 0U) ||
+        (had_flags == 4096U && sinks_va == 0U &&
+         !(req->n_q <= 64U && req->n_kv >= gpu_sparse_config().min_ctx_tokens &&
+           (gpu_sparse_config().enabled || gpu_sparse_config().paged_suffix_enabled)));
+    if (dense_had64_ok && coop_attn_cached != 0 && state().coopmat_fp16 && req->n_q >= 16U &&
         attn_mask_prefers_prefill_coopmat(req)) {
       const std::uint32_t pack_heads = select_coopmat_pack_heads(req->n_q, group);
       const std::uint32_t br_eff = 64U / pack_heads;
@@ -2662,7 +2668,12 @@ bool dispatch_attention(const mf_compute_attention_request* req,
       const std::uint32_t gy =
           (pack_heads > 1U) ? (req->n_head_kv * div_ceil(group, pack_heads)) : req->n_head;
       PcFlashAttnGqa128 dpc = pc;
-      dpc.mask_pass = eff_mask_pass | pack_bit;
+      if (had_addr != 0U) {
+        dpc.sinks_addr = had_addr;
+        dpc.mask_pass = eff_mask_pass | pack_bit | 16384U;
+      } else {
+        dpc.mask_pass = eff_mask_pass | pack_bit;
+      }
       const bool ok = submit_shader(SH_FLASH_ATTN_GQA128_COOPMAT, &dpc, sizeof(dpc),
                                     div_ceil(req->n_q, br_eff), gy, 1U);
       // Non-blocking async queue submit after heavy prefill attention (n_q >= 256):
@@ -2750,8 +2761,11 @@ bool try_dispatch_gpu_sparse_attention_batch(
     const std::uint64_t* ranges_va, const std::uint64_t* step_params_va,
     std::uint32_t eff_mask_pass, std::uint32_t q_chunks,
     std::uint64_t had_addr = 0U, std::uint32_t had_flags = 0U) noexcept {
+  const bool had_batch_ok =
+      (had_addr == 0U) || (breq->base.n_q == 1U) ||
+      (had_flags == 4096U && !g_tls_capturing && n_streams > 1U);
   if (n_streams == 0U || n_streams > GpuSparseState::kMaxBatchStreams ||
-      breq->disjoint_mask_bits != 0U || (had_addr != 0U && breq->base.n_q != 1U)) {
+      breq->disjoint_mask_bits != 0U || !had_batch_ok) {
     return false;
   }
   const mf_compute_attention_request* req = &breq->base;
@@ -2797,6 +2811,9 @@ bool try_dispatch_gpu_sparse_attention_batch(
         break;
       }
     }
+  }
+  if (had_addr != 0U && req->n_q > 1U && (!use_sparse_coopmat || had_flags != 4096U)) {
+    return false;
   }
 
   std::uint32_t num_splits = 1U;
@@ -3038,6 +3055,7 @@ bool try_dispatch_gpu_sparse_attention_batch(
       }
       PcFlashAttnGqa128 spc{};
       spc.out_addr = d_va;
+      spc.sinks_addr = (had_addr != 0U && had_flags == 4096U) ? had_addr : 0U;
       spc.n_kv = req->n_kv;
       spc.n_head = req->n_head;
       spc.n_head_kv = req->n_head_kv;
@@ -3050,12 +3068,15 @@ bool try_dispatch_gpu_sparse_attention_batch(
       spc.mask_st_t = req->mask_st_t;
       spc.out_st_h = req->out_st_h;
       spc.out_st_t = req->out_st_t;
-      spc.mask_pass = (eff_mask_pass & 0xFFFFU) | 1024U | 2048U | pack_bit | (total_k << 16U);
+      const std::uint32_t had_bit = (had_addr != 0U && had_flags == 4096U) ? 16384U : 0U;
+      spc.mask_pass =
+          (eff_mask_pass & 0xFFFFU) | 1024U | 2048U | pack_bit | had_bit | (total_k << 16U);
       if (!submit_shader(SH_FLASH_ATTN_GQA128_COOPMAT, &spc, sizeof(spc),
                          div_ceil(req->n_q, br_eff), gy, n_streams, false, true)) {
         return false;
       }
     } else {
+      if (had_addr != 0U) return false;
       for (std::uint32_t st = 0U; st < n_streams; ++st) {
         PcFlashAttnGqa128 spc{};
         spc.out_addr = req->out + static_cast<std::uint64_t>(st) * breq->out_stride_s;
@@ -3424,8 +3445,10 @@ bool dispatch_attention_batch(const mf_compute_attention_batch_request* breq,
     return true;
   }
 
-  // Fast Path B: Multi-stream parallel Dense CoopMat (n_q >= 16).
-  if (had_addr == 0U && coop_attn_cached != 0 && state().coopmat_fp16 && req->n_q >= 16U) {
+  // Fast Path B: Multi-stream parallel Dense CoopMat (n_q >= 16, supports fused 64x64 Hadamard!).
+  const bool batch_dense_had_ok =
+      (had_addr == 0U) || (had_flags == 4096U && !g_tls_capturing && n_streams > 1U);
+  if (batch_dense_had_ok && coop_attn_cached != 0 && state().coopmat_fp16 && req->n_q >= 16U) {
     bool all_pref = true;
     for (std::uint32_t st = 0U; st < n_streams; ++st) {
       mf_compute_attention_request st_req = *req;
@@ -3462,6 +3485,7 @@ bool dispatch_attention_batch(const mf_compute_attention_batch_request* breq,
         }
         PcFlashAttnGqa128 dpc{};
         dpc.out_addr = d_va;
+        dpc.sinks_addr = (had_addr != 0U && had_flags == 4096U) ? had_addr : 0U;
         dpc.n_kv = req->n_kv;
         dpc.n_head = req->n_head;
         dpc.n_head_kv = req->n_head_kv;
@@ -3474,12 +3498,14 @@ bool dispatch_attention_batch(const mf_compute_attention_batch_request* breq,
         dpc.mask_st_t = req->mask_st_t;
         dpc.out_st_h = req->out_st_h;
         dpc.out_st_t = req->out_st_t;
-        dpc.mask_pass = eff_mask_pass | 2048U | pack_bit;
+        const std::uint32_t had_bit = (had_addr != 0U && had_flags == 4096U) ? 16384U : 0U;
+        dpc.mask_pass = eff_mask_pass | 2048U | pack_bit | had_bit;
         if (!submit_shader(SH_FLASH_ATTN_GQA128_COOPMAT, &dpc, sizeof(dpc),
                            div_ceil(req->n_q, br_eff), gy, n_streams, false, true)) {
           return false;
         }
       } else {
+        if (had_addr != 0U) return false;
         for (std::uint32_t st = 0U; st < n_streams; ++st) {
           PcFlashAttnGqa128 dpc{};
           dpc.out_addr = req->out + static_cast<std::uint64_t>(st) * breq->out_stride_s;
@@ -6152,7 +6178,8 @@ mf_backend_status_v1 mf_compute_vk_execute(mf_compute_context* context,
             static_cast<const mf_compute_attention_hadamard_request*>(call->arguments);
         if (!hreq || !hreq->had_addr || (hreq->had_addr & 15ULL) != 0ULL ||
             (hreq->had_dim != 64U && hreq->had_dim != 128U) ||
-            hreq->batch.base.dv != 128U || hreq->batch.base.n_q != 1U ||
+            hreq->batch.base.dv != 128U || hreq->batch.base.n_q == 0U ||
+            (hreq->batch.base.n_q > 1U && hreq->had_dim != 64U) ||
             hreq->batch.n_streams == 0U) {
           ok = false;
           break;

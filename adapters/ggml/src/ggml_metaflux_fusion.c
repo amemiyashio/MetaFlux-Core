@@ -1250,7 +1250,7 @@ bool metaflux_can_fuse_attn_had_f16(const struct ggml_cgraph * cgraph, int index
     if (!uses || !uses->valid || index + 2 >= last_exec) return false;
     struct ggml_tensor * attn = ggml_graph_node((struct ggml_cgraph *) cgraph, index);
     if (!attn || ggml_is_empty(attn) || attn->op != GGML_OP_FLASH_ATTN_EXT || !attn->data ||
-        attn->ne[0] != 128 || attn->ne[2] != 1 || attn->ne[3] < 1 || attn->ne[3] > 32 ||
+        attn->ne[0] != 128 || attn->ne[2] < 1 || attn->ne[3] < 1 || attn->ne[3] > 32 ||
         (size_t)attn->nb[0] != sizeof(float) ||
         (size_t)attn->nb[1] != 128U * sizeof(float) ||
         (size_t)attn->nb[2] != (size_t)attn->ne[1] * 128U * sizeof(float) ||
