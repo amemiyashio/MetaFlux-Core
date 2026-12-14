@@ -171,6 +171,24 @@ void store_kv_quant_q8_regs(uint16_t d_bits, u16vec4 v0, u16vec4 v1, u16vec4 v2,
       uvec2(unpack_q8_pair_f16(uint(v3.z), d2), unpack_q8_pair_f16(uint(v3.w), d2));
 }
 
+uint next_valid_page(uint64_t sel_addr, uint start_p, uint end_p, uint kv_end,
+                     out uint out_page_kv, out uint out_page_len) {
+  for (uint p = start_p; p < end_p; ++p) {
+    const int pid = I32In(sel_addr).data[p];
+    if (pid >= 0) {
+      const uint pkv = uint(pid) << 6u;
+      if (pkv < kv_end) {
+        out_page_kv = pkv;
+        out_page_len = min(64u, kv_end - pkv);
+        return p;
+      }
+    }
+  }
+  out_page_kv = 0u;
+  out_page_len = 0u;
+  return end_p;
+}
+
 // Unpacks preloaded Q4_0 block registers (d, v0, v1) into 8 uvec2s in smemKV.
 void store_kv_quant_q4_regs(uint16_t d_bits, u16vec4 v0, u16vec4 v1, uint dst_base) {
   const f16vec2 d2 = f16vec2(uint16BitsToFloat16(d_bits));
@@ -266,8 +284,9 @@ void main() {
     selected_pages_addr = D.data[7];
   }
 
-  // Prologue: load Q[group, 128] F32 -> FP16 into smemKV[0..15], then hoist into q0..q7 registers
-  // once for all 4 waves (eliminates 4.35 KiB smemQ and all per-page Q LDS reads!).
+  // Prologue: load Q[group, 128] F32 -> FP16 into smemKV[0..15], issue page 0's Q8_0 K + mask
+  // prefetch right before the Q barrier + 8 coopMatLoad(q0..q7) so page 0's DRAM latency overlaps
+  // with Q hoist (zero extra peak VGPRs because o0..o7 are not live yet!).
   for (uint idx = tid; idx < 16u * 16u; idx += 128u) {
     const uint h = idx >> 4u;
     const uint dv = idx & 15u;
@@ -282,18 +301,6 @@ void main() {
     smemKV[h * KV_STRIDE + dv * 2u + 0u] = qlo;
     smemKV[h * KV_STRIDE + dv * 2u + 1u] = qhi;
   }
-  barrier();
-
-  coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> q0, q1, q2, q3, q4, q5, q6, q7;
-  coopMatLoad(q0, smemKV, 0u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-  coopMatLoad(q1, smemKV, 4u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-  coopMatLoad(q2, smemKV, 8u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-  coopMatLoad(q3, smemKV, 12u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-  coopMatLoad(q4, smemKV, 16u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-  coopMatLoad(q5, smemKV, 20u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-  coopMatLoad(q6, smemKV, 24u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-  coopMatLoad(q7, smemKV, 28u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-  barrier();
 
   uint eff_n_kv = pc.n_kv;
   if (step_params_addr != 0ul) {
@@ -322,6 +329,60 @@ void main() {
   const uint my_p_start = min(num_sel_pages, split_id * pages_per_split);
   const uint my_p_end = min(num_sel_pages, my_p_start + pages_per_split);
 
+  const uint sg_s_base = sg_id * 64u; // 64 uvec4 = 256 floats / 512 halfs per wave
+  const uint sg_kv_row = sg_id * 16u;
+  const uint load_j0 = tid >> 2u;         // 0..31
+  const uint load_j1 = load_j0 + 32u;     // 32..63
+  const uint load_blk = tid & 3u;         // 0..3
+
+  // Software-pipelined Q8_0 K prefetch: prologue issues page 0's K[0..63] + mask global loads
+  // right before Q hoist; Stage 4 overlaps page p+1's Q8_0 K loads with the 8 P x V WMMAs.
+  uint page_kv = 0u;
+  uint page_len = 0u;
+  uint cur_p = next_valid_page(selected_pages_addr, my_p_start, my_p_end, kv_end, page_kv, page_len);
+
+  uint16_t kq0_d = uint16_t(0u), kq1_d = uint16_t(0u);
+  u16vec4 kq0_0 = u16vec4(0u), kq0_1 = u16vec4(0u), kq0_2 = u16vec4(0u), kq0_3 = u16vec4(0u);
+  u16vec4 kq1_0 = u16vec4(0u), kq1_1 = u16vec4(0u), kq1_2 = u16vec4(0u), kq1_3 = u16vec4(0u);
+  uint16_t pre_mask = uint16_t(0xFC00u);
+  if (cur_p < my_p_end && k_q8) {
+    if (has_mask && tid < 64u) {
+      pre_mask = (tid < page_len) ? U16In(mask_addr).data[page_kv + tid] : uint16_t(0xFC00u);
+    }
+    if (load_j0 < page_len) {
+      const uint64_t kb0 =
+          k_head_addr + uint64_t(page_kv + load_j0) * k_row_bytes + uint64_t(load_blk) * 34ul;
+      kq0_d = U16In(kb0).data[0];
+      U16Vec4In KQ0 = U16Vec4In(kb0 + 2ul);
+      kq0_0 = KQ0.data[0];
+      kq0_1 = KQ0.data[1];
+      kq0_2 = KQ0.data[2];
+      kq0_3 = KQ0.data[3];
+    }
+    if (load_j1 < page_len) {
+      const uint64_t kb1 =
+          k_head_addr + uint64_t(page_kv + load_j1) * k_row_bytes + uint64_t(load_blk) * 34ul;
+      kq1_d = U16In(kb1).data[0];
+      U16Vec4In KQ1 = U16Vec4In(kb1 + 2ul);
+      kq1_0 = KQ1.data[0];
+      kq1_1 = KQ1.data[1];
+      kq1_2 = KQ1.data[2];
+      kq1_3 = KQ1.data[3];
+    }
+  }
+  barrier();
+
+  coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> q0, q1, q2, q3, q4, q5, q6, q7;
+  coopMatLoad(q0, smemKV, 0u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+  coopMatLoad(q1, smemKV, 4u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+  coopMatLoad(q2, smemKV, 8u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+  coopMatLoad(q3, smemKV, 12u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+  coopMatLoad(q4, smemKV, 16u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+  coopMatLoad(q5, smemKV, 20u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+  coopMatLoad(q6, smemKV, 24u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+  coopMatLoad(q7, smemKV, 28u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+  barrier();
+
   coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> o0 =
       coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
   coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> o1 =
@@ -342,62 +403,11 @@ void main() {
   float m_max = -3.402823466e+38;
   float l_sum = 0.0;
 
-  const uint sg_s_base = sg_id * 64u; // 64 uvec4 = 256 floats / 512 halfs per wave
-  const uint sg_kv_row = sg_id * 16u;
-  const uint load_j0 = tid >> 2u;         // 0..31
-  const uint load_j1 = load_j0 + 32u;     // 32..63
-  const uint load_blk = tid & 3u;         // 0..3
-
-  for (uint p = my_p_start; p < my_p_end; ++p) {
-    const int pid = I32In(selected_pages_addr).data[p];
-    if (pid < 0) {
-      continue;
-    }
-    const uint page_kv = uint(pid) << 6u;
-    if (page_kv >= kv_end) {
-      continue;
-    }
-    const uint page_len = min(64u, kv_end - page_kv);
-
-    // Stage 1: Coalesced load of up to 64 tokens of K into smemKV[0..63] (+ shared page mask once)
-    if (has_mask && tid < 64u) {
-      smemMask[tid] = (tid < page_len) ? U16In(mask_addr).data[page_kv + tid] : uint16_t(0xFC00u);
-    }
-    if (!k_quant) {
-      for (uint idx = tid; idx < 64u * 16u; idx += 128u) {
-        const uint j = idx >> 4u;
-        const uint dv = idx & 15u;
-        const uvec4 v =
-            (j < page_len) ? Uvec4In(k_head_addr + uint64_t(page_kv + j) * k_row_bytes).data[dv]
-                           : uvec4(0u);
-        smemKV[j * KV_STRIDE + dv * 2u + 0u] = v.xy;
-        smemKV[j * KV_STRIDE + dv * 2u + 1u] = v.zw;
-      }
-    } else if (k_q8) {
-      // Batch-issue both load_j0 and load_j1 Q8_0 global loads in parallel before unpacking so
-      // DDR5 DRAM latencies overlap instead of serializing load_j0 -> unpack -> load_j1.
-      uint16_t kq0_d = uint16_t(0u), kq1_d = uint16_t(0u);
-      u16vec4 kq0_0 = u16vec4(0u), kq0_1 = u16vec4(0u), kq0_2 = u16vec4(0u), kq0_3 = u16vec4(0u);
-      u16vec4 kq1_0 = u16vec4(0u), kq1_1 = u16vec4(0u), kq1_2 = u16vec4(0u), kq1_3 = u16vec4(0u);
-      if (load_j0 < page_len) {
-        const uint64_t kb0 =
-            k_head_addr + uint64_t(page_kv + load_j0) * k_row_bytes + uint64_t(load_blk) * 34ul;
-        kq0_d = U16In(kb0).data[0];
-        U16Vec4In KQ0 = U16Vec4In(kb0 + 2ul);
-        kq0_0 = KQ0.data[0];
-        kq0_1 = KQ0.data[1];
-        kq0_2 = KQ0.data[2];
-        kq0_3 = KQ0.data[3];
-      }
-      if (load_j1 < page_len) {
-        const uint64_t kb1 =
-            k_head_addr + uint64_t(page_kv + load_j1) * k_row_bytes + uint64_t(load_blk) * 34ul;
-        kq1_d = U16In(kb1).data[0];
-        U16Vec4In KQ1 = U16Vec4In(kb1 + 2ul);
-        kq1_0 = KQ1.data[0];
-        kq1_1 = KQ1.data[1];
-        kq1_2 = KQ1.data[2];
-        kq1_3 = KQ1.data[3];
+  while (cur_p < my_p_end) {
+    // Stage 1: Unpack prefetched Q8_0 K (or load F16/Q4_0 K) into smemKV[0..63] (+ page mask)
+    if (k_q8) {
+      if (has_mask && tid < 64u) {
+        smemMask[tid] = pre_mask;
       }
       const uint kb0_off = load_j0 * KV_STRIDE + load_blk * 8u;
       if (load_j0 < page_len) {
@@ -412,19 +422,34 @@ void main() {
         for (uint g = 0u; g < 8u; ++g) smemKV[kb1_off + g] = uvec2(0u);
       }
     } else {
-      if (load_j0 < page_len) {
-        load_kv_quant_block32(k_head_addr + uint64_t(page_kv + load_j0) * k_row_bytes,
-                              load_blk, k_q4, load_j0 * KV_STRIDE);
-      } else {
-        const uint kb = load_j0 * KV_STRIDE + load_blk * 8u;
-        for (uint g = 0u; g < 8u; ++g) smemKV[kb + g] = uvec2(0u);
+      if (has_mask && tid < 64u) {
+        smemMask[tid] = (tid < page_len) ? U16In(mask_addr).data[page_kv + tid] : uint16_t(0xFC00u);
       }
-      if (load_j1 < page_len) {
-        load_kv_quant_block32(k_head_addr + uint64_t(page_kv + load_j1) * k_row_bytes,
-                              load_blk, k_q4, load_j1 * KV_STRIDE);
+      if (!k_quant) {
+        for (uint idx = tid; idx < 64u * 16u; idx += 128u) {
+          const uint j = idx >> 4u;
+          const uint dv = idx & 15u;
+          const uvec4 v =
+              (j < page_len) ? Uvec4In(k_head_addr + uint64_t(page_kv + j) * k_row_bytes).data[dv]
+                             : uvec4(0u);
+          smemKV[j * KV_STRIDE + dv * 2u + 0u] = v.xy;
+          smemKV[j * KV_STRIDE + dv * 2u + 1u] = v.zw;
+        }
       } else {
-        const uint kb = load_j1 * KV_STRIDE + load_blk * 8u;
-        for (uint g = 0u; g < 8u; ++g) smemKV[kb + g] = uvec2(0u);
+        if (load_j0 < page_len) {
+          load_kv_quant_block32(k_head_addr + uint64_t(page_kv + load_j0) * k_row_bytes,
+                                load_blk, k_q4, load_j0 * KV_STRIDE);
+        } else {
+          const uint kb = load_j0 * KV_STRIDE + load_blk * 8u;
+          for (uint g = 0u; g < 8u; ++g) smemKV[kb + g] = uvec2(0u);
+        }
+        if (load_j1 < page_len) {
+          load_kv_quant_block32(k_head_addr + uint64_t(page_kv + load_j1) * k_row_bytes,
+                                load_blk, k_q4, load_j1 * KV_STRIDE);
+        } else {
+          const uint kb = load_j1 * KV_STRIDE + load_blk * 8u;
+          for (uint g = 0u; g < 8u; ++g) smemKV[kb + g] = uvec2(0u);
+        }
       }
     }
     barrier();
@@ -624,7 +649,38 @@ void main() {
     }
     barrier();
 
-    // Stage 4: Wave-parallel P[16, 16] x V[sg*16..+15, 128] -> O[16, 128]
+    // Stage 4: Prefetch next valid page's Q8_0 K + mask right before P x V WMMA so K's DDR5
+    // latency overlaps with the 8 P x V WMMAs (reusing dead vq*/vals[] registers).
+    uint nxt_pkv = 0u;
+    uint nxt_plen = 0u;
+    const uint nxt_p = next_valid_page(selected_pages_addr, cur_p + 1u, my_p_end, kv_end, nxt_pkv, nxt_plen);
+    if (nxt_p < my_p_end && k_q8) {
+      if (has_mask && tid < 64u) {
+        pre_mask = (tid < nxt_plen) ? U16In(mask_addr).data[nxt_pkv + tid] : uint16_t(0xFC00u);
+      }
+      if (load_j0 < nxt_plen) {
+        const uint64_t kb0 =
+            k_head_addr + uint64_t(nxt_pkv + load_j0) * k_row_bytes + uint64_t(load_blk) * 34ul;
+        kq0_d = U16In(kb0).data[0];
+        U16Vec4In KQ0 = U16Vec4In(kb0 + 2ul);
+        kq0_0 = KQ0.data[0];
+        kq0_1 = KQ0.data[1];
+        kq0_2 = KQ0.data[2];
+        kq0_3 = KQ0.data[3];
+      }
+      if (load_j1 < nxt_plen) {
+        const uint64_t kb1 =
+            k_head_addr + uint64_t(nxt_pkv + load_j1) * k_row_bytes + uint64_t(load_blk) * 34ul;
+        kq1_d = U16In(kb1).data[0];
+        U16Vec4In KQ1 = U16Vec4In(kb1 + 2ul);
+        kq1_0 = KQ1.data[0];
+        kq1_1 = KQ1.data[1];
+        kq1_2 = KQ1.data[2];
+        kq1_3 = KQ1.data[3];
+      }
+    }
+
+    // Wave-parallel P[16, 16] x V[sg*16..+15, 128] -> O[16, 128]
     if (sg_active) {
       coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> pm;
       coopMatLoad(pm, smemS, sg_s_base, 2u, gl_CooperativeMatrixLayoutRowMajor);
@@ -648,7 +704,10 @@ void main() {
       coopMatLoad(vm, smemKV, vb_row + 28u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
       o7 = coopMatMulAdd(pm, vm, o7);
     }
-    if (p + 1u < my_p_end) {
+    cur_p = nxt_p;
+    page_kv = nxt_pkv;
+    page_len = nxt_plen;
+    if (cur_p < my_p_end) {
       barrier();
     }
   }
