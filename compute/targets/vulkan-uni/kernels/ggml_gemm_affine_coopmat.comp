@@ -106,15 +106,13 @@ void load_a8_split_u2(Vec4Buf A4, uint row, uint k4_idx, uint k_v4,
   const vec4 v1 = A4.data[row * k_v4 + k4_idx + 1u];
   sum8 = (v0.x + v0.y) + (v0.z + v0.w) + (v1.x + v1.y) + (v1.z + v1.w);
   const vec4 h0f = uintBitsToFloat(floatBitsToUint(v0) & uvec4(0xFFFFE000u));
+  h0_out = uvec2(packHalf2x16(h0f.xy), packHalf2x16(h0f.zw));
+  const vec4 l0f = v0 - h0f;
+  l0_out = uvec2(packHalf2x16(l0f.xy), packHalf2x16(l0f.zw));
   const vec4 h1f = uintBitsToFloat(floatBitsToUint(v1) & uvec4(0xFFFFE000u));
-  const u16vec4 bh0 = float16BitsToUint16(f16vec4(h0f));
-  const u16vec4 bh1 = float16BitsToUint16(f16vec4(h1f));
-  const u16vec4 bl0 = float16BitsToUint16(f16vec4(v0 - h0f));
-  const u16vec4 bl1 = float16BitsToUint16(f16vec4(v1 - h1f));
-  h0_out = uvec2(pack32(bh0.xy), pack32(bh0.zw));
-  h1_out = uvec2(pack32(bh1.xy), pack32(bh1.zw));
-  l0_out = uvec2(pack32(bl0.xy), pack32(bl0.zw));
-  l1_out = uvec2(pack32(bl1.xy), pack32(bl1.zw));
+  h1_out = uvec2(packHalf2x16(h1f.xy), packHalf2x16(h1f.zw));
+  const vec4 l1f = v1 - h1f;
+  l1_out = uvec2(packHalf2x16(l1f.xy), packHalf2x16(l1f.zw));
 }
 
 void store_tile(coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> mat,

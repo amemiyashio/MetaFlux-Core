@@ -226,11 +226,15 @@ void main() {
       smemA[sa_off1 + 1u] = pa1.zw;
     }
     if (b_valid) {
-      uvec2 lo, hi;
-      unpack_w4_scaled_u2(pw4.x, psc4.x, lo, hi); smemB[sb_c0_128 + 0u * SB_STRIDE + 0u] = lo; smemB[sb_c0_128 + 0u * SB_STRIDE + 1u] = hi;
-      unpack_w4_scaled_u2(pw4.y, psc4.y, lo, hi); smemB[sb_c0_128 + 1u * SB_STRIDE + 0u] = lo; smemB[sb_c0_128 + 1u * SB_STRIDE + 1u] = hi;
-      unpack_w4_scaled_u2(pw4.z, psc4.z, lo, hi); smemB[sb_c0_128 + 2u * SB_STRIDE + 0u] = lo; smemB[sb_c0_128 + 2u * SB_STRIDE + 1u] = hi;
-      unpack_w4_scaled_u2(pw4.w, psc4.w, lo, hi); smemB[sb_c0_128 + 3u * SB_STRIDE + 0u] = lo; smemB[sb_c0_128 + 3u * SB_STRIDE + 1u] = hi;
+      uvec2 lo0, hi0, lo1, hi1;
+      unpack_w4_scaled_u2(pw4.x, psc4.x, lo0, hi0);
+      unpack_w4_scaled_u2(pw4.y, psc4.y, lo1, hi1);
+      smemB[sb_c0_128 + 0u * SB_STRIDE + 0u] = lo0; smemB[sb_c0_128 + 0u * SB_STRIDE + 1u] = hi0;
+      smemB[sb_c0_128 + 1u * SB_STRIDE + 0u] = lo1; smemB[sb_c0_128 + 1u * SB_STRIDE + 1u] = hi1;
+      unpack_w4_scaled_u2(pw4.z, psc4.z, lo0, hi0);
+      unpack_w4_scaled_u2(pw4.w, psc4.w, lo1, hi1);
+      smemB[sb_c0_128 + 2u * SB_STRIDE + 0u] = lo0; smemB[sb_c0_128 + 2u * SB_STRIDE + 1u] = hi0;
+      smemB[sb_c0_128 + 3u * SB_STRIDE + 0u] = lo1; smemB[sb_c0_128 + 3u * SB_STRIDE + 1u] = hi1;
     } else {
       for (uint c = 0u; c < 4u; ++c) {
         smemB[sb_c0_128 + c * SB_STRIDE + 0u] = uvec2(0u);
