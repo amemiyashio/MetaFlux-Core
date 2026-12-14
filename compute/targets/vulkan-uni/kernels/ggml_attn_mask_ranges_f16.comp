@@ -19,6 +19,9 @@ layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Uvec4In {
   uvec4 data[];
 };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer U64In {
+  uint64_t data[];
+};
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer StepParamsIn {
   uint n_kv;
   uint mask_st_t;
@@ -31,7 +34,7 @@ layout(push_constant, std430) uniform Push {
   uint n_q;
   uint n_kv;
   uint mask_st_t;
-  uint pad;
+  uint pad; // bit0: batched_streams (out_ranges_addr = descriptor table, 8*u64 per gl_WorkGroupID.z)
 } pc;
 
 shared uint s_min[8];
@@ -42,15 +45,24 @@ void main() {
   if (q >= pc.n_q) {
     return;
   }
+  uint64_t out_ranges_addr = pc.out_ranges_addr;
+  uint64_t mask_addr = pc.mask_addr;
+  uint64_t step_params_addr = pc.step_params_addr;
+  if ((pc.pad & 1u) != 0u) {
+    U64In D = U64In(pc.out_ranges_addr + uint64_t(gl_WorkGroupID.z) * 64ul);
+    out_ranges_addr = D.data[0];
+    mask_addr = D.data[1];
+    step_params_addr = D.data[2];
+  }
   uint eff_n_kv = pc.n_kv;
   uint eff_mask_st_t = pc.mask_st_t;
-  if (pc.step_params_addr != 0ul) {
-    StepParamsIn sp = StepParamsIn(pc.step_params_addr);
+  if (step_params_addr != 0ul) {
+    StepParamsIn sp = StepParamsIn(step_params_addr);
     eff_n_kv = sp.n_kv;
     eff_mask_st_t = sp.mask_st_t;
   }
   const uint lid = gl_LocalInvocationID.x;
-  const uint64_t row_addr = pc.mask_addr + uint64_t(q) * uint64_t(eff_mask_st_t) * 2ul;
+  const uint64_t row_addr = mask_addr + uint64_t(q) * uint64_t(eff_mask_st_t) * 2ul;
 
   uint my_min = 0xFFFFFFFFu;
   uint my_max = 0u;
@@ -104,6 +116,6 @@ void main() {
       gmin = min(gmin, s_min[w]);
       gmax = max(gmax, s_max[w]);
     }
-    Uvec2Out(pc.out_ranges_addr).data[q] = (gmax > gmin) ? uvec2(gmin, gmax) : uvec2(0u, 0u);
+    Uvec2Out(out_ranges_addr).data[q] = (gmax > gmin) ? uvec2(gmin, gmax) : uvec2(0u, 0u);
   }
 }

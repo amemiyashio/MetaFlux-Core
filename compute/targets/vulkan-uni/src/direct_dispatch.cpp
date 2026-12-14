@@ -2167,39 +2167,43 @@ const GpuSparseConfig& gpu_sparse_config() noexcept {
   return cfg;
 }
 
+void reset_gpu_sparse_on_gen(std::uint64_t gen) noexcept {
+  auto& sp = g_gpu_sparse;
+  if (sp.gen == gen) return;
+  sp.layers = {};
+  sp.num_layers = 0U;
+  sp.scores_cpu = nullptr;
+  sp.scores_va = 0U;
+  sp.scores_bytes = 0U;
+  sp.scores_stride = 0U;
+  sp.sel_cpu = nullptr;
+  sp.sel_va = 0U;
+  sp.sel_bytes = 0U;
+  sp.sel_stride = 0U;
+  sp.qproj_cpu = nullptr;
+  sp.qproj_va = 0U;
+  sp.qproj_bytes = 0U;
+  sp.qproj_stride = 0U;
+  sp.desc_cpu = nullptr;
+  sp.desc_va = 0U;
+  sp.desc_bytes = 0U;
+  sp.desc_cursor = 0U;
+  sp.scratch_max_pages = 0U;
+  sp.scratch_max_streams = 0U;
+  sp.graphs = {};
+  sp.pages_allocated.store(0U, std::memory_order_relaxed);
+  sp.first_lm_va.store(0U, std::memory_order_relaxed);
+  sp.gen = gen;
+}
+
 bool ensure_gpu_sparse_scratch(std::uint32_t need_pages, std::uint32_t need_streams) noexcept {
   const std::uint64_t gen = mf_vk_direct_generation();
   if (!gen || need_pages == 0U || need_pages > 4096U || need_streams == 0U ||
       need_streams > GpuSparseState::kMaxBatchStreams) {
     return false;
   }
+  reset_gpu_sparse_on_gen(gen);
   auto& sp = g_gpu_sparse;
-  if (sp.gen != gen) {
-    sp.layers = {};
-    sp.num_layers = 0U;
-    sp.scores_cpu = nullptr;
-    sp.scores_va = 0U;
-    sp.scores_bytes = 0U;
-    sp.scores_stride = 0U;
-    sp.sel_cpu = nullptr;
-    sp.sel_va = 0U;
-    sp.sel_bytes = 0U;
-    sp.sel_stride = 0U;
-    sp.qproj_cpu = nullptr;
-    sp.qproj_va = 0U;
-    sp.qproj_bytes = 0U;
-    sp.qproj_stride = 0U;
-    sp.desc_cpu = nullptr;
-    sp.desc_va = 0U;
-    sp.desc_bytes = 0U;
-    sp.desc_cursor = 0U;
-    sp.scratch_max_pages = 0U;
-    sp.scratch_max_streams = 0U;
-    sp.graphs = {};
-    sp.pages_allocated.store(0U, std::memory_order_relaxed);
-    sp.first_lm_va.store(0U, std::memory_order_relaxed);
-    sp.gen = gen;
-  }
 
   std::uint32_t alloc_pages = std::max<std::uint32_t>(256U, sp.scratch_max_pages);
   while (alloc_pages < need_pages && alloc_pages < 4096U) alloc_pages <<= 1U;
@@ -2253,6 +2257,9 @@ bool ensure_gpu_sparse_scratch(std::uint32_t need_pages, std::uint32_t need_stre
 }
 
 bool alloc_gpu_sparse_desc_slot(std::uint64_t** out_cpu, std::uint64_t* out_va) noexcept {
+  const std::uint64_t gen = mf_vk_direct_generation();
+  if (!gen) return false;
+  reset_gpu_sparse_on_gen(gen);
   auto& sp = g_gpu_sparse;
   if (sp.desc_cpu == nullptr || sp.desc_va == 0U) {
     if (g_tls_capturing) return false;
@@ -3308,20 +3315,95 @@ bool dispatch_attention_batch(const mf_compute_attention_batch_request* breq,
     }
   }
 
-  // Pass 0: Multi-stream cached mask ranges (16-slot cache -> Layer 0 only, parallel across streams!).
+  // Pass 0: Multi-stream cached mask ranges (16-slot cache -> Layer 0 only, single batched dispatch!).
   std::array<std::uint64_t, GpuSparseState::kMaxBatchStreams> ranges_va{};
-  std::uint32_t launched_ranges = 0U;
-  for (std::uint32_t st = 0U; st < n_streams; ++st) {
-    mf_compute_attention_request st_req = *req;
-    st_req.mask = (req->mask != 0U)
-                      ? (req->mask + static_cast<std::uint64_t>(st) * breq->mask_stride_s)
-                      : 0U;
-    bool launched = false;
-    if (!attn_get_mask_ranges(&st_req, step_params_va[st], &ranges_va[st], launched_ranges > 0U,
-                              &launched)) {
+  if ((req->mask_pass & 1U) != 0U && req->mask != 0U && (g_tls_capturing || req->n_kv >= 128U)) {
+    const std::size_t needed = static_cast<std::size_t>(req->n_q) * 2U * sizeof(std::uint32_t);
+    if (!ensure_attn_mask_ranges_buf(needed)) {
       return false;
     }
-    if (launched) ++launched_ranges;
+    auto& mr = g_attn_ranges_tls;
+    const std::uint64_t epoch =
+        mf_vk_queue_flushes() ^ (mf_vk_queue_graph_epoch() * UINT64_C(0x9e3779b97f4a7c15));
+    std::array<std::uint32_t, GpuSparseState::kMaxBatchStreams> miss_st{};
+    std::array<std::uint64_t, GpuSparseState::kMaxBatchStreams> miss_slot_va{};
+    std::array<std::uint64_t, GpuSparseState::kMaxBatchStreams> miss_mask_va{};
+    std::uint32_t n_miss = 0U;
+    for (std::uint32_t st = 0U; st < n_streams; ++st) {
+      const std::uint64_t mask_va = req->mask + static_cast<std::uint64_t>(st) * breq->mask_stride_s;
+      bool hit = false;
+      if (g_tls_graph_async) {
+        for (std::uint32_t i = 0U; i < AttnRangesTlsState::kMaxSlots; ++i) {
+          const auto& sl = mr.slots[i];
+          if (sl.valid && sl.epoch == epoch && sl.mask == mask_va && sl.nq == req->n_q &&
+              sl.nkv == req->n_kv && sl.st == req->mask_st_t) {
+            ranges_va[st] = mr.va + static_cast<std::uint64_t>(i) * mr.slot_stride;
+            hit = true;
+            break;
+          }
+        }
+      }
+      if (!hit) {
+        const std::uint32_t slot_idx = mr.next_slot % AttnRangesTlsState::kMaxSlots;
+        mr.next_slot = (slot_idx + 1U) % AttnRangesTlsState::kMaxSlots;
+        const std::uint64_t slot_va = mr.va + static_cast<std::uint64_t>(slot_idx) * mr.slot_stride;
+        auto& sl = mr.slots[slot_idx];
+        sl.epoch = epoch;
+        sl.mask = mask_va;
+        sl.nq = req->n_q;
+        sl.nkv = req->n_kv;
+        sl.st = req->mask_st_t;
+        sl.valid = g_tls_graph_async;
+        ranges_va[st] = slot_va;
+        miss_st[n_miss] = st;
+        miss_slot_va[n_miss] = slot_va;
+        miss_mask_va[n_miss] = mask_va;
+        ++n_miss;
+      }
+    }
+    if (n_miss > 0U) {
+      std::uint64_t* d_cpu = nullptr;
+      std::uint64_t d_va = 0U;
+      if (n_miss > 1U && !g_tls_capturing && alloc_gpu_sparse_desc_slot(&d_cpu, &d_va)) {
+        for (std::uint32_t k = 0U; k < n_miss; ++k) {
+          std::uint64_t* e = d_cpu + static_cast<std::size_t>(k) * 8U;
+          e[0] = miss_slot_va[k];
+          e[1] = miss_mask_va[k];
+          e[2] = step_params_va[miss_st[k]];
+          e[3] = 0U;
+          e[4] = 0U;
+          e[5] = 0U;
+          e[6] = 0U;
+          e[7] = 0U;
+        }
+        PcAttnMaskRanges pc{};
+        pc.out_ranges_addr = d_va;
+        pc.mask_addr = 0U;
+        pc.step_params_addr = 0U;
+        pc.n_q = req->n_q;
+        pc.n_kv = req->n_kv;
+        pc.mask_st_t = req->mask_st_t;
+        pc.pad = 1U;
+        if (!submit_shader(SH_ATTN_MASK_RANGES_F16, &pc, sizeof(pc), 1U, req->n_q, n_miss, false,
+                           false)) {
+          return false;
+        }
+      } else {
+        for (std::uint32_t k = 0U; k < n_miss; ++k) {
+          PcAttnMaskRanges pc{};
+          pc.out_ranges_addr = miss_slot_va[k];
+          pc.mask_addr = miss_mask_va[k];
+          pc.step_params_addr = step_params_va[miss_st[k]];
+          pc.n_q = req->n_q;
+          pc.n_kv = req->n_kv;
+          pc.mask_st_t = req->mask_st_t;
+          if (!submit_shader(SH_ATTN_MASK_RANGES_F16, &pc, sizeof(pc), 1U, req->n_q, 1U, k > 0U,
+                             false)) {
+            return false;
+          }
+        }
+      }
+    }
   }
 
   static int coop_attn_cached = -1;
@@ -3963,7 +4045,7 @@ bool dispatch_matmul_residual_norm(const mf_compute_matmul_residual_norm_request
   const std::uint32_t k = w->k, n = w->n, m = req->request.m;
   const bool out_f16 = (req->output_f16 != 0U);
   if (!k || (k % 256U) != 0U || !n || (n % 128U) != 0U || n > 4096U || (n & 3U) != 0U ||
-      m > 128U || m > (UINT32_MAX - 1023U) / k || !w->packed_va || !w->scales_va ||
+      m > 2048U || m > (UINT32_MAX - 1023U) / k || !w->packed_va || !w->scales_va ||
       (!out_f16 && !req->norm_out)) {
     return false;
   }
@@ -3983,17 +4065,28 @@ bool dispatch_matmul_residual_norm(const mf_compute_matmul_residual_norm_request
   const std::uint32_t tile_n = coop_plan.tile_n;
   const std::uint32_t split_k = use_coop ? coop_plan.split_k : choose_split_k_gemv(n, k);
 
+  // Prefill fast path (m > 128, split_k == 1): fuse "+ residual_in" directly into W4A16 CoopMat
+  // epilogue -> write residual_out directly (eliminating 2x M*N*4B intermediate DDR5 traffic =
+  // 58.8 MiB/layer at M=2048!), then run standalone RMSNorm(+gamma+F16) over residual_out.
+  const bool prefill_res_epilogue = (m > 128U);
+  if (prefill_res_epilogue && (!use_coop || split_k != 1U)) {
+    return false;
+  }
+
   const std::size_t act_bytes = static_cast<std::size_t>(m) * k * sizeof(std::uint16_t);
   const std::size_t out_f16_bytes = static_cast<std::size_t>(m) * n * sizeof(std::uint16_t);
   const std::size_t partials_bytes =
-      ((static_cast<std::size_t>(split_k) * m * n * sizeof(float)) + 255ULL) & ~255ULL;
+      prefill_res_epilogue
+          ? 0U
+          : (((static_cast<std::size_t>(split_k) * m * n * sizeof(float)) + 255ULL) & ~255ULL);
   const bool same_input = req->input_version != 0U && req->input_version == tls.saved_version &&
                           gen == tls.saved_gen && req->request.activation_va == tls.saved_source &&
                           m == tls.saved_m && k == tls.saved_k;
   const bool reuse = tls.saved_cast_valid && tls.a_cap >= act_bytes && same_input;
   const bool fused_cast = (!use_coop && m <= 4U && !reuse);
   if ((!reuse && !fused_cast && !ensure_scratch(&tls.a_cpu, &tls.a_va, &tls.a_cap, act_bytes)) ||
-      !ensure_scratch(&tls.partials_cpu, &tls.partials_va, &tls.partials_cap, partials_bytes) ||
+      (!prefill_res_epilogue &&
+       !ensure_scratch(&tls.partials_cpu, &tls.partials_va, &tls.partials_cap, partials_bytes)) ||
       (out_f16 && !ensure_scratch(&tls.a_alt_cpu, &tls.a_alt_va, &tls.a_alt_cap, out_f16_bytes))) {
     return false;
   }
@@ -4005,44 +4098,73 @@ bool dispatch_matmul_residual_norm(const mf_compute_matmul_residual_norm_request
       return false;
     }
   }
-  if (use_coop) {
-    PcGemmW4CoopMat pc{
-        tls.partials_va, tls.a_va, w->packed_va, w->scales_va, 0U, m, n, k, split_k};
-    if (!submit_shader(coop_plan.shader, &pc, sizeof(pc), n / tile_n, div_ceil(m, tile_m), split_k,
+  if (prefill_res_epilogue) {
+    PcGemmW4CoopMat pc{req->residual_out,
+                       tls.a_va,
+                       w->packed_va,
+                       w->scales_va,
+                       req->residual_in,
+                       m,
+                       n,
+                       k,
+                       1U | 0x80000000U};
+    if (!submit_shader(coop_plan.shader, &pc, sizeof(pc), n / tile_n, div_ceil(m, tile_m), 1U,
                        false, false)) {
       return false;
     }
-  } else {
-    PcGemvW4Rows pc{tls.partials_va,
-                    fused_cast ? req->request.activation_va : tls.a_va,
-                    w->packed_va,
-                    w->scales_va,
-                    0U,
-                    m,
-                    n,
-                    k,
-                    split_k,
-                    1U | (fused_cast ? 2U : 0U)};
-    std::uint32_t rows_cap = 8U;
-    const ShaderId gemv_sh = select_w4_gemv_shader(m, true, fused_cast, &rows_cap);
-    if (!submit_shader(gemv_sh, &pc, sizeof(pc), div_ceil(n >> 2U, 256U), split_k,
-                       div_ceil(m, rows_cap), false, false)) {
+    PcRmsNormF32 npc{};
+    npc.y_addr = out_f16 ? tls.a_alt_va : req->norm_out;
+    npc.res_out_addr = 0U;
+    npc.x_addr = req->residual_out;
+    npc.res_in_addr = 0U;
+    npc.gamma_addr = req->gamma;
+    npc.rows = m;
+    npc.hidden = n;
+    npc.eps = req->eps;
+    npc.flags = out_f16 ? 2U : 0U;
+    if (!submit_shader(SH_RMSNORM_F32, &npc, sizeof(npc), m, 1U, 1U, false, true)) {
       return false;
     }
-  }
-  PcSplitKReduceResRmsNorm rpc{};
-  rpc.y_out_addr = out_f16 ? tls.a_alt_va : req->norm_out;
-  rpc.res_out_addr = req->residual_out;
-  rpc.partials_addr = tls.partials_va;
-  rpc.res_in_addr = req->residual_in;
-  rpc.gamma_addr = req->gamma;
-  rpc.M = m;
-  rpc.N = n;
-  rpc.split_k = split_k;
-  rpc.eps = req->eps;
-  rpc.out_f16 = out_f16 ? 1U : 0U;
-  if (!submit_shader(SH_SPLIT_K_REDUCE_RES_RMSNORM, &rpc, sizeof(rpc), 1U, m, 1U, false, true)) {
-    return false;
+  } else {
+    if (use_coop) {
+      PcGemmW4CoopMat pc{
+          tls.partials_va, tls.a_va, w->packed_va, w->scales_va, 0U, m, n, k, split_k};
+      if (!submit_shader(coop_plan.shader, &pc, sizeof(pc), n / tile_n, div_ceil(m, tile_m),
+                         split_k, false, false)) {
+        return false;
+      }
+    } else {
+      PcGemvW4Rows pc{tls.partials_va,
+                      fused_cast ? req->request.activation_va : tls.a_va,
+                      w->packed_va,
+                      w->scales_va,
+                      0U,
+                      m,
+                      n,
+                      k,
+                      split_k,
+                      1U | (fused_cast ? 2U : 0U)};
+      std::uint32_t rows_cap = 8U;
+      const ShaderId gemv_sh = select_w4_gemv_shader(m, true, fused_cast, &rows_cap);
+      if (!submit_shader(gemv_sh, &pc, sizeof(pc), div_ceil(n >> 2U, 256U), split_k,
+                         div_ceil(m, rows_cap), false, false)) {
+        return false;
+      }
+    }
+    PcSplitKReduceResRmsNorm rpc{};
+    rpc.y_out_addr = out_f16 ? tls.a_alt_va : req->norm_out;
+    rpc.res_out_addr = req->residual_out;
+    rpc.partials_addr = tls.partials_va;
+    rpc.res_in_addr = req->residual_in;
+    rpc.gamma_addr = req->gamma;
+    rpc.M = m;
+    rpc.N = n;
+    rpc.split_k = split_k;
+    rpc.eps = req->eps;
+    rpc.out_f16 = out_f16 ? 1U : 0U;
+    if (!submit_shader(SH_SPLIT_K_REDUCE_RES_RMSNORM, &rpc, sizeof(rpc), 1U, m, 1U, false, true)) {
+      return false;
+    }
   }
   if (out_f16) {
     std::swap(tls.a_cpu, tls.a_alt_cpu);

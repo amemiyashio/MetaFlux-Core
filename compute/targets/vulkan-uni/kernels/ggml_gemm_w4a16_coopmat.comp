@@ -81,7 +81,7 @@ void unpack_w4_scaled_u2(uint w, float16_t sc, out uvec2 lo2, out uvec2 hi2) {
 
 void store_tile(coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> mat,
                 F32WriteBuf C, uint slot, uint lane, uint gr_base, uint gc_base,
-                uint split_k, uint part) {
+                uint split_k, uint part, bool add_residual) {
   const uint base = slot * 128u;
   coopMatStore(mat, smemB, base, 8u, gl_CooperativeMatrixLayoutRowMajor);
   subgroupBarrier();
@@ -93,8 +93,14 @@ void store_tile(coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator
       const uvec2 v = smemB[base + idx];
       const uint gc = gc_base + c2;
       const uint row_off = (split_k > 1u) ? ((gr * split_k + part) * pc.N) : (gr * pc.N);
-      if (gc + 0u < pc.N) C.data[row_off + gc + 0u] = uintBitsToFloat(v.x);
-      if (gc + 1u < pc.N) C.data[row_off + gc + 1u] = uintBitsToFloat(v.y);
+      if (add_residual) {
+        F32ReadBuf Rin = F32ReadBuf(pc.bias_addr);
+        if (gc + 0u < pc.N) C.data[row_off + gc + 0u] = uintBitsToFloat(v.x) + Rin.data[row_off + gc + 0u];
+        if (gc + 1u < pc.N) C.data[row_off + gc + 1u] = uintBitsToFloat(v.y) + Rin.data[row_off + gc + 1u];
+      } else {
+        if (gc + 0u < pc.N) C.data[row_off + gc + 0u] = uintBitsToFloat(v.x);
+        if (gc + 1u < pc.N) C.data[row_off + gc + 1u] = uintBitsToFloat(v.y);
+      }
     }
   }
   subgroupBarrier();
@@ -149,9 +155,10 @@ void main() {
   const uint sg_rows16 = (SPEC_TILE_M == 64u) ? 2u : 1u;
   const uint sg_cols16 = (SPEC_TILE_M == 16u || SPEC_TILE_N == 64u) ? 1u : 2u;
 
+  const uint eff_split_k = pc.split_k & 0x7FFFFFFFu;
   const uint groups = pc.K >> 5u;
-  const uint g_begin = (groups * part) / pc.split_k;
-  const uint g_end = (groups * (part + 1u)) / pc.split_k;
+  const uint g_begin = (groups * part) / eff_split_k;
+  const uint g_end = (groups * (part + 1u)) / eff_split_k;
   if (g_begin >= g_end) {
     return;
   }
@@ -331,7 +338,8 @@ void main() {
     }
   }
 
-  const bool has_bias = (pc.split_k == 1u) && (pc.bias_addr != 0ul);
+  const bool add_residual = ((pc.split_k & 0x80000000u) != 0u) && (eff_split_k == 1u) && (pc.bias_addr != 0ul);
+  const bool has_bias = ((pc.split_k & 0x80000000u) == 0u) && (eff_split_k == 1u) && (pc.bias_addr != 0ul);
   if (has_bias) {
     barrier();
     if (tid < (SPEC_TILE_N >> 1u)) {
@@ -363,37 +371,64 @@ void main() {
   const bool fast_direct = (tile_row + SPEC_TILE_M <= pc.M) && (tile_col + SPEC_TILE_N <= pc.N);
   if (fast_direct) {
     if (sg_active) {
-      const uint out_stride = pc.split_k * pc.N;
-      const uint p_off = part * pc.N;
-      coopMatStore(acc00, C.data, gr0 * out_stride + p_off + gc0 + 0u, out_stride, gl_CooperativeMatrixLayoutRowMajor);
-      if (sg_cols16 == 2u) {
-        coopMatStore(acc01, C.data, gr0 * out_stride + p_off + gc0 + 16u, out_stride, gl_CooperativeMatrixLayoutRowMajor);
-      }
-      if (sg_rows16 == 2u) {
-        coopMatStore(acc10, C.data, gr1 * out_stride + p_off + gc0 + 0u, out_stride, gl_CooperativeMatrixLayoutRowMajor);
+      if (add_residual) {
+        F32ReadBuf Rin = F32ReadBuf(pc.bias_addr);
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> rv0, rv1;
+        coopMatLoad(rv0, Rin.data, gr0 * pc.N + gc0 + 0u, pc.N, gl_CooperativeMatrixLayoutRowMajor);
         if (sg_cols16 == 2u) {
-          coopMatStore(acc11, C.data, gr1 * out_stride + p_off + gc0 + 16u, out_stride, gl_CooperativeMatrixLayoutRowMajor);
+          coopMatLoad(rv1, Rin.data, gr0 * pc.N + gc0 + 16u, pc.N, gl_CooperativeMatrixLayoutRowMajor);
+        }
+        for (int i = 0; i < acc00.length(); ++i) acc00[i] += rv0[i];
+        coopMatStore(acc00, C.data, gr0 * pc.N + gc0 + 0u, pc.N, gl_CooperativeMatrixLayoutRowMajor);
+        if (sg_cols16 == 2u) {
+          for (int i = 0; i < acc01.length(); ++i) acc01[i] += rv1[i];
+          coopMatStore(acc01, C.data, gr0 * pc.N + gc0 + 16u, pc.N, gl_CooperativeMatrixLayoutRowMajor);
+        }
+        if (sg_rows16 == 2u) {
+          coopMatLoad(rv0, Rin.data, gr1 * pc.N + gc0 + 0u, pc.N, gl_CooperativeMatrixLayoutRowMajor);
+          if (sg_cols16 == 2u) {
+            coopMatLoad(rv1, Rin.data, gr1 * pc.N + gc0 + 16u, pc.N, gl_CooperativeMatrixLayoutRowMajor);
+          }
+          for (int i = 0; i < acc10.length(); ++i) acc10[i] += rv0[i];
+          coopMatStore(acc10, C.data, gr1 * pc.N + gc0 + 0u, pc.N, gl_CooperativeMatrixLayoutRowMajor);
+          if (sg_cols16 == 2u) {
+            for (int i = 0; i < acc11.length(); ++i) acc11[i] += rv1[i];
+            coopMatStore(acc11, C.data, gr1 * pc.N + gc0 + 16u, pc.N, gl_CooperativeMatrixLayoutRowMajor);
+          }
+        }
+      } else {
+        const uint out_stride = eff_split_k * pc.N;
+        const uint p_off = part * pc.N;
+        coopMatStore(acc00, C.data, gr0 * out_stride + p_off + gc0 + 0u, out_stride, gl_CooperativeMatrixLayoutRowMajor);
+        if (sg_cols16 == 2u) {
+          coopMatStore(acc01, C.data, gr0 * out_stride + p_off + gc0 + 16u, out_stride, gl_CooperativeMatrixLayoutRowMajor);
+        }
+        if (sg_rows16 == 2u) {
+          coopMatStore(acc10, C.data, gr1 * out_stride + p_off + gc0 + 0u, out_stride, gl_CooperativeMatrixLayoutRowMajor);
+          if (sg_cols16 == 2u) {
+            coopMatStore(acc11, C.data, gr1 * out_stride + p_off + gc0 + 16u, out_stride, gl_CooperativeMatrixLayoutRowMajor);
+          }
         }
       }
     }
   } else {
     if (!has_bias) barrier();
     if (sg_id < 4u && sg_active) {
-      store_tile(acc00, C, sg_id, lane, gr0, gc0 + 0u, pc.split_k, part);
-      if (sg_cols16 == 2u) store_tile(acc01, C, sg_id, lane, gr0, gc0 + 16u, pc.split_k, part);
+      store_tile(acc00, C, sg_id, lane, gr0, gc0 + 0u, eff_split_k, part, add_residual);
+      if (sg_cols16 == 2u) store_tile(acc01, C, sg_id, lane, gr0, gc0 + 16u, eff_split_k, part, add_residual);
       if (sg_rows16 == 2u) {
-        store_tile(acc10, C, sg_id, lane, gr1, gc0 + 0u, pc.split_k, part);
-        if (sg_cols16 == 2u) store_tile(acc11, C, sg_id, lane, gr1, gc0 + 16u, pc.split_k, part);
+        store_tile(acc10, C, sg_id, lane, gr1, gc0 + 0u, eff_split_k, part, add_residual);
+        if (sg_cols16 == 2u) store_tile(acc11, C, sg_id, lane, gr1, gc0 + 16u, eff_split_k, part, add_residual);
       }
     }
     barrier();
     if (sg_id >= 4u && sg_active) {
       const uint slot = sg_id - 4u;
-      store_tile(acc00, C, slot, lane, gr0, gc0 + 0u, pc.split_k, part);
-      if (sg_cols16 == 2u) store_tile(acc01, C, slot, lane, gr0, gc0 + 16u, pc.split_k, part);
+      store_tile(acc00, C, slot, lane, gr0, gc0 + 0u, eff_split_k, part, add_residual);
+      if (sg_cols16 == 2u) store_tile(acc01, C, slot, lane, gr0, gc0 + 16u, eff_split_k, part, add_residual);
       if (sg_rows16 == 2u) {
-        store_tile(acc10, C, slot, lane, gr1, gc0 + 0u, pc.split_k, part);
-        if (sg_cols16 == 2u) store_tile(acc11, C, slot, lane, gr1, gc0 + 16u, pc.split_k, part);
+        store_tile(acc10, C, slot, lane, gr1, gc0 + 0u, eff_split_k, part, add_residual);
+        if (sg_cols16 == 2u) store_tile(acc11, C, slot, lane, gr1, gc0 + 16u, eff_split_k, part, add_residual);
       }
     }
   }
