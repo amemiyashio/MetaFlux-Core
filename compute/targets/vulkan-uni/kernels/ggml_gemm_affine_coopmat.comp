@@ -659,43 +659,27 @@ void main() {
     }
   } else {
     barrier();
-    if (sg_id < 4u && gr0 < pc.M) {
-      store_tile(acc00, C, sg_id, lane, gr0, gc0, pc.split_k, part);
-      if (sg_cols16 == 2u) store_tile(acc01, C, sg_id, lane, gr0, gc1, pc.split_k, part);
-      if (sg_rows16 >= 2u && gr1 < pc.M) {
-        store_tile(acc10, C, sg_id, lane, gr1, gc0, pc.split_k, part);
-        if (sg_cols16 == 2u) store_tile(acc11, C, sg_id, lane, gr1, gc1, pc.split_k, part);
-      }
-      if (sg_rows16 == 4u) {
-        if (gr2 < pc.M) {
-          store_tile(acc20, C, sg_id, lane, gr2, gc0, pc.split_k, part);
-          store_tile(acc21, C, sg_id, lane, gr2, gc1, pc.split_k, part);
+    [[dont_unroll]] for (uint pass = 0u; pass < 2u; ++pass) {
+      if ((sg_id >> 2u) == pass && gr0 < pc.M) {
+        const uint slot = sg_id & 3u;
+        store_tile(acc00, C, slot, lane, gr0, gc0, pc.split_k, part);
+        if (sg_cols16 == 2u) store_tile(acc01, C, slot, lane, gr0, gc1, pc.split_k, part);
+        if (sg_rows16 >= 2u && gr1 < pc.M) {
+          store_tile(acc10, C, slot, lane, gr1, gc0, pc.split_k, part);
+          if (sg_cols16 == 2u) store_tile(acc11, C, slot, lane, gr1, gc1, pc.split_k, part);
         }
-        if (gr3 < pc.M) {
-          store_tile(acc30, C, sg_id, lane, gr3, gc0, pc.split_k, part);
-          store_tile(acc31, C, sg_id, lane, gr3, gc1, pc.split_k, part);
-        }
-      }
-    }
-    barrier();
-    if (sg_id >= 4u && gr0 < pc.M) {
-      const uint slot = sg_id - 4u;
-      store_tile(acc00, C, slot, lane, gr0, gc0, pc.split_k, part);
-      if (sg_cols16 == 2u) store_tile(acc01, C, slot, lane, gr0, gc1, pc.split_k, part);
-      if (sg_rows16 >= 2u && gr1 < pc.M) {
-        store_tile(acc10, C, slot, lane, gr1, gc0, pc.split_k, part);
-        if (sg_cols16 == 2u) store_tile(acc11, C, slot, lane, gr1, gc1, pc.split_k, part);
-      }
-      if (sg_rows16 == 4u) {
-        if (gr2 < pc.M) {
-          store_tile(acc20, C, slot, lane, gr2, gc0, pc.split_k, part);
-          store_tile(acc21, C, slot, lane, gr2, gc1, pc.split_k, part);
-        }
-        if (gr3 < pc.M) {
-          store_tile(acc30, C, slot, lane, gr3, gc0, pc.split_k, part);
-          store_tile(acc31, C, slot, lane, gr3, gc1, pc.split_k, part);
+        if (sg_rows16 == 4u) {
+          if (gr2 < pc.M) {
+            store_tile(acc20, C, slot, lane, gr2, gc0, pc.split_k, part);
+            store_tile(acc21, C, slot, lane, gr2, gc1, pc.split_k, part);
+          }
+          if (gr3 < pc.M) {
+            store_tile(acc30, C, slot, lane, gr3, gc0, pc.split_k, part);
+            store_tile(acc31, C, slot, lane, gr3, gc1, pc.split_k, part);
+          }
         }
       }
+      barrier();
     }
   }
 }

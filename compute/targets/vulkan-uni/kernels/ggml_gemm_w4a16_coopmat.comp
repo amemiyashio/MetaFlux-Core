@@ -476,35 +476,23 @@ void main() {
     }
   } else {
     if (!has_bias) barrier();
-    if (sg_id < 4u && sg_active) {
-      store_tile(acc00, C, sg_id, lane, gr0, gc0 + 0u, eff_split_k, part, add_residual);
-      if (sg_cols16 == 2u) store_tile(acc01, C, sg_id, lane, gr0, gc0 + 16u, eff_split_k, part, add_residual);
-      if (sg_rows16 >= 2u) {
-        store_tile(acc10, C, sg_id, lane, gr1, gc0 + 0u, eff_split_k, part, add_residual);
-        if (sg_cols16 == 2u) store_tile(acc11, C, sg_id, lane, gr1, gc0 + 16u, eff_split_k, part, add_residual);
+    [[dont_unroll]] for (uint pass = 0u; pass < 2u; ++pass) {
+      if ((sg_id >> 2u) == pass && sg_active) {
+        const uint slot = sg_id & 3u;
+        store_tile(acc00, C, slot, lane, gr0, gc0 + 0u, eff_split_k, part, add_residual);
+        if (sg_cols16 == 2u) store_tile(acc01, C, slot, lane, gr0, gc0 + 16u, eff_split_k, part, add_residual);
+        if (sg_rows16 >= 2u) {
+          store_tile(acc10, C, slot, lane, gr1, gc0 + 0u, eff_split_k, part, add_residual);
+          if (sg_cols16 == 2u) store_tile(acc11, C, slot, lane, gr1, gc0 + 16u, eff_split_k, part, add_residual);
+        }
+        if (sg_rows16 == 4u) {
+          store_tile(acc20, C, slot, lane, gr2, gc0 + 0u, eff_split_k, part, add_residual);
+          store_tile(acc21, C, slot, lane, gr2, gc0 + 16u, eff_split_k, part, add_residual);
+          store_tile(acc30, C, slot, lane, gr3, gc0 + 0u, eff_split_k, part, add_residual);
+          store_tile(acc31, C, slot, lane, gr3, gc0 + 16u, eff_split_k, part, add_residual);
+        }
       }
-      if (sg_rows16 == 4u) {
-        store_tile(acc20, C, sg_id, lane, gr2, gc0 + 0u, eff_split_k, part, add_residual);
-        store_tile(acc21, C, sg_id, lane, gr2, gc0 + 16u, eff_split_k, part, add_residual);
-        store_tile(acc30, C, sg_id, lane, gr3, gc0 + 0u, eff_split_k, part, add_residual);
-        store_tile(acc31, C, sg_id, lane, gr3, gc0 + 16u, eff_split_k, part, add_residual);
-      }
-    }
-    barrier();
-    if (sg_id >= 4u && sg_active) {
-      const uint slot = sg_id - 4u;
-      store_tile(acc00, C, slot, lane, gr0, gc0 + 0u, eff_split_k, part, add_residual);
-      if (sg_cols16 == 2u) store_tile(acc01, C, slot, lane, gr0, gc0 + 16u, eff_split_k, part, add_residual);
-      if (sg_rows16 >= 2u) {
-        store_tile(acc10, C, slot, lane, gr1, gc0 + 0u, eff_split_k, part, add_residual);
-        if (sg_cols16 == 2u) store_tile(acc11, C, slot, lane, gr1, gc0 + 16u, eff_split_k, part, add_residual);
-      }
-      if (sg_rows16 == 4u) {
-        store_tile(acc20, C, slot, lane, gr2, gc0 + 0u, eff_split_k, part, add_residual);
-        store_tile(acc21, C, slot, lane, gr2, gc0 + 16u, eff_split_k, part, add_residual);
-        store_tile(acc30, C, slot, lane, gr3, gc0 + 0u, eff_split_k, part, add_residual);
-        store_tile(acc31, C, slot, lane, gr3, gc0 + 16u, eff_split_k, part, add_residual);
-      }
+      barrier();
     }
   }
 }

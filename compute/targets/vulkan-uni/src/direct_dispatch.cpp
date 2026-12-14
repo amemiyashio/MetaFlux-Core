@@ -47,6 +47,7 @@ enum ShaderId : std::uint32_t {
   SH_GEMM_W4A16_COOPMAT32_N64,
   SH_GEMM_W4A16_COOPMAT16_N128,
   SH_GEMM_W4A16_COOPMAT16_N64,
+  SH_GEMM_W4A16_COOPMAT128_QKV,
   SH_GEMM_W4A16_COOPMAT64_QKV,
   SH_GEMM_W4A16_COOPMAT32_QKV,
   SH_GEMM_W4A16_COOPMAT16_QKV,
@@ -179,12 +180,14 @@ constexpr std::array<ShaderSpec, SH_COUNT> kShaderSpecs = {{
     make_spec_shader("ggml_gemm_w4a16_coopmat_16x64", "ggml_gemm_w4a16_coopmat", 56U, 4U,
                      {{{0U, 16U}, {1U, 64U}, {2U, 2U}, {3U, 0U}}}),
     // Fused Multi-Projection Q+K+V W4A16 CoopMat (BN=128, split_k=1, direct bias fusion).
-    make_spec_shader("ggml_gemm_w4a16_coopmat64_qkv", "ggml_gemm_w4a16_coopmat_qkv", 128U, 2U,
-                     {{{0U, 64U}, {1U, 0U}, {}, {}}}),
-    make_spec_shader("ggml_gemm_w4a16_coopmat32_qkv", "ggml_gemm_w4a16_coopmat_qkv", 128U, 2U,
-                     {{{0U, 32U}, {1U, 0U}, {}, {}}}),
-    make_spec_shader("ggml_gemm_w4a16_coopmat16_qkv", "ggml_gemm_w4a16_coopmat_qkv", 128U, 2U,
-                     {{{0U, 16U}, {1U, 0U}, {}, {}}}),
+    make_spec_shader("ggml_gemm_w4a16_coopmat128_qkv", "ggml_gemm_w4a16_coopmat_qkv", 128U, 3U,
+                     {{{0U, 128U}, {1U, 0U}, {2U, 256U}, {}}}),
+    make_spec_shader("ggml_gemm_w4a16_coopmat64_qkv", "ggml_gemm_w4a16_coopmat_qkv", 128U, 3U,
+                     {{{0U, 64U}, {1U, 0U}, {2U, 128U}, {}}}),
+    make_spec_shader("ggml_gemm_w4a16_coopmat32_qkv", "ggml_gemm_w4a16_coopmat_qkv", 128U, 3U,
+                     {{{0U, 32U}, {1U, 0U}, {2U, 128U}, {}}}),
+    make_spec_shader("ggml_gemm_w4a16_coopmat16_qkv", "ggml_gemm_w4a16_coopmat_qkv", 128U, 3U,
+                     {{{0U, 16U}, {1U, 0U}, {2U, 128U}, {}}}),
     // Fused FFN SwiGLU CoopMat: single template specialized over BM in {16,32,64,128} x BN in {64,128}.
     make_spec_shader("ggml_ffn_w4a16_coopmat128x64_swiglu", "ggml_ffn_w4a16_coopmat_swiglu", 64U, 3U,
                      {{{0U, 128U}, {1U, 0U}, {2U, 64U}, {}}}),
@@ -3943,9 +3946,13 @@ bool dispatch_matmul_qkv(const mf_compute_matmul_qkv_request* req,
 
   const bool use16 = (m <= 16U) || (state().hw_desc.batch_invariant != 0U);
   const bool use32 = (!use16 && m <= 32U);
-  const ShaderId sh = use16 ? SH_GEMM_W4A16_COOPMAT16_QKV
-                            : (use32 ? SH_GEMM_W4A16_COOPMAT32_QKV : SH_GEMM_W4A16_COOPMAT64_QKV);
-  const std::uint32_t tile_m = use16 ? 16U : (use32 ? 32U : 64U);
+  const bool use128 =
+      (!use16 && !use32 && m >= 192U && div_ceil(m, 128U) * total_tiles >= state().cu_count * 3U);
+  const ShaderId sh =
+      use16 ? SH_GEMM_W4A16_COOPMAT16_QKV
+            : (use32 ? SH_GEMM_W4A16_COOPMAT32_QKV
+                     : (use128 ? SH_GEMM_W4A16_COOPMAT128_QKV : SH_GEMM_W4A16_COOPMAT64_QKV));
+  const std::uint32_t tile_m = use16 ? 16U : (use32 ? 32U : (use128 ? 128U : 64U));
 
   PcGemmW4CoopMatQkv pc{};
   pc.a_addr = tls.a_va;

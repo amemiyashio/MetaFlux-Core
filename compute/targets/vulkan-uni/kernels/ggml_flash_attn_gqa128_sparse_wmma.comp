@@ -90,8 +90,9 @@ const float kLog2E = 1.4426950408889634;
 const float kSkipScaleThreshLog2 = 6.0;
 
 uint unpack_q8_pair_f16(uint w, f16vec2 d2) {
-  const f16vec2 v = f16vec2(float16_t(bitfieldExtract(int(w), 0, 8)),
-                            float16_t(bitfieldExtract(int(w), 8, 8))) * d2;
+  const uint u = w ^ 0x8080u;
+  const uint p = (u & 0x00FFu) | ((u & 0xFF00u) << 8u) | 0x64006400u;
+  const f16vec2 v = (uint16BitsToFloat16(unpack16(p)) + f16vec2(-1152.0hf)) * d2;
   return pack32(float16BitsToUint16(v));
 }
 
