@@ -2799,15 +2799,15 @@ bool try_dispatch_gpu_sparse_attention_batch(
     const std::uint32_t base_wgs = req->n_head_kv * q_chunks * req->n_q;
     const std::uint32_t total_base_wgs = std::max<std::uint32_t>(1U, base_wgs * n_streams);
     // Keep num_splits >= 3 on n_q==1 decode so 12-CU grids land on exact modulo-12 multiples
-    // (96 WGs at -np 8, 192 WGs at -np 16, zero tail waves) while cutting combine/scratch 25%;
-    // use single-pass direct F32/F16 output whenever num_splits == 1.
+    // (96 WGs at -np 8, 192 WGs at -np 16, short 8-page tail waves vs 24-page tail at splits=1);
+    // use single-pass direct F32/F16 output only when num_splits == 1 and no Hadamard epilogue.
     const std::uint32_t wanted_splits =
         (req->n_q == 1U)
             ? std::max<std::uint32_t>(3U, std::min<std::uint32_t>(8U, div_ceil(96U, total_base_wgs)))
             : std::max<std::uint32_t>(
                   1U, std::min<std::uint32_t>(8U, div_ceil(48U, total_base_wgs)));
     num_splits = std::min<std::uint32_t>(wanted_splits, total_k);
-    if (breq->sinks == 0U && num_splits == 1U) {
+    if (breq->sinks == 0U && had_addr == 0U && num_splits == 1U) {
       direct_sparse_out = true;
     } else {
       const std::size_t one_scratch =
@@ -4100,9 +4100,9 @@ mf_backend_status_v1 dispatch_affine_gemm(mf_compute_context* ctx,
     affine_coop_cached = (!env || std::strcmp(env, "0") != 0) ? 1 : 0;
   }
   const bool bi_affine = (state().hw_desc.batch_invariant != 0U) && affine_coop_cached != 0;
-  // I6B (Q6_K, 6.56 bpw): CoopMat16 is ~20% slower than Zero-LDS Wave32 ROWS16 at M=16
-  // (empirical A/B: 753 ms vs 627 ms on lm_head); keep CoopMat at M>=17 for I6B.
-  const std::uint32_t coop_min_m = is_i6b ? 17U : 9U;
+  // I6B (Q6_K, 6.56 bpw): 128-col 1x-qh deferred-ALU CoopMat16 beats scalar Wave32 ROWS16 on
+  // huge-N lm_head at M>=16 (578.8 ms vs 621 ms, 74.1 GB/s), while small-N layers stay on ROWS16.
+  const std::uint32_t coop_min_m = is_i6b ? ((n >= 4096U) ? 16U : 17U) : 9U;
   const bool use_coop = affine_coop_cached != 0 && state().coopmat_fp16 &&
                         (m >= coop_min_m || bi_affine) && (n % 128U) == 0U && (is_u4 || is_i6b);
 

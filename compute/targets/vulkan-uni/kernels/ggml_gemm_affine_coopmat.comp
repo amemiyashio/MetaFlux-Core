@@ -31,14 +31,17 @@ layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Ve
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Uvec2Buf {
   uvec2 data[];
 };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer UintBuf {
+  uint data[];
+};
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Vec2Buf {
   vec2 data[];
 };
-layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer I8Vec2Buf {
-  i8vec2 data[];
+layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer I8Buf {
+  int8_t data[];
 };
-layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F16Vec2Buf {
-  f16vec2 data[];
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer F16Buf {
+  float16_t data[];
 };
 layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32WriteBuf {
   float data[];
@@ -184,10 +187,11 @@ void main() {
 
   Vec4Buf A4 = Vec4Buf(pc.a_addr);
   Uvec2Buf Q2 = Uvec2Buf(pc.q_addr);
+  UintBuf Q1 = UintBuf(pc.q_addr);
   Vec2Buf Sc2 = Vec2Buf(pc.scales_addr);
   Vec2Buf Off2 = Vec2Buf(pc.offsets_addr);
-  I8Vec2Buf SubS2 = I8Vec2Buf(pc.scales_addr);
-  F16Vec2Buf SupD2 = F16Vec2Buf(pc.offsets_addr);
+  I8Buf SubS1 = I8Buf(pc.scales_addr);
+  F16Buf SupD1 = F16Buf(pc.offsets_addr);
   F32WriteBuf C = F32WriteBuf(pc.out_addr);
   const bool has_off = (SPEC_QUANT_MODE == 1u) && (pc.offsets_addr != 0ul);
 
@@ -201,19 +205,22 @@ void main() {
 
   const uint b_pair_local = tid & 63u;
   const uint b_kword = tid >> 6u;
-  const uint g_half = (tid >> 6u) & 1u;
-  const uint is_hi = tid >> 7u;
   const uint b_col2 = (tile_col >> 1u) + b_pair_local;
   const bool b_valid = (b_col2 < n2);
-  const uint w2_shift = is_hi * 16u;
-  const uint chunk = (g_half << 1u) | is_hi;
+
+  // I6B (Q6_K): 128 cols x 2 g_half = 256 threads, loading pwhi exactly ONCE (100% coalesced 128 B
+  // cache lines, -50% qh global traffic, zero is_hi divergence).
+  const uint i6_col_local = tid & 127u;
+  const uint i6_g_half = tid >> 7u;
+  const uint i6_col = tile_col + i6_col_local;
+  const bool i6_valid = (i6_col < pc.N);
 
   const uint sa_off0 = a_r * SA_STRIDE + (a_c << 1u);
   const uint sa_off1 = sa_off0 + 1u;
-  const uint sb_c0 = (b_pair_local << 1u) * SB_STRIDE +
-                     (((SPEC_QUANT_MODE == 1u) ? b_kword : chunk) << 1u);
+  const uint sb_c0 = (b_pair_local << 1u) * SB_STRIDE + (b_kword << 1u);
   const uint sb_c1 = sb_c0 + SB_STRIDE;
-  const uint sc_off_i6b = g_half * 128u + (b_pair_local << 1u);
+  const uint sb_i6 = i6_col_local * SB_STRIDE + (i6_g_half << 2u);
+  const uint sc_off_i6b = i6_g_half * 128u + i6_col_local;
 
   coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc00 =
       coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
@@ -226,17 +233,14 @@ void main() {
 
   uvec2 pah0 = uvec2(0u), pah1 = uvec2(0u), pal0 = uvec2(0u), pal1 = uvec2(0u);
   float ps8 = 0.0;
-  uvec2 pw = uvec2(0u), pwhi = uvec2(0u);
+  uvec2 pw = uvec2(0u);
+  uint pw_i6_0 = 0u, pw_i6_1 = 0u, pw_i6_hi = 0u;
   vec2 psc = vec2(0.0), poff = vec2(0.0);
+  int8_t psub_i6 = int8_t(0);
   uint cached_sg = 0xFFFFFFFFu;
-  vec2 cached_sup = vec2(0.0);
+  float16_t cached_sup_h = float16_t(0.0hf);
 
-  if (a_valid) {
-    load_a8_split_u2(A4, ga_row, t_begin * 8u + a_c * 2u, k_v4, pah0, pah1, pal0, pal1, ps8);
-  }
   if (SPEC_QUANT_MODE == 1u) {
-    ps8 += subgroupShuffleXor(ps8, 1u);
-    ps8 += subgroupShuffleXor(ps8, 2u);
     if (b_valid) {
       if (b_kword == 0u) {
         psc = Sc2.data[t_begin * n2 + b_col2];
@@ -245,17 +249,24 @@ void main() {
       pw = Q2.data[(t_begin * 4u + b_kword) * n2 + b_col2];
     }
   } else {
-    if (b_valid) {
-      const uint g16 = t_begin * 2u + g_half;
-      if (is_hi == 0u) {
-        const uint sg = g16 >> 4u;
-        cached_sup = vec2(SupD2.data[sg * n2 + b_col2]);
-        cached_sg = sg;
-        psc = vec2(SubS2.data[g16 * n2 + b_col2]) * cached_sup;
-      }
-      pw = Q2.data[(g16 * 3u + is_hi) * n2 + b_col2];
-      pwhi = Q2.data[(g16 * 3u + 2u) * n2 + b_col2];
+    if (i6_valid) {
+      const uint g16 = t_begin * 2u + i6_g_half;
+      const uint sg = g16 >> 4u;
+      cached_sup_h = SupD1.data[sg * pc.N + i6_col];
+      cached_sg = sg;
+      psub_i6 = SubS1.data[g16 * pc.N + i6_col];
+      const uint qb = g16 * 3u * pc.N + i6_col;
+      pw_i6_0 = Q1.data[qb];
+      pw_i6_1 = Q1.data[qb + pc.N];
+      pw_i6_hi = Q1.data[qb + 2u * pc.N];
     }
+  }
+  if (a_valid) {
+    load_a8_split_u2(A4, ga_row, t_begin * 8u + a_c * 2u, k_v4, pah0, pah1, pal0, pal1, ps8);
+  }
+  if (SPEC_QUANT_MODE == 1u) {
+    ps8 += subgroupShuffleXor(ps8, 1u);
+    ps8 += subgroupShuffleXor(ps8, 2u);
   }
 
   for (uint t = t_begin; t < t_end; ++t) {
@@ -280,21 +291,17 @@ void main() {
         smemB[sb_c1 + 0u] = uvec2(0u); smemB[sb_c1 + 1u] = uvec2(0u);
       }
     } else {
-      if (b_valid) {
-        if (is_hi == 0u) {
-          smemSc[sc_off_i6b + 0u] = psc.x;
-          smemSc[sc_off_i6b + 1u] = psc.y;
-        }
+      if (i6_valid) {
+        smemSc[sc_off_i6b] = float(psub_i6) * float(cached_sup_h);
         uvec2 lo, hi;
-        unpack_i6_8_exact_u2(pw.x, pwhi.x >> w2_shift, lo, hi); smemB[sb_c0 + 0u] = lo; smemB[sb_c0 + 1u] = hi;
-        unpack_i6_8_exact_u2(pw.y, pwhi.y >> w2_shift, lo, hi); smemB[sb_c1 + 0u] = lo; smemB[sb_c1 + 1u] = hi;
+        unpack_i6_8_exact_u2(pw_i6_0, pw_i6_hi & 0xFFFFu, lo, hi);
+        smemB[sb_i6 + 0u] = lo; smemB[sb_i6 + 1u] = hi;
+        unpack_i6_8_exact_u2(pw_i6_1, pw_i6_hi >> 16u, lo, hi);
+        smemB[sb_i6 + 2u] = lo; smemB[sb_i6 + 3u] = hi;
       } else {
-        if (is_hi == 0u) {
-          smemSc[sc_off_i6b + 0u] = 0.0;
-          smemSc[sc_off_i6b + 1u] = 0.0;
-        }
-        smemB[sb_c0 + 0u] = uvec2(0u); smemB[sb_c0 + 1u] = uvec2(0u);
-        smemB[sb_c1 + 0u] = uvec2(0u); smemB[sb_c1 + 1u] = uvec2(0u);
+        smemSc[sc_off_i6b] = 0.0;
+        smemB[sb_i6 + 0u] = uvec2(0u); smemB[sb_i6 + 1u] = uvec2(0u);
+        smemB[sb_i6 + 2u] = uvec2(0u); smemB[sb_i6 + 3u] = uvec2(0u);
       }
     }
     barrier();
@@ -302,13 +309,9 @@ void main() {
     const bool has_next = (t + 1u < t_end);
     if (has_next) {
       const uint nt = t + 1u;
-      ps8 = 0.0;
-      if (a_valid) {
-        load_a8_split_u2(A4, ga_row, nt * 8u + a_c * 2u, k_v4, pah0, pah1, pal0, pal1, ps8);
-      }
+      // Issue raw Q/scale global loads FIRST (zero dependent ALU) before A Hi/Lo split so all
+      // B+A DRAM latencies overlap cleanly with the subsequent WMMA math!
       if (SPEC_QUANT_MODE == 1u) {
-        ps8 += subgroupShuffleXor(ps8, 1u);
-        ps8 += subgroupShuffleXor(ps8, 2u);
         if (b_valid) {
           if (b_kword == 0u) {
             psc = Sc2.data[nt * n2 + b_col2];
@@ -317,113 +320,115 @@ void main() {
           pw = Q2.data[(nt * 4u + b_kword) * n2 + b_col2];
         }
       } else {
-        if (b_valid) {
-          const uint ng16 = nt * 2u + g_half;
-          if (is_hi == 0u) {
-            const uint nsg = ng16 >> 4u;
-            if (nsg != cached_sg) {
-              cached_sup = vec2(SupD2.data[nsg * n2 + b_col2]);
-              cached_sg = nsg;
-            }
-            psc = vec2(SubS2.data[ng16 * n2 + b_col2]) * cached_sup;
+        if (i6_valid) {
+          const uint ng16 = nt * 2u + i6_g_half;
+          const uint nsg = ng16 >> 4u;
+          if (nsg != cached_sg) {
+            cached_sup_h = SupD1.data[nsg * pc.N + i6_col];
+            cached_sg = nsg;
           }
-          pw = Q2.data[(ng16 * 3u + is_hi) * n2 + b_col2];
-          pwhi = Q2.data[(ng16 * 3u + 2u) * n2 + b_col2];
+          psub_i6 = SubS1.data[ng16 * pc.N + i6_col];
+          const uint nqb = ng16 * 3u * pc.N + i6_col;
+          pw_i6_0 = Q1.data[nqb];
+          pw_i6_1 = Q1.data[nqb + pc.N];
+          pw_i6_hi = Q1.data[nqb + 2u * pc.N];
         }
+      }
+      ps8 = 0.0;
+      if (a_valid) {
+        load_a8_split_u2(A4, ga_row, nt * 8u + a_c * 2u, k_v4, pah0, pah1, pal0, pal1, ps8);
+      }
+      if (SPEC_QUANT_MODE == 1u) {
+        ps8 += subgroupShuffleXor(ps8, 1u);
+        ps8 += subgroupShuffleXor(ps8, 2u);
       }
     }
 
     if (tile_row + sg_row < pc.M) {
       const bool has_r1 = (sg_rows16 == 2u) && (tile_row + sg_row + 16u < pc.M);
       if (SPEC_QUANT_MODE == 1u) {
-        // U4 group=32: accumulate both ks=0,1 then apply scale/offset once per group=32.
-        {
-          coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> g0 =
-              coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
-          coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> g1 =
-              coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
-          [[dont_unroll]] for (uint ks = 0u; ks < 2u; ++ks) {
-            const uint kv = ks * 4u;
-            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ah0, al0;
-            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b0;
-            coopMatLoad(ah0, smemAHi, (sg_row + 0u) * SA_STRIDE + kv, SA_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-            coopMatLoad(al0, smemALo, (sg_row + 0u) * SA_STRIDE + kv, SA_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-            coopMatLoad(b0, smemB, (sg_col + 0u) * SB_STRIDE + kv, SB_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
-            g0 = coopMatMulAdd(ah0, b0, g0);
-            g0 = coopMatMulAdd(al0, b0, g0);
+        // U4 group=32: fuse col0 & col1 in one ks loop so smemAHi/smemALo are read ONCE per ks.
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> g00 =
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> g01 =
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> g10 =
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> g11 =
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+        [[dont_unroll]] for (uint ks = 0u; ks < 2u; ++ks) {
+          const uint kv = ks * 4u;
+          coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ah0, al0;
+          coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b0;
+          coopMatLoad(ah0, smemAHi, (sg_row + 0u) * SA_STRIDE + kv, SA_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+          coopMatLoad(al0, smemALo, (sg_row + 0u) * SA_STRIDE + kv, SA_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+          coopMatLoad(b0, smemB, (sg_col + 0u) * SB_STRIDE + kv, SB_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+          g00 = coopMatMulAdd(ah0, b0, g00);
+          g00 = coopMatMulAdd(al0, b0, g00);
+          if (sg_cols16 == 2u) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b1;
+            coopMatLoad(b1, smemB, (sg_col + 16u) * SB_STRIDE + kv, SB_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+            g01 = coopMatMulAdd(ah0, b1, g01);
+            g01 = coopMatMulAdd(al0, b1, g01);
             if (has_r1) {
               coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ah1, al1;
               coopMatLoad(ah1, smemAHi, (sg_row + 16u) * SA_STRIDE + kv, SA_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
               coopMatLoad(al1, smemALo, (sg_row + 16u) * SA_STRIDE + kv, SA_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-              g1 = coopMatMulAdd(ah1, b0, g1);
-              g1 = coopMatMulAdd(al1, b0, g1);
+              g10 = coopMatMulAdd(ah1, b0, g10);
+              g10 = coopMatMulAdd(al1, b0, g10);
+              g11 = coopMatMulAdd(ah1, b1, g11);
+              g11 = coopMatMulAdd(al1, b1, g11);
             }
+          } else if (has_r1) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ah1, al1;
+            coopMatLoad(ah1, smemAHi, (sg_row + 16u) * SA_STRIDE + kv, SA_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(al1, smemALo, (sg_row + 16u) * SA_STRIDE + kv, SA_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+            g10 = coopMatMulAdd(ah1, b0, g10);
+            g10 = coopMatMulAdd(al1, b0, g10);
           }
-          coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> sc0;
-          coopMatLoad(sc0, smemSc, sg_col + 0u, 0u, gl_CooperativeMatrixLayoutRowMajor);
-          if (has_off) {
-            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> off0, as0;
-            coopMatLoad(off0, smemOff, sg_col + 0u, 0u, gl_CooperativeMatrixLayoutRowMajor);
-            coopMatLoad(as0, smemASum, sg_row + 0u, 0u, gl_CooperativeMatrixLayoutColumnMajor);
-            for (int i = 0; i < acc00.length(); ++i) {
-              acc00[i] = fma(g0[i], sc0[i], fma(as0[i], off0[i], acc00[i]));
+        }
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> sc0;
+        coopMatLoad(sc0, smemSc, sg_col + 0u, 0u, gl_CooperativeMatrixLayoutRowMajor);
+        if (has_off) {
+          coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> off0, as0;
+          coopMatLoad(off0, smemOff, sg_col + 0u, 0u, gl_CooperativeMatrixLayoutRowMajor);
+          coopMatLoad(as0, smemASum, sg_row + 0u, 0u, gl_CooperativeMatrixLayoutColumnMajor);
+          for (int i = 0; i < acc00.length(); ++i) {
+            acc00[i] = fma(g00[i], sc0[i], fma(as0[i], off0[i], acc00[i]));
+          }
+          if (sg_cols16 == 2u) {
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> sc1, off1;
+            coopMatLoad(sc1, smemSc, sg_col + 16u, 0u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(off1, smemOff, sg_col + 16u, 0u, gl_CooperativeMatrixLayoutRowMajor);
+            for (int i = 0; i < acc01.length(); ++i) {
+              acc01[i] = fma(g01[i], sc1[i], fma(as0[i], off1[i], acc01[i]));
             }
             if (has_r1) {
               coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> as1;
               coopMatLoad(as1, smemASum, sg_row + 16u, 0u, gl_CooperativeMatrixLayoutColumnMajor);
               for (int i = 0; i < acc10.length(); ++i) {
-                acc10[i] = fma(g1[i], sc0[i], fma(as1[i], off0[i], acc10[i]));
+                acc10[i] = fma(g10[i], sc0[i], fma(as1[i], off0[i], acc10[i]));
+                acc11[i] = fma(g11[i], sc1[i], fma(as1[i], off1[i], acc11[i]));
               }
             }
-          } else {
-            for (int i = 0; i < acc00.length(); ++i) acc00[i] = fma(g0[i], sc0[i], acc00[i]);
-            if (has_r1) {
-              for (int i = 0; i < acc10.length(); ++i) acc10[i] = fma(g1[i], sc0[i], acc10[i]);
+          } else if (has_r1) {
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> as1;
+            coopMatLoad(as1, smemASum, sg_row + 16u, 0u, gl_CooperativeMatrixLayoutColumnMajor);
+            for (int i = 0; i < acc10.length(); ++i) {
+              acc10[i] = fma(g10[i], sc0[i], fma(as1[i], off0[i], acc10[i]));
             }
           }
-        }
-        if (sg_cols16 == 2u) {
-          coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> g0 =
-              coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
-          coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> g1 =
-              coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
-          [[dont_unroll]] for (uint ks = 0u; ks < 2u; ++ks) {
-            const uint kv = ks * 4u;
-            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ah0, al0;
-            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b1;
-            coopMatLoad(ah0, smemAHi, (sg_row + 0u) * SA_STRIDE + kv, SA_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-            coopMatLoad(al0, smemALo, (sg_row + 0u) * SA_STRIDE + kv, SA_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-            coopMatLoad(b1, smemB, (sg_col + 16u) * SB_STRIDE + kv, SB_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
-            g0 = coopMatMulAdd(ah0, b1, g0);
-            g0 = coopMatMulAdd(al0, b1, g0);
-            if (has_r1) {
-              coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ah1, al1;
-              coopMatLoad(ah1, smemAHi, (sg_row + 16u) * SA_STRIDE + kv, SA_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-              coopMatLoad(al1, smemALo, (sg_row + 16u) * SA_STRIDE + kv, SA_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-              g1 = coopMatMulAdd(ah1, b1, g1);
-              g1 = coopMatMulAdd(al1, b1, g1);
-            }
+        } else {
+          for (int i = 0; i < acc00.length(); ++i) acc00[i] = fma(g00[i], sc0[i], acc00[i]);
+          if (has_r1) {
+            for (int i = 0; i < acc10.length(); ++i) acc10[i] = fma(g10[i], sc0[i], acc10[i]);
           }
-          coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> sc1;
-          coopMatLoad(sc1, smemSc, sg_col + 16u, 0u, gl_CooperativeMatrixLayoutRowMajor);
-          if (has_off) {
-            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> off1, as0;
-            coopMatLoad(off1, smemOff, sg_col + 16u, 0u, gl_CooperativeMatrixLayoutRowMajor);
-            coopMatLoad(as0, smemASum, sg_row + 0u, 0u, gl_CooperativeMatrixLayoutColumnMajor);
-            for (int i = 0; i < acc01.length(); ++i) {
-              acc01[i] = fma(g0[i], sc1[i], fma(as0[i], off1[i], acc01[i]));
-            }
+          if (sg_cols16 == 2u) {
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> sc1;
+            coopMatLoad(sc1, smemSc, sg_col + 16u, 0u, gl_CooperativeMatrixLayoutRowMajor);
+            for (int i = 0; i < acc01.length(); ++i) acc01[i] = fma(g01[i], sc1[i], acc01[i]);
             if (has_r1) {
-              coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> as1;
-              coopMatLoad(as1, smemASum, sg_row + 16u, 0u, gl_CooperativeMatrixLayoutColumnMajor);
-              for (int i = 0; i < acc11.length(); ++i) {
-                acc11[i] = fma(g1[i], sc1[i], fma(as1[i], off1[i], acc11[i]));
-              }
-            }
-          } else {
-            for (int i = 0; i < acc01.length(); ++i) acc01[i] = fma(g0[i], sc1[i], acc01[i]);
-            if (has_r1) {
-              for (int i = 0; i < acc11.length(); ++i) acc11[i] = fma(g1[i], sc1[i], acc11[i]);
+              for (int i = 0; i < acc11.length(); ++i) acc11[i] = fma(g11[i], sc1[i], acc11[i]);
             }
           }
         }

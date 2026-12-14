@@ -96,8 +96,9 @@ shared uint smemTileAny[4u];               //     16 B (fast sparse-tile skip!)
 const float kLog2E = 1.4426950408889634;
 
 uint unpack_q8_pair_f16(uint w, f16vec2 d2) {
-  const f16vec2 v = f16vec2(float16_t(bitfieldExtract(int(w), 0, 8)),
-                            float16_t(bitfieldExtract(int(w), 8, 8))) * d2;
+  const uint u = w ^ 0x8080u;
+  const uint p = (u & 0x00FFu) | ((u & 0xFF00u) << 8u) | 0x64006400u;
+  const f16vec2 v = (uint16BitsToFloat16(unpack16(p)) + f16vec2(-1152.0hf)) * d2;
   return pack32(float16BitsToUint16(v));
 }
 
@@ -112,14 +113,22 @@ void load_kv_quant_block32(uint64_t row_addr, uint blk, bool is_q4, uint smem_ro
     const uint64_t b = row_addr + uint64_t(blk) * 34ul;
     const f16vec2 d2 = f16vec2(uint16BitsToFloat16(U16In(b).data[0]));
     U16Vec4In Q4 = U16Vec4In(b + 2ul);
-    for (uint g = 0u; g < 4u; ++g) {
-      const u16vec4 qv = Q4.data[g];
-      smemKV[dst_base + g] = uvec4(
-          unpack_q8_pair_f16(uint(qv.x), d2),
-          unpack_q8_pair_f16(uint(qv.y), d2),
-          unpack_q8_pair_f16(uint(qv.z), d2),
-          unpack_q8_pair_f16(uint(qv.w), d2));
-    }
+    const u16vec4 qv0 = Q4.data[0];
+    const u16vec4 qv1 = Q4.data[1];
+    const u16vec4 qv2 = Q4.data[2];
+    const u16vec4 qv3 = Q4.data[3];
+    smemKV[dst_base + 0u] = uvec4(
+        unpack_q8_pair_f16(uint(qv0.x), d2), unpack_q8_pair_f16(uint(qv0.y), d2),
+        unpack_q8_pair_f16(uint(qv0.z), d2), unpack_q8_pair_f16(uint(qv0.w), d2));
+    smemKV[dst_base + 1u] = uvec4(
+        unpack_q8_pair_f16(uint(qv1.x), d2), unpack_q8_pair_f16(uint(qv1.y), d2),
+        unpack_q8_pair_f16(uint(qv1.z), d2), unpack_q8_pair_f16(uint(qv1.w), d2));
+    smemKV[dst_base + 2u] = uvec4(
+        unpack_q8_pair_f16(uint(qv2.x), d2), unpack_q8_pair_f16(uint(qv2.y), d2),
+        unpack_q8_pair_f16(uint(qv2.z), d2), unpack_q8_pair_f16(uint(qv2.w), d2));
+    smemKV[dst_base + 3u] = uvec4(
+        unpack_q8_pair_f16(uint(qv3.x), d2), unpack_q8_pair_f16(uint(qv3.y), d2),
+        unpack_q8_pair_f16(uint(qv3.z), d2), unpack_q8_pair_f16(uint(qv3.w), d2));
   } else {
     const uint64_t b = row_addr + uint64_t(blk) * 18ul;
     const f16vec2 d2 = f16vec2(uint16BitsToFloat16(U16In(b).data[0]));
