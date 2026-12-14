@@ -773,6 +773,11 @@ vk_dispatch_retry:
     uint32_t deferred_qkv_count = 0U;
     const struct ggml_tensor * deferred_qkv_redirect_rope = NULL;
     uint64_t deferred_qkv_redirect_va = 0ULL;
+    bool deferred_qkv_redirect_f16 = false;
+    const struct ggml_tensor * deferred_q_src_f16_rope = NULL;
+    const struct ggml_tensor * deferred_v_src_f16_mm = NULL;
+    const struct ggml_tensor * deferred_q_f16_attn = NULL;
+    uint64_t deferred_q_f16_va = 0ULL;
     const void * conc_dst[2] = {NULL, NULL};
     size_t conc_dst_bytes[2] = {0, 0};
     const void * conc_src[2] = {NULL, NULL};
@@ -1044,6 +1049,12 @@ vk_dispatch_retry:
             }
             case GGML_OP_FLASH_ATTN_EXT: {
                 metaflux_kvtier_observe_attention(node);
+                const uint64_t q_f16_ov =
+                    (deferred_q_f16_attn == node) ? deferred_q_f16_va : 0ULL;
+                if (deferred_q_f16_attn == node) {
+                    deferred_q_f16_attn = NULL;
+                    deferred_q_f16_va = 0ULL;
+                }
 #ifdef METAFLUX_GGML_BACKEND_VULKAN
                 if (f16_cast_enabled && fuse_attn_f16_cached != 0 &&
                     !metaflux_kvtier_paged_exec_enabled()) {
@@ -1058,7 +1069,7 @@ vk_dispatch_retry:
                         const uint32_t k_cols = (uint32_t)had_view->ne[0];
                         if (mf_tensor_address(had_view, &src_va) &&
                             mf_compute_reserve_activation_f16(m_rows, k_cols, &f16_va) &&
-                            mf_ops_dispatch_attn_had_f16(node, attn_had, f16_va)) {
+                            mf_ops_dispatch_attn_had_f16(node, attn_had, f16_va, q_f16_ov)) {
                             retire_written_input(&positions, (uintptr_t)node->data, ggml_nbytes(node));
                             activation.tensor = NULL;
                             const uint64_t v = input_version(&activation, had_view);
@@ -1078,8 +1089,8 @@ vk_dispatch_retry:
                     const uint32_t k_cols = (uint32_t)attn_view->ne[0];
                     if (mf_tensor_address(attn_view, &src_va) &&
                         mf_compute_reserve_activation_f16(m_rows, k_cols, &f16_va) &&
-                        (metaflux_kvtier_try_sparse_attention(node, f16_va) ||
-                         mf_ops_dispatch_attn_f16(node, f16_va))) {
+                        ((q_f16_ov == 0ULL && metaflux_kvtier_try_sparse_attention(node, f16_va)) ||
+                         mf_ops_dispatch_attn_f16(node, f16_va, q_f16_ov))) {
                         retire_written_input(&positions, (uintptr_t)node->data, ggml_nbytes(node));
                         activation.tensor = NULL;
                         const uint64_t v = input_version(&activation, attn_view);
@@ -1104,26 +1115,83 @@ vk_dispatch_retry:
                     const uint64_t rv = rope_enabled ? input_version(&positions, node->src[1]) : 0;
                     const uint64_t src_ov =
                         (deferred_qkv_redirect_rope == node) ? deferred_qkv_redirect_va : 0ULL;
+                    const bool rg_src_f16 =
+                        ((deferred_qkv_redirect_rope == node) && deferred_qkv_redirect_f16) ||
+                        (deferred_q_src_f16_rope == node);
+                    uint64_t dst_f16_ov = 0ULL;
+                    struct ggml_tensor * q_f16_attn = NULL;
+                    void * q_f16_host_ptr = NULL;
+                    size_t q_f16_host_bytes = 0U;
+                    if (rg_kv == NULL && rg_mm != NULL && deferred_q_f16_attn == NULL &&
+                        f16_cast_enabled && fuse_attn_f16_cached != 0 &&
+                        !metaflux_kvtier_paged_exec_enabled()) {
+                        q_f16_attn = metaflux_find_sole_prefill_attn_for_q(
+                            cgraph, rg_end_idx, n_nodes, last_exec, &uses, f16_cast_allow_m1, rg_mm);
+                        if (q_f16_attn != NULL) {
+                            static void * g_q_f16_host = NULL;
+                            static uint64_t g_q_f16_va = 0ULL;
+                            static size_t g_q_f16_cap = 0U;
+                            static uint64_t g_q_f16_gen = 0ULL;
+                            const uint64_t cur_gen = mf_kfd_bridge_generation();
+                            const size_t need = (size_t)rg_mm->ne[1] * 128U * sizeof(uint16_t);
+                            const size_t want = need > (16ULL << 20) ? need : (16ULL << 20);
+                            if (g_q_f16_gen != cur_gen) {
+                                g_q_f16_host = NULL;
+                                g_q_f16_va = 0ULL;
+                                g_q_f16_cap = 0U;
+                                g_q_f16_gen = cur_gen;
+                            }
+                            if (g_q_f16_cap < need) {
+                                if (g_q_f16_host != NULL) {
+                                    (void)mf_vk_direct_free(g_q_f16_host, g_q_f16_cap);
+                                    g_q_f16_host = NULL;
+                                    g_q_f16_va = 0ULL;
+                                    g_q_f16_cap = 0U;
+                                }
+                                if (mf_vk_direct_alloc_host_cached(want, &g_q_f16_host, &g_q_f16_va) == 0 &&
+                                    (g_q_f16_va & 15ULL) == 0ULL) {
+                                    g_q_f16_cap = want;
+                                } else {
+                                    q_f16_attn = NULL;
+                                }
+                            }
+                            if (q_f16_attn != NULL) {
+                                dst_f16_ov = g_q_f16_va;
+                                q_f16_host_ptr = g_q_f16_host;
+                                q_f16_host_bytes = need;
+                            }
+                        }
+                    }
                     struct ggml_tensor * rg_written = rg_kv ? rg_kv : rg_mm;
+                    const void * rg_dst_ptr = (dst_f16_ov != 0ULL) ? q_f16_host_ptr : rg_written->data;
+                    const size_t rg_dst_bytes = (dst_f16_ov != 0ULL) ? q_f16_host_bytes : ggml_nbytes(rg_written);
                     const void * rg_src_ptr = (src_ov != 0ULL) ? NULL : node->src[0]->data;
                     const size_t rg_src_bytes = (src_ov != 0ULL) ? 0 : ggml_nbytes(node->src[0]);
-                    const size_t rg_dst_bytes = ggml_nbytes(rg_written);
-                    bool rg_nb = (conc_count > 0U && rg_end_idx < last_exec && rg_written->data != NULL);
+                    bool rg_nb = (conc_count > 0U && rg_end_idx < last_exec && rg_dst_ptr != NULL);
                     for (uint32_t ci = 0U; ci < conc_count && rg_nb; ++ci) {
-                        if (!metaflux_ranges_disjoint(rg_written->data, rg_dst_bytes, conc_dst[ci], conc_dst_bytes[ci]) ||
-                            (conc_src[ci] && !metaflux_ranges_disjoint(rg_written->data, rg_dst_bytes, conc_src[ci], conc_src_bytes[ci])) ||
+                        if (!metaflux_ranges_disjoint(rg_dst_ptr, rg_dst_bytes, conc_dst[ci], conc_dst_bytes[ci]) ||
+                            (conc_src[ci] && !metaflux_ranges_disjoint(rg_dst_ptr, rg_dst_bytes, conc_src[ci], conc_src_bytes[ci])) ||
                             (rg_src_ptr && !metaflux_ranges_disjoint(rg_src_ptr, rg_src_bytes, conc_dst[ci], conc_dst_bytes[ci]))) {
                             rg_nb = false;
                         }
                     }
-                    if (mf_ops_dispatch_rope_small_f32_matmul(node, rg_mm, rg_kv, src_ov, rv, rg_nb)) {
+                    if (mf_ops_dispatch_rope_small_f32_matmul(node, rg_mm, rg_kv, src_ov, rg_src_f16,
+                                                              dst_f16_ov, rv, rg_nb)) {
                         if (deferred_qkv_redirect_rope == node) {
                             deferred_qkv_redirect_rope = NULL;
                             deferred_qkv_redirect_va = 0ULL;
+                            deferred_qkv_redirect_f16 = false;
+                        }
+                        if (deferred_q_src_f16_rope == node) {
+                            deferred_q_src_f16_rope = NULL;
+                        }
+                        if (dst_f16_ov != 0ULL && q_f16_attn != NULL) {
+                            deferred_q_f16_attn = q_f16_attn;
+                            deferred_q_f16_va = dst_f16_ov;
                         }
                         if (!rg_nb) conc_count = 0U;
-                        if (conc_count < 2U && rg_written->data != NULL) {
-                            conc_dst[conc_count] = rg_written->data;
+                        if (conc_count < 2U && rg_dst_ptr != NULL) {
+                            conc_dst[conc_count] = rg_dst_ptr;
                             conc_dst_bytes[conc_count] = rg_dst_bytes;
                             conc_src[conc_count] = rg_src_ptr;
                             conc_src_bytes[conc_count] = rg_src_bytes;
@@ -1297,19 +1365,57 @@ vk_dispatch_retry:
                     }
                 }
 #ifdef METAFLUX_GGML_BACKEND_VULKAN
-                if (weights_w4 && deferred_qkv_count == 0U && deferred_qkv_redirect_rope == NULL) {
+                if (weights_w4 && deferred_qkv_count == 0U && deferred_qkv_redirect_rope == NULL &&
+                    deferred_q_src_f16_rope == NULL) {
                     mf_qkv_fusion_t qkv;
                     if (metaflux_can_fuse_qkv(cgraph, i, n_nodes, last_exec, &uses,
                                               fuse_mm_bias_cached != 0, &qkv)) {
                         uint64_t dst_ov[3] = {0ULL, 0ULL, 0ULL};
+                        uint32_t qkv_f16_mask = 0U;
+                        const struct ggml_tensor * q_f16_rope = NULL;
+                        const struct ggml_tensor * v_f16_mm = NULL;
+                        bool redir_f16 = false;
                         bool scratch_ok = true;
+                        const int64_t qkv_m = qkv.mm[0]->src[1]->ne[1];
+                        if (qkv_m >= 65 && f16_cast_enabled && fuse_attn_f16_cached != 0 &&
+                            !metaflux_kvtier_paged_exec_enabled()) {
+                            /* Check if proj 0 (Q_proj) feeds Q_rope -> Q_had -> sole prefill FA2 (FP16 Q handoff!). */
+                            struct ggml_tensor * qrope = metaflux_find_sole_prefill_q_rope_for_qkv(
+                                cgraph, qkv.end_idx[0], qkv.dst[0], n_nodes, last_exec, &uses,
+                                f16_cast_allow_m1);
+                            if (qrope != NULL) {
+                                qkv_f16_mask |= 1U;
+                                q_f16_rope = qrope;
+                            }
+                        }
+                        if (qkv_m >= 65 && f16_cast_enabled && deferred_kv_skip == NULL &&
+                            !metaflux_kvtier_paged_exec_enabled()) {
+                            /* Check if V_proj feeds V_had+SET_ROWS WMMA directly (FP16 V handoff!). */
+                            for (uint32_t p = 1U; p < qkv.count; ++p) {
+                                if ((int)p == qkv.redirect_proj) continue;
+                                struct ggml_tensor * vmm = metaflux_find_sole_prefill_v_mm_for_qkv(
+                                    cgraph, qkv.end_idx[p], qkv.dst[p], n_nodes, last_exec, &uses);
+                                if (vmm != NULL) {
+                                    qkv_f16_mask |= (1U << p);
+                                    v_f16_mm = vmm;
+                                    break;
+                                }
+                            }
+                        }
                         if (qkv.redirect_proj >= 0 && qkv.redirect_proj < 3) {
+                            if (qkv_m >= 65 && f16_cast_enabled && !metaflux_kvtier_paged_exec_enabled() &&
+                                qkv.redirect_rope != NULL && qkv.redirect_rope->ne[0] == 128 &&
+                                qkv.redirect_rope->ne[1] * qkv.redirect_rope->ne[2] >= 256) {
+                                qkv_f16_mask |= (1U << (uint32_t)qkv.redirect_proj);
+                                redir_f16 = true;
+                            }
                             static void * g_qkv_s_host = NULL;
                             static uint64_t g_qkv_s_va = 0ULL;
                             static size_t g_qkv_s_cap = 0U;
                             static uint64_t g_qkv_s_gen = 0ULL;
                             const uint64_t cur_gen = mf_kfd_bridge_generation();
-                            const size_t need = ggml_nbytes(qkv.dst[qkv.redirect_proj]);
+                            const size_t full_need = ggml_nbytes(qkv.dst[qkv.redirect_proj]);
+                            const size_t need = redir_f16 ? (full_need >> 1) : full_need;
                             const size_t want = need > (4ULL << 20) ? need : (4ULL << 20);
                             if (g_qkv_s_gen != cur_gen) {
                                 g_qkv_s_host = NULL;
@@ -1337,7 +1443,8 @@ vk_dispatch_retry:
                         }
                         const uint64_t cv = cast_enabled ? input_version(&activation, node->src[1]) : 0;
                         if (scratch_ok &&
-                            mf_mul_mat_dispatch_qkv(qkv.mm, qkv.bias, qkv.dst, dst_ov, qkv.count, cv)) {
+                            mf_mul_mat_dispatch_qkv(qkv.mm, qkv.bias, qkv.dst, dst_ov, qkv.count,
+                                                    qkv_f16_mask, cv)) {
                             if (positions.tensor || activation.tensor) {
                                 for (uint32_t p = 0U; p < qkv.count; ++p) {
                                     if ((int)p == qkv.redirect_proj) continue;
@@ -1355,6 +1462,13 @@ vk_dispatch_retry:
                             if (qkv.redirect_proj >= 0) {
                                 deferred_qkv_redirect_rope = qkv.redirect_rope;
                                 deferred_qkv_redirect_va = dst_ov[qkv.redirect_proj];
+                                deferred_qkv_redirect_f16 = redir_f16;
+                            }
+                            if (q_f16_rope != NULL) {
+                                deferred_q_src_f16_rope = q_f16_rope;
+                            }
+                            if (v_f16_mm != NULL) {
+                                deferred_v_src_f16_mm = v_f16_mm;
                             }
                             last_gpu_node = qkv.dst[0];
                             i = qkv.end_idx[0];
@@ -1407,7 +1521,9 @@ vk_dispatch_retry:
                                 sk_nb = false;
                             }
                         }
-                        if (mf_ops_dispatch_small_f32_matmul_kv(node, small_kv, sk_nb)) {
+                        const bool v_src_f16 = (deferred_v_src_f16_mm == node);
+                        if (mf_ops_dispatch_small_f32_matmul_kv(node, small_kv, v_src_f16, sk_nb)) {
+                            if (v_src_f16) deferred_v_src_f16_mm = NULL;
                             if (!sk_nb) conc_count = 0U;
                             if (conc_count < 2U && small_kv->data != NULL) {
                                 conc_dst[conc_count] = small_kv->data;

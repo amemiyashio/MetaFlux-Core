@@ -25,6 +25,9 @@ layout(constant_id = 1) const uint SPEC_KV = 0u;   // 0 = dense F16 out, 1 = KV 
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4In {
   vec4 data[];
 };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Uvec2In {
+  uvec2 data[];
+};
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I32In {
   int data[];
 };
@@ -141,11 +144,20 @@ void main() {
     // Load entire A[32, 64] (512 vec4 = 4/thr) and B^T[64, 64] (1024 vec4 = 8/thr) once -> 1 barrier!
     const uint k4 = lid & 15u;  // 0..15 -> 64 floats
     const uint r0 = lid >> 4u;  // 0..7
-    for (uint s = 0u; s < 4u; ++s) {
-      const uint r = r0 + s * 8u;
-      const uint gr = row_base + r;
-      const vec4 va = (gr < pc.M) ? A4.data[gr * 16u + k4] : vec4(0.0);
-      smemA[r * SA_STRIDE + k4] = uvec2(packHalf2x16(va.xy), packHalf2x16(va.zw));
+    if ((pc.flags & 64u) != 0u) {
+      Uvec2In A2 = Uvec2In(pc.a_addr);
+      for (uint s = 0u; s < 4u; ++s) {
+        const uint r = r0 + s * 8u;
+        const uint gr = row_base + r;
+        smemA[r * SA_STRIDE + k4] = (gr < pc.M) ? A2.data[gr * 16u + k4] : uvec2(0u);
+      }
+    } else {
+      for (uint s = 0u; s < 4u; ++s) {
+        const uint r = r0 + s * 8u;
+        const uint gr = row_base + r;
+        const vec4 va = (gr < pc.M) ? A4.data[gr * 16u + k4] : vec4(0.0);
+        smemA[r * SA_STRIDE + k4] = uvec2(packHalf2x16(va.xy), packHalf2x16(va.zw));
+      }
     }
     for (uint s = 0u; s < 8u; ++s) {
       const uint c = r0 + s * 8u;
@@ -227,11 +239,20 @@ void main() {
     // SPEC_DIM == 128: Load A[32, 128] once into smemA, stream B^T[128, 128] in 8x BK=16 tiles.
     const uint k4 = lid & 31u; // 0..31 -> 128 floats
     const uint r0 = lid >> 5u; // 0..3
-    for (uint s = 0u; s < 8u; ++s) {
-      const uint r = r0 + s * 4u;
-      const uint gr = row_base + r;
-      const vec4 va = (gr < pc.M) ? A4.data[gr * 32u + k4] : vec4(0.0);
-      smemA[r * SA_STRIDE + k4] = uvec2(packHalf2x16(va.xy), packHalf2x16(va.zw));
+    if ((pc.flags & 64u) != 0u) {
+      Uvec2In A2 = Uvec2In(pc.a_addr);
+      for (uint s = 0u; s < 8u; ++s) {
+        const uint r = r0 + s * 4u;
+        const uint gr = row_base + r;
+        smemA[r * SA_STRIDE + k4] = (gr < pc.M) ? A2.data[gr * 32u + k4] : uvec2(0u);
+      }
+    } else {
+      for (uint s = 0u; s < 8u; ++s) {
+        const uint r = r0 + s * 4u;
+        const uint gr = row_base + r;
+        const vec4 va = (gr < pc.M) ? A4.data[gr * 32u + k4] : vec4(0.0);
+        smemA[r * SA_STRIDE + k4] = uvec2(packHalf2x16(va.xy), packHalf2x16(va.zw));
+      }
     }
 
     const uint b_c = lid >> 2u; // 0..31

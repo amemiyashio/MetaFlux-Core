@@ -546,11 +546,11 @@ bool mf_mul_mat_dispatch_qkv(struct ggml_tensor * const mm_nodes[3],
                              struct ggml_tensor * const bias_nodes[3],
                              struct ggml_tensor * const dst_nodes[3],
                              const uint64_t dst_override_va[3],
-                             uint32_t proj_count, uint64_t in_version) {
+                             uint32_t proj_count, uint32_t f16_out_mask, uint64_t in_version) {
     if ((proj_count != 2U && proj_count != 3U) || !mm_nodes[0] || !dst_nodes[0]) return false;
     mf_compute_matmul_qkv_request req = {0};
     req.m = (uint32_t)mm_nodes[0]->src[1]->ne[1];
-    req.proj_count = proj_count;
+    req.proj_count = proj_count | ((f16_out_mask & 7U) << 8U);
     req.input_version = in_version;
     if (!mf_tensor_address(mm_nodes[0]->src[1], &req.activation_va)) return false;
     for (uint32_t p = 0U; p < proj_count; ++p) {

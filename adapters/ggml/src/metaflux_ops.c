@@ -541,7 +541,8 @@ static bool mf_attn_dispatch(struct ggml_tensor * node) {
 }
 
 static bool mf_ops_dispatch_attn_f16_ex(struct ggml_tensor * node, uint64_t dst_f16_va,
-                                        uint64_t had_va, uint32_t had_dim) {
+                                        uint64_t had_va, uint32_t had_dim,
+                                        uint64_t q_f16_override_va) {
     uint32_t d = 0, n_kv = 0, n_head = 0, n_head_kv = 0, n_q = 0, mask_pass = 0;
     float scale = 0.0f;
     if (!dst_f16_va || mf_attn_audit_requested() ||
@@ -578,7 +579,7 @@ static bool mf_ops_dispatch_attn_f16_ex(struct ggml_tensor * node, uint64_t dst_
     memset(&sargs, 0, sizeof(sargs));
     mf_compute_attention_request * args = &sargs.base;
     args->out = dst_f16_va;
-    args->q = q_va;
+    args->q = (q_f16_override_va != 0ULL) ? q_f16_override_va : q_va;
     args->k = k_va;
     args->v = v_va;
     args->mask = mask_va;
@@ -609,6 +610,7 @@ static bool mf_ops_dispatch_attn_f16_ex(struct ggml_tensor * node, uint64_t dst_
     args->out_st_t = (uint32_t) (node->nb[2] / sizeof(float));
     const uint32_t base_mask_pass = mask_pass | 2U | (k_q8_0 ? 4U : 0U) | (k_q4_0 ? 8U : 0U) |
                                     (sinks_va != 0ULL ? 32U : 0U) |
+                                    (q_f16_override_va != 0ULL ? 32768U : 0U) |
                                     (split_kv ? (512U | (v_q8_0 ? 128U : 0U) | (v_q4_0 ? 256U : 0U)) : 0U);
     bool launched = false;
     if (had_va != 0ULL) {
@@ -673,12 +675,13 @@ static bool mf_ops_dispatch_attn_f16_ex(struct ggml_tensor * node, uint64_t dst_
     return launched;
 }
 
-bool mf_ops_dispatch_attn_f16(struct ggml_tensor * node, uint64_t dst_f16_va) {
-    return mf_ops_dispatch_attn_f16_ex(node, dst_f16_va, 0ULL, 0U);
+bool mf_ops_dispatch_attn_f16(struct ggml_tensor * node, uint64_t dst_f16_va,
+                              uint64_t q_f16_override_va) {
+    return mf_ops_dispatch_attn_f16_ex(node, dst_f16_va, 0ULL, 0U, q_f16_override_va);
 }
 
 bool mf_ops_dispatch_attn_had_f16(struct ggml_tensor * node, const struct ggml_tensor * had_mat,
-                                  uint64_t dst_f16_va) {
+                                  uint64_t dst_f16_va, uint64_t q_f16_override_va) {
     if (!had_mat || !had_mat->data || had_mat->type != GGML_TYPE_F32 ||
         had_mat->ne[2] != 1 || had_mat->ne[3] != 1 ||
         had_mat->ne[0] != had_mat->ne[1] ||
@@ -691,7 +694,8 @@ bool mf_ops_dispatch_attn_had_f16(struct ggml_tensor * node, const struct ggml_t
     if (!mf_tensor_address(had_mat, &had_va) || (had_va & 15ULL) != 0ULL) {
         return false;
     }
-    return mf_ops_dispatch_attn_f16_ex(node, dst_f16_va, had_va, (uint32_t)had_mat->ne[0]);
+    return mf_ops_dispatch_attn_f16_ex(node, dst_f16_va, had_va, (uint32_t)had_mat->ne[0],
+                                       q_f16_override_va);
 }
 
 /* ----------------------------------------------------------- metadata ops */
@@ -923,6 +927,8 @@ bool mf_ops_dispatch_rope_small_f32_matmul(struct ggml_tensor * rope_node,
                                            struct ggml_tensor * mm_node,
                                            struct ggml_tensor * kv_node,
                                            uint64_t src_override_va,
+                                           bool src_is_f16,
+                                           uint64_t dst_f16_override_va,
                                            uint64_t version, bool no_barrier) {
     uint32_t rows = 0, n_head = 0, n_dims = 0, n_tokens = 0;
     float freq_base = 0.0f, freq_scale = 0.0f, attn_factor = 0.0f;
@@ -988,9 +994,15 @@ bool mf_ops_dispatch_rope_small_f32_matmul(struct ggml_tensor * rope_node,
         req.kv_columns = cols;
         req.kv_dst_rows = (uint32_t)kv_node->ne[1];
         req.flags = (no_barrier ? 1U : 0U) | (dst_q8 ? 2U : 0U) | (dst_q4 ? 4U : 0U) |
-                    (kv_node->src[1]->type == GGML_TYPE_I32 ? 16U : 0U) | 32U;
+                    (kv_node->src[1]->type == GGML_TYPE_I32 ? 16U : 0U) | 32U |
+                    (src_is_f16 ? 128U : 0U);
+    } else if (dst_f16_override_va != 0ULL) {
+        if ((dst_f16_override_va & 15ULL) != 0ULL || n != 128U || head_dim != 128U) return false;
+        req.dst = dst_f16_override_va;
+        req.flags = (no_barrier ? 1U : 0U) | 8U | 32U | 64U |
+                    (src_is_f16 ? 128U : 0U); /* DENSE + WMMA + OUT_F16 */
     } else {
-        if (!mm_node->data || !mf_tensor_address(mm_node, &req.dst)) return false;
+        if (src_is_f16 || !mm_node->data || !mf_tensor_address(mm_node, &req.dst)) return false;
         req.flags = (no_barrier ? 1U : 0U) | 8U | 32U; /* DENSE_F32 + allow_wmma_f16 for Q->FA */
     }
     return mf_adapter_compute(MF_COMPUTE_ROPE, &req, sizeof(req), NULL, 0);
@@ -1168,6 +1180,7 @@ bool mf_ops_dispatch_small_f32_matmul_f16(struct ggml_tensor * node, uint64_t ds
 
 bool mf_ops_dispatch_small_f32_matmul_kv(struct ggml_tensor * mm_node,
                                          struct ggml_tensor * kv_node,
+                                         bool src_is_f16,
                                          bool no_barrier) {
     if (!mf_small_f32_matmul_supported(mm_node) || !mf_kv_rows_supported(kv_node) ||
         !mm_node->src[0]->data || !mm_node->src[1]->data ||
@@ -1201,7 +1214,8 @@ bool mf_ops_dispatch_small_f32_matmul_kv(struct ggml_tensor * mm_node,
     req.dst_rows = (uint32_t)kv_node->ne[1];
     req.dst_stride = (uint64_t)kv_node->nb[1];
     req.flags = (no_barrier ? 1U : 0U) | (dst_q8 ? 2U : 0U) | (dst_q4 ? 4U : 0U) |
-                (kv_node->src[1]->type == GGML_TYPE_I32 ? 16U : 0U) | 32U;
+                (kv_node->src[1]->type == GGML_TYPE_I32 ? 16U : 0U) | 32U |
+                (src_is_f16 ? 64U : 0U);
     if (!mf_tensor_address(kv_node, &req.dst_kv) || !mf_tensor_address(a, &req.a) ||
         !mf_tensor_address(b, &req.b) || !mf_tensor_address(kv_node->src[1], &req.indices)) {
         return false;

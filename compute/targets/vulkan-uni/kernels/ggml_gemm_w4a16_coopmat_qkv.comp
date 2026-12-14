@@ -32,6 +32,9 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32
 layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32WriteBuf {
   float data[];
 };
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer F16WriteBuf {
+  float16_t data[];
+};
 
 layout(push_constant, std430) uniform Push {
   uint64_t a_addr;
@@ -72,6 +75,26 @@ void unpack_w4_scaled_u2(uint w, float16_t sc, out uvec2 lo2, out uvec2 hi2) {
   lo2.y = pack32(float16BitsToUint16((uint16BitsToFloat16(unpack16(p1)) + bias2) * sc2));
   hi2.x = pack32(float16BitsToUint16((uint16BitsToFloat16(unpack16(p2)) + bias2) * sc2));
   hi2.y = pack32(float16BitsToUint16((uint16BitsToFloat16(unpack16(p3)) + bias2) * sc2));
+}
+
+void store_tile_f16(coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> mat,
+                    F16WriteBuf C, uint slot, uint lane, uint gr_base, uint gc_base, uint N_cur) {
+  const uint base = slot * 128u;
+  coopMatStore(mat, smemB, base, 8u, gl_CooperativeMatrixLayoutRowMajor);
+  subgroupBarrier();
+  for (uint idx = lane; idx < 128u; idx += 32u) {
+    const uint r = idx >> 3u;
+    const uint c2 = (idx & 7u) << 1u;
+    const uint gr = gr_base + r;
+    if (gr < pc.M) {
+      const uvec2 v = smemB[base + idx];
+      const uint gc = gc_base + c2;
+      const uint row_off = gr * N_cur;
+      if (gc + 0u < N_cur) C.data[row_off + gc + 0u] = float16_t(uintBitsToFloat(v.x));
+      if (gc + 1u < N_cur) C.data[row_off + gc + 1u] = float16_t(uintBitsToFloat(v.y));
+    }
+  }
+  subgroupBarrier();
 }
 
 void store_tile(coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> mat,
@@ -127,7 +150,7 @@ void main() {
   const uint t0 = pc.N0 >> 7u;
   const uint t1 = pc.N1 >> 7u;
   uint64_t c_addr, b_addr, s_addr, bias_addr;
-  uint N_cur, tile_col;
+  uint N_cur, tile_col, proj_id;
   if (wg_x < t0) {
     c_addr = pc.c0_addr;
     b_addr = pc.b0_addr;
@@ -135,6 +158,7 @@ void main() {
     bias_addr = pc.bias0_addr;
     N_cur = pc.N0;
     tile_col = wg_x * 128u;
+    proj_id = 0u;
   } else if (wg_x < t0 + t1) {
     c_addr = pc.c1_addr;
     b_addr = pc.b1_addr;
@@ -142,6 +166,7 @@ void main() {
     bias_addr = pc.bias1_addr;
     N_cur = pc.N1;
     tile_col = (wg_x - t0) * 128u;
+    proj_id = 1u;
   } else {
     c_addr = pc.c2_addr;
     b_addr = pc.b2_addr;
@@ -149,7 +174,9 @@ void main() {
     bias_addr = pc.bias2_addr;
     N_cur = pc.N2;
     tile_col = (wg_x - t0 - t1) * 128u;
+    proj_id = 2u;
   }
+  const bool out_f16 = ((pc.pad >> proj_id) & 1u) != 0u;
   if (tile_col >= N_cur) {
     return;
   }
@@ -327,7 +354,66 @@ void main() {
   const uint gr1 = tile_row + sg_row + 16u;
   const uint gc0 = tile_col + sg_col;
   const bool fast_direct = (tile_row + SPEC_TILE_M <= pc.M) && (tile_col + 128u <= N_cur);
-  if (fast_direct) {
+  if (out_f16) {
+    F16WriteBuf Cf16 = F16WriteBuf(c_addr);
+    if (fast_direct) {
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> h0, h1;
+      for (int i = 0; i < h0.length(); ++i) { h0[i] = float16_t(acc00[i]); h1[i] = float16_t(acc01[i]); }
+      coopMatStore(h0, Cf16.data, gr0 * N_cur + gc0 + 0u, N_cur, gl_CooperativeMatrixLayoutRowMajor);
+      coopMatStore(h1, Cf16.data, gr0 * N_cur + gc0 + 16u, N_cur, gl_CooperativeMatrixLayoutRowMajor);
+      if (sg_cols16 >= 4u) {
+        for (int i = 0; i < h0.length(); ++i) { h0[i] = float16_t(acc02[i]); h1[i] = float16_t(acc03[i]); }
+        coopMatStore(h0, Cf16.data, gr0 * N_cur + gc0 + 32u, N_cur, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatStore(h1, Cf16.data, gr0 * N_cur + gc0 + 48u, N_cur, gl_CooperativeMatrixLayoutRowMajor);
+      }
+      if (sg_rows16 == 2u) {
+        for (int i = 0; i < h0.length(); ++i) { h0[i] = float16_t(acc10[i]); h1[i] = float16_t(acc11[i]); }
+        coopMatStore(h0, Cf16.data, gr1 * N_cur + gc0 + 0u, N_cur, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatStore(h1, Cf16.data, gr1 * N_cur + gc0 + 16u, N_cur, gl_CooperativeMatrixLayoutRowMajor);
+        if (sg_cols16 >= 4u) {
+          for (int i = 0; i < h0.length(); ++i) { h0[i] = float16_t(acc12[i]); h1[i] = float16_t(acc13[i]); }
+          coopMatStore(h0, Cf16.data, gr1 * N_cur + gc0 + 32u, N_cur, gl_CooperativeMatrixLayoutRowMajor);
+          coopMatStore(h1, Cf16.data, gr1 * N_cur + gc0 + 48u, N_cur, gl_CooperativeMatrixLayoutRowMajor);
+        }
+      }
+    } else {
+      if (!has_bias) barrier();
+      if (sg_id < 2u) {
+        store_tile_f16(acc00, Cf16, sg_id, lane, gr0, gc0 + 0u, N_cur);
+        store_tile_f16(acc01, Cf16, sg_id, lane, gr0, gc0 + 16u, N_cur);
+        if (sg_cols16 >= 4u) {
+          store_tile_f16(acc02, Cf16, sg_id, lane, gr0, gc0 + 32u, N_cur);
+          store_tile_f16(acc03, Cf16, sg_id, lane, gr0, gc0 + 48u, N_cur);
+        }
+        if (sg_rows16 == 2u) {
+          store_tile_f16(acc10, Cf16, sg_id, lane, gr1, gc0 + 0u, N_cur);
+          store_tile_f16(acc11, Cf16, sg_id, lane, gr1, gc0 + 16u, N_cur);
+          if (sg_cols16 >= 4u) {
+            store_tile_f16(acc12, Cf16, sg_id, lane, gr1, gc0 + 32u, N_cur);
+            store_tile_f16(acc13, Cf16, sg_id, lane, gr1, gc0 + 48u, N_cur);
+          }
+        }
+      }
+      barrier();
+      if (sg_id >= 2u) {
+        const uint slot = sg_id - 2u;
+        store_tile_f16(acc00, Cf16, slot, lane, gr0, gc0 + 0u, N_cur);
+        store_tile_f16(acc01, Cf16, slot, lane, gr0, gc0 + 16u, N_cur);
+        if (sg_cols16 >= 4u) {
+          store_tile_f16(acc02, Cf16, slot, lane, gr0, gc0 + 32u, N_cur);
+          store_tile_f16(acc03, Cf16, slot, lane, gr0, gc0 + 48u, N_cur);
+        }
+        if (sg_rows16 == 2u) {
+          store_tile_f16(acc10, Cf16, slot, lane, gr1, gc0 + 0u, N_cur);
+          store_tile_f16(acc11, Cf16, slot, lane, gr1, gc0 + 16u, N_cur);
+          if (sg_cols16 >= 4u) {
+            store_tile_f16(acc12, Cf16, slot, lane, gr1, gc0 + 32u, N_cur);
+            store_tile_f16(acc13, Cf16, slot, lane, gr1, gc0 + 48u, N_cur);
+          }
+        }
+      }
+    }
+  } else if (fast_direct) {
     coopMatStore(acc00, C.data, gr0 * N_cur + gc0 + 0u, N_cur, gl_CooperativeMatrixLayoutRowMajor);
     coopMatStore(acc01, C.data, gr0 * N_cur + gc0 + 16u, N_cur, gl_CooperativeMatrixLayoutRowMajor);
     if (sg_cols16 >= 4u) {

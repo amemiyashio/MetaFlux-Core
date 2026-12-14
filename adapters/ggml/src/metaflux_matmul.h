@@ -31,7 +31,7 @@ bool mf_mul_mat_dispatch_qkv(struct ggml_tensor * const mm_nodes[3],
                              struct ggml_tensor * const bias_nodes[3],
                              struct ggml_tensor * const dst_nodes[3],
                              const uint64_t dst_override_va[3],
-                             uint32_t proj_count, uint64_t in_version);
+                             uint32_t proj_count, uint32_t f16_out_mask, uint64_t in_version);
 bool mf_mul_mat_dispatch_residual_norm(struct ggml_tensor * mm_node, struct ggml_tensor * add_node,
                                        struct ggml_tensor * norm_node, struct ggml_tensor * mul_node,
                                        struct ggml_tensor * residual_in, struct ggml_tensor * gamma,

@@ -1321,3 +1321,142 @@ bool metaflux_can_fuse_attn_had_f16(const struct ggml_cgraph * cgraph, int index
     *out_end_idx = end_idx;
     return true;
 }
+
+struct ggml_tensor * metaflux_find_sole_prefill_attn_for_q(
+    const struct ggml_cgraph * cgraph, int rg_end_idx, int n_nodes, int last_exec,
+    const mf_use_table_t * uses, bool allow_m1, struct ggml_tensor * rg_mm) {
+    if (!uses || !uses->valid || !rg_mm || !rg_mm->data || rg_mm->type != GGML_TYPE_F32 ||
+        rg_mm->ne[0] != 128 || rg_mm->ne[1] < 128 || rg_mm->ne[2] != 1 || rg_mm->ne[3] != 1) {
+        return NULL;
+    }
+    struct ggml_tensor * chain[6];
+    int chain_len = 1;
+    chain[0] = rg_mm;
+    const int max_scan = (rg_end_idx + 32 < last_exec) ? (rg_end_idx + 32) : last_exec;
+    for (int idx = rg_end_idx + 1; idx < max_scan; ++idx) {
+        struct ggml_tensor * nxt = ggml_graph_node((struct ggml_cgraph *) cgraph, idx);
+        if (!nxt || ggml_is_empty(nxt)) continue;
+        struct ggml_tensor * cur = chain[chain_len - 1];
+        if ((nxt->op == GGML_OP_RESHAPE || nxt->op == GGML_OP_VIEW || nxt->op == GGML_OP_PERMUTE) &&
+            nxt->src[0] == cur && nxt->data == cur->data && nxt->type == GGML_TYPE_F32) {
+            if (chain_len >= 6) return NULL;
+            chain[chain_len++] = nxt;
+            continue;
+        }
+        if (nxt->op == GGML_OP_FLASH_ATTN_EXT && nxt->src[0] == cur) {
+            if (nxt->ne[0] != 128 || nxt->ne[2] < 65 || nxt->ne[3] != 1) return NULL;
+            if (cur->ne[0] != 128 || cur->ne[1] != nxt->ne[2] || cur->ne[2] != nxt->ne[1] ||
+                cur->ne[3] != 1 || (size_t)cur->nb[0] != sizeof(float) ||
+                (size_t)cur->nb[2] != 128U * sizeof(float) ||
+                (size_t)cur->nb[1] != (size_t)nxt->ne[1] * 128U * sizeof(float) ||
+                rg_mm->ne[1] != nxt->ne[1] * nxt->ne[2]) {
+                return NULL;
+            }
+            for (int r = 0; r < chain_len; ++r) {
+                uint32_t expected = metaflux_expected_ref_uses(nxt, chain[r]);
+                for (int q = r + 1; q < chain_len; ++q) {
+                    expected += metaflux_expected_ref_uses(chain[q], chain[r]);
+                }
+                if (mf_use_table_count(uses, chain[r]) != expected) {
+                    return NULL;
+                }
+            }
+            const struct ggml_tensor * dummy_had = NULL;
+            struct ggml_tensor * dummy_view = NULL;
+            int dummy_end = -1;
+            if (!metaflux_can_fuse_attn_had_f16(cgraph, idx, n_nodes, last_exec, uses, allow_m1,
+                                                &dummy_had, &dummy_view, &dummy_end) &&
+                !metaflux_can_fuse_attn_f16(cgraph, idx, n_nodes, last_exec, uses, allow_m1,
+                                            &dummy_view)) {
+                return NULL;
+            }
+            return nxt;
+        }
+    }
+    return NULL;
+}
+
+struct ggml_tensor * metaflux_find_sole_prefill_q_rope_for_qkv(
+    const struct ggml_cgraph * cgraph, int q_end_idx, const struct ggml_tensor * q_dst,
+    int n_nodes, int last_exec, const mf_use_table_t * uses, bool allow_m1) {
+    if (!uses || !uses->valid || !q_dst || !q_dst->data || q_end_idx + 2 >= last_exec) {
+        return NULL;
+    }
+    struct ggml_tensor * qr = ggml_graph_node((struct ggml_cgraph *) cgraph, q_end_idx + 1);
+    struct ggml_tensor * qrope = ggml_graph_node((struct ggml_cgraph *) cgraph, q_end_idx + 2);
+    struct ggml_tensor * q_mm = NULL;
+    struct ggml_tensor * q_kv = NULL;
+    int q_end = -1;
+    if (!qr || !qrope || ggml_is_empty(qr) || ggml_is_empty(qrope) ||
+        (qr->op != GGML_OP_RESHAPE && qr->op != GGML_OP_VIEW) ||
+        qr->src[0] != q_dst || qr->data != q_dst->data ||
+        ggml_nbytes(qr) != ggml_nbytes(q_dst) ||
+        qrope->op != GGML_OP_ROPE || qrope->src[0] != qr ||
+        qrope->ne[0] != 128 || qrope->ne[1] * qrope->ne[2] < 256 ||
+        mf_use_table_count(uses, q_dst) != metaflux_expected_ref_uses(qr, q_dst) ||
+        mf_use_table_count(uses, qr) != metaflux_expected_ref_uses(qrope, qr)) {
+        return NULL;
+    }
+    if (!metaflux_can_fuse_rope_small_f32_matmul(cgraph, q_end_idx + 2, n_nodes, last_exec,
+                                                 uses, &q_mm, &q_kv, &q_end) ||
+        q_kv != NULL || q_mm == NULL) {
+        return NULL;
+    }
+    if (metaflux_find_sole_prefill_attn_for_q(cgraph, q_end, n_nodes, last_exec, uses,
+                                              allow_m1, q_mm) == NULL) {
+        return NULL;
+    }
+    return qrope;
+}
+
+struct ggml_tensor * metaflux_find_sole_prefill_v_mm_for_qkv(
+    const struct ggml_cgraph * cgraph, int v_end_idx, const struct ggml_tensor * v_dst,
+    int n_nodes, int last_exec, const mf_use_table_t * uses) {
+    if (!uses || !uses->valid || !v_dst || !v_dst->data || v_end_idx + 2 >= last_exec) {
+        return NULL;
+    }
+    const struct ggml_tensor * chain[4];
+    int chain_len = 1;
+    chain[0] = v_dst;
+    const size_t v_bytes = ggml_nbytes(v_dst);
+    const int max_scan = (v_end_idx + 5 < last_exec) ? (v_end_idx + 5) : last_exec;
+    for (int idx = v_end_idx + 1; idx < max_scan; ++idx) {
+        struct ggml_tensor * nxt = ggml_graph_node((struct ggml_cgraph *) cgraph, idx);
+        if (!nxt || ggml_is_empty(nxt)) continue;
+        const struct ggml_tensor * cur = chain[chain_len - 1];
+        if ((nxt->op == GGML_OP_RESHAPE || nxt->op == GGML_OP_VIEW) &&
+            nxt->src[0] == cur && nxt->data == cur->data && ggml_nbytes(nxt) == v_bytes) {
+            if (chain_len >= 4) return NULL;
+            chain[chain_len++] = nxt;
+            continue;
+        }
+        if (nxt->op == GGML_OP_MUL_MAT && nxt->src[1] == cur) {
+            if (!mf_ops_small_f32_matmul_supported(nxt) || !nxt->src[0]) return NULL;
+            const int64_t k = nxt->src[0]->ne[0];
+            const int64_t n = nxt->src[0]->ne[1];
+            const int64_t m = nxt->src[1]->ne[1];
+            if (!((k == 64 && n == 64) || (k == 128 && n == 128)) || m < 256) {
+                return NULL;
+            }
+            for (int r = 0; r < chain_len; ++r) {
+                uint32_t expected = metaflux_expected_ref_uses(nxt, chain[r]);
+                for (int q = r + 1; q < chain_len; ++q) {
+                    expected += metaflux_expected_ref_uses(chain[q], chain[r]);
+                }
+                if (mf_use_table_count(uses, chain[r]) != expected) {
+                    return NULL;
+                }
+            }
+            struct ggml_tensor * tmp_kv = NULL;
+            int tmp_idx = -1;
+            bool tmp_imm = false;
+            if (!metaflux_can_fuse_small_f32_matmul_kv(cgraph, idx, n_nodes, last_exec, uses,
+                                                       &tmp_kv, &tmp_idx, &tmp_imm)) {
+                return NULL;
+            }
+            return nxt;
+        }
+        return NULL;
+    }
+    return NULL;
+}

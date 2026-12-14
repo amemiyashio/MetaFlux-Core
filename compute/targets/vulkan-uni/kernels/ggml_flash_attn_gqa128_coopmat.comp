@@ -358,6 +358,7 @@ void main() {
   const bool is_sparse_pages = (pc.mask_pass & 1024u) != 0u;
   const bool batched_streams = (pc.mask_pass & 2048u) != 0u;
   const bool has_had_64 = (pc.mask_pass & 16384u) != 0u;
+  const bool q_is_f16 = (pc.mask_pass & 32768u) != 0u;
   const uint pack_heads =
       ((pc.mask_pass & 8192u) != 0u) ? 4u : (((pc.mask_pass & 4096u) != 0u) ? 2u : 1u);
   const uint br_eff = BR / pack_heads;
@@ -427,12 +428,18 @@ void main() {
     const uint gr = wg_q_base + (r % br_eff);
     uvec4 qpack = uvec4(0u);
     if (r_q_head < q_head_end && gr < pc.n_q) {
-      const uint64_t q_row = q_addr + (uint64_t(gr) * uint64_t(pc.q_st_t) +
-                                       uint64_t(r_q_head) * uint64_t(pc.q_st_h)) * 4ul;
-      const vec4 q0 = Vec4In(q_row).data[dv * 2u + 0u];
-      const vec4 q1 = Vec4In(q_row).data[dv * 2u + 1u];
-      qpack = uvec4(packHalf2x16(q0.xy), packHalf2x16(q0.zw),
-                    packHalf2x16(q1.xy), packHalf2x16(q1.zw));
+      if (q_is_f16) {
+        const uint64_t q_row = q_addr + (uint64_t(gr) * uint64_t(pc.q_st_t) +
+                                         uint64_t(r_q_head) * uint64_t(pc.q_st_h)) * 2ul;
+        qpack = Uvec4In(q_row).data[dv];
+      } else {
+        const uint64_t q_row = q_addr + (uint64_t(gr) * uint64_t(pc.q_st_t) +
+                                         uint64_t(r_q_head) * uint64_t(pc.q_st_h)) * 4ul;
+        const vec4 q0 = Vec4In(q_row).data[dv * 2u + 0u];
+        const vec4 q1 = Vec4In(q_row).data[dv * 2u + 1u];
+        qpack = uvec4(packHalf2x16(q0.xy), packHalf2x16(q0.zw),
+                      packHalf2x16(q1.xy), packHalf2x16(q1.zw));
+      }
     }
     smemKV[r * KV_STRIDE + dv] = qpack;
   }

@@ -24,6 +24,9 @@ layout(constant_id = 1) const uint SPEC_BM = 32u;
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4In {
   vec4 data[];
 };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Uvec2In {
+  uvec2 data[];
+};
 layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out {
   float data[];
 };
@@ -102,6 +105,25 @@ void emit_kv_block32(uint64_t drow_addr, uint col_global, float v, uint lane,
   }
 }
 
+void store_edge_f16(coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> mat,
+                    F16Out C, uint slot, uint lane, uint gr_base, uint gc_base) {
+  const uint base = slot * 128u;
+  coopMatStore(mat, smemB, base, 8u, gl_CooperativeMatrixLayoutRowMajor);
+  subgroupBarrier();
+  for (uint idx = lane; idx < 128u; idx += 32u) {
+    const uint r = idx >> 3u;
+    const uint c2 = (idx & 7u) << 1u;
+    const uint gr = gr_base + r;
+    if (gr < pc.M) {
+      const uvec2 v = smemB[base + idx];
+      const uint gc = gc_base + c2;
+      if (gc + 0u < 128u) C.data[gr * 128u + gc + 0u] = float16_t(uintBitsToFloat(v.x));
+      if (gc + 1u < 128u) C.data[gr * 128u + gc + 1u] = float16_t(uintBitsToFloat(v.y));
+    }
+  }
+  subgroupBarrier();
+}
+
 void store_edge(coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> mat,
                 F32Out C, uint slot, uint lane, uint gr_base, uint gc_base) {
   const uint base = slot * 128u;
@@ -155,6 +177,7 @@ void main() {
   uint head_cur = (gr_first < pc.M) ? (gr_first - tok_cur * pc.n_head) : 0u;
 
   const uint row_iters = SPEC_BM >> 3u; // 2 for BM=16, 4 for BM=32
+  const bool src_is_f16 = (pc.flags & 128u) != 0u;
   for (uint s = 0u; s < row_iters; ++s) {
     const uint r = r0 + s * 8u;
     const uint gr = row_base + r;
@@ -166,9 +189,18 @@ void main() {
         s_vec = vec4(cs01.y, cs01.w, cs23.y, cs23.w);
         cached_tok = tok_cur;
       }
-      Vec4In arow = Vec4In(pc.a_addr + uint64_t(gr) * 512ul);
-      const vec4 x0 = arow.data[d_vec];
-      const vec4 x1 = arow.data[d_vec + 16u];
+      vec4 x0, x1;
+      if (src_is_f16) {
+        Uvec2In arow16 = Uvec2In(pc.a_addr + uint64_t(gr) * 256ul);
+        const uvec2 u0 = arow16.data[d_vec];
+        const uvec2 u1 = arow16.data[d_vec + 16u];
+        x0 = vec4(unpackHalf2x16(u0.x), unpackHalf2x16(u0.y));
+        x1 = vec4(unpackHalf2x16(u1.x), unpackHalf2x16(u1.y));
+      } else {
+        Vec4In arow = Vec4In(pc.a_addr + uint64_t(gr) * 512ul);
+        x0 = arow.data[d_vec];
+        x1 = arow.data[d_vec + 16u];
+      }
       const vec4 r_lo = x0 * c_vec - x1 * s_vec;
       const vec4 r_hi = x0 * s_vec + x1 * c_vec;
       smemA[r * SA_STRIDE + d_vec] = uvec2(packHalf2x16(r_lo.xy), packHalf2x16(r_lo.zw));
@@ -242,24 +274,54 @@ void main() {
     }
   }
 
-  // Phase 3: Epilogue (SPEC_KV==0: dense F32; SPEC_KV==1: direct Wave32 KV-scatter quantize).
+  // Phase 3: Epilogue (SPEC_KV==0: dense F32 or F16; SPEC_KV==1: direct Wave32 KV-scatter quantize).
   if (SPEC_KV == 0u) {
-    F32Out C = F32Out(pc.dst_addr);
+    const bool out_f16 = (pc.flags & 64u) != 0u;
     const uint gr = row_base + sg_row;
-    if (row_base + SPEC_BM <= pc.M) {
-      coopMatStore(acc0, C.data, gr * 128u + sg_col + 0u, 128u, gl_CooperativeMatrixLayoutRowMajor);
-      coopMatStore(acc1, C.data, gr * 128u + sg_col + 16u, 128u, gl_CooperativeMatrixLayoutRowMajor);
-      if (SPEC_BM == 32u) {
-        coopMatStore(acc2, C.data, gr * 128u + sg_col + 32u, 128u, gl_CooperativeMatrixLayoutRowMajor);
-        coopMatStore(acc3, C.data, gr * 128u + sg_col + 48u, 128u, gl_CooperativeMatrixLayoutRowMajor);
+    if (out_f16) {
+      F16Out Cf16 = F16Out(pc.dst_addr);
+      if (row_base + SPEC_BM <= pc.M) {
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> h0, h1;
+        for (int i = 0; i < h0.length(); ++i) {
+          h0[i] = float16_t(acc0[i]);
+          h1[i] = float16_t(acc1[i]);
+        }
+        coopMatStore(h0, Cf16.data, gr * 128u + sg_col + 0u, 128u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatStore(h1, Cf16.data, gr * 128u + sg_col + 16u, 128u, gl_CooperativeMatrixLayoutRowMajor);
+        if (SPEC_BM == 32u) {
+          for (int i = 0; i < h0.length(); ++i) {
+            h0[i] = float16_t(acc2[i]);
+            h1[i] = float16_t(acc3[i]);
+          }
+          coopMatStore(h0, Cf16.data, gr * 128u + sg_col + 32u, 128u, gl_CooperativeMatrixLayoutRowMajor);
+          coopMatStore(h1, Cf16.data, gr * 128u + sg_col + 48u, 128u, gl_CooperativeMatrixLayoutRowMajor);
+        }
+      } else {
+        barrier();
+        store_edge_f16(acc0, Cf16, sg_id, lane, gr, sg_col + 0u);
+        store_edge_f16(acc1, Cf16, sg_id, lane, gr, sg_col + 16u);
+        if (SPEC_BM == 32u) {
+          store_edge_f16(acc2, Cf16, sg_id, lane, gr, sg_col + 32u);
+          store_edge_f16(acc3, Cf16, sg_id, lane, gr, sg_col + 48u);
+        }
       }
     } else {
-      barrier();
-      store_edge(acc0, C, sg_id, lane, gr, sg_col + 0u);
-      store_edge(acc1, C, sg_id, lane, gr, sg_col + 16u);
-      if (SPEC_BM == 32u) {
-        store_edge(acc2, C, sg_id, lane, gr, sg_col + 32u);
-        store_edge(acc3, C, sg_id, lane, gr, sg_col + 48u);
+      F32Out C = F32Out(pc.dst_addr);
+      if (row_base + SPEC_BM <= pc.M) {
+        coopMatStore(acc0, C.data, gr * 128u + sg_col + 0u, 128u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatStore(acc1, C.data, gr * 128u + sg_col + 16u, 128u, gl_CooperativeMatrixLayoutRowMajor);
+        if (SPEC_BM == 32u) {
+          coopMatStore(acc2, C.data, gr * 128u + sg_col + 32u, 128u, gl_CooperativeMatrixLayoutRowMajor);
+          coopMatStore(acc3, C.data, gr * 128u + sg_col + 48u, 128u, gl_CooperativeMatrixLayoutRowMajor);
+        }
+      } else {
+        barrier();
+        store_edge(acc0, C, sg_id, lane, gr, sg_col + 0u);
+        store_edge(acc1, C, sg_id, lane, gr, sg_col + 16u);
+        if (SPEC_BM == 32u) {
+          store_edge(acc2, C, sg_id, lane, gr, sg_col + 32u);
+          store_edge(acc3, C, sg_id, lane, gr, sg_col + 48u);
+        }
       }
     }
   } else {

@@ -1806,12 +1806,20 @@ bool dispatch_rope_gemm_f32_small(const mf_compute_rope_gemm_f32_request* req) n
   }
   const bool no_barrier = reused && ((req->flags & 1U) != 0U);
   const bool allow_wmma = (req->flags & 32U) != 0U;
+  const bool out_f16 = (req->flags & 64U) != 0U;
+  const bool src_f16 = (req->flags & 128U) != 0U;
   const bool use_wmma_dense = allow_wmma && dense_f32 && state().coopmat_fp16 &&
                               req->n == 128U && r->head_dim == 128U && r->rows >= 128U;
+  if (out_f16 && (!use_wmma_dense || in_place || (req->dst & 15ULL) != 0ULL)) {
+    return false;
+  }
   const bool use_wmma_bm16 = use_wmma_dense && (r->rows <= 512U);
   const bool use_wmma_kv = allow_wmma && !dense_f32 && state().coopmat_fp16 &&
                            req->n == 128U && r->head_dim == 128U && r->rows >= 256U;
   const bool use_wmma = use_wmma_dense || use_wmma_kv;
+  if (src_f16 && (!use_wmma || in_place)) {
+    return false;
+  }
   const bool use_bn128 = in_place || ((req->n & 127U) == 0U && r->rows >= 384U);
   const bool use_bm8 = use_bn128 && (r->rows <= 256U);
   const ShaderId sh =
@@ -2599,7 +2607,8 @@ bool dispatch_attention(const mf_compute_attention_request* req,
       (split_kv ? (req->kv_st_k > 0U && req->kv_st_g > 0U)
                 : (kv_quant ? ((req->kv_st_k & 1U) == 0U && (req->kv_st_g & 1U) == 0U)
                             : ((req->kv_st_k & 7U) == 0U && (req->kv_st_g & 7U) == 0U)));
-  if ((out_f16 || kv_quant || split_kv) && !gqa_eligible) return false;
+  const bool q_is_f16 = (req->mask_pass & 32768U) != 0U;
+  if ((out_f16 || kv_quant || split_kv || q_is_f16) && !gqa_eligible) return false;
 
   if (gqa_eligible) {
     std::uint64_t ranges_va = 0U;
@@ -2642,7 +2651,7 @@ bool dispatch_attention(const mf_compute_attention_request* req,
     // GPU-resident 4-stage DeepSelect Sparse FlashDecoding (0 CPU flushes, 0 CPU gather,
     // 100% UniGraph replayable for n_q=1, plus multi-query 2..64 token suffix acceleration
     // over long restored KV contexts) — supports F16, Q8_0, Q4_0, and asymmetric K/V caches.
-    if (!disjoint_batch &&
+    if (!disjoint_batch && !q_is_f16 &&
         try_dispatch_gpu_sparse_attention(req, sinks_va, ranges_va, step_params_va, eff_mask_pass,
                                           pc, q_chunks, had_addr, had_flags)) {
       return true;
@@ -2689,6 +2698,9 @@ bool dispatch_attention(const mf_compute_attention_request* req,
       return ok;
     }
 
+    if (q_is_f16) {
+      return false;
+    }
     // FlashMLA-inspired overhead-aware Split-KV FlashDecoding (< 1 us CPU planner).
     if (split_kv_cached != 0 && req->n_q <= 16U) {
       const mf_attn_split_kv_plan_t split_plan = mf_select_attn_split_kv(
@@ -3820,8 +3832,10 @@ bool dispatch_matmul_fused(const mf_compute_matmul_request* req, mf_compute_matm
 
 bool dispatch_matmul_qkv(const mf_compute_matmul_qkv_request* req,
                          mf_compute_matmul_result* res) noexcept {
+  const std::uint32_t proj_count = req ? (req->proj_count & 0xFFU) : 0U;
+  const std::uint32_t f16_mask = req ? ((req->proj_count >> 8U) & 7U) : 0U;
   if (!req || !res || !req->m || !req->activation_va ||
-      (req->proj_count != 2U && req->proj_count != 3U) || !state().coopmat_fp16) {
+      (proj_count != 2U && proj_count != 3U) || !state().coopmat_fp16) {
     return false;
   }
   const std::uint32_t m = req->m;
@@ -3832,7 +3846,7 @@ bool dispatch_matmul_qkv(const mf_compute_matmul_qkv_request* req,
   if (!gen) return false;
   std::uint32_t k = 0U;
   std::uint32_t total_tiles = 0U;
-  for (std::uint32_t p = 0U; p < req->proj_count; ++p) {
+  for (std::uint32_t p = 0U; p < proj_count; ++p) {
     const mf_compute_weight* w = req->weights[p];
     if (!w || w->generation != gen || !w->w4 || !w->packed_va || !w->scales_va ||
         !req->output_va[p] || !w->n || (w->n % 128U) != 0U || w->n > 262144U) {
@@ -3885,7 +3899,7 @@ bool dispatch_matmul_qkv(const mf_compute_matmul_qkv_request* req,
   pc.b1_addr = req->weights[1]->packed_va;
   pc.s1_addr = req->weights[1]->scales_va;
   pc.bias1_addr = req->bias_va[1];
-  if (req->proj_count == 3U) {
+  if (proj_count == 3U) {
     pc.c2_addr = req->output_va[2];
     pc.b2_addr = req->weights[2]->packed_va;
     pc.s2_addr = req->weights[2]->scales_va;
@@ -3896,6 +3910,7 @@ bool dispatch_matmul_qkv(const mf_compute_matmul_qkv_request* req,
   pc.K = k;
   pc.N0 = req->weights[0]->n;
   pc.N1 = req->weights[1]->n;
+  pc.pad = f16_mask;
   if (!submit_shader(sh, &pc, sizeof(pc), total_tiles, div_ceil(m, tile_m), 1U, false, true)) {
     return false;
   }
@@ -3908,9 +3923,10 @@ bool dispatch_matmul_qkv(const mf_compute_matmul_qkv_request* req,
     tls.saved_k = k;
     tls.saved_cast_valid = true;
     tls.saved_out_count = 0U;
-    for (std::uint32_t p = 0U; p < req->proj_count; ++p) {
+    for (std::uint32_t p = 0U; p < proj_count; ++p) {
       tls.saved_out_va[p] = req->output_va[p];
-      tls.saved_out_bytes[p] = static_cast<std::size_t>(m) * req->weights[p]->n * sizeof(float);
+      const std::size_t elem_b = ((f16_mask >> p) & 1U) ? sizeof(std::uint16_t) : sizeof(float);
+      tls.saved_out_bytes[p] = static_cast<std::size_t>(m) * req->weights[p]->n * elem_b;
       ++tls.saved_out_count;
     }
   }
@@ -4376,10 +4392,15 @@ bool dispatch_dense_f32_matmul_kv(const mf_compute_dense_f32_matmul_kv_request* 
     return false;
   }
   const bool allow_wmma = (r->flags & 32U) != 0U;
+  const bool src_f16 = (r->flags & 64U) != 0U;
+  const bool use_wmma = allow_wmma && state().coopmat_fp16 && r->m >= 256U &&
+                        ((r->n == 64U && r->k == 64U) || (r->n == 128U && r->k == 128U));
+  if (src_f16 && !use_wmma) {
+    return false;
+  }
   PcGemmF32SmallKv pc{r->dst_kv, r->a, r->b, r->indices, r->dst_stride,
                       r->m, r->n, r->k, r->columns, r->dst_rows, r->flags & ~1U};
-  if (allow_wmma && state().coopmat_fp16 && r->m >= 256U &&
-      ((r->n == 64U && r->k == 64U) || (r->n == 128U && r->k == 128U))) {
+  if (use_wmma) {
     const ShaderId wsh = (r->n == 64U) ? SH_GEMM_F16_WMMA_KV_64 : SH_GEMM_F16_WMMA_KV_128;
     return submit_shader(wsh, &pc, sizeof(pc), 1U, div_ceil(r->m, 32U), 1U, no_barrier, true);
   }

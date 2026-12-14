@@ -217,5 +217,14 @@ bool metaflux_can_fuse_rope_small_f32_matmul(const struct ggml_cgraph * cgraph, 
                                              struct ggml_tensor ** out_mm,
                                              struct ggml_tensor ** out_kv,
                                              int * out_end_idx);
+struct ggml_tensor * metaflux_find_sole_prefill_attn_for_q(
+    const struct ggml_cgraph * cgraph, int rg_end_idx, int n_nodes, int last_exec,
+    const mf_use_table_t * uses, bool allow_m1, struct ggml_tensor * rg_mm);
+struct ggml_tensor * metaflux_find_sole_prefill_q_rope_for_qkv(
+    const struct ggml_cgraph * cgraph, int q_end_idx, const struct ggml_tensor * q_dst,
+    int n_nodes, int last_exec, const mf_use_table_t * uses, bool allow_m1);
+struct ggml_tensor * metaflux_find_sole_prefill_v_mm_for_qkv(
+    const struct ggml_cgraph * cgraph, int v_end_idx, const struct ggml_tensor * v_dst,
+    int n_nodes, int last_exec, const mf_use_table_t * uses);
 
 #endif
