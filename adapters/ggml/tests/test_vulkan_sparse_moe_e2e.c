@@ -1207,6 +1207,92 @@ static void run_gpu_multistream_sparse_batch_parity_case(uint32_t n_streams, uin
     }
   }
 
+  /* Also verify SPEC_FAST_Q8K_Q4V=3 (multi-stream sparse CoopMat + FWHT64 + exact-zero mask) on n_q >= 4. */
+  if (n_q >= 4U && n_streams == 8U) {
+    const uint32_t hd = 64U;
+    const size_t h_bytes = (size_t)hd * hd * sizeof(float);
+    const size_t mask_s_bytes = (size_t)n_q * n_kv * sizeof(uint16_t);
+    void *had_host = NULL, *mask_host = NULL, *ref_f32_host = NULL, *ref_f16_host = NULL, *fus_f16_host = NULL;
+    uint64_t had_va = 0, mask_va = 0, ref_f32_va = 0, ref_f16_va = 0, fus_f16_va = 0;
+    assert(mf_vk_direct_alloc_host_cached(h_bytes, &had_host, &had_va) == 0);
+    assert(mf_vk_direct_alloc_host_cached(mask_s_bytes * n_streams, &mask_host, &mask_va) == 0);
+    assert(mf_vk_direct_alloc_host_cached(o_s_bytes * n_streams, &ref_f32_host, &ref_f32_va) == 0);
+    assert(mf_vk_direct_alloc_host_cached(of16_s_bytes * n_streams, &ref_f16_host, &ref_f16_va) == 0);
+    assert(mf_vk_direct_alloc_host_cached(of16_s_bytes * n_streams, &fus_f16_host, &fus_f16_va) == 0);
+    float* hm = (float*)had_host;
+    for (uint32_t r = 0U; r < hd; ++r) {
+      for (uint32_t c = 0U; c < hd; ++c) {
+        hm[r * hd + c] = (__builtin_popcount(r & c) & 1) ? -0.125f : 0.125f;
+      }
+    }
+    uint16_t* mk = (uint16_t*)mask_host;
+    for (uint32_t st = 0U; st < n_streams; ++st) {
+      uint16_t* ms = mk + (size_t)st * n_q * n_kv;
+      for (uint32_t qr = 0U; qr < n_q; ++qr) {
+        const uint32_t causal_end = (n_kv - n_q) + qr + 1U;
+        for (uint32_t k = 0U; k < n_kv; ++k) {
+          ms[(size_t)qr * n_kv + k] = (k < causal_end) ? 0x0000U : 0xFC00U;
+        }
+      }
+    }
+    mf_vk_queue_set_graph_async(true);
+    for (uint32_t st = 0U; st < n_streams; ++st) {
+      mf_compute_attention_request sreq = breq.base;
+      sreq.out = ref_f32_va + (uint64_t)st * o_s_bytes;
+      sreq.q = q_va + (uint64_t)st * q_s_bytes;
+      sreq.k = k_va + (uint64_t)st * k_s_bytes;
+      sreq.v = v_va + (uint64_t)st * v_s_bytes;
+      sreq.mask = mask_va + (uint64_t)st * mask_s_bytes;
+      sreq.mask_st_t = n_kv;
+      sreq.mask_pass = mask_pass_f32 | 1U;
+      assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_ATTENTION, &sreq, sizeof(sreq), NULL, 0U) ==
+             MF_BACKEND_SUCCESS);
+    }
+    mf_compute_dense_f32_matmul_request mreq;
+    memset(&mreq, 0, sizeof(mreq));
+    mreq.c = ref_f16_va;
+    mreq.a = ref_f32_va;
+    mreq.b = had_va;
+    mreq.m = (uint32_t)(total_elems / hd);
+    mreq.n = hd;
+    mreq.k = hd;
+    mreq.pad = 2U; /* out_f16 */
+    assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_GEMM, &mreq, sizeof(mreq), NULL, 0U) ==
+           MF_BACKEND_SUCCESS);
+
+    mf_compute_attention_hadamard_request hreq;
+    memset(&hreq, 0, sizeof(hreq));
+    hreq.batch = breq_f16;
+    hreq.batch.base.out = fus_f16_va;
+    hreq.batch.base.mask = mask_va;
+    hreq.batch.base.mask_st_t = n_kv;
+    hreq.batch.base.mask_pass = mask_pass_f32 | 1U | 2U;
+    hreq.batch.mask_stride_s = mask_s_bytes;
+    hreq.had_addr = had_va;
+    hreq.had_dim = hd;
+    assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_ATTENTION, &hreq, sizeof(hreq), NULL, 0U) ==
+           MF_BACKEND_SUCCESS);
+    assert(mf_vk_queue_flush());
+    mf_vk_queue_set_graph_async(false);
+
+    const uint16_t* r16 = (const uint16_t*)ref_f16_host;
+    const uint16_t* f16 = (const uint16_t*)fus_f16_host;
+    double worst_h = 0.0;
+    for (size_t i = 0U; i < total_elems; ++i) {
+      const double eh = fabs((double)test_f16_to_f32(r16[i]) - (double)test_f16_to_f32(f16[i]));
+      if (eh > worst_h) worst_h = eh;
+    }
+    printf("GPU-Sparse %u-Stream n_q=%u SparseCoopMat+FWHT64+ExactMask SpecConst3 Parity: worst_err=%.3e (PASS)\n",
+           n_streams, n_q, worst_h);
+    fflush(stdout);
+    assert(worst_h < 2e-3);
+    (void)mf_vk_direct_free(fus_f16_host, of16_s_bytes * n_streams);
+    (void)mf_vk_direct_free(ref_f16_host, of16_s_bytes * n_streams);
+    (void)mf_vk_direct_free(ref_f32_host, o_s_bytes * n_streams);
+    (void)mf_vk_direct_free(mask_host, mask_s_bytes * n_streams);
+    (void)mf_vk_direct_free(had_host, h_bytes);
+  }
+
   (void)mf_vk_direct_free(of16_host, of16_s_bytes * n_streams);
   (void)mf_vk_direct_free(os_host, o_s_bytes * n_streams);
   (void)mf_vk_direct_free(ob_host, o_s_bytes * n_streams);

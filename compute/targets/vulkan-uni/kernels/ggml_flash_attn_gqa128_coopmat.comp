@@ -433,13 +433,17 @@ void main() {
   const bool k_quant = k_q8 || k_q4;
   const bool v_quant = v_q8 || v_q4;
   const bool is_causal = (pc.mask_pass & 16u) != 0u;
-  const bool is_sparse_pages = (SPEC_FAST_Q8K_Q4V != 0u) ? false : ((pc.mask_pass & 1024u) != 0u);
-  const bool batched_streams = (SPEC_FAST_Q8K_Q4V != 0u) ? false : ((pc.mask_pass & 2048u) != 0u);
+  const bool is_sparse_pages =
+      (SPEC_FAST_Q8K_Q4V == 3u) ? true : ((SPEC_FAST_Q8K_Q4V != 0u) ? false : ((pc.mask_pass & 1024u) != 0u));
+  const bool batched_streams =
+      (SPEC_FAST_Q8K_Q4V == 3u) ? true : ((SPEC_FAST_Q8K_Q4V != 0u) ? false : ((pc.mask_pass & 2048u) != 0u));
   const bool has_had_64 = (pc.mask_pass & 16384u) != 0u;
-  const bool q_is_f16 = (SPEC_FAST_Q8K_Q4V != 0u) ? true : ((pc.mask_pass & 32768u) != 0u);
-  const uint pack_heads = (SPEC_FAST_Q8K_Q4V != 0u)
-                              ? 1u
-                              : (((pc.mask_pass & 8192u) != 0u) ? 4u : (((pc.mask_pass & 4096u) != 0u) ? 2u : 1u));
+  const bool q_is_f16 =
+      (SPEC_FAST_Q8K_Q4V == 1u || SPEC_FAST_Q8K_Q4V == 2u) ? true : ((pc.mask_pass & 32768u) != 0u);
+  const uint pack_heads =
+      (SPEC_FAST_Q8K_Q4V == 1u || SPEC_FAST_Q8K_Q4V == 2u)
+          ? 1u
+          : (((pc.mask_pass & 8192u) != 0u) ? 4u : (((pc.mask_pass & 4096u) != 0u) ? 2u : 1u));
   const uint br_eff = BR / pack_heads;
   const uint sgs_per_head = 4u / pack_heads;
   const uint num_sel_pages = is_sparse_pages ? (pc.mask_pass >> 16u) : 0u;
@@ -537,6 +541,7 @@ void main() {
   uint kv_begin = 0u;
   uint kv_end = eff_n_kv;
   bool wg_exact_zero_mask = false;
+  uint wg_exact_begin = 0u;
   uint my_exact_begin = 0u;
   uint my_exact_end = 0u;
   if (is_causal && !has_mask) {
@@ -546,7 +551,7 @@ void main() {
   } else if (has_mask && ranges_addr != 0ul) {
     uint tmin = 0xFFFFFFFFu;
     uint tmax = 0u;
-    bool all_exact = !is_sparse_pages;
+    bool all_exact = true;
     bool have_ex_begin = false;
     uint common_ex_begin = 0u;
     Uvec2In R = Uvec2In(ranges_addr);
@@ -570,6 +575,7 @@ void main() {
       }
     }
     wg_exact_zero_mask = all_exact && have_ex_begin;
+    wg_exact_begin = common_ex_begin;
     const uint my_q_init = q_row_base + row_local;
     if (wg_exact_zero_mask && my_q_init < pc.n_q) {
       const uvec2 my_ex = R.data[pc.n_q + my_q_init];
@@ -679,7 +685,7 @@ void main() {
         tile_active = false;
       } else {
         kv_start = uint(pid) * 64u + ((tile_iter & 1u) * BC);
-        if (kv_start >= kv_end) {
+        if (kv_start >= kv_end || (wg_exact_zero_mask && (kv_start + BC) <= wg_exact_begin)) {
           tile_active = false;
         }
       }
@@ -1087,7 +1093,7 @@ void main() {
   }
   const float row_inv_l = subgroupShuffleXor(my_inv_l, half_id);
 
-  const bool do_fwht_64 = (SPEC_FAST_Q8K_Q4V == 2u) ? true
+  const bool do_fwht_64 = (SPEC_FAST_Q8K_Q4V >= 2u) ? true
                               : ((SPEC_FAST_Q8K_Q4V == 1u) ? false
                                                            : (has_had_64 && ((had_addr & 1ul) != 0ul)));
   const bool do_had_64 = (SPEC_FAST_Q8K_Q4V != 0u) ? false : (has_had_64 && (had_addr != 0ul) && !do_fwht_64);

@@ -111,6 +111,7 @@ enum ShaderId : std::uint32_t {
   SH_FLASH_ATTN_GQA128_COOPMAT,
   SH_FLASH_ATTN_GQA128_COOPMAT_Q8K_Q4V,
   SH_FLASH_ATTN_GQA128_COOPMAT_Q8K_Q4V_FWHT64,
+  SH_FLASH_ATTN_GQA128_COOPMAT_SPARSE_Q8K_Q4V_FWHT64,
   SH_FLASH_ATTN_GQA128_COOPMAT128,
   SH_FLASH_ATTN_GQA128_COOPMAT128_Q8K_Q4V,
   SH_FLASH_ATTN_GQA128_COOPMAT128_Q8K_Q4V_FWHT64,
@@ -325,6 +326,8 @@ constexpr std::array<ShaderSpec, SH_COUNT> kShaderSpecs = {{
                      {{{0U, 1U}, {}, {}, {}}}),
     make_spec_shader("ggml_flash_attn_gqa128_coopmat_q8k_q4v_fwht64", "ggml_flash_attn_gqa128_coopmat", 116U, 1U,
                      {{{0U, 2U}, {}, {}, {}}}),
+    make_spec_shader("ggml_flash_attn_gqa128_coopmat_sparse_q8k_q4v_fwht64", "ggml_flash_attn_gqa128_coopmat", 116U, 1U,
+                     {{{0U, 3U}, {}, {}, {}}}),
     make_spec_shader("ggml_flash_attn_gqa128_coopmat128", "ggml_flash_attn_gqa128_coopmat128", 116U, 1U,
                      {{{0U, 0U}, {}, {}, {}}}),
     make_spec_shader("ggml_flash_attn_gqa128_coopmat128_q8k_q4v", "ggml_flash_attn_gqa128_coopmat128", 116U, 1U,
@@ -3439,7 +3442,14 @@ bool try_dispatch_gpu_sparse_attention_batch(
       const std::uint32_t had_bit = (had_addr != 0U && had_flags == 4096U) ? 16384U : 0U;
       spc.mask_pass =
           (eff_mask_pass & 0xFFFFU) | 1024U | 2048U | pack_bit | had_bit | (total_k << 16U);
-      if (!submit_shader(SH_FLASH_ATTN_GQA128_COOPMAT, &spc, sizeof(spc),
+      const bool sparse_fast_q8k_q4v_fwht64 =
+          (had_bit != 0U) && ((coopmat_had_sinks & 1ULL) != 0ULL) &&
+          ((eff_mask_pass & (2U | 4U | 8U | 32U | 128U | 256U | 512U)) ==
+           (2U | 4U | 256U | 512U));
+      const ShaderId batch_cm_sh = sparse_fast_q8k_q4v_fwht64
+                                       ? SH_FLASH_ATTN_GQA128_COOPMAT_SPARSE_Q8K_Q4V_FWHT64
+                                       : SH_FLASH_ATTN_GQA128_COOPMAT;
+      if (!submit_shader(batch_cm_sh, &spc, sizeof(spc),
                          div_ceil(req->n_q, br_eff), gy, n_streams, false, true)) {
         return false;
       }
