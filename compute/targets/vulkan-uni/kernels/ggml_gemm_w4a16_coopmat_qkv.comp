@@ -259,12 +259,21 @@ void main() {
   coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc13 =
       coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
 
-  uvec4 pa0 = a_valid0 ? A4.data[ga_row0 * k_u4 + a_c] : uvec4(0u);
-  uvec4 pa1 = a_valid1 ? A4.data[ga_row1 * k_u4 + a_c] : uvec4(0u);
-  f16vec4 psc4 = (SPEC_TILE_M != 128u && b_valid) ? Sc4.data[b_col4] : f16vec4(0.0hf);
-  uvec4 pw4 = (SPEC_TILE_M != 128u && b_valid) ? Bq4.data[b_kword * n4 + b_col4] : uvec4(0u);
-  f16vec2 psc2 = (SPEC_TILE_M == 128u && b_valid2) ? Sc2.data[b_col2] : f16vec2(0.0hf);
-  uvec2 pw2 = (SPEC_TILE_M == 128u && b_valid2) ? Bq2.data[b_kword2 * n2 + b_col2] : uvec2(0u);
+  uint a_idx0 = ga_row0 * k_u4 + a_c;
+  uint a_idx1 = ga_row1 * k_u4 + a_c;
+  uint s4_idx = b_col4;
+  uint b4_idx = b_kword * n4 + b_col4;
+  uint s2_idx = b_col2;
+  uint b2_idx = b_kword2 * n2 + b_col2;
+  const uint n4_x4 = n4 << 2u;
+  const uint n2_x4 = n2 << 2u;
+
+  uvec4 pa0 = a_valid0 ? A4.data[a_idx0] : uvec4(0u);
+  uvec4 pa1 = a_valid1 ? A4.data[a_idx1] : uvec4(0u);
+  f16vec4 psc4 = (SPEC_TILE_M != 128u && b_valid) ? Sc4.data[s4_idx] : f16vec4(0.0hf);
+  uvec4 pw4 = (SPEC_TILE_M != 128u && b_valid) ? Bq4.data[b4_idx] : uvec4(0u);
+  f16vec2 psc2 = (SPEC_TILE_M == 128u && b_valid2) ? Sc2.data[s2_idx] : f16vec2(0.0hf);
+  uvec2 pw2 = (SPEC_TILE_M == 128u && b_valid2) ? Bq2.data[b2_idx] : uvec2(0u);
 
   for (uint g = 0u; g < groups; ++g) {
     if (a_in0) {
@@ -306,17 +315,22 @@ void main() {
 
     const bool has_next = (g + 1u < groups);
     if (has_next) {
-      const uint ng = g + 1u;
-      if (a_valid0) pa0 = A4.data[ga_row0 * k_u4 + ng * 4u + a_c];
-      if (a_valid1) pa1 = A4.data[ga_row1 * k_u4 + ng * 4u + a_c];
+      a_idx0 += 4u;
+      a_idx1 += 4u;
+      if (a_valid0) pa0 = A4.data[a_idx0];
+      if (a_valid1) pa1 = A4.data[a_idx1];
       if (SPEC_TILE_M == 128u) {
         if (b_valid2) {
-          psc2 = Sc2.data[ng * n2 + b_col2];
-          pw2 = Bq2.data[(ng * 4u + b_kword2) * n2 + b_col2];
+          s2_idx += n2;
+          b2_idx += n2_x4;
+          psc2 = Sc2.data[s2_idx];
+          pw2 = Bq2.data[b2_idx];
         }
       } else if (b_valid) {
-        psc4 = Sc4.data[ng * n4 + b_col4];
-        pw4 = Bq4.data[(ng * 4u + b_kword) * n4 + b_col4];
+        s4_idx += n4;
+        b4_idx += n4_x4;
+        psc4 = Sc4.data[s4_idx];
+        pw4 = Bq4.data[b4_idx];
       }
     }
 

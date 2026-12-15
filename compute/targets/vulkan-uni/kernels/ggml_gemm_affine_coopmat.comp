@@ -29,6 +29,9 @@ layout(constant_id = 3) const uint SPEC_A_F16 = 0u;
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4Buf {
   vec4 data[];
 };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Uvec4Buf {
+  uvec4 data[];
+};
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Uvec2Buf {
   uvec2 data[];
 };
@@ -154,12 +157,6 @@ void unpack_i6_8_scaled_u2(uint wlo, uint w2_half, float sc, out uvec2 lo2, out 
   hi2.y = pack32(float16BitsToUint16(f16vec2((unpackHalf2x16(p3) + bias2) * sc2)));
 }
 
-void load_a8_f16_u2(Uvec2Buf A2, uint row, uint k4_idx, uint k_u2,
-                    out uvec2 h0_out, out uvec2 h1_out) {
-  h0_out = A2.data[row * k_u2 + k4_idx + 0u];
-  h1_out = A2.data[row * k_u2 + k4_idx + 1u];
-}
-
 void store_tile(coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> mat,
                 F32WriteBuf C, uint slot, uint lane, uint gr_base, uint gc_base,
                 uint split_k, uint part) {
@@ -229,7 +226,7 @@ void main() {
   }
 
   Vec4Buf A4 = Vec4Buf(pc.a_addr);
-  Uvec2Buf A2 = Uvec2Buf(pc.a_addr);
+  Uvec4Buf A4_u = Uvec4Buf(pc.a_addr);
   Uvec2Buf Q2 = Uvec2Buf(pc.q_addr);
   UintBuf Q1 = UintBuf(pc.q_addr);
   Vec2Buf Sc2 = Vec2Buf(pc.scales_addr);
@@ -240,6 +237,7 @@ void main() {
   const bool has_off = (SPEC_QUANT_MODE == 1u) && (pc.offsets_addr != 0ul);
 
   const uint k_v4 = pc.K >> 2u;
+  const uint k_u4 = pc.K >> 3u;
   const uint n2 = pc.N >> 1u;
   const uint a_r = tid >> 2u;
   const uint a_c = tid & 3u;
@@ -286,7 +284,7 @@ void main() {
       coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
 
   uvec2 pah0 = uvec2(0u), pah1 = uvec2(0u), pal0 = uvec2(0u), pal1 = uvec2(0u);
-  uvec2 pah0_hi = uvec2(0u), pah1_hi = uvec2(0u);
+  uvec4 pa_f16 = uvec4(0u), pa_f16_hi = uvec4(0u);
   float ps8 = 0.0;
   uvec2 pw = uvec2(0u);
   uint pw_i6_0 = 0u, pw_i6_1 = 0u, pw_i6_hi = 0u;
@@ -295,13 +293,19 @@ void main() {
   uint cached_sg = 0xFFFFFFFFu;
   float16_t cached_sup_h = float16_t(0.0hf);
 
+  uint a_f16_idx = ga_row * k_u4 + t_begin * 4u + a_c;
+  uint a_f16_idx_hi = ga_row_hi * k_u4 + t_begin * 4u + a_c;
+  uint q2_idx = (t_begin * 4u + b_kword) * n2 + b_col2;
+  uint sc2_idx = t_begin * n2 + b_col2;
+  const uint n2_x4 = n2 << 2u;
+
   if (SPEC_QUANT_MODE == 1u) {
     if (b_valid) {
       if (b_kword == 0u || SPEC_A_F16 != 0u) {
-        psc = Sc2.data[t_begin * n2 + b_col2];
-        poff = has_off ? Off2.data[t_begin * n2 + b_col2] : vec2(0.0);
+        psc = Sc2.data[sc2_idx];
+        poff = has_off ? Off2.data[sc2_idx] : vec2(0.0);
       }
-      pw = Q2.data[(t_begin * 4u + b_kword) * n2 + b_col2];
+      pw = Q2.data[q2_idx];
     }
   } else {
     if (i6_valid) {
@@ -318,13 +322,13 @@ void main() {
   }
   if (a_valid) {
     if (SPEC_A_F16 != 0u) {
-      load_a8_f16_u2(A2, ga_row, t_begin * 8u + a_c * 2u, k_v4, pah0, pah1);
+      pa_f16 = A4_u.data[a_f16_idx];
     } else {
       load_a8_split_u2(A4, ga_row, t_begin * 8u + a_c * 2u, k_v4, pah0, pah1, pal0, pal1, ps8);
     }
   }
   if (SPEC_TILE_M == 128u && SPEC_A_F16 != 0u && a_valid_hi) {
-    load_a8_f16_u2(A2, ga_row_hi, t_begin * 8u + a_c * 2u, k_v4, pah0_hi, pah1_hi);
+    pa_f16_hi = A4_u.data[a_f16_idx_hi];
   }
   if (SPEC_A_F16 == 0u && SPEC_QUANT_MODE == 1u) {
     ps8 += subgroupShuffleXor(ps8, 1u);
@@ -333,12 +337,14 @@ void main() {
 
   for (uint t = t_begin; t < t_end; ++t) {
     if (a_in) {
-      smemAHi[sa_off0] = pah0; smemAHi[sa_off1] = pah1;
-      if (SPEC_TILE_M == 128u && SPEC_A_F16 != 0u) {
-        smemAHi[sa_off0 + 64u * SA_STRIDE] = pah0_hi;
-        smemAHi[sa_off1 + 64u * SA_STRIDE] = pah1_hi;
-      }
-      if (SPEC_A_F16 == 0u) {
+      if (SPEC_A_F16 != 0u) {
+        smemAHi[sa_off0] = pa_f16.xy; smemAHi[sa_off1] = pa_f16.zw;
+        if (SPEC_TILE_M == 128u) {
+          smemAHi[sa_off0 + 64u * SA_STRIDE] = pa_f16_hi.xy;
+          smemAHi[sa_off1 + 64u * SA_STRIDE] = pa_f16_hi.zw;
+        }
+      } else {
+        smemAHi[sa_off0] = pah0; smemAHi[sa_off1] = pah1;
         smemALo[sa_off0] = pal0; smemALo[sa_off1] = pal1;
         if (SPEC_QUANT_MODE == 1u && a_c == 0u) smemASum[a_r] = ps8;
       }
@@ -396,11 +402,13 @@ void main() {
       // B+A DRAM latencies overlap cleanly with the subsequent WMMA math!
       if (SPEC_QUANT_MODE == 1u) {
         if (b_valid) {
+          sc2_idx += n2;
+          q2_idx += n2_x4;
           if (b_kword == 0u || SPEC_A_F16 != 0u) {
-            psc = Sc2.data[nt * n2 + b_col2];
-            poff = has_off ? Off2.data[nt * n2 + b_col2] : vec2(0.0);
+            psc = Sc2.data[sc2_idx];
+            poff = has_off ? Off2.data[sc2_idx] : vec2(0.0);
           }
-          pw = Q2.data[(nt * 4u + b_kword) * n2 + b_col2];
+          pw = Q2.data[q2_idx];
         }
       } else {
         if (i6_valid) {
@@ -418,19 +426,19 @@ void main() {
         }
       }
       ps8 = 0.0;
-      if (a_valid) {
-        if (SPEC_A_F16 != 0u) {
-          load_a8_f16_u2(A2, ga_row, nt * 8u + a_c * 2u, k_v4, pah0, pah1);
-        } else {
+      if (SPEC_A_F16 != 0u) {
+        a_f16_idx += 4u;
+        a_f16_idx_hi += 4u;
+        if (a_valid) pa_f16 = A4_u.data[a_f16_idx];
+        if (SPEC_TILE_M == 128u && a_valid_hi) pa_f16_hi = A4_u.data[a_f16_idx_hi];
+      } else {
+        if (a_valid) {
           load_a8_split_u2(A4, ga_row, nt * 8u + a_c * 2u, k_v4, pah0, pah1, pal0, pal1, ps8);
         }
-      }
-      if (SPEC_TILE_M == 128u && SPEC_A_F16 != 0u && a_valid_hi) {
-        load_a8_f16_u2(A2, ga_row_hi, nt * 8u + a_c * 2u, k_v4, pah0_hi, pah1_hi);
-      }
-      if (SPEC_A_F16 == 0u && SPEC_QUANT_MODE == 1u) {
-        ps8 += subgroupShuffleXor(ps8, 1u);
-        ps8 += subgroupShuffleXor(ps8, 2u);
+        if (SPEC_QUANT_MODE == 1u) {
+          ps8 += subgroupShuffleXor(ps8, 1u);
+          ps8 += subgroupShuffleXor(ps8, 2u);
+        }
       }
     }
 
