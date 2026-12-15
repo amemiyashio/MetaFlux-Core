@@ -68,15 +68,14 @@ shared uvec2 smemB[SPEC_NUM_STAGES * SB_STAGE];
 void unpack_w4_scaled_u2(uint w, float16_t sc, out uvec2 lo2, out uvec2 hi2) {
   const f16vec2 bias2 = f16vec2(-1032.0hf);
   const f16vec2 sc2 = f16vec2(sc);
-  const uint w_hi = w >> 16u;
-  const uint p0 = (w & 0x0000000Fu) | ((w & 0x000000F0u) << 12u) | 0x64006400u;
-  const uint p1 = ((w >> 8u) & 0x0000000Fu) | ((w & 0x0000F000u) << 4u) | 0x64006400u;
-  const uint p2 = (w_hi & 0x0000000Fu) | ((w_hi & 0x000000F0u) << 12u) | 0x64006400u;
-  const uint p3 = ((w_hi >> 8u) & 0x0000000Fu) | ((w_hi & 0x0000F000u) << 4u) | 0x64006400u;
-  lo2.x = pack32(float16BitsToUint16((uint16BitsToFloat16(unpack16(p0)) + bias2) * sc2));
-  lo2.y = pack32(float16BitsToUint16((uint16BitsToFloat16(unpack16(p1)) + bias2) * sc2));
-  hi2.x = pack32(float16BitsToUint16((uint16BitsToFloat16(unpack16(p2)) + bias2) * sc2));
-  hi2.y = pack32(float16BitsToUint16((uint16BitsToFloat16(unpack16(p3)) + bias2) * sc2));
+  const f16vec2 a04 = (uint16BitsToFloat16(unpack16((w & 0x000F000Fu) | 0x64006400u)) + bias2) * sc2;
+  const f16vec2 a15 = (uint16BitsToFloat16(unpack16(((w >> 4u) & 0x000F000Fu) | 0x64006400u)) + bias2) * sc2;
+  const f16vec2 a26 = (uint16BitsToFloat16(unpack16(((w >> 8u) & 0x000F000Fu) | 0x64006400u)) + bias2) * sc2;
+  const f16vec2 a37 = (uint16BitsToFloat16(unpack16(((w >> 12u) & 0x000F000Fu) | 0x64006400u)) + bias2) * sc2;
+  lo2.x = pack32(float16BitsToUint16(f16vec2(a04.x, a15.x)));
+  lo2.y = pack32(float16BitsToUint16(f16vec2(a26.x, a37.x)));
+  hi2.x = pack32(float16BitsToUint16(f16vec2(a04.y, a15.y)));
+  hi2.y = pack32(float16BitsToUint16(f16vec2(a26.y, a37.y)));
 }
 
 void store_tile(coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> mat,
@@ -163,11 +162,6 @@ void main() {
     return;
   }
 
-  Uvec4Buf A4 = Uvec4Buf(pc.a_addr);
-  Uvec2Buf Bq2 = Uvec2Buf(pc.b_addr);
-  UintBuf Bq1 = UintBuf(pc.b_addr);
-  F16Vec2Buf Sc2 = F16Vec2Buf(pc.scales_addr);
-  F16Buf Sc1 = F16Buf(pc.scales_addr);
   F32WriteBuf C = F32WriteBuf(pc.c_addr);
 
   const uint k_u4 = pc.K >> 3u;
@@ -210,13 +204,33 @@ void main() {
   coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc31 =
       coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
 
+  uint64_t a_base = pc.a_addr + uint64_t(tile_row) * uint64_t(pc.K) * 2ul + uint64_t(g_begin) * 64ul;
+  uint64_t a_base_hi = a_base + uint64_t(64u * pc.K) * 2ul;
+  uint64_t s_base = pc.scales_addr + (uint64_t(g_begin) * uint64_t(pc.N) + uint64_t(tile_col)) * 2ul;
+  uint64_t b_base = pc.b_addr + (uint64_t(g_begin) * 4ul * uint64_t(pc.N) + uint64_t(tile_col)) * 4ul;
+  const uint64_t s_step_b = uint64_t(pc.N) * 2ul;
+  const uint64_t b_step_b = uint64_t(pc.N) * 16ul;
+  const uint a_off_b = (a_r * k_u4 + a_c) << 4u;
+  const uint s2_off_b = b_local << 2u;
+  const uint b2_off_b = (b_kword * n2 + b_local) << 3u;
+  const uint s1_off_b = b_local << 1u;
+  const uint b1_off_b = (b_kword * pc.N + b_local) << 2u;
+
   // Register prefetch g = g_begin
-  uvec4 pa = a_valid ? A4.data[ga_row * k_u4 + g_begin * 4u + a_c] : uvec4(0u);
-  uvec4 pa_hi = a_valid_hi ? A4.data[ga_row_hi * k_u4 + g_begin * 4u + a_c] : uvec4(0u);
-  f16vec2 psc2 = (SPEC_TILE_N == 128u && b_valid) ? Sc2.data[g_begin * n2 + b_col2] : f16vec2(0.0hf);
-  uvec2 pw2 = (SPEC_TILE_N == 128u && b_valid) ? Bq2.data[(g_begin * 4u + b_kword) * n2 + b_col2] : uvec2(0u);
-  float16_t psc1 = (SPEC_TILE_N == 64u && b_valid) ? Sc1.data[g_begin * pc.N + b_col1] : float16_t(0.0hf);
-  uint pw1 = (SPEC_TILE_N == 64u && b_valid) ? Bq1.data[(g_begin * 4u + b_kword) * pc.N + b_col1] : 0u;
+  uvec4 pa = a_valid ? Uvec4Buf(a_base + uint64_t(a_off_b)).data[0] : uvec4(0u);
+  uvec4 pa_hi = a_valid_hi ? Uvec4Buf(a_base_hi + uint64_t(a_off_b)).data[0] : uvec4(0u);
+  f16vec2 psc2 = (SPEC_TILE_N == 128u && b_valid)
+                     ? F16Vec2Buf(s_base + uint64_t(s2_off_b)).data[0]
+                     : f16vec2(0.0hf);
+  uvec2 pw2 = (SPEC_TILE_N == 128u && b_valid)
+                  ? Uvec2Buf(b_base + uint64_t(b2_off_b)).data[0]
+                  : uvec2(0u);
+  float16_t psc1 = (SPEC_TILE_N == 64u && b_valid)
+                       ? F16Buf(s_base + uint64_t(s1_off_b)).data[0]
+                       : float16_t(0.0hf);
+  uint pw1 = (SPEC_TILE_N == 64u && b_valid)
+                 ? UintBuf(b_base + uint64_t(b1_off_b)).data[0]
+                 : 0u;
 
   if (SPEC_NUM_STAGES == 2u) {
     // 2-stage ping-pong prologue -> stage 0
@@ -279,18 +293,21 @@ void main() {
 
     const bool has_next = (g + 1u < g_end);
     if (has_next) {
-      const uint ng = g + 1u;
-      if (a_valid) pa = A4.data[ga_row * k_u4 + ng * 4u + a_c];
-      if (a_valid_hi) pa_hi = A4.data[ga_row_hi * k_u4 + ng * 4u + a_c];
+      a_base += 64ul;
+      a_base_hi += 64ul;
+      s_base += s_step_b;
+      b_base += b_step_b;
+      if (a_valid) pa = Uvec4Buf(a_base + uint64_t(a_off_b)).data[0];
+      if (a_valid_hi) pa_hi = Uvec4Buf(a_base_hi + uint64_t(a_off_b)).data[0];
       if (SPEC_TILE_N == 128u) {
         if (b_valid) {
-          psc2 = Sc2.data[ng * n2 + b_col2];
-          pw2 = Bq2.data[(ng * 4u + b_kword) * n2 + b_col2];
+          psc2 = F16Vec2Buf(s_base + uint64_t(s2_off_b)).data[0];
+          pw2 = Uvec2Buf(b_base + uint64_t(b2_off_b)).data[0];
         }
       } else {
         if (b_valid) {
-          psc1 = Sc1.data[ng * pc.N + b_col1];
-          pw1 = Bq1.data[(ng * 4u + b_kword) * pc.N + b_col1];
+          psc1 = F16Buf(s_base + uint64_t(s1_off_b)).data[0];
+          pw1 = UintBuf(b_base + uint64_t(b1_off_b)).data[0];
         }
       }
     }

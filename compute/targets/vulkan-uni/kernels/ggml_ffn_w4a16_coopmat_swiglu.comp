@@ -59,15 +59,14 @@ const float kNegLog2E = -1.4426950408889634;
 void unpack_w4_scaled_u2(uint w, float16_t sc, out uvec2 lo2, out uvec2 hi2) {
   const f16vec2 bias2 = f16vec2(-1032.0hf);
   const f16vec2 sc2 = f16vec2(sc);
-  const uint w_hi = w >> 16u;
-  const uint p0 = (w & 0x0000000Fu) | ((w & 0x000000F0u) << 12u) | 0x64006400u;
-  const uint p1 = ((w >> 8u) & 0x0000000Fu) | ((w & 0x0000F000u) << 4u) | 0x64006400u;
-  const uint p2 = (w_hi & 0x0000000Fu) | ((w_hi & 0x000000F0u) << 12u) | 0x64006400u;
-  const uint p3 = ((w_hi >> 8u) & 0x0000000Fu) | ((w_hi & 0x0000F000u) << 4u) | 0x64006400u;
-  lo2.x = pack32(float16BitsToUint16((uint16BitsToFloat16(unpack16(p0)) + bias2) * sc2));
-  lo2.y = pack32(float16BitsToUint16((uint16BitsToFloat16(unpack16(p1)) + bias2) * sc2));
-  hi2.x = pack32(float16BitsToUint16((uint16BitsToFloat16(unpack16(p2)) + bias2) * sc2));
-  hi2.y = pack32(float16BitsToUint16((uint16BitsToFloat16(unpack16(p3)) + bias2) * sc2));
+  const f16vec2 a04 = (uint16BitsToFloat16(unpack16((w & 0x000F000Fu) | 0x64006400u)) + bias2) * sc2;
+  const f16vec2 a15 = (uint16BitsToFloat16(unpack16(((w >> 4u) & 0x000F000Fu) | 0x64006400u)) + bias2) * sc2;
+  const f16vec2 a26 = (uint16BitsToFloat16(unpack16(((w >> 8u) & 0x000F000Fu) | 0x64006400u)) + bias2) * sc2;
+  const f16vec2 a37 = (uint16BitsToFloat16(unpack16(((w >> 12u) & 0x000F000Fu) | 0x64006400u)) + bias2) * sc2;
+  lo2.x = pack32(float16BitsToUint16(f16vec2(a04.x, a15.x)));
+  lo2.y = pack32(float16BitsToUint16(f16vec2(a26.x, a37.x)));
+  hi2.x = pack32(float16BitsToUint16(f16vec2(a04.y, a15.y)));
+  hi2.y = pack32(float16BitsToUint16(f16vec2(a26.y, a37.y)));
 }
 
 void store_edge_f16(coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> o,
@@ -138,12 +137,7 @@ void main() {
   const uint sg_rows16 = (SPEC_TILE_M >= 64u) ? 2u : 1u;
   const uint sg_cols16 = (SPEC_TILE_M == 16u) ? 1u : 2u;
 
-  Uvec4Buf A4 = Uvec4Buf(pc.a_addr);
-  const bool load_up = (tid >= 128u);
-  Uvec4Buf B4 = Uvec4Buf(load_up ? pc.bu_addr : pc.bg_addr);
-  Uvec2Buf B2 = Uvec2Buf(load_up ? pc.bu_addr : pc.bg_addr);
-  F16Vec4ReadBuf S4 = F16Vec4ReadBuf(load_up ? pc.su_addr : pc.sg_addr);
-  F16Vec2ReadBuf S2 = F16Vec2ReadBuf(load_up ? pc.su_addr : pc.sg_addr);
+  const bool load_up = (sg_id >= 4u);
 
   const uint k_u4 = pc.K >> 3u;
   const uint n4 = pc.N >> 2u;
@@ -187,21 +181,32 @@ void main() {
   coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> u11 =
       coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
 
-  uint a_idx = ga_row * k_u4 + a_c;
-  uint a_idx_hi = ga_row_hi * k_u4 + a_c;
-  uint s4_idx = b_col4;
-  uint b4_idx = b_kword * n4 + b_col4;
-  uint s2_idx = b_col2;
-  uint b2_idx = b_kword * n2 + b_col2;
-  const uint n4_x4 = n4 << 2u;
-  const uint n2_x4 = n2 << 2u;
+  uint64_t a_base = pc.a_addr + uint64_t(tile_row) * uint64_t(pc.K) * 2ul;
+  uint64_t a_base_hi = a_base + uint64_t(64u * pc.K) * 2ul;
+  uint64_t s_base = (load_up ? pc.su_addr : pc.sg_addr) + uint64_t(tile_col) * 2ul;
+  uint64_t b_base = (load_up ? pc.bu_addr : pc.bg_addr) + uint64_t(tile_col) * 4ul;
+  const uint64_t s_step_b = uint64_t(pc.N) * 2ul;
+  const uint64_t b_step_b = uint64_t(pc.N) * 16ul;
+  const uint a_off_b = (a_r * k_u4 + a_c) << 4u;
+  const uint s4_off_b = b_q4_local << 3u;
+  const uint b4_off_b = (b_kword * n4 + b_q4_local) << 4u;
+  const uint s2_off_b = b_q4_local << 2u;
+  const uint b2_off_b = (b_kword * n2 + b_q4_local) << 3u;
 
-  uvec4 pa = (groups > 0u && a_valid) ? A4.data[a_idx] : uvec4(0u);
-  uvec4 pa_hi = (groups > 0u && a_valid_hi) ? A4.data[a_idx_hi] : uvec4(0u);
-  f16vec4 psc = (SPEC_TILE_N == 128u && groups > 0u && b_valid) ? S4.data[s4_idx] : f16vec4(0.0hf);
-  uvec4 pw = (SPEC_TILE_N == 128u && groups > 0u && b_valid) ? B4.data[b4_idx] : uvec4(0u);
-  f16vec2 psc2 = (SPEC_TILE_N == 64u && groups > 0u && b_valid) ? S2.data[s2_idx] : f16vec2(0.0hf);
-  uvec2 pw2 = (SPEC_TILE_N == 64u && groups > 0u && b_valid) ? B2.data[b2_idx] : uvec2(0u);
+  uvec4 pa = (groups > 0u && a_valid) ? Uvec4Buf(a_base + uint64_t(a_off_b)).data[0] : uvec4(0u);
+  uvec4 pa_hi = (groups > 0u && a_valid_hi) ? Uvec4Buf(a_base_hi + uint64_t(a_off_b)).data[0] : uvec4(0u);
+  f16vec4 psc = (SPEC_TILE_N == 128u && groups > 0u && b_valid)
+                    ? F16Vec4ReadBuf(s_base + uint64_t(s4_off_b)).data[0]
+                    : f16vec4(0.0hf);
+  uvec4 pw = (SPEC_TILE_N == 128u && groups > 0u && b_valid)
+                 ? Uvec4Buf(b_base + uint64_t(b4_off_b)).data[0]
+                 : uvec4(0u);
+  f16vec2 psc2 = (SPEC_TILE_N == 64u && groups > 0u && b_valid)
+                     ? F16Vec2ReadBuf(s_base + uint64_t(s2_off_b)).data[0]
+                     : f16vec2(0.0hf);
+  uvec2 pw2 = (SPEC_TILE_N == 64u && groups > 0u && b_valid)
+                  ? Uvec2Buf(b_base + uint64_t(b2_off_b)).data[0]
+                  : uvec2(0u);
 
   for (uint g = 0u; g < groups; ++g) {
     if (a_in) {
@@ -267,21 +272,19 @@ void main() {
 
     const bool has_next = (g + 1u < groups);
     if (has_next) {
-      a_idx += 4u;
-      a_idx_hi += 4u;
-      if (a_valid) pa = A4.data[a_idx];
-      if (a_valid_hi) pa_hi = A4.data[a_idx_hi];
+      a_base += 64ul;
+      a_base_hi += 64ul;
+      s_base += s_step_b;
+      b_base += b_step_b;
+      if (a_valid) pa = Uvec4Buf(a_base + uint64_t(a_off_b)).data[0];
+      if (a_valid_hi) pa_hi = Uvec4Buf(a_base_hi + uint64_t(a_off_b)).data[0];
       if (b_valid) {
         if (SPEC_TILE_N == 64u) {
-          s2_idx += n2;
-          b2_idx += n2_x4;
-          psc2 = S2.data[s2_idx];
-          pw2 = B2.data[b2_idx];
+          psc2 = F16Vec2ReadBuf(s_base + uint64_t(s2_off_b)).data[0];
+          pw2 = Uvec2Buf(b_base + uint64_t(b2_off_b)).data[0];
         } else {
-          s4_idx += n4;
-          b4_idx += n4_x4;
-          psc = S4.data[s4_idx];
-          pw = B4.data[b4_idx];
+          psc = F16Vec4ReadBuf(s_base + uint64_t(s4_off_b)).data[0];
+          pw = Uvec4Buf(b_base + uint64_t(b4_off_b)).data[0];
         }
       }
     }

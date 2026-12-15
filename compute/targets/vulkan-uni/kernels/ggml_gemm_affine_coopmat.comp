@@ -78,33 +78,31 @@ shared float smemASum[SMEM_AS_LEN];
 
 void unpack_u4_exact_u2(uint w, out uvec2 lo2, out uvec2 hi2) {
   const f16vec2 bias2 = f16vec2(-1024.0hf);
-  const uint w_hi = w >> 16u;
-  const uint p0 = (w & 0x0000000Fu) | ((w & 0x000000F0u) << 12u) | 0x64006400u;
-  const uint p1 = ((w >> 8u) & 0x0000000Fu) | ((w & 0x0000F000u) << 4u) | 0x64006400u;
-  const uint p2 = (w_hi & 0x0000000Fu) | ((w_hi & 0x000000F0u) << 12u) | 0x64006400u;
-  const uint p3 = ((w_hi >> 8u) & 0x0000000Fu) | ((w_hi & 0x0000F000u) << 4u) | 0x64006400u;
-  lo2.x = pack32(float16BitsToUint16(uint16BitsToFloat16(unpack16(p0)) + bias2));
-  lo2.y = pack32(float16BitsToUint16(uint16BitsToFloat16(unpack16(p1)) + bias2));
-  hi2.x = pack32(float16BitsToUint16(uint16BitsToFloat16(unpack16(p2)) + bias2));
-  hi2.y = pack32(float16BitsToUint16(uint16BitsToFloat16(unpack16(p3)) + bias2));
+  const f16vec2 a04 = uint16BitsToFloat16(unpack16((w & 0x000F000Fu) | 0x64006400u)) + bias2;
+  const f16vec2 a15 = uint16BitsToFloat16(unpack16(((w >> 4u) & 0x000F000Fu) | 0x64006400u)) + bias2;
+  const f16vec2 a26 = uint16BitsToFloat16(unpack16(((w >> 8u) & 0x000F000Fu) | 0x64006400u)) + bias2;
+  const f16vec2 a37 = uint16BitsToFloat16(unpack16(((w >> 12u) & 0x000F000Fu) | 0x64006400u)) + bias2;
+  lo2.x = pack32(float16BitsToUint16(f16vec2(a04.x, a15.x)));
+  lo2.y = pack32(float16BitsToUint16(f16vec2(a26.x, a37.x)));
+  hi2.x = pack32(float16BitsToUint16(f16vec2(a04.y, a15.y)));
+  hi2.y = pack32(float16BitsToUint16(f16vec2(a26.y, a37.y)));
 }
 
 void unpack_i6_8_exact_u2(uint wlo, uint w2_half, out uvec2 lo2, out uvec2 hi2) {
   const f16vec2 bias2 = f16vec2(-1056.0hf);
-  const uint wlo_hi = wlo >> 16u;
-  const uint w2_hi = w2_half >> 8u;
-  const uint p0 = (wlo & 0x0000000Fu) | ((w2_half & 0x0003u) << 4u) |
-                  ((wlo & 0x000000F0u) << 12u) | ((w2_half & 0x000Cu) << 18u) | 0x64006400u;
-  const uint p1 = ((wlo >> 8u) & 0x0000000Fu) | (w2_half & 0x0030u) |
-                  ((wlo & 0x0000F000u) << 4u) | ((w2_half & 0x00C0u) << 14u) | 0x64006400u;
-  const uint p2 = (wlo_hi & 0x0000000Fu) | ((w2_hi & 0x0003u) << 4u) |
-                  ((wlo_hi & 0x000000F0u) << 12u) | ((w2_hi & 0x000Cu) << 18u) | 0x64006400u;
-  const uint p3 = ((wlo_hi >> 8u) & 0x0000000Fu) | (w2_hi & 0x0030u) |
-                  ((wlo_hi & 0x0000F000u) << 4u) | ((w2_hi & 0x00C0u) << 14u) | 0x64006400u;
-  lo2.x = pack32(float16BitsToUint16(uint16BitsToFloat16(unpack16(p0)) + bias2));
-  lo2.y = pack32(float16BitsToUint16(uint16BitsToFloat16(unpack16(p1)) + bias2));
-  hi2.x = pack32(float16BitsToUint16(uint16BitsToFloat16(unpack16(p2)) + bias2));
-  hi2.y = pack32(float16BitsToUint16(uint16BitsToFloat16(unpack16(p3)) + bias2));
+  const uint w2_exp = (w2_half & 0x00FFu) | ((w2_half & 0xFF00u) << 8u);
+  const uint p04 = (wlo & 0x000F000Fu) | ((w2_exp & 0x00030003u) << 4u) | 0x64006400u;
+  const uint p15 = ((wlo >> 4u) & 0x000F000Fu) | ((w2_exp & 0x000C000Cu) << 2u) | 0x64006400u;
+  const uint p26 = ((wlo >> 8u) & 0x000F000Fu) | (w2_exp & 0x00300030u) | 0x64006400u;
+  const uint p37 = ((wlo >> 12u) & 0x000F000Fu) | ((w2_exp & 0x00C000C0u) >> 2u) | 0x64006400u;
+  const f16vec2 a04 = uint16BitsToFloat16(unpack16(p04)) + bias2;
+  const f16vec2 a15 = uint16BitsToFloat16(unpack16(p15)) + bias2;
+  const f16vec2 a26 = uint16BitsToFloat16(unpack16(p26)) + bias2;
+  const f16vec2 a37 = uint16BitsToFloat16(unpack16(p37)) + bias2;
+  lo2.x = pack32(float16BitsToUint16(f16vec2(a04.x, a15.x)));
+  lo2.y = pack32(float16BitsToUint16(f16vec2(a26.x, a37.x)));
+  hi2.x = pack32(float16BitsToUint16(f16vec2(a04.y, a15.y)));
+  hi2.y = pack32(float16BitsToUint16(f16vec2(a26.y, a37.y)));
 }
 
 void load_a8_split_u2(Vec4Buf A4, uint row, uint k4_idx, uint k_v4,
@@ -127,34 +125,32 @@ void unpack_u4_scaled_u2(uint w, float sc, float off, out uvec2 lo2, out uvec2 h
   const vec2 bias2 = vec2(-1024.0);
   const vec2 sc2 = vec2(sc);
   const vec2 off2 = vec2(off);
-  const uint w_hi = w >> 16u;
-  const uint p0 = (w & 0x0000000Fu) | ((w & 0x000000F0u) << 12u) | 0x64006400u;
-  const uint p1 = ((w >> 8u) & 0x0000000Fu) | ((w & 0x0000F000u) << 4u) | 0x64006400u;
-  const uint p2 = (w_hi & 0x0000000Fu) | ((w_hi & 0x000000F0u) << 12u) | 0x64006400u;
-  const uint p3 = ((w_hi >> 8u) & 0x0000000Fu) | ((w_hi & 0x0000F000u) << 4u) | 0x64006400u;
-  lo2.x = pack32(float16BitsToUint16(f16vec2(fma(unpackHalf2x16(p0) + bias2, sc2, off2))));
-  lo2.y = pack32(float16BitsToUint16(f16vec2(fma(unpackHalf2x16(p1) + bias2, sc2, off2))));
-  hi2.x = pack32(float16BitsToUint16(f16vec2(fma(unpackHalf2x16(p2) + bias2, sc2, off2))));
-  hi2.y = pack32(float16BitsToUint16(f16vec2(fma(unpackHalf2x16(p3) + bias2, sc2, off2))));
+  const f16vec2 a04 = f16vec2(fma(unpackHalf2x16((w & 0x000F000Fu) | 0x64006400u) + bias2, sc2, off2));
+  const f16vec2 a15 = f16vec2(fma(unpackHalf2x16(((w >> 4u) & 0x000F000Fu) | 0x64006400u) + bias2, sc2, off2));
+  const f16vec2 a26 = f16vec2(fma(unpackHalf2x16(((w >> 8u) & 0x000F000Fu) | 0x64006400u) + bias2, sc2, off2));
+  const f16vec2 a37 = f16vec2(fma(unpackHalf2x16(((w >> 12u) & 0x000F000Fu) | 0x64006400u) + bias2, sc2, off2));
+  lo2.x = pack32(float16BitsToUint16(f16vec2(a04.x, a15.x)));
+  lo2.y = pack32(float16BitsToUint16(f16vec2(a26.x, a37.x)));
+  hi2.x = pack32(float16BitsToUint16(f16vec2(a04.y, a15.y)));
+  hi2.y = pack32(float16BitsToUint16(f16vec2(a26.y, a37.y)));
 }
 
 void unpack_i6_8_scaled_u2(uint wlo, uint w2_half, float sc, out uvec2 lo2, out uvec2 hi2) {
   const vec2 bias2 = vec2(-1056.0);
   const vec2 sc2 = vec2(sc);
-  const uint wlo_hi = wlo >> 16u;
-  const uint w2_hi = w2_half >> 8u;
-  const uint p0 = (wlo & 0x0000000Fu) | ((w2_half & 0x0003u) << 4u) |
-                  ((wlo & 0x000000F0u) << 12u) | ((w2_half & 0x000Cu) << 18u) | 0x64006400u;
-  const uint p1 = ((wlo >> 8u) & 0x0000000Fu) | (w2_half & 0x0030u) |
-                  ((wlo & 0x0000F000u) << 4u) | ((w2_half & 0x00C0u) << 14u) | 0x64006400u;
-  const uint p2 = (wlo_hi & 0x0000000Fu) | ((w2_hi & 0x0003u) << 4u) |
-                  ((wlo_hi & 0x000000F0u) << 12u) | ((w2_hi & 0x000Cu) << 18u) | 0x64006400u;
-  const uint p3 = ((wlo_hi >> 8u) & 0x0000000Fu) | (w2_hi & 0x0030u) |
-                  ((wlo_hi & 0x0000F000u) << 4u) | ((w2_hi & 0x00C0u) << 14u) | 0x64006400u;
-  lo2.x = pack32(float16BitsToUint16(f16vec2((unpackHalf2x16(p0) + bias2) * sc2)));
-  lo2.y = pack32(float16BitsToUint16(f16vec2((unpackHalf2x16(p1) + bias2) * sc2)));
-  hi2.x = pack32(float16BitsToUint16(f16vec2((unpackHalf2x16(p2) + bias2) * sc2)));
-  hi2.y = pack32(float16BitsToUint16(f16vec2((unpackHalf2x16(p3) + bias2) * sc2)));
+  const uint w2_exp = (w2_half & 0x00FFu) | ((w2_half & 0xFF00u) << 8u);
+  const uint p04 = (wlo & 0x000F000Fu) | ((w2_exp & 0x00030003u) << 4u) | 0x64006400u;
+  const uint p15 = ((wlo >> 4u) & 0x000F000Fu) | ((w2_exp & 0x000C000Cu) << 2u) | 0x64006400u;
+  const uint p26 = ((wlo >> 8u) & 0x000F000Fu) | (w2_exp & 0x00300030u) | 0x64006400u;
+  const uint p37 = ((wlo >> 12u) & 0x000F000Fu) | ((w2_exp & 0x00C000C0u) >> 2u) | 0x64006400u;
+  const f16vec2 a04 = f16vec2((unpackHalf2x16(p04) + bias2) * sc2);
+  const f16vec2 a15 = f16vec2((unpackHalf2x16(p15) + bias2) * sc2);
+  const f16vec2 a26 = f16vec2((unpackHalf2x16(p26) + bias2) * sc2);
+  const f16vec2 a37 = f16vec2((unpackHalf2x16(p37) + bias2) * sc2);
+  lo2.x = pack32(float16BitsToUint16(f16vec2(a04.x, a15.x)));
+  lo2.y = pack32(float16BitsToUint16(f16vec2(a26.x, a37.x)));
+  hi2.x = pack32(float16BitsToUint16(f16vec2(a04.y, a15.y)));
+  hi2.y = pack32(float16BitsToUint16(f16vec2(a26.y, a37.y)));
 }
 
 void store_tile(coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> mat,
@@ -226,12 +222,6 @@ void main() {
   }
 
   Vec4Buf A4 = Vec4Buf(pc.a_addr);
-  Uvec4Buf A4_u = Uvec4Buf(pc.a_addr);
-  Uvec2Buf Q2 = Uvec2Buf(pc.q_addr);
-  UintBuf Q1 = UintBuf(pc.q_addr);
-  Vec2Buf Sc2 = Vec2Buf(pc.scales_addr);
-  Vec2Buf Off2 = Vec2Buf(pc.offsets_addr);
-  I8Buf SubS1 = I8Buf(pc.scales_addr);
   F16Buf SupD1 = F16Buf(pc.offsets_addr);
   F32WriteBuf C = F32WriteBuf(pc.out_addr);
   const bool has_off = (SPEC_QUANT_MODE == 1u) && (pc.offsets_addr != 0ul);
@@ -293,19 +283,34 @@ void main() {
   uint cached_sg = 0xFFFFFFFFu;
   float16_t cached_sup_h = float16_t(0.0hf);
 
-  uint a_f16_idx = ga_row * k_u4 + t_begin * 4u + a_c;
-  uint a_f16_idx_hi = ga_row_hi * k_u4 + t_begin * 4u + a_c;
-  uint q2_idx = (t_begin * 4u + b_kword) * n2 + b_col2;
-  uint sc2_idx = t_begin * n2 + b_col2;
-  const uint n2_x4 = n2 << 2u;
+  uint64_t a_f16_base = pc.a_addr + uint64_t(tile_row) * uint64_t(pc.K) * 2ul + uint64_t(t_begin) * 64ul;
+  uint64_t a_f16_base_hi = a_f16_base + uint64_t(64u * pc.K) * 2ul;
+  const uint a_f16_off_b = (a_r * k_u4 + a_c) << 4u;
+
+  uint64_t sc_base = pc.scales_addr + (uint64_t(t_begin) * uint64_t(pc.N) + uint64_t(tile_col)) * 4ul;
+  uint64_t off_base = pc.offsets_addr + (uint64_t(t_begin) * uint64_t(pc.N) + uint64_t(tile_col)) * 4ul;
+  uint64_t q2_base = pc.q_addr + (uint64_t(t_begin) * 4ul * uint64_t(pc.N) + uint64_t(tile_col)) * 4ul;
+  const uint64_t sc_step_b = uint64_t(pc.N) * 4ul;
+  const uint64_t q2_step_b = uint64_t(pc.N) * 16ul;
+  const uint sc_off_b = b_pair_local << 3u;
+  const uint q2_off_b = (b_kword * n2 + b_pair_local) << 3u;
+
+  uint64_t sub_base = pc.scales_addr + uint64_t(t_begin * 2u) * uint64_t(pc.N) + uint64_t(tile_col);
+  uint64_t i6_q0_base = pc.q_addr + (uint64_t(t_begin * 6u) * uint64_t(pc.N) + uint64_t(tile_col)) * 4ul;
+  uint64_t i6_q1_base = i6_q0_base + uint64_t(pc.N) * 4ul;
+  uint64_t i6_q2_base = i6_q0_base + uint64_t(pc.N) * 8ul;
+  const uint64_t sub_step_b = uint64_t(pc.N) * 2ul;
+  const uint64_t i6_q_step_b = uint64_t(pc.N) * 24ul;
+  const uint sub_off_b = i6_g_half * pc.N + i6_col_local;
+  const uint i6_q_off_b = (i6_g_half * 3u * pc.N + i6_col_local) << 2u;
 
   if (SPEC_QUANT_MODE == 1u) {
     if (b_valid) {
       if (b_kword == 0u || SPEC_A_F16 != 0u) {
-        psc = Sc2.data[sc2_idx];
-        poff = has_off ? Off2.data[sc2_idx] : vec2(0.0);
+        psc = Vec2Buf(sc_base + uint64_t(sc_off_b)).data[0];
+        poff = has_off ? Vec2Buf(off_base + uint64_t(sc_off_b)).data[0] : vec2(0.0);
       }
-      pw = Q2.data[q2_idx];
+      pw = Uvec2Buf(q2_base + uint64_t(q2_off_b)).data[0];
     }
   } else {
     if (i6_valid) {
@@ -313,22 +318,21 @@ void main() {
       const uint sg = g16 >> 4u;
       cached_sup_h = SupD1.data[sg * pc.N + i6_col];
       cached_sg = sg;
-      psub_i6 = SubS1.data[g16 * pc.N + i6_col];
-      const uint qb = g16 * 3u * pc.N + i6_col;
-      pw_i6_0 = Q1.data[qb];
-      pw_i6_1 = Q1.data[qb + pc.N];
-      pw_i6_hi = Q1.data[qb + 2u * pc.N];
+      psub_i6 = I8Buf(sub_base + uint64_t(sub_off_b)).data[0];
+      pw_i6_0 = UintBuf(i6_q0_base + uint64_t(i6_q_off_b)).data[0];
+      pw_i6_1 = UintBuf(i6_q1_base + uint64_t(i6_q_off_b)).data[0];
+      pw_i6_hi = UintBuf(i6_q2_base + uint64_t(i6_q_off_b)).data[0];
     }
   }
   if (a_valid) {
     if (SPEC_A_F16 != 0u) {
-      pa_f16 = A4_u.data[a_f16_idx];
+      pa_f16 = Uvec4Buf(a_f16_base + uint64_t(a_f16_off_b)).data[0];
     } else {
       load_a8_split_u2(A4, ga_row, t_begin * 8u + a_c * 2u, k_v4, pah0, pah1, pal0, pal1, ps8);
     }
   }
   if (SPEC_TILE_M == 128u && SPEC_A_F16 != 0u && a_valid_hi) {
-    pa_f16_hi = A4_u.data[a_f16_idx_hi];
+    pa_f16_hi = Uvec4Buf(a_f16_base_hi + uint64_t(a_f16_off_b)).data[0];
   }
   if (SPEC_A_F16 == 0u && SPEC_QUANT_MODE == 1u) {
     ps8 += subgroupShuffleXor(ps8, 1u);
@@ -401,16 +405,21 @@ void main() {
       // Issue raw Q/scale global loads FIRST (zero dependent ALU) before A Hi/Lo split so all
       // B+A DRAM latencies overlap cleanly with the subsequent WMMA math!
       if (SPEC_QUANT_MODE == 1u) {
+        sc_base += sc_step_b;
+        off_base += sc_step_b;
+        q2_base += q2_step_b;
         if (b_valid) {
-          sc2_idx += n2;
-          q2_idx += n2_x4;
           if (b_kword == 0u || SPEC_A_F16 != 0u) {
-            psc = Sc2.data[sc2_idx];
-            poff = has_off ? Off2.data[sc2_idx] : vec2(0.0);
+            psc = Vec2Buf(sc_base + uint64_t(sc_off_b)).data[0];
+            poff = has_off ? Vec2Buf(off_base + uint64_t(sc_off_b)).data[0] : vec2(0.0);
           }
-          pw = Q2.data[q2_idx];
+          pw = Uvec2Buf(q2_base + uint64_t(q2_off_b)).data[0];
         }
       } else {
+        sub_base += sub_step_b;
+        i6_q0_base += i6_q_step_b;
+        i6_q1_base += i6_q_step_b;
+        i6_q2_base += i6_q_step_b;
         if (i6_valid) {
           const uint ng16 = nt * 2u + i6_g_half;
           const uint nsg = ng16 >> 4u;
@@ -418,19 +427,20 @@ void main() {
             cached_sup_h = SupD1.data[nsg * pc.N + i6_col];
             cached_sg = nsg;
           }
-          psub_i6 = SubS1.data[ng16 * pc.N + i6_col];
-          const uint nqb = ng16 * 3u * pc.N + i6_col;
-          pw_i6_0 = Q1.data[nqb];
-          pw_i6_1 = Q1.data[nqb + pc.N];
-          pw_i6_hi = Q1.data[nqb + 2u * pc.N];
+          psub_i6 = I8Buf(sub_base + uint64_t(sub_off_b)).data[0];
+          pw_i6_0 = UintBuf(i6_q0_base + uint64_t(i6_q_off_b)).data[0];
+          pw_i6_1 = UintBuf(i6_q1_base + uint64_t(i6_q_off_b)).data[0];
+          pw_i6_hi = UintBuf(i6_q2_base + uint64_t(i6_q_off_b)).data[0];
         }
       }
       ps8 = 0.0;
       if (SPEC_A_F16 != 0u) {
-        a_f16_idx += 4u;
-        a_f16_idx_hi += 4u;
-        if (a_valid) pa_f16 = A4_u.data[a_f16_idx];
-        if (SPEC_TILE_M == 128u && a_valid_hi) pa_f16_hi = A4_u.data[a_f16_idx_hi];
+        a_f16_base += 64ul;
+        a_f16_base_hi += 64ul;
+        if (a_valid) pa_f16 = Uvec4Buf(a_f16_base + uint64_t(a_f16_off_b)).data[0];
+        if (SPEC_TILE_M == 128u && a_valid_hi) {
+          pa_f16_hi = Uvec4Buf(a_f16_base_hi + uint64_t(a_f16_off_b)).data[0];
+        }
       } else {
         if (a_valid) {
           load_a8_split_u2(A4, ga_row, nt * 8u + a_c * 2u, k_v4, pah0, pah1, pal0, pal1, ps8);
