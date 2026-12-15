@@ -83,6 +83,10 @@ enum ShaderId : std::uint32_t {
   SH_GEMM_AFFINE_I6B_COOPMAT64_F16,
   SH_GEMM_AFFINE_I6B_COOPMAT32_F16,
   SH_GEMM_AFFINE_I6B_COOPMAT16_F16,
+  SH_FFN_AFFINE_U4_COOPMAT128_SWIGLU,
+  SH_FFN_AFFINE_U4_COOPMAT64_SWIGLU,
+  SH_FFN_AFFINE_U4_COOPMAT32_SWIGLU,
+  SH_FFN_AFFINE_U4_COOPMAT16_SWIGLU,
   SH_GEMV_AFFINE_M1_I8,
   SH_GEMV_AFFINE_M1_U4_OFF,
   SH_GEMV_AFFINE_M1_U4_NOOFF,
@@ -253,6 +257,15 @@ constexpr std::array<ShaderSpec, SH_COUNT> kShaderSpecs = {{
                      {{{0U, 3U}, {1U, 32U}, {2U, 0U}, {3U, 1U}}}),
     make_spec_shader("ggml_gemm_affine_i6b_coopmat16_f16", "ggml_gemm_affine_coopmat", 56U, 4U,
                      {{{0U, 3U}, {1U, 16U}, {2U, 0U}, {3U, 1U}}}),
+    // Fused Precision-Preserving Affine U4 (Q4_K) FFN Gate+Up+SwiGLU -> Direct FP16 Output.
+    make_spec_shader("ggml_ffn_affine_u4_coopmat128_swiglu", "ggml_ffn_affine_u4_coopmat_swiglu", 80U, 3U,
+                     {{{0U, 128U}, {1U, 2U}, {2U, 512U}, {}}}),
+    make_spec_shader("ggml_ffn_affine_u4_coopmat64_swiglu", "ggml_ffn_affine_u4_coopmat_swiglu", 80U, 3U,
+                     {{{0U, 64U}, {1U, 0U}, {2U, 256U}, {}}}),
+    make_spec_shader("ggml_ffn_affine_u4_coopmat32_swiglu", "ggml_ffn_affine_u4_coopmat_swiglu", 80U, 3U,
+                     {{{0U, 32U}, {1U, 0U}, {2U, 256U}, {}}}),
+    make_spec_shader("ggml_ffn_affine_u4_coopmat16_swiglu", "ggml_ffn_affine_u4_coopmat_swiglu", 80U, 3U,
+                     {{{0U, 16U}, {1U, 0U}, {2U, 256U}, {}}}),
     // Affine GEMV specialized on quant mode & offset presence.
     make_spec_shader("ggml_gemv_affine_m1_i8", "ggml_gemv_affine_m1", 60U, 2U,
                      {{{0U, 0U}, {1U, 2U}, {}, {}}}),
@@ -387,10 +400,21 @@ struct alignas(8) PcGemmW4CoopMatQkv {
 static_assert(sizeof(PcGemmW4CoopMatQkv) == 128U, "PcGemmW4CoopMatQkv must be 128 bytes");
 static_assert(sizeof(mf_compute_matmul_qkv_request) != sizeof(mf_compute_ffn_swiglu_request),
               "mf_compute_matmul_qkv_request size collision on MF_COMPUTE_FFN");
+static_assert(sizeof(mf_compute_ffn_affine_swiglu_request) != sizeof(mf_compute_ffn_swiglu_request),
+              "mf_compute_ffn_affine_swiglu_request size collision with ffn_swiglu on MF_COMPUTE_FFN");
+static_assert(sizeof(mf_compute_ffn_affine_swiglu_request) != sizeof(mf_compute_matmul_qkv_request),
+              "mf_compute_ffn_affine_swiglu_request size collision with qkv on MF_COMPUTE_FFN");
 struct alignas(8) PcFfnW4CoopMat {
   std::uint64_t c_f16_addr, a_addr, bg_addr, sg_addr, bu_addr, su_addr;
   std::uint32_t M, N, K, pad;
 };
+struct alignas(8) PcFfnAffineU4CoopMat {
+  std::uint64_t c_f16_addr, a_addr;
+  std::uint64_t bg_addr, sg_addr, og_addr;
+  std::uint64_t bu_addr, su_addr, ou_addr;
+  std::uint32_t M, N, K, pad;
+};
+static_assert(sizeof(PcFfnAffineU4CoopMat) == 80U, "PcFfnAffineU4CoopMat must be 80 bytes");
 struct alignas(8) PcGemvW4Rows {
   std::uint64_t out_addr, a_addr, b_addr, scales_addr, bias_addr;
   std::uint32_t M, N, K, split_k, is_w4;
@@ -2089,7 +2113,7 @@ bool attn_get_mask_ranges(const mf_compute_attention_request* req, std::uint64_t
   if ((req->mask_pass & 1U) == 0U || req->mask == 0U || (!g_tls_capturing && req->n_kv < 128U)) {
     return true;
   }
-  const std::size_t needed = static_cast<std::size_t>(req->n_q) * 2U * sizeof(std::uint32_t);
+  const std::size_t needed = static_cast<std::size_t>(req->n_q) * 4U * sizeof(std::uint32_t);
   if (!ensure_attn_mask_ranges_buf(needed)) {
     return false;
   }
@@ -4016,6 +4040,97 @@ bool dispatch_matmul_qkv(const mf_compute_matmul_qkv_request* req,
       ++tls.saved_out_count;
     }
   }
+  res->batched = true;
+  res->gpu_seconds = now_seconds() - started;
+  return true;
+}
+
+bool dispatch_ffn_affine_swiglu(const mf_compute_ffn_affine_swiglu_request* req,
+                                mf_compute_matmul_result* res) noexcept {
+  if (!req || !res || !req->gate_weight || !req->up_weight || !req->m || !req->output_f16 ||
+      !req->activation_va || !req->output_va || !g_tls_graph_async || !state().coopmat_fp16) {
+    return false;
+  }
+  if (req->quant_flags != MF_GEMM_QUANT_U4_AFFINE_GROUP32 || req->quant_group_size != 32U) {
+    return false;
+  }
+  const mf_compute_affine_weight* wg = req->gate_weight;
+  const mf_compute_affine_weight* wu = req->up_weight;
+  const std::uint64_t gen = mf_vk_direct_generation();
+  if (!gen || wg->generation != gen || wu->generation != gen || wg->k != wu->k || wg->n != wu->n) {
+    return false;
+  }
+  const std::uint32_t m = req->m, n = wg->n, k = wg->k;
+  if (m < 16U || m > 2048U || !k || (k % 256U) != 0U || !n || (n % 128U) != 0U || n > 262144U ||
+      m > (UINT32_MAX - 1023U) / k || !wg->packed_va || !wg->scales_va || !wu->packed_va ||
+      !wu->scales_va) {
+    return false;
+  }
+  std::memset(res, 0, sizeof(*res));
+  bind_matmul_scratch_gen(gen);
+  auto& tls = g_mm_tls;
+
+  const std::size_t act_bytes = static_cast<std::size_t>(m) * k * sizeof(std::uint16_t);
+  const std::size_t out_f16_bytes = static_cast<std::size_t>(m) * n * sizeof(std::uint16_t);
+  const bool same_input = req->input_version != 0U && req->input_version == tls.saved_version &&
+                          gen == tls.saved_gen && req->activation_va == tls.saved_source &&
+                          m == tls.saved_m && k == tls.saved_k;
+  const bool reuse = tls.saved_cast_valid && tls.a_cap >= act_bytes && same_input;
+  const double started = now_seconds();
+
+  if ((!reuse && !ensure_scratch(&tls.a_cpu, &tls.a_va, &tls.a_cap, act_bytes)) ||
+      !ensure_scratch(&tls.a_alt_cpu, &tls.a_alt_va, &tls.a_alt_cap, out_f16_bytes)) {
+    return false;
+  }
+  if (!reuse) {
+    PcCastF32ToF16 cpc{tls.a_va, req->activation_va, m * k, 0U};
+    if (!submit_shader(SH_CAST_F32_TO_F16, &cpc, sizeof(cpc), div_ceil(div_ceil(m * k, 4U), 256U),
+                       1U, 1U, false, false)) {
+      return false;
+    }
+  }
+
+  const auto& s = state();
+  ShaderId sh = SH_FFN_AFFINE_U4_COOPMAT64_SWIGLU;
+  std::uint32_t tile_m = 64U;
+  if (s.hw_desc.batch_invariant != 0U || m <= 16U) {
+    sh = SH_FFN_AFFINE_U4_COOPMAT16_SWIGLU;
+    tile_m = 16U;
+  } else if (m <= 32U) {
+    sh = SH_FFN_AFFINE_U4_COOPMAT32_SWIGLU;
+    tile_m = 32U;
+  } else if (m >= 192U && div_ceil(m, 128U) * (n / 128U) >= s.cu_count * 3U) {
+    sh = SH_FFN_AFFINE_U4_COOPMAT128_SWIGLU;
+    tile_m = 128U;
+  }
+
+  PcFfnAffineU4CoopMat fpc{};
+  fpc.c_f16_addr = tls.a_alt_va;
+  fpc.a_addr = tls.a_va;
+  fpc.bg_addr = wg->packed_va;
+  fpc.sg_addr = wg->scales_va;
+  fpc.og_addr = wg->offsets_va;
+  fpc.bu_addr = wu->packed_va;
+  fpc.su_addr = wu->scales_va;
+  fpc.ou_addr = wu->offsets_va;
+  fpc.M = m;
+  fpc.N = n;
+  fpc.K = k;
+  if (!submit_shader(sh, &fpc, sizeof(fpc), n / 128U, div_ceil(m, tile_m), 1U, false, true)) {
+    return false;
+  }
+  std::swap(tls.a_cpu, tls.a_alt_cpu);
+  std::swap(tls.a_va, tls.a_alt_va);
+  std::swap(tls.a_cap, tls.a_alt_cap);
+  tls.saved_version = req->output_version;
+  tls.saved_gen = gen;
+  tls.saved_source = req->output_va;
+  tls.saved_m = m;
+  tls.saved_k = n;
+  tls.saved_cast_valid = (req->output_version != 0U);
+  tls.saved_out_count = 0U;
+  tls.partials_slot = 0U;
+  tls.partials_slot_stride = 0U;
   res->batched = true;
   res->gpu_seconds = now_seconds() - started;
   return true;
@@ -6351,6 +6466,13 @@ mf_backend_status_v1 mf_compute_vk_execute(mf_compute_context* context,
           call->result_size == sizeof(mf_compute_matmul_result)) {
         ok = dispatch_matmul_qkv(
             static_cast<const mf_compute_matmul_qkv_request*>(call->arguments),
+            static_cast<mf_compute_matmul_result*>(call->result));
+        break;
+      }
+      if (call->argument_size == sizeof(mf_compute_ffn_affine_swiglu_request) &&
+          call->result_size == sizeof(mf_compute_matmul_result)) {
+        ok = dispatch_ffn_affine_swiglu(
+            static_cast<const mf_compute_ffn_affine_swiglu_request*>(call->arguments),
             static_cast<mf_compute_matmul_result*>(call->result));
         break;
       }

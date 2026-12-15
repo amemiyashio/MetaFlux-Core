@@ -1,13 +1,16 @@
 #version 460
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_vote : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference2 : require
 #extension GL_EXT_shader_16bit_storage : require
 
-// Precomputes per-query [first_active_tile16, last_active_tile16_end) from F16 attention mask.
-// Cached once per graph epoch and reused across all 28 layers -> ~64x mask skip on 64way unified KV!
+// Precomputes per-query [first_active_tile16, last_active_tile16_end) in data[0..n_q-1] AND
+// exact contiguous all-zero mask interval [cmin, cmax_end) in data[n_q..2*n_q-1] (0xFFFFFFFFu
+// sentinel if non-contiguous or non-zero finite bias). Reused across all 28 layers -> eliminates
+// 100% of mask VMEM reads and 1 s_barrier/tile in FA2 CoopMat & Sparse WMMA!
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer Uvec2Out {
@@ -37,8 +40,24 @@ layout(push_constant, std430) uniform Push {
   uint pad; // bit0: batched_streams (out_ranges_addr = descriptor table, 8*u64 per gl_WorkGroupID.z)
 } pc;
 
-shared uint s_min[8];
-shared uint s_max[8];
+shared uint s_cmin[8];
+shared uint s_cmax[8];
+shared uint s_zcnt[8];
+shared uint s_bad[8];
+
+void accum_half(uint h, uint col, inout uint cmin, inout uint cmax, inout uint zcnt, inout bool any_act,
+                inout bool bad) {
+  if (h != 0xFC00u) {
+    cmin = min(cmin, col);
+    cmax = max(cmax, col);
+    any_act = true;
+    if (h == 0u) {
+      zcnt += 1u;
+    } else {
+      bad = true;
+    }
+  }
+}
 
 void main() {
   const uint q = gl_WorkGroupID.y;
@@ -64,58 +83,77 @@ void main() {
   const uint lid = gl_LocalInvocationID.x;
   const uint64_t row_addr = mask_addr + uint64_t(q) * uint64_t(eff_mask_st_t) * 2ul;
 
-  uint my_min = 0xFFFFFFFFu;
-  uint my_max = 0u;
+  uint my_cmin = 0xFFFFFFFFu;
+  uint my_cmax = 0u;
+  uint my_zcnt = 0u;
   bool my_any = false;
+  bool my_bad = false;
 
   if ((row_addr & 15ul) == 0ul) {
     const uint n8 = eff_n_kv >> 3u;
     Uvec4In m4 = Uvec4In(row_addr);
     for (uint i8 = lid; i8 < n8; i8 += 256u) {
       const uvec4 v = m4.data[i8];
-      if (v.x != 0xFC00FC00u || v.y != 0xFC00FC00u || v.z != 0xFC00FC00u || v.w != 0xFC00FC00u) {
-        const uint t = i8 >> 1u;
-        my_min = min(my_min, t);
-        my_max = max(my_max, t);
+      if ((v.x | v.y | v.z | v.w) == 0u) {
+        const uint c0 = i8 << 3u;
+        my_cmin = min(my_cmin, c0);
+        my_cmax = max(my_cmax, c0 + 7u);
+        my_zcnt += 8u;
         my_any = true;
+      } else if (v.x != 0xFC00FC00u || v.y != 0xFC00FC00u || v.z != 0xFC00FC00u || v.w != 0xFC00FC00u) {
+        const uint c0 = i8 << 3u;
+        accum_half(v.x & 0xFFFFu, c0 + 0u, my_cmin, my_cmax, my_zcnt, my_any, my_bad);
+        accum_half(v.x >> 16u,    c0 + 1u, my_cmin, my_cmax, my_zcnt, my_any, my_bad);
+        accum_half(v.y & 0xFFFFu, c0 + 2u, my_cmin, my_cmax, my_zcnt, my_any, my_bad);
+        accum_half(v.y >> 16u,    c0 + 3u, my_cmin, my_cmax, my_zcnt, my_any, my_bad);
+        accum_half(v.z & 0xFFFFu, c0 + 4u, my_cmin, my_cmax, my_zcnt, my_any, my_bad);
+        accum_half(v.z >> 16u,    c0 + 5u, my_cmin, my_cmax, my_zcnt, my_any, my_bad);
+        accum_half(v.w & 0xFFFFu, c0 + 6u, my_cmin, my_cmax, my_zcnt, my_any, my_bad);
+        accum_half(v.w >> 16u,    c0 + 7u, my_cmin, my_cmax, my_zcnt, my_any, my_bad);
       }
     }
     U16In m1 = U16In(row_addr);
     for (uint c = (n8 << 3u) + lid; c < eff_n_kv; c += 256u) {
-      if (uint(m1.data[c]) != 0xFC00u) {
-        const uint t = c >> 4u;
-        my_min = min(my_min, t);
-        my_max = max(my_max, t);
-        my_any = true;
-      }
+      accum_half(uint(m1.data[c]), c, my_cmin, my_cmax, my_zcnt, my_any, my_bad);
     }
   } else {
     U16In m1 = U16In(row_addr);
     for (uint c = lid; c < eff_n_kv; c += 256u) {
-      if (uint(m1.data[c]) != 0xFC00u) {
-        const uint t = c >> 4u;
-        my_min = min(my_min, t);
-        my_max = max(my_max, t);
-        my_any = true;
-      }
+      accum_half(uint(m1.data[c]), c, my_cmin, my_cmax, my_zcnt, my_any, my_bad);
     }
   }
 
-  const uint w_min = subgroupMin(my_min);
-  const uint w_max = subgroupMax(my_any ? (my_max + 1u) : 0u);
+  const uint w_cmin = subgroupMin(my_cmin);
+  const uint w_cmax = subgroupMax(my_any ? (my_cmax + 1u) : 0u);
+  const uint w_zcnt = subgroupAdd(my_zcnt);
+  const uint w_bad = subgroupAny(my_bad) ? 1u : 0u;
   if (subgroupElect()) {
-    s_min[gl_SubgroupID] = w_min;
-    s_max[gl_SubgroupID] = w_max;
+    s_cmin[gl_SubgroupID] = w_cmin;
+    s_cmax[gl_SubgroupID] = w_cmax;
+    s_zcnt[gl_SubgroupID] = w_zcnt;
+    s_bad[gl_SubgroupID] = w_bad;
   }
   barrier();
 
   if (lid == 0u) {
-    uint gmin = s_min[0];
-    uint gmax = s_max[0];
+    uint gcmin = s_cmin[0];
+    uint gcmax = s_cmax[0];
+    uint gzcnt = s_zcnt[0];
+    uint gbad = s_bad[0];
     for (uint w = 1u; w < gl_NumSubgroups; ++w) {
-      gmin = min(gmin, s_min[w]);
-      gmax = max(gmax, s_max[w]);
+      gcmin = min(gcmin, s_cmin[w]);
+      gcmax = max(gcmax, s_cmax[w]);
+      gzcnt += s_zcnt[w];
+      gbad |= s_bad[w];
     }
-    Uvec2Out(out_ranges_addr).data[q] = (gmax > gmin) ? uvec2(gmin, gmax) : uvec2(0u, 0u);
+    Uvec2Out Out = Uvec2Out(out_ranges_addr);
+    if (gcmax > gcmin) {
+      Out.data[q] = uvec2(gcmin >> 4u, (gcmax + 15u) >> 4u);
+      const bool exact_zero = (gbad == 0u) && (gzcnt == (gcmax - gcmin));
+      Out.data[pc.n_q + q] = exact_zero ? uvec2(gcmin, gcmax) : uvec2(0xFFFFFFFFu, 0u);
+    } else {
+      Out.data[q] = uvec2(0u, 0u);
+      Out.data[pc.n_q + q] = (gbad == 0u) ? uvec2(0u, 0u) : uvec2(0xFFFFFFFFu, 0u);
+    }
   }
 }

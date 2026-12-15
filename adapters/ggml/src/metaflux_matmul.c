@@ -528,7 +528,18 @@ bool mf_mul_mat_dispatch_ffn_swiglu(struct ggml_tensor *gate_node, struct ggml_t
                                     struct ggml_tensor *glu_node, uint64_t in_version,
                                     uint64_t out_version, bool output_f16) {
     if (!mf_mul_mat_supported(gate_node) || !mf_mul_mat_supported(up_node) || !glu_node) return false;
-    if (mf_affine_weight_selected(gate_node->src[0]) || mf_affine_weight_selected(up_node->src[0])) return false;
+    if (mf_affine_weight_selected(gate_node->src[0]) || mf_affine_weight_selected(up_node->src[0])) {
+#ifdef METAFLUX_GGML_BACKEND_VULKAN
+        if (mf_affine_weight_selected(gate_node->src[0]) && mf_affine_weight_selected(up_node->src[0])) {
+            if (!mf_affine_ffn_swiglu(gate_node, up_node, glu_node, in_version, out_version, output_f16)) {
+                return false;
+            }
+            g_prefill_dispatches += 2;
+            return true;
+        }
+#endif
+        return false;
+    }
     mf_weight_t *w_gate = mf_weight_get(gate_node->src[0]);
     mf_weight_t *w_up = mf_weight_get(up_node->src[0]);
     if (!w_gate || !w_up || !w_gate->math.w4 || !w_up->math.w4) return false;

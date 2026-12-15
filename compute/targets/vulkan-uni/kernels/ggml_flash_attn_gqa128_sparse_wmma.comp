@@ -268,9 +268,20 @@ void main() {
     eff_n_kv = min(eff_n_kv, causal_base + 1u);
   }
   uint kv_end = eff_n_kv;
+  bool exact_zero = false;
+  uint exact_begin = 0u;
+  uint exact_end = 0u;
   if (has_mask && ranges_addr != 0ul) {
-    const uvec2 rng = Uvec2In(ranges_addr).data[0];
+    Uvec2In R = Uvec2In(ranges_addr);
+    const uvec2 rng = R.data[0];
     kv_end = min(kv_end, rng.y << 4u);
+    const uvec2 ex = R.data[pc.n_q];
+    if (ex.x != 0xFFFFFFFFu) {
+      exact_zero = true;
+      exact_begin = ex.x;
+      exact_end = ex.y;
+      kv_end = min(kv_end, exact_end);
+    }
   }
 
   const uint64_t k_unit = split_kv ? (k_q8 ? 136ul : (k_q4 ? 72ul : 256ul))
@@ -312,7 +323,7 @@ void main() {
   uvec4 kq1_v0 = uvec4(0u), kq1_v1 = uvec4(0u);
   uint16_t pre_mask = uint16_t(0xFC00u);
   if (cur_p < my_p_end && k_q8) {
-    if (has_mask && tid < 64u) {
+    if (has_mask && !exact_zero && tid < 64u) {
       pre_mask = (tid < page_len) ? U16In(mask_addr).data[page_kv + tid] : uint16_t(0xFC00u);
     }
     const uint64_t k_p0_base = k_head_addr + uint64_t(page_kv) * k_row_bytes;
@@ -366,7 +377,7 @@ void main() {
   while (cur_p < my_p_end) {
     // Stage 1: Unpack prefetched Q8_0 K (or load F16/Q4_0 K) into smemKV[0..63] (+ page mask)
     if (k_q8) {
-      if (has_mask && tid < 64u) {
+      if (has_mask && !exact_zero && tid < 64u) {
         smemMask[tid] = pre_mask;
       }
       const uint kb0_off = load_j0 * KV_STRIDE + load_blk * 8u;
@@ -382,7 +393,7 @@ void main() {
         for (uint g = 0u; g < 8u; ++g) smemKV[kb1_off + g] = uvec2(0u);
       }
     } else {
-      if (has_mask && tid < 64u) {
+      if (has_mask && !exact_zero && tid < 64u) {
         smemMask[tid] = (tid < page_len) ? U16In(mask_addr).data[page_kv + tid] : uint16_t(0xFC00u);
       }
       if (!k_quant) {
@@ -438,7 +449,12 @@ void main() {
       const uint sg_len = min(16u, page_len - sg_kv_row);
       uint my_mb = 0u;
       if (has_mask && lane < 16u) {
-        my_mb = (lane < sg_len) ? uint(smemMask[sg_kv_row + lane]) : 0xFC00u;
+        if (exact_zero) {
+          const uint k_idx = page_kv + sg_kv_row + lane;
+          my_mb = (lane < sg_len && k_idx >= exact_begin && k_idx < exact_end) ? 0u : 0xFC00u;
+        } else {
+          my_mb = (lane < sg_len) ? uint(smemMask[sg_kv_row + lane]) : 0xFC00u;
+        }
       }
       const bool sg_any_unmasked = !has_mask || subgroupAny(lane < sg_len && my_mb != 0xFC00u);
       const bool sg_all_zero_mask =
@@ -487,9 +503,16 @@ void main() {
               float v = -3.402823466e+38;
               if (col < sg_len) {
                 if (has_mask) {
-                  const uint mbits = uint(smemMask[sg_kv_row + col]);
-                  if (mbits != 0xFC00u) {
-                    v = raw[c] + unpackHalf2x16(mbits).x;
+                  if (exact_zero) {
+                    const uint k_idx = page_kv + sg_kv_row + col;
+                    if (k_idx >= exact_begin && k_idx < exact_end) {
+                      v = raw[c];
+                    }
+                  } else {
+                    const uint mbits = uint(smemMask[sg_kv_row + col]);
+                    if (mbits != 0xFC00u) {
+                      v = raw[c] + unpackHalf2x16(mbits).x;
+                    }
                   }
                 } else {
                   v = raw[c];
@@ -606,7 +629,7 @@ void main() {
     uint nxt_plen = 0u;
     const uint nxt_p = next_valid_page(selected_pages_addr, cur_p + 1u, my_p_end, kv_end, nxt_pkv, nxt_plen);
     if (nxt_p < my_p_end && k_q8) {
-      if (has_mask && tid < 64u) {
+      if (has_mask && !exact_zero && tid < 64u) {
         pre_mask = (tid < nxt_plen) ? U16In(mask_addr).data[nxt_pkv + tid] : uint16_t(0xFC00u);
       }
       const uint64_t k_n0_base = k_head_addr + uint64_t(nxt_pkv) * k_row_bytes;

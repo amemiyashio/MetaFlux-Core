@@ -307,6 +307,133 @@ int main(int argc, char **argv) {
         }
     }
 
+    /* Verify fused affine Q4_K Gate+Up+SwiGLU -> direct FP16 -> Q6_K ffn_down parity across all
+     * CoopMat tile sizes (BM={16,32,64,128}, including non-multiple edge tile M=200). */
+    {
+        const int ffn_rows[4] = {16, 32, 64, 200};
+        const int ffn_ns[4]   = {256, 256, 256, 2304};
+        const int k = 256;
+        for (int ri = 0; ri < 4; ++ri) {
+            const int m = ffn_rows[ri];
+            const int n = ffn_ns[ri];
+            struct ggml_init_params p = {
+                .mem_size = ggml_tensor_overhead() * 24 + ggml_graph_overhead() * 2,
+                .no_alloc = true,
+            };
+            struct ggml_context * c = ggml_init(p);
+            struct ggml_tensor * x = ggml_new_tensor_2d(c, GGML_TYPE_F32, k, m);
+            struct ggml_tensor * g = ggml_new_tensor_1d(c, GGML_TYPE_F32, k);
+            struct ggml_tensor * wg = ggml_new_tensor_2d(c, GGML_TYPE_Q4_K, k, n);
+            struct ggml_tensor * wu = ggml_new_tensor_2d(c, GGML_TYPE_Q4_K, k, n);
+            struct ggml_tensor * wd = ggml_new_tensor_2d(c, GGML_TYPE_Q6_K, n, k);
+            ggml_set_name(wg, "blk.0.ffn_gate.weight");
+            ggml_set_name(wu, "blk.0.ffn_up.weight");
+            ggml_set_name(wd, "blk.0.ffn_down.weight");
+            struct ggml_tensor * rn = ggml_rms_norm(c, x, 1e-6f);
+            struct ggml_tensor * xn = ggml_mul(c, rn, g);
+            struct ggml_tensor * gate = ggml_mul_mat(c, wg, xn);
+            struct ggml_tensor * up = ggml_mul_mat(c, wu, xn);
+            struct ggml_tensor * glu = ggml_swiglu_split(c, gate, up);
+            struct ggml_tensor * o = ggml_mul_mat(c, wd, glu);
+            struct ggml_cgraph * gr = ggml_new_graph(c);
+            ggml_build_forward_expand(gr, o);
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(c, buft);
+            const int row_cap = (n > k) ? n : k;
+            float * row = (float *) malloc((size_t) row_cap * sizeof(float));
+            float * deq_g = (float *) malloc((size_t) n * (size_t) k * sizeof(float));
+            float * deq_u = (float *) malloc((size_t) n * (size_t) k * sizeof(float));
+            float * deq_d = (float *) malloc((size_t) k * (size_t) n * sizeof(float));
+            float * mid_f16 = (float *) malloc((size_t) n * sizeof(float));
+            bool ffn_ok = (buf != NULL && row != NULL && deq_g != NULL && deq_u != NULL &&
+                           deq_d != NULL && mid_f16 != NULL);
+            if (ffn_ok) {
+                for (int col = 0; col < n; ++col) {
+                    for (int i = 0; i < k; ++i) {
+                        row[i] = 0.45f * sinf((float) i * 0.19f + (float) col * 0.27f) +
+                                 0.13f * cosf((float) i * 0.07f - (float) col * 0.23f);
+                    }
+                    void * dg = (char *) wg->data + (size_t) col * wg->nb[1];
+                    quantize_row_q4_K_ref(row, dg, k);
+                    dequantize_row_q4_K(dg, deq_g + (size_t) col * (size_t) k, k);
+
+                    for (int i = 0; i < k; ++i) {
+                        row[i] = 0.41f * cosf((float) i * 0.13f + (float) col * 0.31f) -
+                                 0.17f * sinf((float) i * 0.05f + (float) col * 0.19f);
+                    }
+                    void * du = (char *) wu->data + (size_t) col * wu->nb[1];
+                    quantize_row_q4_K_ref(row, du, k);
+                    dequantize_row_q4_K(du, deq_u + (size_t) col * (size_t) k, k);
+                }
+                for (int col = 0; col < k; ++col) {
+                    for (int i = 0; i < n; ++i) {
+                        row[i] = 0.39f * sinf((float) i * 0.11f - (float) col * 0.29f) +
+                                 0.14f * cosf((float) i * 0.09f + (float) col * 0.17f);
+                    }
+                    void * dd = (char *) wd->data + (size_t) col * wd->nb[1];
+                    quantize_row_q6_K_ref(row, dd, n);
+                    dequantize_row_q6_K(dd, deq_d + (size_t) col * (size_t) n, n);
+                }
+                for (int i = 0; i < k; ++i) {
+                    ((float *) g->data)[i] = 0.85f + 0.35f * sinf((float) i * 0.11f);
+                }
+                for (int r = 0; r < m; ++r) {
+                    for (int i = 0; i < k; ++i) {
+                        ((float *) x->data)[(size_t) r * (size_t) k + (size_t) i] =
+                            0.33f * sinf((float) i * 0.23f + (float) r * 0.47f) +
+                            0.11f * cosf((float) i * 0.07f - (float) r * 0.13f);
+                    }
+                }
+                ffn_ok = (ggml_backend_graph_compute(backend, gr) == GGML_STATUS_SUCCESS);
+                double worst_l1 = 0.0;
+                for (int r = 0; r < m && ffn_ok; ++r) {
+                    double ss = 0.0;
+                    for (int i = 0; i < k; ++i) {
+                        const double v = (double) ((float *) x->data)[(size_t) r * (size_t) k + (size_t) i];
+                        ss += v * v;
+                    }
+                    const float inv_f = (float) (1.0 / sqrt(ss / (double) k + 1e-6));
+                    for (int i = 0; i < k; ++i) {
+                        row[i] = (float) ((_Float16) ((((float *) x->data)[(size_t) r * (size_t) k + (size_t) i] * inv_f) *
+                                                      ((float *) g->data)[i]));
+                    }
+                    for (int c_idx = 0; c_idx < n; ++c_idx) {
+                        double sg = 0.0;
+                        double su = 0.0;
+                        for (int i = 0; i < k; ++i) {
+                            sg += (double) row[i] * (double) ((_Float16) deq_g[(size_t) c_idx * (size_t) k + (size_t) i]);
+                            su += (double) row[i] * (double) ((_Float16) deq_u[(size_t) c_idx * (size_t) k + (size_t) i]);
+                        }
+                        const double sw = (sg / (1.0 + exp(-sg))) * su;
+                        mid_f16[c_idx] = (float) ((_Float16) sw);
+                    }
+                    for (int col = 0; col < k; ++col) {
+                        double want = 0.0;
+                        double l1 = 0.0;
+                        for (int i = 0; i < n; ++i) {
+                            const double term = (double) mid_f16[i] * (double) ((_Float16) deq_d[(size_t) col * (size_t) n + (size_t) i]);
+                            want += term;
+                            l1 += fabs(term);
+                        }
+                        const double got = (double) ((float *) o->data)[(size_t) r * (size_t) k + (size_t) col];
+                        if (!isfinite(got)) ffn_ok = false;
+                        worst_l1 = fmax(worst_l1, fabs(got - want) / fmax(1.0, l1));
+                    }
+                }
+                ffn_ok = ffn_ok && worst_l1 <= 1e-4;
+                printf("{\"case\":\"fused-ffn-affine-q4k-swiglu-q6k\",\"m\":%d,\"n\":%d,\"k\":%d,\"worst_l1\":%.9g,\"passed\":%s}\n",
+                       m, n, k, worst_l1, ffn_ok ? "true" : "false");
+            }
+            free(row);
+            free(deq_g);
+            free(deq_u);
+            free(deq_d);
+            free(mid_f16);
+            if (buf) ggml_backend_buffer_free(buf);
+            ggml_free(c);
+            ok = ok && ffn_ok;
+        }
+    }
+
     ggml_backend_free(backend);
     return ok ? 0 : 1;
 }

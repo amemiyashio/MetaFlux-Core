@@ -59,6 +59,7 @@ KERNEL_SPECS = [
     ("ggml_split_k_reduce_swiglu", "ggml_split_k_reduce_swiglu.comp", "main", MODE_BDA_PUSH_CONST, 0, 40, 0),
     ("ggml_split_k_reduce_res_rmsnorm", "ggml_split_k_reduce_res_rmsnorm.comp", "main", MODE_BDA_PUSH_CONST, 32, 60, 0),
     ("ggml_gemm_affine_coopmat", "ggml_gemm_affine_coopmat.comp", "main", MODE_BDA_PUSH_CONST, 32, 56, 0),
+    ("ggml_ffn_affine_u4_coopmat_swiglu", "ggml_ffn_affine_u4_coopmat_swiglu.comp", "main", MODE_BDA_PUSH_CONST, 32, 80, 0),
     ("ggml_gemv_affine_m1", "ggml_gemv_affine_m1.comp", "main", MODE_BDA_PUSH_CONST, 32, 60, 0),
     ("ggml_gemv_affine", "ggml_gemv_affine.comp", "main", MODE_BDA_PUSH_CONST, 32, 60, 0),
     ("ggml_attn_mask_ranges_f16", "ggml_attn_mask_ranges_f16.comp", "main", MODE_BDA_PUSH_CONST, 32, 40, 0),

@@ -63,6 +63,18 @@ typedef struct mf_compute_ffn_swiglu_request {
   uint64_t input_version;
   uint64_t output_version;
 } mf_compute_ffn_swiglu_request;
+typedef struct mf_compute_ffn_affine_swiglu_request {
+  const mf_compute_affine_weight *gate_weight;
+  const mf_compute_affine_weight *up_weight;
+  uint32_t m;
+  uint32_t output_f16;
+  uint32_t quant_flags;
+  uint32_t quant_group_size;
+  uint64_t activation_va;
+  uint64_t output_va;
+  uint64_t input_version;
+  uint64_t output_version;
+} mf_compute_ffn_affine_swiglu_request;
 typedef struct mf_compute_matmul_qkv_request {
   const mf_compute_weight *weights[3];
   uint64_t output_va[3];

@@ -261,3 +261,40 @@ bool mf_affine_matmul_versioned(struct ggml_tensor *node, uint64_t version) {
 bool mf_affine_matmul(struct ggml_tensor *node) {
     return mf_affine_matmul_versioned(node, 0ULL);
 }
+bool mf_affine_ffn_swiglu(struct ggml_tensor * gate_node, struct ggml_tensor * up_node,
+                          struct ggml_tensor * glu_node, uint64_t in_version,
+                          uint64_t out_version, bool output_f16) {
+#ifdef METAFLUX_GGML_BACKEND_VULKAN
+    if (!output_f16 || !gate_node || !up_node || !glu_node) return false;
+    if (gate_node->src[0]->type != GGML_TYPE_Q4_K || up_node->src[0]->type != GGML_TYPE_Q4_K) {
+        return false;
+    }
+    entry * eg = get_weight_entry(gate_node->src[0]);
+    entry * eu = get_weight_entry(up_node->src[0]);
+    if (!eg || !eu || eg->quant_flags != MF_GEMM_QUANT_U4_AFFINE_GROUP32 ||
+        eu->quant_flags != MF_GEMM_QUANT_U4_AFFINE_GROUP32) {
+        return false;
+    }
+    mf_compute_ffn_affine_swiglu_request req = {0};
+    req.gate_weight = &eg->weight;
+    req.up_weight = &eu->weight;
+    req.m = (uint32_t) gate_node->src[1]->ne[1];
+    req.output_f16 = 1U;
+    req.quant_flags = eg->quant_flags;
+    req.quant_group_size = eg->group_size;
+    req.input_version = in_version;
+    req.output_version = out_version;
+    if (!mf_tensor_address(gate_node->src[1], &req.activation_va) ||
+        !mf_tensor_address(glu_node, &req.output_va)) {
+        return false;
+    }
+    mf_compute_matmul_result res = {0};
+    mf_compute_context context = mf_runtime_amd_context();
+    return mf_compute_invoke(&context, MF_COMPUTE_FFN, &req, sizeof(req), &res, sizeof(res)) ==
+           MF_BACKEND_SUCCESS;
+#else
+    (void)gate_node; (void)up_node; (void)glu_node;
+    (void)in_version; (void)out_version; (void)output_f16;
+    return false;
+#endif
+}

@@ -645,9 +645,22 @@ bool metaflux_can_fuse_gate_up_swiglu(const struct ggml_cgraph * cgraph, int ind
     else if (glu->src[0] == mm1 && glu->src[1] == mm0) { gate = mm1; up = mm0; }
     else return false;
     if (mf_use_table_count(uses, gate) != 1U || mf_use_table_count(uses, up) != 1U) return false;
-    if (!mf_mul_mat_supported(gate) || !mf_mul_mat_supported(up) ||
-        mf_affine_weight_selected(gate->src[0]) || mf_affine_weight_selected(up->src[0])) {
+    if (!mf_mul_mat_supported(gate) || !mf_mul_mat_supported(up)) {
         return false;
+    }
+    const bool gate_aff = mf_affine_weight_selected(gate->src[0]);
+    const bool up_aff = mf_affine_weight_selected(up->src[0]);
+    if (gate_aff || up_aff) {
+#ifdef METAFLUX_GGML_BACKEND_VULKAN
+        if (!(gate_aff && up_aff &&
+              gate->src[0]->type == GGML_TYPE_Q4_K && up->src[0]->type == GGML_TYPE_Q4_K &&
+              metaflux_affine_f16_coop_ok(gate->src[0], gate->src[1]->ne[1]) &&
+              metaflux_affine_f16_coop_ok(up->src[0], up->src[1]->ne[1]))) {
+            return false;
+        }
+#else
+        return false;
+#endif
     }
     if (gate->ne[0] != up->ne[0] || gate->ne[1] != up->ne[1] ||
         glu->ne[0] != gate->ne[0] || glu->ne[1] != gate->ne[1] ||
