@@ -193,6 +193,10 @@ void main() {
   const uint s2_off_b = b_q4_local << 2u;
   const uint b2_off_b = (b_kword * n2 + b_q4_local) << 3u;
 
+  const bool full_m = (tile_row + SPEC_TILE_M <= pc.M);
+  const bool full_n = (tile_col + SPEC_TILE_N <= pc.N);
+  const bool full_tile = full_m && full_n;
+
   uvec4 pa = (groups > 0u && a_valid) ? Uvec4Buf(a_base + uint64_t(a_off_b)).data[0] : uvec4(0u);
   uvec4 pa_hi = (groups > 0u && a_valid_hi) ? Uvec4Buf(a_base_hi + uint64_t(a_off_b)).data[0] : uvec4(0u);
   f16vec4 psc = (SPEC_TILE_N == 128u && groups > 0u && b_valid)
@@ -276,15 +280,27 @@ void main() {
       a_base_hi += 64ul;
       s_base += s_step_b;
       b_base += b_step_b;
-      if (a_valid) pa = Uvec4Buf(a_base + uint64_t(a_off_b)).data[0];
-      if (a_valid_hi) pa_hi = Uvec4Buf(a_base_hi + uint64_t(a_off_b)).data[0];
-      if (b_valid) {
+      if (full_tile) {
+        if (a_in) pa = Uvec4Buf(a_base + uint64_t(a_off_b)).data[0];
+        if (SPEC_TILE_M == 128u) pa_hi = Uvec4Buf(a_base_hi + uint64_t(a_off_b)).data[0];
         if (SPEC_TILE_N == 64u) {
           psc2 = F16Vec2ReadBuf(s_base + uint64_t(s2_off_b)).data[0];
           pw2 = Uvec2Buf(b_base + uint64_t(b2_off_b)).data[0];
         } else {
           psc = F16Vec4ReadBuf(s_base + uint64_t(s4_off_b)).data[0];
           pw = Uvec4Buf(b_base + uint64_t(b4_off_b)).data[0];
+        }
+      } else {
+        if (a_valid) pa = Uvec4Buf(a_base + uint64_t(a_off_b)).data[0];
+        if (a_valid_hi) pa_hi = Uvec4Buf(a_base_hi + uint64_t(a_off_b)).data[0];
+        if (b_valid) {
+          if (SPEC_TILE_N == 64u) {
+            psc2 = F16Vec2ReadBuf(s_base + uint64_t(s2_off_b)).data[0];
+            pw2 = Uvec2Buf(b_base + uint64_t(b2_off_b)).data[0];
+          } else {
+            psc = F16Vec4ReadBuf(s_base + uint64_t(s4_off_b)).data[0];
+            pw = Uvec4Buf(b_base + uint64_t(b4_off_b)).data[0];
+          }
         }
       }
     }

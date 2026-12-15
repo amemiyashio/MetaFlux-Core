@@ -97,16 +97,25 @@ shared uint smemTileAny[8u];              //     32 B (double-buffered sparse-ti
 
 const float kLog2E = 1.4426950408889634;
 
-uint unpack_q8_pair_f16(uint w, f16vec2 d2) {
-  const uint u = w ^ 0x8080u;
-  const uint p = (u & 0x00FFu) | ((u & 0xFF00u) << 8u) | 0x64006400u;
-  const f16vec2 v = (uint16BitsToFloat16(unpack16(p)) + f16vec2(-1152.0hf)) * d2;
-  return pack32(float16BitsToUint16(v));
+uvec2 unpack_q8_quad_f16(u16vec2 q2, f16vec2 d2) {
+  const uint u = pack32(q2) ^ 0x80808080u;
+  const f16vec2 a02 = (uint16BitsToFloat16(unpack16((u & 0x00FF00FFu) | 0x64006400u)) + f16vec2(-1152.0hf)) * d2;
+  const f16vec2 a13 = (uint16BitsToFloat16(unpack16(((u >> 8u) & 0x00FF00FFu) | 0x64006400u)) + f16vec2(-1152.0hf)) * d2;
+  return uvec2(pack32(float16BitsToUint16(f16vec2(a02.x, a13.x))),
+               pack32(float16BitsToUint16(f16vec2(a02.y, a13.y))));
 }
 
-uint unpack_q4_pair_f16(uint p, f16vec2 d2) {
-  const f16vec2 v = (uint16BitsToFloat16(unpack16(p)) + f16vec2(-1032.0hf)) * d2;
-  return pack32(float16BitsToUint16(v));
+void unpack_q4_quad_f16(u16vec2 q2, f16vec2 d2, out uvec2 lo_out, out uvec2 hi_out) {
+  const uint u = pack32(q2);
+  const f16vec2 bias2 = f16vec2(-1032.0hf);
+  const f16vec2 l02 = (uint16BitsToFloat16(unpack16((u & 0x000F000Fu) | 0x64006400u)) + bias2) * d2;
+  const f16vec2 l13 = (uint16BitsToFloat16(unpack16(((u >> 8u) & 0x000F000Fu) | 0x64006400u)) + bias2) * d2;
+  const f16vec2 h02 = (uint16BitsToFloat16(unpack16(((u >> 4u) & 0x000F000Fu) | 0x64006400u)) + bias2) * d2;
+  const f16vec2 h13 = (uint16BitsToFloat16(unpack16(((u >> 12u) & 0x000F000Fu) | 0x64006400u)) + bias2) * d2;
+  lo_out = uvec2(pack32(float16BitsToUint16(f16vec2(l02.x, l13.x))),
+                 pack32(float16BitsToUint16(f16vec2(l02.y, l13.y))));
+  hi_out = uvec2(pack32(float16BitsToUint16(f16vec2(h02.x, h13.x))),
+                 pack32(float16BitsToUint16(f16vec2(h02.y, h13.y))));
 }
 
 void load_kv_quant_block32(uint64_t row_addr, uint blk, bool is_q4, uint smem_row_off) {
@@ -117,10 +126,8 @@ void load_kv_quant_block32(uint64_t row_addr, uint blk, bool is_q4, uint smem_ro
     U16Vec4In Q4 = U16Vec4In(b + 2ul);
     [[dont_unroll]] for (uint q = 0u; q < 4u; ++q) {
       const u16vec4 qv = Q4.data[q];
-      smemKV[dst_base + q * 2u + 0u] =
-          uvec2(unpack_q8_pair_f16(uint(qv.x), d2), unpack_q8_pair_f16(uint(qv.y), d2));
-      smemKV[dst_base + q * 2u + 1u] =
-          uvec2(unpack_q8_pair_f16(uint(qv.z), d2), unpack_q8_pair_f16(uint(qv.w), d2));
+      smemKV[dst_base + q * 2u + 0u] = unpack_q8_quad_f16(qv.xy, d2);
+      smemKV[dst_base + q * 2u + 1u] = unpack_q8_quad_f16(qv.zw, d2);
     }
   } else {
     const uint64_t b = row_addr + uint64_t(blk) * 18ul;
@@ -128,19 +135,13 @@ void load_kv_quant_block32(uint64_t row_addr, uint blk, bool is_q4, uint smem_ro
     U16Vec4In Q4 = U16Vec4In(b + 2ul);
     [[dont_unroll]] for (uint q = 0u; q < 2u; ++q) {
       const u16vec4 v = Q4.data[q];
-      const uint w0 = uint(v.x), w1 = uint(v.y), w2 = uint(v.z), w3 = uint(v.w);
-      smemKV[dst_base + q * 2u + 0u] = uvec2(
-          unpack_q4_pair_f16((w0 & 0x0000000Fu) | ((w0 & 0x00000F00u) << 8u) | 0x64006400u, d2),
-          unpack_q4_pair_f16((w1 & 0x0000000Fu) | ((w1 & 0x00000F00u) << 8u) | 0x64006400u, d2));
-      smemKV[dst_base + q * 2u + 1u] = uvec2(
-          unpack_q4_pair_f16((w2 & 0x0000000Fu) | ((w2 & 0x00000F00u) << 8u) | 0x64006400u, d2),
-          unpack_q4_pair_f16((w3 & 0x0000000Fu) | ((w3 & 0x00000F00u) << 8u) | 0x64006400u, d2));
-      smemKV[dst_base + 4u + q * 2u + 0u] = uvec2(
-          unpack_q4_pair_f16(((w0 >> 4u) & 0x0000000Fu) | ((w0 & 0x0000F000u) << 4u) | 0x64006400u, d2),
-          unpack_q4_pair_f16(((w1 >> 4u) & 0x0000000Fu) | ((w1 & 0x0000F000u) << 4u) | 0x64006400u, d2));
-      smemKV[dst_base + 4u + q * 2u + 1u] = uvec2(
-          unpack_q4_pair_f16(((w2 >> 4u) & 0x0000000Fu) | ((w2 & 0x0000F000u) << 4u) | 0x64006400u, d2),
-          unpack_q4_pair_f16(((w3 >> 4u) & 0x0000000Fu) | ((w3 & 0x0000F000u) << 4u) | 0x64006400u, d2));
+      uvec2 lo0, hi0, lo1, hi1;
+      unpack_q4_quad_f16(v.xy, d2, lo0, hi0);
+      unpack_q4_quad_f16(v.zw, d2, lo1, hi1);
+      smemKV[dst_base + q * 2u + 0u] = lo0;
+      smemKV[dst_base + q * 2u + 1u] = lo1;
+      smemKV[dst_base + 4u + q * 2u + 0u] = hi0;
+      smemKV[dst_base + 4u + q * 2u + 1u] = hi1;
     }
   }
 }
@@ -148,44 +149,31 @@ void load_kv_quant_block32(uint64_t row_addr, uint blk, bool is_q4, uint smem_ro
 void store_kv_quant_q8_regs(uint16_t d_bits, u16vec4 qv0, u16vec4 qv1, u16vec4 qv2, u16vec4 qv3,
                             uint dst_base) {
   const f16vec2 d2 = f16vec2(uint16BitsToFloat16(d_bits));
-  smemKV[dst_base + 0u] = uvec2(unpack_q8_pair_f16(uint(qv0.x), d2), unpack_q8_pair_f16(uint(qv0.y), d2));
-  smemKV[dst_base + 1u] = uvec2(unpack_q8_pair_f16(uint(qv0.z), d2), unpack_q8_pair_f16(uint(qv0.w), d2));
-  smemKV[dst_base + 2u] = uvec2(unpack_q8_pair_f16(uint(qv1.x), d2), unpack_q8_pair_f16(uint(qv1.y), d2));
-  smemKV[dst_base + 3u] = uvec2(unpack_q8_pair_f16(uint(qv1.z), d2), unpack_q8_pair_f16(uint(qv1.w), d2));
-  smemKV[dst_base + 4u] = uvec2(unpack_q8_pair_f16(uint(qv2.x), d2), unpack_q8_pair_f16(uint(qv2.y), d2));
-  smemKV[dst_base + 5u] = uvec2(unpack_q8_pair_f16(uint(qv2.z), d2), unpack_q8_pair_f16(uint(qv2.w), d2));
-  smemKV[dst_base + 6u] = uvec2(unpack_q8_pair_f16(uint(qv3.x), d2), unpack_q8_pair_f16(uint(qv3.y), d2));
-  smemKV[dst_base + 7u] = uvec2(unpack_q8_pair_f16(uint(qv3.z), d2), unpack_q8_pair_f16(uint(qv3.w), d2));
+  smemKV[dst_base + 0u] = unpack_q8_quad_f16(qv0.xy, d2);
+  smemKV[dst_base + 1u] = unpack_q8_quad_f16(qv0.zw, d2);
+  smemKV[dst_base + 2u] = unpack_q8_quad_f16(qv1.xy, d2);
+  smemKV[dst_base + 3u] = unpack_q8_quad_f16(qv1.zw, d2);
+  smemKV[dst_base + 4u] = unpack_q8_quad_f16(qv2.xy, d2);
+  smemKV[dst_base + 5u] = unpack_q8_quad_f16(qv2.zw, d2);
+  smemKV[dst_base + 6u] = unpack_q8_quad_f16(qv3.xy, d2);
+  smemKV[dst_base + 7u] = unpack_q8_quad_f16(qv3.zw, d2);
 }
 
 void store_kv_quant_q4_regs(uint16_t d_bits, u16vec4 qv0, u16vec4 qv1, uint dst_base) {
   const f16vec2 d2 = f16vec2(uint16BitsToFloat16(d_bits));
-  const uint w00 = uint(qv0.x), w01 = uint(qv0.y), w02 = uint(qv0.z), w03 = uint(qv0.w);
-  const uint w10 = uint(qv1.x), w11 = uint(qv1.y), w12 = uint(qv1.z), w13 = uint(qv1.w);
-  smemKV[dst_base + 0u] = uvec2(
-      unpack_q4_pair_f16((w00 & 0x0000000Fu) | ((w00 & 0x00000F00u) << 8u) | 0x64006400u, d2),
-      unpack_q4_pair_f16((w01 & 0x0000000Fu) | ((w01 & 0x00000F00u) << 8u) | 0x64006400u, d2));
-  smemKV[dst_base + 1u] = uvec2(
-      unpack_q4_pair_f16((w02 & 0x0000000Fu) | ((w02 & 0x00000F00u) << 8u) | 0x64006400u, d2),
-      unpack_q4_pair_f16((w03 & 0x0000000Fu) | ((w03 & 0x00000F00u) << 8u) | 0x64006400u, d2));
-  smemKV[dst_base + 2u] = uvec2(
-      unpack_q4_pair_f16((w10 & 0x0000000Fu) | ((w10 & 0x00000F00u) << 8u) | 0x64006400u, d2),
-      unpack_q4_pair_f16((w11 & 0x0000000Fu) | ((w11 & 0x00000F00u) << 8u) | 0x64006400u, d2));
-  smemKV[dst_base + 3u] = uvec2(
-      unpack_q4_pair_f16((w12 & 0x0000000Fu) | ((w12 & 0x00000F00u) << 8u) | 0x64006400u, d2),
-      unpack_q4_pair_f16((w13 & 0x0000000Fu) | ((w13 & 0x00000F00u) << 8u) | 0x64006400u, d2));
-  smemKV[dst_base + 4u] = uvec2(
-      unpack_q4_pair_f16(((w00 >> 4u) & 0x0000000Fu) | ((w00 & 0x0000F000u) << 4u) | 0x64006400u, d2),
-      unpack_q4_pair_f16(((w01 >> 4u) & 0x0000000Fu) | ((w01 & 0x0000F000u) << 4u) | 0x64006400u, d2));
-  smemKV[dst_base + 5u] = uvec2(
-      unpack_q4_pair_f16(((w02 >> 4u) & 0x0000000Fu) | ((w02 & 0x0000F000u) << 4u) | 0x64006400u, d2),
-      unpack_q4_pair_f16(((w03 >> 4u) & 0x0000000Fu) | ((w03 & 0x0000F000u) << 4u) | 0x64006400u, d2));
-  smemKV[dst_base + 6u] = uvec2(
-      unpack_q4_pair_f16(((w10 >> 4u) & 0x0000000Fu) | ((w10 & 0x0000F000u) << 4u) | 0x64006400u, d2),
-      unpack_q4_pair_f16(((w11 >> 4u) & 0x0000000Fu) | ((w11 & 0x0000F000u) << 4u) | 0x64006400u, d2));
-  smemKV[dst_base + 7u] = uvec2(
-      unpack_q4_pair_f16(((w12 >> 4u) & 0x0000000Fu) | ((w12 & 0x0000F000u) << 4u) | 0x64006400u, d2),
-      unpack_q4_pair_f16(((w13 >> 4u) & 0x0000000Fu) | ((w13 & 0x0000F000u) << 4u) | 0x64006400u, d2));
+  uvec2 lo0, hi0, lo1, hi1, lo2, hi2, lo3, hi3;
+  unpack_q4_quad_f16(qv0.xy, d2, lo0, hi0);
+  unpack_q4_quad_f16(qv0.zw, d2, lo1, hi1);
+  unpack_q4_quad_f16(qv1.xy, d2, lo2, hi2);
+  unpack_q4_quad_f16(qv1.zw, d2, lo3, hi3);
+  smemKV[dst_base + 0u] = lo0;
+  smemKV[dst_base + 1u] = lo1;
+  smemKV[dst_base + 2u] = lo2;
+  smemKV[dst_base + 3u] = lo3;
+  smemKV[dst_base + 4u] = hi0;
+  smemKV[dst_base + 5u] = hi1;
+  smemKV[dst_base + 6u] = hi2;
+  smemKV[dst_base + 7u] = hi3;
 }
 
 // Epilogue-only helper for had64: uses dead upper smemQ[1088..2111] as scratch S (4*256 uvec2),
@@ -449,6 +437,8 @@ void main() {
 
   const uint kv_j = tid >> 2u;
   const uint kv_blk = tid & 3u;
+  const uint k_lane_off_b = kv_j * uint(k_row_bytes) + kv_blk * 34u;
+  const uint v_lane_off_b = kv_j * uint(v_row_bytes) + kv_blk * 18u;
   uint16_t kq8_d = uint16_t(0u);
   u16vec4 kq8_0 = u16vec4(0u), kq8_1 = u16vec4(0u), kq8_2 = u16vec4(0u), kq8_3 = u16vec4(0u);
   bool k_prefetched = false;
@@ -465,8 +455,9 @@ void main() {
     }
     if (valid0) {
       const uint tlen0 = min(BC, kv_end - kv0);
+      const uint64_t k_tile0_base = k_head_addr + uint64_t(kv0) * k_row_bytes;
       if (kv_j < tlen0) {
-        const uint64_t kb0 = k_head_addr + uint64_t(kv0 + kv_j) * k_row_bytes + uint64_t(kv_blk) * 34ul;
+        const uint64_t kb0 = k_tile0_base + uint64_t(k_lane_off_b);
         kq8_d = U16In(kb0).data[0];
         U16Vec4In KQ0 = U16Vec4In(kb0 + 2ul);
         kq8_0 = KQ0.data[0];
@@ -599,8 +590,9 @@ void main() {
     u16vec4 vq4_0 = u16vec4(0u);
     u16vec4 vq4_1 = u16vec4(0u);
     if (overlap_v_q4) {
+      const uint64_t v_tile_base = v_head_addr + uint64_t(kv_start) * v_row_bytes;
       if (kv_j < tile_len) {
-        const uint64_t vb_addr = v_head_addr + uint64_t(kv_start + kv_j) * v_row_bytes + uint64_t(kv_blk) * 18ul;
+        const uint64_t vb_addr = v_tile_base + uint64_t(v_lane_off_b);
         vq4_d = U16In(vb_addr).data[0];
         U16Vec4In VQ4 = U16Vec4In(vb_addr + 2ul);
         vq4_0 = VQ4.data[0];
@@ -799,9 +791,9 @@ void main() {
       }
       if (nxt_valid) {
         const uint nxt_tlen = min(BC, kv_end - nxt_kv);
+        const uint64_t k_nxt_base = k_head_addr + uint64_t(nxt_kv) * k_row_bytes;
         if (kv_j < nxt_tlen) {
-          const uint64_t kb_n =
-              k_head_addr + uint64_t(nxt_kv + kv_j) * k_row_bytes + uint64_t(kv_blk) * 34ul;
+          const uint64_t kb_n = k_nxt_base + uint64_t(k_lane_off_b);
           kq8_d = U16In(kb_n).data[0];
           U16Vec4In KQN = U16Vec4In(kb_n + 2ul);
           kq8_0 = KQN.data[0];
