@@ -51,6 +51,7 @@ enum ShaderId : std::uint32_t {
   SH_GEMM_W4A16_COOPMAT64_QKV,
   SH_GEMM_W4A16_COOPMAT32_QKV,
   SH_GEMM_W4A16_COOPMAT16_QKV,
+  SH_FFN_W4A16_COOPMAT128_128_SWIGLU,
   SH_FFN_W4A16_COOPMAT128_64_SWIGLU,
   SH_FFN_W4A16_COOPMAT64_SWIGLU,
   SH_FFN_W4A16_COOPMAT32_SWIGLU,
@@ -189,14 +190,16 @@ constexpr std::array<ShaderSpec, SH_COUNT> kShaderSpecs = {{
     make_spec_shader("ggml_gemm_w4a16_coopmat16_qkv", "ggml_gemm_w4a16_coopmat_qkv", 128U, 3U,
                      {{{0U, 16U}, {1U, 0U}, {2U, 128U}, {}}}),
     // Fused FFN SwiGLU CoopMat: single template specialized over BM in {16,32,64,128} x BN in {64,128}.
-    make_spec_shader("ggml_ffn_w4a16_coopmat128x64_swiglu", "ggml_ffn_w4a16_coopmat_swiglu", 64U, 3U,
-                     {{{0U, 128U}, {1U, 0U}, {2U, 64U}, {}}}),
-    make_spec_shader("ggml_ffn_w4a16_coopmat64_swiglu", "ggml_ffn_w4a16_coopmat_swiglu", 64U, 3U,
-                     {{{0U, 64U}, {1U, 0U}, {2U, 128U}, {}}}),
-    make_spec_shader("ggml_ffn_w4a16_coopmat32_swiglu", "ggml_ffn_w4a16_coopmat_swiglu", 64U, 3U,
-                     {{{0U, 32U}, {1U, 0U}, {2U, 128U}, {}}}),
-    make_spec_shader("ggml_ffn_w4a16_coopmat16_swiglu", "ggml_ffn_w4a16_coopmat_swiglu", 64U, 3U,
-                     {{{0U, 16U}, {1U, 0U}, {2U, 128U}, {}}}),
+    make_spec_shader("ggml_ffn_w4a16_coopmat128x128_swiglu", "ggml_ffn_w4a16_coopmat_swiglu", 64U, 4U,
+                     {{{0U, 128U}, {1U, 0U}, {2U, 128U}, {3U, 512U}}}),
+    make_spec_shader("ggml_ffn_w4a16_coopmat128x64_swiglu", "ggml_ffn_w4a16_coopmat_swiglu", 64U, 4U,
+                     {{{0U, 128U}, {1U, 0U}, {2U, 64U}, {3U, 256U}}}),
+    make_spec_shader("ggml_ffn_w4a16_coopmat64_swiglu", "ggml_ffn_w4a16_coopmat_swiglu", 64U, 4U,
+                     {{{0U, 64U}, {1U, 0U}, {2U, 128U}, {3U, 256U}}}),
+    make_spec_shader("ggml_ffn_w4a16_coopmat32_swiglu", "ggml_ffn_w4a16_coopmat_swiglu", 64U, 4U,
+                     {{{0U, 32U}, {1U, 0U}, {2U, 128U}, {3U, 256U}}}),
+    make_spec_shader("ggml_ffn_w4a16_coopmat16_swiglu", "ggml_ffn_w4a16_coopmat_swiglu", 64U, 4U,
+                     {{{0U, 16U}, {1U, 0U}, {2U, 128U}, {3U, 256U}}}),
     // W4/W8 GEMV specialized on quant width & fused F32 activation cast.
     make_spec_shader("ggml_gemv_w4a16_m1_w4_f16", "ggml_gemv_w4a16_m1", 60U, 1U,
                      {{{0U, 1U}, {}, {}, {}}}),
@@ -1080,6 +1083,15 @@ SelectedCoopPlan select_ffn_swiglu_plan(std::uint32_t m, std::uint32_t n, std::u
   const auto& s = state();
   if (s.hw_desc.batch_invariant != 0U) {
     return SelectedCoopPlan{SH_FFN_W4A16_COOPMAT16_SWIGLU, 16U, 128U, 1U};
+  }
+  static int swiglu128_128_cached = -1;
+  if (swiglu128_128_cached < 0) {
+    const char* env = std::getenv("MF_METAFLUX_SWIGLU_128X128");
+    swiglu128_128_cached = (!env || std::strcmp(env, "0") != 0) ? 1 : 0;
+  }
+  if (swiglu128_128_cached != 0 && m >= 192U && (n % 128U) == 0U &&
+      div_ceil(m, 128U) * (n / 128U) >= s.cu_count * 3U) {
+    return SelectedCoopPlan{SH_FFN_W4A16_COOPMAT128_128_SWIGLU, 128U, 128U, 1U};
   }
   static int swiglu128_cached = -1;
   if (swiglu128_cached < 0) {

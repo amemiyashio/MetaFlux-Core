@@ -6,6 +6,7 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_KHR_shader_subgroup_ballot : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference2 : require
@@ -40,8 +41,8 @@ layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer I64
 layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer F16Out {
   float16_t data[];
 };
-layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer U16Out {
-  uint16_t data[];
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer U16Vec2Out {
+  u16vec2 data[];
 };
 
 layout(push_constant, std430) uniform Push {
@@ -74,12 +75,14 @@ void emit_kv_block32(uint64_t drow_addr, uint col_global, float v, uint lane,
     const float id = (d != 0.0) ? (1.0 / d) : 0.0;
     const uint qb = uint(clamp(int(roundEven(v * id)), -127, 127)) & 0xFFu;
     const uint qb_hi = subgroupShuffleXor(qb, 1u);
+    const uint w0 = qb | (qb_hi << 8u);
+    const uint w1 = subgroupShuffleXor(w0, 2u);
     const uint64_t b_addr = drow_addr + uint64_t(blk) * 34ul;
     if (lane == 0u) {
       F16Out(b_addr).data[0] = float16_t(d);
     }
-    if ((lane & 1u) == 0u) {
-      U16Out(b_addr + 2ul).data[lane >> 1u] = uint16_t(qb | (qb_hi << 8u));
+    if ((lane & 3u) == 0u) {
+      U16Vec2Out(b_addr + 2ul + uint64_t(lane)).data[0] = u16vec2(uint16_t(w0), uint16_t(w1));
     }
   } else if (dst_q4) {
     const uint blk = col_global >> 5u;
@@ -94,12 +97,14 @@ void emit_kv_block32(uint64_t drow_addr, uint col_global, float v, uint lane,
     const uint hi = subgroupShuffle(xi, lane + 16u);
     const uint pb = xi | (hi << 4u);
     const uint pb_hi = subgroupShuffleXor(pb, 1u);
+    const uint w0 = pb | (pb_hi << 8u);
+    const uint w1 = subgroupShuffleXor(w0, 2u);
     const uint64_t b_addr = drow_addr + uint64_t(blk) * 18ul;
     if (lane == 0u) {
       F16Out(b_addr).data[0] = float16_t(d);
     }
-    if ((lane & 1u) == 0u && lane < 16u) {
-      U16Out(b_addr + 2ul).data[lane >> 1u] = uint16_t(pb | (pb_hi << 8u));
+    if ((lane & 3u) == 0u && lane < 16u) {
+      U16Vec2Out(b_addr + 2ul + uint64_t(lane)).data[0] = u16vec2(uint16_t(w0), uint16_t(w1));
     }
   } else {
     F16Out(drow_addr).data[col_global + lane] = float16_t(v);
@@ -179,28 +184,31 @@ void main() {
 
   const uint row_iters = SPEC_BM >> 3u; // 2 for BM=16, 4 for BM=32
   const bool src_is_f16 = (pc.flags & 128u) != 0u;
+  const uint d_off8 = (r0 * 32u + d_vec) << 3u;
+  const uint d_off16 = (r0 * 32u + d_vec) << 4u;
+  uint64_t a_base16 = pc.a_addr + uint64_t(row_base) * 256ul;
+  uint64_t a_base32 = pc.a_addr + uint64_t(row_base) * 512ul;
   for (uint s = 0u; s < row_iters; ++s) {
     const uint r = r0 + s * 8u;
     const uint gr = row_base + r;
     if (gr < pc.M) {
       if (tok_cur != cached_tok) {
-        const vec4 cs01 = Tbl4.data[tok_cur * 32u + d_vec * 2u + 0u];
-        const vec4 cs23 = Tbl4.data[tok_cur * 32u + d_vec * 2u + 1u];
+        const uint64_t tbl_row = pc.table_addr + uint64_t(tok_cur) * 512ul;
+        const vec4 cs01 = Vec4In(tbl_row + uint64_t(d_vec << 5u)).data[0];
+        const vec4 cs23 = Vec4In(tbl_row + 16ul + uint64_t(d_vec << 5u)).data[0];
         c_vec = vec4(cs01.x, cs01.z, cs23.x, cs23.z);
         s_vec = vec4(cs01.y, cs01.w, cs23.y, cs23.w);
         cached_tok = tok_cur;
       }
       vec4 x0, x1;
       if (src_is_f16) {
-        Uvec2In arow16 = Uvec2In(pc.a_addr + uint64_t(gr) * 256ul);
-        const uvec2 u0 = arow16.data[d_vec];
-        const uvec2 u1 = arow16.data[d_vec + 16u];
+        const uvec2 u0 = Uvec2In(a_base16 + uint64_t(d_off8)).data[0];
+        const uvec2 u1 = Uvec2In(a_base16 + 128ul + uint64_t(d_off8)).data[0];
         x0 = vec4(unpackHalf2x16(u0.x), unpackHalf2x16(u0.y));
         x1 = vec4(unpackHalf2x16(u1.x), unpackHalf2x16(u1.y));
       } else {
-        Vec4In arow = Vec4In(pc.a_addr + uint64_t(gr) * 512ul);
-        x0 = arow.data[d_vec];
-        x1 = arow.data[d_vec + 16u];
+        x0 = Vec4In(a_base32 + uint64_t(d_off16)).data[0];
+        x1 = Vec4In(a_base32 + 256ul + uint64_t(d_off16)).data[0];
       }
       const vec4 r_lo = x0 * c_vec - x1 * s_vec;
       const vec4 r_hi = x0 * s_vec + x1 * c_vec;
@@ -215,6 +223,8 @@ void main() {
       smemA[r * SA_STRIDE + d_vec] = uvec2(0u);
       smemA[r * SA_STRIDE + d_vec + 16u] = uvec2(0u);
     }
+    a_base16 += 2048ul;
+    a_base32 += 4096ul;
   }
 
   const uint sg_row = (SPEC_BM == 16u) ? 0u : ((sg_id >> 1u) * 16u);
@@ -343,19 +353,24 @@ void main() {
         }
       }
       barrier();
+      uint kv_cached_tok = 0xFFFFFFFFu;
+      int64_t kv_cached_target = -1l;
       for (uint rr = 0u; rr < 4u; ++rr) {
         const uint r = sg_id * 4u + rr;
         const uint gr = row_base + half_idx * 16u + r;
         if (gr < pc.M) {
           const uint tok = gr / sub_per_tok;
           const uint sub = gr - tok * sub_per_tok;
-          const int64_t target = idx_i32 ? int64_t(I32In(pc.indices_addr).data[tok])
-                                         : I64In(pc.indices_addr).data[tok];
-          if (target >= 0l && uint64_t(target) < uint64_t(pc.kv_dst_rows)) {
-            const uint64_t drow_addr = pc.dst_addr + uint64_t(target) * pc.dst_stride;
+          if (tok != kv_cached_tok) {
+            kv_cached_target = idx_i32 ? int64_t(I32In(pc.indices_addr).data[tok])
+                                       : I64In(pc.indices_addr).data[tok];
+            kv_cached_tok = tok;
+          }
+          if (kv_cached_target >= 0l && uint64_t(kv_cached_target) < uint64_t(pc.kv_dst_rows)) {
+            const uint64_t drow_addr = pc.dst_addr + uint64_t(kv_cached_target) * pc.dst_stride;
             const uint base_off = r * 64u + half_lane;
             const uint col_sub = sub * 128u;
-            for (uint blk = 0u; blk < 4u; ++blk) {
+            [[unroll]] for (uint blk = 0u; blk < 4u; ++blk) {
               const uvec2 uv = smemB[base_off + blk * 16u];
               const float v = uintBitsToFloat(odd_lane ? uv.y : uv.x);
               emit_kv_block32(drow_addr, col_sub + blk * 32u, v, lane, dst_q8, dst_q4);

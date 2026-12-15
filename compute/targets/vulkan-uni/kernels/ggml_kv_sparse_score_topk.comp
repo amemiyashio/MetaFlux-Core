@@ -236,7 +236,9 @@ void main() {
   const uint kSinkRecentKey = distort_f32(3.402823e+30);
   const uint kInvalidKey = 0x00800000u; // distort_f32(-3.402823466e+38)
 
-  for (uint p = wave; p < n; p += 4u) {
+  const uint lane_off_b = lane << 3u;
+  uint64_t lm_base = landmarks_addr + uint64_t(wave) * 256ul;
+  for (uint p = wave; p < n; p += 4u, lm_base += 1024ul) {
     if (p >= valid_pages) {
       if (lane == 0u) {
         s_keys[p] = kInvalidKey;
@@ -268,7 +270,7 @@ void main() {
           s_keys[p] = kSinkRecentKey;
         }
       } else {
-        const uvec2 lm4 = Uvec2In(landmarks_addr + uint64_t(p) * 256ul).data[lane];
+        const uvec2 lm4 = Uvec2In(lm_base + uint64_t(lane_off_b)).data[0];
         const vec4 lmv = vec4(unpackHalf2x16(lm4.x), unpackHalf2x16(lm4.y));
         const float total = subgroupAdd(dot(qv, lmv));
         if (lane == 0u) {
@@ -284,7 +286,7 @@ void main() {
                                             row_bytes, t_base, cur_tok_cnt, kv_q8, kv_q4);
       const float v3 = rebuild_landmark_dim(d0 + 3u, heads_used, slice, stride, k_addr, elem_bytes,
                                             row_bytes, t_base, cur_tok_cnt, kv_q8, kv_q4);
-      Uvec2Buf(landmarks_addr + uint64_t(p) * 256ul).data[lane] =
+      Uvec2Buf(lm_base + uint64_t(lane_off_b)).data[0] =
           uvec2(packHalf2x16(vec2(v0, v1)), packHalf2x16(vec2(v2, v3)));
       subgroupMemoryBarrierBuffer();
       if (lane == 0u) {
