@@ -2,6 +2,7 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_ballot : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_EXT_buffer_reference : require
@@ -78,8 +79,6 @@ shared uint s_hist[256];
 shared uint s_sg_counts[8];
 shared uint s_prefix_val;
 shared uint s_rem_k;
-shared uint s_out_written;
-shared uint s_eq_seen;
 
 uint distort_f32(float x) {
   const uint u = floatBitsToUint(x);
@@ -206,12 +205,11 @@ void main() {
   if (tid == 0u) {
     s_prefix_val = 0u;
     s_rem_k = min(pc.total_k, n);
-    s_out_written = 0u;
-    s_eq_seen = 0u;
   }
   barrier();
 
-  // Step 2: 4 independent Wave32s score all pages with ZERO workgroup barriers!
+  // Step 2: 4 independent Wave32s check up to 32 pages/wave in parallel (32x MLP + coalesced
+  // meta_fp reads) and score clean pages in 4-way unrolled parallel landmark batches (0 barriers!).
   uint eff_n_kv = pc.n_kv;
   if (step_params_addr != 0ul) {
     eff_n_kv = StepParamsIn(step_params_addr).n_kv;
@@ -235,72 +233,136 @@ void main() {
   const vec4 qv = vec4(s_q[d0 + 0u], s_q[d0 + 1u], s_q[d0 + 2u], s_q[d0 + 3u]);
   const uint kSinkRecentKey = distort_f32(3.402823e+30);
   const uint kInvalidKey = 0x00800000u; // distort_f32(-3.402823466e+38)
-
   const uint lane_off_b = lane << 3u;
-  uint64_t lm_base = landmarks_addr + uint64_t(wave) * 256ul;
-  for (uint p = wave; p < n; p += 4u, lm_base += 1024ul) {
-    if (p >= valid_pages) {
-      if (lane == 0u) {
-        s_keys[p] = kInvalidKey;
-      }
-      continue;
-    }
-    const uint t_base = p * 64u;
-    const uint cur_tok_cnt = min(64u, valid_tokens - t_base);
-    uint need_build = 0u;
-    uint expected_fp = 0u;
-    if (lane == 0u) {
-      const uint64_t kp0 = k_addr + uint64_t(t_base) * row_bytes;
-      const uint64_t kpm = k_addr + uint64_t(t_base + (cur_tok_cnt >> 1u)) * row_bytes;
-      const uint64_t kp1 = k_addr + uint64_t(t_base + cur_tok_cnt - 1u) * row_bytes;
-      const uint p_fp0 = U32In(kp0).data[0] ^ (U32In(kp0).data[7] * 2654435761u);
-      const uint p_fpm = U32In(kpm).data[1] ^ (U32In(kpm).data[5] * 2246822519u);
-      const uint p_fp1 = U32In(kp1).data[2] ^ (U32In(kp1).data[6] * 3266489917u);
-      const uint page_fp =
-          p_fp0 ^ ((p_fpm << 7u) | (p_fpm >> 25u)) ^ ((p_fp1 << 13u) | (p_fp1 >> 19u));
-      expected_fp = (page_fp & 0x00FFFFFFu) | ((cur_tok_cnt & 0x7Fu) << 24u) | 0x80000000u;
-      need_build = (U32Buf(meta_fp_addr).data[p] != expected_fp) ? 1u : 0u;
-    }
-    need_build = subgroupBroadcastFirst(need_build);
 
-    const bool force_keep = (p < pc.sink_pages) || ((p + pc.recent_pages) >= valid_pages);
-    if (need_build == 0u) {
-      if (force_keep) {
-        if (lane == 0u) {
-          s_keys[p] = kSinkRecentKey;
+  const uint pages_per_wave = (n + 3u) >> 2u;
+  const uint w_start = min(n, wave * pages_per_wave);
+  const uint w_end = min(n, w_start + pages_per_wave);
+
+  for (uint p_w0 = w_start; p_w0 < w_end; p_w0 += 32u) {
+    const uint p = p_w0 + lane;
+    bool dirty = false;
+    bool clean_score = false;
+    uint expected_fp = 0u;
+    if (p < w_end) {
+      if (p >= valid_pages) {
+        s_keys[p] = kInvalidKey;
+      } else {
+        const uint t_base = p * 64u;
+        const uint cur_tok_cnt = min(64u, valid_tokens - t_base);
+        const uint stored_fp = U32Buf(meta_fp_addr).data[p];
+        const uint64_t kp0 = k_addr + uint64_t(t_base) * row_bytes;
+        const uint64_t kpm = k_addr + uint64_t(t_base + (cur_tok_cnt >> 1u)) * row_bytes;
+        const uint64_t kp1 = k_addr + uint64_t(t_base + cur_tok_cnt - 1u) * row_bytes;
+        const uint p_fp0 = U32In(kp0).data[0] ^ (U32In(kp0).data[7] * 2654435761u);
+        const uint p_fpm = U32In(kpm).data[1] ^ (U32In(kpm).data[5] * 2246822519u);
+        const uint p_fp1 = U32In(kp1).data[2] ^ (U32In(kp1).data[6] * 3266489917u);
+        const uint page_fp =
+            p_fp0 ^ ((p_fpm << 7u) | (p_fpm >> 25u)) ^ ((p_fp1 << 13u) | (p_fp1 >> 19u));
+        expected_fp = (page_fp & 0x00FFFFFFu) | ((cur_tok_cnt & 0x7Fu) << 24u) | 0x80000000u;
+        if (stored_fp != expected_fp) {
+          dirty = true;
+        } else {
+          const bool force_keep = (p < pc.sink_pages) || ((p + pc.recent_pages) >= valid_pages);
+          if (force_keep) {
+            s_keys[p] = kSinkRecentKey;
+          } else {
+            clean_score = true;
+          }
+        }
+      }
+    }
+
+    uint dirty_bits = subgroupBallot(dirty).x;
+    uint score_bits = subgroupBallot(clean_score).x;
+
+    // Fast path: 4-way unrolled parallel landmark scoring (1 KiB/wave in flight!)
+    while (score_bits != 0u) {
+      const uint b0 = findLSB(score_bits);
+      score_bits &= score_bits - 1u;
+      const uint p0 = p_w0 + b0;
+      if (score_bits != 0u) {
+        const uint b1 = findLSB(score_bits);
+        score_bits &= score_bits - 1u;
+        const uint p1 = p_w0 + b1;
+        if (score_bits != 0u) {
+          const uint b2 = findLSB(score_bits);
+          score_bits &= score_bits - 1u;
+          const uint p2 = p_w0 + b2;
+          if (score_bits != 0u) {
+            const uint b3 = findLSB(score_bits);
+            score_bits &= score_bits - 1u;
+            const uint p3 = p_w0 + b3;
+            const uvec2 m0 = Uvec2In(landmarks_addr + uint64_t(p0) * 256ul + uint64_t(lane_off_b)).data[0];
+            const uvec2 m1 = Uvec2In(landmarks_addr + uint64_t(p1) * 256ul + uint64_t(lane_off_b)).data[0];
+            const uvec2 m2 = Uvec2In(landmarks_addr + uint64_t(p2) * 256ul + uint64_t(lane_off_b)).data[0];
+            const uvec2 m3 = Uvec2In(landmarks_addr + uint64_t(p3) * 256ul + uint64_t(lane_off_b)).data[0];
+            const float t0 = subgroupAdd(dot(qv, vec4(unpackHalf2x16(m0.x), unpackHalf2x16(m0.y))));
+            const float t1 = subgroupAdd(dot(qv, vec4(unpackHalf2x16(m1.x), unpackHalf2x16(m1.y))));
+            const float t2 = subgroupAdd(dot(qv, vec4(unpackHalf2x16(m2.x), unpackHalf2x16(m2.y))));
+            const float t3 = subgroupAdd(dot(qv, vec4(unpackHalf2x16(m3.x), unpackHalf2x16(m3.y))));
+            if (lane == 0u) {
+              s_keys[p0] = distort_f32(t0);
+              s_keys[p1] = distort_f32(t1);
+              s_keys[p2] = distort_f32(t2);
+              s_keys[p3] = distort_f32(t3);
+            }
+          } else {
+            const uvec2 m0 = Uvec2In(landmarks_addr + uint64_t(p0) * 256ul + uint64_t(lane_off_b)).data[0];
+            const uvec2 m1 = Uvec2In(landmarks_addr + uint64_t(p1) * 256ul + uint64_t(lane_off_b)).data[0];
+            const uvec2 m2 = Uvec2In(landmarks_addr + uint64_t(p2) * 256ul + uint64_t(lane_off_b)).data[0];
+            const float t0 = subgroupAdd(dot(qv, vec4(unpackHalf2x16(m0.x), unpackHalf2x16(m0.y))));
+            const float t1 = subgroupAdd(dot(qv, vec4(unpackHalf2x16(m1.x), unpackHalf2x16(m1.y))));
+            const float t2 = subgroupAdd(dot(qv, vec4(unpackHalf2x16(m2.x), unpackHalf2x16(m2.y))));
+            if (lane == 0u) {
+              s_keys[p0] = distort_f32(t0);
+              s_keys[p1] = distort_f32(t1);
+              s_keys[p2] = distort_f32(t2);
+            }
+          }
+        } else {
+          const uvec2 m0 = Uvec2In(landmarks_addr + uint64_t(p0) * 256ul + uint64_t(lane_off_b)).data[0];
+          const uvec2 m1 = Uvec2In(landmarks_addr + uint64_t(p1) * 256ul + uint64_t(lane_off_b)).data[0];
+          const float t0 = subgroupAdd(dot(qv, vec4(unpackHalf2x16(m0.x), unpackHalf2x16(m0.y))));
+          const float t1 = subgroupAdd(dot(qv, vec4(unpackHalf2x16(m1.x), unpackHalf2x16(m1.y))));
+          if (lane == 0u) {
+            s_keys[p0] = distort_f32(t0);
+            s_keys[p1] = distort_f32(t1);
+          }
         }
       } else {
-        const uvec2 lm4 = Uvec2In(lm_base + uint64_t(lane_off_b)).data[0];
-        const vec4 lmv = vec4(unpackHalf2x16(lm4.x), unpackHalf2x16(lm4.y));
-        const float total = subgroupAdd(dot(qv, lmv));
+        const uvec2 m0 = Uvec2In(landmarks_addr + uint64_t(p0) * 256ul + uint64_t(lane_off_b)).data[0];
+        const float t0 = subgroupAdd(dot(qv, vec4(unpackHalf2x16(m0.x), unpackHalf2x16(m0.y))));
         if (lane == 0u) {
-          s_keys[p] = distort_f32(total);
+          s_keys[p0] = distort_f32(t0);
         }
       }
-    } else {
+    }
+
+    // Rare path: cooperative 32-lane rebuild of newly grown/invalidated pages.
+    while (dirty_bits != 0u) {
+      const uint bit = findLSB(dirty_bits);
+      dirty_bits &= dirty_bits - 1u;
+      const uint p_d = p_w0 + bit;
+      const uint t_d = p_d * 64u;
+      const uint cnt_d = min(64u, valid_tokens - t_d);
+      const uint exp_d = subgroupShuffle(expected_fp, bit);
       const float v0 = rebuild_landmark_dim(d0 + 0u, heads_used, slice, stride, k_addr, elem_bytes,
-                                            row_bytes, t_base, cur_tok_cnt, kv_q8, kv_q4);
+                                            row_bytes, t_d, cnt_d, kv_q8, kv_q4);
       const float v1 = rebuild_landmark_dim(d0 + 1u, heads_used, slice, stride, k_addr, elem_bytes,
-                                            row_bytes, t_base, cur_tok_cnt, kv_q8, kv_q4);
+                                            row_bytes, t_d, cnt_d, kv_q8, kv_q4);
       const float v2 = rebuild_landmark_dim(d0 + 2u, heads_used, slice, stride, k_addr, elem_bytes,
-                                            row_bytes, t_base, cur_tok_cnt, kv_q8, kv_q4);
+                                            row_bytes, t_d, cnt_d, kv_q8, kv_q4);
       const float v3 = rebuild_landmark_dim(d0 + 3u, heads_used, slice, stride, k_addr, elem_bytes,
-                                            row_bytes, t_base, cur_tok_cnt, kv_q8, kv_q4);
-      Uvec2Buf(lm_base + uint64_t(lane_off_b)).data[0] =
+                                            row_bytes, t_d, cnt_d, kv_q8, kv_q4);
+      Uvec2Buf(landmarks_addr + uint64_t(p_d) * 256ul + uint64_t(lane_off_b)).data[0] =
           uvec2(packHalf2x16(vec2(v0, v1)), packHalf2x16(vec2(v2, v3)));
       subgroupMemoryBarrierBuffer();
+      const bool fk_d = (p_d < pc.sink_pages) || ((p_d + pc.recent_pages) >= valid_pages);
+      const float total = fk_d ? 0.0 : subgroupAdd(dot(qv, vec4(v0, v1, v2, v3)));
       if (lane == 0u) {
-        U32Buf(meta_fp_addr).data[p] = expected_fp;
-      }
-      if (force_keep) {
-        if (lane == 0u) {
-          s_keys[p] = kSinkRecentKey;
-        }
-      } else {
-        const float total = subgroupAdd(dot(qv, vec4(v0, v1, v2, v3)));
-        if (lane == 0u) {
-          s_keys[p] = distort_f32(total);
-        }
+        U32Buf(meta_fp_addr).data[p_d] = exp_d;
+        s_keys[p_d] = fk_d ? kSinkRecentKey : distort_f32(total);
       }
     }
   }
@@ -337,17 +399,11 @@ void main() {
     }
     barrier();
 
-    if (tid == 0u) {
-      uint run = 0u;
-      for (uint sg = 0u; sg < 4u; ++sg) {
-        const uint c = s_sg_counts[sg];
-        s_sg_counts[sg] = run;
-        run += c;
-      }
+    uint sg_base = 0u;
+    for (uint sg = 0u; sg < wave; ++sg) {
+      sg_base += s_sg_counts[sg];
     }
-    barrier();
-
-    const uint pair_inc = sg_inc + s_sg_counts[wave];
+    const uint pair_inc = sg_inc + sg_base;
     const uint pair_exc = pair_inc - pair_c;
     const uint rem_k = s_rem_k;
     if (pair_exc < rem_k && rem_k <= pair_exc + c0) {
@@ -362,15 +418,14 @@ void main() {
     prefix_mask |= (0xFFu << shift);
   }
 
-  // Step 4: Single ascending-index ballot compaction emitting sorted page IDs to DstIdx.
+  // Step 4: Single ascending-index ballot compaction (2 barriers/chunk, register-tracked totals).
   const uint thresh_key = s_prefix_val;
   const uint eq_need = s_rem_k;
   I32Out DstIdx = I32Out(dst_idx_addr);
   const uint n_chunks = (n + 127u) >> 7u;
-  for (uint chunk = 0u; chunk < n_chunks; ++chunk) {
-    if (s_out_written >= k_eff) {
-      break;
-    }
+  uint eq_seen = 0u;
+  uint out_written = 0u;
+  for (uint chunk = 0u; chunk < n_chunks && out_written < k_eff; ++chunk) {
     const uint idx = (chunk << 7u) + tid;
     const bool in_bounds = (idx < n);
     const uint key = in_bounds ? s_keys[idx] : 0u;
@@ -391,14 +446,13 @@ void main() {
       if (sg == wave) eq_sg_base = eq_chunk_total;
       eq_chunk_total += s_sg_counts[sg];
     }
-    const bool sel = is_gt || (is_eq && ((s_eq_seen + eq_sg_base + eq_sg_rank) < eq_need));
-    barrier();
+    const bool sel = is_gt || (is_eq && ((eq_seen + eq_sg_base + eq_sg_rank) < eq_need));
 
     const uvec4 sel_ballot = subgroupBallot(sel);
     const uint sel_sg_rank = subgroupBallotExclusiveBitCount(sel_ballot);
     const uint sel_sg_tot = subgroupBallotBitCount(sel_ballot);
     if (lane == 0u) {
-      s_sg_counts[wave] = sel_sg_tot;
+      s_sg_counts[4u + wave] = sel_sg_tot;
     }
     barrier();
 
@@ -406,20 +460,15 @@ void main() {
     uint sel_sg_base = 0u;
     for (uint sg = 0u; sg < 4u; ++sg) {
       if (sg == wave) sel_sg_base = sel_chunk_total;
-      sel_chunk_total += s_sg_counts[sg];
+      sel_chunk_total += s_sg_counts[4u + sg];
     }
     if (sel) {
-      const uint out_pos = s_out_written + sel_sg_base + sel_sg_rank;
+      const uint out_pos = out_written + sel_sg_base + sel_sg_rank;
       if (out_pos < k_eff) {
         DstIdx.data[out_pos] = int(idx);
       }
     }
-    barrier();
-
-    if (tid == 0u) {
-      s_eq_seen += eq_chunk_total;
-      s_out_written += sel_chunk_total;
-    }
-    barrier();
+    eq_seen += eq_chunk_total;
+    out_written += sel_chunk_total;
   }
 }

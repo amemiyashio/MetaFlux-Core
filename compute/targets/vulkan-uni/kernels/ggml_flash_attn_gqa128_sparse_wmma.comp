@@ -31,6 +31,9 @@ layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Ve
 layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Vec4Out {
   vec4 data[];
 };
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer Uvec2Out {
+  uvec2 data[];
+};
 layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer FloatOut {
   float data[];
 };
@@ -91,6 +94,18 @@ shared uint16_t smemMask[64u];        //    128 B
 const float kLog2E = 1.4426950408889634;
 const float kLn2 = 0.6931471805599453;
 const float kSkipScaleThreshLog2 = 6.0;
+
+// Exact 64-pt Sylvester FWHT across one 16-lane half-Wave32 (16 lanes x 4 floats = 64 dims).
+// Strictly stays inside [0..15] or [16..31] so adjacent heads in the same Wave32 never collide!
+vec4 fwht64_lane16(vec4 out_v, uint lane_16, float fwht_sc) {
+  const vec4 t = vec4(out_v.x + out_v.y, out_v.x - out_v.y, out_v.z + out_v.w, out_v.z - out_v.w);
+  vec4 a = vec4(t.x + t.z, t.y + t.w, t.x - t.z, t.y - t.w);
+  [[unroll]] for (uint s = 1u; s <= 8u; s <<= 1u) {
+    const float sgn = ((lane_16 & s) != 0u) ? -1.0 : 1.0;
+    a = fma(vec4(sgn), a, subgroupShuffleXor(a, s));
+  }
+  return a * fwht_sc;
+}
 
 uvec2 unpack_q8_quad_u32(uint q32, f16vec2 d2) {
   const uint u = q32 ^ 0x80808080u;
@@ -203,9 +218,20 @@ void main() {
   const uint c_base = half_id * 8u;          // 0 or 8 (8 cols per lane in 16x16 tile)
 
   const bool has_mask = (pc.mask_pass & 1u) != 0u;
+  const bool out_f16 = (SPEC_FAST_Q8K_Q4V == 2u) ? true : ((pc.mask_pass & 2u) != 0u);
   const bool is_causal = (pc.mask_pass & 16u) != 0u;
   const bool split_kv = (SPEC_FAST_Q8K_Q4V != 0u) ? true : ((pc.mask_pass & 512u) != 0u);
-  const bool batched_streams = (pc.mask_pass & 2048u) != 0u;
+  const bool direct_out =
+      (SPEC_FAST_Q8K_Q4V >= 2u) ? true
+                                : ((SPEC_FAST_Q8K_Q4V == 1u) ? false : ((pc.mask_pass & 1024u) != 0u));
+  const bool batched_streams =
+      (SPEC_FAST_Q8K_Q4V >= 2u) ? true : ((pc.mask_pass & 2048u) != 0u);
+  const bool do_fwht_64 =
+      (SPEC_FAST_Q8K_Q4V == 2u)
+          ? true
+          : ((SPEC_FAST_Q8K_Q4V == 1u || SPEC_FAST_Q8K_Q4V == 3u)
+                 ? false
+                 : ((pc.mask_pass & 16384u) != 0u));
   const bool k_q8 = (SPEC_FAST_Q8K_Q4V != 0u) ? true : ((pc.mask_pass & 4u) != 0u);
   const bool k_q4 = (SPEC_FAST_Q8K_Q4V != 0u) ? false : ((pc.mask_pass & 8u) != 0u);
   const bool v_q8 = (SPEC_FAST_Q8K_Q4V != 0u) ? false : (split_kv ? ((pc.mask_pass & 128u) != 0u) : k_q8);
@@ -215,9 +241,12 @@ void main() {
   const uint num_sel_pages = pc.mask_pass >> 16u;
 
   const uint kv_head = gl_WorkGroupID.x;
-  const uint num_splits = batched_streams ? max(1u, uint(pc.q_addr)) : gl_NumWorkGroups.z;
-  const uint st = batched_streams ? (gl_WorkGroupID.z / num_splits) : 0u;
-  const uint split_id = batched_streams ? (gl_WorkGroupID.z - st * num_splits) : gl_WorkGroupID.z;
+  const uint num_splits =
+      (SPEC_FAST_Q8K_Q4V >= 2u) ? 1u : (batched_streams ? max(1u, uint(pc.q_addr)) : gl_NumWorkGroups.z);
+  const uint st =
+      (SPEC_FAST_Q8K_Q4V >= 2u) ? gl_WorkGroupID.z : (batched_streams ? (gl_WorkGroupID.z / num_splits) : 0u);
+  const uint split_id =
+      (SPEC_FAST_Q8K_Q4V >= 2u) ? 0u : (batched_streams ? (gl_WorkGroupID.z - st * num_splits) : gl_WorkGroupID.z);
   if (kv_head >= pc.n_head_kv || split_id >= num_splits) {
     return;
   }
@@ -699,10 +728,13 @@ void main() {
   coopMatStore(o3, smemKV, sg_kv_ep + 384u, 8u, gl_CooperativeMatrixLayoutRowMajor);
   barrier();
 
-  const uint eh0 = tid >> 4u;        // 0..7 (16 threads per head -> 4 tiles x 4 vec4s)
+  const uint eh0 = tid >> 4u;        // 0..7 (16 threads per head -> 4 tiles x 4 vec4s = 64 dims!)
   const uint ep_tile = (tid >> 2u) & 3u;
   const uint ep_c4 = tid & 3u;
+  const uint lane_16 = tid & 15u;    // == ep_tile * 4u + ep_c4 (0..15 within half-Wave32)
+  const float fwht_sc = do_fwht_64 ? uintBitsToFloat(uint(pc.selected_pages_addr >> 32ul)) : 1.0;
   vec4 w_h0 = vec4(0.0);
+  float inv_l0 = 0.0;
   uint64_t rec0 = 0ul;
   if (eh0 < group) {
     const vec2 ml0 = uintBitsToFloat(smemS[0u * 16u + eh0].xy);
@@ -721,23 +753,39 @@ void main() {
                   (ml3.y > 0.0) ? exp2(ml3.x - mc) : 0.0);
     }
     const float lc = ml0.y * w_h0.x + ml1.y * w_h0.y + ml2.y * w_h0.z + ml3.y * w_h0.w;
-    const uint64_t rec_idx = uint64_t(head_base + eh0) * uint64_t(num_splits) + uint64_t(split_id);
-    rec0 = out_addr + rec_idx * (132ul * 4ul);
-    if (ep_tile == 0u && ep_c4 == 0u) {
-      FloatOut(rec0).data[128u] = (mc > -1.0e+30) ? (mc * kLn2) : mc;
-      FloatOut(rec0).data[129u] = lc;
-    }
     const uint base_ro = ep_tile * 128u + eh0 * 8u + ep_c4 * 2u;
     const vec4 v0 = uintBitsToFloat(uvec4(smemKV[0u * 512u + base_ro], smemKV[0u * 512u + base_ro + 1u]));
     const vec4 v1 = uintBitsToFloat(uvec4(smemKV[1u * 512u + base_ro], smemKV[1u * 512u + base_ro + 1u]));
     const vec4 v2 = uintBitsToFloat(uvec4(smemKV[2u * 512u + base_ro], smemKV[2u * 512u + base_ro + 1u]));
     const vec4 v3 = uintBitsToFloat(uvec4(smemKV[3u * 512u + base_ro], smemKV[3u * 512u + base_ro + 1u]));
-    Vec4Out(rec0).data[ep_tile * 4u + ep_c4] =
-        fma(vec4(w_h0.x), v0, fma(vec4(w_h0.y), v1, fma(vec4(w_h0.z), v2, vec4(w_h0.w) * v3)));
+    vec4 acc = fma(vec4(w_h0.x), v0, fma(vec4(w_h0.y), v1, fma(vec4(w_h0.z), v2, vec4(w_h0.w) * v3)));
+    if (direct_out) {
+      inv_l0 = (lc > 0.0) ? (1.0 / lc) : 0.0;
+      acc *= inv_l0;
+      if (do_fwht_64) {
+        acc = fwht64_lane16(acc, lane_16, fwht_sc);
+      }
+      if (out_f16) {
+        rec0 = out_addr + uint64_t(head_base + eh0) * uint64_t(pc.out_st_h) * 2ul;
+        Uvec2Out(rec0).data[lane_16] = uvec2(packHalf2x16(acc.xy), packHalf2x16(acc.zw));
+      } else {
+        rec0 = out_addr + uint64_t(head_base + eh0) * uint64_t(pc.out_st_h) * 4ul;
+        Vec4Out(rec0).data[lane_16] = acc;
+      }
+    } else {
+      const uint64_t rec_idx = uint64_t(head_base + eh0) * uint64_t(num_splits) + uint64_t(split_id);
+      rec0 = out_addr + rec_idx * (132ul * 4ul);
+      if (lane_16 == 0u) {
+        FloatOut(rec0).data[128u] = (mc > -1.0e+30) ? (mc * kLn2) : mc;
+        FloatOut(rec0).data[129u] = lc;
+      }
+      Vec4Out(rec0).data[lane_16] = acc;
+    }
   }
 
   const uint eh1 = eh0 + 8u;
   vec4 w_h1 = vec4(0.0);
+  float inv_l1 = 0.0;
   uint64_t rec1 = 0ul;
   if (eh1 < group) {
     const vec2 ml0 = uintBitsToFloat(smemS[0u * 16u + eh1].xy);
@@ -756,19 +804,34 @@ void main() {
                   (ml3.y > 0.0) ? exp2(ml3.x - mc) : 0.0);
     }
     const float lc = ml0.y * w_h1.x + ml1.y * w_h1.y + ml2.y * w_h1.z + ml3.y * w_h1.w;
-    const uint64_t rec_idx = uint64_t(head_base + eh1) * uint64_t(num_splits) + uint64_t(split_id);
-    rec1 = out_addr + rec_idx * (132ul * 4ul);
-    if (ep_tile == 0u && ep_c4 == 0u) {
-      FloatOut(rec1).data[128u] = (mc > -1.0e+30) ? (mc * kLn2) : mc;
-      FloatOut(rec1).data[129u] = lc;
-    }
     const uint base_ro = ep_tile * 128u + eh1 * 8u + ep_c4 * 2u;
     const vec4 v0 = uintBitsToFloat(uvec4(smemKV[0u * 512u + base_ro], smemKV[0u * 512u + base_ro + 1u]));
     const vec4 v1 = uintBitsToFloat(uvec4(smemKV[1u * 512u + base_ro], smemKV[1u * 512u + base_ro + 1u]));
     const vec4 v2 = uintBitsToFloat(uvec4(smemKV[2u * 512u + base_ro], smemKV[2u * 512u + base_ro + 1u]));
     const vec4 v3 = uintBitsToFloat(uvec4(smemKV[3u * 512u + base_ro], smemKV[3u * 512u + base_ro + 1u]));
-    Vec4Out(rec1).data[ep_tile * 4u + ep_c4] =
-        fma(vec4(w_h1.x), v0, fma(vec4(w_h1.y), v1, fma(vec4(w_h1.z), v2, vec4(w_h1.w) * v3)));
+    vec4 acc = fma(vec4(w_h1.x), v0, fma(vec4(w_h1.y), v1, fma(vec4(w_h1.z), v2, vec4(w_h1.w) * v3)));
+    if (direct_out) {
+      inv_l1 = (lc > 0.0) ? (1.0 / lc) : 0.0;
+      acc *= inv_l1;
+      if (do_fwht_64) {
+        acc = fwht64_lane16(acc, lane_16, fwht_sc);
+      }
+      if (out_f16) {
+        rec1 = out_addr + uint64_t(head_base + eh1) * uint64_t(pc.out_st_h) * 2ul;
+        Uvec2Out(rec1).data[lane_16] = uvec2(packHalf2x16(acc.xy), packHalf2x16(acc.zw));
+      } else {
+        rec1 = out_addr + uint64_t(head_base + eh1) * uint64_t(pc.out_st_h) * 4ul;
+        Vec4Out(rec1).data[lane_16] = acc;
+      }
+    } else {
+      const uint64_t rec_idx = uint64_t(head_base + eh1) * uint64_t(num_splits) + uint64_t(split_id);
+      rec1 = out_addr + rec_idx * (132ul * 4ul);
+      if (lane_16 == 0u) {
+        FloatOut(rec1).data[128u] = (mc > -1.0e+30) ? (mc * kLn2) : mc;
+        FloatOut(rec1).data[129u] = lc;
+      }
+      Vec4Out(rec1).data[lane_16] = acc;
+    }
   }
 
   barrier();
@@ -784,8 +847,20 @@ void main() {
     const vec4 v1 = uintBitsToFloat(uvec4(smemKV[1u * 512u + base_ro], smemKV[1u * 512u + base_ro + 1u]));
     const vec4 v2 = uintBitsToFloat(uvec4(smemKV[2u * 512u + base_ro], smemKV[2u * 512u + base_ro + 1u]));
     const vec4 v3 = uintBitsToFloat(uvec4(smemKV[3u * 512u + base_ro], smemKV[3u * 512u + base_ro + 1u]));
-    Vec4Out(rec0).data[16u + ep_tile * 4u + ep_c4] =
-        fma(vec4(w_h0.x), v0, fma(vec4(w_h0.y), v1, fma(vec4(w_h0.z), v2, vec4(w_h0.w) * v3)));
+    vec4 acc = fma(vec4(w_h0.x), v0, fma(vec4(w_h0.y), v1, fma(vec4(w_h0.z), v2, vec4(w_h0.w) * v3)));
+    if (direct_out) {
+      acc *= inv_l0;
+      if (do_fwht_64) {
+        acc = fwht64_lane16(acc, lane_16, fwht_sc);
+      }
+      if (out_f16) {
+        Uvec2Out(rec0).data[16u + lane_16] = uvec2(packHalf2x16(acc.xy), packHalf2x16(acc.zw));
+      } else {
+        Vec4Out(rec0).data[16u + lane_16] = acc;
+      }
+    } else {
+      Vec4Out(rec0).data[16u + lane_16] = acc;
+    }
   }
   if (eh1 < group) {
     const uint base_ro = ep_tile * 128u + eh1 * 8u + ep_c4 * 2u;
@@ -793,7 +868,19 @@ void main() {
     const vec4 v1 = uintBitsToFloat(uvec4(smemKV[1u * 512u + base_ro], smemKV[1u * 512u + base_ro + 1u]));
     const vec4 v2 = uintBitsToFloat(uvec4(smemKV[2u * 512u + base_ro], smemKV[2u * 512u + base_ro + 1u]));
     const vec4 v3 = uintBitsToFloat(uvec4(smemKV[3u * 512u + base_ro], smemKV[3u * 512u + base_ro + 1u]));
-    Vec4Out(rec1).data[16u + ep_tile * 4u + ep_c4] =
-        fma(vec4(w_h1.x), v0, fma(vec4(w_h1.y), v1, fma(vec4(w_h1.z), v2, vec4(w_h1.w) * v3)));
+    vec4 acc = fma(vec4(w_h1.x), v0, fma(vec4(w_h1.y), v1, fma(vec4(w_h1.z), v2, vec4(w_h1.w) * v3)));
+    if (direct_out) {
+      acc *= inv_l1;
+      if (do_fwht_64) {
+        acc = fwht64_lane16(acc, lane_16, fwht_sc);
+      }
+      if (out_f16) {
+        Uvec2Out(rec1).data[16u + lane_16] = uvec2(packHalf2x16(acc.xy), packHalf2x16(acc.zw));
+      } else {
+        Vec4Out(rec1).data[16u + lane_16] = acc;
+      }
+    } else {
+      Vec4Out(rec1).data[16u + lane_16] = acc;
+    }
   }
 }

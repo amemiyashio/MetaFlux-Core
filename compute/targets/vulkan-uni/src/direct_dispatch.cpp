@@ -119,6 +119,8 @@ enum ShaderId : std::uint32_t {
   SH_FLASH_ATTN_GQA128_SPARSE,
   SH_FLASH_ATTN_GQA128_SPARSE_WMMA,
   SH_FLASH_ATTN_GQA128_SPARSE_WMMA_Q8K_Q4V,
+  SH_FLASH_ATTN_GQA128_SPARSE_WMMA_Q8K_Q4V_DIRECT_FWHT64,
+  SH_FLASH_ATTN_GQA128_SPARSE_WMMA_Q8K_Q4V_DIRECT,
   SH_KV_SPARSE_SCORE_F16,
   SH_KV_SPARSE_SCORE_TOPK,
   SH_DEEP_SELECT_TOPK_F32,
@@ -340,6 +342,10 @@ constexpr std::array<ShaderSpec, SH_COUNT> kShaderSpecs = {{
                      {{{0U, 0U}, {}, {}, {}}}),
     make_spec_shader("ggml_flash_attn_gqa128_sparse_wmma_q8k_q4v", "ggml_flash_attn_gqa128_sparse_wmma", 116U, 1U,
                      {{{0U, 1U}, {}, {}, {}}}),
+    make_spec_shader("ggml_flash_attn_gqa128_sparse_wmma_q8k_q4v_direct_fwht64", "ggml_flash_attn_gqa128_sparse_wmma", 116U, 1U,
+                     {{{0U, 2U}, {}, {}, {}}}),
+    make_spec_shader("ggml_flash_attn_gqa128_sparse_wmma_q8k_q4v_direct", "ggml_flash_attn_gqa128_sparse_wmma", 116U, 1U,
+                     {{{0U, 3U}, {}, {}, {}}}),
     make_shader_spec("ggml_kv_sparse_score_f16", 104U),
     make_shader_spec("ggml_kv_sparse_score_topk", 104U),
     make_shader_spec("deep_select_topk_f32", 48U),
@@ -3182,35 +3188,61 @@ bool try_dispatch_gpu_sparse_attention_batch(
     return false;
   }
 
+  const bool use_batched_desc = (!g_tls_capturing && n_streams > 1U);
+  const bool wmma_decode_eligible =
+      state().coopmat_fp16 && req->n_q == 1U && group >= 2U && group <= 16U &&
+      (eff_mask_pass & 64U) == 0U;
+  std::uint64_t comb_had_field = had_addr;
+  std::uint32_t comb_had_flags = had_flags;
+  std::uint64_t direct_had_sinks = 0U;
+  if (!use_sparse_coopmat && had_addr != 0U) {
+    resolve_attn_hadamard(had_addr, had_flags, &comb_had_field, &comb_had_flags,
+                          &direct_had_sinks);
+  }
+  const bool wmma_direct_had_ok =
+      (had_addr == 0U) ||
+      (use_batched_desc && had_flags == 4096U && (direct_had_sinks & 1ULL) != 0ULL);
+
+  const bool sparse_fast_q8k_q4v =
+      ((eff_mask_pass & (4U | 8U | 128U | 256U | 512U)) == (4U | 256U | 512U));
   std::uint32_t num_splits = 1U;
   std::size_t split_stride = 0U;
   bool direct_sparse_out = false;
   if (!use_sparse_coopmat) {
-    const std::uint32_t base_wgs = req->n_head_kv * q_chunks * req->n_q;
-    const std::uint32_t total_base_wgs = std::max<std::uint32_t>(1U, base_wgs * n_streams);
-    // Keep num_splits >= 3 on n_q==1 decode so 12-CU grids land on exact modulo-12 multiples
-    // (96 WGs at -np 8, 192 WGs at -np 16, short 8-page tail waves vs 24-page tail at splits=1);
-    // use single-pass direct F32/F16 output only when num_splits == 1 and no Hadamard epilogue.
-    const std::uint32_t wanted_splits =
-        (req->n_q == 1U)
-            ? std::max<std::uint32_t>(3U, std::min<std::uint32_t>(8U, div_ceil(96U, total_base_wgs)))
-            : std::max<std::uint32_t>(
-                  1U, std::min<std::uint32_t>(8U, div_ceil(48U, total_base_wgs)));
-    num_splits = std::min<std::uint32_t>(wanted_splits, total_k);
-    if (breq->sinks == 0U && had_addr == 0U && num_splits == 1U) {
+    // Enable single-pass direct-out (splits=1, 0 combine, 0 scratch, fused FWHT64+F16) once
+    // base WGs >= 4 * cu_count (>= 2 full 2-WG/CU waves, e.g. >= 48 WGs on 12-CU RDNA3 -> -np 12/16);
+    // smaller batches (-np <= 8) stay on splits=3 so 12-CU grids land on exact modulo-12 multiples.
+    const std::uint32_t wmma_direct_min_wgs = 4U * std::max<std::uint32_t>(1U, state().cu_count);
+    const bool use_wmma_direct =
+        wmma_decode_eligible && use_batched_desc && sparse_fast_q8k_q4v && breq->sinks == 0U &&
+        wmma_direct_had_ok && (req->n_head_kv * n_streams) >= wmma_direct_min_wgs;
+    if (use_wmma_direct) {
+      num_splits = 1U;
       direct_sparse_out = true;
     } else {
-      const std::size_t one_scratch =
-          static_cast<std::size_t>(req->n_q) * static_cast<std::size_t>(req->n_head) *
-          static_cast<std::size_t>(num_splits) * 132U * sizeof(float);
-      split_stride = (one_scratch + 255ULL) & ~255ULL;
-      if (!ensure_attn_split_scratch_buf(split_stride * n_streams)) {
-        return false;
+      const std::uint32_t base_wgs = req->n_head_kv * q_chunks * req->n_q;
+      const std::uint32_t total_base_wgs = std::max<std::uint32_t>(1U, base_wgs * n_streams);
+      // Keep num_splits >= 3 on n_q==1 decode when grid is small so 12-CU grids land on exact
+      // modulo-12 multiples; use single-pass direct F32/F16 (+ FWHT64) when direct-out is active.
+      const std::uint32_t wanted_splits =
+          (req->n_q == 1U)
+              ? std::max<std::uint32_t>(3U, std::min<std::uint32_t>(8U, div_ceil(96U, total_base_wgs)))
+              : std::max<std::uint32_t>(
+                    1U, std::min<std::uint32_t>(8U, div_ceil(48U, total_base_wgs)));
+      num_splits = std::min<std::uint32_t>(wanted_splits, total_k);
+      if (breq->sinks == 0U && had_addr == 0U && num_splits == 1U) {
+        direct_sparse_out = true;
+      } else {
+        const std::size_t one_scratch =
+            static_cast<std::size_t>(req->n_q) * static_cast<std::size_t>(req->n_head) *
+            static_cast<std::size_t>(num_splits) * 132U * sizeof(float);
+        split_stride = (one_scratch + 255ULL) & ~255ULL;
+        if (!ensure_attn_split_scratch_buf(split_stride * n_streams)) {
+          return false;
+        }
       }
     }
   }
-
-  const bool use_batched_desc = (!g_tls_capturing && n_streams > 1U);
 
   // Stage 1a (multi-query suffix n_q > 1): single-dispatch multi-stream qproj when outside capture.
   const bool use_qproj = (req->n_q > 1U && g_gpu_sparse.qproj_va != 0U);
@@ -3492,13 +3524,26 @@ bool try_dispatch_gpu_sparse_attention_batch(
     // On n_q==1 decode with GQA group in [2..16], pack all GQA query heads into 16x16x16 WMMA rows
     // (1 full 64-token sparse page per iteration, 4 waves x 16 tokens, 0 compaction, 4x fewer barriers).
     const bool use_sparse_wmma_decode =
-        state().coopmat_fp16 && req->n_q == 1U && group >= 2U && group <= 16U &&
-        !direct_sparse_out && (eff_mask_pass & 64U) == 0U;
-    const bool sparse_fast_q8k_q4v =
-        ((eff_mask_pass & (4U | 8U | 128U | 256U | 512U)) == (4U | 256U | 512U));
+        wmma_decode_eligible && (!direct_sparse_out || wmma_direct_had_ok);
+    const std::uint32_t wmma_direct_had_bit =
+        (use_sparse_wmma_decode && direct_sparse_out && had_addr != 0U && had_flags == 4096U &&
+         (direct_had_sinks & 1ULL) != 0ULL)
+            ? 16384U
+            : 0U;
+    const bool sparse_fast_q8k_q4v_direct_fwht64 =
+        use_sparse_wmma_decode && direct_sparse_out && use_batched_desc &&
+        (wmma_direct_had_bit != 0U) && sparse_fast_q8k_q4v && ((eff_mask_pass & 2U) != 0U);
+    const bool sparse_fast_q8k_q4v_direct_nohad =
+        use_sparse_wmma_decode && direct_sparse_out && use_batched_desc &&
+        (wmma_direct_had_bit == 0U) && sparse_fast_q8k_q4v;
     const ShaderId sparse_sh = use_sparse_wmma_decode
-        ? (sparse_fast_q8k_q4v ? SH_FLASH_ATTN_GQA128_SPARSE_WMMA_Q8K_Q4V
-                               : SH_FLASH_ATTN_GQA128_SPARSE_WMMA)
+        ? (sparse_fast_q8k_q4v_direct_fwht64
+               ? SH_FLASH_ATTN_GQA128_SPARSE_WMMA_Q8K_Q4V_DIRECT_FWHT64
+               : (sparse_fast_q8k_q4v_direct_nohad
+                      ? SH_FLASH_ATTN_GQA128_SPARSE_WMMA_Q8K_Q4V_DIRECT
+                      : ((!direct_sparse_out && sparse_fast_q8k_q4v)
+                             ? SH_FLASH_ATTN_GQA128_SPARSE_WMMA_Q8K_Q4V
+                             : SH_FLASH_ATTN_GQA128_SPARSE_WMMA)))
         : SH_FLASH_ATTN_GQA128_SPARSE;
     const std::uint32_t sparse_gx =
         use_sparse_wmma_decode ? req->n_head_kv : (req->n_head_kv * q_chunks);
@@ -3523,6 +3568,7 @@ bool try_dispatch_gpu_sparse_attention_batch(
       PcFlashAttnGqa128 spc{};
       spc.out_addr = d_va;
       spc.q_addr = static_cast<std::uint64_t>(num_splits);
+      spc.sinks_addr = (wmma_direct_had_bit != 0U) ? direct_had_sinks : 0U;
       spc.n_kv = req->n_kv;
       spc.n_head = req->n_head;
       spc.n_head_kv = req->n_head_kv;
@@ -3536,12 +3582,13 @@ bool try_dispatch_gpu_sparse_attention_batch(
       spc.out_st_h = req->out_st_h;
       spc.out_st_t = req->out_st_t;
       spc.mask_pass = (eff_mask_pass & 0xFFFFU) | (direct_sparse_out ? 1024U : 0U) | 2048U |
-                      (total_k << 16U);
+                      wmma_direct_had_bit | (total_k << 16U);
       if (!submit_shader(sparse_sh, &spc, sizeof(spc), sparse_gx, req->n_q,
                          n_streams * num_splits, false, direct_sparse_out)) {
         return false;
       }
     } else {
+      if (wmma_direct_had_bit != 0U) return false;
       for (std::uint32_t st = 0U; st < n_streams; ++st) {
         PcFlashAttnGqa128 spc{};
         spc.out_addr =
@@ -3582,11 +3629,6 @@ bool try_dispatch_gpu_sparse_attention_batch(
 
     // Stage 4: single-dispatch multi-stream Split-KV combine (skipped when direct_sparse_out is active!).
     if (!direct_sparse_out) {
-      std::uint64_t comb_had_field = had_addr;
-      std::uint32_t comb_had_flags = had_flags;
-      std::uint64_t coopmat_sinks_unused = 0U;
-      resolve_attn_hadamard(had_addr, had_flags, &comb_had_field, &comb_had_flags,
-                            &coopmat_sinks_unused);
       std::uint64_t* c_cpu = nullptr;
       std::uint64_t c_va = 0U;
       if (use_batched_desc && alloc_gpu_sparse_desc_slot(&c_cpu, &c_va)) {

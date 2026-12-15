@@ -1045,7 +1045,7 @@ static void run_gpu_multistream_sparse_batch_parity_case(uint32_t n_streams, uin
         }
       }
     }
-    const uint32_t needle_tok = (5U + st * 4U) * 64U + 17U;
+    const uint32_t needle_tok = (5U + (st % 6U) * 4U) * 64U + 17U;
     for (uint32_t g = 0U; g < n_head_kv; ++g) {
       for (uint32_t t = 0U; t < n_kv; ++t) {
         uint8_t* kr = ks + ((size_t)g * n_kv + t) * k_rb;
@@ -1145,7 +1145,8 @@ static void run_gpu_multistream_sparse_batch_parity_case(uint32_t n_streams, uin
     if (e16 > worst_f16) worst_f16 = e16;
   }
   const char* mode_label = (n_q >= 4U) ? "sparse-coopmat"
-                                       : ((n_q > 1U && n_streams * n_head_kv * n_q >= 48U)
+                                       : (((n_q == 1U && n_streams * n_head_kv >= 48U) ||
+                                           (n_q > 1U && n_streams * n_head_kv * n_q >= 48U))
                                               ? "direct-out"
                                               : "split-kv");
   printf("GPU-Sparse %u-Stream n_q=%u Parallel Batch K=Q8_0/V=Q4_0 Parity (%s): f32_err=%.3e f16_err=%.3e (PASS)\n",
@@ -1205,6 +1206,61 @@ static void run_gpu_multistream_sparse_batch_parity_case(uint32_t n_streams, uin
       (void)mf_vk_direct_free(ref_f16_host, of16_s_bytes * n_streams);
       (void)mf_vk_direct_free(had_host, h_bytes);
     }
+  }
+
+  /* Also verify SPEC_FAST_Q8K_Q4V=2 (16-stream n_q=1 Direct-Out Sparse WMMA + FWHT64 + F16). */
+  if (n_q == 1U && n_streams == 16U) {
+    const uint32_t hd = 64U;
+    const size_t h_bytes = (size_t)hd * hd * sizeof(float);
+    void *had_host = NULL, *ref_f16_host = NULL, *fus_f16_host = NULL;
+    uint64_t had_va = 0, ref_f16_va = 0, fus_f16_va = 0;
+    assert(mf_vk_direct_alloc_host_cached(h_bytes, &had_host, &had_va) == 0);
+    assert(mf_vk_direct_alloc_host_cached(of16_s_bytes * n_streams, &ref_f16_host, &ref_f16_va) == 0);
+    assert(mf_vk_direct_alloc_host_cached(of16_s_bytes * n_streams, &fus_f16_host, &fus_f16_va) == 0);
+    float* hm = (float*)had_host;
+    for (uint32_t r = 0U; r < hd; ++r) {
+      for (uint32_t c = 0U; c < hd; ++c) {
+        hm[r * hd + c] = (__builtin_popcount(r & c) & 1) ? -0.125f : 0.125f;
+      }
+    }
+    mf_compute_dense_f32_matmul_request mreq;
+    memset(&mreq, 0, sizeof(mreq));
+    mreq.c = ref_f16_va;
+    mreq.a = ob_va;
+    mreq.b = had_va;
+    mreq.m = (uint32_t)(total_elems / hd);
+    mreq.n = hd;
+    mreq.k = hd;
+    mreq.pad = 2U; /* out_f16 */
+    assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_GEMM, &mreq, sizeof(mreq), NULL, 0U) ==
+           MF_BACKEND_SUCCESS);
+
+    mf_compute_attention_hadamard_request hreq;
+    memset(&hreq, 0, sizeof(hreq));
+    hreq.batch = breq_f16;
+    hreq.batch.base.out = fus_f16_va;
+    hreq.had_addr = had_va;
+    hreq.had_dim = hd;
+    mf_vk_queue_set_graph_async(true);
+    assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_ATTENTION, &hreq, sizeof(hreq), NULL, 0U) ==
+           MF_BACKEND_SUCCESS);
+    assert(mf_vk_queue_flush());
+    mf_vk_queue_set_graph_async(false);
+
+    const uint16_t* r16 = (const uint16_t*)ref_f16_host;
+    const uint16_t* f16 = (const uint16_t*)fus_f16_host;
+    double worst_h = 0.0;
+    for (size_t i = 0U; i < total_elems; ++i) {
+      const double eh = fabs((double)test_f16_to_f32(r16[i]) - (double)test_f16_to_f32(f16[i]));
+      if (eh > worst_h) worst_h = eh;
+    }
+    printf("GPU-Sparse %u-Stream n_q=1 Direct-Out SparseWMMA+FWHT64+F16 SpecConst2 Parity: worst_err=%.3e (PASS)\n",
+           n_streams, worst_h);
+    fflush(stdout);
+    assert(worst_h < 2e-3);
+    (void)mf_vk_direct_free(fus_f16_host, of16_s_bytes * n_streams);
+    (void)mf_vk_direct_free(ref_f16_host, of16_s_bytes * n_streams);
+    (void)mf_vk_direct_free(had_host, h_bytes);
   }
 
   /* Also verify SPEC_FAST_Q8K_Q4V=3 (multi-stream sparse CoopMat + FWHT64 + exact-zero mask) on n_q >= 4. */
@@ -1304,6 +1360,7 @@ static void run_gpu_multistream_sparse_batch_parity_case(uint32_t n_streams, uin
 static void run_gpu_multistream_sparse_batch_parity_test(void) {
   run_gpu_multistream_sparse_batch_parity_case(4U, 1U);  /* Single-dispatch 4-stream Split-KV + Combine */
   run_gpu_multistream_sparse_batch_parity_case(8U, 1U);  /* Single-dispatch 8-stream Split-KV + Combine */
+  run_gpu_multistream_sparse_batch_parity_case(16U, 1U); /* Single-dispatch 16-stream Direct-Out SparseWMMA (SpecConst2/3) */
   run_gpu_multistream_sparse_batch_parity_case(8U, 2U);  /* Single-dispatch 8-stream Direct-Out F32/F16 */
   run_gpu_multistream_sparse_batch_parity_case(8U, 20U); /* Single-dispatch 8-stream Sparse CoopMat (pack_heads=2) */
 }
