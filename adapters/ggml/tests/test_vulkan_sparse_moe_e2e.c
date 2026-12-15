@@ -426,6 +426,9 @@ static float test_f16_to_f32(uint16_t h) {
   return f;
 }
 
+static void fill_sylvester_hadamard(float* h, uint32_t dim);
+static void cpu_fwht_f64(const float* in, double* out, uint32_t dim, double scale);
+
 static void run_gpu_quant_coopmat_flash_attn_parity_test(void) {
   /* Full BR=64 (pack_heads=1), 17..32 (pack_heads=2), 16 (pack_heads=4), and BR=128/BC=64 (260 -> 2 full + 4-row tail at n_kv=2624). */
   const uint32_t n_q_cases[4] = {64U, 20U, 16U, 260U};
@@ -603,6 +606,77 @@ static void run_gpu_quant_coopmat_flash_attn_parity_test(void) {
            tag, n_q, n_kv, worst);
     fflush(stdout);
     assert(worst < 2.5e-3);
+
+    /* Directly exercise SPEC_FAST_Q8K_Q4V=1 (no-FWHT) & =2 (FWHT64) on BR=64 & BR=128! */
+    if (fmt == 2U && (ci == 0U || ci == 3U)) {
+      const size_t q16_bytes = (size_t)n_q * n_head * dv * sizeof(uint16_t);
+      void *q16_host = NULL, *o16_host = NULL, *h64_host = NULL;
+      uint64_t q16_va = 0ULL, o16_va = 0ULL, h64_va = 0ULL;
+      assert(mf_vk_direct_alloc_host_cached(q16_bytes, &q16_host, &q16_va) == 0);
+      assert(mf_vk_direct_alloc_host_cached(q16_bytes, &o16_host, &o16_va) == 0);
+      assert(mf_vk_direct_alloc_host_cached(64U * 64U * sizeof(float), &h64_host, &h64_va) == 0);
+      fill_sylvester_hadamard((float*)h64_host, 64U);
+      uint16_t* q16 = (uint16_t*)q16_host;
+      for (size_t i = 0U; i < (size_t)n_q * n_head * dv; ++i) {
+        q16[i] = test_f32_to_f16(q[i]);
+      }
+      memset(o16_host, 0, q16_bytes);
+      mf_compute_attention_request areq16 = areq;
+      areq16.q = q16_va;
+      areq16.out = o16_va;
+      areq16.mask_pass |= (2U | 32768U);
+      assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_ATTENTION, &areq16, sizeof(areq16),
+                                  NULL, 0U) == MF_BACKEND_SUCCESS);
+      assert(mf_vk_queue_flush());
+      const uint16_t* o16 = (const uint16_t*)o16_host;
+      double worst16 = 0.0;
+      for (uint32_t tq = 0U; tq < n_q; tq += q_step) {
+        for (uint32_t h = 0U; h < n_head; ++h) {
+          for (uint32_t d = 0U; d < dv; ++d) {
+            const size_t idx = ((size_t)tq * n_head + h) * dv + d;
+            const double err = fabs((double)test_f16_to_f32(o16[idx]) - (double)out[idx]);
+            if (err > worst16) worst16 = err;
+          }
+        }
+      }
+      printf("WMMA CoopMat FlashAttn-2 Q8K_Q4V SpecConst F16 Parity (n_q=%u, n_kv=%u): worst_f16=%.3e (PASS)\n",
+             n_q, n_kv, worst16);
+      fflush(stdout);
+      assert(worst16 < 1.5e-3);
+
+      memset(o16_host, 0, q16_bytes);
+      mf_compute_attention_hadamard_request hreq16;
+      memset(&hreq16, 0, sizeof(hreq16));
+      hreq16.batch.base = areq16;
+      hreq16.batch.n_streams = 1U;
+      hreq16.had_addr = h64_va;
+      hreq16.had_dim = 64U;
+      assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_ATTENTION, &hreq16, sizeof(hreq16),
+                                  NULL, 0U) == MF_BACKEND_SUCCESS);
+      assert(mf_vk_queue_flush());
+      double worst_fwht = 0.0;
+      double ref_blk[64];
+      const double sc64 = 1.0 / sqrt(64.0);
+      for (uint32_t tq = 0U; tq < n_q; tq += q_step) {
+        for (uint32_t h = 0U; h < n_head; ++h) {
+          for (uint32_t half = 0U; half < 2U; ++half) {
+            const size_t base = ((size_t)tq * n_head + h) * dv + (size_t)half * 64U;
+            cpu_fwht_f64(out + base, ref_blk, 64U, sc64);
+            for (uint32_t c = 0U; c < 64U; ++c) {
+              const double err = fabs((double)test_f16_to_f32(o16[base + c]) - ref_blk[c]);
+              if (err > worst_fwht) worst_fwht = err;
+            }
+          }
+        }
+      }
+      printf("WMMA CoopMat FlashAttn-2 Q8K_Q4V+FWHT64 SpecConst F16 Parity (n_q=%u, n_kv=%u): worst_f16=%.3e (PASS)\n",
+             n_q, n_kv, worst_fwht);
+      fflush(stdout);
+      assert(worst_fwht < 2.0e-3);
+      (void)mf_vk_direct_free(h64_host, 64U * 64U * sizeof(float));
+      (void)mf_vk_direct_free(o16_host, q16_bytes);
+      (void)mf_vk_direct_free(q16_host, q16_bytes);
+    }
 
     (void)mf_vk_direct_free(v_host, v_bytes);
     (void)mf_vk_direct_free(k_host, k_bytes);

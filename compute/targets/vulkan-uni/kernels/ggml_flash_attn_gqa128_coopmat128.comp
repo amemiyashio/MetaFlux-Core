@@ -88,15 +88,16 @@ layout(push_constant, std430) uniform Push {
 
 const uint BR = 128u;
 const uint BC = 64u;
-const uint KV_STRIDE = 33u; // 32 + 1 uvec2 = 264B (66 banks, bank-conflict-free for D=128)
-const uint P_STRIDE = 17u;  // 16 + 1 uvec2 = 136B (34 banks = 2 mod 32, bank-conflict-free for BC=64!)
+const uint KV_STRIDE = 33u;  // 32 + 1 uvec2 = 264B (66 banks, bank-conflict-free for D=128)
+const uint V_T_STRIDE = 17u; // 16 + 1 uvec2 = 136B (34 banks, bank-conflict-free for transposed V[128, 64]!)
+const uint V_BASE = 64u * KV_STRIDE; // 2,112 uvec2 (K[64,128] in [0..2111], V^T[128,64] in [2112..4287])
+const uint P_STRIDE = 17u;   // 16 + 1 uvec2 = 136B (34 banks = 2 mod 32, bank-conflict-free for BC=64!)
 
-shared uvec2 smemK[64u * KV_STRIDE];      // 16,896 B (prologue Q[0..63], loop K[0..63], epilogue FWHT/H64)
-shared uvec2 smemV[64u * KV_STRIDE];      // 16,896 B (prologue Q[64..127], loop V[0..63], epilogue FWHT/S)
-shared uvec2 smemSP[128u * P_STRIDE];     // 17,408 B (8 waves x 16x32 f32 S0+S1 / 16x64 f16 P!)
-shared float smemRowScale[8u * 16u];      //    512 B
-shared uint smemTileAny[16u];             //     64 B (double-buffered 2 x 8 waves)
-// Total LDS = 51,776 B (50.56 KiB <= 64 KiB -> 1 WG/CU = 8 waves/CU = 4 waves/SIMD on RDNA3!)
+shared uvec2 smemKV[V_BASE + 128u * V_T_STRIDE]; // 34,304 B (prologue Q[0..127], loop K+V^T, epilogue FWHT/H64)
+shared uvec2 smemSP[128u * P_STRIDE];            // 17,408 B (8 waves x 16x32 f32 S0+S1 / 16x64 f16 P!)
+shared float smemRowScale[8u * 16u];             //    512 B
+shared uint smemTileAny[16u];                    //     64 B (double-buffered 2 x 8 waves)
+// Total LDS = 52,288 B (51.06 KiB <= 64 KiB -> 1 WG/CU = 8 waves/CU = 2 waves/SIMD on RDNA3!)
 
 const float kLog2E = 1.4426950408889634;
 
@@ -131,36 +132,57 @@ void store_k_quant_q8_regs(uint16_t ex_bits, uvec4 v0, uvec4 v1, bool blk_odd, u
   const uint q5 = blk_odd ? v1.y : ((v1.y >> 16u) | (v1.z << 16u));
   const uint q6 = blk_odd ? v1.z : ((v1.z >> 16u) | (v1.w << 16u));
   const uint q7 = blk_odd ? v1.w : ((v1.w >> 16u) | (uint(ex_bits) << 16u));
-  smemK[dst_base + 0u] = unpack_q8_quad_u32(q0, d2);
-  smemK[dst_base + 1u] = unpack_q8_quad_u32(q1, d2);
-  smemK[dst_base + 2u] = unpack_q8_quad_u32(q2, d2);
-  smemK[dst_base + 3u] = unpack_q8_quad_u32(q3, d2);
-  smemK[dst_base + 4u] = unpack_q8_quad_u32(q4, d2);
-  smemK[dst_base + 5u] = unpack_q8_quad_u32(q5, d2);
-  smemK[dst_base + 6u] = unpack_q8_quad_u32(q6, d2);
-  smemK[dst_base + 7u] = unpack_q8_quad_u32(q7, d2);
+  smemKV[dst_base + 0u] = unpack_q8_quad_u32(q0, d2);
+  smemKV[dst_base + 1u] = unpack_q8_quad_u32(q1, d2);
+  smemKV[dst_base + 2u] = unpack_q8_quad_u32(q2, d2);
+  smemKV[dst_base + 3u] = unpack_q8_quad_u32(q3, d2);
+  smemKV[dst_base + 4u] = unpack_q8_quad_u32(q4, d2);
+  smemKV[dst_base + 5u] = unpack_q8_quad_u32(q5, d2);
+  smemKV[dst_base + 6u] = unpack_q8_quad_u32(q6, d2);
+  smemKV[dst_base + 7u] = unpack_q8_quad_u32(q7, d2);
 }
 
-void store_v_quant_q4_regs(uint16_t ex_bits, uvec4 v0, bool blk_odd, uint dst_base) {
-  const uint16_t d_bits = blk_odd ? ex_bits : uint16_t(v0.x & 0xFFFFu);
-  const f16vec2 d2 = f16vec2(uint16BitsToFloat16(d_bits));
-  const uint q0 = blk_odd ? v0.x : ((v0.x >> 16u) | (v0.y << 16u));
-  const uint q1 = blk_odd ? v0.y : ((v0.y >> 16u) | (v0.z << 16u));
-  const uint q2 = blk_odd ? v0.z : ((v0.z >> 16u) | (v0.w << 16u));
-  const uint q3 = blk_odd ? v0.w : ((v0.w >> 16u) | (uint(ex_bits) << 16u));
-  uvec2 lo0, hi0, lo1, hi1, lo2, hi2, lo3, hi3;
-  unpack_q4_quad_u32(q0, d2, lo0, hi0);
-  unpack_q4_quad_u32(q1, d2, lo1, hi1);
-  unpack_q4_quad_u32(q2, d2, lo2, hi2);
-  unpack_q4_quad_u32(q3, d2, lo3, hi3);
-  smemV[dst_base + 0u] = lo0;
-  smemV[dst_base + 1u] = lo1;
-  smemV[dst_base + 2u] = lo2;
-  smemV[dst_base + 3u] = lo3;
-  smemV[dst_base + 4u] = hi0;
-  smemV[dst_base + 5u] = hi1;
-  smemV[dst_base + 6u] = hi2;
-  smemV[dst_base + 7u] = hi3;
+// 4-token x 4-dim Wave32 in-register transpose (2 ds_swizzle_b32s -> 1 ds_store_b64) into V^T[128, 64]
+// so Stage 4 P*V loads vb via 4x ds_load_b64 (ColumnMajor) instead of 16x scalar ds_load_u16_d16!
+void store_v_t_block4(uvec2 w, uint d_row_base, uint j_col, uint sub_t) {
+  const bool odd1 = (sub_t & 1u) != 0u;
+  const uint r1 = subgroupShuffleXor(odd1 ? w.x : w.y, 4u);
+  const uint a1 = odd1 ? r1 : w.x;
+  const uint b1 = odd1 ? w.y : r1;
+  const uint lo16 = (a1 & 0xFFFFu) | (b1 << 16u);
+  const uint hi16 = (a1 >> 16u) | (b1 & 0xFFFF0000u);
+  const bool hi2 = (sub_t & 2u) != 0u;
+  const uint r2 = subgroupShuffleXor(hi2 ? lo16 : hi16, 8u);
+  const uint x_out = hi2 ? r2 : lo16;
+  const uint y_out = hi2 ? hi16 : r2;
+  const uint d_off = ((sub_t & 1u) << 1u) | (sub_t >> 1u);
+  smemKV[V_BASE + (d_row_base + d_off) * V_T_STRIDE + j_col] = uvec2(x_out, y_out);
+}
+
+void store_v_quant_q4_regs_t(uint16_t ex_bits, uvec4 v0, bool blk_odd, bool valid,
+                             uint d_base, uint j_col, uint sub_t) {
+  uvec2 lo0 = uvec2(0u), hi0 = uvec2(0u), lo1 = uvec2(0u), hi1 = uvec2(0u);
+  uvec2 lo2 = uvec2(0u), hi2 = uvec2(0u), lo3 = uvec2(0u), hi3 = uvec2(0u);
+  if (valid) {
+    const uint16_t d_bits = blk_odd ? ex_bits : uint16_t(v0.x & 0xFFFFu);
+    const f16vec2 d2 = f16vec2(uint16BitsToFloat16(d_bits));
+    const uint q0 = blk_odd ? v0.x : ((v0.x >> 16u) | (v0.y << 16u));
+    const uint q1 = blk_odd ? v0.y : ((v0.y >> 16u) | (v0.z << 16u));
+    const uint q2 = blk_odd ? v0.z : ((v0.z >> 16u) | (v0.w << 16u));
+    const uint q3 = blk_odd ? v0.w : ((v0.w >> 16u) | (uint(ex_bits) << 16u));
+    unpack_q4_quad_u32(q0, d2, lo0, hi0);
+    unpack_q4_quad_u32(q1, d2, lo1, hi1);
+    unpack_q4_quad_u32(q2, d2, lo2, hi2);
+    unpack_q4_quad_u32(q3, d2, lo3, hi3);
+  }
+  store_v_t_block4(lo0, d_base + 0u, j_col, sub_t);
+  store_v_t_block4(lo1, d_base + 4u, j_col, sub_t);
+  store_v_t_block4(lo2, d_base + 8u, j_col, sub_t);
+  store_v_t_block4(lo3, d_base + 12u, j_col, sub_t);
+  store_v_t_block4(hi0, d_base + 16u, j_col, sub_t);
+  store_v_t_block4(hi1, d_base + 20u, j_col, sub_t);
+  store_v_t_block4(hi2, d_base + 24u, j_col, sub_t);
+  store_v_t_block4(hi3, d_base + 28u, j_col, sub_t);
 }
 
 void load_k_quant_block32(uint64_t row_addr, uint blk, bool is_q4, uint smem_row_off) {
@@ -188,45 +210,57 @@ void load_k_quant_block32(uint64_t row_addr, uint blk, bool is_q4, uint smem_row
     unpack_q4_quad_u32(q1, d2, lo1, hi1);
     unpack_q4_quad_u32(q2, d2, lo2, hi2);
     unpack_q4_quad_u32(q3, d2, lo3, hi3);
-    smemK[dst_base + 0u] = lo0; smemK[dst_base + 1u] = lo1;
-    smemK[dst_base + 2u] = lo2; smemK[dst_base + 3u] = lo3;
-    smemK[dst_base + 4u] = hi0; smemK[dst_base + 5u] = hi1;
-    smemK[dst_base + 6u] = hi2; smemK[dst_base + 7u] = hi3;
+    smemKV[dst_base + 0u] = lo0; smemKV[dst_base + 1u] = lo1;
+    smemKV[dst_base + 2u] = lo2; smemKV[dst_base + 3u] = lo3;
+    smemKV[dst_base + 4u] = hi0; smemKV[dst_base + 5u] = hi1;
+    smemKV[dst_base + 6u] = hi2; smemKV[dst_base + 7u] = hi3;
   }
 }
 
-void load_v_quant_block32(uint64_t row_addr, uint blk, bool is_q4, uint smem_row_off) {
-  const uint dst_base = smem_row_off + blk * 8u;
+void load_v_quant_block32_t(uint64_t row_addr, uint blk, bool is_q4, bool valid,
+                            uint d_base, uint j_col, uint sub_t) {
   const bool blk_odd = (blk & 1u) != 0u;
   if (is_q4) {
-    const uint64_t b = row_addr + uint64_t(blk) * 18ul;
-    const uvec4 v0 = Uvec4A4(blk_odd ? (b + 2ul) : b).data[0];
-    const uint16_t ex = U16In(blk_odd ? b : (b + 16ul)).data[0];
-    store_v_quant_q4_regs(ex, v0, blk_odd, dst_base);
+    uvec4 v0 = uvec4(0u);
+    uint16_t ex = uint16_t(0u);
+    if (valid) {
+      const uint64_t b = row_addr + uint64_t(blk) * 18ul;
+      v0 = Uvec4A4(blk_odd ? (b + 2ul) : b).data[0];
+      ex = U16In(blk_odd ? b : (b + 16ul)).data[0];
+    }
+    store_v_quant_q4_regs_t(ex, v0, blk_odd, valid, d_base, j_col, sub_t);
   } else {
-    const uint64_t b = row_addr + uint64_t(blk) * 34ul;
-    Uvec4A4 Q4 = Uvec4A4(blk_odd ? (b + 2ul) : b);
-    const uvec4 v0 = Q4.data[0];
-    const uvec4 v1 = Q4.data[1];
-    const uint16_t ex = U16In(blk_odd ? b : (b + 32ul)).data[0];
-    const uint16_t d_bits = blk_odd ? ex : uint16_t(v0.x & 0xFFFFu);
-    const f16vec2 d2 = f16vec2(uint16BitsToFloat16(d_bits));
-    const uint q0 = blk_odd ? v0.x : ((v0.x >> 16u) | (v0.y << 16u));
-    const uint q1 = blk_odd ? v0.y : ((v0.y >> 16u) | (v0.z << 16u));
-    const uint q2 = blk_odd ? v0.z : ((v0.z >> 16u) | (v0.w << 16u));
-    const uint q3 = blk_odd ? v0.w : ((v0.w >> 16u) | (v1.x << 16u));
-    const uint q4 = blk_odd ? v1.x : ((v1.x >> 16u) | (v1.y << 16u));
-    const uint q5 = blk_odd ? v1.y : ((v1.y >> 16u) | (v1.z << 16u));
-    const uint q6 = blk_odd ? v1.z : ((v1.z >> 16u) | (v1.w << 16u));
-    const uint q7 = blk_odd ? v1.w : ((v1.w >> 16u) | (uint(ex) << 16u));
-    smemV[dst_base + 0u] = unpack_q8_quad_u32(q0, d2);
-    smemV[dst_base + 1u] = unpack_q8_quad_u32(q1, d2);
-    smemV[dst_base + 2u] = unpack_q8_quad_u32(q2, d2);
-    smemV[dst_base + 3u] = unpack_q8_quad_u32(q3, d2);
-    smemV[dst_base + 4u] = unpack_q8_quad_u32(q4, d2);
-    smemV[dst_base + 5u] = unpack_q8_quad_u32(q5, d2);
-    smemV[dst_base + 6u] = unpack_q8_quad_u32(q6, d2);
-    smemV[dst_base + 7u] = unpack_q8_quad_u32(q7, d2);
+    uvec2 w0 = uvec2(0u), w1 = uvec2(0u), w2 = uvec2(0u), w3 = uvec2(0u);
+    uvec2 w4 = uvec2(0u), w5 = uvec2(0u), w6 = uvec2(0u), w7 = uvec2(0u);
+    if (valid) {
+      const uint64_t b = row_addr + uint64_t(blk) * 34ul;
+      Uvec4A4 Q4 = Uvec4A4(blk_odd ? (b + 2ul) : b);
+      const uvec4 v0 = Q4.data[0];
+      const uvec4 v1 = Q4.data[1];
+      const uint16_t ex = U16In(blk_odd ? b : (b + 32ul)).data[0];
+      const uint16_t d_bits = blk_odd ? ex : uint16_t(v0.x & 0xFFFFu);
+      const f16vec2 d2 = f16vec2(uint16BitsToFloat16(d_bits));
+      const uint q0 = blk_odd ? v0.x : ((v0.x >> 16u) | (v0.y << 16u));
+      const uint q1 = blk_odd ? v0.y : ((v0.y >> 16u) | (v0.z << 16u));
+      const uint q2 = blk_odd ? v0.z : ((v0.z >> 16u) | (v0.w << 16u));
+      const uint q3 = blk_odd ? v0.w : ((v0.w >> 16u) | (v1.x << 16u));
+      const uint q4 = blk_odd ? v1.x : ((v1.x >> 16u) | (v1.y << 16u));
+      const uint q5 = blk_odd ? v1.y : ((v1.y >> 16u) | (v1.z << 16u));
+      const uint q6 = blk_odd ? v1.z : ((v1.z >> 16u) | (v1.w << 16u));
+      const uint q7 = blk_odd ? v1.w : ((v1.w >> 16u) | (uint(ex) << 16u));
+      w0 = unpack_q8_quad_u32(q0, d2); w1 = unpack_q8_quad_u32(q1, d2);
+      w2 = unpack_q8_quad_u32(q2, d2); w3 = unpack_q8_quad_u32(q3, d2);
+      w4 = unpack_q8_quad_u32(q4, d2); w5 = unpack_q8_quad_u32(q5, d2);
+      w6 = unpack_q8_quad_u32(q6, d2); w7 = unpack_q8_quad_u32(q7, d2);
+    }
+    store_v_t_block4(w0, d_base + 0u, j_col, sub_t);
+    store_v_t_block4(w1, d_base + 4u, j_col, sub_t);
+    store_v_t_block4(w2, d_base + 8u, j_col, sub_t);
+    store_v_t_block4(w3, d_base + 12u, j_col, sub_t);
+    store_v_t_block4(w4, d_base + 16u, j_col, sub_t);
+    store_v_t_block4(w5, d_base + 20u, j_col, sub_t);
+    store_v_t_block4(w6, d_base + 24u, j_col, sub_t);
+    store_v_t_block4(w7, d_base + 28u, j_col, sub_t);
   }
 }
 
@@ -235,60 +269,46 @@ void scale_mask_block16(
     uint my_q, uint col_off, uint kv_start, uint tile_len, uint causal_lim,
     bool has_mask, bool is_causal, bool wg_exact_zero_mask,
     uint my_exact_begin, uint my_exact_end, bool blk_mask_zero, uint64_t mask_row_addr) {
-  const uint64_t mask_tile_addr = mask_row_addr + uint64_t(kv_start + col_off) * 2ul;
+  const float sc = pc.scale;
   const bool fast_exact_zero =
       wg_exact_zero_mask && my_q < pc.n_q && (col_off + 16u) <= tile_len &&
       (kv_start + col_off) >= my_exact_begin && (kv_start + col_off + 16u) <= my_exact_end;
   if (blk_mask_zero || fast_exact_zero) {
     for (uint c = 0u; c < 16u; ++c) {
-      const float v = vals[c] * pc.scale;
+      const float v = vals[c] * sc;
       vals[c] = v;
       local_max = max(local_max, v);
     }
   } else if (wg_exact_zero_mask) {
+    const bool q_ok = (my_q < pc.n_q);
     for (uint c = 0u; c < 16u; ++c) {
       const uint k_idx = kv_start + col_off + c;
-      const float v = (my_q < pc.n_q && (col_off + c) < tile_len &&
-                       k_idx >= my_exact_begin && k_idx < my_exact_end)
-                          ? (vals[c] * pc.scale)
-                          : -3.402823466e+38;
+      const float v_sc = vals[c] * sc;
+      const bool valid = q_ok && ((col_off + c) < tile_len) &&
+                         (k_idx >= my_exact_begin) && (k_idx < my_exact_end);
+      const float v = valid ? v_sc : -3.402823466e+38;
       vals[c] = v;
       local_max = max(local_max, v);
     }
-  } else if (has_mask && my_q < pc.n_q && (col_off + 16u) <= tile_len &&
-             ((mask_tile_addr & 15ul) == 0ul)) {
-    Uvec4In M4 = Uvec4In(mask_tile_addr);
-    const uvec4 m0 = M4.data[0];
-    const uvec4 m1 = M4.data[1];
-    const uint mw[8] = uint[8](m0.x, m0.y, m0.z, m0.w, m1.x, m1.y, m1.z, m1.w);
-    for (uint p = 0u; p < 8u; ++p) {
-      const uint w = mw[p];
-      const vec2 mf = unpackHalf2x16(w);
-      const uint c0 = p << 1u;
-      const float v0 = ((w & 0xFFFFu) != 0xFC00u)
-                           ? (vals[c0 + 0u] * pc.scale + mf.x)
-                           : -3.402823466e+38;
-      const float v1 = ((w >> 16u) != 0xFC00u)
-                           ? (vals[c0 + 1u] * pc.scale + mf.y)
-                           : -3.402823466e+38;
-      vals[c0 + 0u] = v0;
-      vals[c0 + 1u] = v1;
-      local_max = max(local_max, max(v0, v1));
-    }
-  } else {
+  } else if (!has_mask) {
+    const bool q_ok = (my_q < pc.n_q);
     for (uint c = 0u; c < 16u; ++c) {
       const uint k_idx = kv_start + col_off + c;
-      float v = -3.402823466e+38;
-      if (my_q < pc.n_q && (col_off + c) < tile_len) {
-        if (has_mask) {
-          const uint mbits = uint(U16In(mask_row_addr).data[k_idx]);
-          if (mbits != 0xFC00u) {
-            v = vals[c] * pc.scale + unpackHalf2x16(mbits).x;
-          }
-        } else if (!is_causal || k_idx < causal_lim) {
-          v = vals[c] * pc.scale;
-        }
-      }
+      const float v_sc = vals[c] * sc;
+      const bool valid = q_ok && ((col_off + c) < tile_len) && (!is_causal || k_idx < causal_lim);
+      const float v = valid ? v_sc : -3.402823466e+38;
+      vals[c] = v;
+      local_max = max(local_max, v);
+    }
+  } else {
+    const bool q_ok = (my_q < pc.n_q);
+    U16In M16 = U16In(mask_row_addr);
+    for (uint c = 0u; c < 16u; ++c) {
+      const uint k_idx = kv_start + col_off + c;
+      const bool in_bounds = q_ok && ((col_off + c) < tile_len);
+      const uint mbits = in_bounds ? uint(M16.data[k_idx]) : 0xFC00u;
+      const float v_m = fma(vals[c], sc, unpackHalf2x16(mbits).x);
+      const float v = (mbits != 0xFC00u) ? v_m : -3.402823466e+38;
       vals[c] = v;
       local_max = max(local_max, v);
     }
@@ -299,16 +319,16 @@ void pack_pair_had64(
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> m0,
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> m1,
     uint sg_p_base, uint sg_id, uint row_local, uint half_id, uint col_u2_off) {
-  const uint sg_v_s = sg_id * 256u; // 8 * 256 = 2,048 <= 2,112 uvec2s in smemV!
-  coopMatStore(m0, smemV, sg_v_s + 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
-  coopMatStore(m1, smemV, sg_v_s + 8u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+  const uint sg_v_s = V_BASE + sg_id * 256u; // 8 * 256 = 2,048 <= 2,176 uvec2s in upper smemKV!
+  coopMatStore(m0, smemKV, sg_v_s + 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+  coopMatStore(m1, smemKV, sg_v_s + 8u, 16u, gl_CooperativeMatrixLayoutRowMajor);
   subgroupBarrier();
   const float inv_l = smemRowScale[sg_id * 16u + row_local];
   const uint s_off = sg_v_s + row_local * 16u + half_id * 8u;
   const uint p_off = sg_p_base + row_local * P_STRIDE + col_u2_off + half_id * 4u;
   for (uint k = 0u; k < 4u; ++k) {
-    const uvec2 v0 = smemV[s_off + k * 2u + 0u];
-    const uvec2 v1 = smemV[s_off + k * 2u + 1u];
+    const uvec2 v0 = smemKV[s_off + k * 2u + 0u];
+    const uvec2 v1 = smemKV[s_off + k * 2u + 1u];
     smemSP[p_off + k] = uvec2(
         packHalf2x16(vec2(uintBitsToFloat(v0.x), uintBitsToFloat(v0.y)) * inv_l),
         packHalf2x16(vec2(uintBitsToFloat(v1.x), uintBitsToFloat(v1.y)) * inv_l));
@@ -360,20 +380,12 @@ void store_output_fwht64(
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> m3,
     uint64_t out_addr, uint q_head, uint q_row_base, uint sg_id, uint lane,
     uint d_col_off, bool out_f16, float fwht_sc) {
-  // Waves 0..3 stage in dead smemK[0..2111]; waves 4..7 stage in dead smemV[0..2111].
-  const bool use_k = (sg_id < 4u);
-  const uint sg_base = (sg_id & 3u) * (16u * KV_STRIDE);
-  if (use_k) {
-    coopMatStore(m0, smemK, sg_base + 0u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-    coopMatStore(m1, smemK, sg_base + 8u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-    coopMatStore(m2, smemK, sg_base + 16u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-    coopMatStore(m3, smemK, sg_base + 24u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-  } else {
-    coopMatStore(m0, smemV, sg_base + 0u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-    coopMatStore(m1, smemV, sg_base + 8u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-    coopMatStore(m2, smemV, sg_base + 16u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-    coopMatStore(m3, smemV, sg_base + 24u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-  }
+  // All 8 waves stage directly in dead smemKV[0..4223] with zero branch!
+  const uint sg_base = sg_id * (16u * KV_STRIDE);
+  coopMatStore(m0, smemKV, sg_base + 0u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+  coopMatStore(m1, smemKV, sg_base + 8u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+  coopMatStore(m2, smemKV, sg_base + 16u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+  coopMatStore(m3, smemKV, sg_base + 24u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
   subgroupBarrier();
   for (uint r = 0u; r < 16u; ++r) {
     const uint my_q = q_row_base + r;
@@ -381,8 +393,7 @@ void store_output_fwht64(
       break;
     }
     const float sc = smemRowScale[sg_id * 16u + r] * fwht_sc;
-    const uvec2 raw = use_k ? smemK[sg_base + r * KV_STRIDE + lane]
-                            : smemV[sg_base + r * KV_STRIDE + lane];
+    const uvec2 raw = smemKV[sg_base + r * KV_STRIDE + lane];
     float a = uintBitsToFloat(raw.x) * sc;
     float b = uintBitsToFloat(raw.y) * sc;
     const float t = a + b;
@@ -422,19 +433,19 @@ void had64_rotate_in_place(
   m2 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
   m3 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
 
-  // smemK[0..64*17-1] holds H_64x64 (stride 17 uvec2); smemSP holds all 64 f16 cols!
+  // smemKV[0..64*17-1] holds H_64x64 (stride 17 uvec2); smemSP holds all 64 f16 cols!
   [[dont_unroll]] for (uint k = 0u; k < 4u; ++k) {
     const uint k_off = k * 4u;
     coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
     coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
     coopMatLoad(a, smemSP, sg_p_base + k * 4u, P_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-    coopMatLoad(b, smemK, 0u * 17u + k_off, 17u, gl_CooperativeMatrixLayoutColumnMajor);
+    coopMatLoad(b, smemKV, 0u * 17u + k_off, 17u, gl_CooperativeMatrixLayoutColumnMajor);
     m0 = coopMatMulAdd(a, b, m0);
-    coopMatLoad(b, smemK, 16u * 17u + k_off, 17u, gl_CooperativeMatrixLayoutColumnMajor);
+    coopMatLoad(b, smemKV, 16u * 17u + k_off, 17u, gl_CooperativeMatrixLayoutColumnMajor);
     m1 = coopMatMulAdd(a, b, m1);
-    coopMatLoad(b, smemK, 32u * 17u + k_off, 17u, gl_CooperativeMatrixLayoutColumnMajor);
+    coopMatLoad(b, smemKV, 32u * 17u + k_off, 17u, gl_CooperativeMatrixLayoutColumnMajor);
     m2 = coopMatMulAdd(a, b, m2);
-    coopMatLoad(b, smemK, 48u * 17u + k_off, 17u, gl_CooperativeMatrixLayoutColumnMajor);
+    coopMatLoad(b, smemKV, 48u * 17u + k_off, 17u, gl_CooperativeMatrixLayoutColumnMajor);
     m3 = coopMatMulAdd(a, b, m3);
   }
 }
@@ -473,7 +484,7 @@ void main() {
   const uint kv_head = q_head / group;
   const uint q_row_base = wg_q_base + sg_id * 16u;
 
-  // Prologue: load Q[0..63] into smemK and Q[64..127] into smemV, then hoist q0..q7 into VGPRs!
+  // Prologue: load Q[0..127] into unified smemKV, then branchlessly hoist q0..q7 into VGPRs (zero phi copies!)
   for (uint idx = tid; idx < BR * 16u; idx += 256u) {
     const uint r = idx >> 4u;
     const uint dv = idx & 15u;
@@ -493,15 +504,9 @@ void main() {
                       packHalf2x16(q1.xy), packHalf2x16(q1.zw));
       }
     }
-    if (r < 64u) {
-      const uint q_dst = r * KV_STRIDE + (dv << 1u);
-      smemK[q_dst + 0u] = qpack.xy;
-      smemK[q_dst + 1u] = qpack.zw;
-    } else {
-      const uint q_dst = (r - 64u) * KV_STRIDE + (dv << 1u);
-      smemV[q_dst + 0u] = qpack.xy;
-      smemV[q_dst + 1u] = qpack.zw;
-    }
+    const uint q_dst = r * KV_STRIDE + (dv << 1u);
+    smemKV[q_dst + 0u] = qpack.xy;
+    smemKV[q_dst + 1u] = qpack.zw;
   }
 
   uint eff_n_kv = pc.n_kv;
@@ -628,28 +633,17 @@ void main() {
   }
   barrier();
 
-  // Hoist Q[16, 128] permanently into VGPRs (q0..q7) -> ZERO smemQ reads for all tiles!
+  // Hoist Q[16, 128] permanently into VGPRs (q0..q7) from unified smemKV -> ZERO phi copies, ZERO smemQ reads!
   coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> q0, q1, q2, q3, q4, q5, q6, q7;
-  const uint q_smem_row = (sg_id & 3u) * 16u * KV_STRIDE;
-  if (sg_id < 4u) {
-    coopMatLoad(q0, smemK, q_smem_row + 0u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-    coopMatLoad(q1, smemK, q_smem_row + 4u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-    coopMatLoad(q2, smemK, q_smem_row + 8u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-    coopMatLoad(q3, smemK, q_smem_row + 12u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-    coopMatLoad(q4, smemK, q_smem_row + 16u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-    coopMatLoad(q5, smemK, q_smem_row + 20u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-    coopMatLoad(q6, smemK, q_smem_row + 24u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-    coopMatLoad(q7, smemK, q_smem_row + 28u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-  } else {
-    coopMatLoad(q0, smemV, q_smem_row + 0u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-    coopMatLoad(q1, smemV, q_smem_row + 4u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-    coopMatLoad(q2, smemV, q_smem_row + 8u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-    coopMatLoad(q3, smemV, q_smem_row + 12u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-    coopMatLoad(q4, smemV, q_smem_row + 16u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-    coopMatLoad(q5, smemV, q_smem_row + 20u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-    coopMatLoad(q6, smemV, q_smem_row + 24u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-    coopMatLoad(q7, smemV, q_smem_row + 28u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-  }
+  const uint q_smem_row = sg_id * 16u * KV_STRIDE;
+  coopMatLoad(q0, smemKV, q_smem_row + 0u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+  coopMatLoad(q1, smemKV, q_smem_row + 4u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+  coopMatLoad(q2, smemKV, q_smem_row + 8u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+  coopMatLoad(q3, smemKV, q_smem_row + 12u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+  coopMatLoad(q4, smemKV, q_smem_row + 16u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+  coopMatLoad(q5, smemKV, q_smem_row + 20u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+  coopMatLoad(q6, smemKV, q_smem_row + 24u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+  coopMatLoad(q7, smemKV, q_smem_row + 28u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
   barrier();
 
   coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> o0 =
@@ -722,7 +716,54 @@ void main() {
       kv_prefetched = false;
     } else {
       // Stage 1: Simultaneous 64-token K (threads 0..127 -> smemK) & V (threads 128..255 -> smemV) unpack!
-      if (is_k_loader) {
+      if (SPEC_FAST_Q8K_Q4V != 0u) {
+        if (!kv_prefetched) {
+          if (is_k_loader) {
+            const uint64_t k0_b = k_head_addr + uint64_t(kv_start) * k_row_bytes;
+            const uint64_t k1_b = k0_b + k_half_tile_b;
+            if (kv_j0 < tile_len) {
+              Uvec4A4 KQ0 = Uvec4A4(k0_b + uint64_t(k_a4_off_b));
+              p0_v0 = KQ0.data[0]; p0_v1 = KQ0.data[1];
+              p0_ex = U16In(k0_b + uint64_t(k_ex_off_b)).data[0];
+            }
+            if (kv_j1 < tile_len) {
+              Uvec4A4 KQ1 = Uvec4A4(k1_b + uint64_t(k_a4_off_b));
+              p1_v0 = KQ1.data[0]; p1_v1 = KQ1.data[1];
+              p1_ex = U16In(k1_b + uint64_t(k_ex_off_b)).data[0];
+            }
+          } else {
+            const uint64_t v0_b = v_head_addr + uint64_t(kv_start) * v_row_bytes;
+            const uint64_t v1_b = v0_b + v_half_tile_b;
+            if (kv_j0 < tile_len) {
+              p0_v0 = Uvec4A4(v0_b + uint64_t(v_a4_off_b)).data[0];
+              p0_ex = U16In(v0_b + uint64_t(v_ex_off_b)).data[0];
+            }
+            if (kv_j1 < tile_len) {
+              p1_v0 = Uvec4A4(v1_b + uint64_t(v_a4_off_b)).data[0];
+              p1_ex = U16In(v1_b + uint64_t(v_ex_off_b)).data[0];
+            }
+          }
+        }
+        if (is_k_loader) {
+          const uint kb0 = kv_j0 * KV_STRIDE + kv_blk * 8u;
+          if (kv_j0 < tile_len) {
+            store_k_quant_q8_regs(p0_ex, p0_v0, p0_v1, kv_blk_odd, kb0);
+          } else {
+            for (uint g = 0u; g < 8u; ++g) smemKV[kb0 + g] = uvec2(0u);
+          }
+          const uint kb1 = kv_j1 * KV_STRIDE + kv_blk * 8u;
+          if (kv_j1 < tile_len) {
+            store_k_quant_q8_regs(p1_ex, p1_v0, p1_v1, kv_blk_odd, kb1);
+          } else {
+            for (uint g = 0u; g < 8u; ++g) smemKV[kb1 + g] = uvec2(0u);
+          }
+        } else {
+          const uint v_sub_t = (lane >> 2u) & 3u;
+          const uint v_d_base = kv_blk * 32u;
+          store_v_quant_q4_regs_t(p0_ex, p0_v0, kv_blk_odd, kv_j0 < tile_len, v_d_base, kv_j0 >> 2u, v_sub_t);
+          store_v_quant_q4_regs_t(p1_ex, p1_v0, kv_blk_odd, kv_j1 < tile_len, v_d_base, kv_j1 >> 2u, v_sub_t);
+        }
+      } else if (is_k_loader) {
         if (!k_quant) {
           for (uint idx = ltid; idx < BC * 16u; idx += 128u) {
             const uint j = idx >> 4u;
@@ -731,21 +772,21 @@ void main() {
                                   ? Uvec4In(k_head_addr + uint64_t(kv_start + j) * k_row_bytes).data[dv]
                                   : uvec4(0u);
             const uint dst = j * KV_STRIDE + (dv << 1u);
-            smemK[dst + 0u] = kv4.xy;
-            smemK[dst + 1u] = kv4.zw;
+            smemKV[dst + 0u] = kv4.xy;
+            smemKV[dst + 1u] = kv4.zw;
           }
         } else if (k_q8 && kv_prefetched) {
           const uint kb0 = kv_j0 * KV_STRIDE + kv_blk * 8u;
           if (kv_j0 < tile_len) {
             store_k_quant_q8_regs(p0_ex, p0_v0, p0_v1, kv_blk_odd, kb0);
           } else {
-            for (uint g = 0u; g < 8u; ++g) smemK[kb0 + g] = uvec2(0u);
+            for (uint g = 0u; g < 8u; ++g) smemKV[kb0 + g] = uvec2(0u);
           }
           const uint kb1 = kv_j1 * KV_STRIDE + kv_blk * 8u;
           if (kv_j1 < tile_len) {
             store_k_quant_q8_regs(p1_ex, p1_v0, p1_v1, kv_blk_odd, kb1);
           } else {
-            for (uint g = 0u; g < 8u; ++g) smemK[kb1 + g] = uvec2(0u);
+            for (uint g = 0u; g < 8u; ++g) smemKV[kb1 + g] = uvec2(0u);
           }
         } else {
           [[dont_unroll]] for (uint sub = 0u; sub < 2u; ++sub) {
@@ -755,45 +796,33 @@ void main() {
                                    kj * KV_STRIDE);
             } else {
               const uint kb = kj * KV_STRIDE + kv_blk * 8u;
-              for (uint g = 0u; g < 8u; ++g) smemK[kb + g] = uvec2(0u);
+              for (uint g = 0u; g < 8u; ++g) smemKV[kb + g] = uvec2(0u);
             }
           }
         }
       } else {
+        const uint v_sub_t = (lane >> 2u) & 3u;
+        const uint v_d_base = kv_blk * 32u;
         if (!v_quant) {
-          [[dont_unroll]] for (uint idx = ltid; idx < BC * 16u; idx += 128u) {
-            const uint j = idx >> 4u;
-            const uint dv = idx & 15u;
-            const uvec4 vv4 = (j < tile_len)
-                                  ? Uvec4In(v_head_addr + uint64_t(kv_start + j) * v_row_bytes).data[dv]
-                                  : uvec4(0u);
-            const uint dst = j * KV_STRIDE + (dv << 1u);
-            smemV[dst + 0u] = vv4.xy;
-            smemV[dst + 1u] = vv4.zw;
+          [[dont_unroll]] for (uint sub = 0u; sub < 2u; ++sub) {
+            const uint vj = (sub == 0u) ? kv_j0 : kv_j1;
+            const uint j_col = vj >> 2u;
+            const bool v_ok = (vj < tile_len);
+            const uint64_t v_row = v_head_addr + uint64_t(kv_start + vj) * v_row_bytes;
+            [[unroll]] for (uint c4 = 0u; c4 < 4u; ++c4) {
+              const uvec4 vv4 = v_ok ? Uvec4In(v_row).data[kv_blk * 4u + c4] : uvec4(0u);
+              store_v_t_block4(vv4.xy, v_d_base + c4 * 8u + 0u, j_col, v_sub_t);
+              store_v_t_block4(vv4.zw, v_d_base + c4 * 8u + 4u, j_col, v_sub_t);
+            }
           }
         } else if (v_q4 && kv_prefetched) {
-          const uint vb0 = kv_j0 * KV_STRIDE + kv_blk * 8u;
-          if (kv_j0 < tile_len) {
-            store_v_quant_q4_regs(p0_ex, p0_v0, kv_blk_odd, vb0);
-          } else {
-            for (uint g = 0u; g < 8u; ++g) smemV[vb0 + g] = uvec2(0u);
-          }
-          const uint vb1 = kv_j1 * KV_STRIDE + kv_blk * 8u;
-          if (kv_j1 < tile_len) {
-            store_v_quant_q4_regs(p1_ex, p1_v0, kv_blk_odd, vb1);
-          } else {
-            for (uint g = 0u; g < 8u; ++g) smemV[vb1 + g] = uvec2(0u);
-          }
+          store_v_quant_q4_regs_t(p0_ex, p0_v0, kv_blk_odd, kv_j0 < tile_len, v_d_base, kv_j0 >> 2u, v_sub_t);
+          store_v_quant_q4_regs_t(p1_ex, p1_v0, kv_blk_odd, kv_j1 < tile_len, v_d_base, kv_j1 >> 2u, v_sub_t);
         } else {
           [[dont_unroll]] for (uint sub = 0u; sub < 2u; ++sub) {
             const uint vj = (sub == 0u) ? kv_j0 : kv_j1;
-            if (vj < tile_len) {
-              load_v_quant_block32(v_head_addr + uint64_t(kv_start + vj) * v_row_bytes, kv_blk, v_q4,
-                                   vj * KV_STRIDE);
-            } else {
-              const uint vb = vj * KV_STRIDE + kv_blk * 8u;
-              for (uint g = 0u; g < 8u; ++g) smemV[vb + g] = uvec2(0u);
-            }
+            load_v_quant_block32_t(v_head_addr + uint64_t(kv_start + vj) * v_row_bytes, kv_blk, v_q4,
+                                   vj < tile_len, v_d_base, vj >> 2u, v_sub_t);
           }
         }
       }
@@ -812,76 +841,76 @@ void main() {
             coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
         coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> kb0, kb1;
 
-        // 32 WMMAs reading ONLY smemK with ping-pong kb0/kb1 LDS-WMMA overlap (1.00 coopMatLoad/WMMA!)
-        coopMatLoad(kb0, smemK, 0u * KV_STRIDE + 0u, KV_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
-        coopMatLoad(kb1, smemK, 16u * KV_STRIDE + 0u, KV_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+        // 32 WMMAs reading ONLY smemKV[0..2111] with ping-pong kb0/kb1 LDS-WMMA overlap (1.00 coopMatLoad/WMMA!)
+        coopMatLoad(kb0, smemKV, 0u * KV_STRIDE + 0u, KV_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(kb1, smemKV, 16u * KV_STRIDE + 0u, KV_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
         s0 = coopMatMulAdd(q0, kb0, s0);
-        coopMatLoad(kb0, smemK, 32u * KV_STRIDE + 0u, KV_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(kb0, smemKV, 32u * KV_STRIDE + 0u, KV_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
         s1 = coopMatMulAdd(q0, kb1, s1);
-        coopMatLoad(kb1, smemK, 48u * KV_STRIDE + 0u, KV_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(kb1, smemKV, 48u * KV_STRIDE + 0u, KV_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
         s2 = coopMatMulAdd(q0, kb0, s2);
 
-        coopMatLoad(kb0, smemK, 0u * KV_STRIDE + 4u, KV_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(kb0, smemKV, 0u * KV_STRIDE + 4u, KV_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
         s3 = coopMatMulAdd(q0, kb1, s3);
-        coopMatLoad(kb1, smemK, 16u * KV_STRIDE + 4u, KV_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(kb1, smemKV, 16u * KV_STRIDE + 4u, KV_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
         s0 = coopMatMulAdd(q1, kb0, s0);
-        coopMatLoad(kb0, smemK, 32u * KV_STRIDE + 4u, KV_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(kb0, smemKV, 32u * KV_STRIDE + 4u, KV_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
         s1 = coopMatMulAdd(q1, kb1, s1);
-        coopMatLoad(kb1, smemK, 48u * KV_STRIDE + 4u, KV_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(kb1, smemKV, 48u * KV_STRIDE + 4u, KV_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
         s2 = coopMatMulAdd(q1, kb0, s2);
 
-        coopMatLoad(kb0, smemK, 0u * KV_STRIDE + 8u, KV_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(kb0, smemKV, 0u * KV_STRIDE + 8u, KV_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
         s3 = coopMatMulAdd(q1, kb1, s3);
-        coopMatLoad(kb1, smemK, 16u * KV_STRIDE + 8u, KV_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(kb1, smemKV, 16u * KV_STRIDE + 8u, KV_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
         s0 = coopMatMulAdd(q2, kb0, s0);
-        coopMatLoad(kb0, smemK, 32u * KV_STRIDE + 8u, KV_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(kb0, smemKV, 32u * KV_STRIDE + 8u, KV_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
         s1 = coopMatMulAdd(q2, kb1, s1);
-        coopMatLoad(kb1, smemK, 48u * KV_STRIDE + 8u, KV_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(kb1, smemKV, 48u * KV_STRIDE + 8u, KV_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
         s2 = coopMatMulAdd(q2, kb0, s2);
 
-        coopMatLoad(kb0, smemK, 0u * KV_STRIDE + 12u, KV_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(kb0, smemKV, 0u * KV_STRIDE + 12u, KV_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
         s3 = coopMatMulAdd(q2, kb1, s3);
-        coopMatLoad(kb1, smemK, 16u * KV_STRIDE + 12u, KV_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(kb1, smemKV, 16u * KV_STRIDE + 12u, KV_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
         s0 = coopMatMulAdd(q3, kb0, s0);
-        coopMatLoad(kb0, smemK, 32u * KV_STRIDE + 12u, KV_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(kb0, smemKV, 32u * KV_STRIDE + 12u, KV_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
         s1 = coopMatMulAdd(q3, kb1, s1);
-        coopMatLoad(kb1, smemK, 48u * KV_STRIDE + 12u, KV_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(kb1, smemKV, 48u * KV_STRIDE + 12u, KV_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
         s2 = coopMatMulAdd(q3, kb0, s2);
 
-        coopMatLoad(kb0, smemK, 0u * KV_STRIDE + 16u, KV_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(kb0, smemKV, 0u * KV_STRIDE + 16u, KV_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
         s3 = coopMatMulAdd(q3, kb1, s3);
-        coopMatLoad(kb1, smemK, 16u * KV_STRIDE + 16u, KV_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(kb1, smemKV, 16u * KV_STRIDE + 16u, KV_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
         s0 = coopMatMulAdd(q4, kb0, s0);
-        coopMatLoad(kb0, smemK, 32u * KV_STRIDE + 16u, KV_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(kb0, smemKV, 32u * KV_STRIDE + 16u, KV_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
         s1 = coopMatMulAdd(q4, kb1, s1);
-        coopMatLoad(kb1, smemK, 48u * KV_STRIDE + 16u, KV_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(kb1, smemKV, 48u * KV_STRIDE + 16u, KV_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
         s2 = coopMatMulAdd(q4, kb0, s2);
 
-        coopMatLoad(kb0, smemK, 0u * KV_STRIDE + 20u, KV_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(kb0, smemKV, 0u * KV_STRIDE + 20u, KV_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
         s3 = coopMatMulAdd(q4, kb1, s3);
-        coopMatLoad(kb1, smemK, 16u * KV_STRIDE + 20u, KV_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(kb1, smemKV, 16u * KV_STRIDE + 20u, KV_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
         s0 = coopMatMulAdd(q5, kb0, s0);
-        coopMatLoad(kb0, smemK, 32u * KV_STRIDE + 20u, KV_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(kb0, smemKV, 32u * KV_STRIDE + 20u, KV_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
         s1 = coopMatMulAdd(q5, kb1, s1);
-        coopMatLoad(kb1, smemK, 48u * KV_STRIDE + 20u, KV_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(kb1, smemKV, 48u * KV_STRIDE + 20u, KV_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
         s2 = coopMatMulAdd(q5, kb0, s2);
 
-        coopMatLoad(kb0, smemK, 0u * KV_STRIDE + 24u, KV_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(kb0, smemKV, 0u * KV_STRIDE + 24u, KV_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
         s3 = coopMatMulAdd(q5, kb1, s3);
-        coopMatLoad(kb1, smemK, 16u * KV_STRIDE + 24u, KV_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(kb1, smemKV, 16u * KV_STRIDE + 24u, KV_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
         s0 = coopMatMulAdd(q6, kb0, s0);
-        coopMatLoad(kb0, smemK, 32u * KV_STRIDE + 24u, KV_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(kb0, smemKV, 32u * KV_STRIDE + 24u, KV_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
         s1 = coopMatMulAdd(q6, kb1, s1);
-        coopMatLoad(kb1, smemK, 48u * KV_STRIDE + 24u, KV_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(kb1, smemKV, 48u * KV_STRIDE + 24u, KV_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
         s2 = coopMatMulAdd(q6, kb0, s2);
 
-        coopMatLoad(kb0, smemK, 0u * KV_STRIDE + 28u, KV_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(kb0, smemKV, 0u * KV_STRIDE + 28u, KV_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
         s3 = coopMatMulAdd(q6, kb1, s3);
-        coopMatLoad(kb1, smemK, 16u * KV_STRIDE + 28u, KV_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(kb1, smemKV, 16u * KV_STRIDE + 28u, KV_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
         s0 = coopMatMulAdd(q7, kb0, s0);
-        coopMatLoad(kb0, smemK, 32u * KV_STRIDE + 28u, KV_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(kb0, smemKV, 32u * KV_STRIDE + 28u, KV_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
         s1 = coopMatMulAdd(q7, kb1, s1);
-        coopMatLoad(kb1, smemK, 48u * KV_STRIDE + 28u, KV_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(kb1, smemKV, 48u * KV_STRIDE + 28u, KV_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
         s2 = coopMatMulAdd(q7, kb0, s2);
         s3 = coopMatMulAdd(q7, kb1, s3);
 
@@ -1016,28 +1045,28 @@ void main() {
         }
       }
 
-      // Stage 4: P[16, 64] x V[64, 128] -> O[16, 128] (32 WMMAs hiding all K/V next-tile DRAM latency!)
+      // Stage 4: P[16, 64] x V^T[128, 64]^T -> O[16, 128] (4x ds_load_b64 per WMMA instead of 16x ds_load_u16!)
       if (q_row_base < pc.n_q) {
         [[dont_unroll]] for (uint kh = 0u; kh < 4u; ++kh) {
-          const uint v_row_base = kh * 16u * KV_STRIDE;
+          const uint v_col_base = V_BASE + kh * 4u;
           coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> pa;
           coopMatLoad(pa, smemSP, sg_p_base + kh * 4u, P_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
 
           coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> vb0, vb1;
-          coopMatLoad(vb0, smemV, v_row_base + 0u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-          coopMatLoad(vb1, smemV, v_row_base + 4u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+          coopMatLoad(vb0, smemKV, v_col_base + 0u * 16u * V_T_STRIDE, V_T_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+          coopMatLoad(vb1, smemKV, v_col_base + 1u * 16u * V_T_STRIDE, V_T_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
           o0 = coopMatMulAdd(pa, vb0, o0);
-          coopMatLoad(vb0, smemV, v_row_base + 8u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+          coopMatLoad(vb0, smemKV, v_col_base + 2u * 16u * V_T_STRIDE, V_T_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
           o1 = coopMatMulAdd(pa, vb1, o1);
-          coopMatLoad(vb1, smemV, v_row_base + 12u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+          coopMatLoad(vb1, smemKV, v_col_base + 3u * 16u * V_T_STRIDE, V_T_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
           o2 = coopMatMulAdd(pa, vb0, o2);
-          coopMatLoad(vb0, smemV, v_row_base + 16u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+          coopMatLoad(vb0, smemKV, v_col_base + 4u * 16u * V_T_STRIDE, V_T_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
           o3 = coopMatMulAdd(pa, vb1, o3);
-          coopMatLoad(vb1, smemV, v_row_base + 20u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+          coopMatLoad(vb1, smemKV, v_col_base + 5u * 16u * V_T_STRIDE, V_T_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
           o4 = coopMatMulAdd(pa, vb0, o4);
-          coopMatLoad(vb0, smemV, v_row_base + 24u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+          coopMatLoad(vb0, smemKV, v_col_base + 6u * 16u * V_T_STRIDE, V_T_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
           o5 = coopMatMulAdd(pa, vb1, o5);
-          coopMatLoad(vb1, smemV, v_row_base + 28u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+          coopMatLoad(vb1, smemKV, v_col_base + 7u * 16u * V_T_STRIDE, V_T_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
           o6 = coopMatMulAdd(pa, vb0, o6);
           o7 = coopMatMulAdd(pa, vb1, o7);
         }
@@ -1068,7 +1097,9 @@ void main() {
     }
   }
 
-  const bool do_fwht_64 = has_had_64 && ((had_addr & 1ul) != 0ul);
+  const bool do_fwht_64 = (SPEC_FAST_Q8K_Q4V == 2u) ? true
+                              : ((SPEC_FAST_Q8K_Q4V == 1u) ? false
+                                                           : (has_had_64 && ((had_addr & 1ul) != 0ul)));
   const bool do_had_64 = (SPEC_FAST_Q8K_Q4V != 0u) ? false : (has_had_64 && (had_addr != 0ul) && !do_fwht_64);
   if (do_fwht_64) {
     barrier();
@@ -1089,8 +1120,8 @@ void main() {
       const vec4 v0 = H4.data[hc * 16u + hk8 * 2u + 0u];
       const vec4 v1 = H4.data[hc * 16u + hk8 * 2u + 1u];
       const uint dst = hc * 17u + (hk8 << 1u);
-      smemK[dst + 0u] = uvec2(packHalf2x16(v0.xy), packHalf2x16(v0.zw));
-      smemK[dst + 1u] = uvec2(packHalf2x16(v1.xy), packHalf2x16(v1.zw));
+      smemKV[dst + 0u] = uvec2(packHalf2x16(v0.xy), packHalf2x16(v0.zw));
+      smemKV[dst + 1u] = uvec2(packHalf2x16(v1.xy), packHalf2x16(v1.zw));
     }
     barrier();
     if (q_row_base < pc.n_q) {

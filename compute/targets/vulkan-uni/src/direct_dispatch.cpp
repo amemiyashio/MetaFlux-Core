@@ -110,8 +110,10 @@ enum ShaderId : std::uint32_t {
   SH_FLASH_ATTN_GQA128,
   SH_FLASH_ATTN_GQA128_COOPMAT,
   SH_FLASH_ATTN_GQA128_COOPMAT_Q8K_Q4V,
+  SH_FLASH_ATTN_GQA128_COOPMAT_Q8K_Q4V_FWHT64,
   SH_FLASH_ATTN_GQA128_COOPMAT128,
   SH_FLASH_ATTN_GQA128_COOPMAT128_Q8K_Q4V,
+  SH_FLASH_ATTN_GQA128_COOPMAT128_Q8K_Q4V_FWHT64,
   SH_FLASH_ATTN_GQA128_SPLIT,
   SH_FLASH_ATTN_GQA128_SPARSE,
   SH_FLASH_ATTN_GQA128_SPARSE_WMMA,
@@ -321,10 +323,14 @@ constexpr std::array<ShaderSpec, SH_COUNT> kShaderSpecs = {{
                      {{{0U, 0U}, {}, {}, {}}}),
     make_spec_shader("ggml_flash_attn_gqa128_coopmat_q8k_q4v", "ggml_flash_attn_gqa128_coopmat", 116U, 1U,
                      {{{0U, 1U}, {}, {}, {}}}),
+    make_spec_shader("ggml_flash_attn_gqa128_coopmat_q8k_q4v_fwht64", "ggml_flash_attn_gqa128_coopmat", 116U, 1U,
+                     {{{0U, 2U}, {}, {}, {}}}),
     make_spec_shader("ggml_flash_attn_gqa128_coopmat128", "ggml_flash_attn_gqa128_coopmat128", 116U, 1U,
                      {{{0U, 0U}, {}, {}, {}}}),
     make_spec_shader("ggml_flash_attn_gqa128_coopmat128_q8k_q4v", "ggml_flash_attn_gqa128_coopmat128", 116U, 1U,
                      {{{0U, 1U}, {}, {}, {}}}),
+    make_spec_shader("ggml_flash_attn_gqa128_coopmat128_q8k_q4v_fwht64", "ggml_flash_attn_gqa128_coopmat128", 116U, 1U,
+                     {{{0U, 2U}, {}, {}, {}}}),
     make_shader_spec("ggml_flash_attn_gqa128_split", 116U),
     make_shader_spec("ggml_flash_attn_gqa128_sparse", 116U),
     make_spec_shader("ggml_flash_attn_gqa128_sparse_wmma", "ggml_flash_attn_gqa128_sparse_wmma", 116U, 1U,
@@ -3004,6 +3010,7 @@ bool dispatch_attention(const mf_compute_attention_request* req,
         }
       }
       const bool has_had64 = (dpc.mask_pass & 16384U) != 0U;
+      const bool do_fwht64 = has_had64 && ((dpc.sinks_addr & 1ULL) != 0ULL);
       const bool do_had64_mat =
           has_had64 && (dpc.sinks_addr != 0U) && ((dpc.sinks_addr & 1ULL) == 0ULL);
       const bool fast_q8k_q4v =
@@ -3015,9 +3022,11 @@ bool dispatch_attention(const mf_compute_attention_request* req,
           (fa2_br128_cached != 0) && (pack_heads == 1U) && (req->n_q >= 256U) &&
           (req->n_kv >= fa2_br128_min_kv) && (state().caps.max_shared_memory_bytes >= 53248U);
       const ShaderId attn_sh = use_br128
-          ? (fast_q8k_q4v ? SH_FLASH_ATTN_GQA128_COOPMAT128_Q8K_Q4V
+          ? (fast_q8k_q4v ? (do_fwht64 ? SH_FLASH_ATTN_GQA128_COOPMAT128_Q8K_Q4V_FWHT64
+                                       : SH_FLASH_ATTN_GQA128_COOPMAT128_Q8K_Q4V)
                           : SH_FLASH_ATTN_GQA128_COOPMAT128)
-          : (fast_q8k_q4v ? SH_FLASH_ATTN_GQA128_COOPMAT_Q8K_Q4V
+          : (fast_q8k_q4v ? (do_fwht64 ? SH_FLASH_ATTN_GQA128_COOPMAT_Q8K_Q4V_FWHT64
+                                       : SH_FLASH_ATTN_GQA128_COOPMAT_Q8K_Q4V)
                           : SH_FLASH_ATTN_GQA128_COOPMAT);
       const std::uint32_t eff_br = use_br128 ? 128U : br_eff;
       const bool ok = submit_shader(attn_sh, &dpc, sizeof(dpc),
