@@ -56,7 +56,8 @@ layout(push_constant, std430) uniform Push {
   uint mode;
 } pc;
 
-vec4 unpack4_u4_f32(uvec4 w, uint sh) {
+vec4 unpack4_u4_f32(uvec4 w, uint p) {
+  const uint sh = ((p & 1u) << 4u) + ((p >> 1u) << 2u);
   const u16vec4 u = u16vec4(
       uint16_t(((w.x >> sh) & 15u) | 0x6400u),
       uint16_t(((w.y >> sh) & 15u) | 0x6400u),
@@ -65,7 +66,9 @@ vec4 unpack4_u4_f32(uvec4 w, uint sh) {
   return vec4(uint16BitsToFloat16(u) + f16vec4(-1024.0hf));
 }
 
-vec4 unpack4_i6_f32(uvec4 wl, uvec4 w2, uint sh4, uint sh2) {
+vec4 unpack4_i6_f32(uvec4 wl, uvec4 w2, uint l, uint hi_base) {
+  const uint sh4 = ((l & 1u) << 4u) + ((l >> 1u) << 2u);
+  const uint sh2 = hi_base + ((l & 1u) << 3u) + ((l >> 1u) << 1u);
   const u16vec4 u = u16vec4(
       uint16_t((((wl.x >> sh4) & 15u) | (((w2.x >> sh2) & 3u) << 4u)) | 0x6400u),
       uint16_t((((wl.y >> sh4) & 15u) | (((w2.y >> sh2) & 3u) << 4u)) | 0x6400u),
@@ -113,16 +116,16 @@ void main() {
       const uvec4 w3 = Q4.data[qb + 3u * n4];
       vec4 gacc = vec4(0.0);
       for (uint p = 0u; p < 8u; ++p) {
-        gacc = fma(vec4(subgroupBroadcast(a_lane, p)), unpack4_u4_f32(w0, p << 2u), gacc);
+        gacc = fma(vec4(subgroupBroadcast(a_lane, p)), unpack4_u4_f32(w0, p), gacc);
       }
       for (uint p = 0u; p < 8u; ++p) {
-        gacc = fma(vec4(subgroupBroadcast(a_lane, 8u + p)), unpack4_u4_f32(w1, p << 2u), gacc);
+        gacc = fma(vec4(subgroupBroadcast(a_lane, 8u + p)), unpack4_u4_f32(w1, p), gacc);
       }
       for (uint p = 0u; p < 8u; ++p) {
-        gacc = fma(vec4(subgroupBroadcast(a_lane, 16u + p)), unpack4_u4_f32(w2, p << 2u), gacc);
+        gacc = fma(vec4(subgroupBroadcast(a_lane, 16u + p)), unpack4_u4_f32(w2, p), gacc);
       }
       for (uint p = 0u; p < 8u; ++p) {
-        gacc = fma(vec4(subgroupBroadcast(a_lane, 24u + p)), unpack4_u4_f32(w3, p << 2u), gacc);
+        gacc = fma(vec4(subgroupBroadcast(a_lane, 24u + p)), unpack4_u4_f32(w3, p), gacc);
       }
       acc = has_off ? fma(gacc, sc, fma(vec4(asum), off, acc)) : fma(gacc, sc, acc);
     }
@@ -155,11 +158,11 @@ void main() {
         const uint hb = h * 16u;
         for (uint l = 0u; l < 8u; ++l) {
           gacc = fma(vec4(subgroupBroadcast(a_lane, hb + l)),
-                     unpack4_i6_f32(w0, w2, l << 2u, l << 1u), gacc);
+                     unpack4_i6_f32(w0, w2, l, 0u), gacc);
         }
         for (uint l = 0u; l < 8u; ++l) {
           gacc = fma(vec4(subgroupBroadcast(a_lane, hb + 8u + l)),
-                     unpack4_i6_f32(w1, w2, l << 2u, (8u + l) << 1u), gacc);
+                     unpack4_i6_f32(w1, w2, l, 16u), gacc);
         }
         acc = fma(gacc, sc, acc);
       }

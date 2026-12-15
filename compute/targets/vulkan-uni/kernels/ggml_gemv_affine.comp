@@ -56,7 +56,8 @@ layout(push_constant, std430) uniform Push {
   uint mode;
 } pc;
 
-vec4 unpack4_u4_f32(uvec4 w, uint sh) {
+vec4 unpack4_u4_f32(uvec4 w, uint p) {
+  const uint sh = ((p & 1u) << 4u) + ((p >> 1u) << 2u);
   const uint b0 = ((w.x >> sh) & 15u) | 0x6400u;
   const uint b1 = ((w.y >> sh) & 15u) | 0x6400u;
   const uint b2 = ((w.z >> sh) & 15u) | 0x6400u;
@@ -66,7 +67,9 @@ vec4 unpack4_u4_f32(uvec4 w, uint sh) {
   return vec4(vec2(p01), vec2(p23));
 }
 
-vec4 unpack4_i6_f32(uvec4 wl, uvec4 w2, uint sh4, uint sh2) {
+vec4 unpack4_i6_f32(uvec4 wl, uvec4 w2, uint l, uint hi_base) {
+  const uint sh4 = ((l & 1u) << 4u) + ((l >> 1u) << 2u);
+  const uint sh2 = hi_base + ((l & 1u) << 3u) + ((l >> 1u) << 1u);
   const uint b0 = (((wl.x >> sh4) & 15u) | (((w2.x >> sh2) & 3u) << 4u)) | 0x6400u;
   const uint b1 = (((wl.y >> sh4) & 15u) | (((w2.y >> sh2) & 3u) << 4u)) | 0x6400u;
   const uint b2 = (((wl.z >> sh4) & 15u) | (((w2.z >> sh2) & 3u) << 4u)) | 0x6400u;
@@ -133,25 +136,25 @@ void main() {
             }
           }
           for (uint p = 0u; p < 8u; ++p) {
-            const vec4 q = unpack4_u4_f32(w0, p << 2u) * sc;
+            const vec4 q = unpack4_u4_f32(w0, p) * sc;
             for (uint r = 0u; r < SPEC_ROWS_CAP; ++r) {
               acc[r] = fma(vec4(subgroupBroadcast(a_lane[r], p)), q, acc[r]);
             }
           }
           for (uint p = 0u; p < 8u; ++p) {
-            const vec4 q = unpack4_u4_f32(w1, p << 2u) * sc;
+            const vec4 q = unpack4_u4_f32(w1, p) * sc;
             for (uint r = 0u; r < SPEC_ROWS_CAP; ++r) {
               acc[r] = fma(vec4(subgroupBroadcast(a_lane[r], 8u + p)), q, acc[r]);
             }
           }
           for (uint p = 0u; p < 8u; ++p) {
-            const vec4 q = unpack4_u4_f32(w2, p << 2u) * sc;
+            const vec4 q = unpack4_u4_f32(w2, p) * sc;
             for (uint r = 0u; r < SPEC_ROWS_CAP; ++r) {
               acc[r] = fma(vec4(subgroupBroadcast(a_lane[r], 16u + p)), q, acc[r]);
             }
           }
           for (uint p = 0u; p < 8u; ++p) {
-            const vec4 q = unpack4_u4_f32(w3, p << 2u) * sc;
+            const vec4 q = unpack4_u4_f32(w3, p) * sc;
             for (uint r = 0u; r < SPEC_ROWS_CAP; ++r) {
               acc[r] = fma(vec4(subgroupBroadcast(a_lane[r], 24u + p)), q, acc[r]);
             }
@@ -166,25 +169,25 @@ void main() {
             gacc[r] = vec4(0.0);
           }
           for (uint p = 0u; p < 8u; ++p) {
-            const vec4 q = unpack4_u4_f32(w0, p << 2u);
+            const vec4 q = unpack4_u4_f32(w0, p);
             for (uint r = 0u; r < SPEC_ROWS_CAP; ++r) {
               gacc[r] = fma(vec4(subgroupBroadcast(a_lane[r], p)), q, gacc[r]);
             }
           }
           for (uint p = 0u; p < 8u; ++p) {
-            const vec4 q = unpack4_u4_f32(w1, p << 2u);
+            const vec4 q = unpack4_u4_f32(w1, p);
             for (uint r = 0u; r < SPEC_ROWS_CAP; ++r) {
               gacc[r] = fma(vec4(subgroupBroadcast(a_lane[r], 8u + p)), q, gacc[r]);
             }
           }
           for (uint p = 0u; p < 8u; ++p) {
-            const vec4 q = unpack4_u4_f32(w2, p << 2u);
+            const vec4 q = unpack4_u4_f32(w2, p);
             for (uint r = 0u; r < SPEC_ROWS_CAP; ++r) {
               gacc[r] = fma(vec4(subgroupBroadcast(a_lane[r], 16u + p)), q, gacc[r]);
             }
           }
           for (uint p = 0u; p < 8u; ++p) {
-            const vec4 q = unpack4_u4_f32(w3, p << 2u);
+            const vec4 q = unpack4_u4_f32(w3, p);
             for (uint r = 0u; r < SPEC_ROWS_CAP; ++r) {
               gacc[r] = fma(vec4(subgroupBroadcast(a_lane[r], 24u + p)), q, gacc[r]);
             }
@@ -228,7 +231,7 @@ void main() {
           const uint hb = h * 16u;
           if (SPEC_ROWS_CAP >= 8u) {
             for (uint l = 0u; l < 8u; ++l) {
-              const vec4 q = unpack4_i6_f32(w0, w2, l << 2u, l << 1u) * sc;
+              const vec4 q = unpack4_i6_f32(w0, w2, l, 0u) * sc;
               for (uint r = 0u; r < SPEC_ROWS_CAP; r += 4u) {
                 const float a0 = subgroupBroadcast(a_lane[r + 0u], hb + l);
                 const float a1 = subgroupBroadcast(a_lane[r + 1u], hb + l);
@@ -241,7 +244,7 @@ void main() {
               }
             }
             for (uint l = 0u; l < 8u; ++l) {
-              const vec4 q = unpack4_i6_f32(w1, w2, l << 2u, (8u + l) << 1u) * sc;
+              const vec4 q = unpack4_i6_f32(w1, w2, l, 16u) * sc;
               for (uint r = 0u; r < SPEC_ROWS_CAP; r += 4u) {
                 const float a0 = subgroupBroadcast(a_lane[r + 0u], hb + 8u + l);
                 const float a1 = subgroupBroadcast(a_lane[r + 1u], hb + 8u + l);
@@ -259,13 +262,13 @@ void main() {
               gacc[r] = vec4(0.0);
             }
             for (uint l = 0u; l < 8u; ++l) {
-              const vec4 q = unpack4_i6_f32(w0, w2, l << 2u, l << 1u);
+              const vec4 q = unpack4_i6_f32(w0, w2, l, 0u);
               for (uint r = 0u; r < SPEC_ROWS_CAP; ++r) {
                 gacc[r] = fma(vec4(subgroupBroadcast(a_lane[r], hb + l)), q, gacc[r]);
               }
             }
             for (uint l = 0u; l < 8u; ++l) {
-              const vec4 q = unpack4_i6_f32(w1, w2, l << 2u, (8u + l) << 1u);
+              const vec4 q = unpack4_i6_f32(w1, w2, l, 16u);
               for (uint r = 0u; r < SPEC_ROWS_CAP; ++r) {
                 gacc[r] = fma(vec4(subgroupBroadcast(a_lane[r], hb + 8u + l)), q, gacc[r]);
               }

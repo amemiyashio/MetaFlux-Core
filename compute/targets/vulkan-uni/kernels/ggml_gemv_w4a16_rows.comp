@@ -55,7 +55,8 @@ layout(push_constant, std430) uniform Push {
 
 shared float smemA[SPEC_ROWS_CAP > 4u ? (8u * 32u) : 1u];
 
-vec4 unpack4_w4_f32(uvec4 w, uint sh) {
+vec4 unpack4_w4_f32(uvec4 w, uint p) {
+  const uint sh = ((p & 1u) << 4u) + ((p >> 1u) << 2u);
   const u16vec4 u = u16vec4(
       uint16_t(((w.x >> sh) & 15u) | 0x6400u),
       uint16_t(((w.y >> sh) & 15u) | 0x6400u),
@@ -126,25 +127,25 @@ void main() {
           gacc[r] = vec4(0.0);
         }
         for (uint p = 0u; p < 8u; ++p) {
-          const vec4 q = unpack4_w4_f32(w0, p << 2u);
+          const vec4 q = unpack4_w4_f32(w0, p);
           for (uint r = 0u; r < SPEC_ROWS_CAP; ++r) {
             gacc[r] = fma(vec4(subgroupBroadcast(a_lane[r], p)), q, gacc[r]);
           }
         }
         for (uint p = 0u; p < 8u; ++p) {
-          const vec4 q = unpack4_w4_f32(w1, p << 2u);
+          const vec4 q = unpack4_w4_f32(w1, p);
           for (uint r = 0u; r < SPEC_ROWS_CAP; ++r) {
             gacc[r] = fma(vec4(subgroupBroadcast(a_lane[r], 8u + p)), q, gacc[r]);
           }
         }
         for (uint p = 0u; p < 8u; ++p) {
-          const vec4 q = unpack4_w4_f32(w2, p << 2u);
+          const vec4 q = unpack4_w4_f32(w2, p);
           for (uint r = 0u; r < SPEC_ROWS_CAP; ++r) {
             gacc[r] = fma(vec4(subgroupBroadcast(a_lane[r], 16u + p)), q, gacc[r]);
           }
         }
         for (uint p = 0u; p < 8u; ++p) {
-          const vec4 q = unpack4_w4_f32(w3, p << 2u);
+          const vec4 q = unpack4_w4_f32(w3, p);
           for (uint r = 0u; r < SPEC_ROWS_CAP; ++r) {
             gacc[r] = fma(vec4(subgroupBroadcast(a_lane[r], 24u + p)), q, gacc[r]);
           }
@@ -218,25 +219,25 @@ void main() {
             gacc[r] = vec4(0.0);
           }
           for (uint p = 0u; p < 8u; ++p) {
-            const vec4 q = unpack4_w4_f32(w0, p << 2u);
+            const vec4 q = unpack4_w4_f32(w0, p);
             for (uint r = 0u; r < rows; ++r) {
               gacc[r] = fma(vec4(smemA[r * 32u + p]), q, gacc[r]);
             }
           }
           for (uint p = 0u; p < 8u; ++p) {
-            const vec4 q = unpack4_w4_f32(w1, p << 2u);
+            const vec4 q = unpack4_w4_f32(w1, p);
             for (uint r = 0u; r < rows; ++r) {
               gacc[r] = fma(vec4(smemA[r * 32u + 8u + p]), q, gacc[r]);
             }
           }
           for (uint p = 0u; p < 8u; ++p) {
-            const vec4 q = unpack4_w4_f32(w2, p << 2u);
+            const vec4 q = unpack4_w4_f32(w2, p);
             for (uint r = 0u; r < rows; ++r) {
               gacc[r] = fma(vec4(smemA[r * 32u + 16u + p]), q, gacc[r]);
             }
           }
           for (uint p = 0u; p < 8u; ++p) {
-            const vec4 q = unpack4_w4_f32(w3, p << 2u);
+            const vec4 q = unpack4_w4_f32(w3, p);
             for (uint r = 0u; r < rows; ++r) {
               gacc[r] = fma(vec4(smemA[r * 32u + 24u + p]), q, gacc[r]);
             }

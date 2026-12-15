@@ -443,7 +443,13 @@ static void mf_gemv_audit(const struct ggml_tensor * node, const mf_weight_t * w
                 int quantized;
                 if (w4) {
                     const uint32_t word = packed[(size_t) (index / 8U) * n + probe];
-                    quantized = (int) ((word >> (4U * (index % 8U))) & 0x0FU) - 8;
+                    const uint32_t p = index % 8U;
+#ifdef METAFLUX_GGML_BACKEND_VULKAN
+                    const uint32_t sh = ((p & 1U) ? 16U : 0U) + ((p >> 1U) * 4U);
+#else
+                    const uint32_t sh = 4U * p;
+#endif
+                    quantized = (int) ((word >> sh) & 0x0FU) - 8;
                 } else {
                     const uint32_t word = packed[(size_t) (index / 4U) * n + probe];
                     const uint32_t byte = (word >> (8U * (index % 4U))) & 0xFFU;

@@ -48,7 +48,8 @@ layout(push_constant, std430) uniform Push {
   uint is_w4; // bit 0: w4 vs w8; bit 1: activation is F32 (fused F32->F16 cast)
 } pc;
 
-vec4 unpack4_w4_f32(uvec4 w, uint sh) {
+vec4 unpack4_w4_f32(uvec4 w, uint p) {
+  const uint sh = ((p & 1u) << 4u) + ((p >> 1u) << 2u);
   const u16vec4 u = u16vec4(
       uint16_t(((w.x >> sh) & 15u) | 0x6400u),
       uint16_t(((w.y >> sh) & 15u) | 0x6400u),
@@ -97,16 +98,16 @@ void main() {
 
       vec4 gacc = vec4(0.0);
       for (uint p = 0u; p < 8u; ++p) {
-        gacc = fma(vec4(subgroupBroadcast(a_lane, p)), unpack4_w4_f32(w0, p << 2u), gacc);
+        gacc = fma(vec4(subgroupBroadcast(a_lane, p)), unpack4_w4_f32(w0, p), gacc);
       }
       for (uint p = 0u; p < 8u; ++p) {
-        gacc = fma(vec4(subgroupBroadcast(a_lane, 8u + p)), unpack4_w4_f32(w1, p << 2u), gacc);
+        gacc = fma(vec4(subgroupBroadcast(a_lane, 8u + p)), unpack4_w4_f32(w1, p), gacc);
       }
       for (uint p = 0u; p < 8u; ++p) {
-        gacc = fma(vec4(subgroupBroadcast(a_lane, 16u + p)), unpack4_w4_f32(w2, p << 2u), gacc);
+        gacc = fma(vec4(subgroupBroadcast(a_lane, 16u + p)), unpack4_w4_f32(w2, p), gacc);
       }
       for (uint p = 0u; p < 8u; ++p) {
-        gacc = fma(vec4(subgroupBroadcast(a_lane, 24u + p)), unpack4_w4_f32(w3, p << 2u), gacc);
+        gacc = fma(vec4(subgroupBroadcast(a_lane, 24u + p)), unpack4_w4_f32(w3, p), gacc);
       }
       acc = fma(gacc, sc, acc);
     }

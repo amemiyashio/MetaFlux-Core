@@ -73,14 +73,10 @@ shared uvec2 smemB[128u * SB_STRIDE];
 void unpack_w4_scaled_u2(uint w, float16_t sc, out uvec2 lo2, out uvec2 hi2) {
   const f16vec2 bias2 = f16vec2(-1032.0hf);
   const f16vec2 sc2 = f16vec2(sc);
-  const f16vec2 a04 = (uint16BitsToFloat16(unpack16((w & 0x000F000Fu) | 0x64006400u)) + bias2) * sc2;
-  const f16vec2 a15 = (uint16BitsToFloat16(unpack16(((w >> 4u) & 0x000F000Fu) | 0x64006400u)) + bias2) * sc2;
-  const f16vec2 a26 = (uint16BitsToFloat16(unpack16(((w >> 8u) & 0x000F000Fu) | 0x64006400u)) + bias2) * sc2;
-  const f16vec2 a37 = (uint16BitsToFloat16(unpack16(((w >> 12u) & 0x000F000Fu) | 0x64006400u)) + bias2) * sc2;
-  lo2.x = pack32(float16BitsToUint16(f16vec2(a04.x, a15.x)));
-  lo2.y = pack32(float16BitsToUint16(f16vec2(a26.x, a37.x)));
-  hi2.x = pack32(float16BitsToUint16(f16vec2(a04.y, a15.y)));
-  hi2.y = pack32(float16BitsToUint16(f16vec2(a26.y, a37.y)));
+  lo2.x = pack32(float16BitsToUint16((uint16BitsToFloat16(unpack16((w & 0x000F000Fu) | 0x64006400u)) + bias2) * sc2));
+  lo2.y = pack32(float16BitsToUint16((uint16BitsToFloat16(unpack16(((w >> 4u) & 0x000F000Fu) | 0x64006400u)) + bias2) * sc2));
+  hi2.x = pack32(float16BitsToUint16((uint16BitsToFloat16(unpack16(((w >> 8u) & 0x000F000Fu) | 0x64006400u)) + bias2) * sc2));
+  hi2.y = pack32(float16BitsToUint16((uint16BitsToFloat16(unpack16(((w >> 12u) & 0x000F000Fu) | 0x64006400u)) + bias2) * sc2));
 }
 
 void store_tile_f16(coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> mat,

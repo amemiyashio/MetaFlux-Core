@@ -1281,7 +1281,8 @@ bool pack_column_w4(const float* values, std::uint32_t k, std::uint32_t n, std::
       std::uint32_t word = 0U;
       for (std::uint32_t p = 0U; p < 8U; ++p) {
         const long q = w4_quantize(values[base + i + p], sc_f16);
-        word |= (static_cast<std::uint32_t>(q + 8) & 0x0FU) << (4U * p);
+        const std::uint32_t sh = ((p & 1U) ? 16U : 0U) + ((p >> 1U) * 4U);
+        word |= (static_cast<std::uint32_t>(q + 8) & 0x0FU) << sh;
       }
       packed[static_cast<std::size_t>((base + i) / 8U) * n + col] = word;
     }
@@ -1402,12 +1403,16 @@ void* affine_pack_worker(void* arg) {
               break;
             }
             const auto u = static_cast<std::uint32_t>(v);
+            const unsigned sub = lane & 7U;
+            const unsigned sh4 = ((sub & 1U) ? 16U : 0U) + ((sub >> 1U) * 4U);
+            const unsigned sh2 =
+                ((lane >= 8U) ? 16U : 0U) + ((sub & 1U) ? 8U : 0U) + ((sub >> 1U) * 2U);
             if (lane < 8U) {
-              w0 |= (u & 15U) << (4U * lane);
+              w0 |= (u & 15U) << sh4;
             } else {
-              w1 |= (u & 15U) << (4U * (lane - 8U));
+              w1 |= (u & 15U) << sh4;
             }
-            w2 |= ((u >> 4U) & 3U) << (2U * lane);
+            w2 |= ((u >> 4U) & 3U) << sh2;
           }
           if (!ok) break;
           tp[static_cast<std::size_t>(g * 3U + 0U) * cnt + j] = w0;
@@ -1469,8 +1474,8 @@ void* affine_pack_worker(void* arg) {
                 ok = false;
                 break;
               }
-              word |= static_cast<std::uint32_t>(static_cast<std::uint8_t>(q[i + lane]))
-                      << (4U * lane);
+              const unsigned sh = ((lane & 1U) ? 16U : 0U) + ((lane >> 1U) * 4U);
+              word |= static_cast<std::uint32_t>(static_cast<std::uint8_t>(q[i + lane])) << sh;
             }
             if (!ok) break;
             tp[static_cast<std::size_t>(i / 8U) * cnt + j] = word;
@@ -1494,12 +1499,16 @@ void* affine_pack_worker(void* arg) {
                 break;
               }
               const auto u = static_cast<std::uint32_t>(v);
+              const unsigned sub = lane & 7U;
+              const unsigned sh4 = ((sub & 1U) ? 16U : 0U) + ((sub >> 1U) * 4U);
+              const unsigned sh2 =
+                  ((lane >= 8U) ? 16U : 0U) + ((sub & 1U) ? 8U : 0U) + ((sub >> 1U) * 2U);
               if (lane < 8U) {
-                w0 |= (u & 15U) << (4U * lane);
+                w0 |= (u & 15U) << sh4;
               } else {
-                w1 |= (u & 15U) << (4U * (lane - 8U));
+                w1 |= (u & 15U) << sh4;
               }
-              w2 |= ((u >> 4U) & 3U) << (2U * lane);
+              w2 |= ((u >> 4U) & 3U) << sh2;
             }
             if (!ok) break;
             tp[static_cast<std::size_t>(g * 3U + 0U) * cnt + j] = w0;
