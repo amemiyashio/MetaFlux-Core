@@ -89,6 +89,7 @@ shared uint16_t smemMask[64u];        //    128 B
 // Total LDS = 21,376 B (20.875 KiB -> 21 KiB x 3 = 63 KiB <= 64 KiB -> 3 WGs/CU on RDNA3!)
 
 const float kLog2E = 1.4426950408889634;
+const float kLn2 = 0.6931471805599453;
 const float kSkipScaleThreshLog2 = 6.0;
 
 uvec2 unpack_q8_quad_u32(uint q32, f16vec2 d2) {
@@ -488,8 +489,10 @@ void main() {
         subgroupBarrier();
 
         const uint s_off = sg_s_base + row_local * 4u + half_id * 2u;
-        const vec4 sv0 = uintBitsToFloat(smemS[s_off + 0u]) * pc.scale;
-        const vec4 sv1 = uintBitsToFloat(smemS[s_off + 1u]) * pc.scale;
+        // Keep scores & m_max in log2-space so exp2(vals[c] + neg_max) dual-issues on RDNA3!
+        const float sc_l2e = pc.scale * kLog2E;
+        const vec4 sv0 = uintBitsToFloat(smemS[s_off + 0u]) * sc_l2e;
+        const vec4 sv1 = uintBitsToFloat(smemS[s_off + 1u]) * sc_l2e;
         float vals[8];
         float local_max = -3.402823466e+38;
         if (row_local < group) {
@@ -513,7 +516,7 @@ void main() {
                   } else {
                     const uint mbits = uint(smemMask[sg_kv_row + col]);
                     if (mbits != 0xFC00u) {
-                      v = raw[c] + unpackHalf2x16(mbits).x;
+                      v = fma(unpackHalf2x16(mbits).x, kLog2E, raw[c]);
                     }
                   }
                 } else {
@@ -534,7 +537,7 @@ void main() {
         if (sg_active) {
           const bool first_active = (l_sum == 0.0) && (tile_max > -1.0e+30);
           const bool exceeds_skip = (l_sum > 0.0) && (tile_max > -1.0e+30) &&
-                                    (((tile_max - m_max) * kLog2E) > kSkipScaleThreshLog2);
+                                    ((tile_max - m_max) > kSkipScaleThreshLog2);
           const bool do_rescale = subgroupAny(row_local < group && exceeds_skip);
 
           float new_max = m_max;
@@ -544,13 +547,13 @@ void main() {
             rescale = 0.0;
           } else if (do_rescale) {
             new_max = max(m_max, tile_max);
-            rescale = (l_sum > 0.0 && new_max > -1.0e+30) ? exp2((m_max - new_max) * kLog2E) : 1.0;
+            rescale = (l_sum > 0.0 && new_max > -1.0e+30) ? exp2(m_max - new_max) : 1.0;
           }
 
           float local_sum = 0.0;
-          const float neg_max_l2e = (new_max > -1.0e+30) ? (-new_max * kLog2E) : 0.0;
+          const float neg_max = (new_max > -1.0e+30) ? (-new_max) : 0.0;
           for (uint c = 0u; c < 8u; ++c) {
-            const float pv = exp2(fma(vals[c], kLog2E, neg_max_l2e));
+            const float pv = exp2(vals[c] + neg_max);
             vals[c] = pv;
             local_sum += pv;
           }
@@ -712,16 +715,16 @@ void main() {
     if (ml2.y > 0.0) mc = max(mc, ml2.x);
     if (ml3.y > 0.0) mc = max(mc, ml3.x);
     if (mc > -1.0e+30) {
-      w_h0 = vec4((ml0.y > 0.0) ? exp2((ml0.x - mc) * kLog2E) : 0.0,
-                  (ml1.y > 0.0) ? exp2((ml1.x - mc) * kLog2E) : 0.0,
-                  (ml2.y > 0.0) ? exp2((ml2.x - mc) * kLog2E) : 0.0,
-                  (ml3.y > 0.0) ? exp2((ml3.x - mc) * kLog2E) : 0.0);
+      w_h0 = vec4((ml0.y > 0.0) ? exp2(ml0.x - mc) : 0.0,
+                  (ml1.y > 0.0) ? exp2(ml1.x - mc) : 0.0,
+                  (ml2.y > 0.0) ? exp2(ml2.x - mc) : 0.0,
+                  (ml3.y > 0.0) ? exp2(ml3.x - mc) : 0.0);
     }
     const float lc = ml0.y * w_h0.x + ml1.y * w_h0.y + ml2.y * w_h0.z + ml3.y * w_h0.w;
     const uint64_t rec_idx = uint64_t(head_base + eh0) * uint64_t(num_splits) + uint64_t(split_id);
     rec0 = out_addr + rec_idx * (132ul * 4ul);
     if (ep_tile == 0u && ep_c4 == 0u) {
-      FloatOut(rec0).data[128u] = mc;
+      FloatOut(rec0).data[128u] = (mc > -1.0e+30) ? (mc * kLn2) : mc;
       FloatOut(rec0).data[129u] = lc;
     }
     const uint base_ro = ep_tile * 128u + eh0 * 8u + ep_c4 * 2u;
@@ -747,16 +750,16 @@ void main() {
     if (ml2.y > 0.0) mc = max(mc, ml2.x);
     if (ml3.y > 0.0) mc = max(mc, ml3.x);
     if (mc > -1.0e+30) {
-      w_h1 = vec4((ml0.y > 0.0) ? exp2((ml0.x - mc) * kLog2E) : 0.0,
-                  (ml1.y > 0.0) ? exp2((ml1.x - mc) * kLog2E) : 0.0,
-                  (ml2.y > 0.0) ? exp2((ml2.x - mc) * kLog2E) : 0.0,
-                  (ml3.y > 0.0) ? exp2((ml3.x - mc) * kLog2E) : 0.0);
+      w_h1 = vec4((ml0.y > 0.0) ? exp2(ml0.x - mc) : 0.0,
+                  (ml1.y > 0.0) ? exp2(ml1.x - mc) : 0.0,
+                  (ml2.y > 0.0) ? exp2(ml2.x - mc) : 0.0,
+                  (ml3.y > 0.0) ? exp2(ml3.x - mc) : 0.0);
     }
     const float lc = ml0.y * w_h1.x + ml1.y * w_h1.y + ml2.y * w_h1.z + ml3.y * w_h1.w;
     const uint64_t rec_idx = uint64_t(head_base + eh1) * uint64_t(num_splits) + uint64_t(split_id);
     rec1 = out_addr + rec_idx * (132ul * 4ul);
     if (ep_tile == 0u && ep_c4 == 0u) {
-      FloatOut(rec1).data[128u] = mc;
+      FloatOut(rec1).data[128u] = (mc > -1.0e+30) ? (mc * kLn2) : mc;
       FloatOut(rec1).data[129u] = lc;
     }
     const uint base_ro = ep_tile * 128u + eh1 * 8u + ep_c4 * 2u;

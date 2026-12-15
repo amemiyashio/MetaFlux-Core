@@ -269,33 +269,37 @@ void scale_mask_block16(
     uint my_q, uint col_off, uint kv_start, uint tile_len, uint causal_lim,
     bool has_mask, bool is_causal, bool wg_exact_zero_mask,
     uint my_exact_begin, uint my_exact_end, bool blk_mask_zero, uint64_t mask_row_addr) {
-  const float sc = pc.scale;
+  // Keep vals[] & local_max directly in log2-space so exp2(vals[c] + neg_max) dual-issues!
+  const float sc_l2e = pc.scale * kLog2E;
   const bool fast_exact_zero =
       wg_exact_zero_mask && my_q < pc.n_q && (col_off + 16u) <= tile_len &&
       (kv_start + col_off) >= my_exact_begin && (kv_start + col_off + 16u) <= my_exact_end;
   if (blk_mask_zero || fast_exact_zero) {
     for (uint c = 0u; c < 16u; ++c) {
-      const float v = vals[c] * sc;
+      const float v = vals[c] * sc_l2e;
       vals[c] = v;
       local_max = max(local_max, v);
     }
   } else if (wg_exact_zero_mask) {
     const bool q_ok = (my_q < pc.n_q);
+    const uint eff_end = min(kv_start + tile_len, my_exact_end);
+    const uint eff_span = (q_ok && eff_end > my_exact_begin) ? (eff_end - my_exact_begin) : 0u;
+    const uint k_base_rel = (kv_start + col_off) - my_exact_begin;
     for (uint c = 0u; c < 16u; ++c) {
-      const uint k_idx = kv_start + col_off + c;
-      const float v_sc = vals[c] * sc;
-      const bool valid = q_ok && ((col_off + c) < tile_len) &&
-                         (k_idx >= my_exact_begin) && (k_idx < my_exact_end);
+      const float v_sc = vals[c] * sc_l2e;
+      const bool valid = ((k_base_rel + c) < eff_span);
       const float v = valid ? v_sc : -3.402823466e+38;
       vals[c] = v;
       local_max = max(local_max, v);
     }
   } else if (!has_mask) {
     const bool q_ok = (my_q < pc.n_q);
+    const uint eff_lim = is_causal ? min(kv_start + tile_len, causal_lim) : (kv_start + tile_len);
+    const uint k_base = kv_start + col_off;
+    const uint eff_end_rel = (q_ok && eff_lim > k_base) ? (eff_lim - k_base) : 0u;
     for (uint c = 0u; c < 16u; ++c) {
-      const uint k_idx = kv_start + col_off + c;
-      const float v_sc = vals[c] * sc;
-      const bool valid = q_ok && ((col_off + c) < tile_len) && (!is_causal || k_idx < causal_lim);
+      const float v_sc = vals[c] * sc_l2e;
+      const bool valid = (c < eff_end_rel);
       const float v = valid ? v_sc : -3.402823466e+38;
       vals[c] = v;
       local_max = max(local_max, v);
@@ -307,7 +311,7 @@ void scale_mask_block16(
       const uint k_idx = kv_start + col_off + c;
       const bool in_bounds = q_ok && ((col_off + c) < tile_len);
       const uint mbits = in_bounds ? uint(M16.data[k_idx]) : 0xFC00u;
-      const float v_m = fma(vals[c], sc, unpackHalf2x16(mbits).x);
+      const float v_m = fma(vals[c], sc_l2e, unpackHalf2x16(mbits).x * kLog2E);
       const float v = (mbits != 0xFC00u) ? v_m : -3.402823466e+38;
       vals[c] = v;
       local_max = max(local_max, v);
@@ -956,7 +960,7 @@ void main() {
         const float kSkipScaleThreshLog2 = 6.0;
         const bool first_active = (l_sum == 0.0) && (tile_max > -1.0e+30);
         const bool exceeds_skip = (l_sum > 0.0) && (tile_max > -1.0e+30) &&
-                                  (((tile_max - m_max) * kLog2E) > kSkipScaleThreshLog2);
+                                  ((tile_max - m_max) > kSkipScaleThreshLog2);
         const bool do_rescale_sg = subgroupAny(exceeds_skip);
 
         float new_max = m_max;
@@ -966,15 +970,15 @@ void main() {
           rescale = 0.0;
         } else if (do_rescale_sg) {
           new_max = max(m_max, tile_max);
-          rescale = (l_sum > 0.0 && new_max > -1.0e+30) ? exp2((m_max - new_max) * kLog2E) : 1.0;
+          rescale = (l_sum > 0.0 && new_max > -1.0e+30) ? exp2(m_max - new_max) : 1.0;
         }
 
-        // Branchless exp2: for masked sentinel -3.4e38, fma(-3.4e38, 1.44, finite) = -inf -> exp2(-inf) = 0.0!
+        // Branchless log2-space exp2: v_add_f32 dual-issues on RDNA3; masked -3.4e38 + finite -> exp2 = 0.0!
         float local_sum = 0.0;
-        const float neg_max_l2e = (new_max > -1.0e+30) ? (-new_max * kLog2E) : 0.0;
+        const float neg_max = (new_max > -1.0e+30) ? (-new_max) : 0.0;
         for (uint c = 0u; c < 16u; ++c) {
-          const float pv0 = exp2(fma(vals0[c], kLog2E, neg_max_l2e));
-          const float pv1 = exp2(fma(vals1[c], kLog2E, neg_max_l2e));
+          const float pv0 = exp2(vals0[c] + neg_max);
+          const float pv1 = exp2(vals1[c] + neg_max);
           vals0[c] = pv0;
           vals1[c] = pv1;
           local_sum += pv0 + pv1;
@@ -1045,30 +1049,106 @@ void main() {
         }
       }
 
-      // Stage 4: P[16, 64] x V^T[128, 64]^T -> O[16, 128] (4x ds_load_b64 per WMMA instead of 16x ds_load_u16!)
+      // Stage 4: P[16, 64] x V^T[128, 64]^T -> O[16, 128] (unrolled cross-kh ping-pong on specialized Q8K/Q4V!)
       if (q_row_base < pc.n_q) {
-        [[dont_unroll]] for (uint kh = 0u; kh < 4u; ++kh) {
-          const uint v_col_base = V_BASE + kh * 4u;
-          coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> pa;
-          coopMatLoad(pa, smemSP, sg_p_base + kh * 4u, P_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-
+        if (SPEC_FAST_Q8K_Q4V != 0u) {
+          coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> pa0, pa1;
           coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> vb0, vb1;
-          coopMatLoad(vb0, smemKV, v_col_base + 0u * 16u * V_T_STRIDE, V_T_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
-          coopMatLoad(vb1, smemKV, v_col_base + 1u * 16u * V_T_STRIDE, V_T_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
-          o0 = coopMatMulAdd(pa, vb0, o0);
-          coopMatLoad(vb0, smemKV, v_col_base + 2u * 16u * V_T_STRIDE, V_T_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
-          o1 = coopMatMulAdd(pa, vb1, o1);
-          coopMatLoad(vb1, smemKV, v_col_base + 3u * 16u * V_T_STRIDE, V_T_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
-          o2 = coopMatMulAdd(pa, vb0, o2);
-          coopMatLoad(vb0, smemKV, v_col_base + 4u * 16u * V_T_STRIDE, V_T_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
-          o3 = coopMatMulAdd(pa, vb1, o3);
-          coopMatLoad(vb1, smemKV, v_col_base + 5u * 16u * V_T_STRIDE, V_T_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
-          o4 = coopMatMulAdd(pa, vb0, o4);
-          coopMatLoad(vb0, smemKV, v_col_base + 6u * 16u * V_T_STRIDE, V_T_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
-          o5 = coopMatMulAdd(pa, vb1, o5);
-          coopMatLoad(vb1, smemKV, v_col_base + 7u * 16u * V_T_STRIDE, V_T_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
-          o6 = coopMatMulAdd(pa, vb0, o6);
-          o7 = coopMatMulAdd(pa, vb1, o7);
+          coopMatLoad(pa0, smemSP, sg_p_base + 0u, P_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+          coopMatLoad(vb0, smemKV, V_BASE + 0u + 0u * 16u * V_T_STRIDE, V_T_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+          coopMatLoad(vb1, smemKV, V_BASE + 0u + 1u * 16u * V_T_STRIDE, V_T_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+          // kh = 0
+          o0 = coopMatMulAdd(pa0, vb0, o0);
+          coopMatLoad(vb0, smemKV, V_BASE + 0u + 2u * 16u * V_T_STRIDE, V_T_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+          o1 = coopMatMulAdd(pa0, vb1, o1);
+          coopMatLoad(vb1, smemKV, V_BASE + 0u + 3u * 16u * V_T_STRIDE, V_T_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+          o2 = coopMatMulAdd(pa0, vb0, o2);
+          coopMatLoad(vb0, smemKV, V_BASE + 0u + 4u * 16u * V_T_STRIDE, V_T_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+          o3 = coopMatMulAdd(pa0, vb1, o3);
+          coopMatLoad(vb1, smemKV, V_BASE + 0u + 5u * 16u * V_T_STRIDE, V_T_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+          o4 = coopMatMulAdd(pa0, vb0, o4);
+          coopMatLoad(vb0, smemKV, V_BASE + 0u + 6u * 16u * V_T_STRIDE, V_T_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+          o5 = coopMatMulAdd(pa0, vb1, o5);
+          coopMatLoad(vb1, smemKV, V_BASE + 0u + 7u * 16u * V_T_STRIDE, V_T_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+          coopMatLoad(pa1, smemSP, sg_p_base + 4u, P_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+          o6 = coopMatMulAdd(pa0, vb0, o6);
+          coopMatLoad(vb0, smemKV, V_BASE + 4u + 0u * 16u * V_T_STRIDE, V_T_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+          o7 = coopMatMulAdd(pa0, vb1, o7);
+          coopMatLoad(vb1, smemKV, V_BASE + 4u + 1u * 16u * V_T_STRIDE, V_T_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+          // kh = 1
+          o0 = coopMatMulAdd(pa1, vb0, o0);
+          coopMatLoad(vb0, smemKV, V_BASE + 4u + 2u * 16u * V_T_STRIDE, V_T_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+          o1 = coopMatMulAdd(pa1, vb1, o1);
+          coopMatLoad(vb1, smemKV, V_BASE + 4u + 3u * 16u * V_T_STRIDE, V_T_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+          o2 = coopMatMulAdd(pa1, vb0, o2);
+          coopMatLoad(vb0, smemKV, V_BASE + 4u + 4u * 16u * V_T_STRIDE, V_T_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+          o3 = coopMatMulAdd(pa1, vb1, o3);
+          coopMatLoad(vb1, smemKV, V_BASE + 4u + 5u * 16u * V_T_STRIDE, V_T_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+          o4 = coopMatMulAdd(pa1, vb0, o4);
+          coopMatLoad(vb0, smemKV, V_BASE + 4u + 6u * 16u * V_T_STRIDE, V_T_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+          o5 = coopMatMulAdd(pa1, vb1, o5);
+          coopMatLoad(vb1, smemKV, V_BASE + 4u + 7u * 16u * V_T_STRIDE, V_T_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+          coopMatLoad(pa0, smemSP, sg_p_base + 8u, P_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+          o6 = coopMatMulAdd(pa1, vb0, o6);
+          coopMatLoad(vb0, smemKV, V_BASE + 8u + 0u * 16u * V_T_STRIDE, V_T_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+          o7 = coopMatMulAdd(pa1, vb1, o7);
+          coopMatLoad(vb1, smemKV, V_BASE + 8u + 1u * 16u * V_T_STRIDE, V_T_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+          // kh = 2
+          o0 = coopMatMulAdd(pa0, vb0, o0);
+          coopMatLoad(vb0, smemKV, V_BASE + 8u + 2u * 16u * V_T_STRIDE, V_T_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+          o1 = coopMatMulAdd(pa0, vb1, o1);
+          coopMatLoad(vb1, smemKV, V_BASE + 8u + 3u * 16u * V_T_STRIDE, V_T_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+          o2 = coopMatMulAdd(pa0, vb0, o2);
+          coopMatLoad(vb0, smemKV, V_BASE + 8u + 4u * 16u * V_T_STRIDE, V_T_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+          o3 = coopMatMulAdd(pa0, vb1, o3);
+          coopMatLoad(vb1, smemKV, V_BASE + 8u + 5u * 16u * V_T_STRIDE, V_T_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+          o4 = coopMatMulAdd(pa0, vb0, o4);
+          coopMatLoad(vb0, smemKV, V_BASE + 8u + 6u * 16u * V_T_STRIDE, V_T_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+          o5 = coopMatMulAdd(pa0, vb1, o5);
+          coopMatLoad(vb1, smemKV, V_BASE + 8u + 7u * 16u * V_T_STRIDE, V_T_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+          coopMatLoad(pa1, smemSP, sg_p_base + 12u, P_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+          o6 = coopMatMulAdd(pa0, vb0, o6);
+          coopMatLoad(vb0, smemKV, V_BASE + 12u + 0u * 16u * V_T_STRIDE, V_T_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+          o7 = coopMatMulAdd(pa0, vb1, o7);
+          coopMatLoad(vb1, smemKV, V_BASE + 12u + 1u * 16u * V_T_STRIDE, V_T_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+          // kh = 3
+          o0 = coopMatMulAdd(pa1, vb0, o0);
+          coopMatLoad(vb0, smemKV, V_BASE + 12u + 2u * 16u * V_T_STRIDE, V_T_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+          o1 = coopMatMulAdd(pa1, vb1, o1);
+          coopMatLoad(vb1, smemKV, V_BASE + 12u + 3u * 16u * V_T_STRIDE, V_T_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+          o2 = coopMatMulAdd(pa1, vb0, o2);
+          coopMatLoad(vb0, smemKV, V_BASE + 12u + 4u * 16u * V_T_STRIDE, V_T_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+          o3 = coopMatMulAdd(pa1, vb1, o3);
+          coopMatLoad(vb1, smemKV, V_BASE + 12u + 5u * 16u * V_T_STRIDE, V_T_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+          o4 = coopMatMulAdd(pa1, vb0, o4);
+          coopMatLoad(vb0, smemKV, V_BASE + 12u + 6u * 16u * V_T_STRIDE, V_T_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+          o5 = coopMatMulAdd(pa1, vb1, o5);
+          coopMatLoad(vb1, smemKV, V_BASE + 12u + 7u * 16u * V_T_STRIDE, V_T_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+          o6 = coopMatMulAdd(pa1, vb0, o6);
+          o7 = coopMatMulAdd(pa1, vb1, o7);
+        } else {
+          [[dont_unroll]] for (uint kh = 0u; kh < 4u; ++kh) {
+            const uint v_col_base = V_BASE + kh * 4u;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> pa;
+            coopMatLoad(pa, smemSP, sg_p_base + kh * 4u, P_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> vb0, vb1;
+            coopMatLoad(vb0, smemKV, v_col_base + 0u * 16u * V_T_STRIDE, V_T_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(vb1, smemKV, v_col_base + 1u * 16u * V_T_STRIDE, V_T_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+            o0 = coopMatMulAdd(pa, vb0, o0);
+            coopMatLoad(vb0, smemKV, v_col_base + 2u * 16u * V_T_STRIDE, V_T_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+            o1 = coopMatMulAdd(pa, vb1, o1);
+            coopMatLoad(vb1, smemKV, v_col_base + 3u * 16u * V_T_STRIDE, V_T_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+            o2 = coopMatMulAdd(pa, vb0, o2);
+            coopMatLoad(vb0, smemKV, v_col_base + 4u * 16u * V_T_STRIDE, V_T_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+            o3 = coopMatMulAdd(pa, vb1, o3);
+            coopMatLoad(vb1, smemKV, v_col_base + 5u * 16u * V_T_STRIDE, V_T_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+            o4 = coopMatMulAdd(pa, vb0, o4);
+            coopMatLoad(vb0, smemKV, v_col_base + 6u * 16u * V_T_STRIDE, V_T_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+            o5 = coopMatMulAdd(pa, vb1, o5);
+            coopMatLoad(vb1, smemKV, v_col_base + 7u * 16u * V_T_STRIDE, V_T_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+            o6 = coopMatMulAdd(pa, vb0, o6);
+            o7 = coopMatMulAdd(pa, vb1, o7);
+          }
         }
       }
       if ((tile_iter + 1u) < total_tiles) {
@@ -1084,7 +1164,7 @@ void main() {
         float denom = l_sum;
         if (has_sinks) {
           const float sink_v = FloatIn(pc.sinks_addr).data[q_head];
-          const float diff = (sink_v - m_max) * kLog2E;
+          const float diff = fma(sink_v, kLog2E, -m_max);
           if (diff > 120.0) {
             denom = 1.0 / 0.0;
           } else if (diff > -120.0) {
