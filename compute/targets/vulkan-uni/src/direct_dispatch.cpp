@@ -109,10 +109,13 @@ enum ShaderId : std::uint32_t {
   SH_ATTN_MASK_RANGES_F16,
   SH_FLASH_ATTN_GQA128,
   SH_FLASH_ATTN_GQA128_COOPMAT,
+  SH_FLASH_ATTN_GQA128_COOPMAT_Q8K_Q4V,
   SH_FLASH_ATTN_GQA128_COOPMAT128,
+  SH_FLASH_ATTN_GQA128_COOPMAT128_Q8K_Q4V,
   SH_FLASH_ATTN_GQA128_SPLIT,
   SH_FLASH_ATTN_GQA128_SPARSE,
   SH_FLASH_ATTN_GQA128_SPARSE_WMMA,
+  SH_FLASH_ATTN_GQA128_SPARSE_WMMA_Q8K_Q4V,
   SH_KV_SPARSE_SCORE_F16,
   SH_KV_SPARSE_SCORE_TOPK,
   SH_DEEP_SELECT_TOPK_F32,
@@ -314,11 +317,20 @@ constexpr std::array<ShaderSpec, SH_COUNT> kShaderSpecs = {{
                      {{{0U, 3U}, {1U, 0U}, {2U, 16U}, {}}}),
     make_shader_spec("ggml_attn_mask_ranges_f16", 40U),
     make_shader_spec("ggml_flash_attn_gqa128", 116U),
-    make_shader_spec("ggml_flash_attn_gqa128_coopmat", 116U),
-    make_shader_spec("ggml_flash_attn_gqa128_coopmat128", 116U),
+    make_spec_shader("ggml_flash_attn_gqa128_coopmat", "ggml_flash_attn_gqa128_coopmat", 116U, 1U,
+                     {{{0U, 0U}, {}, {}, {}}}),
+    make_spec_shader("ggml_flash_attn_gqa128_coopmat_q8k_q4v", "ggml_flash_attn_gqa128_coopmat", 116U, 1U,
+                     {{{0U, 1U}, {}, {}, {}}}),
+    make_spec_shader("ggml_flash_attn_gqa128_coopmat128", "ggml_flash_attn_gqa128_coopmat128", 116U, 1U,
+                     {{{0U, 0U}, {}, {}, {}}}),
+    make_spec_shader("ggml_flash_attn_gqa128_coopmat128_q8k_q4v", "ggml_flash_attn_gqa128_coopmat128", 116U, 1U,
+                     {{{0U, 1U}, {}, {}, {}}}),
     make_shader_spec("ggml_flash_attn_gqa128_split", 116U),
     make_shader_spec("ggml_flash_attn_gqa128_sparse", 116U),
-    make_shader_spec("ggml_flash_attn_gqa128_sparse_wmma", 116U),
+    make_spec_shader("ggml_flash_attn_gqa128_sparse_wmma", "ggml_flash_attn_gqa128_sparse_wmma", 116U, 1U,
+                     {{{0U, 0U}, {}, {}, {}}}),
+    make_spec_shader("ggml_flash_attn_gqa128_sparse_wmma_q8k_q4v", "ggml_flash_attn_gqa128_sparse_wmma", 116U, 1U,
+                     {{{0U, 1U}, {}, {}, {}}}),
     make_shader_spec("ggml_kv_sparse_score_f16", 104U),
     make_shader_spec("ggml_kv_sparse_score_topk", 104U),
     make_shader_spec("deep_select_topk_f32", 48U),
@@ -2797,8 +2809,12 @@ bool try_dispatch_gpu_sparse_attention(const mf_compute_attention_request* req,
     const bool use_sparse_wmma_decode =
         state().coopmat_fp16 && req->n_q == 1U && group >= 2U && group <= 16U &&
         (eff_mask_pass & 64U) == 0U;
-    const ShaderId sparse_sh =
-        use_sparse_wmma_decode ? SH_FLASH_ATTN_GQA128_SPARSE_WMMA : SH_FLASH_ATTN_GQA128_SPARSE;
+    const bool sparse_fast_q8k_q4v =
+        ((eff_mask_pass & (4U | 8U | 128U | 256U | 512U)) == (4U | 256U | 512U));
+    const ShaderId sparse_sh = use_sparse_wmma_decode
+        ? (sparse_fast_q8k_q4v ? SH_FLASH_ATTN_GQA128_SPARSE_WMMA_Q8K_Q4V
+                               : SH_FLASH_ATTN_GQA128_SPARSE_WMMA)
+        : SH_FLASH_ATTN_GQA128_SPARSE;
     const std::uint32_t sparse_gx =
         use_sparse_wmma_decode ? req->n_head_kv : (req->n_head_kv * q_chunks);
     PcFlashAttnGqa128 spc = base_pc;
@@ -2976,15 +2992,33 @@ bool dispatch_attention(const mf_compute_attention_request* req,
         dpc.mask_pass = eff_mask_pass | pack_bit;
       }
       static int fa2_br128_cached = -1;
+      static std::uint32_t fa2_br128_min_kv = 2048U;
       if (fa2_br128_cached < 0) {
         const char* env = std::getenv("MF_VK_FA2_BR128");
         fa2_br128_cached = (!env || std::strcmp(env, "0") != 0) ? 1 : 0;
+        if (const char* min_kv_env = std::getenv("MF_VK_FA2_BR128_MIN_KV")) {
+          const unsigned long parsed = std::strtoul(min_kv_env, nullptr, 10);
+          if (parsed >= 256UL && parsed <= 131072UL) {
+            fa2_br128_min_kv = static_cast<std::uint32_t>(parsed);
+          }
+        }
       }
+      const bool has_had64 = (dpc.mask_pass & 16384U) != 0U;
+      const bool do_had64_mat =
+          has_had64 && (dpc.sinks_addr != 0U) && ((dpc.sinks_addr & 1ULL) == 0ULL);
+      const bool fast_q8k_q4v =
+          (pack_heads == 1U) && !do_had64_mat &&
+          ((dpc.mask_pass &
+            (2U | 4U | 8U | 32U | 128U | 256U | 512U | 1024U | 2048U | 32768U)) ==
+           (2U | 4U | 256U | 512U | 32768U));
       const bool use_br128 =
           (fa2_br128_cached != 0) && (pack_heads == 1U) && (req->n_q >= 256U) &&
-          (req->n_kv >= 2560U) && (state().caps.max_shared_memory_bytes >= 53248U);
-      const ShaderId attn_sh =
-          use_br128 ? SH_FLASH_ATTN_GQA128_COOPMAT128 : SH_FLASH_ATTN_GQA128_COOPMAT;
+          (req->n_kv >= fa2_br128_min_kv) && (state().caps.max_shared_memory_bytes >= 53248U);
+      const ShaderId attn_sh = use_br128
+          ? (fast_q8k_q4v ? SH_FLASH_ATTN_GQA128_COOPMAT128_Q8K_Q4V
+                          : SH_FLASH_ATTN_GQA128_COOPMAT128)
+          : (fast_q8k_q4v ? SH_FLASH_ATTN_GQA128_COOPMAT_Q8K_Q4V
+                          : SH_FLASH_ATTN_GQA128_COOPMAT);
       const std::uint32_t eff_br = use_br128 ? 128U : br_eff;
       const bool ok = submit_shader(attn_sh, &dpc, sizeof(dpc),
                                     div_ceil(req->n_q, eff_br), gy, 1U);
@@ -3441,8 +3475,12 @@ bool try_dispatch_gpu_sparse_attention_batch(
     const bool use_sparse_wmma_decode =
         state().coopmat_fp16 && req->n_q == 1U && group >= 2U && group <= 16U &&
         !direct_sparse_out && (eff_mask_pass & 64U) == 0U;
-    const ShaderId sparse_sh =
-        use_sparse_wmma_decode ? SH_FLASH_ATTN_GQA128_SPARSE_WMMA : SH_FLASH_ATTN_GQA128_SPARSE;
+    const bool sparse_fast_q8k_q4v =
+        ((eff_mask_pass & (4U | 8U | 128U | 256U | 512U)) == (4U | 256U | 512U));
+    const ShaderId sparse_sh = use_sparse_wmma_decode
+        ? (sparse_fast_q8k_q4v ? SH_FLASH_ATTN_GQA128_SPARSE_WMMA_Q8K_Q4V
+                               : SH_FLASH_ATTN_GQA128_SPARSE_WMMA)
+        : SH_FLASH_ATTN_GQA128_SPARSE;
     const std::uint32_t sparse_gx =
         use_sparse_wmma_decode ? req->n_head_kv : (req->n_head_kv * q_chunks);
     std::uint64_t* d_cpu = nullptr;

@@ -18,6 +18,8 @@
 // Grid: (ceil(n_q / 64), n_head, 1).
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
+layout(constant_id = 0) const uint SPEC_FAST_Q8K_Q4V = 0u;
+
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4In {
   vec4 data[];
 };
@@ -342,21 +344,22 @@ void main() {
 
   // Reverse-Q causal scheduling: launch longest causal rows first to prevent 12-CU tail stragglers.
   const bool has_mask = (pc.mask_pass & 1u) != 0u;
-  const bool out_f16 = (pc.mask_pass & 2u) != 0u;
-  const bool split_kv = (pc.mask_pass & 512u) != 0u;
-  const bool k_q8 = (pc.mask_pass & 4u) != 0u;
-  const bool k_q4 = (pc.mask_pass & 8u) != 0u;
-  const bool v_q8 = split_kv ? ((pc.mask_pass & 128u) != 0u) : k_q8;
-  const bool v_q4 = split_kv ? ((pc.mask_pass & 256u) != 0u) : k_q4;
+  const bool out_f16 = (SPEC_FAST_Q8K_Q4V != 0u) ? true : ((pc.mask_pass & 2u) != 0u);
+  const bool split_kv = (SPEC_FAST_Q8K_Q4V != 0u) ? true : ((pc.mask_pass & 512u) != 0u);
+  const bool k_q8 = (SPEC_FAST_Q8K_Q4V != 0u) ? true : ((pc.mask_pass & 4u) != 0u);
+  const bool k_q4 = (SPEC_FAST_Q8K_Q4V != 0u) ? false : ((pc.mask_pass & 8u) != 0u);
+  const bool v_q8 = (SPEC_FAST_Q8K_Q4V != 0u) ? false : (split_kv ? ((pc.mask_pass & 128u) != 0u) : k_q8);
+  const bool v_q4 = (SPEC_FAST_Q8K_Q4V != 0u) ? true : (split_kv ? ((pc.mask_pass & 256u) != 0u) : k_q4);
   const bool k_quant = k_q8 || k_q4;
   const bool v_quant = v_q8 || v_q4;
   const bool is_causal = (pc.mask_pass & 16u) != 0u;
-  const bool is_sparse_pages = (pc.mask_pass & 1024u) != 0u;
-  const bool batched_streams = (pc.mask_pass & 2048u) != 0u;
+  const bool is_sparse_pages = (SPEC_FAST_Q8K_Q4V != 0u) ? false : ((pc.mask_pass & 1024u) != 0u);
+  const bool batched_streams = (SPEC_FAST_Q8K_Q4V != 0u) ? false : ((pc.mask_pass & 2048u) != 0u);
   const bool has_had_64 = (pc.mask_pass & 16384u) != 0u;
-  const bool q_is_f16 = (pc.mask_pass & 32768u) != 0u;
-  const uint pack_heads =
-      ((pc.mask_pass & 8192u) != 0u) ? 4u : (((pc.mask_pass & 4096u) != 0u) ? 2u : 1u);
+  const bool q_is_f16 = (SPEC_FAST_Q8K_Q4V != 0u) ? true : ((pc.mask_pass & 32768u) != 0u);
+  const uint pack_heads = (SPEC_FAST_Q8K_Q4V != 0u)
+                              ? 1u
+                              : (((pc.mask_pass & 8192u) != 0u) ? 4u : (((pc.mask_pass & 4096u) != 0u) ? 2u : 1u));
   const uint br_eff = BR / pack_heads;
   const uint sgs_per_head = 4u / pack_heads;
   const uint num_sel_pages = is_sparse_pages ? (pc.mask_pass >> 16u) : 0u;
@@ -382,9 +385,10 @@ void main() {
     sinks_addr = D.data[7];
   }
 
-  const bool has_sinks =
-      !is_sparse_pages && ((pc.mask_pass & 32u) != 0u) && (sinks_addr != 0ul) &&
-      (batched_streams || !has_had_64);
+  const bool has_sinks = (SPEC_FAST_Q8K_Q4V != 0u)
+                             ? false
+                             : (!is_sparse_pages && ((pc.mask_pass & 32u) != 0u) && (sinks_addr != 0ul) &&
+                                (batched_streams || !has_had_64));
   const uint q_tile_idx = (has_mask || is_causal) ? ((gl_NumWorkGroups.x - 1u) - gl_WorkGroupID.x)
                                                   : gl_WorkGroupID.x;
   const uint wg_q_base = q_tile_idx * br_eff;
@@ -898,23 +902,23 @@ void main() {
         coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> pa;
         coopMatLoad(pa, smemSP, sg_p_base + kh * 4u, P_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
 
-        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> vb;
-        coopMatLoad(vb, smemKV, v_row_base + 0u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-        o0 = coopMatMulAdd(pa, vb, o0);
-        coopMatLoad(vb, smemKV, v_row_base + 4u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-        o1 = coopMatMulAdd(pa, vb, o1);
-        coopMatLoad(vb, smemKV, v_row_base + 8u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-        o2 = coopMatMulAdd(pa, vb, o2);
-        coopMatLoad(vb, smemKV, v_row_base + 12u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-        o3 = coopMatMulAdd(pa, vb, o3);
-        coopMatLoad(vb, smemKV, v_row_base + 16u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-        o4 = coopMatMulAdd(pa, vb, o4);
-        coopMatLoad(vb, smemKV, v_row_base + 20u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-        o5 = coopMatMulAdd(pa, vb, o5);
-        coopMatLoad(vb, smemKV, v_row_base + 24u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-        o6 = coopMatMulAdd(pa, vb, o6);
-        coopMatLoad(vb, smemKV, v_row_base + 28u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-        o7 = coopMatMulAdd(pa, vb, o7);
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> vb0, vb1;
+        coopMatLoad(vb0, smemKV, v_row_base + 0u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(vb1, smemKV, v_row_base + 4u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+        o0 = coopMatMulAdd(pa, vb0, o0);
+        coopMatLoad(vb0, smemKV, v_row_base + 8u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+        o1 = coopMatMulAdd(pa, vb1, o1);
+        coopMatLoad(vb1, smemKV, v_row_base + 12u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+        o2 = coopMatMulAdd(pa, vb0, o2);
+        coopMatLoad(vb0, smemKV, v_row_base + 16u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+        o3 = coopMatMulAdd(pa, vb1, o3);
+        coopMatLoad(vb1, smemKV, v_row_base + 20u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+        o4 = coopMatMulAdd(pa, vb0, o4);
+        coopMatLoad(vb0, smemKV, v_row_base + 24u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+        o5 = coopMatMulAdd(pa, vb1, o5);
+        coopMatLoad(vb1, smemKV, v_row_base + 28u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+        o6 = coopMatMulAdd(pa, vb0, o6);
+        o7 = coopMatMulAdd(pa, vb1, o7);
       }
     }
     if ((tile_iter + 1u) < total_tiles) {
@@ -944,7 +948,7 @@ void main() {
   }
 
   const bool do_fwht_64 = has_had_64 && ((had_addr & 1ul) != 0ul);
-  const bool do_had_64 = has_had_64 && (had_addr != 0ul) && !do_fwht_64;
+  const bool do_had_64 = (SPEC_FAST_Q8K_Q4V != 0u) ? false : (has_had_64 && (had_addr != 0ul) && !do_fwht_64);
   if (do_fwht_64) {
     // 1 barrier to complete all subgroups' smemQ reads before reusing smemQ for pure-FP32 FWHT_64.
     barrier();
