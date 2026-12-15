@@ -30,8 +30,8 @@ layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Uve
 layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16In {
   uint16_t data[];
 };
-layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16Vec4In {
-  u16vec4 data[];
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Uvec4A4 {
+  uvec4 data[];
 };
 layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out {
   float data[];
@@ -97,16 +97,15 @@ shared uint smemTileAny[8u];              //     32 B (double-buffered sparse-ti
 
 const float kLog2E = 1.4426950408889634;
 
-uvec2 unpack_q8_quad_f16(u16vec2 q2, f16vec2 d2) {
-  const uint u = pack32(q2) ^ 0x80808080u;
+uvec2 unpack_q8_quad_u32(uint q32, f16vec2 d2) {
+  const uint u = q32 ^ 0x80808080u;
   const f16vec2 a02 = (uint16BitsToFloat16(unpack16((u & 0x00FF00FFu) | 0x64006400u)) + f16vec2(-1152.0hf)) * d2;
   const f16vec2 a13 = (uint16BitsToFloat16(unpack16(((u >> 8u) & 0x00FF00FFu) | 0x64006400u)) + f16vec2(-1152.0hf)) * d2;
   return uvec2(pack32(float16BitsToUint16(f16vec2(a02.x, a13.x))),
                pack32(float16BitsToUint16(f16vec2(a02.y, a13.y))));
 }
 
-void unpack_q4_quad_f16(u16vec2 q2, f16vec2 d2, out uvec2 lo_out, out uvec2 hi_out) {
-  const uint u = pack32(q2);
+void unpack_q4_quad_u32(uint u, f16vec2 d2, out uvec2 lo_out, out uvec2 hi_out) {
   const f16vec2 bias2 = f16vec2(-1032.0hf);
   const f16vec2 l02 = (uint16BitsToFloat16(unpack16((u & 0x000F000Fu) | 0x64006400u)) + bias2) * d2;
   const f16vec2 l13 = (uint16BitsToFloat16(unpack16(((u >> 8u) & 0x000F000Fu) | 0x64006400u)) + bias2) * d2;
@@ -118,54 +117,39 @@ void unpack_q4_quad_f16(u16vec2 q2, f16vec2 d2, out uvec2 lo_out, out uvec2 hi_o
                  pack32(float16BitsToUint16(f16vec2(h02.y, h13.y))));
 }
 
-void load_kv_quant_block32(uint64_t row_addr, uint blk, bool is_q4, uint smem_row_off) {
-  const uint dst_base = smem_row_off + blk * 8u;
-  if (!is_q4) {
-    const uint64_t b = row_addr + uint64_t(blk) * 34ul;
-    const f16vec2 d2 = f16vec2(uint16BitsToFloat16(U16In(b).data[0]));
-    U16Vec4In Q4 = U16Vec4In(b + 2ul);
-    [[dont_unroll]] for (uint q = 0u; q < 4u; ++q) {
-      const u16vec4 qv = Q4.data[q];
-      smemKV[dst_base + q * 2u + 0u] = unpack_q8_quad_f16(qv.xy, d2);
-      smemKV[dst_base + q * 2u + 1u] = unpack_q8_quad_f16(qv.zw, d2);
-    }
-  } else {
-    const uint64_t b = row_addr + uint64_t(blk) * 18ul;
-    const f16vec2 d2 = f16vec2(uint16BitsToFloat16(U16In(b).data[0]));
-    U16Vec4In Q4 = U16Vec4In(b + 2ul);
-    [[dont_unroll]] for (uint q = 0u; q < 2u; ++q) {
-      const u16vec4 v = Q4.data[q];
-      uvec2 lo0, hi0, lo1, hi1;
-      unpack_q4_quad_f16(v.xy, d2, lo0, hi0);
-      unpack_q4_quad_f16(v.zw, d2, lo1, hi1);
-      smemKV[dst_base + q * 2u + 0u] = lo0;
-      smemKV[dst_base + q * 2u + 1u] = lo1;
-      smemKV[dst_base + 4u + q * 2u + 0u] = hi0;
-      smemKV[dst_base + 4u + q * 2u + 1u] = hi1;
-    }
-  }
+void store_kv_quant_q8_regs(uint16_t ex_bits, uvec4 v0, uvec4 v1, bool blk_odd, uint dst_base) {
+  const uint16_t d_bits = blk_odd ? ex_bits : uint16_t(v0.x & 0xFFFFu);
+  const f16vec2 d2 = f16vec2(uint16BitsToFloat16(d_bits));
+  const uint q0 = blk_odd ? v0.x : ((v0.x >> 16u) | (v0.y << 16u));
+  const uint q1 = blk_odd ? v0.y : ((v0.y >> 16u) | (v0.z << 16u));
+  const uint q2 = blk_odd ? v0.z : ((v0.z >> 16u) | (v0.w << 16u));
+  const uint q3 = blk_odd ? v0.w : ((v0.w >> 16u) | (v1.x << 16u));
+  const uint q4 = blk_odd ? v1.x : ((v1.x >> 16u) | (v1.y << 16u));
+  const uint q5 = blk_odd ? v1.y : ((v1.y >> 16u) | (v1.z << 16u));
+  const uint q6 = blk_odd ? v1.z : ((v1.z >> 16u) | (v1.w << 16u));
+  const uint q7 = blk_odd ? v1.w : ((v1.w >> 16u) | (uint(ex_bits) << 16u));
+  smemKV[dst_base + 0u] = unpack_q8_quad_u32(q0, d2);
+  smemKV[dst_base + 1u] = unpack_q8_quad_u32(q1, d2);
+  smemKV[dst_base + 2u] = unpack_q8_quad_u32(q2, d2);
+  smemKV[dst_base + 3u] = unpack_q8_quad_u32(q3, d2);
+  smemKV[dst_base + 4u] = unpack_q8_quad_u32(q4, d2);
+  smemKV[dst_base + 5u] = unpack_q8_quad_u32(q5, d2);
+  smemKV[dst_base + 6u] = unpack_q8_quad_u32(q6, d2);
+  smemKV[dst_base + 7u] = unpack_q8_quad_u32(q7, d2);
 }
 
-void store_kv_quant_q8_regs(uint16_t d_bits, u16vec4 qv0, u16vec4 qv1, u16vec4 qv2, u16vec4 qv3,
-                            uint dst_base) {
+void store_kv_quant_q4_regs(uint16_t ex_bits, uvec4 v0, bool blk_odd, uint dst_base) {
+  const uint16_t d_bits = blk_odd ? ex_bits : uint16_t(v0.x & 0xFFFFu);
   const f16vec2 d2 = f16vec2(uint16BitsToFloat16(d_bits));
-  smemKV[dst_base + 0u] = unpack_q8_quad_f16(qv0.xy, d2);
-  smemKV[dst_base + 1u] = unpack_q8_quad_f16(qv0.zw, d2);
-  smemKV[dst_base + 2u] = unpack_q8_quad_f16(qv1.xy, d2);
-  smemKV[dst_base + 3u] = unpack_q8_quad_f16(qv1.zw, d2);
-  smemKV[dst_base + 4u] = unpack_q8_quad_f16(qv2.xy, d2);
-  smemKV[dst_base + 5u] = unpack_q8_quad_f16(qv2.zw, d2);
-  smemKV[dst_base + 6u] = unpack_q8_quad_f16(qv3.xy, d2);
-  smemKV[dst_base + 7u] = unpack_q8_quad_f16(qv3.zw, d2);
-}
-
-void store_kv_quant_q4_regs(uint16_t d_bits, u16vec4 qv0, u16vec4 qv1, uint dst_base) {
-  const f16vec2 d2 = f16vec2(uint16BitsToFloat16(d_bits));
+  const uint q0 = blk_odd ? v0.x : ((v0.x >> 16u) | (v0.y << 16u));
+  const uint q1 = blk_odd ? v0.y : ((v0.y >> 16u) | (v0.z << 16u));
+  const uint q2 = blk_odd ? v0.z : ((v0.z >> 16u) | (v0.w << 16u));
+  const uint q3 = blk_odd ? v0.w : ((v0.w >> 16u) | (uint(ex_bits) << 16u));
   uvec2 lo0, hi0, lo1, hi1, lo2, hi2, lo3, hi3;
-  unpack_q4_quad_f16(qv0.xy, d2, lo0, hi0);
-  unpack_q4_quad_f16(qv0.zw, d2, lo1, hi1);
-  unpack_q4_quad_f16(qv1.xy, d2, lo2, hi2);
-  unpack_q4_quad_f16(qv1.zw, d2, lo3, hi3);
+  unpack_q4_quad_u32(q0, d2, lo0, hi0);
+  unpack_q4_quad_u32(q1, d2, lo1, hi1);
+  unpack_q4_quad_u32(q2, d2, lo2, hi2);
+  unpack_q4_quad_u32(q3, d2, lo3, hi3);
   smemKV[dst_base + 0u] = lo0;
   smemKV[dst_base + 1u] = lo1;
   smemKV[dst_base + 2u] = lo2;
@@ -174,6 +158,24 @@ void store_kv_quant_q4_regs(uint16_t d_bits, u16vec4 qv0, u16vec4 qv1, uint dst_
   smemKV[dst_base + 5u] = hi1;
   smemKV[dst_base + 6u] = hi2;
   smemKV[dst_base + 7u] = hi3;
+}
+
+void load_kv_quant_block32(uint64_t row_addr, uint blk, bool is_q4, uint smem_row_off) {
+  const uint dst_base = smem_row_off + blk * 8u;
+  const bool blk_odd = (blk & 1u) != 0u;
+  if (!is_q4) {
+    const uint64_t b = row_addr + uint64_t(blk) * 34ul;
+    Uvec4A4 Q4 = Uvec4A4(blk_odd ? (b + 2ul) : b);
+    const uvec4 v0 = Q4.data[0];
+    const uvec4 v1 = Q4.data[1];
+    const uint16_t ex = U16In(blk_odd ? b : (b + 32ul)).data[0];
+    store_kv_quant_q8_regs(ex, v0, v1, blk_odd, dst_base);
+  } else {
+    const uint64_t b = row_addr + uint64_t(blk) * 18ul;
+    const uvec4 v0 = Uvec4A4(blk_odd ? (b + 2ul) : b).data[0];
+    const uint16_t ex = U16In(blk_odd ? b : (b + 16ul)).data[0];
+    store_kv_quant_q4_regs(ex, v0, blk_odd, dst_base);
+  }
 }
 
 // Epilogue-only helper for had64: uses dead upper smemQ[1088..2111] as scratch S (4*256 uvec2),
@@ -437,10 +439,15 @@ void main() {
 
   const uint kv_j = tid >> 2u;
   const uint kv_blk = tid & 3u;
+  const bool kv_blk_odd = (kv_blk & 1u) != 0u;
   const uint k_lane_off_b = kv_j * uint(k_row_bytes) + kv_blk * 34u;
+  const uint k_a4_off_b = k_lane_off_b + (kv_blk_odd ? 2u : 0u);
+  const uint k_ex_off_b = k_lane_off_b + (kv_blk_odd ? 0u : 32u);
   const uint v_lane_off_b = kv_j * uint(v_row_bytes) + kv_blk * 18u;
-  uint16_t kq8_d = uint16_t(0u);
-  u16vec4 kq8_0 = u16vec4(0u), kq8_1 = u16vec4(0u), kq8_2 = u16vec4(0u), kq8_3 = u16vec4(0u);
+  const uint v_a4_off_b = v_lane_off_b + (kv_blk_odd ? 2u : 0u);
+  const uint v_ex_off_b = v_lane_off_b + (kv_blk_odd ? 0u : 16u);
+  uint16_t kq8_ex = uint16_t(0u);
+  uvec4 kq8_v0 = uvec4(0u), kq8_v1 = uvec4(0u);
   bool k_prefetched = false;
   if (k_q8 && total_tiles > 0u) {
     uint kv0 = kv_begin;
@@ -457,13 +464,10 @@ void main() {
       const uint tlen0 = min(BC, kv_end - kv0);
       const uint64_t k_tile0_base = k_head_addr + uint64_t(kv0) * k_row_bytes;
       if (kv_j < tlen0) {
-        const uint64_t kb0 = k_tile0_base + uint64_t(k_lane_off_b);
-        kq8_d = U16In(kb0).data[0];
-        U16Vec4In KQ0 = U16Vec4In(kb0 + 2ul);
-        kq8_0 = KQ0.data[0];
-        kq8_1 = KQ0.data[1];
-        kq8_2 = KQ0.data[2];
-        kq8_3 = KQ0.data[3];
+        Uvec4A4 KQ0 = Uvec4A4(k_tile0_base + uint64_t(k_a4_off_b));
+        kq8_v0 = KQ0.data[0];
+        kq8_v1 = KQ0.data[1];
+        kq8_ex = U16In(k_tile0_base + uint64_t(k_ex_off_b)).data[0];
       }
       k_prefetched = true;
     }
@@ -567,7 +571,7 @@ void main() {
     } else if (k_q8 && k_prefetched) {
       const uint kb = kv_j * KV_STRIDE + kv_blk * 8u;
       if (kv_j < tile_len) {
-        store_kv_quant_q8_regs(kq8_d, kq8_0, kq8_1, kq8_2, kq8_3, kb);
+        store_kv_quant_q8_regs(kq8_ex, kq8_v0, kq8_v1, kv_blk_odd, kb);
       } else {
         for (uint g = 0u; g < 8u; ++g) smemKV[kb + g] = uvec2(0u);
       }
@@ -586,17 +590,13 @@ void main() {
 
     // Overlap Q4_0 V global loads in registers across Q*K WMMA + online softmax!
     const bool overlap_v_q4 = v_q4;
-    uint16_t vq4_d = uint16_t(0u);
-    u16vec4 vq4_0 = u16vec4(0u);
-    u16vec4 vq4_1 = u16vec4(0u);
+    uint16_t vq4_ex = uint16_t(0u);
+    uvec4 vq4_v0 = uvec4(0u);
     if (overlap_v_q4) {
       const uint64_t v_tile_base = v_head_addr + uint64_t(kv_start) * v_row_bytes;
       if (kv_j < tile_len) {
-        const uint64_t vb_addr = v_tile_base + uint64_t(v_lane_off_b);
-        vq4_d = U16In(vb_addr).data[0];
-        U16Vec4In VQ4 = U16Vec4In(vb_addr + 2ul);
-        vq4_0 = VQ4.data[0];
-        vq4_1 = VQ4.data[1];
+        vq4_v0 = Uvec4A4(v_tile_base + uint64_t(v_a4_off_b)).data[0];
+        vq4_ex = U16In(v_tile_base + uint64_t(v_ex_off_b)).data[0];
       }
     }
 
@@ -761,7 +761,7 @@ void main() {
     } else if (overlap_v_q4) {
       const uint dst_base = kv_j * KV_STRIDE + kv_blk * 8u;
       if (kv_j < tile_len) {
-        store_kv_quant_q4_regs(vq4_d, vq4_0, vq4_1, dst_base);
+        store_kv_quant_q4_regs(vq4_ex, vq4_v0, kv_blk_odd, dst_base);
       } else {
         for (uint g = 0u; g < 8u; ++g) smemKV[dst_base + g] = uvec2(0u);
       }
@@ -793,13 +793,10 @@ void main() {
         const uint nxt_tlen = min(BC, kv_end - nxt_kv);
         const uint64_t k_nxt_base = k_head_addr + uint64_t(nxt_kv) * k_row_bytes;
         if (kv_j < nxt_tlen) {
-          const uint64_t kb_n = k_nxt_base + uint64_t(k_lane_off_b);
-          kq8_d = U16In(kb_n).data[0];
-          U16Vec4In KQN = U16Vec4In(kb_n + 2ul);
-          kq8_0 = KQN.data[0];
-          kq8_1 = KQN.data[1];
-          kq8_2 = KQN.data[2];
-          kq8_3 = KQN.data[3];
+          Uvec4A4 KQN = Uvec4A4(k_nxt_base + uint64_t(k_a4_off_b));
+          kq8_v0 = KQN.data[0];
+          kq8_v1 = KQN.data[1];
+          kq8_ex = U16In(k_nxt_base + uint64_t(k_ex_off_b)).data[0];
         }
         k_prefetched = true;
       }

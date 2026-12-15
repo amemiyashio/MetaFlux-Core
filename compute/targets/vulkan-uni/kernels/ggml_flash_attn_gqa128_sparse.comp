@@ -44,8 +44,11 @@ layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Uv
 layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16In {
   uint16_t data[];
 };
-layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16Vec4In {
-  u16vec4 data[];
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Uvec2A4 {
+  uvec2 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Uvec4A4 {
+  uvec4 data[];
 };
 layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer U8In {
   uint8_t data[];
@@ -139,16 +142,15 @@ uvec4 load_kv_quant_8(uint64_t row_addr, uint d8, bool is_q4) {
   }
 }
 
-uvec2 unpack_q8_quad_f16(u16vec2 q2, f16vec2 d2) {
-  const uint u = pack32(q2) ^ 0x80808080u;
+uvec2 unpack_q8_quad_u32(uint q32, f16vec2 d2) {
+  const uint u = q32 ^ 0x80808080u;
   const f16vec2 a02 = (uint16BitsToFloat16(unpack16((u & 0x00FF00FFu) | 0x64006400u)) + f16vec2(-1152.0hf)) * d2;
   const f16vec2 a13 = (uint16BitsToFloat16(unpack16(((u >> 8u) & 0x00FF00FFu) | 0x64006400u)) + f16vec2(-1152.0hf)) * d2;
   return uvec2(pack32(float16BitsToUint16(f16vec2(a02.x, a13.x))),
                pack32(float16BitsToUint16(f16vec2(a02.y, a13.y))));
 }
 
-void unpack_q4_quad_f16(u16vec2 q2, f16vec2 d2, out uvec2 lo_out, out uvec2 hi_out) {
-  const uint u = pack32(q2);
+void unpack_q4_quad_u32(uint u, f16vec2 d2, out uvec2 lo_out, out uvec2 hi_out) {
   const f16vec2 bias2 = f16vec2(-1032.0hf);
   const f16vec2 l02 = (uint16BitsToFloat16(unpack16((u & 0x000F000Fu) | 0x64006400u)) + bias2) * d2;
   const f16vec2 l13 = (uint16BitsToFloat16(unpack16(((u >> 8u) & 0x000F000Fu) | 0x64006400u)) + bias2) * d2;
@@ -163,17 +165,25 @@ void unpack_q4_quad_f16(u16vec2 q2, f16vec2 d2, out uvec2 lo_out, out uvec2 hi_o
 void load_kv_quant_16(uint64_t row_addr, uint blk_off_b, uint data_off_b, bool is_q4,
                       out uvec4 out_lo, out uvec4 out_hi) {
   const f16vec2 d2 = f16vec2(uint16BitsToFloat16(U16In(row_addr + uint64_t(blk_off_b)).data[0]));
+  const uint64_t addr = row_addr + uint64_t(data_off_b);
+  const bool odd2 = (data_off_b & 2u) != 0u;
   if (!is_q4) {
-    U16Vec4In Q = U16Vec4In(row_addr + uint64_t(data_off_b));
-    const u16vec4 v0 = Q.data[0];
-    const u16vec4 v1 = Q.data[1];
-    out_lo = uvec4(unpack_q8_quad_f16(v0.xy, d2), unpack_q8_quad_f16(v0.zw, d2));
-    out_hi = uvec4(unpack_q8_quad_f16(v1.xy, d2), unpack_q8_quad_f16(v1.zw, d2));
+    const uvec4 v = Uvec4A4(odd2 ? (addr - 2ul) : addr).data[0];
+    const uint16_t ex = odd2 ? U16In(addr + 14ul).data[0] : uint16_t(0u);
+    const uint q0 = odd2 ? ((v.x >> 16u) | (v.y << 16u)) : v.x;
+    const uint q1 = odd2 ? ((v.y >> 16u) | (v.z << 16u)) : v.y;
+    const uint q2 = odd2 ? ((v.z >> 16u) | (v.w << 16u)) : v.z;
+    const uint q3 = odd2 ? ((v.w >> 16u) | (uint(ex) << 16u)) : v.w;
+    out_lo = uvec4(unpack_q8_quad_u32(q0, d2), unpack_q8_quad_u32(q1, d2));
+    out_hi = uvec4(unpack_q8_quad_u32(q2, d2), unpack_q8_quad_u32(q3, d2));
   } else {
-    const u16vec4 v0 = U16Vec4In(row_addr + uint64_t(data_off_b)).data[0];
+    const uvec2 v = Uvec2A4(odd2 ? (addr - 2ul) : addr).data[0];
+    const uint16_t ex = odd2 ? U16In(addr + 6ul).data[0] : uint16_t(0u);
+    const uint q0 = odd2 ? ((v.x >> 16u) | (v.y << 16u)) : v.x;
+    const uint q1 = odd2 ? ((v.y >> 16u) | (uint(ex) << 16u)) : v.y;
     uvec2 lo0, hi0, lo1, hi1;
-    unpack_q4_quad_f16(v0.xy, d2, lo0, hi0);
-    unpack_q4_quad_f16(v0.zw, d2, lo1, hi1);
+    unpack_q4_quad_u32(q0, d2, lo0, hi0);
+    unpack_q4_quad_u32(q1, d2, lo1, hi1);
     out_lo = uvec4(lo0, lo1);
     out_hi = uvec4(hi0, hi1);
   }
