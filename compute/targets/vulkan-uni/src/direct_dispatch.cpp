@@ -135,6 +135,12 @@ enum ShaderId : std::uint32_t {
   SH_ROPE_GEMM_F16_WMMA,
   SH_ROPE_GEMM_F16_WMMA_BM16,
   SH_ROPE_GEMM_F16_WMMA_KV,
+  SH_ROPE_FWHT128,
+  SH_ROPE_FWHT128_KV,
+  SH_FWHT64,
+  SH_FWHT128,
+  SH_FWHT64_KV,
+  SH_FWHT128_KV,
   SH_MUL_MAT_ID_F16,
   SH_SAMPLE_FIXED_F32,
   SH_REJECTION_SAMPLE_F32,
@@ -344,6 +350,18 @@ constexpr std::array<ShaderSpec, SH_COUNT> kShaderSpecs = {{
                      {{{0U, 0U}, {1U, 16U}, {}, {}}}),
     make_spec_shader("ggml_rope_gemm_f16_wmma_kv", "ggml_rope_gemm_f16_wmma", 80U, 2U,
                      {{{0U, 1U}, {1U, 32U}, {}, {}}}),
+    make_spec_shader("ggml_rope_fwht128", "ggml_rope_fwht128", 80U, 1U,
+                     {{{0U, 0U}, {}, {}, {}}}),
+    make_spec_shader("ggml_rope_fwht128_kv", "ggml_rope_fwht128", 80U, 1U,
+                     {{{0U, 1U}, {}, {}, {}}}),
+    make_spec_shader("ggml_fwht64", "ggml_fwht_kv", 64U, 2U,
+                     {{{0U, 64U}, {1U, 0U}, {}, {}}}),
+    make_spec_shader("ggml_fwht128", "ggml_fwht_kv", 64U, 2U,
+                     {{{0U, 128U}, {1U, 0U}, {}, {}}}),
+    make_spec_shader("ggml_fwht64_kv", "ggml_fwht_kv", 64U, 2U,
+                     {{{0U, 64U}, {1U, 1U}, {}, {}}}),
+    make_spec_shader("ggml_fwht128_kv", "ggml_fwht_kv", 64U, 2U,
+                     {{{0U, 128U}, {1U, 1U}, {}, {}}}),
     make_shader_spec("ggml_mul_mat_id_f16", 116U),
     make_shader_spec("ggml_sample_fixed_f32", 64U),
     make_shader_spec("ggml_rejection_sample_f32", 72U),
@@ -1876,6 +1894,128 @@ static_assert(sizeof(mf_compute_rope_gemm_f32_request) != sizeof(mf_compute_rope
                   sizeof(mf_compute_rope_gemm_f32_request) != sizeof(mf_compute_rope_kv_yarn_request),
               "mf_compute_rope_gemm_f32_request size collision on MF_COMPUTE_ROPE");
 
+struct HadamardDetectEntry {
+  std::uint64_t gen = 0U;
+  std::uint64_t map_epoch = 0U;
+  std::uint64_t b_va = 0U;
+  std::uint32_t dim = 0U;
+  std::uint32_t kind = 0U; // 0 = general, 1 = pure Sylvester, 2 = signed Sylvester (sr*H*sc)
+  float scale = 0.0f;
+  const float* host_cached_ptr = nullptr;
+  float fp[4] = {};
+  std::uint32_t sr_mask[4] = {}; // bit r = 1 if row r sign is -1
+  std::uint32_t sc_mask[4] = {}; // bit c = 1 if col c sign is -1
+};
+thread_local std::array<HadamardDetectEntry, 8> g_had_cache{};
+thread_local std::uint32_t g_had_cache_next = 0U;
+
+const HadamardDetectEntry* detect_sylvester_hadamard(std::uint64_t b_va,
+                                                     std::uint32_t dim) noexcept {
+  if (!b_va || (dim != 64U && dim != 128U)) return nullptr;
+  const std::uint64_t gen = mf_vk_direct_generation();
+  if (!gen) return nullptr;
+  const std::uint64_t cur_epoch = state().map_epoch.load(std::memory_order_acquire);
+  const std::size_t last_idx = static_cast<std::size_t>(dim) * dim - 1U;
+  for (const auto& e : g_had_cache) {
+    if (e.gen == gen && e.map_epoch == cur_epoch && e.b_va == b_va && e.dim == dim) {
+      if (e.host_cached_ptr != nullptr &&
+          (e.host_cached_ptr[0] != e.fp[0] || e.host_cached_ptr[1] != e.fp[1] ||
+           e.host_cached_ptr[dim] != e.fp[2] || e.host_cached_ptr[last_idx] != e.fp[3])) {
+        break; // host buffer overwritten in place; re-classify
+      }
+      return (e.kind != 0U) ? &e : nullptr;
+    }
+  }
+  HadamardDetectEntry ent{};
+  ent.gen = gen;
+  ent.map_epoch = cur_epoch;
+  ent.b_va = b_va;
+  ent.dim = dim;
+  void* host = nullptr;
+  const std::size_t bytes = static_cast<std::size_t>(dim) * dim * sizeof(float);
+  std::vector<float> tmp;
+  const float* mat = nullptr;
+  if (mf_vk_direct_resolve_host(gen, b_va, bytes, &host) == 0 && host != nullptr) {
+    if (mf_vk_direct_is_host_cached(host)) {
+      mat = static_cast<const float*>(host);
+      ent.host_cached_ptr = mat;
+      ent.fp[0] = mat[0];
+      ent.fp[1] = mat[1];
+      ent.fp[2] = mat[dim];
+      ent.fp[3] = mat[last_idx];
+    } else {
+      tmp.resize(static_cast<std::size_t>(dim) * dim);
+      if (mf_vk_direct_copy_d2h(tmp.data(), host, bytes)) {
+        mat = tmp.data();
+      }
+    }
+  }
+  if (mat != nullptr) {
+    const float sc0 = std::fabs(mat[0]);
+    if (std::isfinite(sc0) && sc0 > 1e-6f) {
+      const float sr0 = (mat[0] < 0.0f) ? -1.0f : 1.0f;
+      bool signed_ok = true;
+      bool pure_ok = (sr0 > 0.0f);
+      float sr[128];
+      float sc[128];
+      for (std::uint32_t i = 0U; i < dim; ++i) {
+        sr[i] = (mat[static_cast<std::size_t>(i) * dim] < 0.0f) ? -1.0f : 1.0f;
+        sc[i] = ((mat[i] * sr0) < 0.0f) ? -1.0f : 1.0f;
+        if (sr[i] < 0.0f) {
+          ent.sr_mask[i >> 5U] |= (1U << (i & 31U));
+          pure_ok = false;
+        }
+        if (sc[i] < 0.0f) {
+          ent.sc_mask[i >> 5U] |= (1U << (i & 31U));
+          pure_ok = false;
+        }
+      }
+      const float tol = sc0 * 1e-5f;
+      for (std::uint32_t r = 0U; r < dim && signed_ok; ++r) {
+        const float* row = mat + static_cast<std::size_t>(r) * dim;
+        for (std::uint32_t c = 0U; c < dim; ++c) {
+          const float h = (__builtin_popcount(r & c) & 1) ? -1.0f : 1.0f;
+          const float want = sc0 * sr[r] * sc[c] * h;
+          if (std::fabs(row[c] - want) > tol) {
+            signed_ok = false;
+            break;
+          }
+        }
+      }
+      if (signed_ok) {
+        ent.kind = pure_ok ? 1U : 2U;
+        ent.scale = sc0;
+      }
+    }
+  }
+  HadamardDetectEntry& slot = g_had_cache[g_had_cache_next & 7U];
+  g_had_cache_next = (g_had_cache_next + 1U) & 7U;
+  slot = ent;
+  return (slot.kind != 0U) ? &slot : nullptr;
+}
+
+void resolve_attn_hadamard(std::uint64_t had_addr, std::uint32_t had_flags,
+                           std::uint64_t* out_had_field, std::uint32_t* out_had_flags,
+                           std::uint64_t* out_coopmat_sinks) noexcept {
+  *out_had_field = had_addr;
+  *out_had_flags = had_flags;
+  *out_coopmat_sinks = (had_addr != 0U && had_flags == 4096U) ? had_addr : 0U;
+  if (had_addr == 0U || (had_flags != 4096U && had_flags != 8192U)) {
+    return;
+  }
+  const std::uint32_t dim = (had_flags == 4096U) ? 64U : 128U;
+  const HadamardDetectEntry* had = detect_sylvester_hadamard(had_addr, dim);
+  if (had != nullptr && had->kind == 1U) {
+    std::uint32_t scale_bits = 0U;
+    std::memcpy(&scale_bits, &had->scale, sizeof(scale_bits));
+    *out_had_field = static_cast<std::uint64_t>(scale_bits);
+    *out_had_flags = (dim == 64U) ? 16384U : 32768U;
+    if (dim == 64U) {
+      *out_coopmat_sinks = (static_cast<std::uint64_t>(scale_bits) << 32ULL) | 1ULL;
+    }
+  }
+}
+
 bool dispatch_rope_gemm_f32_small(const mf_compute_rope_gemm_f32_request* req) noexcept {
   if (!req || !req->dst || !req->b || !req->n || (req->n & 31U) != 0U) return false;
   const mf_compute_rope_request* r = &req->rope;
@@ -1912,6 +2052,40 @@ bool dispatch_rope_gemm_f32_small(const mf_compute_rope_gemm_f32_request* req) n
   }
   const bool no_barrier = reused && ((req->flags & 1U) != 0U);
   const bool allow_wmma = (req->flags & 32U) != 0U;
+  const HadamardDetectEntry* had =
+      (req->n == 128U && r->head_dim == 128U) ? detect_sylvester_hadamard(req->b, 128U) : nullptr;
+  const bool out_f16_fwht = (req->flags & 64U) != 0U;
+  const bool dst_ok_fwht =
+      dense_f32 ? ((req->dst & (out_f16_fwht ? 7ULL : 15ULL)) == 0ULL)
+                : ((dst_q8 || dst_q4) || ((req->dst & 7ULL) == 0ULL && (req->kv_dst_stride & 7ULL) == 0ULL));
+  if (had != nullptr && had->kind == 1U && dst_ok_fwht) {
+    if (out_f16_fwht && (!dense_f32 || in_place)) {
+      return false;
+    }
+    std::uint32_t scale_bits = 0U;
+    std::memcpy(&scale_bits, &had->scale, sizeof(scale_bits));
+    PcRopeGemmF32Small pc{req->dst,
+                          r->src,
+                          static_cast<std::uint64_t>(scale_bits),
+                          g_rope_tls.table_va,
+                          req->kv_indices,
+                          req->kv_dst_stride,
+                          r->rows,
+                          req->n,
+                          r->head_dim,
+                          r->n_head,
+                          r->n_dims,
+                          req->kv_columns,
+                          req->kv_dst_rows,
+                          req->flags & ~1U};
+    const ShaderId fsh = dense_f32 ? SH_ROPE_FWHT128 : SH_ROPE_FWHT128_KV;
+    const bool ok = submit_shader(fsh, &pc, sizeof(pc), 1U, div_ceil(r->rows, 4U), 1U,
+                                  no_barrier, true);
+    if (!ok) {
+      g_rope_tls.saved_version = 0U;
+    }
+    return ok;
+  }
   const bool out_f16 = (req->flags & 64U) != 0U;
   const bool src_f16 = (req->flags & 128U) != 0U;
   const bool use_wmma_dense = allow_wmma && dense_f32 && state().coopmat_fp16 &&
@@ -2634,18 +2808,23 @@ bool try_dispatch_gpu_sparse_attention(const mf_compute_attention_request* req,
       return false;
     }
 
-    // Stage 4: Standard Split-KV combine (supports F32/F16 out + sinks + optional fused O_had).
+    // Stage 4: Standard Split-KV combine (supports F32/F16 out + sinks + optional fused O_had/FWHT).
+    std::uint64_t comb_had_field = had_addr;
+    std::uint32_t comb_had_flags = had_flags;
+    std::uint64_t coopmat_sinks_unused = 0U;
+    resolve_attn_hadamard(had_addr, had_flags, &comb_had_field, &comb_had_flags,
+                          &coopmat_sinks_unused);
     PcFlashAttnCombine cpc{};
     cpc.out_addr = req->out;
     cpc.scratch_addr = g_attn_split_scratch_tls.va;
     cpc.sinks_addr = sinks_va;
-    cpc.had_addr = had_addr;
+    cpc.had_addr = comb_had_field;
     cpc.n_head = req->n_head;
     cpc.n_q = req->n_q;
     cpc.num_splits = num_splits;
     cpc.out_st_h = req->out_st_h;
     cpc.out_st_t = req->out_st_t;
-    cpc.flags = eff_mask_pass | had_flags;
+    cpc.flags = eff_mask_pass | comb_had_flags;
     if (!submit_shader(SH_FLASH_ATTN_GQA128_COMBINE, &cpc, sizeof(cpc), req->n_head, req->n_q, 1U,
                        false, true)) {
       return false;
@@ -2784,7 +2963,12 @@ bool dispatch_attention(const mf_compute_attention_request* req,
           (pack_heads > 1U) ? (req->n_head_kv * div_ceil(group, pack_heads)) : req->n_head;
       PcFlashAttnGqa128 dpc = pc;
       if (had_addr != 0U) {
-        dpc.sinks_addr = had_addr;
+        std::uint64_t comb_had_unused = 0U;
+        std::uint32_t comb_flags_unused = 0U;
+        std::uint64_t coopmat_had_sinks = had_addr;
+        resolve_attn_hadamard(had_addr, had_flags, &comb_had_unused, &comb_flags_unused,
+                              &coopmat_had_sinks);
+        dpc.sinks_addr = coopmat_had_sinks;
         dpc.mask_pass = eff_mask_pass | pack_bit | 16384U;
       } else {
         dpc.mask_pass = eff_mask_pass | pack_bit;
@@ -2824,17 +3008,22 @@ bool dispatch_attention(const mf_compute_attention_request* req,
                              false)) {
             return false;
           }
+          std::uint64_t comb_had_field = had_addr;
+          std::uint32_t comb_had_flags = had_flags;
+          std::uint64_t coopmat_sinks_unused = 0U;
+          resolve_attn_hadamard(had_addr, had_flags, &comb_had_field, &comb_had_flags,
+                                &coopmat_sinks_unused);
           PcFlashAttnCombine cpc{};
           cpc.out_addr = req->out;
           cpc.scratch_addr = g_attn_split_scratch_tls.va;
           cpc.sinks_addr = sinks_va;
-          cpc.had_addr = had_addr;
+          cpc.had_addr = comb_had_field;
           cpc.n_head = req->n_head;
           cpc.n_q = req->n_q;
           cpc.num_splits = split_plan.num_splits;
           cpc.out_st_h = req->out_st_h;
           cpc.out_st_t = req->out_st_t;
-          cpc.flags = eff_mask_pass | had_flags;
+          cpc.flags = eff_mask_pass | comb_had_flags;
           return submit_shader(SH_FLASH_ATTN_GQA128_COMBINE, &cpc, sizeof(cpc), req->n_head,
                                req->n_q, 1U, false, true);
         }
@@ -3171,9 +3360,14 @@ bool try_dispatch_gpu_sparse_attention_batch(
         e[6] = step_params_va[st];
         e[7] = g_gpu_sparse.sel_va + static_cast<std::uint64_t>(st) * g_gpu_sparse.sel_stride;
       }
+      std::uint64_t comb_had_unused = 0U;
+      std::uint32_t comb_flags_unused = 0U;
+      std::uint64_t coopmat_had_sinks = 0U;
+      resolve_attn_hadamard(had_addr, had_flags, &comb_had_unused, &comb_flags_unused,
+                            &coopmat_had_sinks);
       PcFlashAttnGqa128 spc{};
       spc.out_addr = d_va;
-      spc.sinks_addr = (had_addr != 0U && had_flags == 4096U) ? had_addr : 0U;
+      spc.sinks_addr = coopmat_had_sinks;
       spc.n_kv = req->n_kv;
       spc.n_head = req->n_head;
       spc.n_head_kv = req->n_head_kv;
@@ -3318,6 +3512,11 @@ bool try_dispatch_gpu_sparse_attention_batch(
 
     // Stage 4: single-dispatch multi-stream Split-KV combine (skipped when direct_sparse_out is active!).
     if (!direct_sparse_out) {
+      std::uint64_t comb_had_field = had_addr;
+      std::uint32_t comb_had_flags = had_flags;
+      std::uint64_t coopmat_sinks_unused = 0U;
+      resolve_attn_hadamard(had_addr, had_flags, &comb_had_field, &comb_had_flags,
+                            &coopmat_sinks_unused);
       std::uint64_t* c_cpu = nullptr;
       std::uint64_t c_va = 0U;
       if (use_batched_desc && alloc_gpu_sparse_desc_slot(&c_cpu, &c_va)) {
@@ -3331,13 +3530,13 @@ bool try_dispatch_gpu_sparse_attention_batch(
         cpc.out_addr = c_va;
         cpc.scratch_addr = 0U;
         cpc.sinks_addr = breq->sinks;
-        cpc.had_addr = had_addr;
+        cpc.had_addr = comb_had_field;
         cpc.n_head = req->n_head;
         cpc.n_q = req->n_q;
         cpc.num_splits = num_splits;
         cpc.out_st_h = req->out_st_h;
         cpc.out_st_t = req->out_st_t;
-        cpc.flags = eff_mask_pass | 2048U | had_flags;
+        cpc.flags = eff_mask_pass | 2048U | comb_had_flags;
         if (!submit_shader(SH_FLASH_ATTN_GQA128_COMBINE, &cpc, sizeof(cpc), req->n_head, req->n_q,
                            n_streams, false, true)) {
           return false;
@@ -3349,13 +3548,13 @@ bool try_dispatch_gpu_sparse_attention_batch(
           cpc.scratch_addr =
               g_attn_split_scratch_tls.va + static_cast<std::uint64_t>(st) * split_stride;
           cpc.sinks_addr = breq->sinks;
-          cpc.had_addr = had_addr;
+          cpc.had_addr = comb_had_field;
           cpc.n_head = req->n_head;
           cpc.n_q = req->n_q;
           cpc.num_splits = num_splits;
           cpc.out_st_h = req->out_st_h;
           cpc.out_st_t = req->out_st_t;
-          cpc.flags = eff_mask_pass | had_flags;
+          cpc.flags = eff_mask_pass | comb_had_flags;
           if (!submit_shader(SH_FLASH_ATTN_GQA128_COMBINE, &cpc, sizeof(cpc), req->n_head, req->n_q,
                              1U, st > 0U, st + 1U == n_streams)) {
             return false;
@@ -3601,9 +3800,14 @@ bool dispatch_attention_batch(const mf_compute_attention_batch_request* breq,
           e[6] = step_params_va[st];
           e[7] = breq->sinks;
         }
+        std::uint64_t comb_had_unused = 0U;
+        std::uint32_t comb_flags_unused = 0U;
+        std::uint64_t coopmat_had_sinks = 0U;
+        resolve_attn_hadamard(had_addr, had_flags, &comb_had_unused, &comb_flags_unused,
+                              &coopmat_had_sinks);
         PcFlashAttnGqa128 dpc{};
         dpc.out_addr = d_va;
-        dpc.sinks_addr = (had_addr != 0U && had_flags == 4096U) ? had_addr : 0U;
+        dpc.sinks_addr = coopmat_had_sinks;
         dpc.n_kv = req->n_kv;
         dpc.n_head = req->n_head;
         dpc.n_head_kv = req->n_head_kv;
@@ -3707,18 +3911,23 @@ bool dispatch_attention_batch(const mf_compute_attention_batch_request* breq,
             return false;
           }
         }
+        std::uint64_t comb_had_field = had_addr;
+        std::uint32_t comb_had_flags = had_flags;
+        std::uint64_t coopmat_sinks_unused = 0U;
+        resolve_attn_hadamard(had_addr, had_flags, &comb_had_field, &comb_had_flags,
+                              &coopmat_sinks_unused);
         for (std::uint32_t st = 0U; st < n_streams; ++st) {
           PcFlashAttnCombine cpc{};
           cpc.out_addr = req->out + static_cast<std::uint64_t>(st) * breq->out_stride_s;
           cpc.scratch_addr = g_attn_split_scratch_tls.va + static_cast<std::uint64_t>(st) * split_stride;
           cpc.sinks_addr = breq->sinks;
-          cpc.had_addr = had_addr;
+          cpc.had_addr = comb_had_field;
           cpc.n_head = req->n_head;
           cpc.n_q = req->n_q;
           cpc.num_splits = split_plan.num_splits;
           cpc.out_st_h = req->out_st_h;
           cpc.out_st_t = req->out_st_t;
-          cpc.flags = eff_mask_pass | had_flags;
+          cpc.flags = eff_mask_pass | comb_had_flags;
           if (!submit_shader(SH_FLASH_ATTN_GQA128_COMBINE, &cpc, sizeof(cpc), req->n_head,
                              req->n_q, 1U, st > 0U, st + 1U == n_streams)) {
             return false;
@@ -4556,8 +4765,30 @@ bool dispatch_dense_f32_matmul(const mf_compute_dense_f32_matmul_request* r) noe
   const bool no_barrier = (r->pad & 1U) != 0U;
   const bool out_f16 = (r->pad & 2U) != 0U;
   const bool allow_wmma = (r->pad & 8U) != 0U;
+  const HadamardDetectEntry* had =
+      ((r->n == 64U && r->k == 64U) || (r->n == 128U && r->k == 128U))
+          ? detect_sylvester_hadamard(r->b, r->n)
+          : nullptr;
   const bool ab_aligned16 = (((r->a | r->b) & 15ULL) == 0ULL);
   const bool c_aligned_tiled = out_f16 ? ((r->c & 7ULL) == 0ULL) : ((r->c & 15ULL) == 0ULL);
+  if (had != nullptr && had->kind == 1U && ab_aligned16 && c_aligned_tiled) {
+    std::uint32_t scale_bits = 0U;
+    std::memcpy(&scale_bits, &had->scale, sizeof(scale_bits));
+    PcGemmF32SmallKv pc{r->c,
+                        r->a,
+                        static_cast<std::uint64_t>(scale_bits),
+                        0ULL,
+                        0ULL,
+                        r->m,
+                        r->n,
+                        r->k,
+                        0U,
+                        0U,
+                        out_f16 ? 2U : 0U};
+    const ShaderId fsh = (r->n == 64U) ? SH_FWHT64 : SH_FWHT128;
+    const std::uint32_t rows_per_wg = (r->n == 64U) ? 8U : 4U;
+    return submit_shader(fsh, &pc, sizeof(pc), 1U, div_ceil(r->m, rows_per_wg), 1U, no_barrier, true);
+  }
   if (out_f16 && allow_wmma && state().coopmat_fp16 && ab_aligned16 && c_aligned_tiled &&
       r->m >= 64U && ((r->n == 64U && r->k == 64U) || (r->n == 128U && r->k == 128U))) {
     PcGemmF32SmallKv pc{r->c, r->a, r->b, 0ULL, 0ULL, r->m, r->n, r->k, 0U, 0U, 2U};
@@ -4597,6 +4828,30 @@ bool dispatch_dense_f32_matmul_kv(const mf_compute_dense_f32_matmul_kv_request* 
     return false;
   }
   const bool allow_wmma = (r->flags & 32U) != 0U;
+  const HadamardDetectEntry* had =
+      ((r->n == 64U && r->k == 64U) || (r->n == 128U && r->k == 128U))
+          ? detect_sylvester_hadamard(r->b, r->n)
+          : nullptr;
+  const bool dst_ok_fwht_kv =
+      (dst_q8 || dst_q4) || ((r->dst_kv & 7ULL) == 0ULL && (r->dst_stride & 7ULL) == 0ULL);
+  if (had != nullptr && had->kind == 1U && dst_ok_fwht_kv) {
+    std::uint32_t scale_bits = 0U;
+    std::memcpy(&scale_bits, &had->scale, sizeof(scale_bits));
+    PcGemmF32SmallKv pc{r->dst_kv,
+                        r->a,
+                        static_cast<std::uint64_t>(scale_bits),
+                        r->indices,
+                        r->dst_stride,
+                        r->m,
+                        r->n,
+                        r->k,
+                        r->columns,
+                        r->dst_rows,
+                        r->flags & ~1U};
+    const ShaderId fsh = (r->n == 64U) ? SH_FWHT64_KV : SH_FWHT128_KV;
+    const std::uint32_t rows_per_wg = (r->n == 64U) ? 8U : 4U;
+    return submit_shader(fsh, &pc, sizeof(pc), 1U, div_ceil(r->m, rows_per_wg), 1U, no_barrier, true);
+  }
   const bool src_f16 = (r->flags & 64U) != 0U;
   const bool use_wmma = allow_wmma && state().coopmat_fp16 && r->m >= 256U &&
                         ((r->n == 64U && r->k == 64U) || (r->n == 128U && r->k == 128U));

@@ -5,6 +5,7 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_control_flow_attributes : require
 
 // Split-KV FlashDecoding GQA-128 Stage 2 Combine:
 //   Grid: (n_head, n_q, 1), local_size_x = 32 (1 Wave32 subgroup per (head, token)).
@@ -38,7 +39,7 @@ layout(push_constant, std430) uniform Push {
   uint num_splits;
   uint out_st_h;
   uint out_st_t;
-  uint flags; // bit1: out_f16, bit5: has_sinks, bit11: batched_streams, bit12: had_64, bit13: had_128
+  uint flags; // bit1: out_f16, bit5: has_sinks, bit11: batched_streams, bit12: had_64, bit13: had_128, bit14: fwht_64, bit15: fwht_128
 } pc;
 
 const float kLog2E = 1.4426950408889634;
@@ -127,7 +128,27 @@ void main() {
   }
 
   vec4 out_v = o_final * inv_l;
-  if ((pc.flags & 4096u) != 0u && pc.had_addr != 0ul) {
+  if ((pc.flags & 16384u) != 0u) {
+    // Zero-DRAM Wave32 in-register exact 64-pt Sylvester FWHT (2 independent 64-dim halves).
+    const float sc = uintBitsToFloat(uint(pc.had_addr & 0xFFFFFFFFul));
+    const vec4 t = vec4(out_v.x + out_v.y, out_v.x - out_v.y, out_v.z + out_v.w, out_v.z - out_v.w);
+    vec4 a = vec4(t.x + t.z, t.y + t.w, t.x - t.z, t.y - t.w);
+    [[unroll]] for (uint s = 1u; s <= 8u; s <<= 1u) {
+      const float sgn = ((lane & s) != 0u) ? -1.0 : 1.0;
+      a = fma(vec4(sgn), a, subgroupShuffleXor(a, s));
+    }
+    out_v = a * sc;
+  } else if ((pc.flags & 32768u) != 0u) {
+    // Zero-DRAM Wave32 in-register exact 128-pt Sylvester FWHT.
+    const float sc = uintBitsToFloat(uint(pc.had_addr & 0xFFFFFFFFul));
+    const vec4 t = vec4(out_v.x + out_v.y, out_v.x - out_v.y, out_v.z + out_v.w, out_v.z - out_v.w);
+    vec4 a = vec4(t.x + t.z, t.y + t.w, t.x - t.z, t.y - t.w);
+    [[unroll]] for (uint s = 1u; s <= 16u; s <<= 1u) {
+      const float sgn = ((lane & s) != 0u) ? -1.0 : 1.0;
+      a = fma(vec4(sgn), a, subgroupShuffleXor(a, s));
+    }
+    out_v = a * sc;
+  } else if ((pc.flags & 4096u) != 0u && pc.had_addr != 0ul) {
     // Coalesced 64x64 Walsh-Hadamard output rotation in Wave32 registers (0 LDS, 0 barriers):
     // SGPR h_base + loop-invariant 32-bit byte offset -> native s_clause 0x3 global_load_b128!
     const uint half_l = lane & 15u;

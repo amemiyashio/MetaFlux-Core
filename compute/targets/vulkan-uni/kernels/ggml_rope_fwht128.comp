@@ -1,0 +1,182 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Zero-LDS, Zero-Barrier Coalesced Wave32 Fused NeoX RoPE + Exact 128-pt Sylvester FWHT:
+//   1 Wave32 (32 lanes) = 1 full 128-dim head, 4 CONTIGUOUS elements/lane (4*lane + 0..3):
+//     - Single global_load_b64 (F16) or global_load_b128 (F32) input per lane (256B/512B burst!)
+//     - Single XOR-16 shuffle pairs (i, i+64) for branch-free FP32 NeoX RoPE
+//     - Stages 0 & 1 local in vec4, stages 2..6 via 5 Wave32 XOR shuffles (0 H_128 DRAM reads!)
+//     - SPEC_KV == 0: Single global_store_b64 (F16) or global_store_b128 (F32) per lane
+//     - SPEC_KV == 1: All 4 Q8_0/Q4_0 blocks quantized & scattered IN PARALLEL across 32 lanes!
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint SPEC_KV = 0u;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4In {
+  vec4 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Uvec2In {
+  uvec2 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Vec4Out {
+  vec4 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer Uvec2Out {
+  uvec2 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer F16Out {
+  float16_t data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer U16Vec2Out {
+  u16vec2 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I32In {
+  int data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer I64In {
+  int64_t data[];
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t dst_addr;
+  uint64_t a_addr;
+  uint64_t b_addr; // low 32 bits carry floatBitsToUint(had_scale)
+  uint64_t table_addr;
+  uint64_t indices_addr;
+  uint64_t dst_stride;
+  uint M;
+  uint N;
+  uint K;
+  uint n_head;
+  uint n_dims;
+  uint kv_columns;
+  uint kv_dst_rows;
+  uint flags;
+} pc;
+
+void emit_kv_4blocks_parallel(uint64_t drow_addr, uint col_sub, vec4 a, uint lane,
+                              bool dst_q8, bool dst_q4) {
+  const uint in_blk = lane & 7u;
+  const uint blk = (col_sub >> 5u) + (lane >> 3u);
+  if (dst_q8) {
+    const vec4 av = abs(a);
+    float am = max(max(av.x, av.y), max(av.z, av.w));
+    am = max(am, subgroupShuffleXor(am, 1u));
+    am = max(am, subgroupShuffleXor(am, 2u));
+    am = max(am, subgroupShuffleXor(am, 4u));
+    const float d = am / 127.0;
+    const float id = (d != 0.0) ? (1.0 / d) : 0.0;
+    const ivec4 qi = clamp(ivec4(roundEven(a * id)), ivec4(-127), ivec4(127));
+    const uint16_t w0 = uint16_t((uint(qi.x) & 0xFFu) | ((uint(qi.y) & 0xFFu) << 8u));
+    const uint16_t w1 = uint16_t((uint(qi.z) & 0xFFu) | ((uint(qi.w) & 0xFFu) << 8u));
+    const uint64_t b_addr = drow_addr + uint64_t(blk) * 34ul;
+    if (in_blk == 0u) {
+      F16Out(b_addr).data[0] = float16_t(d);
+    }
+    U16Vec2Out(b_addr + 2ul + uint64_t(in_blk) * 4ul).data[0] = u16vec2(w0, w1);
+  } else if (dst_q4) {
+    float best_v = a.x;
+    float best_a = abs(a.x);
+    if (abs(a.y) > best_a || (abs(a.y) == best_a && a.y > best_v)) { best_a = abs(a.y); best_v = a.y; }
+    if (abs(a.z) > best_a || (abs(a.z) == best_a && a.z > best_v)) { best_a = abs(a.z); best_v = a.z; }
+    if (abs(a.w) > best_a || (abs(a.w) == best_a && a.w > best_v)) { best_a = abs(a.w); best_v = a.w; }
+    [[unroll]] for (uint s = 1u; s <= 4u; s <<= 1u) {
+      const float pa = subgroupShuffleXor(best_a, s);
+      const float pv = subgroupShuffleXor(best_v, s);
+      if (pa > best_a || (pa == best_a && pv > best_v)) {
+        best_a = pa;
+        best_v = pv;
+      }
+    }
+    const float d = best_v * (-0.125);
+    const float id = (d != 0.0) ? (1.0 / d) : 0.0;
+    const uvec4 xi = uvec4(clamp(ivec4(a * id + vec4(8.5)), ivec4(0), ivec4(15)));
+    const uvec4 hi = subgroupShuffleXor(xi, 4u);
+    const uvec4 pb = xi | (hi << 4u);
+    const uint64_t b_addr = drow_addr + uint64_t(blk) * 18ul;
+    if (in_blk == 0u) {
+      F16Out(b_addr).data[0] = float16_t(d);
+    }
+    if (in_blk < 4u) {
+      const uint16_t w0 = uint16_t(pb.x | (pb.y << 8u));
+      const uint16_t w1 = uint16_t(pb.z | (pb.w << 8u));
+      U16Vec2Out(b_addr + 2ul + uint64_t(in_blk) * 4ul).data[0] = u16vec2(w0, w1);
+    }
+  } else {
+    Uvec2Out(drow_addr + uint64_t(col_sub) * 2ul).data[lane] =
+        uvec2(packHalf2x16(a.xy), packHalf2x16(a.zw));
+  }
+}
+
+void main() {
+  const uint gr = gl_WorkGroupID.y * 4u + gl_SubgroupID;
+  if (gr >= pc.M) {
+    return;
+  }
+  const uint lane = gl_SubgroupInvocationID;
+  const uint tok = gr / pc.n_head;
+
+  const uint64_t tbl_row = pc.table_addr + uint64_t(tok) * 512ul;
+  const uint h = lane & 15u;
+  const vec4 cs01 = Vec4In(tbl_row).data[h * 2u + 0u];
+  const vec4 cs23 = Vec4In(tbl_row).data[h * 2u + 1u];
+  const vec4 cv = vec4(cs01.x, cs01.z, cs23.x, cs23.z);
+  const vec4 sv = vec4(cs01.y, cs01.w, cs23.y, cs23.w);
+
+  const bool src_is_f16 = (pc.flags & 128u) != 0u;
+  vec4 x;
+  if (src_is_f16) {
+    const uvec2 raw = Uvec2In(pc.a_addr + uint64_t(gr) * 256ul).data[lane];
+    x = vec4(unpackHalf2x16(raw.x), unpackHalf2x16(raw.y));
+  } else {
+    x = Vec4In(pc.a_addr + uint64_t(gr) * 512ul).data[lane];
+  }
+
+  // Exact NeoX RoPE in FP32: lanes 0..15 pair with lanes 16..31 via XOR-16.
+  const vec4 peer = subgroupShuffleXor(x, 16u);
+  const float sgn_r = (lane >= 16u) ? 1.0 : -1.0;
+  const vec4 r = fma(peer * sv, vec4(sgn_r), x * cv);
+
+  // Exact 128-point Sylvester FWHT on contiguous vec4 (stages 0 & 1 local, 2..6 via XOR 1..16).
+  const vec4 t = vec4(r.x + r.y, r.x - r.y, r.z + r.w, r.z - r.w);
+  vec4 a = vec4(t.x + t.z, t.y + t.w, t.x - t.z, t.y - t.w);
+
+  [[unroll]] for (uint s = 1u; s <= 16u; s <<= 1u) {
+    const float sgn = ((lane & s) != 0u) ? -1.0 : 1.0;
+    a = fma(vec4(sgn), a, subgroupShuffleXor(a, s));
+  }
+
+  const float sc = uintBitsToFloat(uint(pc.b_addr & 0xFFFFFFFFul));
+  a *= sc;
+
+  if (SPEC_KV == 0u) {
+    if ((pc.flags & 64u) != 0u) {
+      Uvec2Out(pc.dst_addr + uint64_t(gr) * 256ul).data[lane] =
+          uvec2(packHalf2x16(a.xy), packHalf2x16(a.zw));
+    } else {
+      Vec4Out(pc.dst_addr + uint64_t(gr) * 512ul).data[lane] = a;
+    }
+  } else {
+    const bool dst_q8 = (pc.flags & 2u) != 0u;
+    const bool dst_q4 = (pc.flags & 4u) != 0u;
+    const bool idx_i32 = (pc.flags & 16u) != 0u;
+    const uint sub_per_tok = pc.kv_columns >> 7u;
+    const uint kv_tok = gr / sub_per_tok;
+    const uint sub = gr - kv_tok * sub_per_tok;
+    const int64_t target = idx_i32 ? int64_t(I32In(pc.indices_addr).data[kv_tok])
+                                   : I64In(pc.indices_addr).data[kv_tok];
+    if (target >= 0l && uint64_t(target) < uint64_t(pc.kv_dst_rows)) {
+      const uint64_t drow_addr = pc.dst_addr + uint64_t(target) * pc.dst_stride;
+      emit_kv_4blocks_parallel(drow_addr, sub * 128u, a, lane, dst_q8, dst_q4);
+    }
+  }
+}

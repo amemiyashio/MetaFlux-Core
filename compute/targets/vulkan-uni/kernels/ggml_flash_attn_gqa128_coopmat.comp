@@ -36,6 +36,12 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Uve
 layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out {
   float data[];
 };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer U32Out {
+  uint data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer Vec2Out {
+  vec2 data[];
+};
 layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Vec4Out {
   vec4 data[];
 };
@@ -238,6 +244,53 @@ void store_output_one(
         Of4.data[base4 + c4] = vec4(uintBitsToFloat(v0.x), uintBitsToFloat(v0.y),
                                     uintBitsToFloat(v1.x), uintBitsToFloat(v1.y)) * inv_l;
       }
+    }
+  }
+  subgroupBarrier();
+}
+
+void store_output_fwht64(
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> m0,
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> m1,
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> m2,
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> m3,
+    uint64_t out_addr, uint q_head, uint q_row_base, uint sg_id, uint lane,
+    uint d_col_off, bool out_f16, float fwht_sc) {
+  // Reuse dead smemQ[64 * 33 uvec2] as per-subgroup 16x64 FP32 staging (stride 33 uvec2 = 66 f32,
+  // bank-conflict-free!). Zero H_64 DRAM reads, zero F16 roundtrip, zero WMMAs — pure FP32 FWHT_64!
+  const uint sg_base = sg_id * (16u * KV_STRIDE);
+  coopMatStore(m0, smemQ, sg_base + 0u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+  coopMatStore(m1, smemQ, sg_base + 8u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+  coopMatStore(m2, smemQ, sg_base + 16u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+  coopMatStore(m3, smemQ, sg_base + 24u, KV_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+  subgroupBarrier();
+  for (uint r = 0u; r < 16u; ++r) {
+    const uint my_q = q_row_base + r;
+    if (my_q >= pc.n_q) {
+      break;
+    }
+    const float sc = smemRowScale[sg_id * 16u + r] * fwht_sc;
+    const uvec2 raw = smemQ[sg_base + r * KV_STRIDE + lane];
+    float a = uintBitsToFloat(raw.x) * sc;
+    float b = uintBitsToFloat(raw.y) * sc;
+    const float t = a + b;
+    b = a - b;
+    a = t;
+    [[unroll]] for (uint s = 1u; s <= 16u; s <<= 1u) {
+      const float sgn = ((lane & s) != 0u) ? -1.0 : 1.0;
+      a = fma(sgn, a, subgroupShuffleXor(a, s));
+      b = fma(sgn, b, subgroupShuffleXor(b, s));
+    }
+    if (out_f16) {
+      const uint64_t o_row =
+          out_addr + (uint64_t(my_q) * uint64_t(pc.out_st_t) +
+                      uint64_t(q_head) * uint64_t(pc.out_st_h) + uint64_t(d_col_off)) * 2ul;
+      U32Out(o_row).data[lane] = packHalf2x16(vec2(a, b));
+    } else {
+      const uint64_t o_row =
+          out_addr + (uint64_t(my_q) * uint64_t(pc.out_st_t) +
+                      uint64_t(q_head) * uint64_t(pc.out_st_h) + uint64_t(d_col_off)) * 4ul;
+      Vec2Out(o_row).data[lane] = vec2(a, b);
     }
   }
   subgroupBarrier();
@@ -890,7 +943,18 @@ void main() {
     }
   }
 
-  const bool do_had_64 = has_had_64 && (had_addr != 0ul);
+  const bool do_fwht_64 = has_had_64 && ((had_addr & 1ul) != 0ul);
+  const bool do_had_64 = has_had_64 && (had_addr != 0ul) && !do_fwht_64;
+  if (do_fwht_64) {
+    // 1 barrier to complete all subgroups' smemQ reads before reusing smemQ for pure-FP32 FWHT_64.
+    barrier();
+    if (head_valid && q_row_base < pc.n_q) {
+      const float fwht_sc = uintBitsToFloat(uint(had_addr >> 32ul));
+      store_output_fwht64(o0, o1, o2, o3, out_addr, q_head, q_row_base, sg_id, lane, 0u, out_f16, fwht_sc);
+      store_output_fwht64(o4, o5, o6, o7, out_addr, q_head, q_row_base, sg_id, lane, 64u, out_f16, fwht_sc);
+    }
+    return;
+  }
   if (do_had_64) {
     // Cooperative 64x64 Hadamard epilogue reusing dead smemQ[0..64*17-1] (0 extra LDS, 0 extra accs!).
     // All 128 threads participate in both barriers to stay 100% uniform.
