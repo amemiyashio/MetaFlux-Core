@@ -284,16 +284,17 @@ void main() {
   float16_t cached_sup_h = float16_t(0.0hf);
 
   uint64_t a_f16_base = pc.a_addr + uint64_t(tile_row) * uint64_t(pc.K) * 2ul + uint64_t(t_begin) * 64ul;
-  uint64_t a_f16_base_hi = a_f16_base + uint64_t(64u * pc.K) * 2ul;
-  const uint a_f16_off_b = (a_r * k_u4 + a_c) << 4u;
+  const uint a_f16_off_b = ((a_valid ? a_r : 0u) * k_u4 + a_c) << 4u;
+  const uint a_f16_off_hi_b = ((a_valid_hi ? (a_r + 64u) : 0u) * k_u4 + a_c) << 4u;
 
   uint64_t sc_base = pc.scales_addr + (uint64_t(t_begin) * uint64_t(pc.N) + uint64_t(tile_col)) * 4ul;
   uint64_t off_base = pc.offsets_addr + (uint64_t(t_begin) * uint64_t(pc.N) + uint64_t(tile_col)) * 4ul;
   uint64_t q2_base = pc.q_addr + (uint64_t(t_begin) * 4ul * uint64_t(pc.N) + uint64_t(tile_col)) * 4ul;
   const uint64_t sc_step_b = uint64_t(pc.N) * 4ul;
   const uint64_t q2_step_b = uint64_t(pc.N) * 16ul;
-  const uint sc_off_b = b_pair_local << 3u;
-  const uint q2_off_b = (b_kword * n2 + b_pair_local) << 3u;
+  const uint b_pair_safe = b_valid ? b_pair_local : 0u;
+  const uint sc_off_b = b_pair_safe << 3u;
+  const uint q2_off_b = (b_kword * n2 + b_pair_safe) << 3u;
 
   uint64_t sub_base = pc.scales_addr + uint64_t(t_begin * 2u) * uint64_t(pc.N) + uint64_t(tile_col);
   uint64_t i6_q0_base = pc.q_addr + (uint64_t(t_begin * 6u) * uint64_t(pc.N) + uint64_t(tile_col)) * 4ul;
@@ -301,38 +302,33 @@ void main() {
   uint64_t i6_q2_base = i6_q0_base + uint64_t(pc.N) * 8ul;
   const uint64_t sub_step_b = uint64_t(pc.N) * 2ul;
   const uint64_t i6_q_step_b = uint64_t(pc.N) * 24ul;
-  const uint sub_off_b = i6_g_half * pc.N + i6_col_local;
-  const uint i6_q_off_b = (i6_g_half * 3u * pc.N + i6_col_local) << 2u;
+  const uint i6_col_safe = i6_valid ? i6_col_local : 0u;
+  const uint sub_off_b = i6_g_half * pc.N + i6_col_safe;
+  const uint i6_q_off_b = (i6_g_half * 3u * pc.N + i6_col_safe) << 2u;
 
   if (SPEC_QUANT_MODE == 1u) {
-    if (b_valid) {
-      if (b_kword == 0u || SPEC_A_F16 != 0u) {
-        psc = Vec2Buf(sc_base + uint64_t(sc_off_b)).data[0];
-        poff = has_off ? Vec2Buf(off_base + uint64_t(sc_off_b)).data[0] : vec2(0.0);
-      }
-      pw = Uvec2Buf(q2_base + uint64_t(q2_off_b)).data[0];
+    if (b_kword == 0u || SPEC_A_F16 != 0u) {
+      psc = Vec2Buf(sc_base + uint64_t(sc_off_b)).data[0];
+      poff = has_off ? Vec2Buf(off_base + uint64_t(sc_off_b)).data[0] : vec2(0.0);
     }
+    pw = Uvec2Buf(q2_base + uint64_t(q2_off_b)).data[0];
   } else {
-    if (i6_valid) {
-      const uint g16 = t_begin * 2u + i6_g_half;
-      const uint sg = g16 >> 4u;
-      cached_sup_h = SupD1.data[sg * pc.N + i6_col];
-      cached_sg = sg;
-      psub_i6 = I8Buf(sub_base + uint64_t(sub_off_b)).data[0];
-      pw_i6_0 = UintBuf(i6_q0_base + uint64_t(i6_q_off_b)).data[0];
-      pw_i6_1 = UintBuf(i6_q1_base + uint64_t(i6_q_off_b)).data[0];
-      pw_i6_hi = UintBuf(i6_q2_base + uint64_t(i6_q_off_b)).data[0];
-    }
+    const uint g16 = t_begin * 2u + i6_g_half;
+    const uint sg = g16 >> 4u;
+    cached_sup_h = SupD1.data[sg * pc.N + (tile_col + i6_col_safe)];
+    cached_sg = sg;
+    psub_i6 = I8Buf(sub_base + uint64_t(sub_off_b)).data[0];
+    pw_i6_0 = UintBuf(i6_q0_base + uint64_t(i6_q_off_b)).data[0];
+    pw_i6_1 = UintBuf(i6_q1_base + uint64_t(i6_q_off_b)).data[0];
+    pw_i6_hi = UintBuf(i6_q2_base + uint64_t(i6_q_off_b)).data[0];
   }
-  if (a_valid) {
-    if (SPEC_A_F16 != 0u) {
-      pa_f16 = Uvec4Buf(a_f16_base + uint64_t(a_f16_off_b)).data[0];
-    } else {
-      load_a8_split_u2(A4, ga_row, t_begin * 8u + a_c * 2u, k_v4, pah0, pah1, pal0, pal1, ps8);
+  if (SPEC_A_F16 != 0u) {
+    if (a_in) pa_f16 = Uvec4Buf(a_f16_base + uint64_t(a_f16_off_b)).data[0];
+    if (SPEC_TILE_M == 128u) {
+      pa_f16_hi = Uvec4Buf(a_f16_base + uint64_t(a_f16_off_hi_b)).data[0];
     }
-  }
-  if (SPEC_TILE_M == 128u && SPEC_A_F16 != 0u && a_valid_hi) {
-    pa_f16_hi = Uvec4Buf(a_f16_base_hi + uint64_t(a_f16_off_b)).data[0];
+  } else if (a_valid) {
+    load_a8_split_u2(A4, ga_row, t_begin * 8u + a_c * 2u, k_v4, pah0, pah1, pal0, pal1, ps8);
   }
   if (SPEC_A_F16 == 0u && SPEC_QUANT_MODE == 1u) {
     ps8 += subgroupShuffleXor(ps8, 1u);
@@ -360,39 +356,40 @@ void main() {
         smemOff[(b_pair_local << 1u) + 0u] = (b_valid && has_off) ? poff.x : 0.0;
         smemOff[(b_pair_local << 1u) + 1u] = (b_valid && has_off) ? poff.y : 0.0;
       }
-      if (b_valid) {
+      if (SPEC_A_F16 != 0u) {
+        const vec2 sc_eff = b_valid ? psc : vec2(0.0);
+        const vec2 off_eff = b_valid ? poff : vec2(0.0);
         uvec2 lo, hi;
-        if (SPEC_A_F16 != 0u) {
-          unpack_u4_scaled_u2(pw.x, psc.x, poff.x, lo, hi);
-          smemB[sb_c0 + 0u] = lo; smemB[sb_c0 + 1u] = hi;
-          unpack_u4_scaled_u2(pw.y, psc.y, poff.y, lo, hi);
-          smemB[sb_c1 + 0u] = lo; smemB[sb_c1 + 1u] = hi;
-        } else {
-          unpack_u4_exact_u2(pw.x, lo, hi); smemB[sb_c0 + 0u] = lo; smemB[sb_c0 + 1u] = hi;
-          unpack_u4_exact_u2(pw.y, lo, hi); smemB[sb_c1 + 0u] = lo; smemB[sb_c1 + 1u] = hi;
-        }
+        unpack_u4_scaled_u2(pw.x, sc_eff.x, off_eff.x, lo, hi);
+        smemB[sb_c0 + 0u] = lo; smemB[sb_c0 + 1u] = hi;
+        unpack_u4_scaled_u2(pw.y, sc_eff.y, off_eff.y, lo, hi);
+        smemB[sb_c1 + 0u] = lo; smemB[sb_c1 + 1u] = hi;
+      } else if (b_valid) {
+        uvec2 lo, hi;
+        unpack_u4_exact_u2(pw.x, lo, hi); smemB[sb_c0 + 0u] = lo; smemB[sb_c0 + 1u] = hi;
+        unpack_u4_exact_u2(pw.y, lo, hi); smemB[sb_c1 + 0u] = lo; smemB[sb_c1 + 1u] = hi;
       } else {
         smemB[sb_c0 + 0u] = uvec2(0u); smemB[sb_c0 + 1u] = uvec2(0u);
         smemB[sb_c1 + 0u] = uvec2(0u); smemB[sb_c1 + 1u] = uvec2(0u);
       }
     } else {
-      if (i6_valid) {
-        const float sc_f = float(psub_i6) * float(cached_sup_h);
+      if (SPEC_A_F16 != 0u) {
+        const float sc_f = i6_valid ? (float(psub_i6) * float(cached_sup_h)) : 0.0;
         uvec2 lo, hi;
-        if (SPEC_A_F16 != 0u) {
-          unpack_i6_8_scaled_u2(pw_i6_0, pw_i6_hi & 0xFFFFu, sc_f, lo, hi);
-          smemB[sb_i6 + 0u] = lo; smemB[sb_i6 + 1u] = hi;
-          unpack_i6_8_scaled_u2(pw_i6_1, pw_i6_hi >> 16u, sc_f, lo, hi);
-          smemB[sb_i6 + 2u] = lo; smemB[sb_i6 + 3u] = hi;
-        } else {
-          smemSc[sc_off_i6b] = sc_f;
-          unpack_i6_8_exact_u2(pw_i6_0, pw_i6_hi & 0xFFFFu, lo, hi);
-          smemB[sb_i6 + 0u] = lo; smemB[sb_i6 + 1u] = hi;
-          unpack_i6_8_exact_u2(pw_i6_1, pw_i6_hi >> 16u, lo, hi);
-          smemB[sb_i6 + 2u] = lo; smemB[sb_i6 + 3u] = hi;
-        }
+        unpack_i6_8_scaled_u2(pw_i6_0, pw_i6_hi & 0xFFFFu, sc_f, lo, hi);
+        smemB[sb_i6 + 0u] = lo; smemB[sb_i6 + 1u] = hi;
+        unpack_i6_8_scaled_u2(pw_i6_1, pw_i6_hi >> 16u, sc_f, lo, hi);
+        smemB[sb_i6 + 2u] = lo; smemB[sb_i6 + 3u] = hi;
+      } else if (i6_valid) {
+        const float sc_f = float(psub_i6) * float(cached_sup_h);
+        smemSc[sc_off_i6b] = sc_f;
+        uvec2 lo, hi;
+        unpack_i6_8_exact_u2(pw_i6_0, pw_i6_hi & 0xFFFFu, lo, hi);
+        smemB[sb_i6 + 0u] = lo; smemB[sb_i6 + 1u] = hi;
+        unpack_i6_8_exact_u2(pw_i6_1, pw_i6_hi >> 16u, lo, hi);
+        smemB[sb_i6 + 2u] = lo; smemB[sb_i6 + 3u] = hi;
       } else {
-        if (SPEC_A_F16 == 0u) smemSc[sc_off_i6b] = 0.0;
+        smemSc[sc_off_i6b] = 0.0;
         smemB[sb_i6 + 0u] = uvec2(0u); smemB[sb_i6 + 1u] = uvec2(0u);
         smemB[sb_i6 + 2u] = uvec2(0u); smemB[sb_i6 + 3u] = uvec2(0u);
       }
@@ -408,38 +405,33 @@ void main() {
         sc_base += sc_step_b;
         off_base += sc_step_b;
         q2_base += q2_step_b;
-        if (b_valid) {
-          if (b_kword == 0u || SPEC_A_F16 != 0u) {
-            psc = Vec2Buf(sc_base + uint64_t(sc_off_b)).data[0];
-            poff = has_off ? Vec2Buf(off_base + uint64_t(sc_off_b)).data[0] : vec2(0.0);
-          }
-          pw = Uvec2Buf(q2_base + uint64_t(q2_off_b)).data[0];
+        if (b_kword == 0u || SPEC_A_F16 != 0u) {
+          psc = Vec2Buf(sc_base + uint64_t(sc_off_b)).data[0];
+          poff = has_off ? Vec2Buf(off_base + uint64_t(sc_off_b)).data[0] : vec2(0.0);
         }
+        pw = Uvec2Buf(q2_base + uint64_t(q2_off_b)).data[0];
       } else {
         sub_base += sub_step_b;
         i6_q0_base += i6_q_step_b;
         i6_q1_base += i6_q_step_b;
         i6_q2_base += i6_q_step_b;
-        if (i6_valid) {
-          const uint ng16 = nt * 2u + i6_g_half;
-          const uint nsg = ng16 >> 4u;
-          if (nsg != cached_sg) {
-            cached_sup_h = SupD1.data[nsg * pc.N + i6_col];
-            cached_sg = nsg;
-          }
-          psub_i6 = I8Buf(sub_base + uint64_t(sub_off_b)).data[0];
-          pw_i6_0 = UintBuf(i6_q0_base + uint64_t(i6_q_off_b)).data[0];
-          pw_i6_1 = UintBuf(i6_q1_base + uint64_t(i6_q_off_b)).data[0];
-          pw_i6_hi = UintBuf(i6_q2_base + uint64_t(i6_q_off_b)).data[0];
+        const uint ng16 = nt * 2u + i6_g_half;
+        const uint nsg = ng16 >> 4u;
+        if (nsg != cached_sg) {
+          cached_sup_h = SupD1.data[nsg * pc.N + (tile_col + i6_col_safe)];
+          cached_sg = nsg;
         }
+        psub_i6 = I8Buf(sub_base + uint64_t(sub_off_b)).data[0];
+        pw_i6_0 = UintBuf(i6_q0_base + uint64_t(i6_q_off_b)).data[0];
+        pw_i6_1 = UintBuf(i6_q1_base + uint64_t(i6_q_off_b)).data[0];
+        pw_i6_hi = UintBuf(i6_q2_base + uint64_t(i6_q_off_b)).data[0];
       }
       ps8 = 0.0;
       if (SPEC_A_F16 != 0u) {
         a_f16_base += 64ul;
-        a_f16_base_hi += 64ul;
-        if (a_valid) pa_f16 = Uvec4Buf(a_f16_base + uint64_t(a_f16_off_b)).data[0];
-        if (SPEC_TILE_M == 128u && a_valid_hi) {
-          pa_f16_hi = Uvec4Buf(a_f16_base_hi + uint64_t(a_f16_off_b)).data[0];
+        if (a_in) pa_f16 = Uvec4Buf(a_f16_base + uint64_t(a_f16_off_b)).data[0];
+        if (SPEC_TILE_M == 128u) {
+          pa_f16_hi = Uvec4Buf(a_f16_base + uint64_t(a_f16_off_hi_b)).data[0];
         }
       } else {
         if (a_valid) {

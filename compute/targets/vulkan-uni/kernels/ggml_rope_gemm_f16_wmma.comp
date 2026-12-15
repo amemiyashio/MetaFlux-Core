@@ -10,6 +10,7 @@
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference2 : require
 #extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_control_flow_attributes : require
 
 // Wave32 FP16->FP32 WMMA Fused NeoX RoPE + 128x128 Hadamard Rotation (BK=32, 4 tiles = 7 barriers):
 //   SPEC_KV == 0: Dense F32 out (Q_rope -> Q_had, 100% race-free in-place dst==src!)
@@ -154,14 +155,14 @@ void main() {
   const uint lane = gl_SubgroupInvocationID;
 
   // Phase 1: Coalesced vec4 NeoX RoPE in FP32 -> pack FP16 into smemA[SPEC_BM][128].
-  // Overlap initial BK=32 B^T[128, 128] prefetch with RoPE packing and use 1 integer division/thread.
-  Vec4In B4 = Vec4In(pc.b_addr);
+  // Overlap initial BK=32 B^T[128, 128] prefetch (native SGPR base + unsigned 32-bit offset) with RoPE packing.
   const uint b_c = lid >> 3u; // 0..15 (16 cols/iter x 8 = 128 cols)
   const uint b_k4 = lid & 7u; // 0..7  (8 vec4 = 32 floats = BK)
+  uint64_t b_base = pc.b_addr;
+  const uint b_off_b = (b_c * 32u + b_k4) << 4u;
   uvec2 pb[8];
-  for (uint ci = 0u; ci < 8u; ++ci) {
-    const uint col = ci * 16u + b_c;
-    const vec4 vb = B4.data[col * 32u + b_k4];
+  [[unroll]] for (uint ci = 0u; ci < 8u; ++ci) {
+    const vec4 vb = Vec4In(b_base + uint64_t(b_off_b + ci * 8192u)).data[0];
     pb[ci] = uvec2(packHalf2x16(vb.xy), packHalf2x16(vb.zw));
   }
 
@@ -230,22 +231,21 @@ void main() {
 
   // Phase 2: 4x software-pipelined BK=32 tiles of WMMA (16x16x16 FP16 -> FP32).
   for (uint k0 = 0u; k0 < 128u; k0 += 32u) {
-    for (uint ci = 0u; ci < 8u; ++ci) {
+    [[unroll]] for (uint ci = 0u; ci < 8u; ++ci) {
       smemB[(ci * 16u + b_c) * SB_STRIDE + b_k4] = pb[ci];
     }
     barrier();
 
     const bool has_next = (k0 + 32u < 128u);
     if (has_next) {
-      const uint nk4 = (k0 + 32u) >> 2u;
-      for (uint ci = 0u; ci < 8u; ++ci) {
-        const uint col = ci * 16u + b_c;
-        const vec4 vb = B4.data[col * 32u + nk4 + b_k4];
+      b_base += 128ul;
+      [[unroll]] for (uint ci = 0u; ci < 8u; ++ci) {
+        const vec4 vb = Vec4In(b_base + uint64_t(b_off_b + ci * 8192u)).data[0];
         pb[ci] = uvec2(packHalf2x16(vb.xy), packHalf2x16(vb.zw));
       }
     }
 
-    for (uint ks = 0u; ks < 2u; ++ks) {
+    [[unroll]] for (uint ks = 0u; ks < 2u; ++ks) {
       const uint kv = ks * 4u;
       coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a0;
       coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> bf0, bf1;

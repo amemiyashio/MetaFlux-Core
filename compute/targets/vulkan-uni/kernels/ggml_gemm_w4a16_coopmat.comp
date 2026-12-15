@@ -205,32 +205,25 @@ void main() {
       coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
 
   uint64_t a_base = pc.a_addr + uint64_t(tile_row) * uint64_t(pc.K) * 2ul + uint64_t(g_begin) * 64ul;
-  uint64_t a_base_hi = a_base + uint64_t(64u * pc.K) * 2ul;
   uint64_t s_base = pc.scales_addr + (uint64_t(g_begin) * uint64_t(pc.N) + uint64_t(tile_col)) * 2ul;
   uint64_t b_base = pc.b_addr + (uint64_t(g_begin) * 4ul * uint64_t(pc.N) + uint64_t(tile_col)) * 4ul;
   const uint64_t s_step_b = uint64_t(pc.N) * 2ul;
   const uint64_t b_step_b = uint64_t(pc.N) * 16ul;
-  const uint a_off_b = (a_r * k_u4 + a_c) << 4u;
-  const uint s2_off_b = b_local << 2u;
-  const uint b2_off_b = (b_kword * n2 + b_local) << 3u;
-  const uint s1_off_b = b_local << 1u;
-  const uint b1_off_b = (b_kword * pc.N + b_local) << 2u;
+  const uint a_off_b = ((a_valid ? a_r : 0u) * k_u4 + a_c) << 4u;
+  const uint a_off_hi_b = ((a_valid_hi ? (a_r + 64u) : 0u) * k_u4 + a_c) << 4u;
+  const uint b_local_safe = b_valid ? b_local : 0u;
+  const uint s2_off_b = b_local_safe << 2u;
+  const uint b2_off_b = (b_kword * n2 + b_local_safe) << 3u;
+  const uint s1_off_b = b_local_safe << 1u;
+  const uint b1_off_b = (b_kword * pc.N + b_local_safe) << 2u;
 
-  // Register prefetch g = g_begin
-  uvec4 pa = a_valid ? Uvec4Buf(a_base + uint64_t(a_off_b)).data[0] : uvec4(0u);
-  uvec4 pa_hi = a_valid_hi ? Uvec4Buf(a_base_hi + uint64_t(a_off_b)).data[0] : uvec4(0u);
-  f16vec2 psc2 = (SPEC_TILE_N == 128u && b_valid)
-                     ? F16Vec2Buf(s_base + uint64_t(s2_off_b)).data[0]
-                     : f16vec2(0.0hf);
-  uvec2 pw2 = (SPEC_TILE_N == 128u && b_valid)
-                  ? Uvec2Buf(b_base + uint64_t(b2_off_b)).data[0]
-                  : uvec2(0u);
-  float16_t psc1 = (SPEC_TILE_N == 64u && b_valid)
-                       ? F16Buf(s_base + uint64_t(s1_off_b)).data[0]
-                       : float16_t(0.0hf);
-  uint pw1 = (SPEC_TILE_N == 64u && b_valid)
-                 ? UintBuf(b_base + uint64_t(b1_off_b)).data[0]
-                 : 0u;
+  // Register prefetch g = g_begin (branchless clamped in-bounds offsets -> single s_clause!)
+  uvec4 pa = a_in ? Uvec4Buf(a_base + uint64_t(a_off_b)).data[0] : uvec4(0u);
+  uvec4 pa_hi = (SPEC_TILE_M == 128u) ? Uvec4Buf(a_base + uint64_t(a_off_hi_b)).data[0] : uvec4(0u);
+  f16vec2 psc2 = (SPEC_TILE_N == 128u) ? F16Vec2Buf(s_base + uint64_t(s2_off_b)).data[0] : f16vec2(0.0hf);
+  uvec2 pw2 = (SPEC_TILE_N == 128u) ? Uvec2Buf(b_base + uint64_t(b2_off_b)).data[0] : uvec2(0u);
+  float16_t psc1 = (SPEC_TILE_N == 64u) ? F16Buf(s_base + uint64_t(s1_off_b)).data[0] : float16_t(0.0hf);
+  uint pw1 = (SPEC_TILE_N == 64u) ? UintBuf(b_base + uint64_t(b1_off_b)).data[0] : 0u;
 
   if (SPEC_NUM_STAGES == 2u) {
     // 2-stage ping-pong prologue -> stage 0
@@ -239,21 +232,14 @@ void main() {
       smemA[sa_off + 1u] = pa.zw;
     }
     if (SPEC_TILE_N == 128u) {
-      if (b_valid) {
-        uvec2 lo, hi;
-        unpack_w4_scaled_u2(pw2.x, psc2.x, lo, hi); smemB[sb_c0_128 + 0u] = lo; smemB[sb_c0_128 + 1u] = hi;
-        unpack_w4_scaled_u2(pw2.y, psc2.y, lo, hi); smemB[sb_c1_128 + 0u] = lo; smemB[sb_c1_128 + 1u] = hi;
-      } else {
-        smemB[sb_c0_128 + 0u] = uvec2(0u); smemB[sb_c0_128 + 1u] = uvec2(0u);
-        smemB[sb_c1_128 + 0u] = uvec2(0u); smemB[sb_c1_128 + 1u] = uvec2(0u);
-      }
+      const f16vec2 sc2_eff = b_valid ? psc2 : f16vec2(0.0hf);
+      uvec2 lo, hi;
+      unpack_w4_scaled_u2(pw2.x, sc2_eff.x, lo, hi); smemB[sb_c0_128 + 0u] = lo; smemB[sb_c0_128 + 1u] = hi;
+      unpack_w4_scaled_u2(pw2.y, sc2_eff.y, lo, hi); smemB[sb_c1_128 + 0u] = lo; smemB[sb_c1_128 + 1u] = hi;
     } else {
-      if (b_valid) {
-        uvec2 lo, hi;
-        unpack_w4_scaled_u2(pw1, psc1, lo, hi); smemB[sb_c0_64 + 0u] = lo; smemB[sb_c0_64 + 1u] = hi;
-      } else {
-        smemB[sb_c0_64 + 0u] = uvec2(0u); smemB[sb_c0_64 + 1u] = uvec2(0u);
-      }
+      const float16_t sc1_eff = b_valid ? psc1 : float16_t(0.0hf);
+      uvec2 lo, hi;
+      unpack_w4_scaled_u2(pw1, sc1_eff, lo, hi); smemB[sb_c0_64 + 0u] = lo; smemB[sb_c0_64 + 1u] = hi;
     }
     barrier();
   }
@@ -270,23 +256,16 @@ void main() {
         }
       }
       if (SPEC_TILE_N == 128u) {
-        if (b_valid) {
-          uvec2 lo0, hi0, lo1, hi1;
-          unpack_w4_scaled_u2(pw2.x, psc2.x, lo0, hi0);
-          unpack_w4_scaled_u2(pw2.y, psc2.y, lo1, hi1);
-          smemB[sb_c0_128 + 0u] = lo0; smemB[sb_c0_128 + 1u] = hi0;
-          smemB[sb_c1_128 + 0u] = lo1; smemB[sb_c1_128 + 1u] = hi1;
-        } else {
-          smemB[sb_c0_128 + 0u] = uvec2(0u); smemB[sb_c0_128 + 1u] = uvec2(0u);
-          smemB[sb_c1_128 + 0u] = uvec2(0u); smemB[sb_c1_128 + 1u] = uvec2(0u);
-        }
+        const f16vec2 sc2_eff = b_valid ? psc2 : f16vec2(0.0hf);
+        uvec2 lo0, hi0, lo1, hi1;
+        unpack_w4_scaled_u2(pw2.x, sc2_eff.x, lo0, hi0);
+        unpack_w4_scaled_u2(pw2.y, sc2_eff.y, lo1, hi1);
+        smemB[sb_c0_128 + 0u] = lo0; smemB[sb_c0_128 + 1u] = hi0;
+        smemB[sb_c1_128 + 0u] = lo1; smemB[sb_c1_128 + 1u] = hi1;
       } else {
-        if (b_valid) {
-          uvec2 lo, hi;
-          unpack_w4_scaled_u2(pw1, psc1, lo, hi); smemB[sb_c0_64 + 0u] = lo; smemB[sb_c0_64 + 1u] = hi;
-        } else {
-          smemB[sb_c0_64 + 0u] = uvec2(0u); smemB[sb_c0_64 + 1u] = uvec2(0u);
-        }
+        const float16_t sc1_eff = b_valid ? psc1 : float16_t(0.0hf);
+        uvec2 lo, hi;
+        unpack_w4_scaled_u2(pw1, sc1_eff, lo, hi); smemB[sb_c0_64 + 0u] = lo; smemB[sb_c0_64 + 1u] = hi;
       }
       barrier();
     }
@@ -294,21 +273,18 @@ void main() {
     const bool has_next = (g + 1u < g_end);
     if (has_next) {
       a_base += 64ul;
-      a_base_hi += 64ul;
       s_base += s_step_b;
       b_base += b_step_b;
-      if (a_valid) pa = Uvec4Buf(a_base + uint64_t(a_off_b)).data[0];
-      if (a_valid_hi) pa_hi = Uvec4Buf(a_base_hi + uint64_t(a_off_b)).data[0];
+      if (a_in) pa = Uvec4Buf(a_base + uint64_t(a_off_b)).data[0];
+      if (SPEC_TILE_M == 128u) {
+        pa_hi = Uvec4Buf(a_base + uint64_t(a_off_hi_b)).data[0];
+      }
       if (SPEC_TILE_N == 128u) {
-        if (b_valid) {
-          psc2 = F16Vec2Buf(s_base + uint64_t(s2_off_b)).data[0];
-          pw2 = Uvec2Buf(b_base + uint64_t(b2_off_b)).data[0];
-        }
+        psc2 = F16Vec2Buf(s_base + uint64_t(s2_off_b)).data[0];
+        pw2 = Uvec2Buf(b_base + uint64_t(b2_off_b)).data[0];
       } else {
-        if (b_valid) {
-          psc1 = F16Buf(s_base + uint64_t(s1_off_b)).data[0];
-          pw1 = UintBuf(b_base + uint64_t(b1_off_b)).data[0];
-        }
+        psc1 = F16Buf(s_base + uint64_t(s1_off_b)).data[0];
+        pw1 = UintBuf(b_base + uint64_t(b1_off_b)).data[0];
       }
     }
 
@@ -369,21 +345,14 @@ void main() {
           smemA[na + sa_off + 1u] = pa.zw;
         }
         if (SPEC_TILE_N == 128u) {
-          if (b_valid) {
-            uvec2 lo, hi;
-            unpack_w4_scaled_u2(pw2.x, psc2.x, lo, hi); smemB[nb + sb_c0_128 + 0u] = lo; smemB[nb + sb_c0_128 + 1u] = hi;
-            unpack_w4_scaled_u2(pw2.y, psc2.y, lo, hi); smemB[nb + sb_c1_128 + 0u] = lo; smemB[nb + sb_c1_128 + 1u] = hi;
-          } else {
-            smemB[nb + sb_c0_128 + 0u] = uvec2(0u); smemB[nb + sb_c0_128 + 1u] = uvec2(0u);
-            smemB[nb + sb_c1_128 + 0u] = uvec2(0u); smemB[nb + sb_c1_128 + 1u] = uvec2(0u);
-          }
+          const f16vec2 sc2_eff = b_valid ? psc2 : f16vec2(0.0hf);
+          uvec2 lo, hi;
+          unpack_w4_scaled_u2(pw2.x, sc2_eff.x, lo, hi); smemB[nb + sb_c0_128 + 0u] = lo; smemB[nb + sb_c0_128 + 1u] = hi;
+          unpack_w4_scaled_u2(pw2.y, sc2_eff.y, lo, hi); smemB[nb + sb_c1_128 + 0u] = lo; smemB[nb + sb_c1_128 + 1u] = hi;
         } else {
-          if (b_valid) {
-            uvec2 lo, hi;
-            unpack_w4_scaled_u2(pw1, psc1, lo, hi); smemB[nb + sb_c0_64 + 0u] = lo; smemB[nb + sb_c0_64 + 1u] = hi;
-          } else {
-            smemB[nb + sb_c0_64 + 0u] = uvec2(0u); smemB[nb + sb_c0_64 + 1u] = uvec2(0u);
-          }
+          const float16_t sc1_eff = b_valid ? psc1 : float16_t(0.0hf);
+          uvec2 lo, hi;
+          unpack_w4_scaled_u2(pw1, sc1_eff, lo, hi); smemB[nb + sb_c0_64 + 0u] = lo; smemB[nb + sb_c0_64 + 1u] = hi;
         }
         barrier();
         stage = nstage;
