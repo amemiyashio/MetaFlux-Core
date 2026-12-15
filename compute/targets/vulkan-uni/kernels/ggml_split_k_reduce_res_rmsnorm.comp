@@ -6,6 +6,7 @@
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference2 : require
 #extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_control_flow_attributes : require
 
 // Fused Split-K Reduce + Residual Add + RMSNorm + Gamma -> F32 or F16 output.
 // Grid: (1, M, 1), local_size_x = 256, supports N <= 4096 (single-pass register-cached!).
@@ -44,28 +45,42 @@ void main() {
   }
 
   const uint n4 = pc.N >> 2u;
-  Vec4In P = Vec4In(pc.partials_addr);
-  Vec4In Rin = Vec4In(pc.res_in_addr);
-  Vec4Out Rout = Vec4Out(pc.res_out_addr);
+  const uint64_t row_bytes = uint64_t(row) * uint64_t(pc.N) * 4ul;
+  const uint64_t rin_row = pc.res_in_addr + row_bytes;
+  const uint64_t rout_row = pc.res_out_addr + row_bytes;
+  const uint64_t p_step_b = uint64_t(pc.N) * 4ul;
+  const uint64_t p_row0 = pc.partials_addr + uint64_t(row) * uint64_t(pc.split_k) * p_step_b;
+  const uint64_t y_row = pc.y_out_addr + ((pc.out_f16 != 0u) ? (row_bytes >> 1ul) : row_bytes);
 
-  const uint p_row_base = row * pc.split_k * n4;
-  const uint r_row_base = row * n4;
+  const uint off16 = tid << 4u;
+  const uint off8 = tid << 3u;
+  const bool v0_ok = (tid < n4);
+  const bool v1_ok = (tid + 256u < n4);
+  const bool v2_ok = (tid + 512u < n4);
+  const bool v3_ok = (tid + 768u < n4);
 
-  vec4 cache[4];
-  float ssq = 0.0;
-  for (uint k = 0u; k < 4u; ++k) {
-    const uint c4 = tid + k * 256u;
-    if (c4 < n4) {
-      vec4 sum = Rin.data[r_row_base + c4];
-      for (uint p = 0u; p < pc.split_k; ++p) {
-        sum += P.data[p_row_base + p * n4 + c4];
-      }
-      Rout.data[r_row_base + c4] = sum;
-      cache[k] = sum;
-      ssq += dot(sum, sum);
-    }
+  // Explicit scalar register accumulators (eliminates 16x v_dual_cndmask_b32 array muxes)
+  // with SGPR row bases + hoisted global_load_b128 s_clause bursts!
+  vec4 c0 = v0_ok ? Vec4In(rin_row + uint64_t(off16)).data[0] : vec4(0.0);
+  vec4 c1 = v1_ok ? Vec4In(rin_row + 4096ul + uint64_t(off16)).data[0] : vec4(0.0);
+  vec4 c2 = v2_ok ? Vec4In(rin_row + 8192ul + uint64_t(off16)).data[0] : vec4(0.0);
+  vec4 c3 = v3_ok ? Vec4In(rin_row + 12288ul + uint64_t(off16)).data[0] : vec4(0.0);
+
+  uint64_t p_cur = p_row0;
+  for (uint p = 0u; p < pc.split_k; ++p) {
+    if (v0_ok) c0 += Vec4In(p_cur + uint64_t(off16)).data[0];
+    if (v1_ok) c1 += Vec4In(p_cur + 4096ul + uint64_t(off16)).data[0];
+    if (v2_ok) c2 += Vec4In(p_cur + 8192ul + uint64_t(off16)).data[0];
+    if (v3_ok) c3 += Vec4In(p_cur + 12288ul + uint64_t(off16)).data[0];
+    p_cur += p_step_b;
   }
 
+  if (v0_ok) Vec4Out(rout_row + uint64_t(off16)).data[0] = c0;
+  if (v1_ok) Vec4Out(rout_row + 4096ul + uint64_t(off16)).data[0] = c1;
+  if (v2_ok) Vec4Out(rout_row + 8192ul + uint64_t(off16)).data[0] = c2;
+  if (v3_ok) Vec4Out(rout_row + 12288ul + uint64_t(off16)).data[0] = c3;
+
+  const float ssq = (dot(c0, c0) + dot(c1, c1)) + (dot(c2, c2) + dot(c3, c3));
   const float sg_sum = subgroupAdd(ssq);
   if (subgroupElect()) {
     s_wave[gl_SubgroupID] = sg_sum;
@@ -73,20 +88,27 @@ void main() {
   barrier();
 
   float total = 0.0;
-  for (uint w = 0u; w < gl_NumSubgroups; ++w) {
+  [[unroll]] for (uint w = 0u; w < 8u; ++w) {
     total += s_wave[w];
   }
-  const float scale = inversesqrt(total / float(pc.N) + pc.eps);
-  Vec4In G = Vec4In(pc.gamma_addr);
-  for (uint k = 0u; k < 4u; ++k) {
-    const uint c4 = tid + k * 256u;
-    if (c4 < n4) {
-      const vec4 yv = (cache[k] * scale) * G.data[c4];
-      if (pc.out_f16 != 0u) {
-        F16Vec4Out(pc.y_out_addr).data[r_row_base + c4] = f16vec4(yv);
-      } else {
-        Vec4Out(pc.y_out_addr).data[r_row_base + c4] = yv;
-      }
-    }
+  const float mean = total / float(pc.N) + pc.eps;
+  float scale = inversesqrt(mean);
+  scale = fma(0.5 * scale, fma(-mean, scale * scale, 1.0), scale);
+
+  const vec4 g0 = v0_ok ? Vec4In(pc.gamma_addr + uint64_t(off16)).data[0] : vec4(0.0);
+  const vec4 g1 = v1_ok ? Vec4In(pc.gamma_addr + 4096ul + uint64_t(off16)).data[0] : vec4(0.0);
+  const vec4 g2 = v2_ok ? Vec4In(pc.gamma_addr + 8192ul + uint64_t(off16)).data[0] : vec4(0.0);
+  const vec4 g3 = v3_ok ? Vec4In(pc.gamma_addr + 12288ul + uint64_t(off16)).data[0] : vec4(0.0);
+
+  if (pc.out_f16 != 0u) {
+    if (v0_ok) F16Vec4Out(y_row + uint64_t(off8)).data[0] = f16vec4((c0 * scale) * g0);
+    if (v1_ok) F16Vec4Out(y_row + 2048ul + uint64_t(off8)).data[0] = f16vec4((c1 * scale) * g1);
+    if (v2_ok) F16Vec4Out(y_row + 4096ul + uint64_t(off8)).data[0] = f16vec4((c2 * scale) * g2);
+    if (v3_ok) F16Vec4Out(y_row + 6144ul + uint64_t(off8)).data[0] = f16vec4((c3 * scale) * g3);
+  } else {
+    if (v0_ok) Vec4Out(y_row + uint64_t(off16)).data[0] = (c0 * scale) * g0;
+    if (v1_ok) Vec4Out(y_row + 4096ul + uint64_t(off16)).data[0] = (c1 * scale) * g1;
+    if (v2_ok) Vec4Out(y_row + 8192ul + uint64_t(off16)).data[0] = (c2 * scale) * g2;
+    if (v3_ok) Vec4Out(y_row + 12288ul + uint64_t(off16)).data[0] = (c3 * scale) * g3;
   }
 }

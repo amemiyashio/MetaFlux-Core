@@ -122,13 +122,12 @@ void load_a8_split_u2(Vec4Buf A4, uint row, uint k4_idx, uint k_v4,
 }
 
 void unpack_u4_scaled_u2(uint w, float sc, float off, out uvec2 lo2, out uvec2 hi2) {
-  const vec2 bias2 = vec2(-1024.0);
   const vec2 sc2 = vec2(sc);
-  const vec2 off2 = vec2(off);
-  const f16vec2 a04 = f16vec2(fma(unpackHalf2x16((w & 0x000F000Fu) | 0x64006400u) + bias2, sc2, off2));
-  const f16vec2 a15 = f16vec2(fma(unpackHalf2x16(((w >> 4u) & 0x000F000Fu) | 0x64006400u) + bias2, sc2, off2));
-  const f16vec2 a26 = f16vec2(fma(unpackHalf2x16(((w >> 8u) & 0x000F000Fu) | 0x64006400u) + bias2, sc2, off2));
-  const f16vec2 a37 = f16vec2(fma(unpackHalf2x16(((w >> 12u) & 0x000F000Fu) | 0x64006400u) + bias2, sc2, off2));
+  const vec2 adj_off2 = vec2(fma(-1024.0, sc, off));
+  const f16vec2 a04 = f16vec2(fma(unpackHalf2x16((w & 0x000F000Fu) | 0x64006400u), sc2, adj_off2));
+  const f16vec2 a15 = f16vec2(fma(unpackHalf2x16(((w >> 4u) & 0x000F000Fu) | 0x64006400u), sc2, adj_off2));
+  const f16vec2 a26 = f16vec2(fma(unpackHalf2x16(((w >> 8u) & 0x000F000Fu) | 0x64006400u), sc2, adj_off2));
+  const f16vec2 a37 = f16vec2(fma(unpackHalf2x16(((w >> 12u) & 0x000F000Fu) | 0x64006400u), sc2, adj_off2));
   lo2.x = pack32(float16BitsToUint16(f16vec2(a04.x, a15.x)));
   lo2.y = pack32(float16BitsToUint16(f16vec2(a26.x, a37.x)));
   hi2.x = pack32(float16BitsToUint16(f16vec2(a04.y, a15.y)));
@@ -136,17 +135,17 @@ void unpack_u4_scaled_u2(uint w, float sc, float off, out uvec2 lo2, out uvec2 h
 }
 
 void unpack_i6_8_scaled_u2(uint wlo, uint w2_half, float sc, out uvec2 lo2, out uvec2 hi2) {
-  const vec2 bias2 = vec2(-1056.0);
   const vec2 sc2 = vec2(sc);
+  const vec2 adj_off2 = vec2(-1056.0 * sc);
   const uint w2_exp = (w2_half & 0x00FFu) | ((w2_half & 0xFF00u) << 8u);
   const uint p04 = (wlo & 0x000F000Fu) | ((w2_exp & 0x00030003u) << 4u) | 0x64006400u;
   const uint p15 = ((wlo >> 4u) & 0x000F000Fu) | ((w2_exp & 0x000C000Cu) << 2u) | 0x64006400u;
   const uint p26 = ((wlo >> 8u) & 0x000F000Fu) | (w2_exp & 0x00300030u) | 0x64006400u;
   const uint p37 = ((wlo >> 12u) & 0x000F000Fu) | ((w2_exp & 0x00C000C0u) >> 2u) | 0x64006400u;
-  const f16vec2 a04 = f16vec2((unpackHalf2x16(p04) + bias2) * sc2);
-  const f16vec2 a15 = f16vec2((unpackHalf2x16(p15) + bias2) * sc2);
-  const f16vec2 a26 = f16vec2((unpackHalf2x16(p26) + bias2) * sc2);
-  const f16vec2 a37 = f16vec2((unpackHalf2x16(p37) + bias2) * sc2);
+  const f16vec2 a04 = f16vec2(fma(unpackHalf2x16(p04), sc2, adj_off2));
+  const f16vec2 a15 = f16vec2(fma(unpackHalf2x16(p15), sc2, adj_off2));
+  const f16vec2 a26 = f16vec2(fma(unpackHalf2x16(p26), sc2, adj_off2));
+  const f16vec2 a37 = f16vec2(fma(unpackHalf2x16(p37), sc2, adj_off2));
   lo2.x = pack32(float16BitsToUint16(f16vec2(a04.x, a15.x)));
   lo2.y = pack32(float16BitsToUint16(f16vec2(a26.x, a37.x)));
   hi2.x = pack32(float16BitsToUint16(f16vec2(a04.y, a15.y)));
@@ -242,10 +241,10 @@ void main() {
   const uint b_col2 = (tile_col >> 1u) + b_pair_local;
   const bool b_valid = (b_col2 < n2);
 
-  // I6B (Q6_K): 128 cols x 2 g_half = 256 threads, loading pwhi exactly ONCE (100% coalesced 128 B
-  // cache lines, -50% qh global traffic, zero is_hi divergence).
+  // I6B (Q6_K): 128 cols x 2 g_half = 256 threads (sg_id >> 2u is wave-uniform!),
+  // loading pwhi exactly ONCE (100% coalesced 128 B cache lines, -50% qh global traffic).
   const uint i6_col_local = tid & 127u;
-  const uint i6_g_half = tid >> 7u;
+  const uint i6_g_half = sg_id >> 2u;
   const uint i6_col = tile_col + i6_col_local;
   const bool i6_valid = (i6_col < pc.N);
 
@@ -280,7 +279,6 @@ void main() {
   uint pw_i6_0 = 0u, pw_i6_1 = 0u, pw_i6_hi = 0u;
   vec2 psc = vec2(0.0), poff = vec2(0.0);
   int8_t psub_i6 = int8_t(0);
-  uint cached_sg = 0xFFFFFFFFu;
   float16_t cached_sup_h = float16_t(0.0hf);
 
   uint64_t a_f16_base = pc.a_addr + uint64_t(tile_row) * uint64_t(pc.K) * 2ul + uint64_t(t_begin) * 64ul;
@@ -296,15 +294,18 @@ void main() {
   const uint sc_off_b = b_pair_safe << 3u;
   const uint q2_off_b = (b_kword * n2 + b_pair_safe) << 3u;
 
-  uint64_t sub_base = pc.scales_addr + uint64_t(t_begin * 2u) * uint64_t(pc.N) + uint64_t(tile_col);
-  uint64_t i6_q0_base = pc.q_addr + (uint64_t(t_begin * 6u) * uint64_t(pc.N) + uint64_t(tile_col)) * 4ul;
+  // Wave-uniform SGPR bases for Q6_K: i6_g_half = sg_id >> 2u, sg = t >> 3u (uniform across WG!).
+  uint64_t sup_base = pc.offsets_addr + (uint64_t(t_begin >> 3u) * uint64_t(pc.N) + uint64_t(tile_col)) * 2ul;
+  const uint64_t sup_step_b = uint64_t(pc.N) * 2ul;
+  uint64_t sub_base = pc.scales_addr + uint64_t(t_begin * 2u + i6_g_half) * uint64_t(pc.N) + uint64_t(tile_col);
+  uint64_t i6_q0_base = pc.q_addr + (uint64_t((t_begin * 2u + i6_g_half) * 3u) * uint64_t(pc.N) + uint64_t(tile_col)) * 4ul;
   uint64_t i6_q1_base = i6_q0_base + uint64_t(pc.N) * 4ul;
   uint64_t i6_q2_base = i6_q0_base + uint64_t(pc.N) * 8ul;
   const uint64_t sub_step_b = uint64_t(pc.N) * 2ul;
   const uint64_t i6_q_step_b = uint64_t(pc.N) * 24ul;
   const uint i6_col_safe = i6_valid ? i6_col_local : 0u;
-  const uint sub_off_b = i6_g_half * pc.N + i6_col_safe;
-  const uint i6_q_off_b = (i6_g_half * 3u * pc.N + i6_col_safe) << 2u;
+  const uint sup_off_b = i6_col_safe << 1u;
+  const uint i6_q_off_b = i6_col_safe << 2u;
 
   if (SPEC_QUANT_MODE == 1u) {
     if (b_kword == 0u || SPEC_A_F16 != 0u) {
@@ -313,11 +314,8 @@ void main() {
     }
     pw = Uvec2Buf(q2_base + uint64_t(q2_off_b)).data[0];
   } else {
-    const uint g16 = t_begin * 2u + i6_g_half;
-    const uint sg = g16 >> 4u;
-    cached_sup_h = SupD1.data[sg * pc.N + (tile_col + i6_col_safe)];
-    cached_sg = sg;
-    psub_i6 = I8Buf(sub_base + uint64_t(sub_off_b)).data[0];
+    cached_sup_h = F16Buf(sup_base + uint64_t(sup_off_b)).data[0];
+    psub_i6 = I8Buf(sub_base + uint64_t(i6_col_safe)).data[0];
     pw_i6_0 = UintBuf(i6_q0_base + uint64_t(i6_q_off_b)).data[0];
     pw_i6_1 = UintBuf(i6_q1_base + uint64_t(i6_q_off_b)).data[0];
     pw_i6_hi = UintBuf(i6_q2_base + uint64_t(i6_q_off_b)).data[0];
@@ -415,13 +413,11 @@ void main() {
         i6_q0_base += i6_q_step_b;
         i6_q1_base += i6_q_step_b;
         i6_q2_base += i6_q_step_b;
-        const uint ng16 = nt * 2u + i6_g_half;
-        const uint nsg = ng16 >> 4u;
-        if (nsg != cached_sg) {
-          cached_sup_h = SupD1.data[nsg * pc.N + (tile_col + i6_col_safe)];
-          cached_sg = nsg;
+        if ((nt & 7u) == 0u) {
+          sup_base += sup_step_b;
+          cached_sup_h = F16Buf(sup_base + uint64_t(sup_off_b)).data[0];
         }
-        psub_i6 = I8Buf(sub_base + uint64_t(sub_off_b)).data[0];
+        psub_i6 = I8Buf(sub_base + uint64_t(i6_col_safe)).data[0];
         pw_i6_0 = UintBuf(i6_q0_base + uint64_t(i6_q_off_b)).data[0];
         pw_i6_1 = UintBuf(i6_q1_base + uint64_t(i6_q_off_b)).data[0];
         pw_i6_hi = UintBuf(i6_q2_base + uint64_t(i6_q_off_b)).data[0];

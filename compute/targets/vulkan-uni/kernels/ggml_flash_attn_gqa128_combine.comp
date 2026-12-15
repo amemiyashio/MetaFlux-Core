@@ -65,18 +65,20 @@ void main() {
   float m_glob = -3.402823466e+38;
   vec4 o_final = vec4(0.0);
   float l_final = 0.0;
+  const uint lane_off_b = lane << 4u;
   if (pc.num_splits <= 4u) {
     float ms_a[4];
     float ls_a[4];
     vec4 ov_a[4];
+    uint64_t rec_addr = scratch_addr + base_rec * (132ul * 4ul);
     for (uint s = 0u; s < pc.num_splits; ++s) {
-      const uint64_t rec_addr = scratch_addr + (base_rec + uint64_t(s)) * (132ul * 4ul);
       ls_a[s] = FloatIn(rec_addr).data[129u];
       ms_a[s] = FloatIn(rec_addr).data[128u];
-      ov_a[s] = Vec4In(rec_addr).data[lane];
+      ov_a[s] = Vec4In(rec_addr + uint64_t(lane_off_b)).data[0];
       if (ls_a[s] > 0.0) {
         m_glob = max(m_glob, ms_a[s]);
       }
+      rec_addr += (132ul * 4ul);
     }
     if (m_glob > -1.0e+30) {
       for (uint s = 0u; s < pc.num_splits; ++s) {
@@ -127,16 +129,17 @@ void main() {
   vec4 out_v = o_final * inv_l;
   if ((pc.flags & 4096u) != 0u && pc.had_addr != 0ul) {
     // Coalesced 64x64 Walsh-Hadamard output rotation in Wave32 registers (0 LDS, 0 barriers):
-    // lanes 0..15 and 16..31 both broadcast-read contiguous 256B rows of had_addr (4x fewer
-    // cache-line fetches) and reduce 4 output rows at once via 4-step ds_swizzle XOR butterfly.
+    // SGPR h_base + loop-invariant 32-bit byte offset -> native s_clause 0x3 global_load_b128!
     const uint half_l = lane & 15u;
+    const uint h_off_b = half_l << 4u;
+    uint64_t h_base = pc.had_addr;
     vec4 rot_v = vec4(0.0);
     for (uint grp = 0u; grp < 16u; ++grp) {
-      const uint r0 = grp << 2u;
-      const vec4 h0 = Vec4In(pc.had_addr + uint64_t(r0 + 0u) * 256ul).data[half_l];
-      const vec4 h1 = Vec4In(pc.had_addr + uint64_t(r0 + 1u) * 256ul).data[half_l];
-      const vec4 h2 = Vec4In(pc.had_addr + uint64_t(r0 + 2u) * 256ul).data[half_l];
-      const vec4 h3 = Vec4In(pc.had_addr + uint64_t(r0 + 3u) * 256ul).data[half_l];
+      const vec4 h0 = Vec4In(h_base + uint64_t(h_off_b)).data[0];
+      const vec4 h1 = Vec4In(h_base + 256ul + uint64_t(h_off_b)).data[0];
+      const vec4 h2 = Vec4In(h_base + 512ul + uint64_t(h_off_b)).data[0];
+      const vec4 h3 = Vec4In(h_base + 768ul + uint64_t(h_off_b)).data[0];
+      h_base += 1024ul;
       vec4 p = vec4(dot(out_v, h0), dot(out_v, h1), dot(out_v, h2), dot(out_v, h3));
       p += subgroupShuffleXor(p, 1u);
       p += subgroupShuffleXor(p, 2u);
@@ -148,14 +151,15 @@ void main() {
     }
     out_v = rot_v;
   } else if ((pc.flags & 8192u) != 0u && pc.had_addr != 0ul) {
-    // Coalesced 128x128 Walsh-Hadamard output rotation in Wave32 registers (4x fewer cache lines).
+    // Coalesced 128x128 Walsh-Hadamard output rotation in Wave32 registers (s_clause 0x3 loads).
+    uint64_t h_base = pc.had_addr;
     vec4 rot_v = vec4(0.0);
     for (uint grp = 0u; grp < 32u; ++grp) {
-      const uint r0 = grp << 2u;
-      const vec4 h0 = Vec4In(pc.had_addr + uint64_t(r0 + 0u) * 512ul).data[lane];
-      const vec4 h1 = Vec4In(pc.had_addr + uint64_t(r0 + 1u) * 512ul).data[lane];
-      const vec4 h2 = Vec4In(pc.had_addr + uint64_t(r0 + 2u) * 512ul).data[lane];
-      const vec4 h3 = Vec4In(pc.had_addr + uint64_t(r0 + 3u) * 512ul).data[lane];
+      const vec4 h0 = Vec4In(h_base + uint64_t(lane_off_b)).data[0];
+      const vec4 h1 = Vec4In(h_base + 512ul + uint64_t(lane_off_b)).data[0];
+      const vec4 h2 = Vec4In(h_base + 1024ul + uint64_t(lane_off_b)).data[0];
+      const vec4 h3 = Vec4In(h_base + 1536ul + uint64_t(lane_off_b)).data[0];
+      h_base += 2048ul;
       const vec4 p =
           subgroupAdd(vec4(dot(out_v, h0), dot(out_v, h1), dot(out_v, h2), dot(out_v, h3)));
       if (lane == grp) {

@@ -4,10 +4,12 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_KHR_shader_subgroup_ballot : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference2 : require
 #extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_control_flow_attributes : require
 
 // Fused NeoX RoPE + Small Dense F32 Hadamard Matmul (+ Optional Direct KV Scatter-Quantize):
 //   1. Loads a 16 x K (K <= 128, K % 16 == 0, n_dims == K) tile of pre-RoPE A[M, K] ONCE into
@@ -46,8 +48,8 @@ layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer I64
 layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer F16Out {
   float16_t data[];
 };
-layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer U16Out {
-  uint16_t data[];
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer U16Vec2Out {
+  u16vec2 data[];
 };
 
 layout(push_constant, std430) uniform Push {
@@ -94,12 +96,14 @@ void emit_row_kv(uint gr, float v, uint col_base, uint sub_per_tok, uint lane,
     const float id = (d != 0.0) ? (1.0 / d) : 0.0;
     const uint qb = uint(clamp(int(roundEven(v * id)), -127, 127)) & 0xFFu;
     const uint qb_hi = subgroupShuffleXor(qb, 1u);
+    const uint w0 = qb | (qb_hi << 8u);
+    const uint w1 = subgroupShuffleXor(w0, 2u);
     const uint64_t b_addr = drow_addr + uint64_t(blk) * 34ul;
     if (lane == 0u) {
       F16Out(b_addr).data[0] = float16_t(d);
     }
-    if ((lane & 1u) == 0u) {
-      U16Out(b_addr + 2ul).data[lane >> 1u] = uint16_t(qb | (qb_hi << 8u));
+    if ((lane & 3u) == 0u) {
+      U16Vec2Out(b_addr + 2ul + uint64_t(lane)).data[0] = u16vec2(uint16_t(w0), uint16_t(w1));
     }
   } else if (dst_q4) {
     const uint blk = col_global >> 5u;
@@ -114,12 +118,14 @@ void emit_row_kv(uint gr, float v, uint col_base, uint sub_per_tok, uint lane,
     const uint hi = subgroupShuffle(xi, lane + 16u);
     const uint pb = xi | (hi << 4u);
     const uint pb_hi = subgroupShuffleXor(pb, 1u);
+    const uint w0 = pb | (pb_hi << 8u);
+    const uint w1 = subgroupShuffleXor(w0, 2u);
     const uint64_t b_addr = drow_addr + uint64_t(blk) * 18ul;
     if (lane == 0u) {
       F16Out(b_addr).data[0] = float16_t(d);
     }
-    if ((lane & 1u) == 0u && lane < 16u) {
-      U16Out(b_addr + 2ul).data[lane >> 1u] = uint16_t(pb | (pb_hi << 8u));
+    if ((lane & 3u) == 0u && lane < 16u) {
+      U16Vec2Out(b_addr + 2ul + uint64_t(lane)).data[0] = u16vec2(uint16_t(w0), uint16_t(w1));
     }
   } else {
     F16Out(drow_addr).data[col_global + lane] = float16_t(v);
@@ -185,19 +191,21 @@ void main() {
   const uint b_c = lid >> 2u; // 0..31
   const uint b_k4 = lid & 3u; // 0..3
   const uint bk = b_k4 * 4u;
-  Vec4In B4 = Vec4In(pc.b_addr);
+  uint64_t b_base = pc.b_addr + uint64_t(col_base) * uint64_t(pc.K) * 4ul;
+  const uint64_t b_ci_step = 32ul * uint64_t(pc.K) * 4ul;
+  const uint b_off_b = (b_c * k4_stride + b_k4) << 4u;
 
   vec4 vb[SPEC_CPL];
-  for (uint ci = 0u; ci < SPEC_CPL; ++ci) {
+  [[unroll]] for (uint ci = 0u; ci < SPEC_CPL; ++ci) {
     const uint col = col_base + ci * 32u + b_c;
-    vb[ci] = (col < pc.N) ? B4.data[col * k4_stride + b_k4] : vec4(0.0);
+    vb[ci] = (col < pc.N) ? Vec4In(b_base + uint64_t(ci) * b_ci_step + uint64_t(b_off_b)).data[0] : vec4(0.0);
   }
 
   float acc0[SPEC_CPL];
   float acc1[SPEC_CPL];
   float acc2[SPEC_CPL];
   float acc3[SPEC_CPL];
-  for (uint ci = 0u; ci < SPEC_CPL; ++ci) {
+  [[unroll]] for (uint ci = 0u; ci < SPEC_CPL; ++ci) {
     acc0[ci] = 0.0;
     acc1[ci] = 0.0;
     acc2[ci] = 0.0;
@@ -211,7 +219,7 @@ void main() {
 
   // Phase 2: Stream B in BK=16 tiles; A stays 100% resident in lds_a (zero A global loads!).
   for (uint k0 = 0u; k0 < pc.K; k0 += 16u) {
-    for (uint ci = 0u; ci < SPEC_CPL; ++ci) {
+    [[unroll]] for (uint ci = 0u; ci < SPEC_CPL; ++ci) {
       const uint bc = ci * 32u + b_c;
       lds_b[(bk + 0u) * LDS_B_STRIDE + bc] = vb[ci].x;
       lds_b[(bk + 1u) * LDS_B_STRIDE + bc] = vb[ci].y;
@@ -222,22 +230,22 @@ void main() {
 
     const uint nk0 = k0 + 16u;
     if (nk0 < pc.K) {
-      const uint nk4 = nk0 >> 2u;
-      for (uint ci = 0u; ci < SPEC_CPL; ++ci) {
+      b_base += 64ul;
+      [[unroll]] for (uint ci = 0u; ci < SPEC_CPL; ++ci) {
         const uint col = col_base + ci * 32u + b_c;
         if (col < pc.N) {
-          vb[ci] = B4.data[col * k4_stride + nk4 + b_k4];
+          vb[ci] = Vec4In(b_base + uint64_t(ci) * b_ci_step + uint64_t(b_off_b)).data[0];
         }
       }
     }
 
-    for (uint kk = 0u; kk < 16u; ++kk) {
+    [[unroll]] for (uint kk = 0u; kk < 16u; ++kk) {
       const float a0 = lds_a[wr0 + k0 + kk];
       const float a1 = lds_a[wr1 + k0 + kk];
       const float a2 = (SPEC_RPW == 4u) ? lds_a[wr2 + k0 + kk] : 0.0;
       const float a3 = (SPEC_RPW == 4u) ? lds_a[wr3 + k0 + kk] : 0.0;
       const uint brow = kk * LDS_B_STRIDE + lane;
-      for (uint ci = 0u; ci < SPEC_CPL; ++ci) {
+      [[unroll]] for (uint ci = 0u; ci < SPEC_CPL; ++ci) {
         const float bv = lds_b[brow + ci * 32u];
         acc0[ci] = fma(a0, bv, acc0[ci]);
         acc1[ci] = fma(a1, bv, acc1[ci]);

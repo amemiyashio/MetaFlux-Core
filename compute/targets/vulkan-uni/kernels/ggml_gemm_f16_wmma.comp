@@ -6,10 +6,12 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_KHR_shader_subgroup_ballot : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference2 : require
 #extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_control_flow_attributes : require
 
 // Wave32 FP16->FP16/KV WMMA Small Dense Hadamard Matmul:
 //   SPEC_DIM == 64:  32x64 single-barrier (12.75 KiB LDS -> 5 WGs/CU, 2 acc/wave)
@@ -37,8 +39,8 @@ layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer I64
 layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer F16Out {
   float16_t data[];
 };
-layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer U16Out {
-  uint16_t data[];
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer U16Vec2Out {
+  u16vec2 data[];
 };
 
 layout(push_constant, std430) uniform Push {
@@ -68,12 +70,14 @@ void emit_kv_block32(uint64_t drow_addr, uint col_global, float v, uint lane,
     const float id = (d != 0.0) ? (1.0 / d) : 0.0;
     const uint qb = uint(clamp(int(roundEven(v * id)), -127, 127)) & 0xFFu;
     const uint qb_hi = subgroupShuffleXor(qb, 1u);
+    const uint w0 = qb | (qb_hi << 8u);
+    const uint w1 = subgroupShuffleXor(w0, 2u);
     const uint64_t b_addr = drow_addr + uint64_t(blk) * 34ul;
     if (lane == 0u) {
       F16Out(b_addr).data[0] = float16_t(d);
     }
-    if ((lane & 1u) == 0u) {
-      U16Out(b_addr + 2ul).data[lane >> 1u] = uint16_t(qb | (qb_hi << 8u));
+    if ((lane & 3u) == 0u) {
+      U16Vec2Out(b_addr + 2ul + uint64_t(lane)).data[0] = u16vec2(uint16_t(w0), uint16_t(w1));
     }
   } else if (dst_q4) {
     const uint blk = col_global >> 5u;
@@ -88,12 +92,14 @@ void emit_kv_block32(uint64_t drow_addr, uint col_global, float v, uint lane,
     const uint hi = subgroupShuffle(xi, lane + 16u);
     const uint pb = xi | (hi << 4u);
     const uint pb_hi = subgroupShuffleXor(pb, 1u);
+    const uint w0 = pb | (pb_hi << 8u);
+    const uint w1 = subgroupShuffleXor(w0, 2u);
     const uint64_t b_addr = drow_addr + uint64_t(blk) * 18ul;
     if (lane == 0u) {
       F16Out(b_addr).data[0] = float16_t(d);
     }
-    if ((lane & 1u) == 0u && lane < 16u) {
-      U16Out(b_addr + 2ul).data[lane >> 1u] = uint16_t(pb | (pb_hi << 8u));
+    if ((lane & 3u) == 0u && lane < 16u) {
+      U16Vec2Out(b_addr + 2ul + uint64_t(lane)).data[0] = u16vec2(uint16_t(w0), uint16_t(w1));
     }
   } else {
     F16Out(drow_addr).data[col_global + lane] = float16_t(v);
@@ -145,24 +151,32 @@ void main() {
     const uint k4 = lid & 15u;  // 0..15 -> 64 floats
     const uint r0 = lid >> 4u;  // 0..7
     if ((pc.flags & 64u) != 0u) {
-      Uvec2In A2 = Uvec2In(pc.a_addr);
-      for (uint s = 0u; s < 4u; ++s) {
+      uint64_t a_base = pc.a_addr + uint64_t(row_base) * 128ul;
+      const uint a_off_b = (r0 * 16u + k4) << 3u;
+      [[unroll]] for (uint s = 0u; s < 4u; ++s) {
         const uint r = r0 + s * 8u;
         const uint gr = row_base + r;
-        smemA[r * SA_STRIDE + k4] = (gr < pc.M) ? A2.data[gr * 16u + k4] : uvec2(0u);
+        smemA[r * SA_STRIDE + k4] = (gr < pc.M) ? Uvec2In(a_base + uint64_t(a_off_b)).data[0] : uvec2(0u);
+        a_base += 1024ul;
       }
     } else {
-      for (uint s = 0u; s < 4u; ++s) {
+      uint64_t a_base = pc.a_addr + uint64_t(row_base) * 256ul;
+      const uint a_off_b = (r0 * 16u + k4) << 4u;
+      [[unroll]] for (uint s = 0u; s < 4u; ++s) {
         const uint r = r0 + s * 8u;
         const uint gr = row_base + r;
-        const vec4 va = (gr < pc.M) ? A4.data[gr * 16u + k4] : vec4(0.0);
+        const vec4 va = (gr < pc.M) ? Vec4In(a_base + uint64_t(a_off_b)).data[0] : vec4(0.0);
         smemA[r * SA_STRIDE + k4] = uvec2(packHalf2x16(va.xy), packHalf2x16(va.zw));
+        a_base += 2048ul;
       }
     }
-    for (uint s = 0u; s < 8u; ++s) {
+    uint64_t b_base = pc.b_addr;
+    const uint b_off_b = (r0 * 16u + k4) << 4u;
+    [[unroll]] for (uint s = 0u; s < 8u; ++s) {
       const uint c = r0 + s * 8u;
-      const vec4 vb = B4.data[c * 16u + k4];
+      const vec4 vb = Vec4In(b_base + uint64_t(b_off_b)).data[0];
       smemB[c * SB_STRIDE + k4] = uvec2(packHalf2x16(vb.xy), packHalf2x16(vb.zw));
+      b_base += 2048ul;
     }
     barrier();
 
@@ -173,7 +187,7 @@ void main() {
     coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a0;
     coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b0, b1;
 
-    for (uint ks = 0u; ks < 16u; ks += 4u) {
+    [[unroll]] for (uint ks = 0u; ks < 16u; ks += 4u) {
       coopMatLoad(a0, smemA, sg_row * SA_STRIDE + ks, SA_STRIDE,
                   gl_CooperativeMatrixLayoutRowMajor);
       coopMatLoad(b0, smemB, (sg_col + 0u) * SB_STRIDE + ks, SB_STRIDE,
@@ -213,16 +227,21 @@ void main() {
       const uint sub_per_tok = pc.columns >> 6u; // pc.N == 64
       const uint half_lane = lane >> 1u;
       const bool odd_lane = (lane & 1u) != 0u;
+      uint cached_tok = 0xFFFFFFFFu;
+      int64_t cached_target = -1l;
       for (uint rr = 0u; rr < 8u; ++rr) {
         const uint r = sg_id * 8u + rr;
         const uint gr = row_base + r;
         if (gr < pc.M) {
           const uint tok = gr / sub_per_tok;
           const uint sub = gr - tok * sub_per_tok;
-          const int64_t target = idx_i32 ? int64_t(I32In(pc.indices_addr).data[tok])
-                                         : I64In(pc.indices_addr).data[tok];
-          if (target >= 0l && uint64_t(target) < uint64_t(pc.dst_rows)) {
-            const uint64_t drow_addr = pc.c_addr + uint64_t(target) * pc.dst_stride;
+          if (tok != cached_tok) {
+            cached_target = idx_i32 ? int64_t(I32In(pc.indices_addr).data[tok])
+                                    : I64In(pc.indices_addr).data[tok];
+            cached_tok = tok;
+          }
+          if (cached_target >= 0l && uint64_t(cached_target) < uint64_t(pc.dst_rows)) {
+            const uint64_t drow_addr = pc.c_addr + uint64_t(cached_target) * pc.dst_stride;
             const uint base_off = r * 32u + half_lane;
             const uint col_sub = sub * 64u;
             const uvec2 uv0 = smemB[base_off + 0u];

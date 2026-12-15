@@ -7,9 +7,10 @@
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference2 : require
 #extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_control_flow_attributes : require
 
 // Unified single-pass register-cached Compensated Double-FP32 RMSNorm / Residual+RMSNorm
-// with optional gamma & F16 output (Dekker TwoProd + Knuth TwoSum + compensated Newton rstd).
+// with hoisted s_clause SGPR-base loads, zero cache[] muxes, and single-barrier wave reduction.
 // flags bit 0: has_residual (res_out = x + res_in, norm operates on res_out)
 // flags bit 1: out_f16 (y points to uint16_t FP16 buffer instead of float32)
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
@@ -56,22 +57,23 @@ vec2 dd_add(vec2 a, vec2 b) {
   return two_sum(s.x, lo);
 }
 
-vec2 dd_add_sq(vec2 acc, float x) {
+void acc_sq(inout float s_hi, inout float s_lo, float x) {
   precise float p_hi = x * x;
   precise float p_lo = fma(x, x, -p_hi);
-  return dd_add(acc, vec2(p_hi, p_lo));
+  vec2 s = two_sum(s_hi, p_hi);
+  s_hi = s.x;
+  s_lo += s.y + p_lo;
 }
 
-vec2 dd_add_sq4(vec2 acc, vec4 v) {
-  acc = dd_add_sq(acc, v.x);
-  acc = dd_add_sq(acc, v.y);
-  acc = dd_add_sq(acc, v.z);
-  acc = dd_add_sq(acc, v.w);
-  return acc;
+void acc_sq4(inout float s_hi, inout float s_lo, vec4 v) {
+  acc_sq(s_hi, s_lo, v.x);
+  acc_sq(s_hi, s_lo, v.y);
+  acc_sq(s_hi, s_lo, v.z);
+  acc_sq(s_hi, s_lo, v.w);
 }
 
 vec2 subgroup_dd_add(vec2 v) {
-  for (uint mask = 16u; mask >= 1u; mask >>= 1u) {
+  [[unroll]] for (uint mask = 16u; mask >= 1u; mask >>= 1u) {
     const float o_hi = subgroupShuffleXor(v.x, mask);
     const float o_lo = subgroupShuffleXor(v.y, mask);
     v = dd_add(v, vec2(o_hi, o_lo));
@@ -122,33 +124,46 @@ void main() {
   const uint hidden4 = pc.hidden >> 2u;
   const bool cached_ok = vec4_ok && (hidden4 <= 1024u);
 
-  vec2 ssq = vec2(0.0);
-  vec4 cache[4];
+  const uint off16 = tid << 4u;
+  const uint off8 = tid << 3u;
+  const bool v0_ok = (tid < hidden4);
+  const bool v1_ok = (tid + 256u < hidden4);
+  const bool v2_ok = (tid + 512u < hidden4);
+  const bool v3_ok = (tid + 768u < hidden4);
+
+  float s_hi = 0.0;
+  float s_lo = 0.0;
+  vec4 c0 = vec4(0.0), c1 = vec4(0.0), c2 = vec4(0.0), c3 = vec4(0.0);
 
   if (cached_ok) {
-    Vec4Buf vx = Vec4Buf(row_x_addr);
+    // Hoist all 4 vec4 loads with SGPR row bases + loop-invariant 32-bit offsets (0 array muxes!).
     if (has_res) {
-      Vec4Buf vr = Vec4Buf(row_rin_addr);
-      Vec4Buf vh = Vec4Buf(row_rout_addr);
-      for (uint k = 0u; k < 4u; ++k) {
-        const uint i = tid + k * 256u;
-        if (i < hidden4) {
-          const vec4 v = vx.data[i] + vr.data[i];
-          vh.data[i] = v;
-          cache[k] = v;
-          ssq = dd_add_sq4(ssq, v);
-        }
-      }
+      vec4 x0 = v0_ok ? Vec4Buf(row_x_addr + uint64_t(off16)).data[0] : vec4(0.0);
+      vec4 r0 = v0_ok ? Vec4Buf(row_rin_addr + uint64_t(off16)).data[0] : vec4(0.0);
+      vec4 x1 = v1_ok ? Vec4Buf(row_x_addr + 4096ul + uint64_t(off16)).data[0] : vec4(0.0);
+      vec4 r1 = v1_ok ? Vec4Buf(row_rin_addr + 4096ul + uint64_t(off16)).data[0] : vec4(0.0);
+      vec4 x2 = v2_ok ? Vec4Buf(row_x_addr + 8192ul + uint64_t(off16)).data[0] : vec4(0.0);
+      vec4 r2 = v2_ok ? Vec4Buf(row_rin_addr + 8192ul + uint64_t(off16)).data[0] : vec4(0.0);
+      vec4 x3 = v3_ok ? Vec4Buf(row_x_addr + 12288ul + uint64_t(off16)).data[0] : vec4(0.0);
+      vec4 r3 = v3_ok ? Vec4Buf(row_rin_addr + 12288ul + uint64_t(off16)).data[0] : vec4(0.0);
+      c0 = x0 + r0;
+      c1 = x1 + r1;
+      c2 = x2 + r2;
+      c3 = x3 + r3;
+      if (v0_ok) Vec4Buf(row_rout_addr + uint64_t(off16)).data[0] = c0;
+      if (v1_ok) Vec4Buf(row_rout_addr + 4096ul + uint64_t(off16)).data[0] = c1;
+      if (v2_ok) Vec4Buf(row_rout_addr + 8192ul + uint64_t(off16)).data[0] = c2;
+      if (v3_ok) Vec4Buf(row_rout_addr + 12288ul + uint64_t(off16)).data[0] = c3;
     } else {
-      for (uint k = 0u; k < 4u; ++k) {
-        const uint i = tid + k * 256u;
-        if (i < hidden4) {
-          const vec4 v = vx.data[i];
-          cache[k] = v;
-          ssq = dd_add_sq4(ssq, v);
-        }
-      }
+      c0 = v0_ok ? Vec4Buf(row_x_addr + uint64_t(off16)).data[0] : vec4(0.0);
+      c1 = v1_ok ? Vec4Buf(row_x_addr + 4096ul + uint64_t(off16)).data[0] : vec4(0.0);
+      c2 = v2_ok ? Vec4Buf(row_x_addr + 8192ul + uint64_t(off16)).data[0] : vec4(0.0);
+      c3 = v3_ok ? Vec4Buf(row_x_addr + 12288ul + uint64_t(off16)).data[0] : vec4(0.0);
     }
+    acc_sq4(s_hi, s_lo, c0);
+    acc_sq4(s_hi, s_lo, c1);
+    acc_sq4(s_hi, s_lo, c2);
+    acc_sq4(s_hi, s_lo, c3);
   } else if (vec4_ok) {
     Vec4Buf vx = Vec4Buf(row_x_addr);
     if (has_res) {
@@ -157,12 +172,12 @@ void main() {
       for (uint i = tid; i < hidden4; i += 256u) {
         const vec4 v = vx.data[i] + vr.data[i];
         vh.data[i] = v;
-        ssq = dd_add_sq4(ssq, v);
+        acc_sq4(s_hi, s_lo, v);
       }
     } else {
       for (uint i = tid; i < hidden4; i += 256u) {
         const vec4 v = vx.data[i];
-        ssq = dd_add_sq4(ssq, v);
+        acc_sq4(s_hi, s_lo, v);
       }
     }
   } else {
@@ -173,47 +188,51 @@ void main() {
       for (uint i = tid; i < pc.hidden; i += 256u) {
         const float v = fx.data[i] + fr.data[i];
         fh.data[i] = v;
-        ssq = dd_add_sq(ssq, v);
+        acc_sq(s_hi, s_lo, v);
       }
     } else {
       for (uint i = tid; i < pc.hidden; i += 256u) {
         const float v = fx.data[i];
-        ssq = dd_add_sq(ssq, v);
+        acc_sq(s_hi, s_lo, v);
       }
     }
   }
 
-  const vec2 sg_sum = subgroup_dd_add(ssq);
+  // Single-barrier compensated reduction: every wave computes inv_rms locally (eliminating 2nd barrier!).
+  const vec2 sg_sum = subgroup_dd_add(two_sum(s_hi, s_lo));
   if (subgroupElect()) {
     s_wave_hi[gl_SubgroupID] = sg_sum.x;
     s_wave_lo[gl_SubgroupID] = sg_sum.y;
   }
   barrier();
 
-  if (tid == 0u) {
-    vec2 total = vec2(0.0);
-    for (uint w = 0u; w < gl_NumSubgroups; ++w) {
-      total = dd_add(total, vec2(s_wave_hi[w], s_wave_lo[w]));
-    }
-    s_wave_hi[0] = compensated_inv_rms(total, pc.hidden, pc.eps);
+  vec2 total = vec2(s_wave_hi[0], s_wave_lo[0]);
+  [[unroll]] for (uint w = 1u; w < 8u; ++w) {
+    total = dd_add(total, vec2(s_wave_hi[w], s_wave_lo[w]));
   }
-  barrier();
+  const float scale = compensated_inv_rms(total, pc.hidden, pc.eps);
 
-  const float scale = s_wave_hi[0];
   if (cached_ok) {
-    for (uint k = 0u; k < 4u; ++k) {
-      const uint i = tid + k * 256u;
-      if (i < hidden4) {
-        vec4 r = cache[k] * scale;
-        if (has_gamma) {
-          r *= Vec4Buf(pc.gamma_addr).data[i];
-        }
-        if (out_f16) {
-          F16Vec4Out(row_y_addr).data[i] = f16vec4(r);
-        } else {
-          Vec4Buf(row_y_addr).data[i] = r;
-        }
-      }
+    vec4 y0 = c0 * scale;
+    vec4 y1 = c1 * scale;
+    vec4 y2 = c2 * scale;
+    vec4 y3 = c3 * scale;
+    if (has_gamma) {
+      if (v0_ok) y0 *= Vec4Buf(pc.gamma_addr + uint64_t(off16)).data[0];
+      if (v1_ok) y1 *= Vec4Buf(pc.gamma_addr + 4096ul + uint64_t(off16)).data[0];
+      if (v2_ok) y2 *= Vec4Buf(pc.gamma_addr + 8192ul + uint64_t(off16)).data[0];
+      if (v3_ok) y3 *= Vec4Buf(pc.gamma_addr + 12288ul + uint64_t(off16)).data[0];
+    }
+    if (out_f16) {
+      if (v0_ok) F16Vec4Out(row_y_addr + uint64_t(off8)).data[0] = f16vec4(y0);
+      if (v1_ok) F16Vec4Out(row_y_addr + 2048ul + uint64_t(off8)).data[0] = f16vec4(y1);
+      if (v2_ok) F16Vec4Out(row_y_addr + 4096ul + uint64_t(off8)).data[0] = f16vec4(y2);
+      if (v3_ok) F16Vec4Out(row_y_addr + 6144ul + uint64_t(off8)).data[0] = f16vec4(y3);
+    } else {
+      if (v0_ok) Vec4Buf(row_y_addr + uint64_t(off16)).data[0] = y0;
+      if (v1_ok) Vec4Buf(row_y_addr + 4096ul + uint64_t(off16)).data[0] = y1;
+      if (v2_ok) Vec4Buf(row_y_addr + 8192ul + uint64_t(off16)).data[0] = y2;
+      if (v3_ok) Vec4Buf(row_y_addr + 12288ul + uint64_t(off16)).data[0] = y3;
     }
   } else if (vec4_ok) {
     Vec4Buf vsrc = Vec4Buf(has_res ? row_rout_addr : row_x_addr);
