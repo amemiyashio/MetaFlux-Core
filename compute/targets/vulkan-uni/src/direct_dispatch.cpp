@@ -109,6 +109,7 @@ enum ShaderId : std::uint32_t {
   SH_ATTN_MASK_RANGES_F16,
   SH_FLASH_ATTN_GQA128,
   SH_FLASH_ATTN_GQA128_COOPMAT,
+  SH_FLASH_ATTN_GQA128_COOPMAT128,
   SH_FLASH_ATTN_GQA128_SPLIT,
   SH_FLASH_ATTN_GQA128_SPARSE,
   SH_FLASH_ATTN_GQA128_SPARSE_WMMA,
@@ -314,6 +315,7 @@ constexpr std::array<ShaderSpec, SH_COUNT> kShaderSpecs = {{
     make_shader_spec("ggml_attn_mask_ranges_f16", 40U),
     make_shader_spec("ggml_flash_attn_gqa128", 116U),
     make_shader_spec("ggml_flash_attn_gqa128_coopmat", 116U),
+    make_shader_spec("ggml_flash_attn_gqa128_coopmat128", 116U),
     make_shader_spec("ggml_flash_attn_gqa128_split", 116U),
     make_shader_spec("ggml_flash_attn_gqa128_sparse", 116U),
     make_shader_spec("ggml_flash_attn_gqa128_sparse_wmma", 116U),
@@ -2973,8 +2975,19 @@ bool dispatch_attention(const mf_compute_attention_request* req,
       } else {
         dpc.mask_pass = eff_mask_pass | pack_bit;
       }
-      const bool ok = submit_shader(SH_FLASH_ATTN_GQA128_COOPMAT, &dpc, sizeof(dpc),
-                                    div_ceil(req->n_q, br_eff), gy, 1U);
+      static int fa2_br128_cached = -1;
+      if (fa2_br128_cached < 0) {
+        const char* env = std::getenv("MF_VK_FA2_BR128");
+        fa2_br128_cached = (!env || std::strcmp(env, "0") != 0) ? 1 : 0;
+      }
+      const bool use_br128 =
+          (fa2_br128_cached != 0) && (pack_heads == 1U) && (req->n_q >= 256U) &&
+          (req->n_kv >= 2560U) && (state().caps.max_shared_memory_bytes >= 53248U);
+      const ShaderId attn_sh =
+          use_br128 ? SH_FLASH_ATTN_GQA128_COOPMAT128 : SH_FLASH_ATTN_GQA128_COOPMAT;
+      const std::uint32_t eff_br = use_br128 ? 128U : br_eff;
+      const bool ok = submit_shader(attn_sh, &dpc, sizeof(dpc),
+                                    div_ceil(req->n_q, eff_br), gy, 1U);
       // Non-blocking async queue submit after heavy prefill attention (n_q >= 256):
       // prevents 28-layer large-ubatch prefills from coalescing into a single >2.0s
       // Vulkan command buffer that trips Linux AMDGPU TDR under sustained thermal load,

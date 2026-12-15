@@ -65,6 +65,7 @@ KERNEL_SPECS = [
     ("ggml_attn_mask_ranges_f16", "ggml_attn_mask_ranges_f16.comp", "main", MODE_BDA_PUSH_CONST, 32, 40, 0),
     ("ggml_flash_attn_gqa128", "ggml_flash_attn_gqa128.comp", "main", MODE_BDA_PUSH_CONST, 32, 116, 0),
     ("ggml_flash_attn_gqa128_coopmat", "ggml_flash_attn_gqa128_coopmat.comp", "main", MODE_BDA_PUSH_CONST, 32, 116, 0),
+    ("ggml_flash_attn_gqa128_coopmat128", "ggml_flash_attn_gqa128_coopmat128.comp", "main", MODE_BDA_PUSH_CONST, 32, 116, 0),
     ("ggml_flash_attn_gqa128_split", "ggml_flash_attn_gqa128_split.comp", "main", MODE_BDA_PUSH_CONST, 32, 116, 0),
     ("ggml_flash_attn_gqa128_sparse", "ggml_flash_attn_gqa128_sparse.comp", "main", MODE_BDA_PUSH_CONST, 32, 116, 0),
     ("ggml_flash_attn_gqa128_sparse_wmma", "ggml_flash_attn_gqa128_sparse_wmma.comp", "main", MODE_BDA_PUSH_CONST, 32, 116, 0),

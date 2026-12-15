@@ -427,16 +427,17 @@ static float test_f16_to_f32(uint16_t h) {
 }
 
 static void run_gpu_quant_coopmat_flash_attn_parity_test(void) {
-  /* Full BR=64 (pack_heads=1), 17..32 (pack_heads=2), and 16 (pack_heads=4) WGs. */
-  const uint32_t n_q_cases[3] = {64U, 20U, 16U};
-  const uint32_t n_kv = 192U;
+  /* Full BR=64 (pack_heads=1), 17..32 (pack_heads=2), 16 (pack_heads=4), and BR=128/BC=64 (260 -> 2 full + 4-row tail at n_kv=2624). */
+  const uint32_t n_q_cases[4] = {64U, 20U, 16U, 260U};
+  const uint32_t n_kv_cases[4] = {192U, 192U, 192U, 2624U};
+  const uint32_t n_kv_max = 2624U;
   const uint32_t n_head = 8U;
   const uint32_t n_head_kv = 2U;
   const uint32_t dv = 128U;
   const uint32_t group = n_head / n_head_kv;
   const float scale = 1.0f / sqrtf((float)dv);
 
-  const size_t q_bytes = (size_t)64U * n_head * dv * sizeof(float);
+  const size_t q_bytes = (size_t)260U * n_head * dv * sizeof(float);
   const size_t o_bytes = q_bytes;
   void *q_host = NULL, *o_host = NULL;
   uint64_t q_va = 0ULL, o_va = 0ULL;
@@ -444,16 +445,17 @@ static void run_gpu_quant_coopmat_flash_attn_parity_test(void) {
   assert(mf_vk_direct_alloc_host_cached(o_bytes, &o_host, &o_va) == 0);
 
   float* q = (float*)q_host;
-  for (uint32_t i = 0U; i < 64U * n_head * dv; ++i) {
+  for (uint32_t i = 0U; i < 260U * n_head * dv; ++i) {
     q[i] = sinf((float)i * 0.071f) * 0.45f + cosf((float)i * 0.029f) * 0.25f;
   }
 
-  float* k_ref = (float*)malloc((size_t)n_kv * n_head_kv * dv * sizeof(float));
-  float* v_ref = (float*)malloc((size_t)n_kv * n_head_kv * dv * sizeof(float));
+  float* k_ref = (float*)malloc((size_t)n_kv_max * n_head_kv * dv * sizeof(float));
+  float* v_ref = (float*)malloc((size_t)n_kv_max * n_head_kv * dv * sizeof(float));
   assert(k_ref != NULL && v_ref != NULL);
 
-  for (uint32_t ci = 0U; ci < 3U; ++ci) {
+  for (uint32_t ci = 0U; ci < 4U; ++ci) {
     const uint32_t n_q = n_q_cases[ci];
+    const uint32_t n_kv = n_kv_cases[ci];
     for (uint32_t fmt = 0U; fmt < 3U; ++fmt) {
       if (ci >= 1U && fmt != 2U) continue; /* test GQA-packed pack_heads=2/4 on mixed K=Q8_0/V=Q4_0 */
     const int k_is_q4 = (fmt == 1U);
@@ -562,12 +564,14 @@ static void run_gpu_quant_coopmat_flash_attn_parity_test(void) {
     const float* out = (const float*)o_host;
     const uint32_t causal_base = n_kv - n_q;
     double worst = 0.0;
-    for (uint32_t tq = 0U; tq < n_q; ++tq) {
+    const uint32_t q_step = (n_q > 64U) ? 17U : 1U;
+    double* scores = (double*)malloc((size_t)n_kv * sizeof(double));
+    assert(scores != NULL);
+    for (uint32_t tq = 0U; tq < n_q; tq += q_step) {
       const uint32_t k_lim = causal_base + tq + 1U;
       for (uint32_t h = 0U; h < n_head; ++h) {
         const uint32_t g = h / group;
         const float* qr = q + ((size_t)tq * n_head + h) * dv;
-        double scores[192];
         double smax = -1e30;
         for (uint32_t tk = 0U; tk < k_lim; ++tk) {
           const float* kr = k_ref + ((size_t)tk * n_head_kv + g) * dv;
@@ -593,6 +597,7 @@ static void run_gpu_quant_coopmat_flash_attn_parity_test(void) {
         }
       }
     }
+    free(scores);
     const char* tag = (fmt == 0U) ? "Q8_0" : ((fmt == 1U) ? "Q4_0" : "K=Q8_0/V=Q4_0");
     printf("WMMA CoopMat FlashAttn-2 %s KV Parity (n_q=%u, n_kv=%u, causal): worst_err=%.3e (PASS)\n",
            tag, n_q, n_kv, worst);
@@ -2282,10 +2287,10 @@ static void run_gpu_sylvester_fwht_parity_test(void) {
 
   /* 4. Attention CoopMat store_output_fwht64 (n_q=64, F32 & F16) + Split-KV Combine FWHT64/128 (n_q=1) */
   {
-    const uint32_t n_head = 8U, n_head_kv = 2U, dv = 128U, n_kv = 1024U;
+    const uint32_t n_head = 8U, n_head_kv = 2U, dv = 128U, n_kv = 2624U;
     const size_t k_b = (size_t)n_head_kv * n_kv * dv * sizeof(uint16_t);
-    const size_t q64_b = (size_t)64U * n_head * dv * sizeof(float);
-    const size_t o64_f16_b = (size_t)64U * n_head * dv * sizeof(uint16_t);
+    const size_t q64_b = (size_t)256U * n_head * dv * sizeof(float);
+    const size_t o64_f16_b = (size_t)256U * n_head * dv * sizeof(uint16_t);
     void *q_h = NULL, *k_h = NULL, *v_h = NULL, *oref_h = NULL, *of32_h = NULL, *of16_h = NULL;
     uint64_t q_va = 0, k_va = 0, v_va = 0, oref_va = 0, of32_va = 0, of16_va = 0;
     assert(mf_vk_direct_alloc_host_cached(q64_b, &q_h, &q_va) == 0);
@@ -2297,17 +2302,19 @@ static void run_gpu_sylvester_fwht_parity_test(void) {
     float* qf = (float*)q_h;
     uint16_t* kh = (uint16_t*)k_h;
     uint16_t* vh = (uint16_t*)v_h;
-    for (size_t i = 0U; i < 64U * n_head * dv; ++i) qf[i] = sinf(0.017f * (float)(i + 1U)) * 0.4f;
+    for (size_t i = 0U; i < 256U * n_head * dv; ++i) qf[i] = sinf(0.017f * (float)(i + 1U)) * 0.4f;
     for (size_t i = 0U; i < (size_t)n_head_kv * n_kv * dv; ++i) {
       kh[i] = test_f32_to_f16(cosf(0.023f * (float)(i + 3U)) * 0.35f);
       vh[i] = test_f32_to_f16(sinf(0.031f * (float)(i + 7U)) * 0.5f);
     }
 
-    const uint32_t test_nqs[3] = {64U, 1U, 1U};
-    const uint32_t test_hds[3] = {64U, 64U, 128U};
-    const uint64_t test_hvas[3] = {h64_va, h64_va, h128_va};
-    for (uint32_t ti = 0U; ti < 3U; ++ti) {
+    const uint32_t test_nqs[4] = {64U, 256U, 1U, 1U};
+    const uint32_t test_nkvs[4] = {1024U, 2624U, 1024U, 1024U};
+    const uint32_t test_hds[4] = {64U, 64U, 64U, 128U};
+    const uint64_t test_hvas[4] = {h64_va, h64_va, h64_va, h128_va};
+    for (uint32_t ti = 0U; ti < 4U; ++ti) {
       const uint32_t nq = test_nqs[ti];
+      const uint32_t tkv = test_nkvs[ti];
       const uint32_t hd = test_hds[ti];
       mf_compute_attention_request areq;
       memset(&areq, 0, sizeof(areq));
@@ -2315,7 +2322,7 @@ static void run_gpu_sylvester_fwht_parity_test(void) {
       areq.q = q_va;
       areq.k = k_va;
       areq.v = v_va;
-      areq.n_kv = n_kv;
+      areq.n_kv = tkv;
       areq.n_head = n_head;
       areq.n_head_kv = n_head_kv;
       areq.n_q = nq;
@@ -2324,7 +2331,7 @@ static void run_gpu_sylvester_fwht_parity_test(void) {
       areq.q_st_h = dv;
       areq.q_st_t = n_head * dv;
       areq.kv_st_k = dv;
-      areq.kv_st_g = n_kv * dv;
+      areq.kv_st_g = tkv * dv;
       areq.out_st_h = dv;
       areq.out_st_t = n_head * dv;
       areq.mask_pass = 16U; /* causal */
@@ -2365,7 +2372,7 @@ static void run_gpu_sylvester_fwht_parity_test(void) {
         }
       }
       printf("Wave32 Attention+%s FWHT%u Parity (n_q=%u): f32=%.3e f16=%.3e (PASS)\n",
-             (nq == 64U) ? "CoopMat" : "Combine", hd, nq, w32, w16);
+             (nq >= 256U) ? "CoopMat128" : ((nq == 64U) ? "CoopMat" : "Combine"), hd, nq, w32, w16);
       fflush(stdout);
       assert(w32 < 1e-4);
       assert(w16 < 2e-3);

@@ -802,9 +802,9 @@ void main() {
       }
 
       float local_sum = 0.0;
-      const float neg_max_l2e = -new_max * kLog2E;
+      const float neg_max_l2e = (new_max > -1.0e+30) ? (-new_max * kLog2E) : 0.0;
       for (uint c = 0u; c < 16u; ++c) {
-        const float pv = (vals[c] > -1.0e+30) ? exp2(fma(vals[c], kLog2E, neg_max_l2e)) : 0.0;
+        const float pv = exp2(fma(vals[c], kLog2E, neg_max_l2e));
         vals[c] = pv;
         local_sum += pv;
       }
