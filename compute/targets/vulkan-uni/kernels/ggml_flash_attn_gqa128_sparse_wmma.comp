@@ -221,20 +221,6 @@ void store_kv_quant_q4_regs(uint16_t d_bits, u16vec4 v0, u16vec4 v1, uint dst_ba
       unpack_q4_pair_f16(((w13 >> 4u) & 0x0000000Fu) | ((w13 & 0x0000F000u) << 4u) | 0x64006400u, d2));
 }
 
-void rescale_one(
-    inout coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> m,
-    uint sg_s_base, uint sg_id, uint row_local, uint half_id) {
-  coopMatStore(m, smemS, sg_s_base, 4u, gl_CooperativeMatrixLayoutRowMajor);
-  subgroupBarrier();
-  const float rs = smemRowScale[sg_id * 16u + row_local];
-  const uint off = sg_s_base + row_local * 4u + half_id * 2u;
-  smemS[off + 0u] = floatBitsToUint(uintBitsToFloat(smemS[off + 0u]) * rs);
-  smemS[off + 1u] = floatBitsToUint(uintBitsToFloat(smemS[off + 1u]) * rs);
-  subgroupBarrier();
-  coopMatLoad(m, smemS, sg_s_base, 4u, gl_CooperativeMatrixLayoutRowMajor);
-  subgroupBarrier();
-}
-
 void main() {
   const uint tid = gl_LocalInvocationID.x;
   const uint sg_id = gl_SubgroupID;          // 0..3 (each wave owns 16 tokens of a 64-tok page)
@@ -585,17 +571,15 @@ void main() {
               smemRowScale[sg_id * 16u + row_local] = rescale;
             }
             subgroupBarrier();
-            rescale_one(o0, sg_s_base, sg_id, row_local, half_id);
-            rescale_one(o1, sg_s_base, sg_id, row_local, half_id);
-            rescale_one(o2, sg_s_base, sg_id, row_local, half_id);
-            rescale_one(o3, sg_s_base, sg_id, row_local, half_id);
-            rescale_one(o4, sg_s_base, sg_id, row_local, half_id);
-            rescale_one(o5, sg_s_base, sg_id, row_local, half_id);
-            rescale_one(o6, sg_s_base, sg_id, row_local, half_id);
-            rescale_one(o7, sg_s_base, sg_id, row_local, half_id);
-          } else {
-            subgroupBarrier();
+            // Zero-LDS-roundtrip in-register accumulator rescaling via stride=0 ColumnMajor broadcast!
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> rs_mat;
+            coopMatLoad(rs_mat, smemRowScale, sg_id * 16u, 0u, gl_CooperativeMatrixLayoutColumnMajor);
+            for (int i = 0; i < o0.length(); ++i) {
+              o0[i] *= rs_mat[i]; o1[i] *= rs_mat[i]; o2[i] *= rs_mat[i]; o3[i] *= rs_mat[i];
+              o4[i] *= rs_mat[i]; o5[i] *= rs_mat[i]; o6[i] *= rs_mat[i]; o7[i] *= rs_mat[i];
+            }
           }
+          subgroupBarrier();
 
           // Write FP16 P[16, 16] directly into smemS (reusing smemS after S/rescale finish).
           smemS[sg_s_base + row_local * 2u + half_id] =
