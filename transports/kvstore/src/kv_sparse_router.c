@@ -117,6 +117,121 @@ __attribute__((target("avx512f"))) static float dot_f32_avx512(const float* a,
   return sum;
 }
 
+/* Q-in-ZMM 4-way batched 128-dim landmark scorer: hoists query_vec[0..127] into
+ * 8 ZMM registers once per layer and scores 4 matching pages in parallel,
+ * eliminating per-page indirect calls, Q reloads, and horizontal-add stalls. */
+__attribute__((target("avx512f"))) static uint32_t score_layer_128_avx512(
+    const mf_vkv_page_id_t* ids, const uint32_t* tcs, const float* vecs,
+    uint32_t n, uint64_t seq_id, const float* q, mf_cand_t* dst,
+    uint32_t* out_total_tokens, uint32_t* out_max_chunk) {
+  const __m512 q0 = _mm512_loadu_ps(q + 0U);
+  const __m512 q1 = _mm512_loadu_ps(q + 16U);
+  const __m512 q2 = _mm512_loadu_ps(q + 32U);
+  const __m512 q3 = _mm512_loadu_ps(q + 48U);
+  const __m512 q4 = _mm512_loadu_ps(q + 64U);
+  const __m512 q5 = _mm512_loadu_ps(q + 80U);
+  const __m512 q6 = _mm512_loadu_ps(q + 96U);
+  const __m512 q7 = _mm512_loadu_ps(q + 112U);
+
+  uint32_t match_count = 0U;
+  uint32_t total_tokens = 0U;
+  uint32_t max_chunk_idx = 0U;
+  uint32_t i = 0U;
+  while (i < n) {
+    if (i + 3U < n && ids[i].seq_id == seq_id && ids[i + 1U].seq_id == seq_id &&
+        ids[i + 2U].seq_id == seq_id && ids[i + 3U].seq_id == seq_id) {
+      if (i + 7U < n) {
+        __builtin_prefetch(vecs + (size_t)(i + 4U) * 128U, 0, 1);
+        __builtin_prefetch(vecs + (size_t)(i + 5U) * 128U, 0, 1);
+        __builtin_prefetch(vecs + (size_t)(i + 6U) * 128U, 0, 1);
+        __builtin_prefetch(vecs + (size_t)(i + 7U) * 128U, 0, 1);
+      }
+      const float* v0 = vecs + (size_t)(i + 0U) * 128U;
+      const float* v1 = vecs + (size_t)(i + 1U) * 128U;
+      const float* v2 = vecs + (size_t)(i + 2U) * 128U;
+      const float* v3 = vecs + (size_t)(i + 3U) * 128U;
+
+      __m512 a0 = _mm512_mul_ps(q0, _mm512_loadu_ps(v0 + 0U));
+      __m512 a1 = _mm512_mul_ps(q0, _mm512_loadu_ps(v1 + 0U));
+      __m512 a2 = _mm512_mul_ps(q0, _mm512_loadu_ps(v2 + 0U));
+      __m512 a3 = _mm512_mul_ps(q0, _mm512_loadu_ps(v3 + 0U));
+
+      __m512 b0 = _mm512_mul_ps(q1, _mm512_loadu_ps(v0 + 16U));
+      __m512 b1 = _mm512_mul_ps(q1, _mm512_loadu_ps(v1 + 16U));
+      __m512 b2 = _mm512_mul_ps(q1, _mm512_loadu_ps(v2 + 16U));
+      __m512 b3 = _mm512_mul_ps(q1, _mm512_loadu_ps(v3 + 16U));
+
+      a0 = _mm512_fmadd_ps(q2, _mm512_loadu_ps(v0 + 32U), a0);
+      a1 = _mm512_fmadd_ps(q2, _mm512_loadu_ps(v1 + 32U), a1);
+      a2 = _mm512_fmadd_ps(q2, _mm512_loadu_ps(v2 + 32U), a2);
+      a3 = _mm512_fmadd_ps(q2, _mm512_loadu_ps(v3 + 32U), a3);
+
+      b0 = _mm512_fmadd_ps(q3, _mm512_loadu_ps(v0 + 48U), b0);
+      b1 = _mm512_fmadd_ps(q3, _mm512_loadu_ps(v1 + 48U), b1);
+      b2 = _mm512_fmadd_ps(q3, _mm512_loadu_ps(v2 + 48U), b2);
+      b3 = _mm512_fmadd_ps(q3, _mm512_loadu_ps(v3 + 48U), b3);
+
+      a0 = _mm512_fmadd_ps(q4, _mm512_loadu_ps(v0 + 64U), a0);
+      a1 = _mm512_fmadd_ps(q4, _mm512_loadu_ps(v1 + 64U), a1);
+      a2 = _mm512_fmadd_ps(q4, _mm512_loadu_ps(v2 + 64U), a2);
+      a3 = _mm512_fmadd_ps(q4, _mm512_loadu_ps(v3 + 64U), a3);
+
+      b0 = _mm512_fmadd_ps(q5, _mm512_loadu_ps(v0 + 80U), b0);
+      b1 = _mm512_fmadd_ps(q5, _mm512_loadu_ps(v1 + 80U), b1);
+      b2 = _mm512_fmadd_ps(q5, _mm512_loadu_ps(v2 + 80U), b2);
+      b3 = _mm512_fmadd_ps(q5, _mm512_loadu_ps(v3 + 80U), b3);
+
+      a0 = _mm512_fmadd_ps(q6, _mm512_loadu_ps(v0 + 96U), a0);
+      a1 = _mm512_fmadd_ps(q6, _mm512_loadu_ps(v1 + 96U), a1);
+      a2 = _mm512_fmadd_ps(q6, _mm512_loadu_ps(v2 + 96U), a2);
+      a3 = _mm512_fmadd_ps(q6, _mm512_loadu_ps(v3 + 96U), a3);
+
+      b0 = _mm512_fmadd_ps(q7, _mm512_loadu_ps(v0 + 112U), b0);
+      b1 = _mm512_fmadd_ps(q7, _mm512_loadu_ps(v1 + 112U), b1);
+      b2 = _mm512_fmadd_ps(q7, _mm512_loadu_ps(v2 + 112U), b2);
+      b3 = _mm512_fmadd_ps(q7, _mm512_loadu_ps(v3 + 112U), b3);
+
+      dst[match_count + 0U].id = ids[i + 0U];
+      dst[match_count + 0U].score = _mm512_reduce_add_ps(_mm512_add_ps(a0, b0));
+      dst[match_count + 1U].id = ids[i + 1U];
+      dst[match_count + 1U].score = _mm512_reduce_add_ps(_mm512_add_ps(a1, b1));
+      dst[match_count + 2U].id = ids[i + 2U];
+      dst[match_count + 2U].score = _mm512_reduce_add_ps(_mm512_add_ps(a2, b2));
+      dst[match_count + 3U].id = ids[i + 3U];
+      dst[match_count + 3U].score = _mm512_reduce_add_ps(_mm512_add_ps(a3, b3));
+
+      match_count += 4U;
+      total_tokens += tcs[i] + tcs[i + 1U] + tcs[i + 2U] + tcs[i + 3U];
+      for (uint32_t k = 0U; k < 4U; ++k) {
+        if (ids[i + k].chunk_idx > max_chunk_idx) max_chunk_idx = ids[i + k].chunk_idx;
+      }
+      i += 4U;
+      continue;
+    }
+    if (ids[i].seq_id == seq_id) {
+      const float* v = vecs + (size_t)i * 128U;
+      __m512 s0 = _mm512_mul_ps(q0, _mm512_loadu_ps(v + 0U));
+      __m512 s1 = _mm512_mul_ps(q1, _mm512_loadu_ps(v + 16U));
+      __m512 s2 = _mm512_mul_ps(q2, _mm512_loadu_ps(v + 32U));
+      __m512 s3 = _mm512_mul_ps(q3, _mm512_loadu_ps(v + 48U));
+      s0 = _mm512_fmadd_ps(q4, _mm512_loadu_ps(v + 64U), s0);
+      s1 = _mm512_fmadd_ps(q5, _mm512_loadu_ps(v + 80U), s1);
+      s2 = _mm512_fmadd_ps(q6, _mm512_loadu_ps(v + 96U), s2);
+      s3 = _mm512_fmadd_ps(q7, _mm512_loadu_ps(v + 112U), s3);
+      dst[match_count].id = ids[i];
+      dst[match_count].score = _mm512_reduce_add_ps(_mm512_add_ps(_mm512_add_ps(s0, s1),
+                                                                  _mm512_add_ps(s2, s3)));
+      match_count++;
+      total_tokens += tcs[i];
+      if (ids[i].chunk_idx > max_chunk_idx) max_chunk_idx = ids[i].chunk_idx;
+    }
+    ++i;
+  }
+  *out_total_tokens = total_tokens;
+  *out_max_chunk = max_chunk_idx;
+  return match_count;
+}
+
 __attribute__((target("avx2,fma"))) static float dot_f32_avx2(const float* a,
                                                               const float* b,
                                                               uint32_t n) {
@@ -449,14 +564,6 @@ static int ensure_router_scratch(mf_kv_sparse_router_t* r, uint32_t need) {
   return 0;
 }
 
-static int cmp_cand_score_desc(const void* a, const void* b) {
-  const mf_cand_t* ca = (const mf_cand_t*)a;
-  const mf_cand_t* cb = (const mf_cand_t*)b;
-  if (ca->score > cb->score) return -1;
-  if (ca->score < cb->score) return 1;
-  return (ca->id.chunk_idx < cb->id.chunk_idx) ? -1 : 1;
-}
-
 static int cmp_cand_chunk_asc(const void* a, const void* b) {
   const mf_cand_t* ca = (const mf_cand_t*)a;
   const mf_cand_t* cb = (const mf_cand_t*)b;
@@ -468,6 +575,34 @@ static int cmp_cand_chunk_asc(const void* a, const void* b) {
 static inline int cand_better(mf_cand_t a, mf_cand_t b) {
   if (a.score != b.score) return a.score > b.score;
   return a.id.chunk_idx < b.id.chunk_idx;
+}
+
+static inline void sort_cands_score_desc(mf_cand_t* arr, uint32_t n) {
+  for (uint32_t i = 1U; i < n; ++i) {
+    mf_cand_t v = arr[i];
+    uint32_t j = i;
+    while (j > 0U && cand_better(v, arr[j - 1U])) {
+      arr[j] = arr[j - 1U];
+      --j;
+    }
+    arr[j] = v;
+  }
+}
+
+static inline void sort_sel_chunk_asc(mf_vkv_page_id_t* pages, float* scores,
+                                      uint32_t n) {
+  for (uint32_t i = 1U; i < n; ++i) {
+    mf_vkv_page_id_t pid = pages[i];
+    float sc = scores[i];
+    uint32_t j = i;
+    while (j > 0U && pages[j - 1U].chunk_idx > pid.chunk_idx) {
+      pages[j] = pages[j - 1U];
+      scores[j] = scores[j - 1U];
+      --j;
+    }
+    pages[j] = pid;
+    scores[j] = sc;
+  }
 }
 
 /* Extract exact top-K candidates in descending order in O(n * log K) using a
@@ -512,7 +647,7 @@ static uint32_t select_top_k_desc(const mf_cand_t* middle, uint32_t n_mid,
       }
     }
   }
-  qsort(out_top, hsz, sizeof(mf_cand_t), cmp_cand_score_desc);
+  sort_cands_score_desc(out_top, hsz);
   return hsz;
 }
 
@@ -545,18 +680,26 @@ int mf_kv_sparse_router_select_ex(mf_kv_sparse_router_t* router, uint64_t seq_id
     const uint32_t dim = router->summary_dim;
     mf_cand_t* dst = router->scratch_all;
     const mf_dot_f32_fn dot_fn = resolve_dot_f32();
-    for (uint32_t i = 0U; i < n; ++i) {
-      if (ids[i].seq_id != seq_id) continue;
-#if defined(__GNUC__) || defined(__clang__)
-      if (i + 2U < n) {
-        __builtin_prefetch(vecs + (size_t)(i + 2U) * (size_t)dim, 0, 1);
-      }
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    if (dim == 128U && dot_fn == dot_f32_avx512) {
+      match_count = score_layer_128_avx512(ids, tcs, vecs, n, seq_id, query_vec,
+                                           dst, &total_tokens, &max_chunk_idx);
+    } else
 #endif
-      dst[match_count].id = ids[i];
-      dst[match_count].score = dot_fn(query_vec, vecs + (size_t)i * (size_t)dim, dim);
-      match_count++;
-      total_tokens += tcs[i];
-      if (ids[i].chunk_idx > max_chunk_idx) max_chunk_idx = ids[i].chunk_idx;
+    {
+      for (uint32_t i = 0U; i < n; ++i) {
+        if (ids[i].seq_id != seq_id) continue;
+#if defined(__GNUC__) || defined(__clang__)
+        if (i + 2U < n) {
+          __builtin_prefetch(vecs + (size_t)(i + 2U) * (size_t)dim, 0, 1);
+        }
+#endif
+        dst[match_count].id = ids[i];
+        dst[match_count].score = dot_fn(query_vec, vecs + (size_t)i * (size_t)dim, dim);
+        match_count++;
+        total_tokens += tcs[i];
+        if (ids[i].chunk_idx > max_chunk_idx) max_chunk_idx = ids[i].chunk_idx;
+      }
     }
   } else {
     for (uint32_t i = 0U; i < router->max_pages; ++i) {
@@ -622,8 +765,6 @@ int mf_kv_sparse_router_select_ex(mf_kv_sparse_router_t* router, uint64_t seq_id
     }
   }
 
-  qsort(mandatory, n_mand, sizeof(mf_cand_t), cmp_cand_chunk_asc);
-
   uint32_t take_mid = top_k_cold;
   if (take_mid > n_mid) take_mid = n_mid;
   uint32_t want_total = take_mid + ((out_runner_ups != NULL) ? spec_extra : 0U);
@@ -652,17 +793,8 @@ int mf_kv_sparse_router_select_ex(mf_kv_sparse_router_t* router, uint64_t seq_id
     *out_runner_up_count = r_cnt;
   }
 
-  /* Sort final selection by chunk_idx ascending so KV token order stays causal. */
-  mf_cand_t final_buf[MF_SPARSE_MAX_SELECTED];
-  for (uint32_t i = 0U; i < out_n; ++i) {
-    final_buf[i].id = out_sel->pages[i];
-    final_buf[i].score = out_sel->scores[i];
-  }
-  qsort(final_buf, out_n, sizeof(mf_cand_t), cmp_cand_chunk_asc);
-  for (uint32_t i = 0U; i < out_n; ++i) {
-    out_sel->pages[i] = final_buf[i].id;
-    out_sel->scores[i] = final_buf[i].score;
-  }
+  /* Sort final selection in-place by chunk_idx ascending so KV token order stays causal. */
+  sort_sel_chunk_asc(out_sel->pages, out_sel->scores, out_n);
 
   out_sel->count = out_n;
   out_sel->dense_bypass = 0U;

@@ -10,6 +10,12 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#endif
 
 #include "metaflux/transports/blockio.h"
 #include "metaflux/transports/nvme_selfcheck.h"
@@ -17,6 +23,89 @@
 #define MF_VKV_ALIGN 4096U
 #define MF_VKV_DEFAULT_MAX_PAGES 65536U
 #define MF_VKV_IO_TIMEOUT_NS (5000ULL * 1000ULL * 1000ULL)
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx512f"))) static void kv_pager_copy_nt_avx512(
+    void* dst_p, const void* src_p, size_t len) {
+  uint8_t* dst = (uint8_t*)dst_p;
+  const uint8_t* src = (const uint8_t*)src_p;
+  size_t i = 0U;
+  for (; i + 256U <= len; i += 256U) {
+    __m512i v0 = _mm512_loadu_si512((const void*)(src + i + 0U));
+    __m512i v1 = _mm512_loadu_si512((const void*)(src + i + 64U));
+    __m512i v2 = _mm512_loadu_si512((const void*)(src + i + 128U));
+    __m512i v3 = _mm512_loadu_si512((const void*)(src + i + 192U));
+    _mm512_stream_si512((__m512i*)(dst + i + 0U), v0);
+    _mm512_stream_si512((__m512i*)(dst + i + 64U), v1);
+    _mm512_stream_si512((__m512i*)(dst + i + 128U), v2);
+    _mm512_stream_si512((__m512i*)(dst + i + 192U), v3);
+  }
+  if (i < len) memcpy(dst + i, src + i, len - i);
+}
+
+__attribute__((target("avx2"))) static void kv_pager_copy_nt_avx2(
+    void* dst_p, const void* src_p, size_t len) {
+  uint8_t* dst = (uint8_t*)dst_p;
+  const uint8_t* src = (const uint8_t*)src_p;
+  size_t i = 0U;
+  for (; i + 128U <= len; i += 128U) {
+    __m256i v0 = _mm256_loadu_si256((const __m256i*)(src + i + 0U));
+    __m256i v1 = _mm256_loadu_si256((const __m256i*)(src + i + 32U));
+    __m256i v2 = _mm256_loadu_si256((const __m256i*)(src + i + 64U));
+    __m256i v3 = _mm256_loadu_si256((const __m256i*)(src + i + 96U));
+    _mm256_stream_si256((__m256i*)(dst + i + 0U), v0);
+    _mm256_stream_si256((__m256i*)(dst + i + 32U), v1);
+    _mm256_stream_si256((__m256i*)(dst + i + 64U), v2);
+    _mm256_stream_si256((__m256i*)(dst + i + 96U), v3);
+  }
+  if (i < len) memcpy(dst + i, src + i, len - i);
+}
+#endif
+
+static int kv_pager_nt_mode(void) {
+  static int mode = -1;
+  if (mode < 0) {
+    const char* env = getenv("MF_KV_PAGER_NT");
+    if (env != NULL && strcmp(env, "0") == 0) {
+      mode = 0;
+    } else {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+      __builtin_cpu_init();
+      mode = __builtin_cpu_supports("avx512f")
+                 ? 2
+                 : (__builtin_cpu_supports("avx2") ? 1 : 0);
+#else
+      mode = 0;
+#endif
+    }
+  }
+  return mode;
+}
+
+static inline void kv_pager_copy_page(void* dst, const void* src, size_t len,
+                                      int nt_mode) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+  if (nt_mode == 2 && (((uintptr_t)dst & 63U) == 0U)) {
+    kv_pager_copy_nt_avx512(dst, src, len);
+    return;
+  }
+  if (nt_mode == 1 && (((uintptr_t)dst & 31U) == 0U)) {
+    kv_pager_copy_nt_avx2(dst, src, len);
+    return;
+  }
+#else
+  (void)nt_mode;
+#endif
+  memcpy(dst, src, len);
+}
+
+static inline void kv_pager_copy_fence(int nt_mode) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+  if (nt_mode > 0) _mm_sfence();
+#else
+  (void)nt_mode;
+#endif
+}
 
 typedef enum mf_vkv_state_e {
   MF_VKV_EMPTY = 0,
@@ -442,6 +531,9 @@ int mf_kv_pager_open(const mf_kv_pager_opts_t* opts,
     free(p);
     return MF_KV_ERR_NOMEM;
   }
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+  (void)madvise(slab, p->slab_bytes, MADV_HUGEPAGE);
+#endif
   memset(slab, 0, p->slab_bytes);
   p->slab_base = (uint8_t*)slab;
 
@@ -459,8 +551,8 @@ int mf_kv_pager_open(const mf_kv_pager_opts_t* opts,
     const uint64_t l2n = opts->l2_cache_bytes / (uint64_t)page_bytes;
     if (l2n <= (uint64_t)UINT32_MAX / 2ULL) {
       void* l2 = NULL;
-      if (posix_memalign(&l2, MF_VKV_ALIGN, (size_t)l2n * (size_t)page_bytes) == 0 &&
-          l2 != NULL) {
+      const size_t l2_bytes = (size_t)l2n * (size_t)page_bytes;
+      if (posix_memalign(&l2, MF_VKV_ALIGN, l2_bytes) == 0 && l2 != NULL) {
         p->l2_of_cold = (uint32_t*)malloc((size_t)p->cold_slot_count * sizeof(uint32_t));
         p->l2_owner = (uint32_t*)malloc((size_t)l2n * sizeof(uint32_t));
         p->l2_ref = (uint8_t*)calloc((size_t)l2n, sizeof(uint8_t));
@@ -989,11 +1081,14 @@ int mf_kv_pager_begin_prefetch(mf_kv_pager_t* pager,
 
   pthread_mutex_unlock(&pager->mu);
   if (l2n > 0U) {
+    const int nt_mode = kv_pager_nt_mode();
     for (uint32_t k = 0; k < l2n; ++k) {
-      memcpy(hot_slot_host_ptr(pager, l2_hslot[k]),
-             pager->l2_base + (size_t)l2_slot[k] * (size_t)pager->page_bytes,
-             pager->page_bytes);
+      kv_pager_copy_page(
+          hot_slot_host_ptr(pager, l2_hslot[k]),
+          pager->l2_base + (size_t)l2_slot[k] * (size_t)pager->page_bytes,
+          pager->page_bytes, nt_mode);
     }
+    kv_pager_copy_fence(nt_mode);
     pthread_mutex_lock(&pager->mu);
     for (uint32_t k = 0; k < l2n; ++k) {
       mf_vkv_page_entry_t* e = &pager->pages[l2_eidx[k]];
@@ -1073,10 +1168,13 @@ int mf_kv_pager_finish_prefetch(mf_kv_pager_t* pager,
   pthread_mutex_unlock(&pager->mu);
 
   if (l2_ins_n > 0U) {
+    const int nt_mode = kv_pager_nt_mode();
     for (uint32_t i = 0U; i < l2_ins_n; ++i) {
-      memcpy(pager->l2_base + (size_t)l2_victim[i] * (size_t)pager->page_bytes,
-             hot_slot_host_ptr(pager, l2_hslot[i]), pager->page_bytes);
+      kv_pager_copy_page(
+          pager->l2_base + (size_t)l2_victim[i] * (size_t)pager->page_bytes,
+          hot_slot_host_ptr(pager, l2_hslot[i]), pager->page_bytes, nt_mode);
     }
+    kv_pager_copy_fence(nt_mode);
     pthread_mutex_lock(&pager->mu);
     for (uint32_t i = 0U; i < l2_ins_n; ++i) {
       const uint32_t vslot = l2_victim[i];
