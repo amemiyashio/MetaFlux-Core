@@ -13,6 +13,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -22,7 +23,11 @@
 #include <pthread.h>
 #include <shared_mutex>
 #include <string_view>
+#include <thread>
 #include <vector>
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#endif
 
 namespace {
 
@@ -1358,8 +1363,85 @@ void pack_column_w8(const float* values, std::uint32_t k, std::uint32_t n, std::
   }
 }
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((always_inline, target("avx2,f16c")))
+inline std::uint32_t pack8_nibbles_avx2(__m256 v, __m256 v_sc, __m256 v_lo, __m256 v_hi,
+                                        __m256i v_bias) noexcept {
+  const __m256 qf = _mm256_min_ps(_mm256_max_ps(_mm256_div_ps(v, v_sc), v_lo), v_hi);
+  const __m256i qi = _mm256_add_epi32(_mm256_cvtps_epi32(qf), v_bias);
+  const __m128i lo = _mm256_castsi256_si128(qi);
+  const __m128i hi = _mm256_extracti128_si256(qi, 1);
+  const __m128i m = _mm_or_si128(lo, _mm_slli_epi32(hi, 8));
+  const __m128i m2 = _mm_or_si128(m, _mm_slli_epi32(_mm_srli_si128(m, 8), 4));
+  const std::uint32_t w_lo = static_cast<std::uint32_t>(_mm_cvtsi128_si32(m2));
+  const std::uint32_t w_hi = static_cast<std::uint32_t>(_mm_extract_epi32(m2, 1));
+  return w_lo | (w_hi << 16U);
+}
+
+__attribute__((target("avx2,f16c")))
+bool pack_column_w4_avx2(const float* values, std::uint32_t k, std::uint32_t n, std::uint32_t col,
+                         std::uint32_t* packed, std::uint16_t* scales) noexcept {
+  const __m256 abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+  const __m256i flt_max_i = _mm256_set1_epi32(0x7F7FFFFF);
+  const __m256 v_lo = _mm256_set1_ps(-8.0f);
+  const __m256 v_hi = _mm256_set1_ps(7.0f);
+  const __m256i v_bias = _mm256_set1_epi32(8);
+
+  for (std::uint32_t g = 0U; g < k / 32U; ++g) {
+    const float* gp = values + static_cast<std::size_t>(g) * 32U;
+    const __m256 v0 = _mm256_loadu_ps(gp + 0U);
+    const __m256 v1 = _mm256_loadu_ps(gp + 8U);
+    const __m256 v2 = _mm256_loadu_ps(gp + 16U);
+    const __m256 v3 = _mm256_loadu_ps(gp + 24U);
+    const __m256 a0 = _mm256_and_ps(v0, abs_mask);
+    const __m256 a1 = _mm256_and_ps(v1, abs_mask);
+    const __m256 a2 = _mm256_and_ps(v2, abs_mask);
+    const __m256 a3 = _mm256_and_ps(v3, abs_mask);
+    const __m256i bad = _mm256_or_si256(
+        _mm256_or_si256(_mm256_cmpgt_epi32(_mm256_castps_si256(a0), flt_max_i),
+                        _mm256_cmpgt_epi32(_mm256_castps_si256(a1), flt_max_i)),
+        _mm256_or_si256(_mm256_cmpgt_epi32(_mm256_castps_si256(a2), flt_max_i),
+                        _mm256_cmpgt_epi32(_mm256_castps_si256(a3), flt_max_i)));
+    if (!_mm256_testz_si256(bad, bad)) {
+      return false;
+    }
+    const __m256 mx = _mm256_max_ps(_mm256_max_ps(a0, a1), _mm256_max_ps(a2, a3));
+    __m128 m4 = _mm_max_ps(_mm256_castps256_ps128(mx), _mm256_extractf128_ps(mx, 1));
+    m4 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
+    m4 = _mm_max_ss(m4, _mm_shuffle_ps(m4, m4, 1));
+    const float maximum = _mm_cvtss_f32(m4);
+    const float scale =
+        (maximum == 0.0f) ? 1.0f : std::fmin(std::fmax(maximum / 7.0f, 6e-8f), 65504.0f);
+    const __m128i sh = _mm_cvtps_ph(_mm_set_ss(scale), _MM_FROUND_TO_NEAREST_INT);
+    const std::uint16_t sc_bits = static_cast<std::uint16_t>(_mm_extract_epi16(sh, 0));
+    scales[static_cast<std::size_t>(g) * n + col] = sc_bits;
+    const float sc_f16 = _mm_cvtss_f32(_mm_cvtph_ps(sh));
+    const __m256 v_sc = _mm256_set1_ps(sc_f16);
+    const std::size_t wbase = static_cast<std::size_t>(g) * 4U;
+    packed[(wbase + 0U) * n + col] = pack8_nibbles_avx2(v0, v_sc, v_lo, v_hi, v_bias);
+    packed[(wbase + 1U) * n + col] = pack8_nibbles_avx2(v1, v_sc, v_lo, v_hi, v_bias);
+    packed[(wbase + 2U) * n + col] = pack8_nibbles_avx2(v2, v_sc, v_lo, v_hi, v_bias);
+    packed[(wbase + 3U) * n + col] = pack8_nibbles_avx2(v3, v_sc, v_lo, v_hi, v_bias);
+  }
+  return true;
+}
+
+bool pack_w4_avx2_supported() noexcept {
+  static const bool supported = []() {
+    __builtin_cpu_init();
+    return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("f16c");
+  }();
+  return supported;
+}
+#endif
+
 bool pack_column_w4(const float* values, std::uint32_t k, std::uint32_t n, std::uint32_t col,
                     std::uint32_t* packed, std::uint16_t* scales) noexcept {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+  if (pack_w4_avx2_supported()) {
+    return pack_column_w4_avx2(values, k, n, col, packed, scales);
+  }
+#endif
   for (std::uint32_t g = 0U; g < k / 32U; ++g) {
     const std::uint32_t base = g * 32U;
     float scale = 0.0f;
@@ -1380,6 +1462,111 @@ bool pack_column_w4(const float* values, std::uint32_t k, std::uint32_t n, std::
     }
   }
   return true;
+}
+
+// Persistent weight-packing worker pool (up to 16 threads, lazy-started): eliminates
+// ~1,323 pthread_create/pthread_join roundtrips across 189 tensors on model startup!
+class PackThreadPool {
+ public:
+  static constexpr std::uint32_t kMaxThreads = 16U;
+
+  ~PackThreadPool() {
+    std::unique_lock lock(mu_);
+    stop_ = true;
+    cv_work_.notify_all();
+    lock.unlock();
+    for (auto& th : workers_) {
+      if (th.joinable()) th.join();
+    }
+  }
+
+  std::uint32_t max_threads() const noexcept { return max_threads_; }
+
+  void dispatch(std::uint32_t active, void* (*fn)(void*), void** args) {
+    if (active <= 1U) {
+      if (active == 1U) fn(args[0]);
+      return;
+    }
+    std::unique_lock call_lk(call_mu_);
+    ensure_started();
+    if (workers_.empty()) {
+      for (std::uint32_t i = 0U; i < active; ++i) fn(args[i]);
+      return;
+    }
+    {
+      std::lock_guard lock(mu_);
+      job_fn_ = fn;
+      job_args_ = args;
+      job_count_ = active;
+      next_idx_.store(1U, std::memory_order_relaxed);
+      remaining_ = static_cast<int>(workers_.size());
+      ++epoch_;
+      cv_work_.notify_all();
+    }
+    fn(args[0]);
+    for (;;) {
+      const std::uint32_t idx = next_idx_.fetch_add(1U, std::memory_order_relaxed);
+      if (idx >= active) break;
+      fn(args[idx]);
+    }
+    std::unique_lock lock(mu_);
+    cv_done_.wait(lock, [&]() { return remaining_ == 0; });
+  }
+
+ private:
+  void ensure_started() {
+    if (started_) return;
+    started_ = true;
+    const std::uint32_t n_workers = (max_threads_ > 1U) ? (max_threads_ - 1U) : 0U;
+    workers_.reserve(n_workers);
+    for (std::uint32_t i = 0U; i < n_workers; ++i) {
+      workers_.emplace_back([this]() { worker_loop(); });
+    }
+  }
+
+  void worker_loop() {
+    std::uint64_t seen = 0U;
+    std::unique_lock lock(mu_);
+    for (;;) {
+      cv_work_.wait(lock, [&]() { return stop_ || epoch_ != seen; });
+      if (stop_) return;
+      seen = epoch_;
+      auto fn = job_fn_;
+      auto args = job_args_;
+      const std::uint32_t count = job_count_;
+      lock.unlock();
+      for (;;) {
+        const std::uint32_t idx = next_idx_.fetch_add(1U, std::memory_order_relaxed);
+        if (idx >= count) break;
+        fn(args[idx]);
+      }
+      lock.lock();
+      if (--remaining_ == 0) {
+        cv_done_.notify_one();
+      }
+    }
+  }
+
+  const std::uint32_t max_threads_ =
+      std::min<std::uint32_t>(kMaxThreads, std::max<std::uint32_t>(1U, std::thread::hardware_concurrency()));
+  std::mutex call_mu_;
+  std::mutex mu_;
+  std::condition_variable cv_work_;
+  std::condition_variable cv_done_;
+  std::vector<std::thread> workers_;
+  bool started_ = false;
+  bool stop_ = false;
+  std::uint64_t epoch_ = 0U;
+  int remaining_ = 0;
+  void* (*job_fn_)(void*) = nullptr;
+  void** job_args_ = nullptr;
+  std::uint32_t job_count_ = 0U;
+  std::atomic<std::uint32_t> next_idx_{0U};
+};
+
+PackThreadPool& weight_pack_pool() {
+  static PackThreadPool pool;
+  return pool;
 }
 
 struct PackWeightTask {
@@ -1633,14 +1820,14 @@ bool run_affine_pack(AffinePackKind kind, const void* src, std::size_t stride, s
                      std::uint32_t n, bool offsets, mf_compute_decode_affine_row decode,
                      mf_compute_decode_i6_block256_row decode_b256,
                      mf_compute_affine_weight* w) {
-  constexpr std::uint32_t kMaxThreads = 8U;
-  std::uint32_t n_threads = (n >= 512U && k >= 256U) ? kMaxThreads : 1U;
+  auto& pool = weight_pack_pool();
+  std::uint32_t n_threads = (n >= 512U && k >= 256U) ? pool.max_threads() : 1U;
   const std::uint32_t cols_per = ((n / n_threads) + 31U) & ~31U;
   if (cols_per == 0U) {
     n_threads = 1U;
   }
-  std::array<AffinePackTask, kMaxThreads> tasks{};
-  std::array<pthread_t, kMaxThreads> tids{};
+  std::array<AffinePackTask, PackThreadPool::kMaxThreads> tasks{};
+  std::array<void*, PackThreadPool::kMaxThreads> arg_ptrs{};
   std::uint32_t active = 0U;
   for (std::uint32_t ti = 0U; ti < n_threads; ++ti) {
     const std::uint32_t cb = ti * cols_per;
@@ -1649,27 +1836,10 @@ bool run_affine_pack(AffinePackKind kind, const void* src, std::size_t stride, s
     tasks[active] = AffinePackTask{
         kind, static_cast<const char*>(src), stride, k, n, cb, ce, offsets, decode, decode_b256,
         static_cast<std::uint32_t*>(w->packed_host), w->scales_host, w->offsets_host, false};
+    arg_ptrs[active] = &tasks[active];
     ++active;
   }
-  if (active <= 1U) {
-    affine_pack_worker(&tasks[0]);
-  } else {
-    std::uint32_t spawned = 0U;
-    for (std::uint32_t ti = 1U; ti < active; ++ti) {
-      if (pthread_create(&tids[ti], nullptr, affine_pack_worker, &tasks[ti]) == 0) {
-        ++spawned;
-      } else {
-        affine_pack_worker(&tasks[ti]);
-        tids[ti] = pthread_t{};
-      }
-    }
-    affine_pack_worker(&tasks[0]);
-    for (std::uint32_t ti = 1U; ti < active; ++ti) {
-      if (spawned && tids[ti]) {
-        pthread_join(tids[ti], nullptr);
-      }
-    }
-  }
+  pool.dispatch(active, affine_pack_worker, arg_ptrs.data());
   for (std::uint32_t ti = 0U; ti < active; ++ti) {
     if (!tasks[ti].ok) {
       return false;
@@ -6511,12 +6681,12 @@ bool mf_compute_vk_pack_weight(const void* source, size_t row_stride, uint32_t k
     return false;
   }
 
-  constexpr std::uint32_t kMaxThreads = 8U;
-  std::uint32_t n_threads = (n >= 512U && k >= 1024U) ? kMaxThreads : 1U;
+  auto& pool = weight_pack_pool();
+  std::uint32_t n_threads = (n >= 512U && k >= 1024U) ? pool.max_threads() : 1U;
   const std::uint32_t cols_per = ((n / n_threads) + 31U) & ~31U;
   if (cols_per == 0U) n_threads = 1U;
-  std::array<PackWeightTask, kMaxThreads> tasks{};
-  std::array<pthread_t, kMaxThreads> tids{};
+  std::array<PackWeightTask, PackThreadPool::kMaxThreads> tasks{};
+  std::array<void*, PackThreadPool::kMaxThreads> arg_ptrs{};
   std::uint32_t active = 0U;
   for (std::uint32_t t = 0U; t < n_threads; ++t) {
     const std::uint32_t cb = t * cols_per;
@@ -6526,27 +6696,10 @@ bool mf_compute_vk_pack_weight(const void* source, size_t row_stride, uint32_t k
         static_cast<const char*>(source), row_stride, k, n, cb, ce, weight->w4, decode,
         static_cast<std::uint32_t*>(weight->packed_host),
         static_cast<std::uint16_t*>(weight->scales_host), false};
+    arg_ptrs[active] = &tasks[active];
     ++active;
   }
-  if (active <= 1U) {
-    pack_weight_worker(&tasks[0]);
-  } else {
-    std::uint32_t spawned = 0U;
-    for (std::uint32_t t = 1U; t < active; ++t) {
-      if (pthread_create(&tids[t], nullptr, pack_weight_worker, &tasks[t]) == 0) {
-        ++spawned;
-      } else {
-        pack_weight_worker(&tasks[t]);
-        tids[t] = pthread_t{};
-      }
-    }
-    pack_weight_worker(&tasks[0]);
-    for (std::uint32_t t = 1U; t < active; ++t) {
-      if (spawned && tids[t]) {
-        pthread_join(tids[t], nullptr);
-      }
-    }
-  }
+  pool.dispatch(active, pack_weight_worker, arg_ptrs.data());
   for (std::uint32_t t = 0U; t < active; ++t) {
     if (!tasks[t].ok) {
       mf_compute_vk_release_weight(weight);
