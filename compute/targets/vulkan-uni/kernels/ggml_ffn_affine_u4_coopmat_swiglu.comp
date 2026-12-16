@@ -22,6 +22,7 @@ layout(local_size_x_id = 2) in;
 
 layout(constant_id = 0) const uint SPEC_TILE_M = 64u;
 layout(constant_id = 1) const uint SPEC_SWIZZLE_TX = 0u;
+layout(constant_id = 3) const uint SPEC_TILE_N = 128u;
 
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Uvec4Buf {
   uvec4 data[];
@@ -59,7 +60,7 @@ layout(push_constant, std430) uniform Push {
 
 const uint SA_STRIDE = 9u;
 const uint SB_STRIDE = 9u;
-const uint SB_STAGE = 128u * SB_STRIDE;
+const uint SB_STAGE = SPEC_TILE_N * SB_STRIDE;
 shared uvec2 smemA[SPEC_TILE_M * SA_STRIDE];
 shared uvec2 smemB[2u * SB_STAGE];
 
@@ -79,7 +80,7 @@ void store_edge_f16(coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAcc
   const uint base = slot * 64u;
   coopMatStore(o, smemB, base, 4u, gl_CooperativeMatrixLayoutRowMajor);
   subgroupBarrier();
-  for (uint idx = lane; idx < 64u; idx += 32u) {
+  [[dont_unroll]] for (uint idx = lane; idx < 64u; idx += 32u) {
     const uint r = idx >> 2u;
     const uint c4 = (idx & 3u) << 2u;
     const uint gr = gr_base + r;
@@ -118,7 +119,7 @@ void main() {
     }
   }
 
-  const uint tile_col = wg_x * 128u;
+  const uint tile_col = wg_x * SPEC_TILE_N;
   const uint tile_row = wg_y * SPEC_TILE_M;
   if (tile_col >= pc.N || tile_row >= pc.M) {
     return;
@@ -127,18 +128,21 @@ void main() {
   const uint tid = gl_LocalInvocationID.x;
   const uint sg_id = gl_SubgroupID;
   const uint lane = gl_SubgroupInvocationID;
+  const bool is_wg128 = (SPEC_TILE_M == 16u && SPEC_TILE_N == 64u);
   const bool is_wg512 = (SPEC_TILE_M == 128u);
 
   const uint sg_row = is_wg512
                           ? ((sg_id >> 2u) * 32u)
                           : ((SPEC_TILE_M == 16u) ? 0u : ((sg_id >> 2u) * (SPEC_TILE_M >> 1u)));
-  const uint sg_col = is_wg512
-                          ? ((sg_id & 3u) * 32u)
-                          : ((SPEC_TILE_M == 16u) ? (sg_id * 16u) : ((sg_id & 3u) * 32u));
+  const uint sg_col = is_wg128
+                          ? (sg_id * 16u)
+                          : (is_wg512
+                                 ? ((sg_id & 3u) * 32u)
+                                 : ((SPEC_TILE_M == 16u) ? (sg_id * 16u) : ((sg_id & 3u) * 32u)));
   const uint sg_rows16 = (SPEC_TILE_M >= 64u) ? 2u : 1u;
   const uint sg_cols16 = (SPEC_TILE_M == 16u) ? 1u : 2u;
 
-  const bool load_up = is_wg512 ? (sg_id >= 8u) : (sg_id >= 4u);
+  const bool load_up = is_wg128 ? (sg_id >= 2u) : (is_wg512 ? (sg_id >= 8u) : (sg_id >= 4u));
 
   const uint k_u4 = pc.K >> 3u;
   const uint n4 = pc.N >> 2u;
@@ -151,9 +155,9 @@ void main() {
   const uint ga_row = tile_row + a_r;
   const bool a_valid = a_in && (ga_row < pc.M);
 
-  const uint b_tid = is_wg512 ? (tid & 255u) : (tid & 127u);
-  const uint b_q_local = is_wg512 ? (b_tid & 63u) : (b_tid & 31u);
-  const uint b_kword = is_wg512 ? (b_tid >> 6u) : (b_tid >> 5u);
+  const uint b_tid = is_wg128 ? (tid & 63u) : (is_wg512 ? (tid & 255u) : (tid & 127u));
+  const uint b_q_local = is_wg128 ? (b_tid & 15u) : (is_wg512 ? (b_tid & 63u) : (b_tid & 31u));
+  const uint b_kword = is_wg128 ? (b_tid >> 4u) : (is_wg512 ? (b_tid >> 6u) : (b_tid >> 5u));
   const uint b_col4 = (tile_col >> 2u) + b_q_local;
   const uint b_col2 = (tile_col >> 1u) + b_q_local;
   const bool b_valid = is_wg512 ? (b_col2 < n2) : (b_col4 < n4);
@@ -250,7 +254,18 @@ void main() {
       }
     }
 
-    if (SPEC_TILE_M == 128u) {
+    if (is_wg128) {
+      [[unroll]] for (uint ks = 0u; ks < 2u; ++ks) {
+        const uint kv = ks * 4u;
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a0;
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> bg, bu;
+        coopMatLoad(a0, smemA, kv, SA_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(bg, smemB, sg_col * SB_STRIDE + kv, SB_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(bu, smemB, SB_STAGE + sg_col * SB_STRIDE + kv, SB_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+        g00 = coopMatMulAdd(a0, bg, g00);
+        u00 = coopMatMulAdd(a0, bu, u00);
+      }
+    } else if (SPEC_TILE_M == 128u) {
       [[unroll]] for (uint ks = 0u; ks < 2u; ++ks) {
         const uint kv = ks * 4u;
         coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a0, a1;
@@ -329,7 +344,7 @@ void main() {
   const uint gc0 = tile_col + sg_col;
   const uint gc1 = tile_col + sg_col + 16u;
 
-  if (tile_row + SPEC_TILE_M <= pc.M && tile_col + 128u <= pc.N) {
+  if (tile_row + SPEC_TILE_M <= pc.M && tile_col + SPEC_TILE_N <= pc.N) {
     coopMatStore(o00, C1.data, gr0 * pc.N + gc0, pc.N, gl_CooperativeMatrixLayoutRowMajor);
     if (sg_cols16 == 2u) {
       coopMatStore(o01, C1.data, gr0 * pc.N + gc1, pc.N, gl_CooperativeMatrixLayoutRowMajor);

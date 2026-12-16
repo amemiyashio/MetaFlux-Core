@@ -76,7 +76,7 @@ void store_edge_f16(coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAcc
   const uint base = slot * 64u;
   coopMatStore(o, smemB, base, 4u, gl_CooperativeMatrixLayoutRowMajor);
   subgroupBarrier();
-  for (uint idx = lane; idx < 64u; idx += 32u) {
+  [[dont_unroll]] for (uint idx = lane; idx < 64u; idx += 32u) {
     const uint r = idx >> 2u;
     const uint c4 = (idx & 3u) << 2u;
     const uint gr = gr_base + r;

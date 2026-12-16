@@ -88,6 +88,7 @@ enum ShaderId : std::uint32_t {
   SH_FFN_AFFINE_U4_COOPMAT64_SWIGLU,
   SH_FFN_AFFINE_U4_COOPMAT32_SWIGLU,
   SH_FFN_AFFINE_U4_COOPMAT16_SWIGLU,
+  SH_FFN_AFFINE_U4_COOPMAT16_64_SWIGLU,
   SH_GEMV_AFFINE_M1_I8,
   SH_GEMV_AFFINE_M1_U4_OFF,
   SH_GEMV_AFFINE_M1_U4_NOOFF,
@@ -276,14 +277,16 @@ constexpr std::array<ShaderSpec, SH_COUNT> kShaderSpecs = {{
     make_spec_shader("ggml_gemm_affine_i6b_coopmat16_f16", "ggml_gemm_affine_coopmat", 56U, 4U,
                      {{{0U, 3U}, {1U, 16U}, {2U, 0U}, {3U, 1U}}}),
     // Fused Precision-Preserving Affine U4 (Q4_K) FFN Gate+Up+SwiGLU -> Direct FP16 Output.
-    make_spec_shader("ggml_ffn_affine_u4_coopmat128_swiglu", "ggml_ffn_affine_u4_coopmat_swiglu", 80U, 3U,
-                     {{{0U, 128U}, {1U, 2U}, {2U, 512U}, {}}}),
-    make_spec_shader("ggml_ffn_affine_u4_coopmat64_swiglu", "ggml_ffn_affine_u4_coopmat_swiglu", 80U, 3U,
-                     {{{0U, 64U}, {1U, 0U}, {2U, 256U}, {}}}),
-    make_spec_shader("ggml_ffn_affine_u4_coopmat32_swiglu", "ggml_ffn_affine_u4_coopmat_swiglu", 80U, 3U,
-                     {{{0U, 32U}, {1U, 0U}, {2U, 256U}, {}}}),
-    make_spec_shader("ggml_ffn_affine_u4_coopmat16_swiglu", "ggml_ffn_affine_u4_coopmat_swiglu", 80U, 3U,
-                     {{{0U, 16U}, {1U, 0U}, {2U, 256U}, {}}}),
+    make_spec_shader("ggml_ffn_affine_u4_coopmat128_swiglu", "ggml_ffn_affine_u4_coopmat_swiglu", 80U, 4U,
+                     {{{0U, 128U}, {1U, 2U}, {2U, 512U}, {3U, 128U}}}),
+    make_spec_shader("ggml_ffn_affine_u4_coopmat64_swiglu", "ggml_ffn_affine_u4_coopmat_swiglu", 80U, 4U,
+                     {{{0U, 64U}, {1U, 0U}, {2U, 256U}, {3U, 128U}}}),
+    make_spec_shader("ggml_ffn_affine_u4_coopmat32_swiglu", "ggml_ffn_affine_u4_coopmat_swiglu", 80U, 4U,
+                     {{{0U, 32U}, {1U, 0U}, {2U, 256U}, {3U, 128U}}}),
+    make_spec_shader("ggml_ffn_affine_u4_coopmat16_swiglu", "ggml_ffn_affine_u4_coopmat_swiglu", 80U, 4U,
+                     {{{0U, 16U}, {1U, 0U}, {2U, 256U}, {3U, 128U}}}),
+    make_spec_shader("ggml_ffn_affine_u4_coopmat16x64_swiglu", "ggml_ffn_affine_u4_coopmat_swiglu", 80U, 4U,
+                     {{{0U, 16U}, {1U, 0U}, {2U, 128U}, {3U, 64U}}}),
     // Affine GEMV specialized on quant mode & offset presence.
     make_spec_shader("ggml_gemv_affine_m1_i8", "ggml_gemv_affine_m1", 60U, 2U,
                      {{{0U, 0U}, {1U, 2U}, {}, {}}}),
@@ -4465,8 +4468,17 @@ bool dispatch_ffn_affine_swiglu(const mf_compute_ffn_affine_swiglu_request* req,
   const auto& s = state();
   ShaderId sh = SH_FFN_AFFINE_U4_COOPMAT64_SWIGLU;
   std::uint32_t tile_m = 64U;
-  if (s.hw_desc.batch_invariant != 0U || m <= 16U) {
+  std::uint32_t tile_n = 128U;
+  if (s.hw_desc.batch_invariant != 0U) {
     sh = SH_FFN_AFFINE_U4_COOPMAT16_SWIGLU;
+    tile_m = 16U;
+  } else if (m <= 16U) {
+    if ((n % 64U) == 0U) {
+      sh = SH_FFN_AFFINE_U4_COOPMAT16_64_SWIGLU;
+      tile_n = 64U;
+    } else {
+      sh = SH_FFN_AFFINE_U4_COOPMAT16_SWIGLU;
+    }
     tile_m = 16U;
   } else if (m <= 32U) {
     sh = SH_FFN_AFFINE_U4_COOPMAT32_SWIGLU;
@@ -4488,7 +4500,7 @@ bool dispatch_ffn_affine_swiglu(const mf_compute_ffn_affine_swiglu_request* req,
   fpc.M = m;
   fpc.N = n;
   fpc.K = k;
-  if (!submit_shader(sh, &fpc, sizeof(fpc), n / 128U, div_ceil(m, tile_m), 1U, false, true)) {
+  if (!submit_shader(sh, &fpc, sizeof(fpc), n / tile_n, div_ceil(m, tile_m), 1U, false, true)) {
     return false;
   }
   std::swap(tls.a_cpu, tls.a_alt_cpu);
@@ -4863,9 +4875,12 @@ mf_backend_status_v1 dispatch_affine_gemm(mf_compute_context* ctx,
   const std::uint32_t gemv_wg = (m == 1U) ? 256U : 64U;
   const std::uint32_t col_groups = use_coop ? (n / 128U) : div_ceil(n >> 2U, gemv_wg);
   const std::uint32_t row_groups = use_coop ? div_ceil(m, aff_plan.tile_m) : div_ceil(m, 8U);
-  const std::uint32_t split =
+  std::uint32_t split =
       use_coop ? aff_plan.split_k
                : mf_select_gemv_split_k(&state().hw_desc, m, n, k, 32U, gemv_wg * 4U);
+  if (use_coop && split > 1U && k <= 4096U && m <= 32U && col_groups >= 24U) {
+    split = 1U;
+  }
 
   const std::size_t partials_bytes =
       ((static_cast<std::size_t>(m) * split * n * sizeof(float)) + 255ULL) & ~255ULL;
