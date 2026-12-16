@@ -123,6 +123,8 @@ enum ShaderId : std::uint32_t {
   SH_FLASH_ATTN_GQA128_SPARSE_WMMA_Q8K_Q4V,
   SH_FLASH_ATTN_GQA128_SPARSE_WMMA_Q8K_Q4V_DIRECT_FWHT64,
   SH_FLASH_ATTN_GQA128_SPARSE_WMMA_Q8K_Q4V_DIRECT,
+  SH_FLASH_ATTN_GQA128_SPARSE_WMMA_Q8K_Q4V_PAGED,
+  SH_FLASH_ATTN_GQA128_SPARSE_WMMA_F16_PAGED,
   SH_KV_SPARSE_SCORE_F16,
   SH_KV_SPARSE_SCORE_TOPK,
   SH_DEEP_SELECT_TOPK_F32,
@@ -352,6 +354,10 @@ constexpr std::array<ShaderSpec, SH_COUNT> kShaderSpecs = {{
                      {{{0U, 2U}, {}, {}, {}}}),
     make_spec_shader("ggml_flash_attn_gqa128_sparse_wmma_q8k_q4v_direct", "ggml_flash_attn_gqa128_sparse_wmma", 116U, 1U,
                      {{{0U, 3U}, {}, {}, {}}}),
+    make_spec_shader("ggml_flash_attn_gqa128_sparse_wmma_q8k_q4v_paged", "ggml_flash_attn_gqa128_sparse_wmma", 116U, 1U,
+                     {{{0U, 4U}, {}, {}, {}}}),
+    make_spec_shader("ggml_flash_attn_gqa128_sparse_wmma_f16_paged", "ggml_flash_attn_gqa128_sparse_wmma", 116U, 1U,
+                     {{{0U, 5U}, {}, {}, {}}}),
     make_shader_spec("ggml_kv_sparse_score_f16", 104U),
     make_shader_spec("ggml_kv_sparse_score_topk", 104U),
     make_shader_spec("deep_select_topk_f32", 48U),
@@ -5818,7 +5824,13 @@ bool mf_vk_direct_nvme_paged_flash_attn_quant(uint64_t out_va, uint64_t q_va,
           : 0U;
   spc.mask_pass = (slab_mask_va != 0U ? 1U : 0U) | 64U | qbits |
                   (num_selected_slots << 16U); // bit6 = IS_NVME_PAGED_SLAB
-  const ShaderId attn_sh = use_wmma ? SH_FLASH_ATTN_GQA128_SPARSE_WMMA : SH_FLASH_ATTN_GQA128_SPARSE;
+  const ShaderId attn_sh =
+      use_wmma
+          ? ((k_q8 && v_q4)
+                 ? SH_FLASH_ATTN_GQA128_SPARSE_WMMA_Q8K_Q4V_PAGED
+                 : (!use_quant_layout ? SH_FLASH_ATTN_GQA128_SPARSE_WMMA_F16_PAGED
+                                      : SH_FLASH_ATTN_GQA128_SPARSE_WMMA))
+          : SH_FLASH_ATTN_GQA128_SPARSE;
   const std::uint32_t grid_x = use_wmma ? n_head_kv : (n_head_kv * q_chunks);
   if (!submit_shader(attn_sh, &spc, sizeof(spc), grid_x, 1U, num_splits, false, false)) {
     return false;

@@ -53,6 +53,7 @@ struct mf_moe_tier {
 
   uint8_t* slab_base;
   size_t slab_bytes;
+  uint8_t* store_stage;
   uint64_t base_gpu_va;
   uint8_t gpu_va_registered;
 
@@ -336,9 +337,11 @@ void mf_moe_tier_close(mf_moe_tier_t* tier) {
   }
   free(tier->experts);
   free(tier->hot_slot_owner);
+  free(tier->store_stage);
   free(tier->slab_base);
   tier->experts = NULL;
   tier->hot_slot_owner = NULL;
+  tier->store_stage = NULL;
   tier->slab_base = NULL;
   pthread_mutex_unlock(&tier->mu);
   pthread_mutex_destroy(&tier->mu);
@@ -354,17 +357,26 @@ int mf_moe_tier_store_expert(mf_moe_tier_t* tier, uint32_t layer_id,
     return MF_KV_ERR_INVALID_ARG;
   }
 
-  void* aligned_buf = NULL;
-  if (posix_memalign(&aligned_buf, MF_MOE_ALIGN, tier->expert_bytes_aligned) !=
-          0 ||
-      aligned_buf == NULL) {
-    return MF_KV_ERR_NOMEM;
-  }
-  memset(aligned_buf, 0, tier->expert_bytes_aligned);
-  memcpy(aligned_buf, weight_data, byte_len);
-  uint32_t crc = crc32_ieee(aligned_buf, byte_len);
+  const uint32_t crc = tier->verify_crc32 ? crc32_ieee(weight_data, byte_len) : 0U;
 
   pthread_mutex_lock(&tier->mu);
+  /* Always stage through anonymous RAM because caller weight_data may reside in
+   * a GPU-mapped VM_PFNMAP/VM_IO region where O_DIRECT get_user_pages fails. */
+  if (tier->store_stage == NULL) {
+    void* stg = NULL;
+    if (posix_memalign(&stg, MF_MOE_ALIGN, tier->expert_bytes_aligned) != 0 ||
+        stg == NULL) {
+      pthread_mutex_unlock(&tier->mu);
+      return MF_KV_ERR_NOMEM;
+    }
+    tier->store_stage = (uint8_t*)stg;
+  }
+  memcpy(tier->store_stage, weight_data, byte_len);
+  if (byte_len < tier->expert_bytes_aligned) {
+    memset(tier->store_stage + byte_len, 0,
+           tier->expert_bytes_aligned - byte_len);
+  }
+  void* io_buf = tier->store_stage;
   uint32_t gidx = layer_id * tier->num_experts_per_layer + expert_id;
   mf_moe_meta_t* m = &tier->experts[gidx];
 
@@ -383,9 +395,8 @@ int mf_moe_tier_store_expert(mf_moe_tier_t* tier, uint32_t layer_id,
   }
 
   int wrc = mf_blockio_rw_sync(tier->cold_io, MF_KV_IO_WRITE, m->nvme_offset,
-                               aligned_buf, tier->expert_bytes_aligned,
+                               io_buf, tier->expert_bytes_aligned,
                                MF_MOE_IO_TIMEOUT_NS);
-  free(aligned_buf);
   if (wrc != 0) {
     pthread_mutex_unlock(&tier->mu);
     return MF_KV_ERR_IO;

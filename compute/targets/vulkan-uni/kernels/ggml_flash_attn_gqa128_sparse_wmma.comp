@@ -219,35 +219,49 @@ void main() {
 
   const bool has_mask = (pc.mask_pass & 1u) != 0u;
   const bool out_f16 = (SPEC_FAST_Q8K_Q4V == 2u) ? true : ((pc.mask_pass & 2u) != 0u);
-  const bool is_causal = (pc.mask_pass & 16u) != 0u;
-  const bool is_paged_slab = (SPEC_FAST_Q8K_Q4V != 0u) ? false : ((pc.mask_pass & 64u) != 0u);
-  const bool split_kv = (SPEC_FAST_Q8K_Q4V != 0u) ? true : ((pc.mask_pass & 512u) != 0u);
+  const bool is_paged_spec = (SPEC_FAST_Q8K_Q4V == 4u || SPEC_FAST_Q8K_Q4V == 5u);
+  const bool is_q8k_q4v_spec =
+      (SPEC_FAST_Q8K_Q4V >= 1u && SPEC_FAST_Q8K_Q4V <= 4u);
+  const bool is_causal = is_paged_spec ? false : ((pc.mask_pass & 16u) != 0u);
+  const bool is_paged_slab =
+      is_paged_spec ? true : ((SPEC_FAST_Q8K_Q4V != 0u) ? false : ((pc.mask_pass & 64u) != 0u));
+  const bool split_kv =
+      is_q8k_q4v_spec ? true : ((SPEC_FAST_Q8K_Q4V == 5u) ? false : ((pc.mask_pass & 512u) != 0u));
   const bool direct_out =
-      (SPEC_FAST_Q8K_Q4V >= 2u) ? true
-                                : ((SPEC_FAST_Q8K_Q4V == 1u) ? false : ((pc.mask_pass & 1024u) != 0u));
+      (SPEC_FAST_Q8K_Q4V == 2u || SPEC_FAST_Q8K_Q4V == 3u)
+          ? true
+          : ((SPEC_FAST_Q8K_Q4V == 1u || is_paged_spec) ? false : ((pc.mask_pass & 1024u) != 0u));
   const bool batched_streams =
-      (SPEC_FAST_Q8K_Q4V >= 2u) ? true : ((pc.mask_pass & 2048u) != 0u);
+      (SPEC_FAST_Q8K_Q4V == 2u || SPEC_FAST_Q8K_Q4V == 3u)
+          ? true
+          : (is_paged_spec ? false : ((pc.mask_pass & 2048u) != 0u));
   const bool do_fwht_64 =
       (SPEC_FAST_Q8K_Q4V == 2u)
           ? true
-          : ((SPEC_FAST_Q8K_Q4V == 1u || SPEC_FAST_Q8K_Q4V == 3u)
+          : ((SPEC_FAST_Q8K_Q4V == 1u || SPEC_FAST_Q8K_Q4V == 3u || is_paged_spec)
                  ? false
                  : ((pc.mask_pass & 16384u) != 0u));
-  const bool k_q8 = (SPEC_FAST_Q8K_Q4V != 0u) ? true : ((pc.mask_pass & 4u) != 0u);
+  const bool k_q8 = is_q8k_q4v_spec ? true : ((SPEC_FAST_Q8K_Q4V == 5u) ? false : ((pc.mask_pass & 4u) != 0u));
   const bool k_q4 = (SPEC_FAST_Q8K_Q4V != 0u) ? false : ((pc.mask_pass & 8u) != 0u);
   const bool v_q8 = (SPEC_FAST_Q8K_Q4V != 0u) ? false : (split_kv ? ((pc.mask_pass & 128u) != 0u) : k_q8);
-  const bool v_q4 = (SPEC_FAST_Q8K_Q4V != 0u) ? true : (split_kv ? ((pc.mask_pass & 256u) != 0u) : k_q4);
+  const bool v_q4 = is_q8k_q4v_spec ? true : ((SPEC_FAST_Q8K_Q4V == 5u) ? false : (split_kv ? ((pc.mask_pass & 256u) != 0u) : k_q4));
   const bool k_quant = k_q8 || k_q4;
   const bool v_quant = v_q8 || v_q4;
   const uint num_sel_pages = pc.mask_pass >> 16u;
 
   const uint kv_head = gl_WorkGroupID.x;
   const uint num_splits =
-      (SPEC_FAST_Q8K_Q4V >= 2u) ? 1u : (batched_streams ? max(1u, uint(pc.q_addr)) : gl_NumWorkGroups.z);
+      (SPEC_FAST_Q8K_Q4V == 2u || SPEC_FAST_Q8K_Q4V == 3u)
+          ? 1u
+          : (batched_streams ? max(1u, uint(pc.q_addr)) : gl_NumWorkGroups.z);
   const uint st =
-      (SPEC_FAST_Q8K_Q4V >= 2u) ? gl_WorkGroupID.z : (batched_streams ? (gl_WorkGroupID.z / num_splits) : 0u);
+      (SPEC_FAST_Q8K_Q4V == 2u || SPEC_FAST_Q8K_Q4V == 3u)
+          ? gl_WorkGroupID.z
+          : (batched_streams ? (gl_WorkGroupID.z / num_splits) : 0u);
   const uint split_id =
-      (SPEC_FAST_Q8K_Q4V >= 2u) ? 0u : (batched_streams ? (gl_WorkGroupID.z - st * num_splits) : gl_WorkGroupID.z);
+      (SPEC_FAST_Q8K_Q4V == 2u || SPEC_FAST_Q8K_Q4V == 3u)
+          ? 0u
+          : (batched_streams ? (gl_WorkGroupID.z - st * num_splits) : gl_WorkGroupID.z);
   if (kv_head >= pc.n_head_kv || split_id >= num_splits) {
     return;
   }
@@ -293,7 +307,7 @@ void main() {
   }
 
   uint eff_n_kv = pc.n_kv;
-  if (step_params_addr != 0ul) {
+  if (!is_paged_spec && step_params_addr != 0ul) {
     eff_n_kv = StepParamsIn(step_params_addr).n_kv;
   }
   if (!has_mask && is_causal) {
@@ -304,7 +318,7 @@ void main() {
   bool exact_zero = false;
   uint exact_begin = 0u;
   uint exact_end = 0u;
-  if (has_mask && ranges_addr != 0ul) {
+  if (!is_paged_spec && has_mask && ranges_addr != 0ul) {
     Uvec2In R = Uvec2In(ranges_addr);
     const uvec2 rng = R.data[0];
     kv_end = min(kv_end, rng.y << 4u);
