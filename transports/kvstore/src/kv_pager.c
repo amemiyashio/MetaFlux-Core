@@ -231,11 +231,14 @@ static void l2_invalidate_locked(mf_kv_pager_t* p, uint32_t cold_slot) {
   p->l2_ref[s] = 0U;
 }
 
-static void l2_insert_locked(mf_kv_pager_t* p, uint32_t cold_slot, const void* src) {
-  if (p->l2_base == NULL || cold_slot >= p->cold_slot_count) return;
+/* Reserve and pin a victim L2 slot under pager->mu so the heavy page memcpy
+ * can run lock-free outside pager->mu (overlapping with spec_io NVMe submits). */
+static int l2_reserve_locked(mf_kv_pager_t* p, uint32_t cold_slot,
+                             uint32_t* out_victim) {
+  if (p->l2_base == NULL || cold_slot >= p->cold_slot_count) return 0;
   if (p->l2_of_cold[cold_slot] != UINT32_MAX) {
     p->l2_ref[p->l2_of_cold[cold_slot]] = 1U;
-    return; /* identical content already cached (cold copy is immutable until invalidated) */
+    return 0; /* identical content already cached (cold copy is immutable until invalidated) */
   }
   uint32_t victim = UINT32_MAX;
   for (uint32_t n = 0U; n < p->l2_slots * 2U; ++n) {
@@ -247,14 +250,15 @@ static void l2_insert_locked(mf_kv_pager_t* p, uint32_t cold_slot, const void* s
     victim = s;
     break;
   }
-  if (victim == UINT32_MAX) return;
+  if (victim == UINT32_MAX) return 0;
   if (p->l2_owner[victim] != UINT32_MAX) {
     p->l2_of_cold[p->l2_owner[victim]] = UINT32_MAX;
+    p->l2_owner[victim] = UINT32_MAX;
   }
-  memcpy(p->l2_base + (size_t)victim * (size_t)p->page_bytes, src, p->page_bytes);
-  p->l2_owner[victim] = cold_slot;
-  p->l2_of_cold[cold_slot] = victim;
-  p->l2_ref[victim] = 1U;
+  p->l2_ref[victim] = 0U;
+  p->l2_pin[victim]++;
+  *out_victim = victim;
+  return 1;
 }
 
 static void l2_release_pins_locked(mf_kv_pager_t* p, const uint32_t* l2_slot, uint32_t n) {
@@ -1018,6 +1022,11 @@ int mf_kv_pager_finish_prefetch(mf_kv_pager_t* pager,
     if (frc != 0) io_err = MF_KV_ERR_IO;
   }
 
+  uint32_t l2_victim[MF_VKV_MAX_PREFETCH_BATCH];
+  uint32_t l2_cold[MF_VKV_MAX_PREFETCH_BATCH];
+  uint32_t l2_hslot[MF_VKV_MAX_PREFETCH_BATCH];
+  uint32_t l2_ins_n = 0U;
+
   pthread_mutex_lock(&pager->mu);
   for (uint32_t k = 0; k < handle->io_count; ++k) {
     uint32_t eidx = handle->io_entry_idx[k];
@@ -1028,7 +1037,13 @@ int mf_kv_pager_finish_prefetch(mf_kv_pager_t* pager,
       e->dirty = 0U;
       e->has_cold_copy = 1U;
       hot_slot_sync_locked(pager, e->hot_slot, eidx, e);
-      l2_insert_locked(pager, e->cold_slot, hot_slot_host_ptr(pager, e->hot_slot));
+      uint32_t vslot = UINT32_MAX;
+      if (l2_reserve_locked(pager, e->cold_slot, &vslot)) {
+        l2_victim[l2_ins_n] = vslot;
+        l2_cold[l2_ins_n] = e->cold_slot;
+        l2_hslot[l2_ins_n] = e->hot_slot;
+        l2_ins_n++;
+      }
       pager->resident_pages++;
       pager->prefetch_dma_pages++;
       pager->bytes_dma_read += pager->page_bytes;
@@ -1056,6 +1071,25 @@ int mf_kv_pager_finish_prefetch(mf_kv_pager_t* pager,
 
   handle->active = 0U;
   pthread_mutex_unlock(&pager->mu);
+
+  if (l2_ins_n > 0U) {
+    for (uint32_t i = 0U; i < l2_ins_n; ++i) {
+      memcpy(pager->l2_base + (size_t)l2_victim[i] * (size_t)pager->page_bytes,
+             hot_slot_host_ptr(pager, l2_hslot[i]), pager->page_bytes);
+    }
+    pthread_mutex_lock(&pager->mu);
+    for (uint32_t i = 0U; i < l2_ins_n; ++i) {
+      const uint32_t vslot = l2_victim[i];
+      const uint32_t cslot = l2_cold[i];
+      if (pager->l2_of_cold[cslot] == UINT32_MAX && pager->cold_slot_used[cslot]) {
+        pager->l2_owner[vslot] = cslot;
+        pager->l2_of_cold[cslot] = vslot;
+        pager->l2_ref[vslot] = 1U;
+      }
+      if (pager->l2_pin[vslot] > 0U) pager->l2_pin[vslot]--;
+    }
+    pthread_mutex_unlock(&pager->mu);
+  }
   return io_err;
 }
 

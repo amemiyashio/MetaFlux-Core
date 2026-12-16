@@ -4483,7 +4483,7 @@ bool dispatch_ffn_affine_swiglu(const mf_compute_ffn_affine_swiglu_request* req,
   } else if (m <= 32U) {
     sh = SH_FFN_AFFINE_U4_COOPMAT32_SWIGLU;
     tile_m = 32U;
-  } else if (m >= 192U && div_ceil(m, 128U) * (n / 128U) >= s.cu_count * 3U) {
+  } else if (m >= 192U && (k % 64U) == 0U && div_ceil(m, 128U) * (n / 128U) >= s.cu_count * 3U) {
     sh = SH_FFN_AFFINE_U4_COOPMAT128_SWIGLU;
     tile_m = 128U;
   }

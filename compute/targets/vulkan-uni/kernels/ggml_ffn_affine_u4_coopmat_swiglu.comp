@@ -11,9 +11,9 @@
 #extension GL_EXT_control_flow_attributes : require
 
 // SpecConst-Unified Precision-Preserving Affine U4 (Q4_K) Fused FFN Gate+Up+SwiGLU -> Direct FP16 Output:
-//   SPEC_TILE_M in {16, 32, 64, 128}, BN = 128, BK = 32
-//   SPEC_SWIZZLE_TX in {0, 3}
-//   local_size_x_id = 2: 256 (8 waves) for BM<=64; 512 (16 waves, 27.6 KiB LDS) for BM=128!
+//   SPEC_TILE_M in {16, 32, 64, 128}, SPEC_TILE_N in {64, 128}
+//   BK = 64 for 128x128 (512 thr = 16 waves, 51 KiB LDS, -50% barriers, 128-bit uvec4/vec4 loads);
+//   BK = 32 for BM <= 64 (128/256 thr).
 // Uses exact FP32 FMA + RTE FP16 pack (v_fma_mixlo_f16 / v_fma_mixhi_f16 on RDNA3), bit-exact to
 // ggml_gemm_affine_coopmat U4_AFFINE_GROUP32 (SPEC_A_F16=1) while eliminating 2x A reloads,
 // 2x F32 gate/up intermediates, separate SwiGLU pass, and F32->F16 cast on blk.0 FFN!
@@ -58,8 +58,9 @@ layout(push_constant, std430) uniform Push {
   uint pad;
 } pc;
 
-const uint SA_STRIDE = 9u;
-const uint SB_STRIDE = 9u;
+const bool USE_BK64 = (SPEC_TILE_M == 128u && SPEC_TILE_N == 128u);
+const uint SA_STRIDE = USE_BK64 ? 17u : 9u;
+const uint SB_STRIDE = USE_BK64 ? 17u : 9u;
 const uint SB_STAGE = SPEC_TILE_N * SB_STRIDE;
 shared uvec2 smemA[SPEC_TILE_M * SA_STRIDE];
 shared uvec2 smemB[2u * SB_STAGE];
@@ -143,11 +144,11 @@ void main() {
   const uint sg_cols16 = (SPEC_TILE_M == 16u) ? 1u : 2u;
 
   const bool load_up = is_wg128 ? (sg_id >= 2u) : (is_wg512 ? (sg_id >= 8u) : (sg_id >= 4u));
+  const uint b_kgrp = USE_BK64 ? ((sg_id >> 2u) & 1u) : 0u;
 
   const uint k_u4 = pc.K >> 3u;
   const uint n4 = pc.N >> 2u;
-  const uint n2 = pc.N >> 1u;
-  const uint groups = pc.K >> 5u;
+  const uint groups = USE_BK64 ? (pc.K >> 6u) : (pc.K >> 5u);
 
   const uint a_r = tid >> 2u;
   const uint a_c = tid & 3u;
@@ -155,17 +156,15 @@ void main() {
   const uint ga_row = tile_row + a_r;
   const bool a_valid = a_in && (ga_row < pc.M);
 
-  const uint b_tid = is_wg128 ? (tid & 63u) : (is_wg512 ? (tid & 255u) : (tid & 127u));
-  const uint b_q_local = is_wg128 ? (b_tid & 15u) : (is_wg512 ? (b_tid & 63u) : (b_tid & 31u));
-  const uint b_kword = is_wg128 ? (b_tid >> 4u) : (is_wg512 ? (b_tid >> 6u) : (b_tid >> 5u));
+  const uint b_tid = is_wg128 ? (tid & 63u) : (tid & 127u);
+  const uint b_q_local = is_wg128 ? (b_tid & 15u) : (b_tid & 31u);
+  const uint b_kword = is_wg128 ? (b_tid >> 4u) : (b_tid >> 5u);
   const uint b_col4 = (tile_col >> 2u) + b_q_local;
-  const uint b_col2 = (tile_col >> 1u) + b_q_local;
-  const bool b_valid = is_wg512 ? (b_col2 < n2) : (b_col4 < n4);
+  const bool b_valid = (b_col4 < n4);
 
   const uint sa_off = a_r * SA_STRIDE + (a_c << 1u);
   const uint sb_base = load_up ? SB_STAGE : 0u;
-  const uint sb_c0 = sb_base + (b_q_local << 2u) * SB_STRIDE + (b_kword << 1u);
-  const uint sb_c0_b2 = sb_base + (b_q_local << 1u) * SB_STRIDE + (b_kword << 1u);
+  const uint sb_c0 = sb_base + (b_q_local << 2u) * SB_STRIDE + (b_kgrp << 3u) + (b_kword << 1u);
 
   coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> g00 =
       coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
@@ -187,71 +186,64 @@ void main() {
 
   const uint64_t o_root = load_up ? pc.ou_addr : pc.og_addr;
   const bool has_off = (o_root != 0ul);
-  uint64_t a_base = pc.a_addr + uint64_t(tile_row) * uint64_t(pc.K) * 2ul;
-  uint64_t s_base = (load_up ? pc.su_addr : pc.sg_addr) + uint64_t(tile_col) * 4ul;
-  uint64_t o_base = (has_off ? o_root : (load_up ? pc.su_addr : pc.sg_addr)) + uint64_t(tile_col) * 4ul;
-  uint64_t b_base = (load_up ? pc.bu_addr : pc.bg_addr) + uint64_t(tile_col) * 4ul;
   const uint64_t s_step_b = uint64_t(pc.N) * 4ul;
   const uint64_t b_step_b = uint64_t(pc.N) * 16ul;
+  uint64_t a_base = pc.a_addr + uint64_t(tile_row) * uint64_t(pc.K) * 2ul;
+  uint64_t s_base = (load_up ? pc.su_addr : pc.sg_addr) + uint64_t(tile_col) * 4ul +
+                    (USE_BK64 ? (uint64_t(b_kgrp) * s_step_b) : 0ul);
+  uint64_t o_base = (has_off ? o_root : (load_up ? pc.su_addr : pc.sg_addr)) + uint64_t(tile_col) * 4ul +
+                    (USE_BK64 ? (uint64_t(b_kgrp) * s_step_b) : 0ul);
+  uint64_t b_base = (load_up ? pc.bu_addr : pc.bg_addr) + uint64_t(tile_col) * 4ul +
+                    (USE_BK64 ? (uint64_t(b_kgrp) * b_step_b) : 0ul);
+  const uint64_t a_iter_step = USE_BK64 ? 128ul : 64ul;
+  const uint64_t s_iter_step = USE_BK64 ? (s_step_b * 2ul) : s_step_b;
+  const uint64_t b_iter_step = USE_BK64 ? (b_step_b * 2ul) : b_step_b;
   const uint a_off_b = ((a_valid ? a_r : 0u) * k_u4 + a_c) << 4u;
   const uint b_q_safe = b_valid ? b_q_local : 0u;
   const uint s4_off_b = b_q_safe << 4u;
   const uint b4_off_b = (b_kword * n4 + b_q_safe) << 4u;
-  const uint s2_off_b = b_q_safe << 3u;
-  const uint b2_off_b = (b_kword * n2 + b_q_safe) << 3u;
 
   uvec4 pa = (groups > 0u && a_in) ? Uvec4Buf(a_base + uint64_t(a_off_b)).data[0] : uvec4(0u);
-  vec4 psc4 = (!is_wg512 && groups > 0u) ? Vec4Buf(s_base + uint64_t(s4_off_b)).data[0] : vec4(0.0);
-  vec4 poff4 = (!is_wg512 && groups > 0u) ? Vec4Buf(o_base + uint64_t(s4_off_b)).data[0] : vec4(0.0);
-  uvec4 pw4 = (!is_wg512 && groups > 0u) ? Uvec4Buf(b_base + uint64_t(b4_off_b)).data[0] : uvec4(0u);
-  vec2 psc2 = (is_wg512 && groups > 0u) ? Vec2Buf(s_base + uint64_t(s2_off_b)).data[0] : vec2(0.0);
-  vec2 poff2 = (is_wg512 && groups > 0u) ? Vec2Buf(o_base + uint64_t(s2_off_b)).data[0] : vec2(0.0);
-  uvec2 pw2 = (is_wg512 && groups > 0u) ? Uvec2Buf(b_base + uint64_t(b2_off_b)).data[0] : uvec2(0u);
+  uvec4 pa1 = (groups > 0u && USE_BK64) ? Uvec4Buf(a_base + uint64_t(a_off_b) + 64ul).data[0] : uvec4(0u);
+  vec4 psc4 = (groups > 0u) ? Vec4Buf(s_base + uint64_t(s4_off_b)).data[0] : vec4(0.0);
+  vec4 poff4 = (groups > 0u) ? Vec4Buf(o_base + uint64_t(s4_off_b)).data[0] : vec4(0.0);
+  uvec4 pw4 = (groups > 0u) ? Uvec4Buf(b_base + uint64_t(b4_off_b)).data[0] : uvec4(0u);
 
   for (uint g = 0u; g < groups; ++g) {
     if (a_in) {
       smemA[sa_off + 0u] = pa.xy;
       smemA[sa_off + 1u] = pa.zw;
+      if (USE_BK64) {
+        smemA[sa_off + 8u] = pa1.xy;
+        smemA[sa_off + 9u] = pa1.zw;
+      }
     }
-    if (is_wg512) {
-      const vec2 sc2_eff = b_valid ? psc2 : vec2(0.0);
-      const vec2 off2_eff = (b_valid && has_off) ? poff2 : vec2(0.0);
-      uvec2 lo0, hi0, lo1, hi1;
-      unpack_u4_scaled_u2(pw2.x, sc2_eff.x, off2_eff.x, lo0, hi0);
-      unpack_u4_scaled_u2(pw2.y, sc2_eff.y, off2_eff.y, lo1, hi1);
-      smemB[sb_c0_b2 + 0u * SB_STRIDE + 0u] = lo0; smemB[sb_c0_b2 + 0u * SB_STRIDE + 1u] = hi0;
-      smemB[sb_c0_b2 + 1u * SB_STRIDE + 0u] = lo1; smemB[sb_c0_b2 + 1u * SB_STRIDE + 1u] = hi1;
-    } else {
+    {
       const vec4 sc4_eff = b_valid ? psc4 : vec4(0.0);
       const vec4 off4_eff = (b_valid && has_off) ? poff4 : vec4(0.0);
-      uvec2 lo0, hi0, lo1, hi1, lo2, hi2, lo3, hi3;
+      uvec2 lo0, hi0, lo1, hi1;
       unpack_u4_scaled_u2(pw4.x, sc4_eff.x, off4_eff.x, lo0, hi0);
       unpack_u4_scaled_u2(pw4.y, sc4_eff.y, off4_eff.y, lo1, hi1);
-      unpack_u4_scaled_u2(pw4.z, sc4_eff.z, off4_eff.z, lo2, hi2);
-      unpack_u4_scaled_u2(pw4.w, sc4_eff.w, off4_eff.w, lo3, hi3);
       smemB[sb_c0 + 0u * SB_STRIDE + 0u] = lo0; smemB[sb_c0 + 0u * SB_STRIDE + 1u] = hi0;
       smemB[sb_c0 + 1u * SB_STRIDE + 0u] = lo1; smemB[sb_c0 + 1u * SB_STRIDE + 1u] = hi1;
-      smemB[sb_c0 + 2u * SB_STRIDE + 0u] = lo2; smemB[sb_c0 + 2u * SB_STRIDE + 1u] = hi2;
-      smemB[sb_c0 + 3u * SB_STRIDE + 0u] = lo3; smemB[sb_c0 + 3u * SB_STRIDE + 1u] = hi3;
+      unpack_u4_scaled_u2(pw4.z, sc4_eff.z, off4_eff.z, lo0, hi0);
+      unpack_u4_scaled_u2(pw4.w, sc4_eff.w, off4_eff.w, lo1, hi1);
+      smemB[sb_c0 + 2u * SB_STRIDE + 0u] = lo0; smemB[sb_c0 + 2u * SB_STRIDE + 1u] = hi0;
+      smemB[sb_c0 + 3u * SB_STRIDE + 0u] = lo1; smemB[sb_c0 + 3u * SB_STRIDE + 1u] = hi1;
     }
     barrier();
 
     const bool has_next = (g + 1u < groups);
     if (has_next) {
-      a_base += 64ul;
-      s_base += s_step_b;
-      o_base += s_step_b;
-      b_base += b_step_b;
+      a_base += a_iter_step;
+      s_base += s_iter_step;
+      o_base += s_iter_step;
+      b_base += b_iter_step;
       if (a_in) pa = Uvec4Buf(a_base + uint64_t(a_off_b)).data[0];
-      if (is_wg512) {
-        psc2 = Vec2Buf(s_base + uint64_t(s2_off_b)).data[0];
-        poff2 = Vec2Buf(o_base + uint64_t(s2_off_b)).data[0];
-        pw2 = Uvec2Buf(b_base + uint64_t(b2_off_b)).data[0];
-      } else {
-        psc4 = Vec4Buf(s_base + uint64_t(s4_off_b)).data[0];
-        poff4 = Vec4Buf(o_base + uint64_t(s4_off_b)).data[0];
-        pw4 = Uvec4Buf(b_base + uint64_t(b4_off_b)).data[0];
-      }
+      if (USE_BK64) pa1 = Uvec4Buf(a_base + uint64_t(a_off_b) + 64ul).data[0];
+      psc4 = Vec4Buf(s_base + uint64_t(s4_off_b)).data[0];
+      poff4 = Vec4Buf(o_base + uint64_t(s4_off_b)).data[0];
+      pw4 = Uvec4Buf(b_base + uint64_t(b4_off_b)).data[0];
     }
 
     if (is_wg128) {
@@ -266,7 +258,8 @@ void main() {
         u00 = coopMatMulAdd(a0, bu, u00);
       }
     } else if (SPEC_TILE_M == 128u) {
-      [[unroll]] for (uint ks = 0u; ks < 2u; ++ks) {
+      const uint KS_END = USE_BK64 ? 4u : 2u;
+      [[unroll]] for (uint ks = 0u; ks < KS_END; ++ks) {
         const uint kv = ks * 4u;
         coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a0, a1;
         coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> bf;
