@@ -123,27 +123,31 @@ void main() {
   const uint tid = gl_LocalInvocationID.x;
   const uint sg_id = gl_SubgroupID;
   const uint lane = gl_SubgroupInvocationID;
-  // BM=16,BN=128: 1x8 sg (16x16); BM=32,BN=128: 2x4 (16x32); BM=64,BN=128: 2x4 (32x32);
+  // BM=16,BN=64 (128 thr): 1x4 sg (16x16, 10.1 KiB LDS -> 6 WGs/CU, 296 WGs on N=18944!);
+  // BM=16,BN=128 (256 thr): 1x8 sg (16x16); BM=32,BN=128: 2x4 (16x32); BM=64,BN=128: 2x4 (32x32);
   // BM=128,BN=64 (256 thr): 4x2 sg (32x32/sg, 18 KiB LDS);
   // BM=128,BN=128 (512 thr): 4x4 sg (32x32/sg, 27 KiB LDS -> 16 waves/CU, 1 pa/thr, 0 pa_hi!).
+  const bool is_wg128 = (SPEC_TILE_M == 16u && SPEC_TILE_N == 64u);
   const bool is_wg512 = (SPEC_TILE_M == 128u && SPEC_TILE_N == 128u);
   const bool has_a_hi = (SPEC_TILE_M == 128u) && !is_wg512;
-  const bool use_b2 = (SPEC_TILE_N == 64u) || is_wg512;
+  const bool use_b2 = (SPEC_TILE_N == 64u && !is_wg128) || is_wg512;
 
   const uint sg_row = is_wg512
                           ? ((sg_id >> 2u) * 32u)
                           : ((SPEC_TILE_M == 128u)
                                  ? ((sg_id >> 1u) * 32u)
                                  : ((SPEC_TILE_M == 16u) ? 0u : ((sg_id >> 2u) * (SPEC_TILE_M >> 1u))));
-  const uint sg_col = is_wg512
-                          ? ((sg_id & 3u) * 32u)
-                          : ((SPEC_TILE_N == 64u)
-                                 ? ((sg_id & 1u) * 32u)
-                                 : ((SPEC_TILE_M == 16u) ? (sg_id * 16u) : ((sg_id & 3u) * 32u)));
+  const uint sg_col = is_wg128
+                          ? (sg_id * 16u)
+                          : (is_wg512
+                                 ? ((sg_id & 3u) * 32u)
+                                 : ((SPEC_TILE_N == 64u)
+                                        ? ((sg_id & 1u) * 32u)
+                                        : ((SPEC_TILE_M == 16u) ? (sg_id * 16u) : ((sg_id & 3u) * 32u))));
   const uint sg_rows16 = (SPEC_TILE_M >= 64u) ? 2u : 1u;
   const uint sg_cols16 = (SPEC_TILE_M == 16u) ? 1u : 2u;
 
-  const bool load_up = is_wg512 ? (sg_id >= 8u) : (sg_id >= 4u);
+  const bool load_up = is_wg128 ? (sg_id >= 2u) : (is_wg512 ? (sg_id >= 8u) : (sg_id >= 4u));
 
   const uint k_u4 = pc.K >> 3u;
   const uint n4 = pc.N >> 2u;
@@ -158,9 +162,9 @@ void main() {
   const uint ga_row_hi = tile_row + a_r + 64u;
   const bool a_valid_hi = has_a_hi && (ga_row_hi < pc.M);
 
-  const uint b_tid = is_wg512 ? (tid & 255u) : (tid & 127u);
-  const uint b_q_local = is_wg512 ? (b_tid & 63u) : (b_tid & 31u);
-  const uint b_kword = is_wg512 ? (b_tid >> 6u) : (b_tid >> 5u);
+  const uint b_tid = is_wg128 ? (tid & 63u) : (is_wg512 ? (tid & 255u) : (tid & 127u));
+  const uint b_q_local = is_wg128 ? (b_tid & 15u) : (is_wg512 ? (b_tid & 63u) : (b_tid & 31u));
+  const uint b_kword = is_wg128 ? (b_tid >> 4u) : (is_wg512 ? (b_tid >> 6u) : (b_tid >> 5u));
   const uint b_col4 = (tile_col >> 2u) + b_q_local;
   const uint b_col2 = (tile_col >> 1u) + b_q_local;
   const bool b_valid = use_b2 ? (b_col2 < n2) : (b_col4 < n4);
@@ -254,7 +258,18 @@ void main() {
       }
     }
 
-    if (SPEC_TILE_M == 128u) {
+    if (is_wg128) {
+      [[unroll]] for (uint ks = 0u; ks < 2u; ++ks) {
+        const uint kv = ks * 4u;
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a0;
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> bg, bu;
+        coopMatLoad(a0, smemA, kv, SA_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(bg, smemB, sg_col * SB_STRIDE + kv, SB_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(bu, smemB, SB_STAGE + sg_col * SB_STRIDE + kv, SB_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+        g00 = coopMatMulAdd(a0, bg, g00);
+        u00 = coopMatMulAdd(a0, bu, u00);
+      }
+    } else if (SPEC_TILE_M == 128u) {
       [[unroll]] for (uint ks = 0u; ks < 2u; ++ks) {
         const uint kv = ks * 4u;
         coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a0, a1;

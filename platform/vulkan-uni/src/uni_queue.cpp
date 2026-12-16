@@ -1640,7 +1640,7 @@ mf_backend_status_v1 UniQueue::set_timestamps(bool enable, std::uint32_t max_sco
   }
   timestamps_enabled_ = enable;
   if (enable) {
-    const std::uint32_t clamped = std::clamp(max_scopes == 0U ? 64U : max_scopes, 1U, 256U);
+    const std::uint32_t clamped = std::clamp(max_scopes == 0U ? 64U : max_scopes, 1U, 1024U);
     timestamp_max_scopes_ = clamped;
   }
   return MF_BACKEND_SUCCESS;

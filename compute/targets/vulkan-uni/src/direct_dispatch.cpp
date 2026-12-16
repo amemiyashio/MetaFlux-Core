@@ -56,6 +56,7 @@ enum ShaderId : std::uint32_t {
   SH_FFN_W4A16_COOPMAT64_SWIGLU,
   SH_FFN_W4A16_COOPMAT32_SWIGLU,
   SH_FFN_W4A16_COOPMAT16_SWIGLU,
+  SH_FFN_W4A16_COOPMAT16_64_SWIGLU,
   SH_GEMV_W4A16_M1_W4_F16,
   SH_GEMV_W4A16_M1_W4_F32,
   SH_GEMV_W4A16_M1_W8_F16,
@@ -219,6 +220,8 @@ constexpr std::array<ShaderSpec, SH_COUNT> kShaderSpecs = {{
                      {{{0U, 32U}, {1U, 0U}, {2U, 128U}, {3U, 256U}}}),
     make_spec_shader("ggml_ffn_w4a16_coopmat16_swiglu", "ggml_ffn_w4a16_coopmat_swiglu", 64U, 4U,
                      {{{0U, 16U}, {1U, 0U}, {2U, 128U}, {3U, 256U}}}),
+    make_spec_shader("ggml_ffn_w4a16_coopmat16x64_swiglu", "ggml_ffn_w4a16_coopmat_swiglu", 64U, 4U,
+                     {{{0U, 16U}, {1U, 0U}, {2U, 64U}, {3U, 128U}}}),
     // W4/W8 GEMV specialized on quant width & fused F32 activation cast.
     make_spec_shader("ggml_gemv_w4a16_m1_w4_f16", "ggml_gemv_w4a16_m1", 60U, 1U,
                      {{{0U, 1U}, {}, {}, {}}}),
@@ -782,6 +785,7 @@ thread_local bool g_tls_capture_aborted = false;
 thread_local std::uint32_t g_tls_capture_slot = 0U;
 thread_local std::uint32_t g_tls_capture_attn_idx = 0U;
 thread_local std::uint32_t g_tls_capture_topk_idx = 0U;
+thread_local std::uint32_t g_tls_capture_desc_cursor = 0U;
 thread_local bool g_tls_forbid_sync = false;
 thread_local std::array<MruEntry, 4> g_tls_mru{};
 thread_local std::uint32_t g_tls_mru_cursor = 0U;
@@ -1154,6 +1158,14 @@ SelectedCoopPlan select_ffn_swiglu_plan(std::uint32_t m, std::uint32_t n, std::u
   const auto& s = state();
   if (s.hw_desc.batch_invariant != 0U) {
     return SelectedCoopPlan{SH_FFN_W4A16_COOPMAT16_SWIGLU, 16U, 128U, 1U};
+  }
+  static int swiglu16_64_cached = -1;
+  if (swiglu16_64_cached < 0) {
+    const char* env = std::getenv("MF_METAFLUX_SWIGLU_16X64");
+    swiglu16_64_cached = (!env || std::strcmp(env, "0") != 0) ? 1 : 0;
+  }
+  if (swiglu16_64_cached != 0 && m <= 16U && (n % 64U) == 0U) {
+    return SelectedCoopPlan{SH_FFN_W4A16_COOPMAT16_64_SWIGLU, 16U, 64U, 1U};
   }
   static int swiglu128_128_cached = -1;
   if (swiglu128_128_cached < 0) {
@@ -2410,6 +2422,8 @@ struct GpuSparseState {
   static constexpr std::size_t kMaxGraphs = 32U;
   static constexpr std::uint32_t kMaxBatchStreams = 16U;
   static constexpr std::uint32_t kDescRingSlots = 2048U;
+  static constexpr std::uint32_t kCaptureGraphSlots = 8U;
+  static constexpr std::uint32_t kCaptureDescPerGraph = 192U;
   static constexpr std::size_t kDescSlotBytes = kMaxBatchStreams * 8U * sizeof(std::uint64_t);
   std::uint64_t gen = 0U;
   std::array<GpuSparseLayerEntry, kMaxLayers> layers{};
@@ -2430,6 +2444,9 @@ struct GpuSparseState {
   std::uint64_t desc_va = 0U;
   std::size_t desc_bytes = 0U;
   std::uint32_t desc_cursor = 0U;
+  void* cap_desc_cpu = nullptr;
+  std::uint64_t cap_desc_va = 0U;
+  std::size_t cap_desc_bytes = 0U;
   std::uint32_t scratch_max_pages = 0U;
   std::uint32_t scratch_max_streams = 0U;
 
@@ -2505,6 +2522,9 @@ void reset_gpu_sparse_on_gen(std::uint64_t gen) noexcept {
   sp.desc_va = 0U;
   sp.desc_bytes = 0U;
   sp.desc_cursor = 0U;
+  sp.cap_desc_cpu = nullptr;
+  sp.cap_desc_va = 0U;
+  sp.cap_desc_bytes = 0U;
   sp.scratch_max_pages = 0U;
   sp.scratch_max_streams = 0U;
   sp.graphs = {};
@@ -2573,13 +2593,44 @@ bool ensure_gpu_sparse_scratch(std::uint32_t need_pages, std::uint32_t need_stre
   return true;
 }
 
+bool ensure_gpu_sparse_capture_desc_slab() noexcept {
+  const std::uint64_t gen = mf_vk_direct_generation();
+  if (!gen) return false;
+  reset_gpu_sparse_on_gen(gen);
+  auto& sp = g_gpu_sparse;
+  if (sp.cap_desc_cpu != nullptr && sp.cap_desc_va != 0U) {
+    return true;
+  }
+  const std::size_t total_bytes = static_cast<std::size_t>(GpuSparseState::kCaptureGraphSlots) *
+                                  GpuSparseState::kCaptureDescPerGraph *
+                                  GpuSparseState::kDescSlotBytes;
+  if (alloc_internal(total_bytes, true, &sp.cap_desc_cpu, &sp.cap_desc_va) != 0) {
+    return false;
+  }
+  sp.cap_desc_bytes = total_bytes;
+  return true;
+}
+
 bool alloc_gpu_sparse_desc_slot(std::uint64_t** out_cpu, std::uint64_t* out_va) noexcept {
   const std::uint64_t gen = mf_vk_direct_generation();
   if (!gen) return false;
   reset_gpu_sparse_on_gen(gen);
   auto& sp = g_gpu_sparse;
+  if (g_tls_capturing) {
+    if (sp.cap_desc_cpu == nullptr || sp.cap_desc_va == 0U ||
+        g_tls_capture_desc_cursor >= GpuSparseState::kCaptureDescPerGraph) {
+      return false;
+    }
+    const std::uint32_t gslot = g_tls_capture_slot % GpuSparseState::kCaptureGraphSlots;
+    const std::uint32_t slot =
+        gslot * GpuSparseState::kCaptureDescPerGraph + g_tls_capture_desc_cursor++;
+    const std::size_t byte_off = static_cast<std::size_t>(slot) * GpuSparseState::kDescSlotBytes;
+    *out_cpu =
+        reinterpret_cast<std::uint64_t*>(static_cast<std::uint8_t*>(sp.cap_desc_cpu) + byte_off);
+    *out_va = sp.cap_desc_va + byte_off;
+    return true;
+  }
   if (sp.desc_cpu == nullptr || sp.desc_va == 0U) {
-    if (g_tls_capturing) return false;
     const std::size_t total_bytes =
         static_cast<std::size_t>(GpuSparseState::kDescRingSlots) * GpuSparseState::kDescSlotBytes;
     if (alloc_internal(total_bytes, true, &sp.desc_cpu, &sp.desc_va) != 0) {
@@ -3134,8 +3185,7 @@ bool try_dispatch_gpu_sparse_attention_batch(
     std::uint32_t eff_mask_pass, std::uint32_t q_chunks,
     std::uint64_t had_addr = 0U, std::uint32_t had_flags = 0U) noexcept {
   const bool had_batch_ok =
-      (had_addr == 0U) || (breq->base.n_q == 1U) ||
-      (had_flags == 4096U && !g_tls_capturing && n_streams > 1U);
+      (had_addr == 0U) || (breq->base.n_q == 1U) || (had_flags == 4096U && n_streams > 1U);
   if (n_streams == 0U || n_streams > GpuSparseState::kMaxBatchStreams ||
       breq->disjoint_mask_bits != 0U || !had_batch_ok) {
     return false;
@@ -3188,7 +3238,7 @@ bool try_dispatch_gpu_sparse_attention_batch(
     return false;
   }
 
-  const bool use_batched_desc = (!g_tls_capturing && n_streams > 1U);
+  const bool use_batched_desc = (n_streams > 1U);
   const bool wmma_decode_eligible =
       state().coopmat_fp16 && req->n_q == 1U && group >= 2U && group <= 16U &&
       (eff_mask_pass & 64U) == 0U;
@@ -3814,7 +3864,7 @@ bool dispatch_attention_batch(const mf_compute_attention_batch_request* breq,
     if (n_miss > 0U) {
       std::uint64_t* d_cpu = nullptr;
       std::uint64_t d_va = 0U;
-      if (n_miss > 1U && !g_tls_capturing && alloc_gpu_sparse_desc_slot(&d_cpu, &d_va)) {
+      if (n_miss > 1U && alloc_gpu_sparse_desc_slot(&d_cpu, &d_va)) {
         for (std::uint32_t k = 0U; k < n_miss; ++k) {
           std::uint64_t* e = d_cpu + static_cast<std::size_t>(k) * 8U;
           e[0] = miss_slot_va[k];
@@ -3876,7 +3926,7 @@ bool dispatch_attention_batch(const mf_compute_attention_batch_request* breq,
 
   // Fast Path B: Multi-stream parallel Dense CoopMat (n_q >= 16, supports fused 64x64 Hadamard!).
   const bool batch_dense_had_ok =
-      (had_addr == 0U) || (had_flags == 4096U && !g_tls_capturing && n_streams > 1U);
+      (had_addr == 0U) || (had_flags == 4096U && n_streams > 1U);
   if (batch_dense_had_ok && coop_attn_cached != 0 && state().coopmat_fp16 && req->n_q >= 16U) {
     bool all_pref = true;
     for (std::uint32_t st = 0U; st < n_streams; ++st) {
@@ -3898,7 +3948,7 @@ bool dispatch_attention_batch(const mf_compute_attention_batch_request* breq,
           (pack_heads > 1U) ? (req->n_head_kv * div_ceil(group, pack_heads)) : req->n_head;
       std::uint64_t* d_cpu = nullptr;
       std::uint64_t d_va = 0U;
-      if (!g_tls_capturing && n_streams > 1U && alloc_gpu_sparse_desc_slot(&d_cpu, &d_va)) {
+      if (n_streams > 1U && alloc_gpu_sparse_desc_slot(&d_cpu, &d_va)) {
         for (std::uint32_t st = 0U; st < n_streams; ++st) {
           std::uint64_t* e = d_cpu + static_cast<std::size_t>(st) * 8U;
           e[0] = req->out + static_cast<std::uint64_t>(st) * breq->out_stride_s;
@@ -5196,13 +5246,13 @@ int mf_vk_direct_init(void) {
     if (const char* s_env = std::getenv("MF_VK_PROFILE_REP_STRIDE"); s_env && std::atoi(s_env) > 1) {
       stride = static_cast<std::uint32_t>(std::atoi(s_env));
     }
-    if (s.prof_ext->queue_set_timestamps(inst, q, 1U, 256U) == MF_BACKEND_SUCCESS) {
+    if (s.prof_ext->queue_set_timestamps(inst, q, 1U, 1024U) == MF_BACKEND_SUCCESS) {
       s.gpu_profile_enabled = true;
       s.gpu_profile_stride = stride;
       std::atexit([]() {
         auto& st = state();
         if (st.gpu_profile_enabled && st.prof_ext != nullptr && st.instance != 0U && st.queue != 0U) {
-          std::array<mf_backend_timestamp_record_v1, 256> recs{};
+          std::array<mf_backend_timestamp_record_v1, 1024> recs{};
           std::uint32_t cnt = 0U;
           if (st.prof_ext->queue_read_timestamps(st.instance, st.queue, recs.data(),
                                                  static_cast<std::uint32_t>(recs.size()),
@@ -5918,6 +5968,9 @@ bool mf_vk_graph_begin_capture(uint32_t slot_index) {
   if (!mf_vk_graph_capture_supported() || g_tls_capturing) {
     return false;
   }
+  // Ensure any previously retired graph using this cache slot's static descriptor slab
+  // has completed on the GPU before we rewrite its descriptors.
+  (void)mf_vk_queue_flush();
   auto& s = state();
   {
     std::lock_guard lock(s.step_params_mu);
@@ -5930,7 +5983,8 @@ bool mf_vk_graph_begin_capture(uint32_t slot_index) {
   if (!ensure_attn_mask_ranges_buf(4096U)) {
     return false;
   }
-  (void)ensure_attn_split_scratch_buf(512U * 1024U);
+  (void)ensure_attn_split_scratch_buf(1024U * 1024U);
+  (void)ensure_gpu_sparse_capture_desc_slab();
   // Reset per-graph TLS caches so Layer 0 always emits RoPE table & mask ranges inside the graph.
   g_rope_tls.saved_version = 0U;
   g_mm_tls.saved_version = 0U;
@@ -5949,6 +6003,7 @@ bool mf_vk_graph_begin_capture(uint32_t slot_index) {
   g_tls_capture_slot = slot_index;
   g_tls_capture_attn_idx = 0U;
   g_tls_capture_topk_idx = 0U;
+  g_tls_capture_desc_cursor = 0U;
   g_tls_cap_sparse_dispatches = 0U;
   g_tls_cap_sparse_eval = 0U;
   g_tls_cap_sparse_sel = 0U;
@@ -6015,7 +6070,7 @@ bool mf_vk_graph_replay(uint64_t graph_handle, bool flush_now) {
     }
   }
   if (s.gpu_profile_enabled && s.prof_ext != nullptr) {
-    std::array<mf_backend_timestamp_record_v1, 256> recs{};
+    std::array<mf_backend_timestamp_record_v1, 1024> recs{};
     std::uint32_t cnt = 0U;
     if (s.prof_ext->graph_read_timestamps(s.instance, graph_handle, recs.data(),
                                           static_cast<std::uint32_t>(recs.size()),

@@ -399,7 +399,10 @@ static bool mf_vk_graph_capture_enabled(void) {
     static int cached = -1;
     if (cached < 0) {
         const char * env = getenv("METAFLUX_VULKAN_GRAPH_CAPTURE");
-        cached = (env != NULL && strcmp(env, "1") == 0 && !metaflux_kvtier_paged_exec_enabled()) ? 1 : 0;
+        const char * prof = getenv("MF_VK_PROFILE");
+        const bool sync_prof = (prof != NULL && strcmp(prof, "1") == 0);
+        const bool env_on = (env == NULL || strcmp(env, "0") != 0);
+        cached = (env_on && !sync_prof && !metaflux_kvtier_paged_exec_enabled()) ? 1 : 0;
         if (cached != 0 && !g_vk_graph_stats_reg) {
             g_vk_graph_stats_reg = 1;
             atexit(mf_vk_graph_report_stats);
@@ -465,6 +468,30 @@ static bool mf_vk_graph_signature(struct ggml_cgraph * cgraph, int n_nodes, int 
             const struct ggml_tensor * mask = node->src[3];
             if (!k || k->ne[1] <= 0 || k->ne[1] > UINT32_MAX) {
                 return false;
+            }
+            /* Include 64-token page bucket in signature so captured GPU-sparse graphs
+             * always launch with an exact max_pages count across 64-token page boundaries. */
+            if (k->ne[1] >= 256) {
+                mf_hash_mix_u64(&h1, &h2, ((uint64_t) k->ne[1] + 63ULL) >> 6);
+            }
+            /* Mix unified-KV disjoint mask bits so dynamic mask-content switches never
+             * replay a graph captured for a different disjoint-mask mode. */
+            if (mask != NULL && mask->data != NULL && node->src[0] != NULL &&
+                node->src[0]->ne[1] > 0 && node->src[0]->ne[1] <= 64) {
+                const uint32_t m_nq = (uint32_t) node->src[0]->ne[1];
+                const size_t m_s_stride = (mask->ne[3] == (int64_t) st_cnt) ? (size_t) mask->nb[3] : 0U;
+                uint32_t disj_bits = 0U;
+                for (uint32_t st = 0U; st < st_cnt && st < 32U; ++st) {
+                    const uint8_t * base = (const uint8_t *) mask->data + (size_t) st * m_s_stride;
+                    for (uint32_t r = 0U; r < m_nq; ++r) {
+                        const uint16_t m0 = ((const uint16_t *) (base + (size_t) r * (size_t) mask->nb[1]))[0];
+                        if ((m0 & 0x7FFFU) >= 0x7C00U) {
+                            disj_bits |= (1U << st);
+                            break;
+                        }
+                    }
+                }
+                mf_hash_mix_u64(&h1, &h2, (uint64_t) disj_bits | (UINT64_C(1) << 32));
             }
             for (uint32_t st = 0U; st < st_cnt; ++st) {
                 n_kv_arr[n_attn] = (uint32_t) k->ne[1];
