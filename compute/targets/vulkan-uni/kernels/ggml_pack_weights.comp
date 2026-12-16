@@ -119,9 +119,36 @@ uint16_t f32_to_f16_rtne(float x) {
   return float16BitsToUint16(float16_t(x));
 }
 
-uint quant_w4_nibble(float val, float sc_f) {
-  const float qf = clamp(exact_div(val, sc_f), -8.0, 7.0);
-  return uint(int(roundEven(qf)) + 8) & 15u;
+uint quant_w4_nibble_inv(float val, float sc_f, float inv_sc) {
+  if (val == 0.0) {
+    return 8u;
+  }
+  // 1-step Newton-Raphson is within < 1 ULP of IEEE-754 val / sc_f.
+  // roundEven(clamp(q, -8, 7)) can ONLY differ from exact_div when |q| <= 7.6
+  // and q lies within 4e-6 (~4 ULP at 8.0) of a half-integer k + 0.5.
+  precise float q = val * inv_sc;
+  precise float r = fma(-q, sc_f, val);
+  q = fma(r, inv_sc, q);
+  const float qa = abs(q);
+  if (qa <= 7.6 && abs((qa - floor(qa)) - 0.5) < 4e-6) {
+    precise float r2 = fma(-q, sc_f, val);
+    const uint qb = floatBitsToUint(q);
+    if ((qb & 0x7FFFFFFFu) != 0u && r2 != 0.0) {
+      const bool inc = (r2 > 0.0) == (sc_f > 0.0);
+      const bool mag_up = (inc == (q >= 0.0));
+      const float q_adj = uintBitsToFloat(mag_up ? (qb + 1u) : (qb - 1u));
+      precise float half_step = 0.5 * (q_adj - q);
+      precise float r_mid = fma(-half_step, sc_f, r2);
+      if (r_mid == 0.0) {
+        if ((qb & 1u) != 0u) {
+          q = q_adj;
+        }
+      } else if ((r_mid > 0.0) == (r2 > 0.0)) {
+        q = q_adj;
+      }
+    }
+  }
+  return uint(int(roundEven(clamp(q, -8.0, 7.0))) + 8) & 15u;
 }
 
 float q4k_val(float a, float b, uint q_nib) {
@@ -183,18 +210,26 @@ void main() {
       const uint16_t sc_bits = f32_to_f16_rtne(scale);
       U16Out(pc.scales_addr + uint64_t(g) * n64 * 2ul).data[col] = sc_bits;
       const float sc_f = unpackHalf2x16(uint(sc_bits)).x;
+      precise float inv_sc = 1.0 / sc_f;
+
+      // Build 16-entry nibble quantization LUT in ONE uint64_t (16 quant calls vs 32!).
+      uint64_t lut64 = 0ul;
+      [[unroll]] for (uint qn = 0u; qn < 16u; ++qn) {
+        const uint u = quant_w4_nibble_inv(q4k_val(a, b, qn), sc_f, inv_sc);
+        lut64 |= (uint64_t(u) << (qn * 4u));
+      }
 
       [[unroll]] for (uint wi = 0u; wi < 4u; ++wi) {
         const uint w_lo = qv[wi * 2u + 0u];
         const uint w_hi = qv[wi * 2u + 1u];
-        const uint u0 = quant_w4_nibble(q4k_val(a, b, (w_lo >> (0u + sh)) & 15u), sc_f);
-        const uint u1 = quant_w4_nibble(q4k_val(a, b, (w_lo >> (8u + sh)) & 15u), sc_f);
-        const uint u2 = quant_w4_nibble(q4k_val(a, b, (w_lo >> (16u + sh)) & 15u), sc_f);
-        const uint u3 = quant_w4_nibble(q4k_val(a, b, (w_lo >> (24u + sh)) & 15u), sc_f);
-        const uint u4 = quant_w4_nibble(q4k_val(a, b, (w_hi >> (0u + sh)) & 15u), sc_f);
-        const uint u5 = quant_w4_nibble(q4k_val(a, b, (w_hi >> (8u + sh)) & 15u), sc_f);
-        const uint u6 = quant_w4_nibble(q4k_val(a, b, (w_hi >> (16u + sh)) & 15u), sc_f);
-        const uint u7 = quant_w4_nibble(q4k_val(a, b, (w_hi >> (24u + sh)) & 15u), sc_f);
+        const uint u0 = uint(lut64 >> (((w_lo >> (0u + sh)) & 15u) << 2u)) & 15u;
+        const uint u1 = uint(lut64 >> (((w_lo >> (8u + sh)) & 15u) << 2u)) & 15u;
+        const uint u2 = uint(lut64 >> (((w_lo >> (16u + sh)) & 15u) << 2u)) & 15u;
+        const uint u3 = uint(lut64 >> (((w_lo >> (24u + sh)) & 15u) << 2u)) & 15u;
+        const uint u4 = uint(lut64 >> (((w_hi >> (0u + sh)) & 15u) << 2u)) & 15u;
+        const uint u5 = uint(lut64 >> (((w_hi >> (8u + sh)) & 15u) << 2u)) & 15u;
+        const uint u6 = uint(lut64 >> (((w_hi >> (16u + sh)) & 15u) << 2u)) & 15u;
+        const uint u7 = uint(lut64 >> (((w_hi >> (24u + sh)) & 15u) << 2u)) & 15u;
         const uint word = u0 | (u2 << 4u) | (u4 << 8u) | (u6 << 12u) |
                           (u1 << 16u) | (u3 << 20u) | (u5 << 24u) | (u7 << 28u);
         U32Out(pc.packed_addr + (uint64_t(g) * 4ul + uint64_t(wi)) * n64 * 4ul).data[col] = word;
@@ -294,19 +329,20 @@ void main() {
       const uint16_t sc_bits = f32_to_f16_rtne(scale);
       U16Out(pc.scales_addr + uint64_t(g) * n64 * 2ul).data[col] = sc_bits;
       const float sc_f = unpackHalf2x16(uint(sc_bits)).x;
+      precise float inv_sc = 1.0 / sc_f;
 
       [[unroll]] for (uint wi = 0u; wi < 4u; ++wi) {
         const float sc_cur = (wi < 2u) ? sc_lo : sc_hi;
         const uint p_lo = q6_pack[wi * 2u + 0u];
         const uint p_hi = q6_pack[wi * 2u + 1u];
-        const uint u0 = quant_w4_nibble(sc_cur * float(int((p_lo >> 0u) & 63u) - 32), sc_f);
-        const uint u1 = quant_w4_nibble(sc_cur * float(int((p_lo >> 8u) & 63u) - 32), sc_f);
-        const uint u2 = quant_w4_nibble(sc_cur * float(int((p_lo >> 16u) & 63u) - 32), sc_f);
-        const uint u3 = quant_w4_nibble(sc_cur * float(int((p_lo >> 24u) & 63u) - 32), sc_f);
-        const uint u4 = quant_w4_nibble(sc_cur * float(int((p_hi >> 0u) & 63u) - 32), sc_f);
-        const uint u5 = quant_w4_nibble(sc_cur * float(int((p_hi >> 8u) & 63u) - 32), sc_f);
-        const uint u6 = quant_w4_nibble(sc_cur * float(int((p_hi >> 16u) & 63u) - 32), sc_f);
-        const uint u7 = quant_w4_nibble(sc_cur * float(int((p_hi >> 24u) & 63u) - 32), sc_f);
+        const uint u0 = quant_w4_nibble_inv(sc_cur * float(int((p_lo >> 0u) & 63u) - 32), sc_f, inv_sc);
+        const uint u1 = quant_w4_nibble_inv(sc_cur * float(int((p_lo >> 8u) & 63u) - 32), sc_f, inv_sc);
+        const uint u2 = quant_w4_nibble_inv(sc_cur * float(int((p_lo >> 16u) & 63u) - 32), sc_f, inv_sc);
+        const uint u3 = quant_w4_nibble_inv(sc_cur * float(int((p_lo >> 24u) & 63u) - 32), sc_f, inv_sc);
+        const uint u4 = quant_w4_nibble_inv(sc_cur * float(int((p_hi >> 0u) & 63u) - 32), sc_f, inv_sc);
+        const uint u5 = quant_w4_nibble_inv(sc_cur * float(int((p_hi >> 8u) & 63u) - 32), sc_f, inv_sc);
+        const uint u6 = quant_w4_nibble_inv(sc_cur * float(int((p_hi >> 16u) & 63u) - 32), sc_f, inv_sc);
+        const uint u7 = quant_w4_nibble_inv(sc_cur * float(int((p_hi >> 24u) & 63u) - 32), sc_f, inv_sc);
         const uint word = u0 | (u2 << 4u) | (u4 << 8u) | (u6 << 12u) |
                           (u1 << 16u) | (u3 << 20u) | (u5 << 24u) | (u7 << 28u);
         U32Out(pc.packed_addr + (uint64_t(g) * 4ul + uint64_t(wi)) * n64 * 4ul).data[col] = word;
