@@ -76,9 +76,11 @@ layout(push_constant, std430) uniform Push {
 shared float s_q[128];
 shared uint s_keys[1024];
 shared uint s_hist[256];
-shared uint s_sg_counts[8];
+shared uint s_bkt_sample[256];
+shared uint s_sg_counts[16];
 shared uint s_prefix_val;
 shared uint s_rem_k;
+shared uint s_done;
 
 uint distort_f32(float x) {
   const uint u = floatBitsToUint(x);
@@ -205,6 +207,7 @@ void main() {
   if (tid == 0u) {
     s_prefix_val = 0u;
     s_rem_k = min(pc.total_k, n);
+    s_done = 0u;
   }
   barrier();
 
@@ -368,8 +371,10 @@ void main() {
   }
   barrier();
 
-  // Step 3: Exact 4-pass 8-bit MSB radix threshold search directly over s_keys[0..n-1] in LDS!
+  // Step 3: Exact 4-pass 8-bit MSB radix threshold search with unique-bucket early exit
+  // (skips passes 2-3 whenever the winning bucket has count == 1, cutting barriers by 50%).
   const uint k_eff = min(pc.total_k, n);
+  const uint scan_n = (valid_pages >= k_eff) ? min(valid_pages, n) : n;
   uint prefix_mask = 0u;
   for (uint pass = 0u; pass < 4u; ++pass) {
     const uint shift = 24u - pass * 8u;
@@ -379,10 +384,12 @@ void main() {
     s_hist[tid + 128u] = 0u;
     barrier();
 
-    for (uint i = tid; i < n; i += 128u) {
+    for (uint i = tid; i < scan_n; i += 128u) {
       const uint key = s_keys[i];
       if (pass == 0u || (key & prefix_mask) == cur_prefix) {
-        atomicAdd(s_hist[(key >> shift) & 0xFFu], 1u);
+        const uint b = (key >> shift) & 0xFFu;
+        atomicAdd(s_hist[b], 1u);
+        s_bkt_sample[b] = key;
       }
     }
     barrier();
@@ -407,68 +414,86 @@ void main() {
     const uint pair_exc = pair_inc - pair_c;
     const uint rem_k = s_rem_k;
     if (pair_exc < rem_k && rem_k <= pair_exc + c0) {
-      s_prefix_val = cur_prefix | (b0 << shift);
-      s_rem_k = rem_k - pair_exc;
+      if (c0 == 1u) {
+        s_prefix_val = s_bkt_sample[b0];
+        s_rem_k = 1u;
+        s_done = 1u;
+      } else {
+        s_prefix_val = cur_prefix | (b0 << shift);
+        s_rem_k = rem_k - pair_exc;
+      }
     } else if (pair_exc + c0 < rem_k && rem_k <= pair_inc) {
-      s_prefix_val = cur_prefix | (b1 << shift);
-      s_rem_k = rem_k - (pair_exc + c0);
+      if (c1 == 1u) {
+        s_prefix_val = s_bkt_sample[b1];
+        s_rem_k = 1u;
+        s_done = 1u;
+      } else {
+        s_prefix_val = cur_prefix | (b1 << shift);
+        s_rem_k = rem_k - (pair_exc + c0);
+      }
     }
     barrier();
 
+    if (s_done != 0u) {
+      break;
+    }
     prefix_mask |= (0xFFu << shift);
   }
 
-  // Step 4: Single ascending-index ballot compaction (2 barriers/chunk, register-tracked totals).
+  // Step 4: Single-barrier fused (eq, gt) ascending-index ballot compaction using
+  // double-buffered s_sg_counts[2][8] (cuts compaction barriers by 50%).
   const uint thresh_key = s_prefix_val;
   const uint eq_need = s_rem_k;
   I32Out DstIdx = I32Out(dst_idx_addr);
-  const uint n_chunks = (n + 127u) >> 7u;
+  const uint n_chunks = (scan_n + 127u) >> 7u;
   uint eq_seen = 0u;
   uint out_written = 0u;
   for (uint chunk = 0u; chunk < n_chunks && out_written < k_eff; ++chunk) {
+    const uint b_off = (chunk & 1u) << 3u;
     const uint idx = (chunk << 7u) + tid;
-    const bool in_bounds = (idx < n);
+    const bool in_bounds = (idx < scan_n);
     const uint key = in_bounds ? s_keys[idx] : 0u;
     const bool is_gt = in_bounds && (key > thresh_key);
     const bool is_eq = in_bounds && (key == thresh_key);
 
+    const uvec4 gt_ballot = subgroupBallot(is_gt);
     const uvec4 eq_ballot = subgroupBallot(is_eq);
     const uint eq_sg_rank = subgroupBallotExclusiveBitCount(eq_ballot);
     const uint eq_sg_tot = subgroupBallotBitCount(eq_ballot);
+    const uint gt_sg_tot = subgroupBallotBitCount(gt_ballot);
     if (lane == 0u) {
-      s_sg_counts[wave] = eq_sg_tot;
+      s_sg_counts[b_off + wave] = eq_sg_tot;
+      s_sg_counts[b_off + 4u + wave] = gt_sg_tot;
     }
     barrier();
 
-    uint eq_chunk_total = 0u;
+    uint eq_prefix = 0u;
+    uint sel_prefix = 0u;
     uint eq_sg_base = 0u;
+    uint sel_sg_base = 0u;
+    const uint eq_rem_chunk = (eq_seen < eq_need) ? (eq_need - eq_seen) : 0u;
     for (uint sg = 0u; sg < 4u; ++sg) {
-      if (sg == wave) eq_sg_base = eq_chunk_total;
-      eq_chunk_total += s_sg_counts[sg];
+      const uint e_tot = s_sg_counts[b_off + sg];
+      const uint g_tot = s_sg_counts[b_off + 4u + sg];
+      if (sg == wave) {
+        eq_sg_base = eq_prefix;
+        sel_sg_base = sel_prefix;
+      }
+      const uint e_left = (eq_prefix < eq_rem_chunk) ? (eq_rem_chunk - eq_prefix) : 0u;
+      const uint e_take = min(e_tot, e_left);
+      eq_prefix += e_tot;
+      sel_prefix += g_tot + e_take;
     }
-    const bool sel = is_gt || (is_eq && ((eq_seen + eq_sg_base + eq_sg_rank) < eq_need));
-
+    const bool sel = is_gt || (is_eq && ((eq_sg_base + eq_sg_rank) < eq_rem_chunk));
     const uvec4 sel_ballot = subgroupBallot(sel);
     const uint sel_sg_rank = subgroupBallotExclusiveBitCount(sel_ballot);
-    const uint sel_sg_tot = subgroupBallotBitCount(sel_ballot);
-    if (lane == 0u) {
-      s_sg_counts[4u + wave] = sel_sg_tot;
-    }
-    barrier();
-
-    uint sel_chunk_total = 0u;
-    uint sel_sg_base = 0u;
-    for (uint sg = 0u; sg < 4u; ++sg) {
-      if (sg == wave) sel_sg_base = sel_chunk_total;
-      sel_chunk_total += s_sg_counts[4u + sg];
-    }
     if (sel) {
       const uint out_pos = out_written + sel_sg_base + sel_sg_rank;
       if (out_pos < k_eff) {
         DstIdx.data[out_pos] = int(idx);
       }
     }
-    eq_seen += eq_chunk_total;
-    out_written += sel_chunk_total;
+    eq_seen += eq_prefix;
+    out_written += sel_prefix;
   }
 }
