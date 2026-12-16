@@ -69,6 +69,7 @@ layout(push_constant, std430) uniform Push {
 
 shared float s_sg_sums[8];
 shared vec4 s_sg_vec4[8];
+shared float s_sg_dots[256]; // up to 64 query tokens x 4 Wave32 subgroup partials (1 KiB LDS)
 
 void main() {
   const uint p = gl_WorkGroupID.x;
@@ -282,33 +283,51 @@ void main() {
       F32Out(scores_addr).data[p] = total;
     }
   } else if ((pc.flags & 4096u) != 0u) {
-    // Fast Pass 1b: 100% coalesced 4-token-batched dot product against L1/L2-hot unit Q_proj[n_q, 128].
+    // Fast Pass 1b: 100% coalesced 4-token-batched dot product against L1/L2-hot unit Q_proj[n_q, 128]
+    // with SINGLE workgroup barrier across all n_q <= 64 tokens + parallel Wave32 subgroupMax!
     F32In Qp = F32In(q_addr);
-    float best_score = -3.402823466e+38;
-    for (uint t0 = 0u; t0 < n_q; t0 += 4u) {
-      const float d0 = (t0 + 0u < n_q) ? (Qp.data[(t0 + 0u) * 128u + tid] * lm_val) : 0.0;
-      const float d1 = (t0 + 1u < n_q) ? (Qp.data[(t0 + 1u) * 128u + tid] * lm_val) : 0.0;
-      const float d2 = (t0 + 2u < n_q) ? (Qp.data[(t0 + 2u) * 128u + tid] * lm_val) : 0.0;
-      const float d3 = (t0 + 3u < n_q) ? (Qp.data[(t0 + 3u) * 128u + tid] * lm_val) : 0.0;
-      const vec4 sg_v = vec4(subgroupAdd(d0), subgroupAdd(d1), subgroupAdd(d2), subgroupAdd(d3));
-      if (gl_SubgroupInvocationID == 0u) {
-        s_sg_vec4[gl_SubgroupID] = sg_v;
+    const uint n_q_cap = min(n_q, 64u);
+    const uint sg_id = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    uint t0 = 0u;
+    for (; t0 + 3u < n_q_cap; t0 += 4u) {
+      const float d0 = Qp.data[(t0 + 0u) * 128u + tid] * lm_val;
+      const float d1 = Qp.data[(t0 + 1u) * 128u + tid] * lm_val;
+      const float d2 = Qp.data[(t0 + 2u) * 128u + tid] * lm_val;
+      const float d3 = Qp.data[(t0 + 3u) * 128u + tid] * lm_val;
+      const float s0 = subgroupAdd(d0);
+      const float s1 = subgroupAdd(d1);
+      const float s2 = subgroupAdd(d2);
+      const float s3 = subgroupAdd(d3);
+      if (lane == 0u) {
+        s_sg_dots[(t0 + 0u) * 4u + sg_id] = s0;
+        s_sg_dots[(t0 + 1u) * 4u + sg_id] = s1;
+        s_sg_dots[(t0 + 2u) * 4u + sg_id] = s2;
+        s_sg_dots[(t0 + 3u) * 4u + sg_id] = s3;
       }
-      barrier();
-      if (tid == 0u) {
-        vec4 tot = vec4(0.0);
-        for (uint sg = 0u; sg < gl_NumSubgroups; ++sg) {
-          tot += s_sg_vec4[sg];
-        }
-        if (t0 + 0u < n_q) best_score = max(best_score, tot.x);
-        if (t0 + 1u < n_q) best_score = max(best_score, tot.y);
-        if (t0 + 2u < n_q) best_score = max(best_score, tot.z);
-        if (t0 + 3u < n_q) best_score = max(best_score, tot.w);
-      }
-      barrier();
     }
+    for (; t0 < n_q_cap; ++t0) {
+      const float s0 = subgroupAdd(Qp.data[t0 * 128u + tid] * lm_val);
+      if (lane == 0u) {
+        s_sg_dots[t0 * 4u + sg_id] = s0;
+      }
+    }
+    barrier();
+    // Parallel Wave0+Wave1 reduction across all n_q_cap <= 64 tokens (ZERO serial tid==0 loop!).
+    if (tid < 64u) {
+      const uint base = tid * 4u;
+      const float tot = (tid < n_q_cap)
+                            ? ((s_sg_dots[base + 0u] + s_sg_dots[base + 1u]) +
+                               (s_sg_dots[base + 2u] + s_sg_dots[base + 3u]))
+                            : -3.402823466e+38;
+      const float wmax = subgroupMax(tot);
+      if (lane == 0u) {
+        s_sg_sums[sg_id] = wmax;
+      }
+    }
+    barrier();
     if (tid == 0u) {
-      F32Out(scores_addr).data[p] = best_score;
+      F32Out(scores_addr).data[p] = (n_q_cap > 32u) ? max(s_sg_sums[0], s_sg_sums[1]) : s_sg_sums[0];
     }
   } else {
     const uint group = pc.n_head / pc.n_head_kv;

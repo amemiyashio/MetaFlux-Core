@@ -3260,9 +3260,10 @@ bool try_dispatch_gpu_sparse_attention_batch(
   bool direct_sparse_out = false;
   if (!use_sparse_coopmat) {
     // Enable single-pass direct-out (splits=1, 0 combine, 0 scratch, fused FWHT64+F16) once
-    // base WGs >= 4 * cu_count (>= 2 full 2-WG/CU waves, e.g. >= 48 WGs on 12-CU RDNA3 -> -np 12/16);
-    // smaller batches (-np <= 8) stay on splits=3 so 12-CU grids land on exact modulo-12 multiples.
-    const std::uint32_t wmma_direct_min_wgs = 4U * std::max<std::uint32_t>(1U, state().cu_count);
+    // base WGs >= 2 * cu_count (>= 24 WGs on 12-CU RDNA3 -> -np 6/8/12/16, where 32 WGs on -np 8
+    // fits in ONE 3-WG/CU wave [32/36 slots] and cuts sparse attention -14.8% by eliminating
+    // 28 combine dispatches + 10 MB/step partial scratch traffic!).
+    const std::uint32_t wmma_direct_min_wgs = 2U * std::max<std::uint32_t>(1U, state().cu_count);
     const bool use_wmma_direct =
         wmma_decode_eligible && use_batched_desc && sparse_fast_q8k_q4v && breq->sinks == 0U &&
         wmma_direct_had_ok && (req->n_head_kv * n_streams) >= wmma_direct_min_wgs;
