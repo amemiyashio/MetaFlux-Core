@@ -88,6 +88,7 @@ KERNEL_SPECS = [
     ("ggml_fwht_kv", "ggml_fwht_kv.comp", "main", MODE_BDA_PUSH_CONST, 32, 64, 0),
     ("ggml_sample_fixed_f32", "ggml_sample_fixed_f32.comp", "main", MODE_BDA_PUSH_CONST, 0, 64, 0),
     ("ggml_rejection_sample_f32", "ggml_rejection_sample_f32.comp", "main", MODE_BDA_PUSH_CONST, 0, 72, 0),
+    ("ggml_pack_weights", "ggml_pack_weights.comp", "main", MODE_BDA_PUSH_CONST, 0, 48, 0),
     # P2.3b next-gen LLM operators (Paged Attention, SpecConst FP8/MXFP4 Group-32 GEMM, MoE Grouped GEMM).
     ("paged_attention_f16", "paged_attention_f16.comp", "main", MODE_BDA_PUSH_CONST, 32, 88, 0),
     ("gemm_fp8_mxfp4_group32", "gemm_fp8_mxfp4_group32.comp", "main", MODE_BDA_PUSH_CONST, 32, 48, 0),

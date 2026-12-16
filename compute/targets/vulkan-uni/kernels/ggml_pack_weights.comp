@@ -1,0 +1,328 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Direct GPU Weight Packer (72nd MFSPV2 kernel) — 32-Col x 1-Block Coalesced LDS-Transpose:
+//   - Cooperative coalesced 144B (Q4_K) / 210B (Q6_K) DRAM reads into bank-conflict-free LDS
+//   - 8 Wave32s x 32 consecutive columns = 100% coalesced output writes (zero read/write amp!)
+//   - 0-ULP IEEE-754 RTNE exact_div guarantees bit-exact parity with CPU AVX2+F16C packer.
+//   SPEC_MODE == 0: Q4_K (144 B/256) -> W4A16 symmetric group-32 (F16 scales + Vulkan-Uni nibbles)
+//   SPEC_MODE == 1: Q6_K (210 B/256) -> W4A16 symmetric group-32 (F16 scales + Vulkan-Uni nibbles)
+//   SPEC_MODE == 2: Q4_K (144 B/256) -> Affine U4 group-32 (F32 scales/offsets + Vulkan-Uni nibbles)
+//   SPEC_MODE == 3: Q6_K (210 B/256) -> Affine I6B block-256 (I8 sub_s + U16 super_d + 3xU32/16)
+// Grid: (ceil(N / 32), K / 256, 1), local_size_x = 256.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint SPEC_MODE = 0u;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32Buf {
+  uint data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16Buf {
+  uint16_t data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer U32Out {
+  uint data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer U16Out {
+  uint16_t data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32Out {
+  float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 1) writeonly buffer I8Out {
+  int8_t data[];
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t packed_addr;
+  uint64_t scales_addr;
+  uint64_t offsets_addr;
+  uint64_t src_addr;
+  uint64_t row_stride;
+  uint k;
+  uint n;
+} pc;
+
+// Odd strides (37 u32 for Q4_K = 4,736 B; 107 u16 for Q6_K = 6,848 B) eliminate LDS bank conflicts.
+const uint Q4K_LDS_STRIDE = 37u;
+const uint Q6K_LDS_STRIDE = 107u;
+shared uint s_q4k[32u * Q4K_LDS_STRIDE];
+shared uint16_t s_q6k[32u * Q6K_LDS_STRIDE];
+
+uint q4k_scale_byte(uint base, uint bidx) {
+  return (s_q4k[base + 1u + (bidx >> 2u)] >> ((bidx & 3u) << 3u)) & 0xFFu;
+}
+
+void q4k_group_params_lds(uint base, uint g8, out float a, out float b) {
+  const vec2 d_dm = unpackHalf2x16(s_q4k[base + 0u]);
+  uint sc, mn;
+  if (g8 < 4u) {
+    sc = q4k_scale_byte(base, g8) & 63u;
+    mn = q4k_scale_byte(base, g8 + 4u) & 63u;
+  } else {
+    const uint b_hi = q4k_scale_byte(base, g8 + 4u);
+    const uint b_lo_sc = q4k_scale_byte(base, g8 - 4u);
+    const uint b_lo_mn = q4k_scale_byte(base, g8);
+    sc = (b_hi & 15u) | ((b_lo_sc >> 6u) << 4u);
+    mn = (b_hi >> 4u) | ((b_lo_mn >> 6u) << 4u);
+  }
+  a = d_dm.x * float(sc);
+  b = -d_dm.y * float(mn);
+}
+
+uint q6k_u8_lds(uint base, uint bidx) {
+  return (uint(s_q6k[base + (bidx >> 1u)]) >> ((bidx & 1u) << 3u)) & 0xFFu;
+}
+
+int q6k_i8_lds(uint base, uint bidx) {
+  return bitfieldExtract(int(q6k_u8_lds(base, bidx)), 0, 8);
+}
+
+float exact_div(float num, float den) {
+  // Provably 0-ULP IEEE-754 RTNE float32 division (bit-identical to x86 VDIVPS/DIVSS).
+  if (num == 0.0) {
+    return 0.0;
+  }
+  precise float inv = 1.0 / den;
+  precise float q = num * inv;
+  precise float r = fma(-q, den, num);
+  q = fma(r, inv, q);
+  precise float r2 = fma(-q, den, num);
+  const uint qb = floatBitsToUint(q);
+  if ((qb & 0x7FFFFFFFu) != 0u && r2 != 0.0) {
+    const bool inc = (r2 > 0.0) == (den > 0.0);
+    const bool mag_up = (inc == (q >= 0.0));
+    const float q_adj = uintBitsToFloat(mag_up ? (qb + 1u) : (qb - 1u));
+    precise float half_step = 0.5 * (q_adj - q);
+    precise float r_mid = fma(-half_step, den, r2);
+    if (r_mid == 0.0) {
+      if ((qb & 1u) != 0u) {
+        q = q_adj;
+      }
+    } else if ((r_mid > 0.0) == (r2 > 0.0)) {
+      q = q_adj;
+    }
+  }
+  return q;
+}
+
+uint16_t f32_to_f16_rtne(float x) {
+  // Exact IEEE-754 FP32->FP16 RTNE (v_cvt_f16_f32; note packHalf2x16 uses RTZ on RDNA3!).
+  return float16BitsToUint16(float16_t(x));
+}
+
+uint quant_w4_nibble(float val, float sc_f) {
+  const float qf = clamp(exact_div(val, sc_f), -8.0, 7.0);
+  return uint(int(roundEven(qf)) + 8) & 15u;
+}
+
+float q4k_val(float a, float b, uint q_nib) {
+  precise float prod = a * float(q_nib);
+  precise float val = prod + b;
+  return val;
+}
+
+void main() {
+  const uint tid = gl_LocalInvocationID.x;
+  const uint tile_col = gl_WorkGroupID.x * 32u;
+  const uint bi = gl_WorkGroupID.y;
+  const uint64_t n64 = uint64_t(pc.n);
+
+  if (SPEC_MODE == 0u || SPEC_MODE == 2u) {
+    // Cooperative coalesced load of 32 x 144B (36 u32) Q4_K blocks into LDS.
+    const uint64_t blk_off = uint64_t(bi) * 144ul;
+    for (uint idx = tid; idx < 1152u; idx += 256u) {
+      const uint c = idx / 36u;
+      const uint w = idx - c * 36u;
+      const uint gcol = tile_col + c;
+      if (gcol < pc.n) {
+        s_q4k[c * Q4K_LDS_STRIDE + w] =
+            U32Buf(pc.src_addr + uint64_t(gcol) * pc.row_stride + blk_off).data[w];
+      }
+    }
+    barrier();
+
+    const uint c = tid & 31u;
+    const uint g8 = tid >> 5u;
+    const uint col = tile_col + c;
+    if (col >= pc.n) {
+      return;
+    }
+    const uint base = c * Q4K_LDS_STRIDE;
+    const uint g = bi * 8u + g8;
+    float a, b;
+    q4k_group_params_lds(base, g8, a, b);
+    const uint q_lds = base + 4u + (g8 >> 1u) * 8u;
+    const uint sh = (g8 & 1u) * 4u;
+
+    if (SPEC_MODE == 0u) {
+      // Q4_K -> W4A16 symmetric group-32
+      uint qv[8];
+      uint q_min = 15u;
+      uint q_max = 0u;
+      [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+        const uint w = s_q4k[q_lds + i];
+        qv[i] = w;
+        const uint n0 = (w >> (0u + sh)) & 15u;
+        const uint n1 = (w >> (8u + sh)) & 15u;
+        const uint n2 = (w >> (16u + sh)) & 15u;
+        const uint n3 = (w >> (24u + sh)) & 15u;
+        q_min = min(q_min, min(min(n0, n1), min(n2, n3)));
+        q_max = max(q_max, max(max(n0, n1), max(n2, n3)));
+      }
+      const float maximum = max(abs(q4k_val(a, b, q_min)), abs(q4k_val(a, b, q_max)));
+      const float scale = (maximum == 0.0) ? 1.0 : clamp(exact_div(maximum, 7.0), 6e-8, 65504.0);
+      const uint16_t sc_bits = f32_to_f16_rtne(scale);
+      U16Out(pc.scales_addr + uint64_t(g) * n64 * 2ul).data[col] = sc_bits;
+      const float sc_f = unpackHalf2x16(uint(sc_bits)).x;
+
+      [[unroll]] for (uint wi = 0u; wi < 4u; ++wi) {
+        const uint w_lo = qv[wi * 2u + 0u];
+        const uint w_hi = qv[wi * 2u + 1u];
+        const uint u0 = quant_w4_nibble(q4k_val(a, b, (w_lo >> (0u + sh)) & 15u), sc_f);
+        const uint u1 = quant_w4_nibble(q4k_val(a, b, (w_lo >> (8u + sh)) & 15u), sc_f);
+        const uint u2 = quant_w4_nibble(q4k_val(a, b, (w_lo >> (16u + sh)) & 15u), sc_f);
+        const uint u3 = quant_w4_nibble(q4k_val(a, b, (w_lo >> (24u + sh)) & 15u), sc_f);
+        const uint u4 = quant_w4_nibble(q4k_val(a, b, (w_hi >> (0u + sh)) & 15u), sc_f);
+        const uint u5 = quant_w4_nibble(q4k_val(a, b, (w_hi >> (8u + sh)) & 15u), sc_f);
+        const uint u6 = quant_w4_nibble(q4k_val(a, b, (w_hi >> (16u + sh)) & 15u), sc_f);
+        const uint u7 = quant_w4_nibble(q4k_val(a, b, (w_hi >> (24u + sh)) & 15u), sc_f);
+        const uint word = u0 | (u2 << 4u) | (u4 << 8u) | (u6 << 12u) |
+                          (u1 << 16u) | (u3 << 20u) | (u5 << 24u) | (u7 << 28u);
+        U32Out(pc.packed_addr + (uint64_t(g) * 4ul + uint64_t(wi)) * n64 * 4ul).data[col] = word;
+      }
+    } else {
+      // SPEC_MODE == 2: Q4_K -> Affine U4 group-32
+      F32Out(pc.scales_addr + uint64_t(g) * n64 * 4ul).data[col] = a;
+      F32Out(pc.offsets_addr + uint64_t(g) * n64 * 4ul).data[col] = b;
+      [[unroll]] for (uint wi = 0u; wi < 4u; ++wi) {
+        const uint q0 = s_q4k[q_lds + wi * 2u + 0u];
+        const uint q1 = s_q4k[q_lds + wi * 2u + 1u];
+        const uint u0 = (q0 >> (0u + sh)) & 15u;
+        const uint u1 = (q0 >> (8u + sh)) & 15u;
+        const uint u2 = (q0 >> (16u + sh)) & 15u;
+        const uint u3 = (q0 >> (24u + sh)) & 15u;
+        const uint u4 = (q1 >> (0u + sh)) & 15u;
+        const uint u5 = (q1 >> (8u + sh)) & 15u;
+        const uint u6 = (q1 >> (16u + sh)) & 15u;
+        const uint u7 = (q1 >> (24u + sh)) & 15u;
+        const uint word = u0 | (u2 << 4u) | (u4 << 8u) | (u6 << 12u) |
+                          (u1 << 16u) | (u3 << 20u) | (u5 << 24u) | (u7 << 28u);
+        U32Out(pc.packed_addr + (uint64_t(g) * 4ul + uint64_t(wi)) * n64 * 4ul).data[col] = word;
+      }
+    }
+  } else {
+    // Cooperative coalesced load of 32 x 210B (105 u16) Q6_K blocks into LDS.
+    const uint64_t blk_off = uint64_t(bi) * 210ul;
+    for (uint idx = tid; idx < 3360u; idx += 256u) {
+      const uint c = idx / 105u;
+      const uint w = idx - c * 105u;
+      const uint gcol = tile_col + c;
+      if (gcol < pc.n) {
+        s_q6k[c * Q6K_LDS_STRIDE + w] =
+            U16Buf(pc.src_addr + uint64_t(gcol) * pc.row_stride + blk_off).data[w];
+      }
+    }
+    barrier();
+
+    const uint c = tid & 31u;
+    const uint g8 = tid >> 5u;
+    const uint col = tile_col + c;
+    if (col >= pc.n) {
+      return;
+    }
+    const uint base = c * Q6K_LDS_STRIDE;
+    const uint h = g8 >> 2u;
+    const uint part = g8 & 3u;
+    const uint ql_off = h * 64u + (part & 1u) * 32u;
+    const uint qh_off = 128u + h * 32u;
+    const uint ql_sh = (part >= 2u) ? 4u : 0u;
+    const uint qh_sh = part * 2u;
+
+    if (SPEC_MODE == 1u) {
+      // Q6_K -> W4A16 symmetric group-32
+      const uint g = bi * 8u + g8;
+      const float d = unpackHalf2x16(uint(s_q6k[base + 104u])).x;
+      const float sc_lo = d * float(q6k_i8_lds(base, 192u + g8 * 2u + 0u));
+      const float sc_hi = d * float(q6k_i8_lds(base, 192u + g8 * 2u + 1u));
+
+      int min_lo = 31, max_lo = -32;
+      int min_hi = 31, max_hi = -32;
+      for (uint j = 0u; j < 16u; ++j) {
+        const uint lo = (q6k_u8_lds(base, ql_off + j) >> ql_sh) & 15u;
+        const uint hi = (q6k_u8_lds(base, qh_off + j) >> qh_sh) & 3u;
+        const int q6 = int(lo | (hi << 4u)) - 32;
+        min_lo = min(min_lo, q6);
+        max_lo = max(max_lo, q6);
+      }
+      for (uint j = 16u; j < 32u; ++j) {
+        const uint lo = (q6k_u8_lds(base, ql_off + j) >> ql_sh) & 15u;
+        const uint hi = (q6k_u8_lds(base, qh_off + j) >> qh_sh) & 3u;
+        const int q6 = int(lo | (hi << 4u)) - 32;
+        min_hi = min(min_hi, q6);
+        max_hi = max(max_hi, q6);
+      }
+      const float m_lo = max(abs(sc_lo * float(min_lo)), abs(sc_lo * float(max_lo)));
+      const float m_hi = max(abs(sc_hi * float(min_hi)), abs(sc_hi * float(max_hi)));
+      const float maximum = max(m_lo, m_hi);
+      const float scale = (maximum == 0.0) ? 1.0 : clamp(exact_div(maximum, 7.0), 6e-8, 65504.0);
+      const uint16_t sc_bits = f32_to_f16_rtne(scale);
+      U16Out(pc.scales_addr + uint64_t(g) * n64 * 2ul).data[col] = sc_bits;
+      const float sc_f = unpackHalf2x16(uint(sc_bits)).x;
+
+      [[unroll]] for (uint wi = 0u; wi < 4u; ++wi) {
+        const float sc_cur = (wi < 2u) ? sc_lo : sc_hi;
+        const uint jb = wi * 8u;
+        uint word = 0u;
+        [[unroll]] for (uint p = 0u; p < 8u; ++p) {
+          const uint j = jb + p;
+          const uint lo = (q6k_u8_lds(base, ql_off + j) >> ql_sh) & 15u;
+          const uint hi = (q6k_u8_lds(base, qh_off + j) >> qh_sh) & 3u;
+          const int q6 = int(lo | (hi << 4u)) - 32;
+          const uint u = quant_w4_nibble(sc_cur * float(q6), sc_f);
+          const uint psh = ((p & 1u) << 4u) + ((p >> 1u) << 2u);
+          word |= u << psh;
+        }
+        U32Out(pc.packed_addr + (uint64_t(g) * 4ul + uint64_t(wi)) * n64 * 4ul).data[col] = word;
+      }
+    } else {
+      // SPEC_MODE == 3: Q6_K -> Affine I6B block-256 (2 x 16-elem sub-blocks per thread)
+      if (g8 == 0u) {
+        U16Out(pc.offsets_addr + uint64_t(bi) * n64 * 2ul).data[col] = s_q6k[base + 104u];
+      }
+      [[unroll]] for (uint half16 = 0u; half16 < 2u; ++half16) {
+        const uint sub = g8 * 2u + half16;
+        const uint g16 = bi * 16u + sub;
+        I8Out(pc.scales_addr + uint64_t(g16) * n64).data[col] =
+            int8_t(q6k_i8_lds(base, 192u + sub));
+        const uint j_base = half16 * 16u;
+        uint w0 = 0u, w1 = 0u, w2 = 0u;
+        [[unroll]] for (uint lane = 0u; lane < 16u; ++lane) {
+          const uint lo = (q6k_u8_lds(base, ql_off + j_base + lane) >> ql_sh) & 15u;
+          const uint hi = (q6k_u8_lds(base, qh_off + j_base + lane) >> qh_sh) & 3u;
+          const uint s = lane & 7u;
+          const uint sh4 = ((s & 1u) << 4u) + ((s >> 1u) << 2u);
+          const uint sh2 = ((lane >= 8u) ? 16u : 0u) + ((s & 1u) << 3u) + ((s >> 1u) << 1u);
+          if (lane < 8u) {
+            w0 |= lo << sh4;
+          } else {
+            w1 |= lo << sh4;
+          }
+          w2 |= hi << sh2;
+        }
+        const uint64_t p_row = uint64_t(g16) * 3ul;
+        U32Out(pc.packed_addr + (p_row + 0ul) * n64 * 4ul).data[col] = w0;
+        U32Out(pc.packed_addr + (p_row + 1ul) * n64 * 4ul).data[col] = w1;
+        U32Out(pc.packed_addr + (p_row + 2ul) * n64 * 4ul).data[col] = w2;
+      }
+    }
+  }
+}

@@ -162,6 +162,10 @@ enum ShaderId : std::uint32_t {
   SH_MUL_MAT_ID_F16,
   SH_SAMPLE_FIXED_F32,
   SH_REJECTION_SAMPLE_F32,
+  SH_PACK_Q4K_W4,
+  SH_PACK_Q6K_W4,
+  SH_PACK_Q4K_AFFINE_U4,
+  SH_PACK_Q6K_AFFINE_I6B,
   SH_COUNT
 };
 
@@ -411,12 +415,24 @@ constexpr std::array<ShaderSpec, SH_COUNT> kShaderSpecs = {{
     make_shader_spec("ggml_mul_mat_id_f16", 116U),
     make_shader_spec("ggml_sample_fixed_f32", 64U),
     make_shader_spec("ggml_rejection_sample_f32", 72U),
+    make_spec_shader("ggml_pack_q4k_w4", "ggml_pack_weights", 48U, 1U,
+                     {{{0U, 0U}, {}, {}, {}}}),
+    make_spec_shader("ggml_pack_q6k_w4", "ggml_pack_weights", 48U, 1U,
+                     {{{0U, 1U}, {}, {}, {}}}),
+    make_spec_shader("ggml_pack_q4k_affine_u4", "ggml_pack_weights", 48U, 1U,
+                     {{{0U, 2U}, {}, {}, {}}}),
+    make_spec_shader("ggml_pack_q6k_affine_i6b", "ggml_pack_weights", 48U, 1U,
+                     {{{0U, 3U}, {}, {}, {}}}),
 }};
 
 // Exact std430 push-constant layouts matching the validated SPIR-V shaders.
 struct alignas(8) PcCastF32ToF16 {
   std::uint64_t dst, src;
   std::uint32_t n, pad;
+};
+struct alignas(8) PcPackWeights {
+  std::uint64_t packed_addr, scales_addr, offsets_addr, src_addr, row_stride;
+  std::uint32_t k, n;
 };
 struct alignas(8) PcRmsNormF32 {
   std::uint64_t y_addr, res_out_addr, x_addr, res_in_addr, gamma_addr;
@@ -6817,9 +6833,65 @@ bool mf_compute_vk_pack_weight(const void* source, size_t row_stride, uint32_t k
   return true;
 }
 
-bool mf_compute_vk_pack_weight_gpu(uint32_t, uint64_t, size_t, uint32_t, uint32_t,
-                                   mf_compute_weight*) {
-  return false;
+static bool gpu_pack_enabled() noexcept {
+  static const bool enabled = []() {
+    const char* env = std::getenv("MF_METAFLUX_GPU_PACK");
+    return !env || std::strcmp(env, "0") != 0;
+  }();
+  return enabled;
+}
+
+bool mf_compute_vk_pack_weight_gpu(uint32_t src_format, uint64_t src_va, size_t row_stride,
+                                   uint32_t k, uint32_t n, mf_compute_weight* weight) {
+  if (!gpu_pack_enabled() || g_tls_capturing || !weight || !src_va || !k || (k % 256U) != 0U ||
+      !n || (n % 128U) != 0U || n > 262144U || !mf_compute_vk_weights_are_w4()) {
+    return false;
+  }
+  ShaderId sh = SH_COUNT;
+  std::size_t min_stride = 0U;
+  if (src_format == MF_VK_PACK_SRC_Q4_K) {
+    if (((src_va | row_stride) & 3ULL) != 0ULL) return false;
+    min_stride = static_cast<std::size_t>(k / 256U) * 144U;
+    sh = SH_PACK_Q4K_W4;
+  } else if (src_format == MF_VK_PACK_SRC_Q6_K) {
+    if (((src_va | row_stride) & 1ULL) != 0ULL) return false;
+    min_stride = static_cast<std::size_t>(k / 256U) * 210U;
+    sh = SH_PACK_Q6K_W4;
+  } else {
+    return false;
+  }
+  if (row_stride < min_stride) return false;
+  const std::uint64_t gen = mf_vk_direct_generation();
+  if (!gen) return false;
+  std::memset(weight, 0, sizeof(*weight));
+  weight->generation = gen;
+  weight->k = k;
+  weight->n = n;
+  weight->w4 = true;
+  weight->packed_bytes = static_cast<std::size_t>(k / 8U) * n * sizeof(std::uint32_t);
+  weight->scales_bytes = static_cast<std::size_t>(k / 32U) * n * sizeof(std::uint16_t);
+  if (mf_vk_direct_alloc_device(weight->packed_bytes, &weight->packed_host, &weight->packed_va) != 0) {
+    return false;
+  }
+  if (mf_vk_direct_alloc_device(weight->scales_bytes, &weight->scales_host, &weight->scales_va) != 0) {
+    mf_compute_vk_release_weight(weight);
+    return false;
+  }
+  PcPackWeights pc{};
+  pc.packed_addr = weight->packed_va;
+  pc.scales_addr = weight->scales_va;
+  pc.offsets_addr = 0U;
+  pc.src_addr = src_va;
+  pc.row_stride = static_cast<std::uint64_t>(row_stride);
+  pc.k = k;
+  pc.n = n;
+  const bool ok = submit_shader(sh, &pc, sizeof(pc), div_ceil(n, 32U), k / 256U, 1U, false,
+                                !g_tls_graph_async);
+  if (!ok) {
+    mf_compute_vk_release_weight(weight);
+    return false;
+  }
+  return true;
 }
 
 void mf_compute_vk_release_weight(mf_compute_weight* weight) {
@@ -6948,14 +7020,84 @@ bool mf_compute_vk_pack_affine_i6_block256(const void* src, size_t stride, uint3
   return true;
 }
 
-bool mf_compute_vk_pack_affine_u4_gpu(uint64_t, size_t, uint32_t, uint32_t,
-                                      mf_compute_affine_weight*) {
-  return false;
+bool mf_compute_vk_pack_affine_u4_gpu(uint64_t src_va, size_t stride, uint32_t k, uint32_t n,
+                                      mf_compute_affine_weight* w) {
+  if (!gpu_pack_enabled() || g_tls_capturing || !src_va || !w || !k || (k % 256U) != 0U ||
+      !n || (n % 4U) != 0U || n > 262144U) {
+    return false;
+  }
+  if (((src_va | stride) & 3ULL) != 0ULL || stride < static_cast<std::size_t>(k / 256U) * 144U) {
+    return false;
+  }
+  std::memset(w, 0, sizeof(*w));
+  w->generation = mf_vk_direct_generation();
+  if (!w->generation) return false;
+  w->k = k;
+  w->n = n;
+  w->packed_bytes = static_cast<std::size_t>(k / 8U) * n * sizeof(std::uint32_t);
+  w->group_bytes = static_cast<std::size_t>(k / 32U) * n * sizeof(float);
+  w->offset_bytes = w->group_bytes;
+  if (mf_vk_direct_alloc_device(w->packed_bytes, &w->packed_host, &w->packed_va) != 0 ||
+      mf_vk_direct_alloc_device(w->group_bytes, &w->scales_host, &w->scales_va) != 0 ||
+      mf_vk_direct_alloc_device(w->offset_bytes, &w->offsets_host, &w->offsets_va) != 0) {
+    mf_compute_vk_release_affine(w);
+    return false;
+  }
+  PcPackWeights pc{};
+  pc.packed_addr = w->packed_va;
+  pc.scales_addr = w->scales_va;
+  pc.offsets_addr = w->offsets_va;
+  pc.src_addr = src_va;
+  pc.row_stride = static_cast<std::uint64_t>(stride);
+  pc.k = k;
+  pc.n = n;
+  const bool ok = submit_shader(SH_PACK_Q4K_AFFINE_U4, &pc, sizeof(pc), div_ceil(n, 32U), k / 256U,
+                                1U, false, !g_tls_graph_async);
+  if (!ok) {
+    mf_compute_vk_release_affine(w);
+    return false;
+  }
+  return true;
 }
 
-bool mf_compute_vk_pack_affine_i6_block256_gpu(uint64_t, size_t, uint32_t, uint32_t,
-                                               mf_compute_affine_weight*) {
-  return false;
+bool mf_compute_vk_pack_affine_i6_block256_gpu(uint64_t src_va, size_t stride, uint32_t k,
+                                               uint32_t n, mf_compute_affine_weight* w) {
+  if (!gpu_pack_enabled() || g_tls_capturing || !src_va || !w || !k || (k % 256U) != 0U ||
+      !n || (n % 4U) != 0U || n > 262144U) {
+    return false;
+  }
+  if (((src_va | stride) & 1ULL) != 0ULL || stride < static_cast<std::size_t>(k / 256U) * 210U) {
+    return false;
+  }
+  std::memset(w, 0, sizeof(*w));
+  w->generation = mf_vk_direct_generation();
+  if (!w->generation) return false;
+  w->k = k;
+  w->n = n;
+  w->packed_bytes = static_cast<std::size_t>(k / 16U) * 3U * n * sizeof(std::uint32_t);
+  w->group_bytes = static_cast<std::size_t>(k / 16U) * n;
+  w->offset_bytes = static_cast<std::size_t>(k / 256U) * n * sizeof(std::uint16_t);
+  if (mf_vk_direct_alloc_device(w->packed_bytes, &w->packed_host, &w->packed_va) != 0 ||
+      mf_vk_direct_alloc_device(w->group_bytes, &w->scales_host, &w->scales_va) != 0 ||
+      mf_vk_direct_alloc_device(w->offset_bytes, &w->offsets_host, &w->offsets_va) != 0) {
+    mf_compute_vk_release_affine(w);
+    return false;
+  }
+  PcPackWeights pc{};
+  pc.packed_addr = w->packed_va;
+  pc.scales_addr = w->scales_va;
+  pc.offsets_addr = w->offsets_va;
+  pc.src_addr = src_va;
+  pc.row_stride = static_cast<std::uint64_t>(stride);
+  pc.k = k;
+  pc.n = n;
+  const bool ok = submit_shader(SH_PACK_Q6K_AFFINE_I6B, &pc, sizeof(pc), div_ceil(n, 32U), k / 256U,
+                                1U, false, !g_tls_graph_async);
+  if (!ok) {
+    mf_compute_vk_release_affine(w);
+    return false;
+  }
+  return true;
 }
 
 const void* mf_compute_vk_activation_scratch(size_t* capacity) {
