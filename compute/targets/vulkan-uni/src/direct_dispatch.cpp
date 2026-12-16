@@ -5762,8 +5762,12 @@ bool mf_vk_direct_nvme_paged_flash_attn_quant(uint64_t out_va, uint64_t q_va,
     return false;
   }
   const std::uint32_t group = n_head / n_head_kv;
+  const bool use_wmma = (state().coopmat_fp16 && group >= 2U && group <= 16U);
   const std::uint32_t q_chunks = (group + 7U) >> 3U;
-  const std::uint32_t num_splits = std::min<std::uint32_t>(8U, num_selected_slots);
+  /* Match exact 2-WGs/CU single-wave occupancy (e.g. 24 WGs = 4 KV heads x 6 splits on 12 CUs). */
+  const std::uint32_t max_splits =
+      use_wmma ? std::clamp<std::uint32_t>((state().cu_count * 2U) / n_head_kv, 1U, 8U) : 8U;
+  const std::uint32_t num_splits = std::min<std::uint32_t>(max_splits, num_selected_slots);
   const std::size_t scratch_needed =
       static_cast<std::size_t>(n_head) * static_cast<std::size_t>(num_splits) * 132U * sizeof(float);
   if (!ensure_attn_split_scratch_buf(scratch_needed)) {
@@ -5814,8 +5818,9 @@ bool mf_vk_direct_nvme_paged_flash_attn_quant(uint64_t out_va, uint64_t q_va,
           : 0U;
   spc.mask_pass = (slab_mask_va != 0U ? 1U : 0U) | 64U | qbits |
                   (num_selected_slots << 16U); // bit6 = IS_NVME_PAGED_SLAB
-  if (!submit_shader(SH_FLASH_ATTN_GQA128_SPARSE, &spc, sizeof(spc), n_head_kv * q_chunks, 1U,
-                     num_splits, false, false)) {
+  const ShaderId attn_sh = use_wmma ? SH_FLASH_ATTN_GQA128_SPARSE_WMMA : SH_FLASH_ATTN_GQA128_SPARSE;
+  const std::uint32_t grid_x = use_wmma ? n_head_kv : (n_head_kv * q_chunks);
+  if (!submit_shader(attn_sh, &spc, sizeof(spc), grid_x, 1U, num_splits, false, false)) {
     return false;
   }
 
