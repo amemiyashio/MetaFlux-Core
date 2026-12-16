@@ -44,6 +44,7 @@ struct mf_kv_sparse_router {
   uint32_t recent_pages;
   uint32_t min_sparse_ctx_tokens;
   uint32_t max_pages;
+  uint32_t pages_mask;
   uint32_t indexed_pages;
 
   mf_landmark_entry_t* entries;
@@ -52,7 +53,6 @@ struct mf_kv_sparse_router {
 
   mf_cand_t* scratch_all;
   mf_cand_t* scratch_mand;
-  mf_cand_t* scratch_mid;
   uint32_t scratch_cap;
 
   uint64_t select_calls;
@@ -191,14 +191,42 @@ __attribute__((target("avx512f"))) static uint32_t score_layer_128_avx512(
       b2 = _mm512_fmadd_ps(q7, _mm512_loadu_ps(v2 + 112U), b2);
       b3 = _mm512_fmadd_ps(q7, _mm512_loadu_ps(v3 + 112U), b3);
 
+      __m512 s0 = _mm512_add_ps(a0, b0);
+      __m512 s1 = _mm512_add_ps(a1, b1);
+      __m512 s2 = _mm512_add_ps(a2, b2);
+      __m512 s3 = _mm512_add_ps(a3, b3);
+
+      __m256 y0 = _mm256_add_ps(
+          _mm512_castps512_ps256(s0),
+          _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(s0), 1)));
+      __m256 y1 = _mm256_add_ps(
+          _mm512_castps512_ps256(s1),
+          _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(s1), 1)));
+      __m256 y2 = _mm256_add_ps(
+          _mm512_castps512_ps256(s2),
+          _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(s2), 1)));
+      __m256 y3 = _mm256_add_ps(
+          _mm512_castps512_ps256(s3),
+          _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(s3), 1)));
+
+      __m128 r0 = _mm_add_ps(_mm256_castps256_ps128(y0), _mm256_extractf128_ps(y0, 1));
+      __m128 r1 = _mm_add_ps(_mm256_castps256_ps128(y1), _mm256_extractf128_ps(y1, 1));
+      __m128 r2 = _mm_add_ps(_mm256_castps256_ps128(y2), _mm256_extractf128_ps(y2, 1));
+      __m128 r3 = _mm_add_ps(_mm256_castps256_ps128(y3), _mm256_extractf128_ps(y3, 1));
+
+      _MM_TRANSPOSE4_PS(r0, r1, r2, r3);
+      __m128 sums = _mm_add_ps(_mm_add_ps(r0, r1), _mm_add_ps(r2, r3));
+      float sc[4];
+      _mm_storeu_ps(sc, sums);
+
       dst[match_count + 0U].id = ids[i + 0U];
-      dst[match_count + 0U].score = _mm512_reduce_add_ps(_mm512_add_ps(a0, b0));
+      dst[match_count + 0U].score = sc[0];
       dst[match_count + 1U].id = ids[i + 1U];
-      dst[match_count + 1U].score = _mm512_reduce_add_ps(_mm512_add_ps(a1, b1));
+      dst[match_count + 1U].score = sc[1];
       dst[match_count + 2U].id = ids[i + 2U];
-      dst[match_count + 2U].score = _mm512_reduce_add_ps(_mm512_add_ps(a2, b2));
+      dst[match_count + 2U].score = sc[2];
       dst[match_count + 3U].id = ids[i + 3U];
-      dst[match_count + 3U].score = _mm512_reduce_add_ps(_mm512_add_ps(a3, b3));
+      dst[match_count + 3U].score = sc[3];
 
       match_count += 4U;
       total_tokens += tcs[i] + tcs[i + 1U] + tcs[i + 2U] + tcs[i + 3U];
@@ -346,6 +374,9 @@ int mf_kv_sparse_router_create(const mf_kv_sparse_router_opts_t* opts,
   r->recent_pages = opts->recent_pages;
   r->max_pages = (opts->max_indexed_pages > 0U) ? opts->max_indexed_pages
                                                 : MF_SPARSE_DEFAULT_MAX_PAGES;
+  r->pages_mask = ((r->max_pages & (r->max_pages - 1U)) == 0U)
+                      ? (r->max_pages - 1U)
+                      : 0U;
 
   if (opts->min_sparse_ctx_tokens > 0U) {
     r->min_sparse_ctx_tokens = opts->min_sparse_ctx_tokens;
@@ -381,7 +412,6 @@ void mf_kv_sparse_router_destroy(mf_kv_sparse_router_t* router) {
     free(router->layers[l].token_counts);
     free(router->layers[l].ids);
   }
-  free(router->scratch_mid);
   free(router->scratch_mand);
   free(router->scratch_all);
   free(router->landmarks);
@@ -396,10 +426,11 @@ int mf_kv_sparse_router_register_page(mf_kv_sparse_router_t* router,
   if (router == NULL || landmark_vec == NULL) return MF_KV_ERR_INVALID_ARG;
 
   const uint32_t tc = (token_count > 0U) ? token_count : router->tokens_per_page;
-  uint32_t start = page_hash(page_id) % router->max_pages;
+  const uint32_t cap = router->max_pages;
+  const uint32_t mask = router->pages_mask;
+  uint32_t idx = mask ? (page_hash(page_id) & mask) : (page_hash(page_id) % cap);
   int first_free = -1;
-  for (uint32_t step = 0U; step < router->max_pages; ++step) {
-    uint32_t idx = (start + step) % router->max_pages;
+  for (uint32_t step = 0U; step < cap; ++step) {
     uint8_t occ = router->entries[idx].occupied;
     if (occ == MF_LM_LIVE) {
       if (page_id_eq(router->entries[idx].id, page_id)) {
@@ -424,6 +455,7 @@ int mf_kv_sparse_router_register_page(mf_kv_sparse_router_t* router,
       if (first_free < 0) first_free = (int)idx;
       break;
     }
+    idx = mask ? ((idx + 1U) & mask) : ((idx + 1U == cap) ? 0U : (idx + 1U));
   }
   if (first_free < 0) return MF_KV_ERR_QUOTA;
 
@@ -479,14 +511,16 @@ uint32_t mf_kv_sparse_router_free_sequence(mf_kv_sparse_router_t* router,
 
 static int find_live_entry(const mf_kv_sparse_router_t* router,
                            mf_vkv_page_id_t page_id) {
-  uint32_t start = page_hash(page_id) % router->max_pages;
-  for (uint32_t step = 0U; step < router->max_pages; ++step) {
-    uint32_t idx = (start + step) % router->max_pages;
+  const uint32_t cap = router->max_pages;
+  const uint32_t mask = router->pages_mask;
+  uint32_t idx = mask ? (page_hash(page_id) & mask) : (page_hash(page_id) % cap);
+  for (uint32_t step = 0U; step < cap; ++step) {
     uint8_t occ = router->entries[idx].occupied;
     if (occ == MF_LM_EMPTY) break;
     if (occ == MF_LM_LIVE && page_id_eq(router->entries[idx].id, page_id)) {
       return (int)idx;
     }
+    idx = mask ? ((idx + 1U) & mask) : ((idx + 1U == cap) ? 0U : (idx + 1U));
   }
   return -1;
 }
@@ -557,9 +591,6 @@ static int ensure_router_scratch(mf_kv_sparse_router_t* r, uint32_t need) {
   mf_cand_t* m = (mf_cand_t*)realloc(r->scratch_mand, (size_t)cap * sizeof(mf_cand_t));
   if (m == NULL) return -1;
   r->scratch_mand = m;
-  mf_cand_t* d = (mf_cand_t*)realloc(r->scratch_mid, (size_t)cap * sizeof(mf_cand_t));
-  if (d == NULL) return -1;
-  r->scratch_mid = d;
   r->scratch_cap = cap;
   return 0;
 }
@@ -605,15 +636,28 @@ static inline void sort_sel_chunk_asc(mf_vkv_page_id_t* pages, float* scores,
   }
 }
 
-/* Extract exact top-K candidates in descending order in O(n * log K) using a
- * tiny inline min-heap (avoids O(n log n) qsort callback overhead). */
-static uint32_t select_top_k_desc(const mf_cand_t* middle, uint32_t n_mid,
-                                  uint32_t k, mf_cand_t* out_top) {
-  if (n_mid == 0U || k == 0U) return 0U;
-  if (k > n_mid) k = n_mid;
+/* Single-pass partition + exact top-K min-heap extraction directly over all[],
+ * avoiding an extra scratch_mid copy and rejecting ~96% of pages on a single
+ * scalar float compare against the heap minimum. */
+static uint32_t partition_and_select_top_k_desc(const mf_cand_t* all,
+                                                uint32_t match_count,
+                                                uint32_t sink_end,
+                                                uint32_t recent_start,
+                                                uint32_t k,
+                                                mf_cand_t* mandatory,
+                                                uint32_t* out_n_mand,
+                                                mf_cand_t* out_top) {
+  uint32_t n_mand = 0U;
   uint32_t hsz = 0U;
-  for (uint32_t i = 0U; i < n_mid; ++i) {
-    mf_cand_t c = middle[i];
+  float min_sc = -FLT_MAX;
+  for (uint32_t i = 0U; i < match_count; ++i) {
+    const mf_cand_t c = all[i];
+    const uint32_t cidx = c.id.chunk_idx;
+    if (cidx < sink_end || cidx >= recent_start) {
+      mandatory[n_mand++] = c;
+      continue;
+    }
+    if (k == 0U) continue;
     if (hsz < k) {
       uint32_t pos = hsz++;
       out_top[pos] = c;
@@ -628,7 +672,9 @@ static uint32_t select_top_k_desc(const mf_cand_t* middle, uint32_t n_mid,
           break;
         }
       }
-    } else if (cand_better(c, out_top[0])) {
+      if (hsz == k) min_sc = out_top[0].score;
+    } else if (c.score > min_sc ||
+               (c.score == min_sc && cidx < out_top[0].id.chunk_idx)) {
       out_top[0] = c;
       uint32_t pos = 0U;
       for (;;) {
@@ -645,8 +691,10 @@ static uint32_t select_top_k_desc(const mf_cand_t* middle, uint32_t n_mid,
           break;
         }
       }
+      min_sc = out_top[0].score;
     }
   }
+  *out_n_mand = n_mand;
   sort_cands_score_desc(out_top, hsz);
   return hsz;
 }
@@ -752,26 +800,13 @@ int mf_kv_sparse_router_select_ex(mf_kv_sparse_router_t* router, uint64_t seq_id
                               : 0U;
 
   mf_cand_t* mandatory = router->scratch_mand;
-  mf_cand_t* middle = router->scratch_mid;
-
-  uint32_t n_mand = 0U;
-  uint32_t n_mid = 0U;
-  for (uint32_t i = 0U; i < match_count; ++i) {
-    uint32_t cidx = all[i].id.chunk_idx;
-    if (cidx < sink_end || cidx >= recent_start) {
-      mandatory[n_mand++] = all[i];
-    } else {
-      middle[n_mid++] = all[i];
-    }
-  }
-
-  uint32_t take_mid = top_k_cold;
-  if (take_mid > n_mid) take_mid = n_mid;
-  uint32_t want_total = take_mid + ((out_runner_ups != NULL) ? spec_extra : 0U);
+  uint32_t want_total = top_k_cold + ((out_runner_ups != NULL) ? spec_extra : 0U);
   if (want_total > MF_SPARSE_MAX_SELECTED) want_total = MF_SPARSE_MAX_SELECTED;
-  if (want_total > n_mid) want_total = n_mid;
   mf_cand_t top_buf[MF_SPARSE_MAX_SELECTED];
-  uint32_t got_mid = select_top_k_desc(middle, n_mid, want_total, top_buf);
+  uint32_t n_mand = 0U;
+  uint32_t got_mid = partition_and_select_top_k_desc(
+      all, match_count, sink_end, recent_start, want_total, mandatory, &n_mand,
+      top_buf);
 
   uint32_t out_n = 0U;
   for (uint32_t i = 0U; i < n_mand && out_n < MF_SPARSE_MAX_SELECTED; ++i) {
@@ -779,7 +814,7 @@ int mf_kv_sparse_router_select_ex(mf_kv_sparse_router_t* router, uint64_t seq_id
     out_sel->scores[out_n] = mandatory[i].score;
     out_n++;
   }
-  uint32_t emit_mid = (take_mid < got_mid) ? take_mid : got_mid;
+  uint32_t emit_mid = (top_k_cold < got_mid) ? top_k_cold : got_mid;
   for (uint32_t i = 0U; i < emit_mid && out_n < MF_SPARSE_MAX_SELECTED; ++i) {
     out_sel->pages[out_n] = top_buf[i].id;
     out_sel->scores[out_n] = top_buf[i].score;

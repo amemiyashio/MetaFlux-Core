@@ -103,6 +103,14 @@ int mf_moe_tier_store_expert(mf_moe_tier_t* tier, uint32_t layer_id,
                              uint32_t expert_id, const void* weight_data,
                              uint32_t byte_len);
 
+/* Bulk-persist contiguous experts [start_expert, start_expert + count) via
+ * double-buffered anonymous-RAM staging and coalesced async io_uring writes. */
+int mf_moe_tier_store_experts_batch(mf_moe_tier_t* tier, uint32_t layer_id,
+                                    uint32_t start_expert, uint32_t count,
+                                    const void* base_weights,
+                                    size_t expert_stride_bytes,
+                                    uint32_t byte_len);
+
 /* Stage 1 (Non-blocking): Submit async NVMe->ImportedHost DMA for cold experts
  * in layer_id's Top-K routed set; hot experts are pinned immediately. */
 int mf_moe_tier_begin_prefetch(mf_moe_tier_t* tier, uint32_t layer_id,

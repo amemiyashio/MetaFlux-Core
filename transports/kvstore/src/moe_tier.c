@@ -10,6 +10,9 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
 
 #include "metaflux/transports/blockio.h"
 #include "metaflux/transports/nvme_selfcheck.h"
@@ -262,6 +265,9 @@ int mf_moe_tier_open(const mf_moe_tier_opts_t* opts, mf_moe_tier_t** out_tier) {
     free(t);
     return MF_KV_ERR_NOMEM;
   }
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+  (void)madvise(slab, t->slab_bytes, MADV_HUGEPAGE);
+#endif
   memset(slab, 0, t->slab_bytes);
   t->slab_base = (uint8_t*)slab;
 
@@ -295,6 +301,7 @@ int mf_moe_tier_open(const mf_moe_tier_opts_t* opts, mf_moe_tier_t** out_tier) {
    * spinning SQPOLL kthread CPU contention unless explicitly opted in. */
   mf_nvme_optimal_config_v1 io_cfg = t->config;
   if (io_cfg.read_qd < 32U) io_cfg.read_qd = 32U;
+  if (io_cfg.write_qd < 32U) io_cfg.write_qd = 32U;
   const char* sqp_env = getenv("METAFLUX_NVME_SQPOLL");
   if (sqp_env == NULL || strcmp(sqp_env, "1") != 0) {
     io_cfg.use_sqpoll = 0U;
@@ -419,6 +426,201 @@ int mf_moe_tier_store_expert(mf_moe_tier_t* tier, uint32_t layer_id,
 
   pthread_mutex_unlock(&tier->mu);
   return MF_KV_OK;
+}
+
+static void moe_commit_stored_range_locked(mf_moe_tier_t* tier, uint32_t layer_id,
+                                           uint32_t start_e, uint32_t wn,
+                                           uint32_t byte_len,
+                                           const uint32_t* crcs) {
+  for (uint32_t i = 0U; i < wn; ++i) {
+    uint32_t gidx = layer_id * tier->num_experts_per_layer + (start_e + i);
+    mf_moe_meta_t* m = &tier->experts[gidx];
+    if (m->state == MF_MOE_UNSTORED) {
+      m->state = MF_MOE_COLD;
+      tier->stored_experts++;
+    } else if (m->state == MF_MOE_RESIDENT && m->hot_slot != UINT32_MAX &&
+               m->pin_count == 0U) {
+      tier->hot_slot_owner[m->hot_slot] = UINT32_MAX;
+      m->hot_slot = UINT32_MAX;
+      m->state = MF_MOE_COLD;
+      if (tier->resident_experts > 0U) tier->resident_experts--;
+    }
+    m->payload_bytes = byte_len;
+    m->crc32 = crcs[i];
+    tier->bytes_dma_written += tier->expert_bytes_aligned;
+  }
+}
+
+int mf_moe_tier_store_experts_batch(mf_moe_tier_t* tier, uint32_t layer_id,
+                                    uint32_t start_expert, uint32_t count,
+                                    const void* base_weights,
+                                    size_t expert_stride_bytes,
+                                    uint32_t byte_len) {
+  if (tier == NULL || (count > 0U && base_weights == NULL) ||
+      layer_id >= tier->num_layers || start_expert > tier->num_experts_per_layer ||
+      count > tier->num_experts_per_layer - start_expert ||
+      byte_len > tier->expert_bytes_aligned) {
+    return MF_KV_ERR_INVALID_ARG;
+  }
+  if (count == 0U) return MF_KV_OK;
+  if (count == 1U) {
+    return mf_moe_tier_store_expert(tier, layer_id, start_expert, base_weights,
+                                    byte_len);
+  }
+
+  const uint32_t aligned_sz = tier->expert_bytes_aligned;
+  enum { MOE_STAGE_MAX_EXPERTS = 16U, MOE_MAX_COALESCE = 2U * 1024U * 1024U };
+  uint32_t wave_max = (8U * 1024U * 1024U) / aligned_sz;
+  if (wave_max < 1U) wave_max = 1U;
+  if (wave_max > MOE_STAGE_MAX_EXPERTS) wave_max = MOE_STAGE_MAX_EXPERTS;
+  if (wave_max > count) wave_max = count;
+
+  const size_t stage_bytes = (size_t)wave_max * (size_t)aligned_sz;
+  uint8_t* stg[2] = {NULL, NULL};
+  if (posix_memalign((void**)&stg[0], MF_MOE_ALIGN, stage_bytes) != 0 ||
+      stg[0] == NULL ||
+      posix_memalign((void**)&stg[1], MF_MOE_ALIGN, stage_bytes) != 0 ||
+      stg[1] == NULL) {
+    free(stg[0]);
+    free(stg[1]);
+    const uint8_t* src = (const uint8_t*)base_weights;
+    for (uint32_t i = 0U; i < count; ++i) {
+      int rc = mf_moe_tier_store_expert(tier, layer_id, start_expert + i,
+                                        src + (size_t)i * expert_stride_bytes,
+                                        byte_len);
+      if (rc != MF_KV_OK) return rc;
+    }
+    return MF_KV_OK;
+  }
+
+  pthread_mutex_lock(&tier->mu);
+  const uint32_t last_gidx =
+      layer_id * tier->num_experts_per_layer + (start_expert + count - 1U);
+  const uint64_t need_bytes =
+      tier->experts[last_gidx].nvme_offset + (uint64_t)aligned_sz;
+  if (need_bytes > tier->cold_preallocated_bytes) {
+    const uint64_t chunk = 64ULL * 1024ULL * 1024ULL;
+    const uint64_t cap =
+        (uint64_t)tier->total_experts * (uint64_t)aligned_sz;
+    uint64_t target = ((need_bytes + chunk - 1ULL) / chunk) * chunk;
+    if (target > cap) target = cap;
+    if (mf_blockio_preallocate(tier->cold_io, target) == 0) {
+      tier->cold_preallocated_bytes = target;
+    } else {
+      tier->cold_preallocated_bytes = cap;
+    }
+  }
+
+  mf_kv_chunk_req_v1 reqs[2][MOE_STAGE_MAX_EXPERTS];
+  mf_kv_status_v1 statuses[2][MOE_STAGE_MAX_EXPERTS];
+  mf_kv_batch_v1 batches[2];
+  uint32_t req_cnt[2] = {0U, 0U};
+  uint32_t wave_start[2] = {0U, 0U};
+  uint32_t wave_n[2] = {0U, 0U};
+  uint32_t wave_crcs[2][MOE_STAGE_MAX_EXPERTS];
+  int inflight_sb = -1;
+  int rc = MF_KV_OK;
+  uint32_t sb = 0U;
+  uint32_t done = 0U;
+  const uint8_t* src_base = (const uint8_t*)base_weights;
+
+  while (done < count) {
+    uint32_t wn = count - done;
+    if (wn > wave_max) wn = wave_max;
+    const uint32_t cur_start = start_expert + done;
+    uint32_t n_reqs = 0U;
+    for (uint32_t i = 0U; i < wn; ++i) {
+      const uint8_t* src_i = src_base + (size_t)(done + i) * expert_stride_bytes;
+      uint8_t* dst_i = stg[sb] + (size_t)i * (size_t)aligned_sz;
+      memcpy(dst_i, src_i, byte_len);
+      if (byte_len < aligned_sz) {
+        memset(dst_i + byte_len, 0, aligned_sz - byte_len);
+      }
+      wave_crcs[sb][i] = tier->verify_crc32 ? crc32_ieee(dst_i, byte_len) : 0U;
+
+      const uint32_t gidx = layer_id * tier->num_experts_per_layer + (cur_start + i);
+      const uint64_t foff = tier->experts[gidx].nvme_offset;
+      if (n_reqs > 0U) {
+        mf_kv_chunk_req_v1* prev = &reqs[sb][n_reqs - 1U];
+        if (prev->file_offset + (uint64_t)prev->byte_len == foff &&
+            (const uint8_t*)prev->buffer + prev->byte_len == dst_i &&
+            prev->byte_len + aligned_sz <= MOE_MAX_COALESCE) {
+          prev->byte_len += aligned_sz;
+          continue;
+        }
+      }
+      reqs[sb][n_reqs].file_offset = foff;
+      reqs[sb][n_reqs].buffer = dst_i;
+      reqs[sb][n_reqs].byte_len = aligned_sz;
+      reqs[sb][n_reqs].flags = 0U;
+      reqs[sb][n_reqs].user_tag = (uint64_t)n_reqs;
+      n_reqs++;
+    }
+
+    if (inflight_sb >= 0) {
+      if (mf_blockio_finish(tier->cold_io, &batches[inflight_sb]) != 0) {
+        rc = MF_KV_ERR_IO;
+      } else {
+        for (uint32_t r = 0U; r < req_cnt[inflight_sb]; ++r) {
+          if (statuses[inflight_sb][r].code != MF_KV_IO_SUCCESS ||
+              statuses[inflight_sb][r].bytes_transferred !=
+                  reqs[inflight_sb][r].byte_len) {
+            rc = MF_KV_ERR_IO;
+            break;
+          }
+        }
+      }
+      if (rc == MF_KV_OK) {
+        moe_commit_stored_range_locked(tier, layer_id, wave_start[inflight_sb],
+                                       wave_n[inflight_sb], byte_len,
+                                       wave_crcs[inflight_sb]);
+      }
+      inflight_sb = -1;
+      if (rc != MF_KV_OK) break;
+    }
+
+    req_cnt[sb] = n_reqs;
+    wave_start[sb] = cur_start;
+    wave_n[sb] = wn;
+    batches[sb].items = reqs[sb];
+    batches[sb].count_ptr = &req_cnt[sb];
+    batches[sb].capacity = n_reqs;
+    batches[sb].op = MF_KV_IO_WRITE;
+    batches[sb].results = statuses[sb];
+    batches[sb].deadline_ns = 0ULL;
+    if (mf_blockio_submit(tier->cold_io, &batches[sb]) != 0) {
+      rc = MF_KV_ERR_IO;
+      break;
+    }
+    inflight_sb = (int)sb;
+    sb ^= 1U;
+    done += wn;
+  }
+
+  if (inflight_sb >= 0) {
+    if (mf_blockio_finish(tier->cold_io, &batches[inflight_sb]) != 0) {
+      rc = MF_KV_ERR_IO;
+    } else {
+      for (uint32_t r = 0U; r < req_cnt[inflight_sb]; ++r) {
+        if (statuses[inflight_sb][r].code != MF_KV_IO_SUCCESS ||
+            statuses[inflight_sb][r].bytes_transferred !=
+                reqs[inflight_sb][r].byte_len) {
+          rc = MF_KV_ERR_IO;
+          break;
+        }
+      }
+    }
+    if (rc == MF_KV_OK) {
+      moe_commit_stored_range_locked(tier, layer_id, wave_start[inflight_sb],
+                                     wave_n[inflight_sb], byte_len,
+                                     wave_crcs[inflight_sb]);
+    }
+  }
+
+  pthread_mutex_unlock(&tier->mu);
+  free(stg[0]);
+  free(stg[1]);
+  return rc;
 }
 
 int mf_moe_tier_begin_prefetch(mf_moe_tier_t* tier, uint32_t layer_id,

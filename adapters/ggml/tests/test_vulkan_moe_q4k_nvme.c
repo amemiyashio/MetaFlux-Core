@@ -189,17 +189,19 @@ int main(void) {
   assert(mst0.gpu_va_registered == 1U && mst0.base_gpu_va != 0ULL);
   assert(mst0.hot_expert_slots == MOE_HOT_SLOTS);
 
-  uint8_t* exp_tmp = (uint8_t*)malloc(EXPERT_BYTES);
-  assert(exp_tmp != NULL);
+  uint8_t* layer_buf = (uint8_t*)malloc((size_t)MOE_EXPERTS * (size_t)EXPERT_BYTES);
+  assert(layer_buf != NULL);
 
   uint64_t t_store0 = now_us();
   for (uint32_t l = 0U; l < MOE_LAYERS; ++l) {
     for (uint32_t e = 0U; e < MOE_EXPERTS; ++e) {
-      fill_q4k_expert(l, e, exp_tmp);
-      assert(mf_moe_tier_store_expert(tier, l, e, exp_tmp, EXPERT_BYTES) == MF_KV_OK);
+      fill_q4k_expert(l, e, layer_buf + (size_t)e * (size_t)EXPERT_BYTES);
     }
+    assert(mf_moe_tier_store_experts_batch(tier, l, 0U, MOE_EXPERTS, layer_buf,
+                                           EXPERT_BYTES, EXPERT_BYTES) == MF_KV_OK);
   }
   uint64_t store_us = now_us() - t_store0;
+  uint8_t* exp_tmp = layer_buf;
 
   void* x_host = NULL;
   uint64_t x_va = 0ULL;

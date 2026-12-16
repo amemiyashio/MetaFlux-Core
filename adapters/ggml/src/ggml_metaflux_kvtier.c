@@ -248,7 +248,7 @@ static enum ggml_type g_paged_v_type = GGML_TYPE_F16;
 static int32_t * g_paged_hot_ids[2] = {NULL, NULL};
 static uint64_t g_paged_hot_ids_va[2] = {0ULL, 0ULL};
 static uint32_t g_paged_buf_idx = 0U;
-static mf_vkv_page_id_t g_paged_prev_pids[MF_SPARSE_MAX_SELECTED];
+static mf_kv_prefetch_handle_t g_paged_prev_ph;
 static uint32_t g_paged_prev_n = 0U;
 static mf_vkv_page_id_t g_paged_prev_tail_pid;
 static int g_paged_prev_tail_valid = 0;
@@ -1056,9 +1056,7 @@ static void kvtier_finish_and_release_spec_prefetch(void) {
         g_paged_spec_target_layer = UINT32_MAX;
         return;
     }
-    mf_vkv_slot_view_t tmp_slots[MF_SPARSE_MAX_SELECTED];
-    if (mf_kv_pager_finish_prefetch(g_kv_pager, &g_paged_spec_ph, tmp_slots) == MF_KV_OK) {
-        (void)mf_kv_pager_unpin_batch(g_kv_pager, g_paged_spec_pids, g_paged_spec_n);
+    if (mf_kv_pager_finish_prefetch_unpin(g_kv_pager, &g_paged_spec_ph) == MF_KV_OK) {
         g_paged_reaped_layer = g_paged_spec_target_layer;
         g_paged_reaped_n = g_paged_spec_n;
         for (uint32_t i = 0U; i < g_paged_spec_n; ++i) {
@@ -1596,14 +1594,17 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node, uint64_t 
      * prefetch (completed ~1,400 us ago during GPU compute), then release Layer L-1
      * pins and reap Layer L's completed CQEs in ~4 us (0 syscalls)! */
     kvtier_wait_spec_launch_done();
-    if (g_paged_prev_n > 0U && g_kv_pager != NULL) {
-        (void)mf_kv_pager_unpin_batch(g_kv_pager, g_paged_prev_pids, g_paged_prev_n);
-        g_paged_prev_n = 0U;
-    }
-    if (g_paged_prev_tail_valid && g_kv_pager != NULL) {
-        /* Discard ephemeral growing tail page with zero NVMe writeback (eliminates 64x write amp!). */
-        (void)mf_kv_pager_discard_page(g_kv_pager, g_paged_prev_tail_pid);
-        g_paged_prev_tail_valid = 0;
+    if ((g_paged_prev_n > 0U || g_paged_prev_tail_valid) && g_kv_pager != NULL) {
+        if (g_paged_prev_n > 0U) {
+            (void)mf_kv_pager_release_handle(g_kv_pager, &g_paged_prev_ph,
+                                             g_paged_prev_tail_valid,
+                                             g_paged_prev_tail_pid);
+            g_paged_prev_n = 0U;
+            g_paged_prev_tail_valid = 0;
+        } else if (g_paged_prev_tail_valid) {
+            (void)mf_kv_pager_discard_page(g_kv_pager, g_paged_prev_tail_pid);
+            g_paged_prev_tail_valid = 0;
+        }
     }
     if (g_paged_spec_active) {
         kvtier_finish_and_release_spec_prefetch();
@@ -2014,7 +2015,11 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node, uint64_t 
     /* Keep pins alive until next layer's opening flush (or graph end): eliminates
      * 28 synchronous GPU flushes per decode token! Mark incomplete tail page for O(1)
      * discard on release so decode incurs zero tail-page NVMe write amplification. */
-    memcpy(g_paged_prev_pids, sel_pids, (size_t)n_sel * sizeof(mf_vkv_page_id_t));
+    g_paged_prev_ph.req_count = ph.req_count;
+    memcpy(g_paged_prev_ph.req_pages, ph.req_pages,
+           (size_t)n_sel * sizeof(mf_vkv_page_id_t));
+    memcpy(g_paged_prev_ph.req_entry_idx, ph.req_entry_idx,
+           (size_t)n_sel * sizeof(uint32_t));
     g_paged_prev_n = n_sel;
     if (tail_tokens > 0U) {
         g_paged_prev_tail_pid.seq_id = seq_id;
@@ -2606,13 +2611,10 @@ bool metaflux_kvtier_try_moe_mul_mat_id(struct ggml_tensor * node) {
     }
     ml->tier = tier;
     if (ml->first_hash != fhash) {
-        const uint8_t * base_bytes = (const uint8_t *)as->data;
-        for (uint32_t e = 0U; e < n_experts; ++e) {
-            if (mf_moe_tier_store_expert(tier, ml->layer_id, e,
-                                         base_bytes + (size_t)e * (size_t)expert_bytes,
-                                         expert_bytes) != MF_KV_OK) {
-                return false;
-            }
+        if (mf_moe_tier_store_experts_batch(tier, ml->layer_id, 0U, n_experts,
+                                            as->data, (size_t)expert_bytes,
+                                            expert_bytes) != MF_KV_OK) {
+            return false;
         }
         ml->first_hash = fhash;
     }
@@ -2665,19 +2667,35 @@ bool metaflux_kvtier_try_moe_mul_mat_id(struct ggml_tensor * node) {
         return false;
     }
 
-    /* Remap expert IDs -> resident hot_slot_id inside tier's ImportedHost GPU BDA slab. */
+    /* Remap expert IDs -> resident hot_slot_id inside tier's ImportedHost GPU BDA slab
+     * via zero-snoop non-temporal stores so Radeon GPU reads never snoop CPU L1/L2. */
+    const int nt_moe = kvtier_nt_mode();
+    int32_t tmp_row[MF_MOE_MAX_TOPK];
     for (uint32_t t = 0U; t < n_tokens; ++t) {
         const int32_t * src_row = (const int32_t *)(ids_bytes + (size_t)t * ids->nb[1]);
         int32_t * dst_row = g_moe_hot_ids[bidx] + (size_t)t * (size_t)n_used;
-        for (uint32_t u = 0U; u < n_used; ++u) {
-            const uint32_t eid = (uint32_t)src_row[u];
-            uint32_t hslot = 0U;
-            for (uint32_t k = 0U; k < u_cnt; ++k) {
-                if (views[k].expert_id == eid) { hslot = views[k].hot_slot_id; break; }
+        if (n_used <= MF_MOE_MAX_TOPK) {
+            for (uint32_t u = 0U; u < n_used; ++u) {
+                const uint32_t eid = (uint32_t)src_row[u];
+                uint32_t hslot = 0U;
+                for (uint32_t k = 0U; k < u_cnt; ++k) {
+                    if (views[k].expert_id == eid) { hslot = views[k].hot_slot_id; break; }
+                }
+                tmp_row[u] = (int32_t)hslot;
             }
-            dst_row[u] = (int32_t)hslot;
+            kvtier_nt_memcpy(dst_row, tmp_row, (size_t)n_used * sizeof(int32_t), nt_moe);
+        } else {
+            for (uint32_t u = 0U; u < n_used; ++u) {
+                const uint32_t eid = (uint32_t)src_row[u];
+                uint32_t hslot = 0U;
+                for (uint32_t k = 0U; k < u_cnt; ++k) {
+                    if (views[k].expert_id == eid) { hslot = views[k].hot_slot_id; break; }
+                }
+                dst_row[u] = (int32_t)hslot;
+            }
         }
     }
+    kvtier_nt_fence(nt_moe);
 
     mf_compute_mul_mat_id_request req;
     memset(&req, 0, sizeof(req));
@@ -2871,14 +2889,17 @@ void metaflux_ggml_kvtier_paged_stats(mf_ggml_kvtier_paged_stats_v1 * out) {
 
 void metaflux_kvtier_end_graph(void) {
     kvtier_finish_and_release_spec_prefetch();
-    if (g_paged_prev_n > 0U && g_kv_pager != NULL) {
-        (void)mf_kv_pager_unpin_batch(g_kv_pager, g_paged_prev_pids, g_paged_prev_n);
-        g_paged_prev_n = 0U;
-    }
-    if (g_paged_prev_tail_valid && g_kv_pager != NULL) {
-        /* Discard ephemeral growing tail page with zero NVMe writeback (eliminates 64x write amp!). */
-        (void)mf_kv_pager_discard_page(g_kv_pager, g_paged_prev_tail_pid);
-        g_paged_prev_tail_valid = 0;
+    if ((g_paged_prev_n > 0U || g_paged_prev_tail_valid) && g_kv_pager != NULL) {
+        if (g_paged_prev_n > 0U) {
+            (void)mf_kv_pager_release_handle(g_kv_pager, &g_paged_prev_ph,
+                                             g_paged_prev_tail_valid,
+                                             g_paged_prev_tail_pid);
+            g_paged_prev_n = 0U;
+            g_paged_prev_tail_valid = 0;
+        } else if (g_paged_prev_tail_valid) {
+            (void)mf_kv_pager_discard_page(g_kv_pager, g_paged_prev_tail_pid);
+            g_paged_prev_tail_valid = 0;
+        }
     }
     kvtier_moe_finish_and_release_spec();
     kvtier_moe_release_prev();

@@ -66,15 +66,23 @@ static void test_moe_zipfian_tiering_and_overlap(void) {
   mf_moe_tier_t* tier = NULL;
   assert(mf_moe_tier_open(&opts, &tier) == MF_KV_OK);
 
-  uint32_t* wbuf = (uint32_t*)malloc(expert_bytes);
+  uint32_t* wbuf = (uint32_t*)malloc((size_t)n_experts * (size_t)expert_bytes);
   assert(wbuf != NULL);
   for (uint32_t l = 0U; l < n_layers; ++l) {
     for (uint32_t e = 0U; e < n_experts; ++e) {
+      uint32_t* ew = wbuf + (size_t)e * (expert_bytes / 4U);
       uint32_t tag = 0x5A000000U | (l << 12) | e;
       for (uint32_t i = 0U; i < expert_bytes / 4U; ++i) {
-        wbuf[i] = tag ^ (i * 1315423911U);
+        ew[i] = tag ^ (i * 1315423911U);
       }
-      assert(mf_moe_tier_store_expert(tier, l, e, wbuf, expert_bytes) ==
+      if (l < 2U) {
+        assert(mf_moe_tier_store_expert(tier, l, e, ew, expert_bytes) ==
+               MF_KV_OK);
+      }
+    }
+    if (l >= 2U) {
+      assert(mf_moe_tier_store_experts_batch(tier, l, 0U, n_experts, wbuf,
+                                             expert_bytes, expert_bytes) ==
              MF_KV_OK);
     }
   }

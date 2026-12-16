@@ -158,10 +158,22 @@ int mf_kv_pager_finish_prefetch(mf_kv_pager_t* pager,
                                 mf_kv_prefetch_handle_t* handle,
                                 mf_vkv_slot_view_t* out_slots);
 
+/* Stage 2 (speculative): Complete in-flight NVMe DMAs (populating hot slab & L2)
+ * and immediately release all pins acquired by handle in O(1) without hash lookups. */
+int mf_kv_pager_finish_prefetch_unpin(mf_kv_pager_t* pager,
+                                      mf_kv_prefetch_handle_t* handle);
+
 /* Release pins acquired by acquire_write / finish_prefetch so slots become
  * eligible for LRU eviction to NVMe. */
 int mf_kv_pager_unpin_batch(mf_kv_pager_t* pager,
                             const mf_vkv_page_id_t* pages, uint32_t count);
+
+/* O(1) release of pins recorded in a completed prefetch handle plus optional
+ * ephemeral page discard in a single mutex acquisition (0 hash lookups for pins). */
+int mf_kv_pager_release_handle(mf_kv_pager_t* pager,
+                               const mf_kv_prefetch_handle_t* handle,
+                               int has_discard,
+                               mf_vkv_page_id_t discard_page_id);
 
 /* Explicitly spill an unpinned resident page to NVMe cold tier (skips NVMe
  * write if clean and already backed on NVMe). */
