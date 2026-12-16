@@ -1336,7 +1336,11 @@ static void kvtier_pack_ggml_kv_page_ex(const struct ggml_tensor * k,
                                         bool do_fence) {
     /* Native zero-dequantization page packing: stores F16, Q8_0 (136B/row), and
      * Q4_0 (72B/row) K/V directly into 4KiB-aligned NVMe/GPU-slab pages (52 KiB
-     * for K=Q8_0/V=Q4_0 vs 128 KiB F16 -> 2.46x smaller NVMe TBW & DMA!). */
+     * for K=Q8_0/V=Q4_0 vs 128 KiB F16 -> 2.46x smaller NVMe TBW & DMA!).
+     * For non-contiguous [d, n_head_kv, n_kv] views, gather each head into an
+     * L1-resident 64B-aligned staging buffer using compile-time constant row
+     * sizes (136/72/256 B) and flush in a single 64B-aligned non-temporal burst,
+     * eliminating ~512 unaligned NT calls & byte-by-byte alignment prologues! */
     const size_t k_row_bytes = kvtier_kv_row128_bytes(k->type);
     const size_t v_row_bytes = kvtier_kv_row128_bytes(v->type);
     const size_t k_head_bytes = (size_t)MF_KVTIER_PAGE_TOKENS * k_row_bytes;
@@ -1347,36 +1351,74 @@ static void kvtier_pack_ggml_kv_page_ex(const struct ggml_tensor * k,
     uint8_t * v_dst_base = k_dst_base + k_page_bytes;
     const uint8_t * k_src = (const uint8_t *)k->data;
     const uint8_t * v_src = (const uint8_t *)v->data;
-    const bool k_contig = (k->nb[1] == k_row_bytes);
-    const bool v_contig = (v->nb[1] == v_row_bytes);
-
+    const size_t k_nb1 = k->nb[1];
+    const size_t v_nb1 = v->nb[1];
+    const bool k_contig = (k_nb1 == k_row_bytes);
+    const bool v_contig = (v_nb1 == v_row_bytes);
     const int nt = kvtier_nt_mode();
+    _Alignas(64) uint8_t head_stage[MF_KVTIER_PAGE_TOKENS * 256U];
+
+    /* Pack all V heads first (18.4 KiB Q4_0 fits inside 32 KiB L1d across all
+     * heads), then all K heads second so K remains hot in L1d/L2 for the
+     * immediately following landmark projection and CRC32C page hash! */
+    for (uint32_t g = 0U; g < n_head_kv; ++g) {
+        uint8_t * vd = v_dst_base + (size_t)g * v_head_bytes;
+        const uint8_t * vs = v_src + (size_t)g * v->nb[2] + (size_t)t0 * v_nb1;
+        if (v_contig) {
+            const size_t copy_b = (size_t)cnt * v_row_bytes;
+            kvtier_nt_memcpy(vd, vs, copy_b, nt);
+            if (cnt < MF_KVTIER_PAGE_TOKENS) {
+                kvtier_nt_zero(vd + copy_b, v_head_bytes - copy_b, nt);
+            }
+        } else {
+            if (v_row_bytes == 72U) {
+                for (uint32_t t = 0U; t < cnt; ++t) {
+                    memcpy(head_stage + (size_t)t * 72U, vs + (size_t)t * v_nb1, 72U);
+                }
+            } else if (v_row_bytes == 136U) {
+                for (uint32_t t = 0U; t < cnt; ++t) {
+                    memcpy(head_stage + (size_t)t * 136U, vs + (size_t)t * v_nb1, 136U);
+                }
+            } else {
+                for (uint32_t t = 0U; t < cnt; ++t) {
+                    memcpy(head_stage + (size_t)t * 256U, vs + (size_t)t * v_nb1, 256U);
+                }
+            }
+            if (cnt < MF_KVTIER_PAGE_TOKENS) {
+                const size_t copy_b = (size_t)cnt * v_row_bytes;
+                memset(head_stage + copy_b, 0, v_head_bytes - copy_b);
+            }
+            kvtier_nt_memcpy(vd, head_stage, v_head_bytes, nt);
+        }
+    }
     for (uint32_t g = 0U; g < n_head_kv; ++g) {
         uint8_t * kd = k_dst_base + (size_t)g * k_head_bytes;
-        uint8_t * vd = v_dst_base + (size_t)g * v_head_bytes;
-        const uint8_t * ks = k_src + (size_t)g * k->nb[2];
-        const uint8_t * vs = v_src + (size_t)g * v->nb[2];
+        const uint8_t * ks = k_src + (size_t)g * k->nb[2] + (size_t)t0 * k_nb1;
         if (k_contig) {
-            kvtier_nt_memcpy(kd, ks + (size_t)t0 * k_row_bytes, (size_t)cnt * k_row_bytes, nt);
-        } else {
-            for (uint32_t t = 0U; t < cnt; ++t) {
-                kvtier_nt_memcpy(kd + (size_t)t * k_row_bytes,
-                                 ks + (size_t)(t0 + t) * k->nb[1], k_row_bytes, nt);
+            const size_t copy_b = (size_t)cnt * k_row_bytes;
+            kvtier_nt_memcpy(kd, ks, copy_b, nt);
+            if (cnt < MF_KVTIER_PAGE_TOKENS) {
+                kvtier_nt_zero(kd + copy_b, k_head_bytes - copy_b, nt);
             }
-        }
-        if (v_contig) {
-            kvtier_nt_memcpy(vd, vs + (size_t)t0 * v_row_bytes, (size_t)cnt * v_row_bytes, nt);
         } else {
-            for (uint32_t t = 0U; t < cnt; ++t) {
-                kvtier_nt_memcpy(vd + (size_t)t * v_row_bytes,
-                                 vs + (size_t)(t0 + t) * v->nb[1], v_row_bytes, nt);
+            if (k_row_bytes == 136U) {
+                for (uint32_t t = 0U; t < cnt; ++t) {
+                    memcpy(head_stage + (size_t)t * 136U, ks + (size_t)t * k_nb1, 136U);
+                }
+            } else if (k_row_bytes == 72U) {
+                for (uint32_t t = 0U; t < cnt; ++t) {
+                    memcpy(head_stage + (size_t)t * 72U, ks + (size_t)t * k_nb1, 72U);
+                }
+            } else {
+                for (uint32_t t = 0U; t < cnt; ++t) {
+                    memcpy(head_stage + (size_t)t * 256U, ks + (size_t)t * k_nb1, 256U);
+                }
             }
-        }
-        if (cnt < MF_KVTIER_PAGE_TOKENS) {
-            kvtier_nt_zero(kd + (size_t)cnt * k_row_bytes,
-                           (size_t)(MF_KVTIER_PAGE_TOKENS - cnt) * k_row_bytes, nt);
-            kvtier_nt_zero(vd + (size_t)cnt * v_row_bytes,
-                           (size_t)(MF_KVTIER_PAGE_TOKENS - cnt) * v_row_bytes, nt);
+            if (cnt < MF_KVTIER_PAGE_TOKENS) {
+                const size_t copy_b = (size_t)cnt * k_row_bytes;
+                memset(head_stage + copy_b, 0, k_head_bytes - copy_b);
+            }
+            kvtier_nt_memcpy(kd, head_stage, k_head_bytes, nt);
         }
     }
     const size_t used_bytes = k_page_bytes + v_page_bytes;
@@ -1413,8 +1455,59 @@ static void kvtier_tenant_set_page_hash(mf_kvtier_tenant_t * t, uint32_t lid,
     t->page_hashes[lid][page_idx] = h;
 }
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("sse4.2")))
+static uint64_t kvtier_fast_hash64_crc32(const uint8_t * p, size_t len) {
+    uint64_t c0 = 0x517CC1B727220A95ULL ^ (uint64_t)len;
+    uint64_t c1 = 0x9E3779B97F4A7C15ULL;
+    uint64_t c2 = 0xBF58476D1CE4E5B9ULL;
+    while (len >= 24U) {
+        uint64_t v0, v1, v2;
+        memcpy(&v0, p, 8U);
+        memcpy(&v1, p + 8U, 8U);
+        memcpy(&v2, p + 16U, 8U);
+        c0 = _mm_crc32_u64(c0, v0);
+        c1 = _mm_crc32_u64(c1, v1);
+        c2 = _mm_crc32_u64(c2, v2);
+        p += 24U;
+        len -= 24U;
+    }
+    while (len >= 8U) {
+        uint64_t v;
+        memcpy(&v, p, 8U);
+        c0 = _mm_crc32_u64(c0, v);
+        p += 8U;
+        len -= 8U;
+    }
+    while (len > 0U) {
+        c0 = _mm_crc32_u8((uint32_t)c0, *p++);
+        len--;
+    }
+    uint64_t h = (c0 ^ (c1 << 21)) ^ ((c2 << 42) ^ (c1 >> 11));
+    h ^= h >> 30;
+    h *= 0xBF58476D1CE4E5B9ULL;
+    h ^= h >> 27;
+    h *= 0x94D049BB133111EBULL;
+    return h ^ (h >> 31);
+}
+
+static int kvtier_crc32_ok(void) {
+    static int ok = -1;
+    if (ok < 0) {
+        __builtin_cpu_init();
+        ok = __builtin_cpu_supports("sse4.2") ? 1 : 0;
+    }
+    return ok;
+}
+#endif
+
 static inline uint64_t kvtier_fast_hash64(const void * data, size_t len) {
     const uint8_t * p = (const uint8_t *)data;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    if (kvtier_crc32_ok()) {
+        return kvtier_fast_hash64_crc32(p, len);
+    }
+#endif
     uint64_t h0 = 0x517CC1B727220A95ULL ^ (uint64_t)len;
     uint64_t h1 = 0x9E3779B97F4A7C15ULL;
     uint64_t h2 = 0xBF58476D1CE4E5B9ULL;
