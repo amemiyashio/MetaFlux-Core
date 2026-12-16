@@ -194,7 +194,7 @@ static void metaflux_parallel_memcpy(void * dst, const void * src, size_t size, 
 #endif
         }
     }
-    const int nt_mode = (allow_nt_store && size >= (4U * 1024U * 1024U)) ? nt_cap : 0;
+    const int nt_mode = (allow_nt_store && size >= (1U * 1024U * 1024U)) ? nt_cap : 0;
     if (!enabled || size < (1U * 1024U * 1024U)) {
         mf_copy_chunk((char *) dst, (const char *) src, size, nt_mode);
         return;

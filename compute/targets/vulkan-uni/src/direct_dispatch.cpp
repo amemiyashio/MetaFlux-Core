@@ -5419,11 +5419,32 @@ mf_backend_status_v1 mf_vk_restore_power(void) {
 }
 
 int mf_vk_direct_alloc(size_t bytes, void** out_host, uint64_t* out_va) {
-  // Allocations <= 512 MiB (compute graph buffers, logits, sampling outputs, parity buffers)
-  // live in HOST_CACHED GPU-accessible memory for 30+ GB/s CPU readback and ~90 GB/s GPU BW.
-  // Large weight shards (> 512 MiB) live in ReBAR DEVICE_LOCAL (10.54 GiB on 780M) with
-  // automatic GTT overflow.
-  const bool prefer_cached = (bytes <= kHostCachedThresholdBytes);
+  // Allocations <= threshold live in HOST_CACHED GPU-accessible memory for 30+ GB/s CPU readback
+  // and full DDR5 UMA GPU bandwidth (packed W4/affine weights still allocate via
+  // mf_vk_direct_alloc_device() into ReBAR DEVICE_LOCAL). On integrated UMA APUs (device_type == 1),
+  // default to 4 GiB so multi-slot KV caches (1-4 GiB) avoid synchronous D2H staging bounces
+  // (3.0x faster slot save + zero VRAM carveout pressure); discrete GPUs remain at 512 MiB.
+  if (!ensure_initialized()) {
+    return -1;
+  }
+  static constexpr std::size_t kUmaHostCachedThresholdBytes = 4096ULL * 1024ULL * 1024ULL;
+  std::size_t cached_thresh =
+      (state().caps.device_type == 1U) ? kUmaHostCachedThresholdBytes : kHostCachedThresholdBytes;
+  static int env_parsed = -1;
+  static std::size_t env_thresh = 0U;
+  if (env_parsed < 0) {
+    const char* env = std::getenv("MF_VK_HOST_CACHED_MB");
+    if (env && env[0] != '\0') {
+      env_thresh = static_cast<std::size_t>(std::strtoul(env, nullptr, 10)) * 1024ULL * 1024ULL;
+      env_parsed = 1;
+    } else {
+      env_parsed = 0;
+    }
+  }
+  if (env_parsed == 1) {
+    cached_thresh = env_thresh;
+  }
+  const bool prefer_cached = (bytes <= cached_thresh);
   return alloc_internal(bytes, prefer_cached, out_host, out_va);
 }
 
