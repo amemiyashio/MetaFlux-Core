@@ -821,19 +821,34 @@ int mf_kv_pager_begin_store_cold_batch(mf_kv_pager_t* pager,
     }
     e->state = MF_VKV_PREFETCHING;
     out_handle->io_entry_idx[i] = (uint32_t)idx;
-    out_handle->io_reqs[i].file_offset =
-        (uint64_t)e->cold_slot * (uint64_t)pager->page_bytes;
-    out_handle->io_reqs[i].buffer = aligned_page_bufs[i];
-    out_handle->io_reqs[i].byte_len = pager->page_bytes;
-    out_handle->io_reqs[i].flags = 0U;
-    out_handle->io_reqs[i].user_tag = (uint64_t)idx;
+    const uint64_t foff = (uint64_t)e->cold_slot * (uint64_t)pager->page_bytes;
+    const uint32_t max_coalesce = 2U * 1024U * 1024U;
+    uint32_t req_idx = out_handle->io_count;
+    if (req_idx > 0U) {
+      mf_kv_chunk_req_v1* prev = &out_handle->io_reqs[req_idx - 1U];
+      if (prev->file_offset + (uint64_t)prev->byte_len == foff &&
+          (const uint8_t*)prev->buffer + prev->byte_len ==
+              (const uint8_t*)aligned_page_bufs[i] &&
+          prev->byte_len + pager->page_bytes <= max_coalesce) {
+        prev->byte_len += pager->page_bytes;
+        out_handle->req_slot_id[i] = req_idx - 1U;
+        continue;
+      }
+    }
+    out_handle->io_reqs[req_idx].file_offset = foff;
+    out_handle->io_reqs[req_idx].buffer = aligned_page_bufs[i];
+    out_handle->io_reqs[req_idx].byte_len = pager->page_bytes;
+    out_handle->io_reqs[req_idx].flags = 0U;
+    out_handle->io_reqs[req_idx].user_tag = (uint64_t)req_idx;
+    out_handle->req_slot_id[i] = req_idx;
+    out_handle->io_count = req_idx + 1U;
   }
 
-  out_handle->io_count = count;
-  out_handle->io_count_indirect = count;
+  out_handle->req_count = count;
+  out_handle->io_count_indirect = out_handle->io_count;
   out_handle->batch.items = out_handle->io_reqs;
   out_handle->batch.count_ptr = &out_handle->io_count_indirect;
-  out_handle->batch.capacity = count;
+  out_handle->batch.capacity = out_handle->io_count;
   out_handle->batch.op = MF_KV_IO_WRITE;
   out_handle->batch.results = out_handle->io_statuses;
   out_handle->batch.deadline_ns = 0ULL;
@@ -875,10 +890,12 @@ int mf_kv_pager_finish_store_cold_batch(mf_kv_pager_t* pager,
   }
 
   pthread_mutex_lock(&pager->mu);
-  for (uint32_t i = 0U; i < handle->io_count; ++i) {
+  for (uint32_t i = 0U; i < handle->req_count; ++i) {
     mf_vkv_page_entry_t* e = &pager->pages[handle->io_entry_idx[i]];
-    if (handle->io_statuses[i].code == MF_KV_IO_SUCCESS &&
-        handle->io_statuses[i].bytes_transferred == pager->page_bytes) {
+    const uint32_t r = handle->req_slot_id[i];
+    if (r < handle->io_count &&
+        handle->io_statuses[r].code == MF_KV_IO_SUCCESS &&
+        handle->io_statuses[r].bytes_transferred == handle->io_reqs[r].byte_len) {
       e->state = MF_VKV_COLD;
       pager->cold_pages++;
       e->dirty = 0U;
