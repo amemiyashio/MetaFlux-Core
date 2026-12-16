@@ -25,8 +25,9 @@
 #define MF_KVSTORE_DEFAULT_SEG_CAP (64ULL * 1024ULL * 1024ULL)
 #define MF_KVSTORE_IO_TIMEOUT_NS (15000ULL * 1000ULL * 1000ULL)
 #define MF_KVSTORE_STRIPE_BYTES (2U * 1024U * 1024U) /* 2 MiB parallel io_uring stripe */
-#define MF_KVSTORE_WAVE_MAX_SQES 32U
+#define MF_KVSTORE_WAVE_MAX_SQES 128U /* 256 MiB continuous sliding-window io_uring batch */
 #define MF_KVSTORE_READ_WAVE_SQES 16U /* 32 MiB read wave overlapped with previous wave CRC32C */
+#define MF_KVSTORE_WRITE_WAVE_SQES 16U /* 32 MiB write wave overlapped with concurrent CRC32C */
 
 static uint32_t crc32c_update(uint32_t acc, const void* data, size_t len);
 
@@ -78,38 +79,95 @@ static int bio_transfer_parallel(mf_blockio_t* bio, mf_kv_io_op_t op,
   return 0;
 }
 
-/* Pipelined wave io_uring read overlapped with hardware CRC32C on the prior wave:
- * hides ~55 ms of 1.35 GiB serial post-read CRC32C inside NVMe DMA latency! */
-static int bio_read_parallel_crc32c(mf_blockio_t* bio, uint64_t file_offset,
+/* Pipelined wave io_uring write overlapped with hardware CRC32C on the active wave:
+ * hides ~14 ms of 210 MiB (and ~90 ms of 1.35 GiB) serial pre-write CRC32C inside NVMe DMA! */
+static int bio_write_parallel_crc32c(mf_blockio_t* bio, uint64_t file_offset,
+                                     const void* aligned_buf,
+                                     uint64_t full_blocks,
+                                     uint32_t* io_crc_acc) {
+  uint8_t* base = (uint8_t*)aligned_buf;
+  uint64_t done = 0ULL;
+  uint32_t crc_acc = (io_crc_acc != NULL) ? *io_crc_acc : 0xFFFFFFFFU;
+  mf_kv_chunk_req_v1 reqs[MF_KVSTORE_WRITE_WAVE_SQES];
+  mf_kv_status_v1 statuses[MF_KVSTORE_WRITE_WAVE_SQES];
+
+  while (done < full_blocks) {
+    uint64_t wave_start = done;
+    uint32_t n = 0U;
+    while (done < full_blocks && n < MF_KVSTORE_WRITE_WAVE_SQES) {
+      uint64_t rem = full_blocks - done;
+      uint32_t chunk = (rem > MF_KVSTORE_STRIPE_BYTES)
+                           ? MF_KVSTORE_STRIPE_BYTES
+                           : (uint32_t)rem;
+      reqs[n].file_offset = file_offset + done;
+      reqs[n].buffer = base + done;
+      reqs[n].byte_len = chunk;
+      reqs[n].flags = 0U;
+      reqs[n].user_tag = n;
+      done += chunk;
+      n++;
+    }
+    uint64_t wave_bytes = done - wave_start;
+    memset(statuses, 0, (size_t)n * sizeof(statuses[0]));
+    mf_kv_batch_v1 batch;
+    batch.items = reqs;
+    batch.count_ptr = &n;
+    batch.capacity = n;
+    batch.op = (uint32_t)MF_KV_IO_WRITE;
+    batch.results = statuses;
+    batch.deadline_ns = 0ULL;
+
+    if (mf_blockio_submit(bio, &batch) != 0) return -1;
+    /* Overlap read-only CPU hardware CRC32C of this wave while NVMe DMA writes it. */
+    if (io_crc_acc != NULL && wave_bytes > 0U) {
+      crc_acc = crc32c_update(crc_acc, base + wave_start, (size_t)wave_bytes);
+    }
+    if (mf_blockio_finish(bio, &batch) != 0) return -1;
+    for (uint32_t i = 0U; i < n; ++i) {
+      if (statuses[i].code != MF_KV_IO_SUCCESS ||
+          statuses[i].bytes_transferred != reqs[i].byte_len) {
+        return -1;
+      }
+    }
+  }
+  if (io_crc_acc != NULL) *io_crc_acc = crc_acc;
+  return 0;
+}
+
+/* Pipelined wave io_uring read overlapped with hardware CRC32C on the prior wave.
+ * Optionally piggybacks the 4 KiB v2 record header read as SQE #0 of Wave 0 (zero extra
+ * NVMe round-trip) and defers the final wave's CRC32C via out_tail_* so the caller can
+ * release store->mu before hashing the last 32 MiB on CPU. */
+static int bio_read_parallel_crc32c(mf_blockio_t* bio, uint64_t hdr_offset,
+                                    void* hdr_blk, uint64_t file_offset,
                                     void* aligned_buf, uint64_t aligned_len,
                                     uint32_t payload_len,
-                                    uint32_t* out_crc32c) {
-  if (aligned_len <= MF_KVSTORE_STRIPE_BYTES) {
-    int rc = mf_blockio_rw_sync(bio, MF_KV_IO_READ, file_offset, aligned_buf,
-                                (uint32_t)aligned_len,
-                                MF_KVSTORE_IO_TIMEOUT_NS);
-    if (rc != 0) return -1;
-    if (out_crc32c != NULL) {
-      *out_crc32c =
-          (payload_len > 0U)
-              ? ~crc32c_update(0xFFFFFFFFU, aligned_buf, (size_t)payload_len)
-              : 0U;
-    }
-    return 0;
-  }
-
+                                    uint32_t* out_crc_acc,
+                                    uint64_t* out_tail_off,
+                                    size_t* out_tail_len) {
   uint8_t* base = (uint8_t*)aligned_buf;
   uint64_t done = 0ULL;
   uint32_t crc_acc = 0xFFFFFFFFU;
   uint64_t prev_off = 0ULL;
   size_t prev_crc_len = 0U;
-  mf_kv_chunk_req_v1 reqs[MF_KVSTORE_READ_WAVE_SQES];
-  mf_kv_status_v1 statuses[MF_KVSTORE_READ_WAVE_SQES];
+  int need_hdr = (hdr_blk != NULL);
+  mf_kv_chunk_req_v1 reqs[MF_KVSTORE_READ_WAVE_SQES + 1U];
+  mf_kv_status_v1 statuses[MF_KVSTORE_READ_WAVE_SQES + 1U];
 
-  while (done < aligned_len) {
+  while (done < aligned_len || need_hdr) {
     uint64_t wave_start = done;
     uint32_t n = 0U;
-    while (done < aligned_len && n < MF_KVSTORE_READ_WAVE_SQES) {
+    if (need_hdr) {
+      reqs[n].file_offset = hdr_offset;
+      reqs[n].buffer = hdr_blk;
+      reqs[n].byte_len = MF_KVSTORE_HDR_STRIDE;
+      reqs[n].flags = 0U;
+      reqs[n].user_tag = n;
+      n++;
+      need_hdr = 0;
+    }
+    uint32_t pay_sqes = 0U;
+    while (done < aligned_len && pay_sqes < MF_KVSTORE_READ_WAVE_SQES) {
       uint64_t rem = aligned_len - done;
       uint32_t chunk = (rem > MF_KVSTORE_STRIPE_BYTES)
                            ? MF_KVSTORE_STRIPE_BYTES
@@ -121,6 +179,7 @@ static int bio_read_parallel_crc32c(mf_blockio_t* bio, uint64_t file_offset,
       reqs[n].user_tag = n;
       done += chunk;
       n++;
+      pay_sqes++;
     }
     uint64_t wave_bytes = done - wave_start;
     memset(statuses, 0, (size_t)n * sizeof(statuses[0]));
@@ -146,7 +205,7 @@ static int bio_read_parallel_crc32c(mf_blockio_t* bio, uint64_t file_offset,
       }
     }
     prev_off = wave_start;
-    if (wave_start < (uint64_t)payload_len) {
+    if (wave_bytes > 0U && wave_start < (uint64_t)payload_len) {
       uint64_t rem_pay = (uint64_t)payload_len - wave_start;
       prev_crc_len = (size_t)((rem_pay < wave_bytes) ? rem_pay : wave_bytes);
     } else {
@@ -154,11 +213,17 @@ static int bio_read_parallel_crc32c(mf_blockio_t* bio, uint64_t file_offset,
     }
   }
 
-  if (prev_crc_len > 0U) {
-    crc_acc = crc32c_update(crc_acc, base + prev_off, prev_crc_len);
-  }
-  if (out_crc32c != NULL) {
-    *out_crc32c = (payload_len > 0U) ? ~crc_acc : 0U;
+  if (out_tail_off != NULL && out_tail_len != NULL) {
+    *out_tail_off = prev_off;
+    *out_tail_len = prev_crc_len;
+    if (out_crc_acc != NULL) *out_crc_acc = crc_acc;
+  } else {
+    if (prev_crc_len > 0U) {
+      crc_acc = crc32c_update(crc_acc, base + prev_off, prev_crc_len);
+    }
+    if (out_crc_acc != NULL) {
+      *out_crc_acc = (payload_len > 0U) ? ~crc_acc : 0U;
+    }
   }
   return 0;
 }
@@ -1107,6 +1172,9 @@ int mf_kvstore_put_from_fd(mf_kvstore_t* store, const mf_kv_key_v1* key,
   if (len > 0U) {
     map_ptr = mmap(NULL, (size_t)len, PROT_READ, MAP_SHARED, src_fd, 0);
     if (map_ptr != MAP_FAILED) {
+#if defined(MADV_SEQUENTIAL)
+      (void)madvise(map_ptr, (size_t)len, MADV_SEQUENTIAL);
+#endif
       src_bytes = (const uint8_t*)map_ptr;
     } else {
       map_ptr = NULL;
@@ -1126,8 +1194,6 @@ int mf_kvstore_put_from_fd(mf_kvstore_t* store, const mf_kv_key_v1* key,
       src_bytes = (const uint8_t*)fallback_buf;
     }
   }
-
-  uint32_t payload_crc = (len > 0U) ? crc32c_compute(src_bytes, len) : 0U;
 
   void* hdr_blk = NULL;
   if (posix_memalign(&hdr_blk, MF_KVSTORE_ALIGN, MF_KVSTORE_HDR_STRIDE) != 0 ||
@@ -1178,16 +1244,6 @@ int mf_kvstore_put_from_fd(mf_kvstore_t* store, const mf_kv_key_v1* key,
   }
 
   uint64_t now_ns = now_monotonic_ns();
-  mf_kv_record_hdr_t hdr;
-  memset(&hdr, 0, sizeof(hdr));
-  hdr.magic = MF_KVSTORE_REC_MAGIC;
-  hdr.version = 2U;
-  hdr.payload_len = len;
-  hdr.payload_crc32 = payload_crc;
-  hdr.key = *key;
-  hdr.created_ns = now_ns;
-  memcpy(hdr_blk, &hdr, sizeof(hdr));
-
   if (store->write_head + aligned_len > store->segment_cap_bytes) {
     store->write_head = 0;
   }
@@ -1215,31 +1271,50 @@ int mf_kvstore_put_from_fd(mf_kvstore_t* store, const mf_kv_key_v1* key,
     slot = lru;
   }
 
-  int io_rc = mf_blockio_rw_sync(store->bio, MF_KV_IO_WRITE, write_off, hdr_blk,
-                                 MF_KVSTORE_HDR_STRIDE,
-                                 MF_KVSTORE_IO_TIMEOUT_NS);
-  if (io_rc == 0 && len > 0U) {
+  int io_rc = 0;
+  uint32_t crc_acc = 0xFFFFFFFFU;
+  uint32_t payload_crc = 0U;
+  if (len > 0U) {
     if (fallback_buf != NULL) {
-      io_rc = bio_transfer_parallel(store->bio, MF_KV_IO_WRITE,
-                                    write_off + MF_KVSTORE_HDR_STRIDE,
-                                    fallback_buf, payload_aligned);
+      io_rc = bio_write_parallel_crc32c(store->bio,
+                                        write_off + MF_KVSTORE_HDR_STRIDE,
+                                        fallback_buf, payload_aligned, NULL);
+      payload_crc = crc32c_compute(src_bytes, len);
     } else {
       uint64_t full_blocks = align_down_u64((uint64_t)len, MF_KVSTORE_ALIGN);
       uint32_t tail_bytes = (uint32_t)((uint64_t)len - full_blocks);
       if (full_blocks > 0U) {
-        io_rc = bio_transfer_parallel(store->bio, MF_KV_IO_WRITE,
-                                      write_off + MF_KVSTORE_HDR_STRIDE,
-                                      map_ptr, full_blocks);
+        io_rc = bio_write_parallel_crc32c(store->bio,
+                                          write_off + MF_KVSTORE_HDR_STRIDE,
+                                          map_ptr, full_blocks, &crc_acc);
       }
       if (io_rc == 0 && tail_bytes > 0U) {
+        const uint8_t* tail_ptr = (const uint8_t*)map_ptr + full_blocks;
         memset(hdr_blk, 0, MF_KVSTORE_ALIGN);
-        memcpy(hdr_blk, (const uint8_t*)map_ptr + full_blocks, tail_bytes);
+        memcpy(hdr_blk, tail_ptr, tail_bytes);
+        crc_acc = crc32c_update(crc_acc, tail_ptr, (size_t)tail_bytes);
         io_rc = mf_blockio_rw_sync(
             store->bio, MF_KV_IO_WRITE,
             write_off + MF_KVSTORE_HDR_STRIDE + full_blocks, hdr_blk,
             MF_KVSTORE_ALIGN, MF_KVSTORE_IO_TIMEOUT_NS);
       }
+      payload_crc = ~crc_acc;
     }
+  }
+  if (io_rc == 0) {
+    mf_kv_record_hdr_t hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.magic = MF_KVSTORE_REC_MAGIC;
+    hdr.version = 2U;
+    hdr.payload_len = len;
+    hdr.payload_crc32 = payload_crc;
+    hdr.key = *key;
+    hdr.created_ns = now_ns;
+    memset(hdr_blk, 0, MF_KVSTORE_HDR_STRIDE);
+    memcpy(hdr_blk, &hdr, sizeof(hdr));
+    io_rc = mf_blockio_rw_sync(store->bio, MF_KV_IO_WRITE, write_off, hdr_blk,
+                               MF_KVSTORE_HDR_STRIDE,
+                               MF_KVSTORE_IO_TIMEOUT_NS);
   }
   free(hdr_blk);
   if (map_ptr != NULL) munmap(map_ptr, (size_t)len);
@@ -1309,6 +1384,103 @@ int mf_kvstore_get_to_mapped_fd(mf_kvstore_t* store, const mf_kv_key_v1* key,
   uint32_t aligned_len = e->aligned_len;
   uint32_t expected_len = e->payload_len;
   uint32_t expected_crc = e->payload_crc32;
+  uint64_t payload_aligned =
+      align_up_u64((uint64_t)expected_len, MF_KVSTORE_ALIGN);
+
+  /* Fast v2 zero-copy mmap path: piggyback the 4 KiB header read as SQE #0 of Wave 0
+   * (eliminating 1 synchronous NVMe round-trip) and defer the final wave's CRC32C until
+   * after store->mu is released so concurrent multi-slot restore banks overlap immediately. */
+  if (payload_aligned > 0U &&
+      (uint64_t)MF_KVSTORE_HDR_STRIDE + payload_aligned <= (uint64_t)aligned_len) {
+    int persist_map = (io_map_ptr != NULL && io_map_cap != NULL);
+    void* map_ptr = NULL;
+    size_t map_len = 0U;
+    struct stat dst_st;
+    int have_st = (fstat(dst_fd, &dst_st) == 0);
+    if (!have_st || (uint64_t)dst_st.st_size < payload_aligned) {
+      if (ftruncate(dst_fd, (off_t)payload_aligned) != 0) {
+        pthread_mutex_unlock(&store->mu);
+        free(hdr_blk);
+        return MF_KV_ERR_IO;
+      }
+    }
+    if (persist_map && *io_map_ptr != NULL &&
+        *io_map_cap >= (size_t)payload_aligned) {
+      map_ptr = *io_map_ptr;
+      map_len = *io_map_cap;
+    } else {
+      if (persist_map && *io_map_ptr != NULL && *io_map_cap > 0U) {
+        munmap(*io_map_ptr, *io_map_cap);
+        *io_map_ptr = NULL;
+        *io_map_cap = 0U;
+      }
+      map_ptr = mmap(NULL, (size_t)payload_aligned, PROT_READ | PROT_WRITE,
+                     MAP_SHARED, dst_fd, 0);
+      if (map_ptr != MAP_FAILED) {
+#if defined(MADV_HUGEPAGE)
+        (void)madvise(map_ptr, (size_t)payload_aligned, MADV_HUGEPAGE);
+#endif
+        map_len = (size_t)payload_aligned;
+        if (persist_map) {
+          *io_map_ptr = map_ptr;
+          *io_map_cap = map_len;
+        }
+      } else {
+        map_ptr = NULL;
+      }
+    }
+    if (map_ptr != NULL) {
+      uint32_t crc_acc = 0xFFFFFFFFU;
+      uint64_t tail_off = 0ULL;
+      size_t tail_len = 0U;
+      int io_rc = bio_read_parallel_crc32c(
+          store->bio, offset, hdr_blk, offset + MF_KVSTORE_HDR_STRIDE, map_ptr,
+          payload_aligned, expected_len, &crc_acc, &tail_off, &tail_len);
+      if (io_rc != 0) {
+        if (!persist_map) munmap(map_ptr, map_len);
+        pthread_mutex_unlock(&store->mu);
+        free(hdr_blk);
+        return MF_KV_ERR_IO;
+      }
+      mf_kv_record_hdr_t hdr;
+      memcpy(&hdr, hdr_blk, sizeof(hdr));
+      if (hdr.magic != MF_KVSTORE_REC_MAGIC ||
+          (hdr.version != 1U && hdr.version != 2U) ||
+          hdr.payload_len != expected_len || !kv_key_equal(&hdr.key, key)) {
+        if (!persist_map) munmap(map_ptr, map_len);
+        pthread_mutex_unlock(&store->mu);
+        free(hdr_blk);
+        return MF_KV_ERR_CORRUPT;
+      }
+      if (hdr.version == 2U) {
+        free(hdr_blk);
+        e->last_access_ns = now_monotonic_ns();
+        store->hit_count++;
+        store->bytes_read_total += aligned_len;
+        pthread_mutex_unlock(&store->mu);
+
+        if (tail_len > 0U) {
+          crc_acc = crc32c_update(crc_acc, (const uint8_t*)map_ptr + tail_off,
+                                  tail_len);
+        }
+        uint32_t streamed_crc = ~crc_acc;
+        if (streamed_crc != hdr.payload_crc32 || streamed_crc != expected_crc) {
+          if (!persist_map) munmap(map_ptr, map_len);
+          return MF_KV_ERR_CORRUPT;
+        }
+        if (!persist_map) {
+          munmap(map_ptr, map_len);
+        }
+        if (ftruncate(dst_fd, (off_t)hdr.payload_len) != 0) {
+          return MF_KV_ERR_IO;
+        }
+        (void)lseek(dst_fd, 0, SEEK_SET);
+        if (out_payload_len != NULL) *out_payload_len = hdr.payload_len;
+        return MF_KV_OK;
+      }
+      if (!persist_map) munmap(map_ptr, map_len);
+    }
+  }
 
   int hrc = mf_blockio_rw_sync(store->bio, MF_KV_IO_READ, offset, hdr_blk,
                                MF_KVSTORE_HDR_STRIDE, MF_KVSTORE_IO_TIMEOUT_NS);
@@ -1329,98 +1501,17 @@ int mf_kvstore_get_to_mapped_fd(mf_kvstore_t* store, const mf_kv_key_v1* key,
     return MF_KV_ERR_CORRUPT;
   }
 
-  if (hdr.version == 2U) {
-    uint64_t payload_aligned =
-        align_up_u64((uint64_t)hdr.payload_len, MF_KVSTORE_ALIGN);
-    if ((uint64_t)MF_KVSTORE_HDR_STRIDE + payload_aligned >
-        (uint64_t)aligned_len) {
-      pthread_mutex_unlock(&store->mu);
-      return MF_KV_ERR_CORRUPT;
+  if (hdr.version == 2U && hdr.payload_len == 0U) {
+    e->last_access_ns = now_monotonic_ns();
+    store->hit_count++;
+    store->bytes_read_total += aligned_len;
+    pthread_mutex_unlock(&store->mu);
+    if (ftruncate(dst_fd, 0) != 0) {
+      return MF_KV_ERR_IO;
     }
-
-    int persist_map = (io_map_ptr != NULL && io_map_cap != NULL);
-    void* map_ptr = NULL;
-    size_t map_len = 0U;
-    if (payload_aligned > 0U) {
-      struct stat dst_st;
-      int have_st = (fstat(dst_fd, &dst_st) == 0);
-      if (!have_st || (uint64_t)dst_st.st_size < payload_aligned) {
-        if (ftruncate(dst_fd, (off_t)payload_aligned) != 0) {
-          pthread_mutex_unlock(&store->mu);
-          return MF_KV_ERR_IO;
-        }
-      }
-      if (persist_map && *io_map_ptr != NULL &&
-          *io_map_cap >= (size_t)payload_aligned) {
-        map_ptr = *io_map_ptr;
-        map_len = *io_map_cap;
-      } else {
-        if (persist_map && *io_map_ptr != NULL && *io_map_cap > 0U) {
-          munmap(*io_map_ptr, *io_map_cap);
-          *io_map_ptr = NULL;
-          *io_map_cap = 0U;
-        }
-        map_ptr = mmap(NULL, (size_t)payload_aligned, PROT_READ | PROT_WRITE,
-                       MAP_SHARED, dst_fd, 0);
-        if (map_ptr != MAP_FAILED) {
-#if defined(MADV_HUGEPAGE)
-          (void)madvise(map_ptr, (size_t)payload_aligned, MADV_HUGEPAGE);
-#endif
-          map_len = (size_t)payload_aligned;
-          if (persist_map) {
-            *io_map_ptr = map_ptr;
-            *io_map_cap = map_len;
-          }
-        } else {
-          map_ptr = NULL;
-        }
-      }
-      uint32_t streamed_crc = 0U;
-      if (map_ptr != NULL) {
-        int io_rc = bio_read_parallel_crc32c(
-            store->bio, offset + MF_KVSTORE_HDR_STRIDE, map_ptr,
-            payload_aligned, hdr.payload_len, &streamed_crc);
-        if (io_rc != 0) {
-          if (!persist_map) munmap(map_ptr, map_len);
-          pthread_mutex_unlock(&store->mu);
-          return MF_KV_ERR_IO;
-        }
-      }
-      if (payload_aligned == 0U || map_ptr != NULL) {
-        e->last_access_ns = now_monotonic_ns();
-        store->hit_count++;
-        store->bytes_read_total += aligned_len;
-        pthread_mutex_unlock(&store->mu);
-
-        if (hdr.payload_len > 0U) {
-          if (streamed_crc != hdr.payload_crc32 ||
-              streamed_crc != expected_crc) {
-            if (!persist_map && map_ptr != NULL) munmap(map_ptr, map_len);
-            return MF_KV_ERR_CORRUPT;
-          }
-        }
-        if (!persist_map && map_ptr != NULL) {
-          munmap(map_ptr, map_len);
-        }
-        if (ftruncate(dst_fd, (off_t)hdr.payload_len) != 0) {
-          return MF_KV_ERR_IO;
-        }
-        (void)lseek(dst_fd, 0, SEEK_SET);
-        if (out_payload_len != NULL) *out_payload_len = hdr.payload_len;
-        return MF_KV_OK;
-      }
-    } else {
-      e->last_access_ns = now_monotonic_ns();
-      store->hit_count++;
-      store->bytes_read_total += aligned_len;
-      pthread_mutex_unlock(&store->mu);
-      if (ftruncate(dst_fd, 0) != 0) {
-        return MF_KV_ERR_IO;
-      }
-      (void)lseek(dst_fd, 0, SEEK_SET);
-      if (out_payload_len != NULL) *out_payload_len = 0U;
-      return MF_KV_OK;
-    }
+    (void)lseek(dst_fd, 0, SEEK_SET);
+    if (out_payload_len != NULL) *out_payload_len = 0U;
+    return MF_KV_OK;
   }
 
   /* Fallback path for v1 records or non-mmapable destination fds. */

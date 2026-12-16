@@ -357,6 +357,8 @@ int mf_blockio_finish(mf_blockio_t* io, const mf_kv_batch_v1* batch) {
 
   mf_os_uring_t* ring = (is_write && io->write_ring) ? io->write_ring : io->read_ring;
   mf_os_uring_cqe_t cqes[64];
+  const uint32_t ring_qd = is_write ? io->write_qd : io->read_qd;
+  const uint32_t low_water = (ring_qd > 2U) ? (ring_qd >> 1U) : 1U;
 
   while (io->wave.completed < io->wave.total) {
     if (io->wave.deadline_ns > 0ULL && mf_os_monotonic_ns() > io->wave.deadline_ns) {
@@ -367,7 +369,8 @@ int mf_blockio_finish(mf_blockio_t* io, const mf_kv_batch_v1* batch) {
       overall_rc = -ETIMEDOUT;
       break;
     }
-    if (io->wave.inflight == 0U && io->wave.next_submit < io->wave.total) {
+    if (io->wave.next_submit < io->wave.total &&
+        (io->wave.inflight == 0U || io->wave.inflight <= low_water)) {
       int rc = submit_uring_wave(io, batch);
       if (rc != 0) {
         mark_remaining_status(batch->results, 0U, io->wave.total, MF_KV_IO_TRANSPORT_ERROR, -rc);
