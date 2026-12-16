@@ -248,30 +248,47 @@ void main() {
     const uint qh_sh = part * 2u;
 
     if (SPEC_MODE == 1u) {
-      // Q6_K -> W4A16 symmetric group-32
+      // Q6_K -> W4A16 symmetric group-32 (single LDS pass: caches 32 q6 values in 8 u32 regs!)
       const uint g = bi * 8u + g8;
       const float d = unpackHalf2x16(uint(s_q6k[base + 104u])).x;
       const float sc_lo = d * float(q6k_i8_lds(base, 192u + g8 * 2u + 0u));
       const float sc_hi = d * float(q6k_i8_lds(base, 192u + g8 * 2u + 1u));
 
-      int min_lo = 31, max_lo = -32;
-      int min_hi = 31, max_hi = -32;
-      for (uint j = 0u; j < 16u; ++j) {
-        const uint lo = (q6k_u8_lds(base, ql_off + j) >> ql_sh) & 15u;
-        const uint hi = (q6k_u8_lds(base, qh_off + j) >> qh_sh) & 3u;
-        const int q6 = int(lo | (hi << 4u)) - 32;
-        min_lo = min(min_lo, q6);
-        max_lo = max(max_lo, q6);
+      uint q6_pack[8];
+      uint min_lo = 63u, max_lo = 0u;
+      uint min_hi = 63u, max_hi = 0u;
+      [[unroll]] for (uint qi = 0u; qi < 4u; ++qi) {
+        const uint jb = qi * 4u;
+        const uint u0 = ((q6k_u8_lds(base, ql_off + jb + 0u) >> ql_sh) & 15u) |
+                        (((q6k_u8_lds(base, qh_off + jb + 0u) >> qh_sh) & 3u) << 4u);
+        const uint u1 = ((q6k_u8_lds(base, ql_off + jb + 1u) >> ql_sh) & 15u) |
+                        (((q6k_u8_lds(base, qh_off + jb + 1u) >> qh_sh) & 3u) << 4u);
+        const uint u2 = ((q6k_u8_lds(base, ql_off + jb + 2u) >> ql_sh) & 15u) |
+                        (((q6k_u8_lds(base, qh_off + jb + 2u) >> qh_sh) & 3u) << 4u);
+        const uint u3 = ((q6k_u8_lds(base, ql_off + jb + 3u) >> ql_sh) & 15u) |
+                        (((q6k_u8_lds(base, qh_off + jb + 3u) >> qh_sh) & 3u) << 4u);
+        q6_pack[qi] = u0 | (u1 << 8u) | (u2 << 16u) | (u3 << 24u);
+        min_lo = min(min_lo, min(min(u0, u1), min(u2, u3)));
+        max_lo = max(max_lo, max(max(u0, u1), max(u2, u3)));
       }
-      for (uint j = 16u; j < 32u; ++j) {
-        const uint lo = (q6k_u8_lds(base, ql_off + j) >> ql_sh) & 15u;
-        const uint hi = (q6k_u8_lds(base, qh_off + j) >> qh_sh) & 3u;
-        const int q6 = int(lo | (hi << 4u)) - 32;
-        min_hi = min(min_hi, q6);
-        max_hi = max(max_hi, q6);
+      [[unroll]] for (uint qi = 4u; qi < 8u; ++qi) {
+        const uint jb = qi * 4u;
+        const uint u0 = ((q6k_u8_lds(base, ql_off + jb + 0u) >> ql_sh) & 15u) |
+                        (((q6k_u8_lds(base, qh_off + jb + 0u) >> qh_sh) & 3u) << 4u);
+        const uint u1 = ((q6k_u8_lds(base, ql_off + jb + 1u) >> ql_sh) & 15u) |
+                        (((q6k_u8_lds(base, qh_off + jb + 1u) >> qh_sh) & 3u) << 4u);
+        const uint u2 = ((q6k_u8_lds(base, ql_off + jb + 2u) >> ql_sh) & 15u) |
+                        (((q6k_u8_lds(base, qh_off + jb + 2u) >> qh_sh) & 3u) << 4u);
+        const uint u3 = ((q6k_u8_lds(base, ql_off + jb + 3u) >> ql_sh) & 15u) |
+                        (((q6k_u8_lds(base, qh_off + jb + 3u) >> qh_sh) & 3u) << 4u);
+        q6_pack[qi] = u0 | (u1 << 8u) | (u2 << 16u) | (u3 << 24u);
+        min_hi = min(min_hi, min(min(u0, u1), min(u2, u3)));
+        max_hi = max(max_hi, max(max(u0, u1), max(u2, u3)));
       }
-      const float m_lo = max(abs(sc_lo * float(min_lo)), abs(sc_lo * float(max_lo)));
-      const float m_hi = max(abs(sc_hi * float(min_hi)), abs(sc_hi * float(max_hi)));
+      const float m_lo =
+          max(abs(sc_lo * float(int(min_lo) - 32)), abs(sc_lo * float(int(max_lo) - 32)));
+      const float m_hi =
+          max(abs(sc_hi * float(int(min_hi) - 32)), abs(sc_hi * float(int(max_hi) - 32)));
       const float maximum = max(m_lo, m_hi);
       const float scale = (maximum == 0.0) ? 1.0 : clamp(exact_div(maximum, 7.0), 6e-8, 65504.0);
       const uint16_t sc_bits = f32_to_f16_rtne(scale);
@@ -280,17 +297,18 @@ void main() {
 
       [[unroll]] for (uint wi = 0u; wi < 4u; ++wi) {
         const float sc_cur = (wi < 2u) ? sc_lo : sc_hi;
-        const uint jb = wi * 8u;
-        uint word = 0u;
-        [[unroll]] for (uint p = 0u; p < 8u; ++p) {
-          const uint j = jb + p;
-          const uint lo = (q6k_u8_lds(base, ql_off + j) >> ql_sh) & 15u;
-          const uint hi = (q6k_u8_lds(base, qh_off + j) >> qh_sh) & 3u;
-          const int q6 = int(lo | (hi << 4u)) - 32;
-          const uint u = quant_w4_nibble(sc_cur * float(q6), sc_f);
-          const uint psh = ((p & 1u) << 4u) + ((p >> 1u) << 2u);
-          word |= u << psh;
-        }
+        const uint p_lo = q6_pack[wi * 2u + 0u];
+        const uint p_hi = q6_pack[wi * 2u + 1u];
+        const uint u0 = quant_w4_nibble(sc_cur * float(int((p_lo >> 0u) & 63u) - 32), sc_f);
+        const uint u1 = quant_w4_nibble(sc_cur * float(int((p_lo >> 8u) & 63u) - 32), sc_f);
+        const uint u2 = quant_w4_nibble(sc_cur * float(int((p_lo >> 16u) & 63u) - 32), sc_f);
+        const uint u3 = quant_w4_nibble(sc_cur * float(int((p_lo >> 24u) & 63u) - 32), sc_f);
+        const uint u4 = quant_w4_nibble(sc_cur * float(int((p_hi >> 0u) & 63u) - 32), sc_f);
+        const uint u5 = quant_w4_nibble(sc_cur * float(int((p_hi >> 8u) & 63u) - 32), sc_f);
+        const uint u6 = quant_w4_nibble(sc_cur * float(int((p_hi >> 16u) & 63u) - 32), sc_f);
+        const uint u7 = quant_w4_nibble(sc_cur * float(int((p_hi >> 24u) & 63u) - 32), sc_f);
+        const uint word = u0 | (u2 << 4u) | (u4 << 8u) | (u6 << 12u) |
+                          (u1 << 16u) | (u3 << 20u) | (u5 << 24u) | (u7 << 28u);
         U32Out(pc.packed_addr + (uint64_t(g) * 4ul + uint64_t(wi)) * n64 * 4ul).data[col] = word;
       }
     } else {
