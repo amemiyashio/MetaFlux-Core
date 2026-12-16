@@ -28,6 +28,170 @@ static inline uint64_t kvtier_now_us(void) {
     return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)(ts.tv_nsec / 1000L);
 }
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx512f")))
+static void kvtier_nt_memcpy_avx512(void * dst_p, const void * src_p, size_t len) {
+    uint8_t * dst = (uint8_t *)dst_p;
+    const uint8_t * src = (const uint8_t *)src_p;
+    size_t i = 0U;
+    while (i < len && (((uintptr_t)(dst + i)) & 63U) != 0U) {
+        dst[i] = src[i];
+        ++i;
+    }
+    for (; i + 256U <= len; i += 256U) {
+        __m512i v0 = _mm512_loadu_si512((const void *)(src + i + 0U));
+        __m512i v1 = _mm512_loadu_si512((const void *)(src + i + 64U));
+        __m512i v2 = _mm512_loadu_si512((const void *)(src + i + 128U));
+        __m512i v3 = _mm512_loadu_si512((const void *)(src + i + 192U));
+        _mm512_stream_si512((__m512i *)(dst + i + 0U), v0);
+        _mm512_stream_si512((__m512i *)(dst + i + 64U), v1);
+        _mm512_stream_si512((__m512i *)(dst + i + 128U), v2);
+        _mm512_stream_si512((__m512i *)(dst + i + 192U), v3);
+    }
+    for (; i + 64U <= len; i += 64U) {
+        __m512i v0 = _mm512_loadu_si512((const void *)(src + i));
+        _mm512_stream_si512((__m512i *)(dst + i), v0);
+    }
+    if (i < len) {
+        memcpy(dst + i, src + i, len - i);
+    }
+}
+
+__attribute__((target("avx512f")))
+static void kvtier_nt_zero_avx512(void * dst_p, size_t len) {
+    uint8_t * dst = (uint8_t *)dst_p;
+    size_t i = 0U;
+    while (i < len && (((uintptr_t)(dst + i)) & 63U) != 0U) {
+        dst[i] = 0U;
+        ++i;
+    }
+    const __m512i z = _mm512_setzero_si512();
+    for (; i + 256U <= len; i += 256U) {
+        _mm512_stream_si512((__m512i *)(dst + i + 0U), z);
+        _mm512_stream_si512((__m512i *)(dst + i + 64U), z);
+        _mm512_stream_si512((__m512i *)(dst + i + 128U), z);
+        _mm512_stream_si512((__m512i *)(dst + i + 192U), z);
+    }
+    for (; i + 64U <= len; i += 64U) {
+        _mm512_stream_si512((__m512i *)(dst + i), z);
+    }
+    if (i < len) {
+        memset(dst + i, 0, len - i);
+    }
+}
+
+__attribute__((target("avx2")))
+static void kvtier_nt_memcpy_avx2(void * dst_p, const void * src_p, size_t len) {
+    uint8_t * dst = (uint8_t *)dst_p;
+    const uint8_t * src = (const uint8_t *)src_p;
+    size_t i = 0U;
+    while (i < len && (((uintptr_t)(dst + i)) & 31U) != 0U) {
+        dst[i] = src[i];
+        ++i;
+    }
+    for (; i + 128U <= len; i += 128U) {
+        __m256i v0 = _mm256_loadu_si256((const __m256i *)(src + i + 0U));
+        __m256i v1 = _mm256_loadu_si256((const __m256i *)(src + i + 32U));
+        __m256i v2 = _mm256_loadu_si256((const __m256i *)(src + i + 64U));
+        __m256i v3 = _mm256_loadu_si256((const __m256i *)(src + i + 96U));
+        _mm256_stream_si256((__m256i *)(dst + i + 0U), v0);
+        _mm256_stream_si256((__m256i *)(dst + i + 32U), v1);
+        _mm256_stream_si256((__m256i *)(dst + i + 64U), v2);
+        _mm256_stream_si256((__m256i *)(dst + i + 96U), v3);
+    }
+    for (; i + 32U <= len; i += 32U) {
+        __m256i v0 = _mm256_loadu_si256((const __m256i *)(src + i));
+        _mm256_stream_si256((__m256i *)(dst + i), v0);
+    }
+    if (i < len) {
+        memcpy(dst + i, src + i, len - i);
+    }
+}
+
+__attribute__((target("avx2")))
+static void kvtier_nt_zero_avx2(void * dst_p, size_t len) {
+    uint8_t * dst = (uint8_t *)dst_p;
+    size_t i = 0U;
+    while (i < len && (((uintptr_t)(dst + i)) & 31U) != 0U) {
+        dst[i] = 0U;
+        ++i;
+    }
+    const __m256i z = _mm256_setzero_si256();
+    for (; i + 128U <= len; i += 128U) {
+        _mm256_stream_si256((__m256i *)(dst + i + 0U), z);
+        _mm256_stream_si256((__m256i *)(dst + i + 32U), z);
+        _mm256_stream_si256((__m256i *)(dst + i + 64U), z);
+        _mm256_stream_si256((__m256i *)(dst + i + 96U), z);
+    }
+    for (; i + 32U <= len; i += 32U) {
+        _mm256_stream_si256((__m256i *)(dst + i), z);
+    }
+    if (i < len) {
+        memset(dst + i, 0, len - i);
+    }
+}
+#endif
+
+static int kvtier_nt_mode(void) {
+    static int mode = -1;
+    if (mode < 0) {
+        const char * env = getenv("MF_KV_PAGER_NT");
+        if (env != NULL && strcmp(env, "0") == 0) {
+            mode = 0;
+        } else {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+            __builtin_cpu_init();
+            mode = __builtin_cpu_supports("avx512f")
+                       ? 2
+                       : (__builtin_cpu_supports("avx2") ? 1 : 0);
+#else
+            mode = 0;
+#endif
+        }
+    }
+    return mode;
+}
+
+static inline void kvtier_nt_memcpy(void * dst, const void * src, size_t len, int nt) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    if (nt == 2 && len >= 64U) {
+        kvtier_nt_memcpy_avx512(dst, src, len);
+        return;
+    }
+    if (nt == 1 && len >= 32U) {
+        kvtier_nt_memcpy_avx2(dst, src, len);
+        return;
+    }
+#else
+    (void)nt;
+#endif
+    memcpy(dst, src, len);
+}
+
+static inline void kvtier_nt_zero(void * dst, size_t len, int nt) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    if (nt == 2 && len >= 64U) {
+        kvtier_nt_zero_avx512(dst, len);
+        return;
+    }
+    if (nt == 1 && len >= 32U) {
+        kvtier_nt_zero_avx2(dst, len);
+        return;
+    }
+#else
+    (void)nt;
+#endif
+    memset(dst, 0, len);
+}
+
+static inline void kvtier_nt_fence(int nt) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    if (nt > 0) _mm_sfence();
+#else
+    (void)nt;
+#endif
+}
+
 #define MF_KVTIER_SUMMARY_DIM 128U
 #define MF_KVTIER_PAGE_TOKENS 64U
 #define MF_KVTIER_MAX_LAYERS  128U
@@ -1077,38 +1241,40 @@ static void kvtier_pack_ggml_kv_page(const struct ggml_tensor * k,
     const bool k_contig = (k->nb[1] == k_row_bytes);
     const bool v_contig = (v->nb[1] == v_row_bytes);
 
+    const int nt = kvtier_nt_mode();
     for (uint32_t g = 0U; g < n_head_kv; ++g) {
         uint8_t * kd = k_dst_base + (size_t)g * k_head_bytes;
         uint8_t * vd = v_dst_base + (size_t)g * v_head_bytes;
         const uint8_t * ks = k_src + (size_t)g * k->nb[2];
         const uint8_t * vs = v_src + (size_t)g * v->nb[2];
         if (k_contig) {
-            memcpy(kd, ks + (size_t)t0 * k_row_bytes, (size_t)cnt * k_row_bytes);
+            kvtier_nt_memcpy(kd, ks + (size_t)t0 * k_row_bytes, (size_t)cnt * k_row_bytes, nt);
         } else {
             for (uint32_t t = 0U; t < cnt; ++t) {
-                memcpy(kd + (size_t)t * k_row_bytes,
-                       ks + (size_t)(t0 + t) * k->nb[1], k_row_bytes);
+                kvtier_nt_memcpy(kd + (size_t)t * k_row_bytes,
+                                 ks + (size_t)(t0 + t) * k->nb[1], k_row_bytes, nt);
             }
         }
         if (v_contig) {
-            memcpy(vd, vs + (size_t)t0 * v_row_bytes, (size_t)cnt * v_row_bytes);
+            kvtier_nt_memcpy(vd, vs + (size_t)t0 * v_row_bytes, (size_t)cnt * v_row_bytes, nt);
         } else {
             for (uint32_t t = 0U; t < cnt; ++t) {
-                memcpy(vd + (size_t)t * v_row_bytes,
-                       vs + (size_t)(t0 + t) * v->nb[1], v_row_bytes);
+                kvtier_nt_memcpy(vd + (size_t)t * v_row_bytes,
+                                 vs + (size_t)(t0 + t) * v->nb[1], v_row_bytes, nt);
             }
         }
         if (cnt < MF_KVTIER_PAGE_TOKENS) {
-            memset(kd + (size_t)cnt * k_row_bytes, 0,
-                   (size_t)(MF_KVTIER_PAGE_TOKENS - cnt) * k_row_bytes);
-            memset(vd + (size_t)cnt * v_row_bytes, 0,
-                   (size_t)(MF_KVTIER_PAGE_TOKENS - cnt) * v_row_bytes);
+            kvtier_nt_zero(kd + (size_t)cnt * k_row_bytes,
+                           (size_t)(MF_KVTIER_PAGE_TOKENS - cnt) * k_row_bytes, nt);
+            kvtier_nt_zero(vd + (size_t)cnt * v_row_bytes,
+                           (size_t)(MF_KVTIER_PAGE_TOKENS - cnt) * v_row_bytes, nt);
         }
     }
     const size_t used_bytes = k_page_bytes + v_page_bytes;
     if (g_paged_page_bytes > used_bytes) {
-        memset(k_dst_base + used_bytes, 0, (size_t)g_paged_page_bytes - used_bytes);
+        kvtier_nt_zero(k_dst_base + used_bytes, (size_t)g_paged_page_bytes - used_bytes, nt);
     }
+    kvtier_nt_fence(nt);
 }
 
 static void kvtier_tenant_set_page_hash(mf_kvtier_tenant_t * t, uint32_t lid,
@@ -1779,29 +1945,46 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node, uint64_t 
     const uint64_t t5_io = kvtier_now_us();
     g_paged_us_delta_io += (t5_io - t4_route);
 
-    /* 5. Populate double-buffered GPU-visible hot_slot_ids & per-slot exact f16 mask. */
+    /* 5. Populate double-buffered GPU-visible hot_slot_ids & per-slot exact f16 mask
+     *    via zero-snoop non-temporal streaming stores so Radeon GPU reads never snoop
+     *    dirty CPU L1/L2 cache lines over Infinity Fabric. */
     const uint32_t bidx = g_paged_buf_idx & 1U;
     int32_t * ids_dst = g_paged_hot_ids[bidx];
     const uint16_t * m_src = (mask != NULL && mask->data != NULL)
                                  ? (const uint16_t *)mask->data
                                  : NULL;
+    const int nt_gpu = kvtier_nt_mode();
+    int32_t tmp_ids[MF_SPARSE_MAX_SELECTED];
     for (uint32_t i = 0U; i < n_sel; ++i) {
         const uint32_t hslot = slots[i].hot_slot_id;
-        ids_dst[i] = (int32_t)hslot;
+        tmp_ids[i] = (int32_t)hslot;
         uint16_t * m_dst = g_paged_slab_mask + (size_t)hslot * MF_KVTIER_PAGE_TOKENS;
         const uint32_t t0 = chunks[i] * MF_KVTIER_PAGE_TOKENS;
         const uint32_t cnt = (t0 + MF_KVTIER_PAGE_TOKENS <= n_valid)
                                  ? MF_KVTIER_PAGE_TOKENS
                                  : (n_valid - t0);
-        if (m_src != NULL) {
-            memcpy(m_dst, m_src + t0, (size_t)cnt * sizeof(uint16_t));
+        if (cnt == MF_KVTIER_PAGE_TOKENS) {
+            if (m_src != NULL) {
+                kvtier_nt_memcpy(m_dst, m_src + t0,
+                                 (size_t)MF_KVTIER_PAGE_TOKENS * sizeof(uint16_t), nt_gpu);
+            } else {
+                kvtier_nt_zero(m_dst, (size_t)MF_KVTIER_PAGE_TOKENS * sizeof(uint16_t), nt_gpu);
+            }
         } else {
-            memset(m_dst, 0, (size_t)cnt * sizeof(uint16_t));
-        }
-        for (uint32_t t = cnt; t < MF_KVTIER_PAGE_TOKENS; ++t) {
-            m_dst[t] = 0xFC00U; /* IEEE-754 f16 -inf */
+            uint16_t tmp_m[MF_KVTIER_PAGE_TOKENS];
+            if (m_src != NULL) {
+                memcpy(tmp_m, m_src + t0, (size_t)cnt * sizeof(uint16_t));
+            } else {
+                memset(tmp_m, 0, (size_t)cnt * sizeof(uint16_t));
+            }
+            for (uint32_t t = cnt; t < MF_KVTIER_PAGE_TOKENS; ++t) {
+                tmp_m[t] = 0xFC00U; /* IEEE-754 f16 -inf */
+            }
+            kvtier_nt_memcpy(m_dst, tmp_m, (size_t)MF_KVTIER_PAGE_TOKENS * sizeof(uint16_t), nt_gpu);
         }
     }
+    kvtier_nt_memcpy(ids_dst, tmp_ids, (size_t)n_sel * sizeof(int32_t), nt_gpu);
+    kvtier_nt_fence(nt_gpu);
 
     uint64_t out_va = dst_f16_va;
     uint64_t q_va = 0ULL;
