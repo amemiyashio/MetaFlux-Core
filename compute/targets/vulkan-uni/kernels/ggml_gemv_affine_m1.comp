@@ -136,20 +136,18 @@ void main() {
     I8Vec4Buf SubS4 = I8Vec4Buf(pc.scales_addr);
     Uvec2Buf SupD4 = Uvec2Buf(pc.offsets_addr);
     Vec4ReadBuf F32Sc = Vec4ReadBuf(pc.scales_addr);
+    vec4 sup_cached = vec4(0.0);
     for (uint t = t_begin; t < t_end; ++t) {
       const float a_lane = A.data[t * 32u + lane];
+      if (eff_mode == 3u && (t == t_begin || (t & 7u) == 0u)) {
+        const uvec2 dp = SupD4.data[(t >> 3u) * n4 + c4];
+        sup_cached = vec4(unpackHalf2x16(dp.x), unpackHalf2x16(dp.y));
+      }
       for (uint h = 0u; h < 2u; ++h) {
         const uint g16 = t * 2u + h;
-        vec4 sc;
-        if (eff_mode == 3u) {
-          const uint sg = g16 >> 4u;
-          const vec4 sub = vec4(SubS4.data[g16 * n4 + c4]);
-          const uvec2 dp = SupD4.data[sg * n4 + c4];
-          const vec4 sup = vec4(unpackHalf2x16(dp.x), unpackHalf2x16(dp.y));
-          sc = sub * sup;
-        } else {
-          sc = F32Sc.data[g16 * n4 + c4];
-        }
+        const vec4 sc = (eff_mode == 3u)
+            ? (vec4(SubS4.data[g16 * n4 + c4]) * sup_cached)
+            : F32Sc.data[g16 * n4 + c4];
         const uint qb = (g16 * 3u) * n4 + c4;
         const uvec4 w0 = Q4.data[qb + 0u * n4];
         const uvec4 w1 = Q4.data[qb + 1u * n4];

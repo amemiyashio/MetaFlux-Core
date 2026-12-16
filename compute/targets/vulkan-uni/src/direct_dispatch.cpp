@@ -1569,6 +1569,118 @@ PackThreadPool& weight_pack_pool() {
   return pool;
 }
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx2")))
+void nt_copy_bytes_avx2(void* dst, const void* src, std::size_t bytes) noexcept {
+  auto* d = static_cast<char*>(dst);
+  const auto* s = static_cast<const char*>(src);
+  for (std::size_t off = 0U; off < bytes; off += 32U) {
+    const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s + off));
+    _mm256_stream_si256(reinterpret_cast<__m256i*>(d + off), v);
+  }
+}
+
+__attribute__((target("sse2")))
+void nt_sfence_x86() noexcept {
+  _mm_sfence();
+}
+#endif
+
+inline void copy_tile_nt(void* dst, const void* src, std::size_t bytes, bool use_nt) noexcept {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+  if (use_nt && bytes >= 32U && ((reinterpret_cast<std::uintptr_t>(dst) & 31U) == 0U) &&
+      ((bytes & 31U) == 0U)) {
+    nt_copy_bytes_avx2(dst, src, bytes);
+    return;
+  }
+#else
+  (void)use_nt;
+#endif
+  std::memcpy(dst, src, bytes);
+}
+
+inline void finish_tile_nt(bool use_nt) noexcept {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+  if (use_nt) {
+    nt_sfence_x86();
+  }
+#else
+  (void)use_nt;
+#endif
+}
+
+inline bool pack16_i6_words(const std::int8_t* qg, std::uint32_t& w0, std::uint32_t& w1,
+                            std::uint32_t& w2) noexcept {
+  const auto u0 = static_cast<std::uint32_t>(static_cast<int>(qg[0]) + 32);
+  const auto u1 = static_cast<std::uint32_t>(static_cast<int>(qg[1]) + 32);
+  const auto u2 = static_cast<std::uint32_t>(static_cast<int>(qg[2]) + 32);
+  const auto u3 = static_cast<std::uint32_t>(static_cast<int>(qg[3]) + 32);
+  const auto u4 = static_cast<std::uint32_t>(static_cast<int>(qg[4]) + 32);
+  const auto u5 = static_cast<std::uint32_t>(static_cast<int>(qg[5]) + 32);
+  const auto u6 = static_cast<std::uint32_t>(static_cast<int>(qg[6]) + 32);
+  const auto u7 = static_cast<std::uint32_t>(static_cast<int>(qg[7]) + 32);
+  const auto u8 = static_cast<std::uint32_t>(static_cast<int>(qg[8]) + 32);
+  const auto u9 = static_cast<std::uint32_t>(static_cast<int>(qg[9]) + 32);
+  const auto u10 = static_cast<std::uint32_t>(static_cast<int>(qg[10]) + 32);
+  const auto u11 = static_cast<std::uint32_t>(static_cast<int>(qg[11]) + 32);
+  const auto u12 = static_cast<std::uint32_t>(static_cast<int>(qg[12]) + 32);
+  const auto u13 = static_cast<std::uint32_t>(static_cast<int>(qg[13]) + 32);
+  const auto u14 = static_cast<std::uint32_t>(static_cast<int>(qg[14]) + 32);
+  const auto u15 = static_cast<std::uint32_t>(static_cast<int>(qg[15]) + 32);
+  const std::uint32_t bad =
+      (u0 | u1 | u2 | u3 | u4 | u5 | u6 | u7 | u8 | u9 | u10 | u11 | u12 | u13 | u14 | u15) &
+      ~63U;
+  if (bad != 0U) {
+    return false;
+  }
+  w0 = (u0 & 15U) | ((u2 & 15U) << 4U) | ((u4 & 15U) << 8U) | ((u6 & 15U) << 12U) |
+       ((u1 & 15U) << 16U) | ((u3 & 15U) << 20U) | ((u5 & 15U) << 24U) | ((u7 & 15U) << 28U);
+  w1 = (u8 & 15U) | ((u10 & 15U) << 4U) | ((u12 & 15U) << 8U) | ((u14 & 15U) << 12U) |
+       ((u9 & 15U) << 16U) | ((u11 & 15U) << 20U) | ((u13 & 15U) << 24U) | ((u15 & 15U) << 28U);
+  w2 = (u0 >> 4U) | ((u2 >> 4U) << 2U) | ((u4 >> 4U) << 4U) | ((u6 >> 4U) << 6U) |
+       ((u1 >> 4U) << 8U) | ((u3 >> 4U) << 10U) | ((u5 >> 4U) << 12U) | ((u7 >> 4U) << 14U) |
+       ((u8 >> 4U) << 16U) | ((u10 >> 4U) << 18U) | ((u12 >> 4U) << 20U) | ((u14 >> 4U) << 22U) |
+       ((u9 >> 4U) << 24U) | ((u11 >> 4U) << 26U) | ((u13 >> 4U) << 28U) | ((u15 >> 4U) << 30U);
+  return true;
+}
+
+inline bool pack8_u4_word(const std::int8_t* qp, std::uint32_t& word) noexcept {
+  const auto u0 = static_cast<std::uint32_t>(static_cast<int>(qp[0]));
+  const auto u1 = static_cast<std::uint32_t>(static_cast<int>(qp[1]));
+  const auto u2 = static_cast<std::uint32_t>(static_cast<int>(qp[2]));
+  const auto u3 = static_cast<std::uint32_t>(static_cast<int>(qp[3]));
+  const auto u4 = static_cast<std::uint32_t>(static_cast<int>(qp[4]));
+  const auto u5 = static_cast<std::uint32_t>(static_cast<int>(qp[5]));
+  const auto u6 = static_cast<std::uint32_t>(static_cast<int>(qp[6]));
+  const auto u7 = static_cast<std::uint32_t>(static_cast<int>(qp[7]));
+  if (((u0 | u1 | u2 | u3 | u4 | u5 | u6 | u7) & ~15U) != 0U) {
+    return false;
+  }
+  word = u0 | (u2 << 4U) | (u4 << 8U) | (u6 << 12U) | (u1 << 16U) | (u3 << 20U) | (u5 << 24U) |
+         (u7 << 28U);
+  return true;
+}
+
+// Per-worker reusable scratch eliminating mmap/munmap TLB shootdowns across 196 packed tensors.
+struct PackWorkerScratch {
+  std::vector<float> row_f32;
+  std::vector<std::uint32_t> tp_u32;
+  std::vector<std::uint16_t> ts_u16;
+  std::vector<std::int8_t> q_i8;
+  std::vector<std::int8_t> sub_s;
+  std::vector<std::int8_t> ts_i8;
+  std::vector<std::uint16_t> sup_d;
+  std::vector<float> sc_f32;
+  std::vector<float> off_f32;
+  std::vector<float> ts_f32;
+  std::vector<float> to_f32;
+};
+
+PackWorkerScratch& pack_worker_scratch() {
+  static thread_local PackWorkerScratch scratch;
+  return scratch;
+}
+
 struct PackWeightTask {
   const char* source;
   std::size_t row_stride;
@@ -1586,41 +1698,49 @@ void* pack_weight_worker(void* arg) {
   const std::uint32_t groups = k / 32U;
   const std::uint32_t words_per_col = k / (t->w4 ? 8U : 4U);
   constexpr std::uint32_t kTileC = 32U;
-  std::vector<float> rows(static_cast<std::size_t>(kTileC) * k);
-  std::vector<std::uint32_t> tile_packed(static_cast<std::size_t>(words_per_col) * kTileC);
-  std::vector<std::uint16_t> tile_scales(static_cast<std::size_t>(groups) * kTileC);
+  auto& sc = pack_worker_scratch();
+  if (sc.row_f32.size() < k) sc.row_f32.resize(k);
+  const std::size_t tp_need = static_cast<std::size_t>(words_per_col) * kTileC;
+  const std::size_t ts_need = static_cast<std::size_t>(groups) * kTileC;
+  if (sc.tp_u32.size() < tp_need) sc.tp_u32.resize(tp_need);
+  if (sc.ts_u16.size() < ts_need) sc.ts_u16.resize(ts_need);
+  float* const row = sc.row_f32.data();
+  std::uint32_t* const tile_packed = sc.tp_u32.data();
+  std::uint16_t* const tile_scales = sc.ts_u16.data();
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+  const bool use_nt = pack_w4_avx2_supported();
+#else
+  const bool use_nt = false;
+#endif
   bool ok = true;
   for (std::uint32_t cb = t->col_begin; ok && cb < t->col_end; cb += kTileC) {
     const std::uint32_t cnt = std::min(kTileC, t->col_end - cb);
-    for (std::uint32_t c = 0U; c < cnt; ++c) {
-      t->decode(t->source + static_cast<std::size_t>(cb + c) * t->row_stride,
-                rows.data() + static_cast<std::size_t>(c) * k, k);
-    }
     if (t->w4) {
       for (std::uint32_t c = 0U; ok && c < cnt; ++c) {
-        ok = pack_column_w4(rows.data() + static_cast<std::size_t>(c) * k, k, cnt, c,
-                            tile_packed.data(), tile_scales.data());
+        t->decode(t->source + static_cast<std::size_t>(cb + c) * t->row_stride, row, k);
+        ok = pack_column_w4(row, k, cnt, c, tile_packed, tile_scales);
       }
     } else {
       for (std::uint32_t c = 0U; c < cnt; ++c) {
-        pack_column_w8(rows.data() + static_cast<std::size_t>(c) * k, k, cnt, c,
-                       tile_packed.data(), tile_scales.data());
+        t->decode(t->source + static_cast<std::size_t>(cb + c) * t->row_stride, row, k);
+        pack_column_w8(row, k, cnt, c, tile_packed, tile_scales);
       }
     }
     if (!ok) {
       break;
     }
+    const std::size_t sc_bytes = static_cast<std::size_t>(cnt) * sizeof(std::uint16_t);
     for (std::uint32_t g = 0U; g < groups; ++g) {
-      std::memcpy(t->scales + static_cast<std::size_t>(g) * n + cb,
-                  tile_scales.data() + static_cast<std::size_t>(g) * cnt,
-                  cnt * sizeof(std::uint16_t));
+      copy_tile_nt(t->scales + static_cast<std::size_t>(g) * n + cb,
+                   tile_scales + static_cast<std::size_t>(g) * cnt, sc_bytes, use_nt);
     }
+    const std::size_t pk_bytes = static_cast<std::size_t>(cnt) * sizeof(std::uint32_t);
     for (std::uint32_t w = 0U; w < words_per_col; ++w) {
-      std::memcpy(t->packed + static_cast<std::size_t>(w) * n + cb,
-                  tile_packed.data() + static_cast<std::size_t>(w) * cnt,
-                  cnt * sizeof(std::uint32_t));
+      copy_tile_nt(t->packed + static_cast<std::size_t>(w) * n + cb,
+                   tile_packed + static_cast<std::size_t>(w) * cnt, pk_bytes, use_nt);
     }
   }
+  finish_tile_nt(use_nt);
   t->ok = ok;
   return nullptr;
 }
@@ -1650,50 +1770,49 @@ void* affine_pack_worker(void* arg) {
   auto* t = static_cast<AffinePackTask*>(arg);
   constexpr std::uint32_t kTileCols = 32U;
   const std::uint32_t k = t->k, n = t->n;
-  std::vector<std::int8_t> q(k);
+  auto& ws = pack_worker_scratch();
+  if (ws.q_i8.size() < k) ws.q_i8.resize(k);
+  std::int8_t* const q = ws.q_i8.data();
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+  const bool use_nt = pack_w4_avx2_supported();
+#else
+  const bool use_nt = false;
+#endif
   bool ok = true;
   if (t->kind == APACK_I6_BLOCK256) {
     const std::uint32_t groups = k / 16U;
     const std::uint32_t super_groups = k / 256U;
     const std::uint32_t words_per_col = groups * 3U;
-    std::vector<std::int8_t> sub_s(groups);
-    std::vector<std::uint16_t> sup_d(super_groups);
-    std::vector<std::uint32_t> tp(static_cast<std::size_t>(words_per_col) * kTileCols);
-    std::vector<std::int8_t> ts(static_cast<std::size_t>(groups) * kTileCols);
-    std::vector<std::uint16_t> td(static_cast<std::size_t>(super_groups) * kTileCols);
+    if (ws.sub_s.size() < groups) ws.sub_s.resize(groups);
+    if (ws.sup_d.size() < super_groups) ws.sup_d.resize(super_groups);
+    const std::size_t tp_need = static_cast<std::size_t>(words_per_col) * kTileCols;
+    const std::size_t ts_need = static_cast<std::size_t>(groups) * kTileCols;
+    const std::size_t td_need = static_cast<std::size_t>(super_groups) * kTileCols;
+    if (ws.tp_u32.size() < tp_need) ws.tp_u32.resize(tp_need);
+    if (ws.ts_i8.size() < ts_need) ws.ts_i8.resize(ts_need);
+    if (ws.ts_u16.size() < td_need) ws.ts_u16.resize(td_need);
+    std::int8_t* const sub_s = ws.sub_s.data();
+    std::uint16_t* const sup_d = ws.sup_d.data();
+    std::uint32_t* const tp = ws.tp_u32.data();
+    std::int8_t* const ts = ws.ts_i8.data();
+    std::uint16_t* const td = ws.ts_u16.data();
     auto* scales_out = static_cast<std::int8_t*>(t->scales);
     auto* super_out = static_cast<std::uint16_t*>(t->offsets_dst);
     for (std::uint32_t cb = t->col_begin; ok && cb < t->col_end; cb += kTileCols) {
       const std::uint32_t cnt = std::min(kTileCols, t->col_end - cb);
       for (std::uint32_t j = 0U; ok && j < cnt; ++j) {
-        ok = t->decode_b256(t->src + static_cast<std::size_t>(cb + j) * t->stride, q.data(),
-                            sub_s.data(), sup_d.data(), k);
+        ok = t->decode_b256(t->src + static_cast<std::size_t>(cb + j) * t->stride, q, sub_s, sup_d,
+                            k);
         if (!ok) break;
         for (std::uint32_t sg = 0U; sg < super_groups; ++sg) {
           td[static_cast<std::size_t>(sg) * cnt + j] = sup_d[sg];
         }
-        for (std::uint32_t g = 0U; ok && g < groups; ++g) {
+        for (std::uint32_t g = 0U; g < groups; ++g) {
           std::uint32_t w0 = 0U, w1 = 0U, w2 = 0U;
-          const std::int8_t* qg = q.data() + static_cast<std::size_t>(g) * 16U;
-          for (unsigned lane = 0U; lane < 16U; ++lane) {
-            const int v = static_cast<int>(qg[lane]) + 32;
-            if (v < 0 || v > 63) {
-              ok = false;
-              break;
-            }
-            const auto u = static_cast<std::uint32_t>(v);
-            const unsigned sub = lane & 7U;
-            const unsigned sh4 = ((sub & 1U) ? 16U : 0U) + ((sub >> 1U) * 4U);
-            const unsigned sh2 =
-                ((lane >= 8U) ? 16U : 0U) + ((sub & 1U) ? 8U : 0U) + ((sub >> 1U) * 2U);
-            if (lane < 8U) {
-              w0 |= (u & 15U) << sh4;
-            } else {
-              w1 |= (u & 15U) << sh4;
-            }
-            w2 |= ((u >> 4U) & 3U) << sh2;
+          if (!pack16_i6_words(q + static_cast<std::size_t>(g) * 16U, w0, w1, w2)) {
+            ok = false;
+            break;
           }
-          if (!ok) break;
           tp[static_cast<std::size_t>(g * 3U + 0U) * cnt + j] = w0;
           tp[static_cast<std::size_t>(g * 3U + 1U) * cnt + j] = w1;
           tp[static_cast<std::size_t>(g * 3U + 2U) * cnt + j] = w2;
@@ -1701,17 +1820,19 @@ void* affine_pack_worker(void* arg) {
         }
       }
       if (!ok) break;
+      const std::size_t td_bytes = static_cast<std::size_t>(cnt) * sizeof(std::uint16_t);
       for (std::uint32_t sg = 0U; sg < super_groups; ++sg) {
-        std::memcpy(super_out + static_cast<std::size_t>(sg) * n + cb,
-                    td.data() + static_cast<std::size_t>(sg) * cnt, cnt * sizeof(std::uint16_t));
+        copy_tile_nt(super_out + static_cast<std::size_t>(sg) * n + cb,
+                     td + static_cast<std::size_t>(sg) * cnt, td_bytes, use_nt);
       }
       for (std::uint32_t g = 0U; g < groups; ++g) {
-        std::memcpy(scales_out + static_cast<std::size_t>(g) * n + cb,
-                    ts.data() + static_cast<std::size_t>(g) * cnt, cnt);
+        copy_tile_nt(scales_out + static_cast<std::size_t>(g) * n + cb,
+                     ts + static_cast<std::size_t>(g) * cnt, cnt, use_nt);
       }
+      const std::size_t tp_bytes = static_cast<std::size_t>(cnt) * sizeof(std::uint32_t);
       for (std::uint32_t w = 0U; w < words_per_col; ++w) {
-        std::memcpy(t->packed + static_cast<std::size_t>(w) * n + cb,
-                    tp.data() + static_cast<std::size_t>(w) * cnt, cnt * sizeof(std::uint32_t));
+        copy_tile_nt(t->packed + static_cast<std::size_t>(w) * n + cb,
+                     tp + static_cast<std::size_t>(w) * cnt, tp_bytes, use_nt);
       }
     }
   } else {
@@ -1719,26 +1840,30 @@ void* affine_pack_worker(void* arg) {
     const std::uint32_t out_groups = (t->kind == APACK_U4) ? (k / 32U) : dec_groups;
     const std::uint32_t words_per_col =
         (t->kind == APACK_I8) ? (k / 4U) : ((t->kind == APACK_U4) ? (k / 8U) : (dec_groups * 3U));
-    std::vector<float> sc(dec_groups);
-    std::vector<float> off(dec_groups, 0.0f);
-    std::vector<std::uint32_t> tp(static_cast<std::size_t>(words_per_col) * kTileCols);
-    std::vector<float> ts(static_cast<std::size_t>(out_groups) * kTileCols);
-    std::vector<float> to(t->offsets ? static_cast<std::size_t>(out_groups) * kTileCols : 0U);
+    if (ws.sc_f32.size() < dec_groups) ws.sc_f32.resize(dec_groups);
+    if (ws.off_f32.size() < dec_groups) ws.off_f32.resize(dec_groups);
+    const std::size_t tp_need = static_cast<std::size_t>(words_per_col) * kTileCols;
+    const std::size_t ts_need = static_cast<std::size_t>(out_groups) * kTileCols;
+    if (ws.tp_u32.size() < tp_need) ws.tp_u32.resize(tp_need);
+    if (ws.ts_f32.size() < ts_need) ws.ts_f32.resize(ts_need);
+    if (t->offsets && ws.to_f32.size() < ts_need) ws.to_f32.resize(ts_need);
+    float* const sc = ws.sc_f32.data();
+    float* const off = ws.off_f32.data();
+    std::memset(off, 0, static_cast<std::size_t>(dec_groups) * sizeof(float));
+    std::uint32_t* const tp = ws.tp_u32.data();
+    float* const ts = ws.ts_f32.data();
+    float* const to = t->offsets ? ws.to_f32.data() : nullptr;
     auto* scales_out = static_cast<float*>(t->scales);
     auto* offsets_out = static_cast<float*>(t->offsets_dst);
     for (std::uint32_t cb = t->col_begin; ok && cb < t->col_end; cb += kTileCols) {
       const std::uint32_t cnt = std::min(kTileCols, t->col_end - cb);
       for (std::uint32_t j = 0U; ok && j < cnt; ++j) {
-        ok = t->decode(t->src + static_cast<std::size_t>(cb + j) * t->stride, q.data(), sc.data(),
-                       off.data(), k);
+        ok = t->decode(t->src + static_cast<std::size_t>(cb + j) * t->stride, q, sc, off, k);
         if (!ok) break;
         if (t->kind == APACK_I8) {
           for (std::uint32_t i = 0U; i < k; i += 4U) {
             std::uint32_t word = 0U;
-            for (unsigned lane = 0U; lane < 4U; ++lane) {
-              word |= static_cast<std::uint32_t>(static_cast<std::uint8_t>(q[i + lane]))
-                      << (8U * lane);
-            }
+            std::memcpy(&word, q + i, sizeof(word));
             tp[static_cast<std::size_t>(i / 4U) * cnt + j] = word;
           }
           for (std::uint32_t g = 0U; g < out_groups; ++g) {
@@ -1748,15 +1873,10 @@ void* affine_pack_worker(void* arg) {
         } else if (t->kind == APACK_U4) {
           for (std::uint32_t i = 0U; i < k; i += 8U) {
             std::uint32_t word = 0U;
-            for (unsigned lane = 0U; lane < 8U; ++lane) {
-              if (q[i + lane] < 0 || q[i + lane] > 15) {
-                ok = false;
-                break;
-              }
-              const unsigned sh = ((lane & 1U) ? 16U : 0U) + ((lane >> 1U) * 4U);
-              word |= static_cast<std::uint32_t>(static_cast<std::uint8_t>(q[i + lane])) << sh;
+            if (!pack8_u4_word(q + i, word)) {
+              ok = false;
+              break;
             }
-            if (!ok) break;
             tp[static_cast<std::size_t>(i / 8U) * cnt + j] = word;
           }
           for (std::uint32_t g = 0U; ok && g < out_groups; ++g) {
@@ -1769,27 +1889,12 @@ void* affine_pack_worker(void* arg) {
             if (t->offsets) to[static_cast<std::size_t>(g) * cnt + j] = off[g * 2U];
           }
         } else {
-          for (std::uint32_t g = 0U; ok && g < dec_groups; ++g) {
+          for (std::uint32_t g = 0U; g < dec_groups; ++g) {
             std::uint32_t w0 = 0U, w1 = 0U, w2 = 0U;
-            for (unsigned lane = 0U; lane < 16U; ++lane) {
-              const int v = static_cast<int>(q[g * 16U + lane]) + 32;
-              if (v < 0 || v > 63) {
-                ok = false;
-                break;
-              }
-              const auto u = static_cast<std::uint32_t>(v);
-              const unsigned sub = lane & 7U;
-              const unsigned sh4 = ((sub & 1U) ? 16U : 0U) + ((sub >> 1U) * 4U);
-              const unsigned sh2 =
-                  ((lane >= 8U) ? 16U : 0U) + ((sub & 1U) ? 8U : 0U) + ((sub >> 1U) * 2U);
-              if (lane < 8U) {
-                w0 |= (u & 15U) << sh4;
-              } else {
-                w1 |= (u & 15U) << sh4;
-              }
-              w2 |= ((u >> 4U) & 3U) << sh2;
+            if (!pack16_i6_words(q + static_cast<std::size_t>(g) * 16U, w0, w1, w2)) {
+              ok = false;
+              break;
             }
-            if (!ok) break;
             tp[static_cast<std::size_t>(g * 3U + 0U) * cnt + j] = w0;
             tp[static_cast<std::size_t>(g * 3U + 1U) * cnt + j] = w1;
             tp[static_cast<std::size_t>(g * 3U + 2U) * cnt + j] = w2;
@@ -1798,20 +1903,23 @@ void* affine_pack_worker(void* arg) {
         }
       }
       if (!ok) break;
+      const std::size_t flt_bytes = static_cast<std::size_t>(cnt) * sizeof(float);
       for (std::uint32_t g = 0U; g < out_groups; ++g) {
-        std::memcpy(scales_out + static_cast<std::size_t>(g) * n + cb,
-                    ts.data() + static_cast<std::size_t>(g) * cnt, cnt * sizeof(float));
+        copy_tile_nt(scales_out + static_cast<std::size_t>(g) * n + cb,
+                     ts + static_cast<std::size_t>(g) * cnt, flt_bytes, use_nt);
         if (t->offsets) {
-          std::memcpy(offsets_out + static_cast<std::size_t>(g) * n + cb,
-                      to.data() + static_cast<std::size_t>(g) * cnt, cnt * sizeof(float));
+          copy_tile_nt(offsets_out + static_cast<std::size_t>(g) * n + cb,
+                       to + static_cast<std::size_t>(g) * cnt, flt_bytes, use_nt);
         }
       }
+      const std::size_t tp_bytes = static_cast<std::size_t>(cnt) * sizeof(std::uint32_t);
       for (std::uint32_t w = 0U; w < words_per_col; ++w) {
-        std::memcpy(t->packed + static_cast<std::size_t>(w) * n + cb,
-                    tp.data() + static_cast<std::size_t>(w) * cnt, cnt * sizeof(std::uint32_t));
+        copy_tile_nt(t->packed + static_cast<std::size_t>(w) * n + cb,
+                     tp + static_cast<std::size_t>(w) * cnt, tp_bytes, use_nt);
       }
     }
   }
+  finish_tile_nt(use_nt);
   t->ok = ok;
   return nullptr;
 }

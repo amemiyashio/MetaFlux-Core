@@ -340,15 +340,15 @@ void main() {
         coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b0, b1;
         coopMatLoad(b0, smemB, (sg_col + 0u) * SB_STRIDE + kv, SB_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
         coopMatLoad(b1, smemB, (sg_col + 16u) * SB_STRIDE + kv, SB_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
-        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
-        coopMatLoad(a, smemA, (sg_row + 0u) * SA_STRIDE + kv, SA_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-        acc00 = coopMatMulAdd(a, b0, acc00); acc01 = coopMatMulAdd(a, b1, acc01);
-        coopMatLoad(a, smemA, (sg_row + 16u) * SA_STRIDE + kv, SA_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-        acc10 = coopMatMulAdd(a, b0, acc10); acc11 = coopMatMulAdd(a, b1, acc11);
-        coopMatLoad(a, smemA, (sg_row + 32u) * SA_STRIDE + kv, SA_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-        acc02 = coopMatMulAdd(a, b0, acc02); acc03 = coopMatMulAdd(a, b1, acc03);
-        coopMatLoad(a, smemA, (sg_row + 48u) * SA_STRIDE + kv, SA_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-        acc12 = coopMatMulAdd(a, b0, acc12); acc13 = coopMatMulAdd(a, b1, acc13);
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a0, a1;
+        coopMatLoad(a0, smemA, (sg_row + 0u) * SA_STRIDE + kv, SA_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(a1, smemA, (sg_row + 16u) * SA_STRIDE + kv, SA_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+        acc00 = coopMatMulAdd(a0, b0, acc00); acc01 = coopMatMulAdd(a0, b1, acc01);
+        coopMatLoad(a0, smemA, (sg_row + 32u) * SA_STRIDE + kv, SA_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+        acc10 = coopMatMulAdd(a1, b0, acc10); acc11 = coopMatMulAdd(a1, b1, acc11);
+        coopMatLoad(a1, smemA, (sg_row + 48u) * SA_STRIDE + kv, SA_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+        acc02 = coopMatMulAdd(a0, b0, acc02); acc03 = coopMatMulAdd(a0, b1, acc03);
+        acc12 = coopMatMulAdd(a1, b0, acc12); acc13 = coopMatMulAdd(a1, b1, acc13);
       }
     } else {
       [[dont_unroll]] for (uint ks = 0u; ks < 2u; ++ks) {
