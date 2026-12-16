@@ -36,6 +36,9 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F16
 layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer F16WriteBuf {
   float16_t data[];
 };
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer Uvec2WriteBuf {
+  uvec2 data[];
+};
 
 layout(push_constant, std430) uniform Push {
   uint64_t c_f16_addr;
@@ -77,14 +80,10 @@ void store_edge_f16(coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAcc
     const uint c4 = (idx & 3u) << 2u;
     const uint gr = gr_base + r;
     if (gr < pc.M) {
-      const uvec2 v = smemB[base + idx];
-      const vec2 p0 = unpackHalf2x16(v.x);
-      const vec2 p1 = unpackHalf2x16(v.y);
       const uint gc = gc_base + c4;
-      if (gc + 0u < pc.N) C1.data[gr * pc.N + gc + 0u] = float16_t(p0.x);
-      if (gc + 1u < pc.N) C1.data[gr * pc.N + gc + 1u] = float16_t(p0.y);
-      if (gc + 2u < pc.N) C1.data[gr * pc.N + gc + 2u] = float16_t(p1.x);
-      if (gc + 3u < pc.N) C1.data[gr * pc.N + gc + 3u] = float16_t(p1.y);
+      if (gc + 3u < pc.N) {
+        Uvec2WriteBuf(pc.c_f16_addr).data[(gr * pc.N + gc) >> 2u] = smemB[base + idx];
+      }
     }
   }
   subgroupBarrier();

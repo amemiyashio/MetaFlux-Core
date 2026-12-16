@@ -50,6 +50,9 @@ layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer F16
 layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32WriteBuf {
   float data[];
 };
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer Vec2WriteBuf {
+  vec2 data[];
+};
 
 layout(push_constant, std430) uniform Push {
   uint64_t out_addr;
@@ -150,8 +153,13 @@ void store_tile(coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator
       const uvec2 v = smemB[base + idx];
       const uint gc = gc_base + c2;
       const uint row_off = (split_k > 1u) ? ((gr * split_k + part) * pc.N) : (gr * pc.N);
-      if (gc + 0u < pc.N) C.data[row_off + gc + 0u] = uintBitsToFloat(v.x);
-      if (gc + 1u < pc.N) C.data[row_off + gc + 1u] = uintBitsToFloat(v.y);
+      if (gc + 1u < pc.N && (pc.N & 1u) == 0u) {
+        Vec2WriteBuf(pc.out_addr).data[(row_off + gc) >> 1u] =
+            vec2(uintBitsToFloat(v.x), uintBitsToFloat(v.y));
+      } else {
+        if (gc + 0u < pc.N) C.data[row_off + gc + 0u] = uintBitsToFloat(v.x);
+        if (gc + 1u < pc.N) C.data[row_off + gc + 1u] = uintBitsToFloat(v.y);
+      }
     }
   }
   subgroupBarrier();
@@ -648,28 +656,25 @@ void main() {
       coopMatStore(acc31, C.data, gr3 * out_stride + p_off + gc1, out_stride, gl_CooperativeMatrixLayoutRowMajor);
     }
   } else {
+    // Single-pass parallel edge store: 8*128=1024 <= 128*9=1152 uvec2 entries in smemB!
     barrier();
-    [[dont_unroll]] for (uint pass = 0u; pass < 2u; ++pass) {
-      if ((sg_id >> 2u) == pass && gr0 < pc.M) {
-        const uint slot = sg_id & 3u;
-        store_tile(acc00, C, slot, lane, gr0, gc0, pc.split_k, part);
-        if (sg_cols16 == 2u) store_tile(acc01, C, slot, lane, gr0, gc1, pc.split_k, part);
-        if (sg_rows16 >= 2u && gr1 < pc.M) {
-          store_tile(acc10, C, slot, lane, gr1, gc0, pc.split_k, part);
-          if (sg_cols16 == 2u) store_tile(acc11, C, slot, lane, gr1, gc1, pc.split_k, part);
+    if (gr0 < pc.M) {
+      store_tile(acc00, C, sg_id, lane, gr0, gc0, pc.split_k, part);
+      if (sg_cols16 == 2u) store_tile(acc01, C, sg_id, lane, gr0, gc1, pc.split_k, part);
+      if (sg_rows16 >= 2u && gr1 < pc.M) {
+        store_tile(acc10, C, sg_id, lane, gr1, gc0, pc.split_k, part);
+        if (sg_cols16 == 2u) store_tile(acc11, C, sg_id, lane, gr1, gc1, pc.split_k, part);
+      }
+      if (sg_rows16 == 4u) {
+        if (gr2 < pc.M) {
+          store_tile(acc20, C, sg_id, lane, gr2, gc0, pc.split_k, part);
+          store_tile(acc21, C, sg_id, lane, gr2, gc1, pc.split_k, part);
         }
-        if (sg_rows16 == 4u) {
-          if (gr2 < pc.M) {
-            store_tile(acc20, C, slot, lane, gr2, gc0, pc.split_k, part);
-            store_tile(acc21, C, slot, lane, gr2, gc1, pc.split_k, part);
-          }
-          if (gr3 < pc.M) {
-            store_tile(acc30, C, slot, lane, gr3, gc0, pc.split_k, part);
-            store_tile(acc31, C, slot, lane, gr3, gc1, pc.split_k, part);
-          }
+        if (gr3 < pc.M) {
+          store_tile(acc30, C, sg_id, lane, gr3, gc0, pc.split_k, part);
+          store_tile(acc31, C, sg_id, lane, gr3, gc1, pc.split_k, part);
         }
       }
-      barrier();
     }
   }
 }

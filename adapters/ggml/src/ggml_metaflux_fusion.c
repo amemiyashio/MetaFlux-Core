@@ -366,8 +366,14 @@ bool metaflux_can_fuse_add_norm_mul(const struct ggml_cgraph * cgraph, int index
 
 #ifdef METAFLUX_GGML_BACKEND_VULKAN
 static bool metaflux_affine_f16_coop_ok(const struct ggml_tensor * weight, int64_t m) {
-    if (!weight || m < 16 || (weight->ne[1] % 128) != 0) return false;
-    if (weight->type != GGML_TYPE_Q4_K && weight->type != GGML_TYPE_Q6_K) return false;
+    if (!weight || (weight->ne[1] % 128) != 0) return false;
+    if (weight->type == GGML_TYPE_Q4_K) {
+        if (m < 8) return false;
+    } else if (weight->type == GGML_TYPE_Q6_K) {
+        if (m < ((weight->ne[1] < 4096) ? 8 : 16)) return false;
+    } else {
+        return false;
+    }
     static int enabled_cached = -1;
     if (enabled_cached < 0) {
         const char * e_wmma = getenv("MF_METAFLUX_AFFINE_WMMA");

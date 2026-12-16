@@ -39,8 +39,14 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32
 layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32WriteBuf {
   float data[];
 };
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer Vec2WriteBuf {
+  vec2 data[];
+};
 layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer F16WriteBuf {
   float16_t data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F16Vec2WriteBuf {
+  f16vec2 data[];
 };
 
 layout(push_constant, std430) uniform Push {
@@ -80,7 +86,7 @@ void unpack_w4_scaled_u2(uint w, float16_t sc, out uvec2 lo2, out uvec2 hi2) {
 }
 
 void store_tile_f16(coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> mat,
-                    F16WriteBuf C, uint slot, uint lane, uint gr_base, uint gc_base, uint N_cur) {
+                    uint64_t c_addr, F16WriteBuf C, uint slot, uint lane, uint gr_base, uint gc_base, uint N_cur) {
   const uint base = slot * 128u;
   coopMatStore(mat, smemB, base, 8u, gl_CooperativeMatrixLayoutRowMajor);
   subgroupBarrier();
@@ -92,15 +98,20 @@ void store_tile_f16(coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumul
       const uvec2 v = smemB[base + idx];
       const uint gc = gc_base + c2;
       const uint row_off = gr * N_cur;
-      if (gc + 0u < N_cur) C.data[row_off + gc + 0u] = float16_t(uintBitsToFloat(v.x));
-      if (gc + 1u < N_cur) C.data[row_off + gc + 1u] = float16_t(uintBitsToFloat(v.y));
+      if (gc + 1u < N_cur && (N_cur & 1u) == 0u) {
+        F16Vec2WriteBuf(c_addr).data[(row_off + gc) >> 1u] =
+            f16vec2(float16_t(uintBitsToFloat(v.x)), float16_t(uintBitsToFloat(v.y)));
+      } else {
+        if (gc + 0u < N_cur) C.data[row_off + gc + 0u] = float16_t(uintBitsToFloat(v.x));
+        if (gc + 1u < N_cur) C.data[row_off + gc + 1u] = float16_t(uintBitsToFloat(v.y));
+      }
     }
   }
   subgroupBarrier();
 }
 
 void store_tile(coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> mat,
-                F32WriteBuf C, uint slot, uint lane, uint gr_base, uint gc_base, uint N_cur) {
+                uint64_t c_addr, F32WriteBuf C, uint slot, uint lane, uint gr_base, uint gc_base, uint N_cur) {
   const uint base = slot * 128u;
   coopMatStore(mat, smemB, base, 8u, gl_CooperativeMatrixLayoutRowMajor);
   subgroupBarrier();
@@ -112,8 +123,13 @@ void store_tile(coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator
       const uvec2 v = smemB[base + idx];
       const uint gc = gc_base + c2;
       const uint row_off = gr * N_cur;
-      if (gc + 0u < N_cur) C.data[row_off + gc + 0u] = uintBitsToFloat(v.x);
-      if (gc + 1u < N_cur) C.data[row_off + gc + 1u] = uintBitsToFloat(v.y);
+      if (gc + 1u < N_cur && (N_cur & 1u) == 0u) {
+        Vec2WriteBuf(c_addr).data[(row_off + gc) >> 1u] =
+            vec2(uintBitsToFloat(v.x), uintBitsToFloat(v.y));
+      } else {
+        if (gc + 0u < N_cur) C.data[row_off + gc + 0u] = uintBitsToFloat(v.x);
+        if (gc + 1u < N_cur) C.data[row_off + gc + 1u] = uintBitsToFloat(v.y);
+      }
     }
   }
   subgroupBarrier();
@@ -446,33 +462,26 @@ void main() {
         }
       }
     } else {
+      // Single-pass parallel edge store: at most 8*128=1024 <= 128*9=1152 uvec2 entries in smemB!
       if (!has_bias) barrier();
-      const uint pass_shift = (SPEC_TILE_M == 128u) ? 2u : 1u;
-      const uint slot_mask = (SPEC_TILE_M == 128u) ? 3u : 1u;
-      [[dont_unroll]] for (uint pass = 0u; pass < 2u; ++pass) {
-        if ((sg_id >> pass_shift) == pass) {
-          const uint slot = sg_id & slot_mask;
-          store_tile_f16(acc00, Cf16, slot, lane, gr0, gc0 + 0u, N_cur);
-          store_tile_f16(acc01, Cf16, slot, lane, gr0, gc0 + 16u, N_cur);
-          if (sg_rows16 >= 2u) {
-            store_tile_f16(acc10, Cf16, slot, lane, gr1, gc0 + 0u, N_cur);
-            store_tile_f16(acc11, Cf16, slot, lane, gr1, gc0 + 16u, N_cur);
-          }
-          if (sg_rows16 == 4u) {
-            store_tile_f16(acc02, Cf16, slot, lane, gr2, gc0 + 0u, N_cur);
-            store_tile_f16(acc03, Cf16, slot, lane, gr2, gc0 + 16u, N_cur);
-            store_tile_f16(acc12, Cf16, slot, lane, gr3, gc0 + 0u, N_cur);
-            store_tile_f16(acc13, Cf16, slot, lane, gr3, gc0 + 16u, N_cur);
-          } else if (sg_cols16 >= 4u) {
-            store_tile_f16(acc02, Cf16, slot, lane, gr0, gc0 + 32u, N_cur);
-            store_tile_f16(acc03, Cf16, slot, lane, gr0, gc0 + 48u, N_cur);
-            if (sg_rows16 == 2u) {
-              store_tile_f16(acc12, Cf16, slot, lane, gr1, gc0 + 32u, N_cur);
-              store_tile_f16(acc13, Cf16, slot, lane, gr1, gc0 + 48u, N_cur);
-            }
-          }
+      store_tile_f16(acc00, c_addr, Cf16, sg_id, lane, gr0, gc0 + 0u, N_cur);
+      store_tile_f16(acc01, c_addr, Cf16, sg_id, lane, gr0, gc0 + 16u, N_cur);
+      if (sg_rows16 >= 2u) {
+        store_tile_f16(acc10, c_addr, Cf16, sg_id, lane, gr1, gc0 + 0u, N_cur);
+        store_tile_f16(acc11, c_addr, Cf16, sg_id, lane, gr1, gc0 + 16u, N_cur);
+      }
+      if (sg_rows16 == 4u) {
+        store_tile_f16(acc02, c_addr, Cf16, sg_id, lane, gr2, gc0 + 0u, N_cur);
+        store_tile_f16(acc03, c_addr, Cf16, sg_id, lane, gr2, gc0 + 16u, N_cur);
+        store_tile_f16(acc12, c_addr, Cf16, sg_id, lane, gr3, gc0 + 0u, N_cur);
+        store_tile_f16(acc13, c_addr, Cf16, sg_id, lane, gr3, gc0 + 16u, N_cur);
+      } else if (sg_cols16 >= 4u) {
+        store_tile_f16(acc02, c_addr, Cf16, sg_id, lane, gr0, gc0 + 32u, N_cur);
+        store_tile_f16(acc03, c_addr, Cf16, sg_id, lane, gr0, gc0 + 48u, N_cur);
+        if (sg_rows16 == 2u) {
+          store_tile_f16(acc12, c_addr, Cf16, sg_id, lane, gr1, gc0 + 32u, N_cur);
+          store_tile_f16(acc13, c_addr, Cf16, sg_id, lane, gr1, gc0 + 48u, N_cur);
         }
-        barrier();
       }
     }
   } else if (fast_direct) {
@@ -496,33 +505,26 @@ void main() {
       }
     }
   } else {
+    // Single-pass parallel edge store: at most 8*128=1024 <= 128*9=1152 uvec2 entries in smemB!
     if (!has_bias) barrier();
-    const uint pass_shift = (SPEC_TILE_M == 128u) ? 2u : 1u;
-    const uint slot_mask = (SPEC_TILE_M == 128u) ? 3u : 1u;
-    [[dont_unroll]] for (uint pass = 0u; pass < 2u; ++pass) {
-      if ((sg_id >> pass_shift) == pass) {
-        const uint slot = sg_id & slot_mask;
-        store_tile(acc00, C, slot, lane, gr0, gc0 + 0u, N_cur);
-        store_tile(acc01, C, slot, lane, gr0, gc0 + 16u, N_cur);
-        if (sg_rows16 >= 2u) {
-          store_tile(acc10, C, slot, lane, gr1, gc0 + 0u, N_cur);
-          store_tile(acc11, C, slot, lane, gr1, gc0 + 16u, N_cur);
-        }
-        if (sg_rows16 == 4u) {
-          store_tile(acc02, C, slot, lane, gr2, gc0 + 0u, N_cur);
-          store_tile(acc03, C, slot, lane, gr2, gc0 + 16u, N_cur);
-          store_tile(acc12, C, slot, lane, gr3, gc0 + 0u, N_cur);
-          store_tile(acc13, C, slot, lane, gr3, gc0 + 16u, N_cur);
-        } else if (sg_cols16 >= 4u) {
-          store_tile(acc02, C, slot, lane, gr0, gc0 + 32u, N_cur);
-          store_tile(acc03, C, slot, lane, gr0, gc0 + 48u, N_cur);
-          if (sg_rows16 == 2u) {
-            store_tile(acc12, C, slot, lane, gr1, gc0 + 32u, N_cur);
-            store_tile(acc13, C, slot, lane, gr1, gc0 + 48u, N_cur);
-          }
-        }
+    store_tile(acc00, c_addr, C, sg_id, lane, gr0, gc0 + 0u, N_cur);
+    store_tile(acc01, c_addr, C, sg_id, lane, gr0, gc0 + 16u, N_cur);
+    if (sg_rows16 >= 2u) {
+      store_tile(acc10, c_addr, C, sg_id, lane, gr1, gc0 + 0u, N_cur);
+      store_tile(acc11, c_addr, C, sg_id, lane, gr1, gc0 + 16u, N_cur);
+    }
+    if (sg_rows16 == 4u) {
+      store_tile(acc02, c_addr, C, sg_id, lane, gr2, gc0 + 0u, N_cur);
+      store_tile(acc03, c_addr, C, sg_id, lane, gr2, gc0 + 16u, N_cur);
+      store_tile(acc12, c_addr, C, sg_id, lane, gr3, gc0 + 0u, N_cur);
+      store_tile(acc13, c_addr, C, sg_id, lane, gr3, gc0 + 16u, N_cur);
+    } else if (sg_cols16 >= 4u) {
+      store_tile(acc02, c_addr, C, sg_id, lane, gr0, gc0 + 32u, N_cur);
+      store_tile(acc03, c_addr, C, sg_id, lane, gr0, gc0 + 48u, N_cur);
+      if (sg_rows16 == 2u) {
+        store_tile(acc12, c_addr, C, sg_id, lane, gr1, gc0 + 32u, N_cur);
+        store_tile(acc13, c_addr, C, sg_id, lane, gr1, gc0 + 48u, N_cur);
       }
-      barrier();
     }
   }
 }

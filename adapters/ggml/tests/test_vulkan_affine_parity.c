@@ -215,13 +215,13 @@ int main(int argc, char **argv) {
         ok = ok && dyn_ok;
     }
 
-    /* Verify fused RMSNorm+mul -> FP16 single-WMMA affine CoopMat parity (Q4_K & Q6_K, M=16/64/256). */
+    /* Verify fused RMSNorm+mul -> FP16 single-WMMA affine CoopMat parity (Q4_K & Q6_K, M=8/16/64/256). */
     for (int t = 0; t < 2; ++t) {
         const enum ggml_type qtype = t ? GGML_TYPE_Q6_K : GGML_TYPE_Q4_K;
-        const int f16_rows[3] = {16, 64, 256};
-        const int f16_cols[3] = {256, 256, 2304};
-        const int f16_ks[3]   = {512, 512, 256};
-        for (int ri = 0; ri < 3; ++ri) {
+        const int f16_rows[4] = {8, 16, 64, 256};
+        const int f16_cols[4] = {256, 256, 256, 2304};
+        const int f16_ks[4]   = {512, 512, 512, 256};
+        for (int ri = 0; ri < 4; ++ri) {
             const int m = f16_rows[ri], n = f16_cols[ri], k = f16_ks[ri];
             struct ggml_init_params p = {
                 .mem_size = ggml_tensor_overhead() * 16 + ggml_graph_overhead() * 2,
@@ -308,12 +308,12 @@ int main(int argc, char **argv) {
     }
 
     /* Verify fused affine Q4_K Gate+Up+SwiGLU -> direct FP16 -> Q6_K ffn_down parity across all
-     * CoopMat tile sizes (BM={16,32,64,128}, including non-multiple edge tile M=200). */
+     * CoopMat tile sizes (BM={16,32,64,128}, including non-multiple edge tiles M=8 and M=200). */
     {
-        const int ffn_rows[4] = {16, 32, 64, 200};
-        const int ffn_ns[4]   = {256, 256, 256, 2304};
+        const int ffn_rows[5] = {8, 16, 32, 64, 200};
+        const int ffn_ns[5]   = {256, 256, 256, 256, 2304};
         const int k = 256;
-        for (int ri = 0; ri < 4; ++ri) {
+        for (int ri = 0; ri < 5; ++ri) {
             const int m = ffn_rows[ri];
             const int n = ffn_ns[ri];
             struct ggml_init_params p = {

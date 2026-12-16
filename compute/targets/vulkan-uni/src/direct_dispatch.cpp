@@ -3768,7 +3768,7 @@ bool dispatch_attention_batch(const mf_compute_attention_batch_request* breq,
   // Pass 0: Multi-stream cached mask ranges (16-slot cache -> Layer 0 only, single batched dispatch!).
   std::array<std::uint64_t, GpuSparseState::kMaxBatchStreams> ranges_va{};
   if ((req->mask_pass & 1U) != 0U && req->mask != 0U && (g_tls_capturing || req->n_kv >= 128U)) {
-    const std::size_t needed = static_cast<std::size_t>(req->n_q) * 2U * sizeof(std::uint32_t);
+    const std::size_t needed = static_cast<std::size_t>(req->n_q) * 4U * sizeof(std::uint32_t);
     if (!ensure_attn_mask_ranges_buf(needed)) {
       return false;
     }
@@ -4382,7 +4382,7 @@ bool dispatch_ffn_affine_swiglu(const mf_compute_ffn_affine_swiglu_request* req,
     return false;
   }
   const std::uint32_t m = req->m, n = wg->n, k = wg->k;
-  if (m < 16U || m > 2048U || !k || (k % 256U) != 0U || !n || (n % 128U) != 0U || n > 262144U ||
+  if (m < 8U || m > 2048U || !k || (k % 256U) != 0U || !n || (n % 128U) != 0U || n > 262144U ||
       m > (UINT32_MAX - 1023U) / k || !wg->packed_va || !wg->scales_va || !wu->packed_va ||
       !wu->scales_va) {
     return false;
@@ -4627,12 +4627,22 @@ bool dispatch_matmul_residual_norm(const mf_compute_matmul_residual_norm_request
       use_coop ? select_w4_coopmat_plan(m, n, k) : SelectedCoopPlan{};
   const std::uint32_t tile_m = coop_plan.tile_m;
   const std::uint32_t tile_n = coop_plan.tile_n;
-  const std::uint32_t split_k = use_coop ? coop_plan.split_k : choose_split_k_gemv(n, k);
+  std::uint32_t split_k = use_coop ? coop_plan.split_k : choose_split_k_gemv(n, k);
+  // On W4 CoopMat res_rmsnorm where output tiles already fill >= 2x 12 CUs (e.g. O_proj N=3584,
+  // 28 WGs at BN=128) and K <= 4096, collapse split_k to 1 and fuse "+ residual_in" directly
+  // into the GEMM epilogue -> standalone RMSNorm (eliminating 2x split_k*M*N*4B partial traffic!).
+  if (use_coop && split_k > 1U && k <= 4096U && m <= 32U && (n / tile_n) >= 24U) {
+    split_k = 1U;
+  }
 
-  // Prefill fast path (m > 128, split_k == 1): fuse "+ residual_in" directly into W4A16 CoopMat
-  // epilogue -> write residual_out directly (eliminating 2x M*N*4B intermediate DDR5 traffic =
-  // 58.8 MiB/layer at M=2048!), then run standalone RMSNorm(+gamma+F16) over residual_out.
-  const bool prefill_res_epilogue = (m > 128U);
+  // Direct residual epilogue path: fuse "+ residual_in" directly into W4A16 CoopMat epilogue
+  // -> write residual_out directly (eliminating 2x M*N*4B intermediate partial traffic), then run
+  // standalone RMSNorm(+gamma+F16) over residual_out.
+  if (m > 128U && (!use_coop || split_k != 1U)) {
+    return false;
+  }
+  const bool prefill_res_epilogue =
+      (m > 128U) || (use_coop && split_k == 1U && k <= 4096U && m <= 32U && (n / tile_n) >= 24U);
   if (prefill_res_epilogue && (!use_coop || split_k != 1U)) {
     return false;
   }
@@ -4789,7 +4799,8 @@ mf_backend_status_v1 dispatch_affine_gemm(mf_compute_context* ctx,
   const bool bi_affine = (state().hw_desc.batch_invariant != 0U) && affine_coop_cached != 0;
   // I6B (Q6_K, 6.56 bpw): 128-col 1x-qh deferred-ALU CoopMat16 saturates all 12 CUs via split-K on
   // small-N V_proj at M>=8 (-np 8/-np 16) and beats scalar ROWS16 on huge-N lm_head at M>=16.
-  const std::uint32_t coop_min_m = is_i6b ? ((n < 4096U) ? 8U : 16U) : 9U;
+  // U4 (Q4_K, 4.5 bpw): CoopMat16 + Fused FFN SwiGLU beats scalar gemv_affine_rows at M>=8 (-np 8).
+  const std::uint32_t coop_min_m = is_i6b ? ((n < 4096U) ? 8U : 16U) : 8U;
   const bool use_coop = affine_coop_cached != 0 && state().coopmat_fp16 &&
                         (m >= coop_min_m || bi_affine) && (n % 128U) == 0U && (is_u4 || is_i6b);
   if (a_is_f16 && !use_coop) {
