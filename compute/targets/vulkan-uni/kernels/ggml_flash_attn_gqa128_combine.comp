@@ -22,6 +22,9 @@ layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer V
 layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer Uvec2Out {
   uvec2 data[];
 };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Vec2In {
+  vec2 data[];
+};
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer FloatIn {
   float data[];
 };
@@ -67,17 +70,18 @@ void main() {
   vec4 o_final = vec4(0.0);
   float l_final = 0.0;
   const uint lane_off_b = lane << 4u;
-  if (pc.num_splits <= 4u) {
-    float ms_a[4];
-    float ls_a[4];
-    vec4 ov_a[4];
+  if (pc.num_splits <= 8u) {
+    float ms_a[8];
+    float ls_a[8];
+    vec4 ov_a[8];
     uint64_t rec_addr = scratch_addr + base_rec * (132ul * 4ul);
     for (uint s = 0u; s < pc.num_splits; ++s) {
-      ls_a[s] = FloatIn(rec_addr).data[129u];
-      ms_a[s] = FloatIn(rec_addr).data[128u];
+      const vec2 ml = Vec2In(rec_addr + 512ul).data[0];
+      ms_a[s] = ml.x;
+      ls_a[s] = ml.y;
       ov_a[s] = Vec4In(rec_addr + uint64_t(lane_off_b)).data[0];
-      if (ls_a[s] > 0.0) {
-        m_glob = max(m_glob, ms_a[s]);
+      if (ml.y > 0.0) {
+        m_glob = max(m_glob, ml.x);
       }
       rec_addr += (132ul * 4ul);
     }

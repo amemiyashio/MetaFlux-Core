@@ -313,21 +313,35 @@ void main() {
       }
     }
     barrier();
-    // Parallel Wave0+Wave1 reduction across all n_q_cap <= 64 tokens (ZERO serial tid==0 loop!).
-    if (tid < 64u) {
-      const uint base = tid * 4u;
-      const float tot = (tid < n_q_cap)
-                            ? ((s_sg_dots[base + 0u] + s_sg_dots[base + 1u]) +
-                               (s_sg_dots[base + 2u] + s_sg_dots[base + 3u]))
-                            : -3.402823466e+38;
-      const float wmax = subgroupMax(tot);
-      if (lane == 0u) {
-        s_sg_sums[sg_id] = wmax;
+    // Parallel Wave0 (n_q_cap <= 32, SINGLE barrier total!) or Wave0+Wave1 reduction.
+    if (n_q_cap <= 32u) {
+      if (tid < 32u) {
+        const uint base = tid * 4u;
+        const float tot = (tid < n_q_cap)
+                              ? ((s_sg_dots[base + 0u] + s_sg_dots[base + 1u]) +
+                                 (s_sg_dots[base + 2u] + s_sg_dots[base + 3u]))
+                              : -3.402823466e+38;
+        const float wmax = subgroupMax(tot);
+        if (tid == 0u) {
+          F32Out(scores_addr).data[p] = wmax;
+        }
       }
-    }
-    barrier();
-    if (tid == 0u) {
-      F32Out(scores_addr).data[p] = (n_q_cap > 32u) ? max(s_sg_sums[0], s_sg_sums[1]) : s_sg_sums[0];
+    } else {
+      if (tid < 64u) {
+        const uint base = tid * 4u;
+        const float tot = (tid < n_q_cap)
+                              ? ((s_sg_dots[base + 0u] + s_sg_dots[base + 1u]) +
+                                 (s_sg_dots[base + 2u] + s_sg_dots[base + 3u]))
+                              : -3.402823466e+38;
+        const float wmax = subgroupMax(tot);
+        if (lane == 0u) {
+          s_sg_sums[sg_id] = wmax;
+        }
+      }
+      barrier();
+      if (tid == 0u) {
+        F32Out(scores_addr).data[p] = max(s_sg_sums[0], s_sg_sums[1]);
+      }
     }
   } else {
     const uint group = pc.n_head / pc.n_head_kv;

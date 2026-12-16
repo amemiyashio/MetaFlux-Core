@@ -15,7 +15,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <sstream>
+#include <string_view>
 
 namespace fs = std::filesystem;
 
@@ -223,14 +225,19 @@ static bool read_http_message(int fd, std::string& out_head,
   return true;
 }
 
-static bool extract_json_string_from(const std::string& json, size_t start_pos,
-                                     const std::string& field,
-                                     std::string& out_val) {
-  std::string pat = "\"" + field + "\"";
+static bool extract_json_string_from_sv(std::string_view json, size_t start_pos,
+                                        std::string_view field,
+                                        std::string& out_val,
+                                        size_t max_chars = std::numeric_limits<size_t>::max()) {
+  std::string pat;
+  pat.reserve(field.size() + 2U);
+  pat.push_back('"');
+  pat.append(field.data(), field.size());
+  pat.push_back('"');
   size_t pos = json.find(pat, start_pos);
-  if (pos == std::string::npos) return false;
+  if (pos == std::string_view::npos) return false;
   pos = json.find(':', pos + pat.size());
-  if (pos == std::string::npos) return false;
+  if (pos == std::string_view::npos) return false;
   pos++;
   while (pos < json.size() &&
          (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\n' ||
@@ -240,7 +247,10 @@ static bool extract_json_string_from(const std::string& json, size_t start_pos,
   if (pos >= json.size() || json[pos] != '"') return false;
   pos++;
   out_val.clear();
-  while (pos < json.size() && json[pos] != '"') {
+  if (max_chars < 65536U && out_val.capacity() < max_chars) {
+    out_val.reserve(max_chars);
+  }
+  while (pos < json.size() && json[pos] != '"' && out_val.size() < max_chars) {
     if (json[pos] == '\\' && pos + 1U < json.size()) {
       char esc = json[++pos];
       if (esc == 'n') {
@@ -260,10 +270,11 @@ static bool extract_json_string_from(const std::string& json, size_t start_pos,
   return true;
 }
 
-static bool extract_json_string_field(const std::string& json,
-                                      const std::string& field,
-                                      std::string& out_val) {
-  return extract_json_string_from(json, 0U, field, out_val);
+static bool extract_json_string_field(std::string_view json,
+                                      std::string_view field,
+                                      std::string& out_val,
+                                      size_t max_chars = std::numeric_limits<size_t>::max()) {
+  return extract_json_string_from_sv(json, 0U, field, out_val, max_chars);
 }
 
 static bool extract_json_u64_field(const std::string& json,
@@ -301,16 +312,18 @@ static std::string strip_query_path(const std::string& path) {
 }
 
 /* Extract message "content" supporting BOTH plain JSON strings ("content":"...")
- * AND OpenAI SDK content-block arrays ("content":[{"type":"text","text":"..."}]). */
-static bool extract_message_content(const std::string& obj,
-                                    std::string& out_content) {
-  if (extract_json_string_field(obj, "content", out_content)) {
+ * AND OpenAI SDK content-block arrays ("content":[{"type":"text","text":"..."}])
+ * with zero full-object copies and optional bounded max_chars prefix unescaping. */
+static bool extract_message_content(std::string_view obj,
+                                    std::string& out_content,
+                                    size_t max_chars = std::numeric_limits<size_t>::max()) {
+  if (extract_json_string_field(obj, "content", out_content, max_chars)) {
     return true;
   }
   size_t pos = obj.find("\"content\"");
-  if (pos == std::string::npos) return false;
+  if (pos == std::string_view::npos) return false;
   pos = obj.find(':', pos + 9U);
-  if (pos == std::string::npos) return false;
+  if (pos == std::string_view::npos) return false;
   pos++;
   while (pos < obj.size() &&
          (obj[pos] == ' ' || obj[pos] == '\t' || obj[pos] == '\n' ||
@@ -320,9 +333,12 @@ static bool extract_message_content(const std::string& obj,
   if (pos >= obj.size() || obj[pos] != '[') return false;
 
   out_content.clear();
+  if (max_chars < 65536U && out_content.capacity() < max_chars) {
+    out_content.reserve(max_chars);
+  }
   bool in_str = false;
   int brace_depth = 0;
-  size_t block_start = std::string::npos;
+  size_t block_start = std::string_view::npos;
   bool found_text = false;
   for (size_t i = pos + 1U; i < obj.size(); ++i) {
     char c = obj[i];
@@ -341,14 +357,19 @@ static bool extract_message_content(const std::string& obj,
       brace_depth++;
     } else if (c == '}') {
       brace_depth--;
-      if (brace_depth == 0 && block_start != std::string::npos) {
-        std::string blk = obj.substr(block_start, i - block_start + 1U);
+      if (brace_depth == 0 && block_start != std::string_view::npos) {
+        std::string_view blk = obj.substr(block_start, i - block_start + 1U);
         std::string txt;
-        if (extract_json_string_field(blk, "text", txt)) {
+        const size_t rem =
+            (out_content.size() < max_chars) ? (max_chars - out_content.size()) : 0U;
+        if (rem > 0U && extract_json_string_field(blk, "text", txt, rem)) {
           out_content.append(txt);
           found_text = true;
+          if (out_content.size() >= max_chars) {
+            break;
+          }
         }
-        block_start = std::string::npos;
+        block_start = std::string_view::npos;
       }
     } else if (c == ']' && brace_depth == 0) {
       break;
@@ -358,19 +379,19 @@ static bool extract_message_content(const std::string& obj,
 }
 
 /* Scan top-level objects inside the "messages":[...] array to find the first
- * message matching `target_role`, independent of JSON key order ("role" before
- * or after "content") and supporting both string and array content blocks. */
-static bool extract_chat_message_by_role(const std::string& json,
-                                         const char* target_role,
-                                         std::string& out_content) {
+ * message matching `target_role` using zero-copy string_view slices. */
+static bool extract_chat_message_by_role(std::string_view json,
+                                         std::string_view target_role,
+                                         std::string& out_content,
+                                         size_t max_chars = std::numeric_limits<size_t>::max()) {
   size_t mpos = json.find("\"messages\"");
-  if (mpos == std::string::npos) return false;
+  if (mpos == std::string_view::npos) return false;
   size_t arr = json.find('[', mpos + 10U);
-  if (arr == std::string::npos) return false;
+  if (arr == std::string_view::npos) return false;
 
   bool in_str = false;
   int brace_depth = 0;
-  size_t obj_start = std::string::npos;
+  size_t obj_start = std::string_view::npos;
   for (size_t i = arr + 1U; i < json.size(); ++i) {
     char c = json[i];
     if (in_str) {
@@ -388,15 +409,15 @@ static bool extract_chat_message_by_role(const std::string& json,
       brace_depth++;
     } else if (c == '}') {
       brace_depth--;
-      if (brace_depth == 0 && obj_start != std::string::npos) {
-        std::string obj = json.substr(obj_start, i - obj_start + 1U);
+      if (brace_depth == 0 && obj_start != std::string_view::npos) {
+        std::string_view obj = json.substr(obj_start, i - obj_start + 1U);
         std::string role;
-        if (extract_json_string_field(obj, "role", role) &&
+        if (extract_json_string_field(obj, "role", role, 32U) &&
             role == target_role &&
-            extract_message_content(obj, out_content)) {
+            extract_message_content(obj, out_content, max_chars)) {
           return true;
         }
-        obj_start = std::string::npos;
+        obj_start = std::string_view::npos;
       }
     } else if (c == ']' && brace_depth == 0) {
       break;
@@ -477,7 +498,7 @@ static bool derive_prefix_key(const std::string& path, const std::string& body,
       return true;
     }
     std::string user_content;
-    if (extract_chat_message_by_role(body, "user", user_content) &&
+    if (extract_chat_message_by_role(body, "user", user_content, 2048U) &&
         user_content.size() >= 2048U) {
       std::string combined;
       combined.reserve(sys_content.size() + 1U + 2048U);
@@ -494,7 +515,7 @@ static bool derive_prefix_key(const std::string& path, const std::string& body,
     }
   }
   std::string prompt;
-  if (extract_json_string_field(body, "prompt", prompt) &&
+  if (extract_json_string_field(body, "prompt", prompt, 512U) &&
       prompt.size() >= 512U) {
     uint64_t h = mf_kvstore_hash64(prompt.data(), 512U);
     out_key = "auto-" + std::to_string(h);
