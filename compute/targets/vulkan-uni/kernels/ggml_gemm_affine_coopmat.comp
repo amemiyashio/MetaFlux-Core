@@ -145,7 +145,7 @@ void store_tile(coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator
   const uint base = slot * 128u;
   coopMatStore(mat, smemB, base, 8u, gl_CooperativeMatrixLayoutRowMajor);
   subgroupBarrier();
-  for (uint idx = lane; idx < 128u; idx += 32u) {
+  [[dont_unroll]] for (uint idx = lane; idx < 128u; idx += 32u) {
     const uint r = idx >> 3u;
     const uint c2 = (idx & 7u) << 1u;
     const uint gr = gr_base + r;
@@ -451,6 +451,16 @@ void main() {
             coopMatLoad(a, smemAHi, (sg_row + 48u) * SA_STRIDE + kv, SA_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
             acc30 = coopMatMulAdd(a, b0, acc30); acc31 = coopMatMulAdd(a, b1, acc31);
           }
+        } else if (SPEC_TILE_M == 16u) {
+          // BM=16 has 1 accumulator (64 VGPRs -> 32 waves/CU): overlap ks=1 LDS loads with ks=0 WMMA!
+          coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a0, a1;
+          coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b0, b1;
+          coopMatLoad(a0, smemAHi, 0u, SA_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+          coopMatLoad(b0, smemB, sg_col * SB_STRIDE + 0u, SB_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+          coopMatLoad(a1, smemAHi, 4u, SA_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+          coopMatLoad(b1, smemB, sg_col * SB_STRIDE + 4u, SB_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+          acc00 = coopMatMulAdd(a0, b0, acc00);
+          acc00 = coopMatMulAdd(a1, b1, acc00);
         } else {
           [[unroll]] for (uint ks = 0u; ks < 2u; ++ks) {
             const uint kv = ks * 4u;

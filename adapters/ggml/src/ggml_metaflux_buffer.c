@@ -266,7 +266,9 @@ void metaflux_buffer_copy_get(const struct ggml_tensor * tensor, void * data, si
         return;
     }
 #endif
-    metaflux_parallel_memcpy(data, src, size, true);
+    /* Keep <= 8 MiB D2H reads (e.g. 2.6-5.0 MiB KV layers during slot save/checkpoint)
+     * warm in CPU L3 cache for llama-server's immediate fwrite()/RAM-cache readback. */
+    metaflux_parallel_memcpy(data, src, size, size > (8U * 1024U * 1024U));
     mf_repo_measurement_transfer(started);
 }
 

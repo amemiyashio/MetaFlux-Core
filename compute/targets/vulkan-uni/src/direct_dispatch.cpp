@@ -1172,7 +1172,7 @@ SelectedCoopPlan select_ffn_swiglu_plan(std::uint32_t m, std::uint32_t n, std::u
     const char* env = std::getenv("MF_METAFLUX_SWIGLU_128X128");
     swiglu128_128_cached = (!env || std::strcmp(env, "0") != 0) ? 1 : 0;
   }
-  if (swiglu128_128_cached != 0 && m >= 192U && (n % 128U) == 0U &&
+  if (swiglu128_128_cached != 0 && m >= 192U && (n % 128U) == 0U && (k % 64U) == 0U &&
       div_ceil(m, 128U) * (n / 128U) >= s.cu_count * 3U) {
     return SelectedCoopPlan{SH_FFN_W4A16_COOPMAT128_128_SWIGLU, 128U, 128U, 1U};
   }

@@ -86,7 +86,7 @@ void store_tile(coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator
   const uint base = slot * 128u;
   coopMatStore(mat, smemB, base, 8u, gl_CooperativeMatrixLayoutRowMajor);
   subgroupBarrier();
-  for (uint idx = lane; idx < 128u; idx += 32u) {
+  [[dont_unroll]] for (uint idx = lane; idx < 128u; idx += 32u) {
     const uint r = idx >> 3u;
     const uint c2 = (idx & 7u) << 1u;
     const uint gr = gr_base + r;

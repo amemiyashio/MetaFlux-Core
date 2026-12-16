@@ -53,8 +53,9 @@ layout(push_constant, std430) uniform Push {
   uint pad;
 } pc;
 
-const uint SA_STRIDE = 9u;
-const uint SB_STRIDE = 9u;
+const bool USE_BK64 = (SPEC_TILE_M == 128u && SPEC_TILE_N == 128u);
+const uint SA_STRIDE = USE_BK64 ? 17u : 9u;
+const uint SB_STRIDE = USE_BK64 ? 17u : 9u;
 const uint SB_STAGE = SPEC_TILE_N * SB_STRIDE;
 shared uvec2 smemA[SPEC_TILE_M * SA_STRIDE];
 shared uvec2 smemB[2u * SB_STAGE];
@@ -126,11 +127,11 @@ void main() {
   // BM=16,BN=64 (128 thr): 1x4 sg (16x16, 10.1 KiB LDS -> 6 WGs/CU, 296 WGs on N=18944!);
   // BM=16,BN=128 (256 thr): 1x8 sg (16x16); BM=32,BN=128: 2x4 (16x32); BM=64,BN=128: 2x4 (32x32);
   // BM=128,BN=64 (256 thr): 4x2 sg (32x32/sg, 18 KiB LDS);
-  // BM=128,BN=128 (512 thr): 4x4 sg (32x32/sg, 27 KiB LDS -> 16 waves/CU, 1 pa/thr, 0 pa_hi!).
+  // BM=128,BN=128 (512 thr, BK=64): 4x4 sg (32x32/sg, 51 KiB LDS -> 16 waves/CU, 2x fewer barriers, uvec4 B!).
   const bool is_wg128 = (SPEC_TILE_M == 16u && SPEC_TILE_N == 64u);
-  const bool is_wg512 = (SPEC_TILE_M == 128u && SPEC_TILE_N == 128u);
+  const bool is_wg512 = USE_BK64;
   const bool has_a_hi = (SPEC_TILE_M == 128u) && !is_wg512;
-  const bool use_b2 = (SPEC_TILE_N == 64u && !is_wg128) || is_wg512;
+  const bool use_b2 = (SPEC_TILE_N == 64u && !is_wg128);
 
   const uint sg_row = is_wg512
                           ? ((sg_id >> 2u) * 32u)
@@ -148,11 +149,12 @@ void main() {
   const uint sg_cols16 = (SPEC_TILE_M == 16u) ? 1u : 2u;
 
   const bool load_up = is_wg128 ? (sg_id >= 2u) : (is_wg512 ? (sg_id >= 8u) : (sg_id >= 4u));
+  const uint b_kgrp = is_wg512 ? ((sg_id >> 2u) & 1u) : 0u;
 
   const uint k_u4 = pc.K >> 3u;
   const uint n4 = pc.N >> 2u;
   const uint n2 = pc.N >> 1u;
-  const uint groups = pc.K >> 5u;
+  const uint groups = USE_BK64 ? (pc.K >> 6u) : (pc.K >> 5u);
 
   const uint a_r = tid >> 2u;
   const uint a_c = tid & 3u;
@@ -162,16 +164,16 @@ void main() {
   const uint ga_row_hi = tile_row + a_r + 64u;
   const bool a_valid_hi = has_a_hi && (ga_row_hi < pc.M);
 
-  const uint b_tid = is_wg128 ? (tid & 63u) : (is_wg512 ? (tid & 255u) : (tid & 127u));
-  const uint b_q_local = is_wg128 ? (b_tid & 15u) : (is_wg512 ? (b_tid & 63u) : (b_tid & 31u));
-  const uint b_kword = is_wg128 ? (b_tid >> 4u) : (is_wg512 ? (b_tid >> 6u) : (b_tid >> 5u));
+  const uint b_tid = is_wg128 ? (tid & 63u) : (tid & 127u);
+  const uint b_q_local = is_wg128 ? (b_tid & 15u) : (b_tid & 31u);
+  const uint b_kword = is_wg128 ? (b_tid >> 4u) : (b_tid >> 5u);
   const uint b_col4 = (tile_col >> 2u) + b_q_local;
   const uint b_col2 = (tile_col >> 1u) + b_q_local;
   const bool b_valid = use_b2 ? (b_col2 < n2) : (b_col4 < n4);
 
   const uint sa_off = a_r * SA_STRIDE + (a_c << 1u);
   const uint sb_base = load_up ? SB_STAGE : 0u;
-  const uint sb_c0 = sb_base + (b_q_local << 2u) * SB_STRIDE + (b_kword << 1u);
+  const uint sb_c0 = sb_base + (b_q_local << 2u) * SB_STRIDE + (b_kgrp << 3u) + (b_kword << 1u);
   const uint sb_c0_b2 = sb_base + (b_q_local << 1u) * SB_STRIDE + (b_kword << 1u);
 
   coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> g00 =
@@ -192,11 +194,16 @@ void main() {
   coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> u11 =
       coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
 
-  uint64_t a_base = pc.a_addr + uint64_t(tile_row) * uint64_t(pc.K) * 2ul;
-  uint64_t s_base = (load_up ? pc.su_addr : pc.sg_addr) + uint64_t(tile_col) * 2ul;
-  uint64_t b_base = (load_up ? pc.bu_addr : pc.bg_addr) + uint64_t(tile_col) * 4ul;
   const uint64_t s_step_b = uint64_t(pc.N) * 2ul;
   const uint64_t b_step_b = uint64_t(pc.N) * 16ul;
+  uint64_t a_base = pc.a_addr + uint64_t(tile_row) * uint64_t(pc.K) * 2ul;
+  uint64_t s_base = (load_up ? pc.su_addr : pc.sg_addr) + uint64_t(tile_col) * 2ul +
+                    (USE_BK64 ? (uint64_t(b_kgrp) * s_step_b) : 0ul);
+  uint64_t b_base = (load_up ? pc.bu_addr : pc.bg_addr) + uint64_t(tile_col) * 4ul +
+                    (USE_BK64 ? (uint64_t(b_kgrp) * b_step_b) : 0ul);
+  const uint64_t a_iter_step = USE_BK64 ? 128ul : 64ul;
+  const uint64_t s_iter_step = USE_BK64 ? (s_step_b * 2ul) : s_step_b;
+  const uint64_t b_iter_step = USE_BK64 ? (b_step_b * 2ul) : b_step_b;
   const uint a_off_b = ((a_valid ? a_r : 0u) * k_u4 + a_c) << 4u;
   const uint a_off_hi_b = ((a_valid_hi ? (a_r + 64u) : 0u) * k_u4 + a_c) << 4u;
   const uint b_q_safe = b_valid ? b_q_local : 0u;
@@ -206,6 +213,7 @@ void main() {
   const uint b2_off_b = (b_kword * n2 + b_q_safe) << 3u;
 
   uvec4 pa = (groups > 0u && a_in) ? Uvec4Buf(a_base + uint64_t(a_off_b)).data[0] : uvec4(0u);
+  uvec4 pa1 = (groups > 0u && USE_BK64) ? Uvec4Buf(a_base + uint64_t(a_off_b) + 64ul).data[0] : uvec4(0u);
   uvec4 pa_hi = (groups > 0u && has_a_hi) ? Uvec4Buf(a_base + uint64_t(a_off_hi_b)).data[0] : uvec4(0u);
   f16vec4 psc = (!use_b2 && groups > 0u) ? F16Vec4ReadBuf(s_base + uint64_t(s4_off_b)).data[0] : f16vec4(0.0hf);
   uvec4 pw = (!use_b2 && groups > 0u) ? Uvec4Buf(b_base + uint64_t(b4_off_b)).data[0] : uvec4(0u);
@@ -216,6 +224,10 @@ void main() {
     if (a_in) {
       smemA[sa_off + 0u] = pa.xy;
       smemA[sa_off + 1u] = pa.zw;
+      if (USE_BK64) {
+        smemA[sa_off + 8u] = pa1.xy;
+        smemA[sa_off + 9u] = pa1.zw;
+      }
       if (has_a_hi) {
         smemA[sa_off + 64u * SA_STRIDE + 0u] = pa_hi.xy;
         smemA[sa_off + 64u * SA_STRIDE + 1u] = pa_hi.zw;
@@ -244,10 +256,11 @@ void main() {
 
     const bool has_next = (g + 1u < groups);
     if (has_next) {
-      a_base += 64ul;
-      s_base += s_step_b;
-      b_base += b_step_b;
+      a_base += a_iter_step;
+      s_base += s_iter_step;
+      b_base += b_iter_step;
       if (a_in) pa = Uvec4Buf(a_base + uint64_t(a_off_b)).data[0];
+      if (USE_BK64) pa1 = Uvec4Buf(a_base + uint64_t(a_off_b) + 64ul).data[0];
       if (has_a_hi) pa_hi = Uvec4Buf(a_base + uint64_t(a_off_hi_b)).data[0];
       if (use_b2) {
         psc2 = F16Vec2ReadBuf(s_base + uint64_t(s2_off_b)).data[0];
@@ -270,7 +283,8 @@ void main() {
         u00 = coopMatMulAdd(a0, bu, u00);
       }
     } else if (SPEC_TILE_M == 128u) {
-      [[unroll]] for (uint ks = 0u; ks < 2u; ++ks) {
+      const uint KS_END = USE_BK64 ? 4u : 2u;
+      [[unroll]] for (uint ks = 0u; ks < KS_END; ++ks) {
         const uint kv = ks * 4u;
         coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a0, a1;
         coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> bf;
