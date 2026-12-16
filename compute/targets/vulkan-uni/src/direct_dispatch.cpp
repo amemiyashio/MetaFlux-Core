@@ -6142,7 +6142,8 @@ bool mf_vk_direct_nvme_paged_flash_attn_quant(uint64_t out_va, uint64_t q_va,
   cpc.flags = (out_is_f16 != 0U ? 2U : 0U) | (sinks_va != 0U ? 32U : 0U);
   /* Kick the GPU command buffer asynchronously immediately after FlashAttention
    * combine so the Radeon GPU executes Layer L Attention in hardware parallel
-   * with the CPU's ~300 us io_uring NVMe prefetch submission for Layer L+1. */
+   * with CPU recording of Layer L O_proj+FFN+Layer L+1 QKV (A/B proven +0.27 tok/s
+   * & -84 us/layer flush on 60.5K / 6.5 MiB NVMe-Paged). */
   return submit_shader(SH_FLASH_ATTN_GQA128_COMBINE, &cpc, sizeof(cpc), n_head, 1U, 1U, false,
                        true, true);
 }

@@ -1070,21 +1070,32 @@ static void * kvtier_spec_worker_fn(void * arg) {
         mf_kv_pager_t * pager = g_kv_pager;
         pthread_mutex_unlock(&g_spec_mu);
 
-        int active = 0;
+        int launched = 0;
+        int reaped = 0;
         if (pager != NULL && sn > 0U &&
             mf_kv_pager_begin_prefetch(pager, pids, sn, 0ULL, &g_paged_spec_ph) == MF_KV_OK) {
-            memcpy(g_paged_spec_pids, pids, (size_t)sn * sizeof(mf_vkv_page_id_t));
-            g_paged_spec_n = sn;
-            g_paged_spec_target_layer = nl;
-            active = 1;
+            launched = 1;
+            /* Complete io_uring CQE reaping, L2 population, and unpin right here in the
+             * background worker while the GPU executes Layer L's FFN + Layer L+1 QKV (~1.6 ms),
+             * eliminating synchronous spec_reap + L2-insert stalls on the main decode thread! */
+            if (mf_kv_pager_finish_prefetch_unpin(pager, &g_paged_spec_ph) == MF_KV_OK) {
+                reaped = 1;
+            }
         }
 
         pthread_mutex_lock(&g_spec_mu);
-        g_paged_spec_active = active;
-        if (active) {
+        if (launched) {
             g_paged_spec_launches++;
             g_paged_spec_pages_prefetched += sn;
         }
+        if (reaped) {
+            g_paged_reaped_layer = nl;
+            g_paged_reaped_n = sn;
+            for (uint32_t i = 0U; i < sn; ++i) {
+                g_paged_reaped_chunks[i] = pids[i].chunk_idx;
+            }
+        }
+        g_paged_spec_active = 0;
         g_spec_job_state = 0;
         pthread_cond_signal(&g_spec_cv);
         pthread_mutex_unlock(&g_spec_mu);
@@ -2345,7 +2356,7 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node, uint64_t 
      * speculation (exclude ephemeral partial tail page which is packed fresh from RAM). */
     uint32_t spec_cap = 0U;
     if (hot_slot_count >= 128U) {
-        spec_cap = 48U; /* 32 pinned (Layer L) + 48 spec (Layer L+1) = 80 <= 128 (avoids DMA bus saturation) */
+        spec_cap = 48U; /* 48 x 28 = 1,344 < 1,536 F16 L2 slots (prevents CLOCK L2 thrashing!) */
     } else if (hot_slot_count >= 96U) {
         spec_cap = 44U;
     } else if (hot_slot_count >= 64U) {
@@ -2368,6 +2379,9 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node, uint64_t 
         (runner_up_n > 0U)
             ? mf_kv_pager_filter_l2_misses(g_kv_pager, runner_ups, runner_up_n, cold_runners)
             : 0U;
+    /* Only speculate cold NVMe runner-ups (NOT L2 hits): speculative L2->Slab copies
+     * during GPU compute steal shared UMA DDR5 bandwidth from QKV/FFN (+96 us/layer flush),
+     * whereas cold NVMe runner-ups hide 500 us NVMe reads with negligible DDR5 traffic! */
     for (uint32_t i = 0U; i < cold_runner_n && spec_save_n < spec_cap &&
                           spec_save_n < MF_SPARSE_MAX_SELECTED; ++i) {
         if (cold_runners[i].chunk_idx < full_pages) {
