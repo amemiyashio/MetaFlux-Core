@@ -805,6 +805,78 @@ static uint32_t kvtier_count_valid_tokens(const struct ggml_tensor * mask, uint3
     return last_valid;
 }
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx2,fma")))
+static void kvtier_accum_q8_d128_s4_avx2(const uint8_t * head_base, size_t nb1,
+                                         uint32_t t0, uint32_t t1,
+                                         const float * lut, float * dst) {
+    __m256 a0 = _mm256_loadu_ps(dst + 0U);
+    __m256 a1 = _mm256_loadu_ps(dst + 8U);
+    __m256 a2 = _mm256_loadu_ps(dst + 16U);
+    __m256 a3 = _mm256_loadu_ps(dst + 24U);
+    for (uint32_t t = t0; t < t1; ++t) {
+        const uint8_t * row = head_base + (size_t)t * nb1;
+        uint16_t d0, d1, d2, d3;
+        memcpy(&d0, row + 0U, sizeof(d0));
+        memcpy(&d1, row + 34U, sizeof(d1));
+        memcpy(&d2, row + 68U, sizeof(d2));
+        memcpy(&d3, row + 102U, sizeof(d3));
+        __m256i q0 = _mm256_srai_epi32(_mm256_slli_epi32(_mm256_loadu_si256((const __m256i *)(row + 2U)), 24), 24);
+        __m256i q1 = _mm256_srai_epi32(_mm256_slli_epi32(_mm256_loadu_si256((const __m256i *)(row + 36U)), 24), 24);
+        __m256i q2 = _mm256_srai_epi32(_mm256_slli_epi32(_mm256_loadu_si256((const __m256i *)(row + 70U)), 24), 24);
+        __m256i q3 = _mm256_srai_epi32(_mm256_slli_epi32(_mm256_loadu_si256((const __m256i *)(row + 104U)), 24), 24);
+        a0 = _mm256_fmadd_ps(_mm256_set1_ps(lut[d0]), _mm256_cvtepi32_ps(q0), a0);
+        a1 = _mm256_fmadd_ps(_mm256_set1_ps(lut[d1]), _mm256_cvtepi32_ps(q1), a1);
+        a2 = _mm256_fmadd_ps(_mm256_set1_ps(lut[d2]), _mm256_cvtepi32_ps(q2), a2);
+        a3 = _mm256_fmadd_ps(_mm256_set1_ps(lut[d3]), _mm256_cvtepi32_ps(q3), a3);
+    }
+    _mm256_storeu_ps(dst + 0U, a0);
+    _mm256_storeu_ps(dst + 8U, a1);
+    _mm256_storeu_ps(dst + 16U, a2);
+    _mm256_storeu_ps(dst + 24U, a3);
+}
+
+__attribute__((target("avx2,f16c")))
+static void kvtier_accum_f16_d128_s4_avx2(const uint8_t * head_base, size_t nb1,
+                                          uint32_t t0, uint32_t t1, float * dst) {
+    __m256 a0 = _mm256_loadu_ps(dst + 0U);
+    __m256 a1 = _mm256_loadu_ps(dst + 8U);
+    __m256 a2 = _mm256_loadu_ps(dst + 16U);
+    __m256 a3 = _mm256_loadu_ps(dst + 24U);
+    for (uint32_t t = t0; t < t1; ++t) {
+        const uint16_t * r = (const uint16_t *)(head_base + (size_t)t * nb1);
+        __m128i h0 = _mm_setr_epi16((short)r[0], (short)r[4], (short)r[8], (short)r[12],
+                                    (short)r[16], (short)r[20], (short)r[24], (short)r[28]);
+        __m128i h1 = _mm_setr_epi16((short)r[32], (short)r[36], (short)r[40], (short)r[44],
+                                    (short)r[48], (short)r[52], (short)r[56], (short)r[60]);
+        __m128i h2 = _mm_setr_epi16((short)r[64], (short)r[68], (short)r[72], (short)r[76],
+                                    (short)r[80], (short)r[84], (short)r[88], (short)r[92]);
+        __m128i h3 = _mm_setr_epi16((short)r[96], (short)r[100], (short)r[104], (short)r[108],
+                                    (short)r[112], (short)r[116], (short)r[120], (short)r[124]);
+        a0 = _mm256_add_ps(a0, _mm256_cvtph_ps(h0));
+        a1 = _mm256_add_ps(a1, _mm256_cvtph_ps(h1));
+        a2 = _mm256_add_ps(a2, _mm256_cvtph_ps(h2));
+        a3 = _mm256_add_ps(a3, _mm256_cvtph_ps(h3));
+    }
+    _mm256_storeu_ps(dst + 0U, a0);
+    _mm256_storeu_ps(dst + 8U, a1);
+    _mm256_storeu_ps(dst + 16U, a2);
+    _mm256_storeu_ps(dst + 24U, a3);
+}
+
+static int kvtier_lm_simd_ok(void) {
+    static int ok = -1;
+    if (ok < 0) {
+        __builtin_cpu_init();
+        ok = (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") &&
+              __builtin_cpu_supports("f16c"))
+                 ? 1
+                 : 0;
+    }
+    return ok;
+}
+#endif
+
 static void kvtier_accum_landmark_range(const struct ggml_tensor * k, uint32_t d,
                                         uint32_t n_head_kv, uint32_t t0, uint32_t t1,
                                         float sum_lm[MF_KVTIER_SUMMARY_DIM]) {
@@ -824,11 +896,19 @@ static void kvtier_accum_landmark_range(const struct ggml_tensor * k, uint32_t d
     const bool fast_d128 = (d == 128U && slice >= 4U && (slice & 3U) == 0U &&
                             (slice * stride) == 128U && (32U % stride) == 0U);
     const uint32_t per_blk = fast_d128 ? (slice >> 2U) : 0U;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    const bool simd_s4 = (d == 128U && slice == 32U && stride == 4U && kvtier_lm_simd_ok());
+#endif
 
     for (uint32_t g = 0U; g < heads_used; ++g) {
         float * dst = sum_lm + g * slice;
         const uint8_t * head_base = k_bytes + (size_t)g * nb2;
         if (is_q8) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+            if (simd_s4) {
+                kvtier_accum_q8_d128_s4_avx2(head_base, nb1, t0, t1, lut, dst);
+            } else
+#endif
             if (fast_d128) {
                 for (uint32_t t = t0; t < t1; ++t) {
                     const uint8_t * row = head_base + (size_t)t * nb1;
@@ -879,6 +959,11 @@ static void kvtier_accum_landmark_range(const struct ggml_tensor * k, uint32_t d
                 }
             }
         } else {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+            if (simd_s4) {
+                kvtier_accum_f16_d128_s4_avx2(head_base, nb1, t0, t1, dst);
+            } else
+#endif
             if (fast_d128) {
                 for (uint32_t t = t0; t < t1; ++t) {
                     const uint16_t * row = (const uint16_t *)(head_base + (size_t)t * nb1);
@@ -1242,12 +1327,13 @@ static bool kvtier_ensure_paged_engine(uint32_t n_head_kv, enum ggml_type k_type
     return true;
 }
 
-static void kvtier_pack_ggml_kv_page(const struct ggml_tensor * k,
-                                     const struct ggml_tensor * v,
-                                     uint32_t n_head_kv,
-                                     uint32_t t0,
-                                     uint32_t cnt,
-                                     void * dst_page) {
+static void kvtier_pack_ggml_kv_page_ex(const struct ggml_tensor * k,
+                                        const struct ggml_tensor * v,
+                                        uint32_t n_head_kv,
+                                        uint32_t t0,
+                                        uint32_t cnt,
+                                        void * dst_page,
+                                        bool do_fence) {
     /* Native zero-dequantization page packing: stores F16, Q8_0 (136B/row), and
      * Q4_0 (72B/row) K/V directly into 4KiB-aligned NVMe/GPU-slab pages (52 KiB
      * for K=Q8_0/V=Q4_0 vs 128 KiB F16 -> 2.46x smaller NVMe TBW & DMA!). */
@@ -1297,7 +1383,18 @@ static void kvtier_pack_ggml_kv_page(const struct ggml_tensor * k,
     if (g_paged_page_bytes > used_bytes) {
         kvtier_nt_zero(k_dst_base + used_bytes, (size_t)g_paged_page_bytes - used_bytes, nt);
     }
-    kvtier_nt_fence(nt);
+    if (do_fence) {
+        kvtier_nt_fence(nt);
+    }
+}
+
+static inline void kvtier_pack_ggml_kv_page(const struct ggml_tensor * k,
+                                            const struct ggml_tensor * v,
+                                            uint32_t n_head_kv,
+                                            uint32_t t0,
+                                            uint32_t cnt,
+                                            void * dst_page) {
+    kvtier_pack_ggml_kv_page_ex(k, v, n_head_kv, t0, cnt, dst_page, true);
 }
 
 static void kvtier_tenant_set_page_hash(mf_kvtier_tenant_t * t, uint32_t lid,
@@ -1377,11 +1474,13 @@ static void kvtier_pack_run_slice(const mf_pack_wave_job_t * job,
         const uint32_t cp = job->base_page + bi;
         const uint32_t t0 = cp * MF_KVTIER_PAGE_TOKENS;
         void * dst = job->stage_base + (size_t)bi * (size_t)job->page_bytes;
-        kvtier_pack_ggml_kv_page(job->k, job->v, job->n_head_kv, t0, MF_KVTIER_PAGE_TOKENS, dst);
+        kvtier_pack_ggml_kv_page_ex(job->k, job->v, job->n_head_kv, t0,
+                                    MF_KVTIER_PAGE_TOKENS, dst, false);
         kvtier_build_page_landmark(job->k, 128U, job->n_head_kv, t0, t0 + MF_KVTIER_PAGE_TOKENS,
                                    job->lms[bi]);
         job->hashes[bi] = kvtier_page_k_hash32(job->k, cp);
     }
+    kvtier_nt_fence(kvtier_nt_mode());
 }
 
 static void * kvtier_pack_worker_fn(void * arg) {

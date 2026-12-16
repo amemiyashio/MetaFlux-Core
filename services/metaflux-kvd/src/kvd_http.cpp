@@ -6,6 +6,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -62,6 +63,50 @@ static bool send_all(int fd, const char* data, size_t len) {
     }
     if (n == 0) return false;
     off += static_cast<size_t>(n);
+  }
+  return true;
+}
+
+/* Zero-copy two-buffer socket send using sendmsg(MSG_NOSIGNAL) so large 60K+
+ * JSON request/response bodies are never duplicated into a header string. */
+static bool send_all_pair(int fd, const std::string& head,
+                          const std::string& body) {
+  size_t h_off = 0U;
+  size_t b_off = 0U;
+  while (h_off < head.size() || b_off < body.size()) {
+    struct iovec iov[2];
+    int iovcnt = 0;
+    if (h_off < head.size()) {
+      iov[iovcnt].iov_base = const_cast<char*>(head.data() + h_off);
+      iov[iovcnt].iov_len = head.size() - h_off;
+      iovcnt++;
+    }
+    if (b_off < body.size()) {
+      iov[iovcnt].iov_base = const_cast<char*>(body.data() + b_off);
+      iov[iovcnt].iov_len = body.size() - b_off;
+      iovcnt++;
+    }
+    struct msghdr msg;
+    std::memset(&msg, 0, sizeof(msg));
+    msg.msg_iov = iov;
+    msg.msg_iovlen = static_cast<size_t>(iovcnt);
+    ssize_t n = sendmsg(fd, &msg, MSG_NOSIGNAL);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      return false;
+    }
+    if (n == 0) return false;
+    size_t sent = static_cast<size_t>(n);
+    if (h_off < head.size()) {
+      size_t take = head.size() - h_off;
+      if (sent <= take) {
+        h_off += sent;
+        continue;
+      }
+      h_off = head.size();
+      sent -= take;
+    }
+    b_off += sent;
   }
   return true;
 }
@@ -1146,9 +1191,8 @@ bool KvHttpServer::http_post_upstream(const std::string& path,
       << "Host: " << cfg_.upstream_host << ":" << cfg_.upstream_port << "\r\n"
       << "Content-Type: application/json\r\n"
       << "Content-Length: " << body.size() << "\r\n"
-      << "Connection: keep-alive\r\n\r\n"
-      << body;
-  std::string wire = req.str();
+      << "Connection: keep-alive\r\n\r\n";
+  std::string hdr = req.str();
 
   for (int attempt = 0; attempt < 2; ++attempt) {
     bool reused = (upstream_fd_ >= 0);
@@ -1157,7 +1201,7 @@ bool KvHttpServer::http_post_upstream(const std::string& path,
       if (upstream_fd_ < 0) return false;
     }
 
-    if (!send_all(upstream_fd_, wire.data(), wire.size())) {
+    if (!send_all_pair(upstream_fd_, hdr, body)) {
       close_upstream_conn();
       if (reused) continue;
       return false;
@@ -1196,10 +1240,9 @@ bool KvHttpServer::http_post_upstream_isolated(const std::string& path,
       << "Host: " << cfg_.upstream_host << ":" << cfg_.upstream_port << "\r\n"
       << "Content-Type: application/json\r\n"
       << "Content-Length: " << body.size() << "\r\n"
-      << "Connection: close\r\n\r\n"
-      << body;
-  std::string wire = req.str();
-  if (!send_all(fd, wire.data(), wire.size())) {
+      << "Connection: close\r\n\r\n";
+  std::string hdr = req.str();
+  if (!send_all_pair(fd, hdr, body)) {
     close(fd);
     return false;
   }
@@ -1251,10 +1294,9 @@ bool KvHttpServer::stream_proxy_upstream(int client_fd, const std::string& path,
       << "Host: " << cfg_.upstream_host << ":" << cfg_.upstream_port << "\r\n"
       << "Content-Type: application/json\r\n"
       << "Content-Length: " << body.size() << "\r\n"
-      << "Connection: close\r\n\r\n"
-      << body;
-  std::string wire = req.str();
-  if (!send_all(fd, wire.data(), wire.size())) {
+      << "Connection: close\r\n\r\n";
+  std::string hdr = req.str();
+  if (!send_all_pair(fd, hdr, body)) {
     close(fd);
     return false;
   }
@@ -1412,10 +1454,9 @@ void KvHttpServer::handle_client(int client_fd) {
        << "Access-Control-Allow-Origin: *\r\n"
        << "Content-Type: " << ctype << "\r\n"
        << "Content-Length: " << resp_body.size() << "\r\n"
-       << "Connection: close\r\n\r\n"
-       << resp_body;
-  std::string wire = resp.str();
-  (void)send_all(client_fd, wire.data(), wire.size());
+       << "Connection: close\r\n\r\n";
+  std::string hdr = resp.str();
+  (void)send_all_pair(client_fd, hdr, resp_body);
 }
 
 std::string KvHttpServer::handle_request(const std::string& method,
