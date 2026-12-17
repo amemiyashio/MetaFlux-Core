@@ -999,13 +999,13 @@ bool submit_shader(ShaderId id, const void* push_bytes, std::uint32_t push_size,
   if (no_barrier && g_tls_graph_async) {
     flags |= MF_VULKAN_UNI_DISPATCH_NO_BARRIER;
   }
-  const bool flush_now =
-      !g_tls_capturing && is_tail_op && (kick_async || !g_tls_graph_async || g_tls_graph_final);
-  if (flush_now) {
+  const bool flush_host = !g_tls_capturing && is_tail_op && (!g_tls_graph_async || g_tls_graph_final);
+  const bool flush_gpu_only = !g_tls_capturing && is_tail_op && kick_async && !flush_host;
+  if (flush_host) {
     flags |= MF_VULKAN_UNI_DISPATCH_FLUSH_NOW;
-    if (!kick_async) {
-      g_tls_graph_final = false;
-    }
+    g_tls_graph_final = false;
+  } else if (flush_gpu_only) {
+    flags |= MF_VULKAN_UNI_DISPATCH_FLUSH_ASYNC;
   }
   const bool prof = !g_tls_capturing && s.profile_enabled;
   if (prof) {

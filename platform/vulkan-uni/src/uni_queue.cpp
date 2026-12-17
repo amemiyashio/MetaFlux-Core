@@ -6,6 +6,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <thread>
+#if defined(__linux__)
+#include <time.h>
+#endif
 
 #if defined(__x86_64__) || defined(__i386__)
 #include <immintrin.h>
@@ -156,6 +159,7 @@ UniQueue::UniQueue(UniDevice& device) : device_(device) {
   spin_us_.store(read_env_u32("METAFLUX_VULKAN_UNI_SPIN_US", 200U, 0U, 5000U),
                  std::memory_order_relaxed);
   force_barrier_ = read_env_u32("METAFLUX_VULKAN_UNI_FORCE_BARRIER", 0U, 0U, 1U) != 0U;
+  adaptive_wait_ = read_env_u32("METAFLUX_VULKAN_UNI_ADAPTIVE_WAIT", 1U, 0U, 1U) != 0U;
 }
 
 void UniQueue::apply_power_runtime_hints(std::uint32_t wait_policy, std::uint32_t spin_us,
@@ -661,9 +665,10 @@ void UniQueue::emit_intra_batch_barrier_locked(VkCommandBuffer cmd) noexcept {
 void UniQueue::emit_batch_epilogue_locked(VkCommandBuffer cmd, std::uint64_t timeline_value,
                                           bool need_host_visibility) noexcept {
   const auto& d = device_.ddisp();
-  const bool flush_to_host = need_host_visibility || host_visible_dirty_;
+  const bool flush_to_host = need_host_visibility;
   const bool has_fill_fence =
-      (fence_buffer_ != VK_NULL_HANDLE && fence_mapped_ != nullptr && d.cmd_fill_buffer != nullptr);
+      flush_to_host && (fence_buffer_ != VK_NULL_HANDLE && fence_mapped_ != nullptr &&
+                        d.cmd_fill_buffer != nullptr);
 
   VkMemoryBarrier2 barrier{};
   barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
@@ -1251,6 +1256,7 @@ mf_backend_status_v1 UniQueue::record_raw_bda_dispatch(const UniPipeline& pipeli
   }
   const bool skip_barrier = !force_barrier_ && ((flags & MF_VULKAN_UNI_DISPATCH_NO_BARRIER) != 0U);
   const bool flush_now = (flags & MF_VULKAN_UNI_DISPATCH_FLUSH_NOW) != 0U;
+  const bool flush_async = (flags & MF_VULKAN_UNI_DISPATCH_FLUSH_ASYNC) != 0U;
 
   if (capturing_) {
     if (capture_dispatch_count_ > 0U && !skip_barrier) {
@@ -1317,7 +1323,7 @@ mf_backend_status_v1 UniQueue::record_raw_bda_dispatch(const UniPipeline& pipeli
   if (flush_now) {
     return flush_locked(true);
   }
-  if (slot.dispatch_count >= batch_limit_.load(std::memory_order_relaxed)) {
+  if (flush_async || slot.dispatch_count >= batch_limit_.load(std::memory_order_relaxed)) {
     return flush_locked(false);
   }
   return MF_BACKEND_SUCCESS;
@@ -1855,25 +1861,82 @@ mf_backend_status_v1 UniQueue::wait_timeline_locked(std::uint64_t target_timelin
   const auto& d = device_.ddisp();
   const std::uint64_t eff_timeout = timeout_ns > 0U ? timeout_ns : kDefaultTimeoutNs;
   const std::uint32_t cur_spin_us = spin_us_.load(std::memory_order_relaxed);
+  const auto wait_t0 = std::chrono::steady_clock::now();
+  const bool use_adaptive = adaptive_wait_ && can_use_host_fence && cur_spin_us > 0U &&
+                            cur_spin_us < 1500U && eff_timeout >= 1000000ULL;
+  auto update_wait_ema = [&](std::uint64_t dt_ns, bool overslept) {
+    if (!use_adaptive) {
+      return;
+    }
+    if (overslept) {
+      wait_ema_ns_ = (wait_ema_ns_ * 3U) >> 2U;
+      wait_steady_streak_ = 0U;
+      return;
+    }
+    if (wait_ema_ns_ == 0U || dt_ns < (wait_ema_ns_ >> 1U) || dt_ns > (wait_ema_ns_ << 1U)) {
+      wait_ema_ns_ = dt_ns;
+      wait_steady_streak_ = 1U;
+    } else {
+      wait_ema_ns_ = (wait_ema_ns_ * 7U + dt_ns) >> 3U;
+      if (wait_steady_streak_ < 64U) {
+        ++wait_steady_streak_;
+      }
+    }
+  };
 
   if (cur_spin_us > 0U && can_use_host_fence) {
-    const std::uint64_t spin_ns =
+    bool did_presleep = false;
+    bool skip_spin = false;
+    std::uint64_t spin_ns =
         std::min<std::uint64_t>(static_cast<std::uint64_t>(cur_spin_us) * 1000ULL, eff_timeout);
-    const auto start = std::chrono::steady_clock::now();
-    const auto spin_deadline = start + std::chrono::nanoseconds(spin_ns);
-    std::uint32_t iter = 0U;
-    for (;;) {
-      update_completed_from_host_fence_locked();
-      if (completed_timeline_ >= target_timeline) {
-        device_.completed_work_items.store(
-            device_.committed_work_items.load(std::memory_order_relaxed),
-            std::memory_order_relaxed);
-        return MF_BACKEND_SUCCESS;
+    if (use_adaptive && wait_steady_streak_ >= 3U) {
+      if (wait_ema_ns_ >= 500000ULL && wait_ema_ns_ <= 5000000ULL) {
+        // Adaptive sleep-then-spin for steady 0.5-5 ms GPU layers (e.g. NVMe-Paged decode):
+        // yield CPU during the bulk of GPU compute (preserving APU STAPM power for the iGPU),
+        // then wake ~250 us early and zero-syscall poll fence_mapped_ to avoid IRQ wake latency.
+        const std::uint64_t lead_ns = 250000ULL;
+        const std::uint64_t sleep_ns =
+            std::min<std::uint64_t>(wait_ema_ns_ - lead_ns, eff_timeout >> 1U);
+        if (sleep_ns >= 150000ULL) {
+#if defined(__linux__)
+          struct timespec req {};
+          req.tv_sec = static_cast<time_t>(sleep_ns / 1000000000ULL);
+          req.tv_nsec = static_cast<long>(sleep_ns % 1000000000ULL);
+          (void)::clock_nanosleep(CLOCK_MONOTONIC, 0, &req, nullptr);
+#else
+          std::this_thread::sleep_for(std::chrono::nanoseconds(sleep_ns));
+#endif
+          did_presleep = true;
+          spin_ns = std::min<std::uint64_t>(std::max<std::uint64_t>(spin_ns, 500000ULL),
+                                            eff_timeout);
+        }
+      } else if (wait_ema_ns_ > 5000000ULL) {
+        // Long GPU batch (>5 ms, e.g. UniGraph decode or prefill): skip early spin and sleep
+        // directly in vkWaitSemaphores so zero APU power is wasted on an impossible early poll.
+        skip_spin = true;
       }
-      if ((++iter & 31U) == 0U && std::chrono::steady_clock::now() >= spin_deadline) {
-        break;
+    }
+    if (!skip_spin) {
+      const auto spin_start = std::chrono::steady_clock::now();
+      const auto spin_deadline = spin_start + std::chrono::nanoseconds(spin_ns);
+      std::uint32_t iter = 0U;
+      for (;;) {
+        update_completed_from_host_fence_locked();
+        if (completed_timeline_ >= target_timeline) {
+          const auto done_t = std::chrono::steady_clock::now();
+          const std::uint64_t dt_ns = static_cast<std::uint64_t>(
+              std::chrono::duration_cast<std::chrono::nanoseconds>(done_t - wait_t0).count());
+          update_wait_ema(dt_ns, did_presleep && iter == 0U);
+          device_.completed_work_items.store(
+              device_.committed_work_items.load(std::memory_order_relaxed),
+              std::memory_order_relaxed);
+          return MF_BACKEND_SUCCESS;
+        }
+        if ((++iter & 31U) == 0U && std::chrono::steady_clock::now() >= spin_deadline) {
+          break;
+        }
+        cpu_relax();
       }
-      cpu_relax();
     }
   } else if (cur_spin_us > 0U && fence_mapped_ == nullptr) {
     const std::uint64_t spin_ns =
@@ -1914,6 +1977,10 @@ mf_backend_status_v1 UniQueue::wait_timeline_locked(std::uint64_t target_timelin
 
   const VkResult res = d.wait_semaphores(dev, &wait_info, eff_timeout);
   if (res == VK_SUCCESS) {
+    const auto done_t = std::chrono::steady_clock::now();
+    const std::uint64_t dt_ns = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(done_t - wait_t0).count());
+    update_wait_ema(dt_ns, false);
     if (target_timeline > completed_timeline_) {
       completed_timeline_ = target_timeline;
     }

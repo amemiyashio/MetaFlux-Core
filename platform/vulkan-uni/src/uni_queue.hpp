@@ -275,6 +275,9 @@ private:
   std::atomic<std::uint32_t> inter_batch_pace_us_{0U};
   bool force_barrier_ = false;
   bool host_visible_dirty_ = false;
+  bool adaptive_wait_ = true;
+  std::uint64_t wait_ema_ns_ = 0U;
+  std::uint32_t wait_steady_streak_ = 0U;
   std::uint64_t next_timeline_ = 1U;
   std::uint64_t last_recorded_timeline_ = 0U;
   std::uint64_t submitted_timeline_ = 0U;

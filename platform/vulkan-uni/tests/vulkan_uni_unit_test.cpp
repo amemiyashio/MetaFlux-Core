@@ -912,6 +912,85 @@ void run_tier_roundtrip(const mf_backend_api_v1* api, const mf_backend_vulkan_un
     assert(pwr->restore_power_defaults(inst, 0U) == MF_BACKEND_SUCCESS);
   }
 
+  // 10. GPU-only FLUSH_ASYNC overlap + Adaptive Sleep-Then-Spin & C6 wait conformance
+  if (ext->submit_raw_bda != nullptr && ext->get_memory_info != nullptr) {
+    mf_backend_memory_v1 d_async = 0U;
+    assert(api->allocate_memory(inst, ctx, kBytes, 256U, &d_async) == MF_BACKEND_SUCCESS);
+    std::vector<std::uint32_t> init_async(kN, 0U);
+    for (std::uint32_t i = 0U; i < kN; ++i) {
+      init_async[i] = 500U + i;
+    }
+    cpy.flags = MF_BACKEND_COPY_FLAG_HOST_SOURCE;
+    cpy.destination = d_async;
+    cpy.source = reinterpret_cast<std::uintptr_t>(init_async.data());
+    cpy.byte_count = kBytes;
+    assert(api->copy(inst, q, &cpy, 0U) == MF_BACKEND_SUCCESS);
+
+    std::uint64_t va_async = 0U, va_inc = 0U;
+    assert(ext->get_memory_info(inst, d_async, nullptr, &va_async) == MF_BACKEND_SUCCESS &&
+           va_async != 0U);
+    assert(ext->get_memory_info(inst, d_inc, nullptr, &va_inc) == MF_BACKEND_SUCCESS &&
+           va_inc != 0U);
+
+    struct AddPush {
+      std::uint64_t dst;
+      std::uint64_t lhs;
+      std::uint64_t rhs;
+      std::uint32_t n;
+    };
+    static_assert(sizeof(AddPush) == 32U);
+    AddPush pc{va_async, va_async, va_inc, kN};
+    const std::uint32_t gx = (kN + 255U) / 256U;
+
+    // 10a. Consecutive FLUSH_ASYNC -> dependent dispatch -> synchronize_queue (exercises EMA +
+    //      GPU-only L2-preserving epilogue followed by host-visible sync).
+    std::uint32_t expected_adds = 0U;
+    for (std::uint32_t iter = 0U; iter < 6U; ++iter) {
+      assert(ext->submit_raw_bda(inst, q, mod, &pc, 28U, gx, 1U, 1U,
+                                 MF_VULKAN_UNI_DISPATCH_FLUSH_ASYNC) == MF_BACKEND_SUCCESS);
+      assert(ext->submit_raw_bda(inst, q, mod, &pc, 28U, gx, 1U, 1U,
+                                 MF_VULKAN_UNI_DISPATCH_FLUSH_NOW) == MF_BACKEND_SUCCESS);
+      assert(api->synchronize_queue(inst, q, UINT64_C(5000000000)) == MF_BACKEND_SUCCESS);
+      expected_adds += 2U;
+    }
+
+    // 10b. Direct FLUSH_ASYNC followed immediately by synchronize_queue (dirty host-visibility
+    //      fallback path must still wait and produce exact results).
+    assert(ext->submit_raw_bda(inst, q, mod, &pc, 28U, gx, 1U, 1U,
+                               MF_VULKAN_UNI_DISPATCH_FLUSH_ASYNC) == MF_BACKEND_SUCCESS);
+    assert(api->synchronize_queue(inst, q, UINT64_C(5000000000)) == MF_BACKEND_SUCCESS);
+    expected_adds += 1U;
+
+    // 10c. Verify INTERRUPT_C6 (spin_us == 0) executes cleanly alongside adaptive wait enabled.
+    const auto* pwr = mf_backend_find_power_ext_v1(api);
+    assert(pwr != nullptr);
+    mf_power_policy_v1 eff{};
+    eff.struct_size = sizeof(eff);
+    eff.mode = MF_POWER_MODE_EFFICIENCY;
+    eff.efficiency_tier = MF_POWER_EFF_TIER_SWEETSPOT;
+    eff.flags = MF_POWER_FLAG_DRY_RUN | MF_POWER_FLAG_NO_THRASH;
+    mf_power_telemetry_v1 tel{};
+    tel.struct_size = sizeof(tel);
+    assert(pwr->set_power_policy(inst, 0U, &eff, &tel) == MF_BACKEND_SUCCESS);
+    assert(tel.effective_spin_us == 0U);
+    assert(ext->submit_raw_bda(inst, q, mod, &pc, 28U, gx, 1U, 1U,
+                               MF_VULKAN_UNI_DISPATCH_FLUSH_NOW) == MF_BACKEND_SUCCESS);
+    assert(api->synchronize_queue(inst, q, UINT64_C(5000000000)) == MF_BACKEND_SUCCESS);
+    expected_adds += 1U;
+    assert(pwr->restore_power_defaults(inst, 0U) == MF_BACKEND_SUCCESS);
+
+    std::vector<std::uint32_t> async_out(kN, 0U);
+    cpy.flags = MF_BACKEND_COPY_FLAG_HOST_DESTINATION;
+    cpy.destination = reinterpret_cast<std::uintptr_t>(async_out.data());
+    cpy.source = d_async;
+    cpy.byte_count = kBytes;
+    assert(api->copy(inst, q, &cpy, 0U) == MF_BACKEND_SUCCESS);
+    for (std::uint32_t i = 0U; i < kN; ++i) {
+      assert(async_out[i] == 500U + i + expected_adds * 7U);
+    }
+    api->free_memory(inst, d_async);
+  }
+
   mf_backend_metrics_v1 metrics{};
   metrics.struct_size = sizeof(metrics);
   assert(api->read_metrics(inst, 0U, &metrics) == MF_BACKEND_SUCCESS);
