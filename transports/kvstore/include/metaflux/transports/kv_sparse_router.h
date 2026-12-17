@@ -74,6 +74,11 @@ int mf_kv_sparse_router_create(const mf_kv_sparse_router_opts_t* opts,
                                mf_kv_sparse_router_t** out_router);
 void mf_kv_sparse_router_destroy(mf_kv_sparse_router_t* router);
 
+/* When enabled on BF16-capable CPUs, keeps only compact 256 B/page BF16 landmarks
+ * for fast layers (< 256) and skips FP32 score refinement on selected pages. */
+void mf_kv_sparse_router_set_approx_scores(mf_kv_sparse_router_t* router,
+                                           int enable);
+
 /* Register or update a KV page's compact landmark vector (mean/summary key). */
 int mf_kv_sparse_router_register_page(mf_kv_sparse_router_t* router,
                                       mf_vkv_page_id_t page_id,
