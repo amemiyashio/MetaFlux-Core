@@ -813,6 +813,7 @@ VkDirectState& state() {
 
 thread_local bool g_tls_graph_async = false;
 thread_local bool g_tls_graph_final = false;
+thread_local std::uint32_t g_tls_pending_async_kick = 0U;
 thread_local bool g_tls_capturing = false;
 thread_local bool g_tls_capture_aborted = false;
 thread_local std::uint32_t g_tls_capture_slot = 0U;
@@ -1000,10 +1001,23 @@ bool submit_shader(ShaderId id, const void* push_bytes, std::uint32_t push_size,
     flags |= MF_VULKAN_UNI_DISPATCH_NO_BARRIER;
   }
   const bool flush_host = !g_tls_capturing && is_tail_op && (!g_tls_graph_async || g_tls_graph_final);
-  const bool flush_gpu_only = !g_tls_capturing && is_tail_op && kick_async && !flush_host;
+  bool flush_gpu_only = false;
+  if (!g_tls_capturing && is_tail_op && !flush_host) {
+    if (kick_async) {
+      // Defer the GPU-only async kick by one tail op (so Layer L's Attention + Combine +
+      // O_proj/res_rmsnorm ~170 us submit together in one CS instead of kicking a 30 us
+      // Attention-only CS that starves the GPU while CPU records O_proj + FFN + Layer L+1 QKV).
+      g_tls_pending_async_kick = 1U;
+    } else if (g_tls_pending_async_kick > 0U) {
+      if (--g_tls_pending_async_kick == 0U) {
+        flush_gpu_only = true;
+      }
+    }
+  }
   if (flush_host) {
     flags |= MF_VULKAN_UNI_DISPATCH_FLUSH_NOW;
     g_tls_graph_final = false;
+    g_tls_pending_async_kick = 0U;
   } else if (flush_gpu_only) {
     flags |= MF_VULKAN_UNI_DISPATCH_FLUSH_ASYNC;
   }
@@ -6039,6 +6053,7 @@ bool mf_vk_direct_copy_d2h(void* dst_host, const void* src_mapped, size_t bytes)
 void mf_vk_queue_begin_graph(void) {
   state().graph_epoch.fetch_add(1U, std::memory_order_relaxed);
   g_tls_graph_final = false;
+  g_tls_pending_async_kick = 0U;
 }
 
 uint64_t mf_vk_queue_graph_epoch(void) {
@@ -6050,6 +6065,7 @@ void mf_vk_queue_set_graph_async(bool enabled) {
   g_tls_graph_async = enabled;
   if (!enabled) {
     g_tls_graph_final = false;
+    g_tls_pending_async_kick = 0U;
     if (was_async && !g_tls_capturing) {
       auto& s = state();
       if (s.initialized.load(std::memory_order_acquire) && s.uni_ext->flush_queue != nullptr) {

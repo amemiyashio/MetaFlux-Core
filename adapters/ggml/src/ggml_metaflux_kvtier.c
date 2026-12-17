@@ -2481,8 +2481,6 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node,
                     bpids[bi].layer_id = lid;
                     bpids[bi].chunk_idx = cp;
                     bptrs[bi] = g_paged_pack_stage[sb] + (size_t)bi * (size_t)g_paged_page_bytes;
-                    (void)mf_kv_sparse_router_register_page(g_kv_router, bpids[bi], blms[bi], MF_KVTIER_PAGE_TOKENS);
-                    kvtier_tenant_set_page_hash(ten, lid, cp, bhashes[bi]);
                 }
                 if (store_active) {
                     if (mf_kv_pager_finish_store_cold_batch(g_kv_pager, &store_h) != MF_KV_OK) {
@@ -2494,6 +2492,12 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node,
                     return false;
                 }
                 store_active = 1;
+                /* Overlap sparse-router INT8 landmark registration + page-hash updates with the
+                 * in-flight NVMe O_DIRECT write wave just submitted above. */
+                for (uint32_t bi = 0U; bi < bn; ++bi) {
+                    (void)mf_kv_sparse_router_register_page(g_kv_router, bpids[bi], blms[bi], MF_KVTIER_PAGE_TOKENS);
+                    kvtier_tenant_set_page_hash(ten, lid, p + bi, bhashes[bi]);
+                }
                 sb ^= 1U;
                 g_paged_pages_packed += bn;
                 g_sparse_pages_indexed += bn;

@@ -833,7 +833,7 @@ int mf_kv_pager_begin_store_cold_batch(mf_kv_pager_t* pager,
     e->state = MF_VKV_PREFETCHING;
     out_handle->io_entry_idx[i] = (uint32_t)idx;
     const uint64_t foff = (uint64_t)e->cold_slot * (uint64_t)pager->page_bytes;
-    const uint32_t max_coalesce = 2U * 1024U * 1024U;
+    const uint32_t max_coalesce = 512U * 1024U;
     uint32_t req_idx = out_handle->io_count;
     if (req_idx > 0U) {
       mf_kv_chunk_req_v1* prev = &out_handle->io_reqs[req_idx - 1U];
