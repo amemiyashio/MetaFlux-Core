@@ -357,7 +357,7 @@ static void metaflux_backend_free(ggml_backend_t backend);
 #ifdef METAFLUX_GGML_BACKEND_VULKAN
 
 enum {
-    MF_VK_GRAPH_CACHE_SLOTS = 8U,
+    MF_VK_GRAPH_CACHE_SLOTS = 32U,
     MF_VK_GRAPH_MAX_ATTN    = 512U
 };
 

@@ -990,6 +990,21 @@ void run_tier_roundtrip(const mf_backend_api_v1* api, const mf_backend_vulkan_un
       expected_adds += batch_n;
     }
 
+    // 10e. Steady captured UniGraph replays exercising graph-keyed adaptive wait (batch_key & 2U).
+    assert(ext->begin_capture(inst, q) == MF_BACKEND_SUCCESS);
+    for (std::uint32_t s = 0U; s < 4U; ++s) {
+      assert(ext->submit_raw_bda(inst, q, mod, &pc, 28U, gx, 1U, 1U, 0U) == MF_BACKEND_SUCCESS);
+    }
+    mf_backend_graph_v1 steady_graph = 0U;
+    assert(ext->end_capture(inst, q, &steady_graph) == MF_BACKEND_SUCCESS);
+    assert(steady_graph != 0U);
+    for (std::uint32_t rep = 0U; rep < 6U; ++rep) {
+      assert(ext->replay_graph(inst, q, steady_graph, 0U) == MF_BACKEND_SUCCESS);
+      assert(api->synchronize_queue(inst, q, UINT64_C(5000000000)) == MF_BACKEND_SUCCESS);
+      expected_adds += 4U;
+    }
+    ext->destroy_graph(inst, steady_graph);
+
     std::vector<std::uint32_t> async_out(kN, 0U);
     cpy.flags = MF_BACKEND_COPY_FLAG_HOST_DESTINATION;
     cpy.destination = reinterpret_cast<std::uintptr_t>(async_out.data());

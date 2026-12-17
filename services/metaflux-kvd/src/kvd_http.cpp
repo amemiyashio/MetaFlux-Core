@@ -1067,6 +1067,11 @@ void KvHttpServer::ensure_slots_detected() {
     std::lock_guard<std::mutex> lk(slots_mu_);
     if (slots_detected_) return;
   }
+  std::lock_guard<std::mutex> probe_lk(slots_probe_mu_);
+  {
+    std::lock_guard<std::mutex> lk(slots_mu_);
+    if (slots_detected_) return;
+  }
   int st = 0;
   std::string resp;
   uint32_t detected = 1U;

@@ -2745,7 +2745,7 @@ struct GpuSparseState {
   static constexpr std::size_t kMaxGraphs = 32U;
   static constexpr std::uint32_t kMaxBatchStreams = 16U;
   static constexpr std::uint32_t kDescRingSlots = 2048U;
-  static constexpr std::uint32_t kCaptureGraphSlots = 8U;
+  static constexpr std::uint32_t kCaptureGraphSlots = 32U;
   static constexpr std::uint32_t kCaptureDescPerGraph = 192U;
   static constexpr std::size_t kDescSlotBytes = kMaxBatchStreams * 8U * sizeof(std::uint64_t);
   std::uint64_t gen = 0U;
@@ -2770,6 +2770,7 @@ struct GpuSparseState {
   void* cap_desc_cpu = nullptr;
   std::uint64_t cap_desc_va = 0U;
   std::size_t cap_desc_bytes = 0U;
+  std::uint32_t cap_slot_used_mask = 0U;
   std::uint32_t scratch_max_pages = 0U;
   std::uint32_t scratch_max_streams = 0U;
 
@@ -2848,6 +2849,7 @@ void reset_gpu_sparse_on_gen(std::uint64_t gen) noexcept {
   sp.cap_desc_cpu = nullptr;
   sp.cap_desc_va = 0U;
   sp.cap_desc_bytes = 0U;
+  sp.cap_slot_used_mask = 0U;
   sp.scratch_max_pages = 0U;
   sp.scratch_max_streams = 0U;
   sp.graphs = {};
@@ -6418,9 +6420,18 @@ bool mf_vk_graph_begin_capture(uint32_t slot_index) {
   if (!mf_vk_graph_capture_supported() || g_tls_capturing) {
     return false;
   }
-  // Ensure any previously retired graph using this cache slot's static descriptor slab
-  // has completed on the GPU before we rewrite its descriptors.
-  (void)mf_vk_queue_flush();
+  const std::uint64_t cur_gen = mf_vk_direct_generation();
+  if (cur_gen != 0U) {
+    reset_gpu_sparse_on_gen(cur_gen);
+  }
+  const std::uint32_t gslot = slot_index % GpuSparseState::kCaptureGraphSlots;
+  const std::uint32_t slot_bit = (1U << gslot);
+  // Only flush when reusing a slot whose static descriptor/top-k slab may still be
+  // referenced by an in-flight replay of an evicted graph; brand-new slots need no stall.
+  if ((g_gpu_sparse.cap_slot_used_mask & slot_bit) != 0U) {
+    (void)mf_vk_queue_flush();
+  }
+  g_gpu_sparse.cap_slot_used_mask |= slot_bit;
   auto& s = state();
   {
     std::lock_guard lock(s.step_params_mu);

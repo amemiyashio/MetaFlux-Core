@@ -78,6 +78,7 @@ struct MockUpstream {
   int mock_slots = 1;
   std::atomic<int> save_calls{0};
   std::atomic<int> restore_calls{0};
+  std::atomic<int> slots_probe_calls{0};
   std::atomic<int> inflight_completions{0};
   std::atomic<int> max_inflight_completions{0};
   std::atomic<int> seen_slot0{0};
@@ -99,6 +100,7 @@ struct MockUpstream {
     std::string req(buf, static_cast<size_t>(n));
     std::string resp_body = "{}";
     if (req.find("GET /slots ") != std::string::npos) {
+      slots_probe_calls++;
       if (mock_slots >= 2) {
         resp_body = "[{\"id\":0,\"is_processing\":false},{\"id\":1,\"is_processing\":false}]";
       } else {
@@ -540,6 +542,7 @@ int main() {
     assert(st_a == 200 && resp_a.find("warm-sse") != std::string::npos);
     assert(st_b == 200 && resp_b.find("warm-sse") != std::string::npos);
     assert(mp_up.max_inflight_completions.load() == 2);
+    assert(mp_up.slots_probe_calls.load() == 1);
     assert(mp_up.seen_slot0.load() >= 1 && mp_up.seen_slot1.load() >= 1);
     assert(conc_ms < 450); /* two 250ms streams overlapped in parallel! */
 

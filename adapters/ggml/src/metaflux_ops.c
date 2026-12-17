@@ -1569,7 +1569,7 @@ bool mf_ops_dispatch_top_k_batch(const mf_top_k_fused_item * items, uint32_t cou
 
     enum {
         MF_TK_RING_SLOTS = 16U,
-        MF_TK_GRAPH_SLOTS = 8U,
+        MF_TK_GRAPH_SLOTS = 32U,
         MF_TK_GRAPH_SUBSLOTS = 8U,
         MF_TK_TOTAL_SLOTS = MF_TK_RING_SLOTS + MF_TK_GRAPH_SLOTS * MF_TK_GRAPH_SUBSLOTS,
         MF_TK_SLOT_U64 = 64U * 6U

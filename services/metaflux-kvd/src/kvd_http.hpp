@@ -132,6 +132,7 @@ class KvHttpServer {
   std::atomic<uint64_t> concurrent_dispatches_{0};
 
   std::mutex upstream_mu_;
+  std::mutex slots_probe_mu_;
   std::mutex slots_mu_;
   std::condition_variable slots_cv_;
   SlotState slot_states_[kMaxSlots];

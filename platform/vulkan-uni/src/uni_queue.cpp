@@ -1931,12 +1931,17 @@ mf_backend_status_v1 UniQueue::wait_timeline_locked(std::uint64_t target_timelin
     std::uint64_t spin_ns =
         std::min<std::uint64_t>(static_cast<std::uint64_t>(cur_spin_us) * 1000ULL, eff_timeout);
     if (prof != nullptr && prof->streak >= 3U) {
-      if (prof->ema_ns >= 500000ULL && prof->ema_ns <= 10000000ULL) {
-        // Adaptive sleep-then-spin for steady 0.5-10 ms GPU batches (e.g. NVMe-Paged layers
-        // ~1.6 ms AND lm_head ~6.3 ms): yield CPU during bulk GPU compute (preserving APU STAPM
-        // power for iGPU), then wake early and zero-syscall poll fence_mapped_.
+      const bool is_steady_graph = ((batch_key & 2U) != 0U);
+      const std::uint64_t presleep_max_ns = is_steady_graph ? 100000000ULL : 10000000ULL;
+      if (prof->ema_ns >= 500000ULL && prof->ema_ns <= presleep_max_ns) {
+        // Adaptive sleep-then-spin for steady 0.5-10 ms GPU batches (NVMe-Paged layers ~1.6 ms,
+        // lm_head ~6.3 ms) AND steady 10-100 ms UniGraph decode batches: yield CPU during bulk
+        // GPU compute (preserving APU STAPM power for iGPU), then wake early and zero-syscall
+        // poll fence_mapped_ (eliminating DRM IRQ / futex / C-state exit latency).
         const std::uint64_t lead_ns =
-            std::clamp<std::uint64_t>(prof->ema_ns >> 4U, 200000ULL, 400000ULL);
+            (prof->ema_ns <= 10000000ULL)
+                ? std::clamp<std::uint64_t>(prof->ema_ns >> 4U, 200000ULL, 400000ULL)
+                : std::clamp<std::uint64_t>(prof->ema_ns >> 5U, 400000ULL, 1200000ULL);
         const std::uint64_t sleep_ns =
             std::min<std::uint64_t>(prof->ema_ns - lead_ns, eff_timeout >> 1U);
         if (sleep_ns >= 150000ULL) {
@@ -1949,12 +1954,14 @@ mf_backend_status_v1 UniQueue::wait_timeline_locked(std::uint64_t target_timelin
           std::this_thread::sleep_for(std::chrono::nanoseconds(sleep_ns));
 #endif
           did_presleep = true;
-          spin_ns = std::min<std::uint64_t>(std::max<std::uint64_t>(spin_ns, 600000ULL),
+          const std::uint64_t min_spin_ns =
+              (prof->ema_ns <= 10000000ULL) ? 600000ULL : (lead_ns << 1U);
+          spin_ns = std::min<std::uint64_t>(std::max<std::uint64_t>(spin_ns, min_spin_ns),
                                             eff_timeout);
         }
-      } else if (prof->ema_ns > 10000000ULL) {
-        // Long GPU batch (>10 ms, e.g. UniGraph decode or prefill): skip early spin and sleep
-        // directly in vkWaitSemaphores so zero APU power is wasted on an impossible early poll.
+      } else if (prof->ema_ns > presleep_max_ns) {
+        // Long variable GPU batch (e.g. >10 ms prefill chunk or >100 ms graph): skip early spin
+        // and sleep directly in vkWaitSemaphores so zero APU power is wasted.
         skip_spin = true;
       }
     }
