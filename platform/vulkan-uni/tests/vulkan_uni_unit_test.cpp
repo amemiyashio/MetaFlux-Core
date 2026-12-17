@@ -979,6 +979,17 @@ void run_tier_roundtrip(const mf_backend_api_v1* api, const mf_backend_vulkan_un
     expected_adds += 1U;
     assert(pwr->restore_power_defaults(inst, 0U) == MF_BACKEND_SUCCESS);
 
+    // 10d. Heterogenous batch shapes (>8 distinct dispatch counts) exercising per-batch-key
+    //      adaptive wait table lookup and LRU replacement without stale sync corruption.
+    for (std::uint32_t batch_n = 1U; batch_n <= 10U; ++batch_n) {
+      for (std::uint32_t d_i = 0U; d_i < batch_n; ++d_i) {
+        const std::uint32_t fl = (d_i + 1U == batch_n) ? MF_VULKAN_UNI_DISPATCH_FLUSH_NOW : 0U;
+        assert(ext->submit_raw_bda(inst, q, mod, &pc, 28U, gx, 1U, 1U, fl) == MF_BACKEND_SUCCESS);
+      }
+      assert(api->synchronize_queue(inst, q, UINT64_C(5000000000)) == MF_BACKEND_SUCCESS);
+      expected_adds += batch_n;
+    }
+
     std::vector<std::uint32_t> async_out(kN, 0U);
     cpy.flags = MF_BACKEND_COPY_FLAG_HOST_DESTINATION;
     cpy.destination = reinterpret_cast<std::uintptr_t>(async_out.data());

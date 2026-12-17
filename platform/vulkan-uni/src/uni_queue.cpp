@@ -1217,6 +1217,7 @@ mf_backend_status_v1 UniQueue::record_dispatch(const UniPipeline& pipeline,
 
   d.cmd_dispatch(cur_slot.cmd, launch.grid[0], launch.grid[1], launch.grid[2]);
   ++cur_slot.dispatch_count;
+  ++dispatches_since_sync_;
   last_recorded_timeline_ = cur_slot.pending_timeline;
   if (out_timeline != nullptr) {
     *out_timeline = cur_slot.pending_timeline;
@@ -1317,6 +1318,7 @@ mf_backend_status_v1 UniQueue::record_raw_bda_dispatch(const UniPipeline& pipeli
   }
   d.cmd_dispatch(slot.cmd, gx, gy, gz);
   ++slot.dispatch_count;
+  ++dispatches_since_sync_;
   last_recorded_timeline_ = slot.pending_timeline;
   device_.committed_work_items.fetch_add(1U, std::memory_order_relaxed);
 
@@ -1398,6 +1400,7 @@ mf_backend_status_v1 UniQueue::record_buffer_copy(VkBuffer src_buffer, VkDeviceS
   check_copy_hazard(slot.cmd, slot.hazard, slot.dispatch_count);
   device_.ddisp().cmd_copy_buffer(slot.cmd, src_buffer, dst_buffer, 1U, &region);
   ++slot.dispatch_count;
+  had_copy_since_sync_ = true;
   last_recorded_timeline_ = slot.pending_timeline;
   if (out_timeline != nullptr) {
     *out_timeline = slot.pending_timeline;
@@ -1616,6 +1619,8 @@ mf_backend_status_v1 UniQueue::replay_graph(const UniGraph& graph,
 
   pending_graphs_[pending_graph_count_++] = chosen_cmd;
   pending_graph_dispatches_ += graph.dispatch_count;
+  dispatches_since_sync_ += graph.dispatch_count;
+  had_graph_since_sync_ = true;
   last_recorded_timeline_ = pending_graph_timeline_;
   if (out_timeline != nullptr) {
     *out_timeline = pending_graph_timeline_;
@@ -1849,6 +1854,13 @@ mf_backend_status_v1 UniQueue::wait_timeline_locked(std::uint64_t target_timelin
     return MF_BACKEND_INVALID_ARGUMENT;
   }
 
+  const std::uint32_t batch_key = (dispatches_since_sync_ << 2U) |
+                                  (had_graph_since_sync_ ? 2U : 0U) |
+                                  (had_copy_since_sync_ ? 1U : 0U);
+  dispatches_since_sync_ = 0U;
+  had_copy_since_sync_ = false;
+  had_graph_since_sync_ = false;
+
   const bool can_use_host_fence = (fence_mapped_ != nullptr && !host_visible_dirty_);
   if (can_use_host_fence) {
     update_completed_from_host_fence_locked();
@@ -1863,23 +1875,56 @@ mf_backend_status_v1 UniQueue::wait_timeline_locked(std::uint64_t target_timelin
   const std::uint32_t cur_spin_us = spin_us_.load(std::memory_order_relaxed);
   const auto wait_t0 = std::chrono::steady_clock::now();
   const bool use_adaptive = adaptive_wait_ && can_use_host_fence && cur_spin_us > 0U &&
-                            cur_spin_us < 1500U && eff_timeout >= 1000000ULL;
+                            cur_spin_us < 1500U && eff_timeout >= 1000000ULL && batch_key != 0U;
+
+  // Per-batch-shape EWMA lookup (e.g. Layer 0 ~0.35ms, Layers 1..27 ~1.6ms, lm_head ~6.3ms,
+  // logits D2H ~0.1ms, UniGraph ~50ms) so heterogenous sync points never clobber each other!
+  WaitProfile* prof = nullptr;
+  if (use_adaptive) {
+    const std::uint64_t tick = ++wait_profile_tick_;
+    std::size_t victim = 0U;
+    std::uint64_t oldest = UINT64_MAX;
+    for (std::size_t i = 0U; i < kWaitProfileSlots; ++i) {
+      if (wait_profiles_[i].key == batch_key) {
+        prof = &wait_profiles_[i];
+        prof->last_use = tick;
+        break;
+      }
+      if (wait_profiles_[i].key == 0U && oldest != 0U) {
+        victim = i;
+        oldest = 0U;
+      } else if (wait_profiles_[i].last_use < oldest) {
+        victim = i;
+        oldest = wait_profiles_[i].last_use;
+      }
+    }
+    if (prof == nullptr) {
+      prof = &wait_profiles_[victim];
+      prof->key = batch_key;
+      prof->streak = 0U;
+      prof->ema_ns = 0U;
+      prof->last_use = tick;
+    }
+  }
+
   auto update_wait_ema = [&](std::uint64_t dt_ns, bool overslept) {
-    if (!use_adaptive) {
+    if (prof == nullptr) {
       return;
     }
     if (overslept) {
-      wait_ema_ns_ = (wait_ema_ns_ * 3U) >> 2U;
-      wait_steady_streak_ = 0U;
+      prof->ema_ns = (prof->ema_ns * 7U) >> 3U;
+      if (prof->streak > 2U) {
+        prof->streak = 2U;
+      }
       return;
     }
-    if (wait_ema_ns_ == 0U || dt_ns < (wait_ema_ns_ >> 1U) || dt_ns > (wait_ema_ns_ << 1U)) {
-      wait_ema_ns_ = dt_ns;
-      wait_steady_streak_ = 1U;
+    if (prof->ema_ns == 0U || dt_ns < (prof->ema_ns >> 1U) || dt_ns > (prof->ema_ns << 1U)) {
+      prof->ema_ns = dt_ns;
+      prof->streak = 1U;
     } else {
-      wait_ema_ns_ = (wait_ema_ns_ * 7U + dt_ns) >> 3U;
-      if (wait_steady_streak_ < 64U) {
-        ++wait_steady_streak_;
+      prof->ema_ns = (prof->ema_ns * 7U + dt_ns) >> 3U;
+      if (prof->streak < 64U) {
+        ++prof->streak;
       }
     }
   };
@@ -1889,14 +1934,15 @@ mf_backend_status_v1 UniQueue::wait_timeline_locked(std::uint64_t target_timelin
     bool skip_spin = false;
     std::uint64_t spin_ns =
         std::min<std::uint64_t>(static_cast<std::uint64_t>(cur_spin_us) * 1000ULL, eff_timeout);
-    if (use_adaptive && wait_steady_streak_ >= 3U) {
-      if (wait_ema_ns_ >= 500000ULL && wait_ema_ns_ <= 5000000ULL) {
-        // Adaptive sleep-then-spin for steady 0.5-5 ms GPU layers (e.g. NVMe-Paged decode):
-        // yield CPU during the bulk of GPU compute (preserving APU STAPM power for the iGPU),
-        // then wake ~250 us early and zero-syscall poll fence_mapped_ to avoid IRQ wake latency.
-        const std::uint64_t lead_ns = 250000ULL;
+    if (prof != nullptr && prof->streak >= 3U) {
+      if (prof->ema_ns >= 500000ULL && prof->ema_ns <= 10000000ULL) {
+        // Adaptive sleep-then-spin for steady 0.5-10 ms GPU batches (e.g. NVMe-Paged layers
+        // ~1.6 ms AND lm_head ~6.3 ms): yield CPU during bulk GPU compute (preserving APU STAPM
+        // power for iGPU), then wake early and zero-syscall poll fence_mapped_.
+        const std::uint64_t lead_ns =
+            std::clamp<std::uint64_t>(prof->ema_ns >> 4U, 200000ULL, 400000ULL);
         const std::uint64_t sleep_ns =
-            std::min<std::uint64_t>(wait_ema_ns_ - lead_ns, eff_timeout >> 1U);
+            std::min<std::uint64_t>(prof->ema_ns - lead_ns, eff_timeout >> 1U);
         if (sleep_ns >= 150000ULL) {
 #if defined(__linux__)
           struct timespec req {};
@@ -1907,11 +1953,11 @@ mf_backend_status_v1 UniQueue::wait_timeline_locked(std::uint64_t target_timelin
           std::this_thread::sleep_for(std::chrono::nanoseconds(sleep_ns));
 #endif
           did_presleep = true;
-          spin_ns = std::min<std::uint64_t>(std::max<std::uint64_t>(spin_ns, 500000ULL),
+          spin_ns = std::min<std::uint64_t>(std::max<std::uint64_t>(spin_ns, 600000ULL),
                                             eff_timeout);
         }
-      } else if (wait_ema_ns_ > 5000000ULL) {
-        // Long GPU batch (>5 ms, e.g. UniGraph decode or prefill): skip early spin and sleep
+      } else if (prof->ema_ns > 10000000ULL) {
+        // Long GPU batch (>10 ms, e.g. UniGraph decode or prefill): skip early spin and sleep
         // directly in vkWaitSemaphores so zero APU power is wasted on an impossible early poll.
         skip_spin = true;
       }
