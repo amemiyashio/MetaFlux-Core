@@ -2562,7 +2562,7 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node,
     uint32_t want_extra = 0U;
     if (g_paged_spec_prefetch_flag) {
         if (hot_slot_count >= 128U) {
-            want_extra = 16U;
+            want_extra = (g_paged_page_bytes <= 65536U) ? 24U : 16U;
         } else if (hot_slot_count >= 96U) {
             want_extra = 12U;
         }
@@ -2799,7 +2799,8 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node,
      * prefetch together to the background spec_worker (zero pager->mu lock on main thread!). */
     uint32_t spec_cap = 0U;
     if (hot_slot_count >= 128U) {
-        spec_cap = 48U; /* 48 x 28 = 1,344 < 1,536 F16 L2 slots (prevents CLOCK L2 thrashing!) */
+        /* 56 x 28 = 1,568 << 3,780 quantized 52 KiB L2 slots (48 x 28 = 1,344 < 1,536 F16 L2 slots). */
+        spec_cap = (g_paged_page_bytes <= 65536U) ? 56U : 48U;
     } else if (hot_slot_count >= 96U) {
         spec_cap = 44U;
     } else if (hot_slot_count >= 64U) {

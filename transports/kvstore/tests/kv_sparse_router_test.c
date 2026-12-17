@@ -328,11 +328,82 @@ static void test_simd_dot_128_and_tail_runner_ups(void) {
   }
 }
 
+static void test_approx_bf16_fused_slice_and_multitenant(void) {
+  mf_kv_sparse_router_opts_t ropts;
+  mf_kv_sparse_router_opts_init_default(&ropts, 128U, 64U);
+  ropts.sink_pages = 2U;
+  ropts.recent_pages = 6U;
+  ropts.min_sparse_ctx_tokens = 512U;
+  ropts.max_indexed_pages = 8192U;
+
+  mf_kv_sparse_router_t* r_exact = NULL;
+  mf_kv_sparse_router_t* r_approx = NULL;
+  assert(mf_kv_sparse_router_create(&ropts, NULL, &r_exact) == MF_KV_OK);
+  assert(mf_kv_sparse_router_create(&ropts, NULL, &r_approx) == MF_KV_OK);
+  mf_kv_sparse_router_set_approx_scores(r_approx, 1);
+
+  float q[128], v[128];
+  for (uint32_t d = 0U; d < 128U; ++d) {
+    q[d] = ((float)((d * 11U + 3U) % 23U) - 11.0f) * 0.08f;
+  }
+  uint32_t seed = 98765U;
+  /* Register 3 contiguous tenants (400 pages each) + 1 extra tail page for tenant 1. */
+  for (uint64_t sid = 1ULL; sid <= 3ULL; ++sid) {
+    for (uint32_t c = 0U; c < 400U; ++c) {
+      for (uint32_t d = 0U; d < 128U; ++d) {
+        seed = seed * 1664525U + 1013904223U;
+        float base = ((float)((int32_t)(seed >> 24) - 128)) * 0.005f;
+        if (sid == 1ULL && (c == 77U || c == 211U || c == 333U)) {
+          base = q[d] * (c == 211U ? 4.0f : (c == 77U ? 3.0f : 2.5f));
+        }
+        v[d] = base;
+      }
+      mf_vkv_page_id_t pid = {sid, 0U, c};
+      assert(mf_kv_sparse_router_register_page(r_exact, pid, v, 64U) == MF_KV_OK);
+      assert(mf_kv_sparse_router_register_page(r_approx, pid, v, 64U) == MF_KV_OK);
+    }
+  }
+  /* Append extra partial tail page (non-contiguous pos in dl[]) for tenant 1. */
+  mf_vkv_page_id_t tail_pid = {1ULL, 0U, 400U};
+  assert(mf_kv_sparse_router_register_page(r_exact, tail_pid, v, 17U) == MF_KV_OK);
+  assert(mf_kv_sparse_router_register_page(r_approx, tail_pid, v, 17U) == MF_KV_OK);
+
+  mf_kv_sparse_selection_t se, sa;
+  mf_vkv_page_id_t re[MF_SPARSE_MAX_SELECTED], ra[MF_SPARSE_MAX_SELECTED];
+  uint32_t rne = 0U, rna = 0U;
+  assert(mf_kv_sparse_router_select_ex(r_exact, 1ULL, 0U, q, 24U, 16U, &se, re, &rne) == MF_KV_OK);
+  assert(mf_kv_sparse_router_select_ex(r_approx, 1ULL, 0U, q, 24U, 16U, &sa, ra, &rna) == MF_KV_OK);
+  assert(sa.evaluated_pages == 401U && sa.total_ctx_tokens == 400U * 64U + 17U);
+  assert(sa.count == se.count && sa.count == 32U && rna == rne && rna == 16U);
+  for (uint32_t i = 0U; i < sa.count; ++i) {
+    assert(sa.pages[i].seq_id == 1ULL);
+    assert(sa.pages[i].chunk_idx == se.pages[i].chunk_idx);
+  }
+  for (uint32_t i = 0U; i < rna; ++i) {
+    assert(ra[i].seq_id == 1ULL);
+    assert(ra[i].chunk_idx == re[i].chunk_idx);
+  }
+
+  /* Verify truncate + free_sequence rebuilds per-sequence slices cleanly. */
+  assert(mf_kv_sparse_router_free_sequence(r_approx, 2ULL) == 400U);
+  assert(mf_kv_sparse_router_truncate_layer(r_approx, 1ULL, 0U, 300U) == 101U);
+  assert(mf_kv_sparse_router_select_ex(r_approx, 1ULL, 0U, q, 16U, 8U, &sa, ra, &rna) == MF_KV_OK);
+  assert(sa.evaluated_pages == 300U && sa.total_ctx_tokens == 300U * 64U);
+  assert(sa.count == 24U && rna == 8U);
+  for (uint32_t i = 0U; i < sa.count; ++i) {
+    assert(sa.pages[i].seq_id == 1ULL && sa.pages[i].chunk_idx < 300U);
+  }
+
+  mf_kv_sparse_router_destroy(r_exact);
+  mf_kv_sparse_router_destroy(r_approx);
+}
+
 int main(void) {
   test_64k_sparse_routing_and_pipeline_overlap();
   test_multitenant_eviction_tombstone_no_dup();
   test_layer_truncate_preserves_recent_and_other_tenants();
   test_simd_dot_128_and_tail_runner_ups();
+  test_approx_bf16_fused_slice_and_multitenant();
   printf("metaflux.transport.kv-sparse-router.unit: ALL PASSED\n");
   return 0;
 }

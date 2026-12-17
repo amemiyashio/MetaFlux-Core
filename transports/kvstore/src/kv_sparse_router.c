@@ -24,6 +24,22 @@ typedef struct mf_landmark_entry_s {
   uint8_t reserved[3];
 } mf_landmark_entry_t;
 
+#define MF_SPARSE_MAX_SEQ_SLICES 16U
+#define MF_SPARSE_MAX_SEQ_EXTRAS 8U
+
+typedef struct mf_layer_seq_slice_s {
+  uint64_t seq_id;
+  uint32_t dense_first;
+  uint32_t dense_len;
+  uint32_t count;
+  uint32_t total_tokens;
+  uint32_t max_chunk_idx;
+  uint32_t extra_count;
+  uint32_t extra_pos[MF_SPARSE_MAX_SEQ_EXTRAS];
+  uint8_t usable;
+  uint8_t reserved[3];
+} mf_layer_seq_slice_t;
+
 typedef struct mf_layer_dense_s {
   uint32_t count;
   uint32_t cap;
@@ -32,6 +48,8 @@ typedef struct mf_layer_dense_s {
   uint32_t* entry_slots; /* direct index into router->landmarks[] (0 hash probes on refine) */
   float* vecs;           /* [count * summary_dim] contiguous for L2/L3 sequential dot_f32 */
   uint16_t* vecs_bf16;   /* [count * 128] BF16 landmarks (256 B/page, 2x smaller, vdpbf16ps!) */
+  uint32_t num_slices;
+  mf_layer_seq_slice_t slices[MF_SPARSE_MAX_SEQ_SLICES];
 } mf_layer_dense_t;
 
 typedef struct mf_cand_s {
@@ -152,12 +170,6 @@ __attribute__((target("avx512bf16,avx512f"))) static uint32_t score_layer_128_bf
   while (i < n) {
     if (i + 3U < n && ids[i].seq_id == seq_id && ids[i + 1U].seq_id == seq_id &&
         ids[i + 2U].seq_id == seq_id && ids[i + 3U].seq_id == seq_id) {
-      if (i + 7U < n) {
-        __builtin_prefetch(vecs + (size_t)(i + 4U) * 128U, 0, 1);
-        __builtin_prefetch(vecs + (size_t)(i + 5U) * 128U, 0, 1);
-        __builtin_prefetch(vecs + (size_t)(i + 6U) * 128U, 0, 1);
-        __builtin_prefetch(vecs + (size_t)(i + 7U) * 128U, 0, 1);
-      }
       const uint16_t* v0 = vecs + (size_t)(i + 0U) * 128U;
       const uint16_t* v1 = vecs + (size_t)(i + 1U) * 128U;
       const uint16_t* v2 = vecs + (size_t)(i + 2U) * 128U;
@@ -466,6 +478,70 @@ static int ensure_fallback_landmarks(mf_kv_sparse_router_t* r) {
   return (r->landmarks != NULL) ? 0 : -1;
 }
 
+static inline mf_layer_seq_slice_t* layer_dense_find_slice(
+    mf_layer_dense_t* dl, uint64_t seq_id) {
+  for (uint32_t i = 0U; i < dl->num_slices; ++i) {
+    if (dl->slices[i].seq_id == seq_id) return &dl->slices[i];
+  }
+  return NULL;
+}
+
+static void layer_dense_track_append(mf_layer_dense_t* dl, uint32_t pos,
+                                     mf_vkv_page_id_t id,
+                                     uint32_t token_count) {
+  mf_layer_seq_slice_t* s = layer_dense_find_slice(dl, id.seq_id);
+  if (s != NULL) {
+    s->count++;
+    s->total_tokens += token_count;
+    if (id.chunk_idx > s->max_chunk_idx) s->max_chunk_idx = id.chunk_idx;
+    if (s->usable) {
+      if (s->extra_count == 0U && pos == s->dense_first + s->dense_len &&
+          id.chunk_idx == s->dense_len) {
+        s->dense_len++;
+      } else if (s->extra_count < MF_SPARSE_MAX_SEQ_EXTRAS) {
+        s->extra_pos[s->extra_count++] = pos;
+      } else {
+        s->usable = 0U;
+      }
+    }
+    return;
+  }
+  if (dl->num_slices < MF_SPARSE_MAX_SEQ_SLICES) {
+    s = &dl->slices[dl->num_slices++];
+    memset(s, 0, sizeof(*s));
+    s->seq_id = id.seq_id;
+    s->count = 1U;
+    s->total_tokens = token_count;
+    s->max_chunk_idx = id.chunk_idx;
+    if (id.chunk_idx == 0U) {
+      s->dense_first = pos;
+      s->dense_len = 1U;
+      s->usable = 1U;
+    } else {
+      s->extra_pos[0] = pos;
+      s->extra_count = 1U;
+      s->usable = 1U;
+    }
+  }
+}
+
+static void layer_dense_rebuild_slices(mf_layer_dense_t* dl) {
+  dl->num_slices = 0U;
+  for (uint32_t i = 0U; i < dl->count; ++i) {
+    layer_dense_track_append(dl, i, dl->ids[i], dl->token_counts[i]);
+  }
+}
+
+static void* realloc_aligned64(void* old_ptr, size_t old_bytes, size_t new_bytes) {
+  void* p = NULL;
+  if (posix_memalign(&p, 64U, new_bytes) != 0 || p == NULL) return NULL;
+  if (old_ptr != NULL && old_bytes > 0U) {
+    memcpy(p, old_ptr, (old_bytes < new_bytes) ? old_bytes : new_bytes);
+  }
+  free(old_ptr);
+  return p;
+}
+
 static int layer_dense_append(mf_layer_dense_t* dl, uint32_t dim, int use_bf16,
                               int keep_f32, uint32_t entry_slot,
                               mf_vkv_page_id_t id, uint32_t token_count,
@@ -485,14 +561,16 @@ static int layer_dense_append(mf_layer_dense_t* dl, uint32_t dim, int use_bf16,
     if (n_es == NULL) return -1;
     dl->entry_slots = n_es;
     if (use_bf16) {
-      uint16_t* n_bf16 = (uint16_t*)realloc(
-          dl->vecs_bf16, (size_t)new_cap * (size_t)dim * sizeof(uint16_t));
+      uint16_t* n_bf16 = (uint16_t*)realloc_aligned64(
+          dl->vecs_bf16, (size_t)dl->count * (size_t)dim * sizeof(uint16_t),
+          (size_t)new_cap * (size_t)dim * sizeof(uint16_t));
       if (n_bf16 == NULL) return -1;
       dl->vecs_bf16 = n_bf16;
     }
     if (keep_f32) {
-      float* n_vecs = (float*)realloc(
-          dl->vecs, (size_t)new_cap * (size_t)dim * sizeof(float));
+      float* n_vecs = (float*)realloc_aligned64(
+          dl->vecs, (size_t)dl->count * (size_t)dim * sizeof(float),
+          (size_t)new_cap * (size_t)dim * sizeof(float));
       if (n_vecs == NULL) return -1;
       dl->vecs = n_vecs;
     }
@@ -510,6 +588,7 @@ static int layer_dense_append(mf_layer_dense_t* dl, uint32_t dim, int use_bf16,
   if (keep_f32) {
     memcpy(dl->vecs + (size_t)pos * (size_t)dim, vec, (size_t)dim * sizeof(float));
   }
+  layer_dense_track_append(dl, pos, id, token_count);
   if (out_pos != NULL) *out_pos = pos;
   return 0;
 }
@@ -614,7 +693,12 @@ int mf_kv_sparse_router_register_page(mf_kv_sparse_router_t* router,
           mf_layer_dense_t* dl = &router->layers[page_id.layer_id];
           uint32_t dp = router->entries[idx].dense_pos;
           if (dp < dl->count) {
+            const uint32_t old_tc = dl->token_counts[dp];
             dl->token_counts[dp] = tc;
+            mf_layer_seq_slice_t* s = layer_dense_find_slice(dl, page_id.seq_id);
+            if (s != NULL) {
+              s->total_tokens = s->total_tokens - old_tc + tc;
+            }
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
             if (router->use_bf16) {
               pack_f32_to_bf16_128_avx512(
@@ -707,7 +791,10 @@ uint32_t mf_kv_sparse_router_free_sequence(mf_kv_sparse_router_t* router,
       }
       w++;
     }
-    dl->count = w;
+    if (w != dl->count) {
+      dl->count = w;
+      layer_dense_rebuild_slices(dl);
+    }
   }
   if (router->landmarks != NULL) {
     for (uint32_t i = 0U; i < router->max_pages; ++i) {
@@ -770,7 +857,10 @@ uint32_t mf_kv_sparse_router_truncate_layer(mf_kv_sparse_router_t* router,
       }
       w++;
     }
-    dl->count = w;
+    if (w != dl->count) {
+      dl->count = w;
+      layer_dense_rebuild_slices(dl);
+    }
   } else {
     for (uint32_t i = 0U; i < router->max_pages; ++i) {
       if (router->entries[i].occupied == MF_LM_LIVE &&
@@ -817,6 +907,374 @@ static inline int cand_better(mf_cand_t a, mf_cand_t b) {
   if (a.score != b.score) return a.score > b.score;
   return a.id.chunk_idx < b.id.chunk_idx;
 }
+
+static inline void topk_min_heap_push(mf_cand_t* out_top, uint32_t* io_hsz,
+                                      uint32_t k, float* io_min_sc,
+                                      mf_cand_t c) {
+  uint32_t hsz = *io_hsz;
+  if (hsz < k) {
+    uint32_t pos = hsz++;
+    out_top[pos] = c;
+    while (pos > 0U) {
+      uint32_t par = (pos - 1U) >> 1U;
+      if (cand_better(out_top[par], out_top[pos])) {
+        mf_cand_t tmp = out_top[par];
+        out_top[par] = out_top[pos];
+        out_top[pos] = tmp;
+        pos = par;
+      } else {
+        break;
+      }
+    }
+    *io_hsz = hsz;
+    if (hsz == k) *io_min_sc = out_top[0].score;
+  } else if (c.score > *io_min_sc ||
+             (c.score == *io_min_sc && c.id.chunk_idx < out_top[0].id.chunk_idx)) {
+    out_top[0] = c;
+    uint32_t pos = 0U;
+    for (;;) {
+      uint32_t l = (pos << 1U) + 1U;
+      if (l >= k) break;
+      uint32_t r = l + 1U;
+      uint32_t worst = (r < k && cand_better(out_top[l], out_top[r])) ? r : l;
+      if (cand_better(out_top[pos], out_top[worst])) {
+        mf_cand_t tmp = out_top[pos];
+        out_top[pos] = out_top[worst];
+        out_top[worst] = tmp;
+        pos = worst;
+      } else {
+        break;
+      }
+    }
+    *io_min_sc = out_top[0].score;
+  }
+}
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+typedef struct mf_fast_cand_s {
+  uint32_t chunk_idx;
+  float score;
+} mf_fast_cand_t;
+
+static inline int fcand_better(mf_fast_cand_t a, mf_fast_cand_t b) {
+  if (a.score != b.score) return a.score > b.score;
+  return a.chunk_idx < b.chunk_idx;
+}
+
+static inline void sort_fcands_score_desc(mf_fast_cand_t* arr, uint32_t n) {
+  for (uint32_t i = 1U; i < n; ++i) {
+    mf_fast_cand_t v = arr[i];
+    uint32_t j = i;
+    while (j > 0U && fcand_better(v, arr[j - 1U])) {
+      arr[j] = arr[j - 1U];
+      --j;
+    }
+    arr[j] = v;
+  }
+}
+
+static inline void fast_topk_min_heap_push(mf_fast_cand_t* out_top,
+                                           uint32_t* io_hsz, uint32_t k,
+                                           float* io_min_sc, mf_fast_cand_t c) {
+  uint32_t hsz = *io_hsz;
+  if (hsz < k) {
+    uint32_t pos = hsz++;
+    out_top[pos] = c;
+    while (pos > 0U) {
+      uint32_t par = (pos - 1U) >> 1U;
+      if (fcand_better(out_top[par], out_top[pos])) {
+        mf_fast_cand_t tmp = out_top[par];
+        out_top[par] = out_top[pos];
+        out_top[pos] = tmp;
+        pos = par;
+      } else {
+        break;
+      }
+    }
+    *io_hsz = hsz;
+    if (hsz == k) *io_min_sc = out_top[0].score;
+  } else if (c.score > *io_min_sc ||
+             (c.score == *io_min_sc && c.chunk_idx < out_top[0].chunk_idx)) {
+    out_top[0] = c;
+    uint32_t pos = 0U;
+    for (;;) {
+      uint32_t l = (pos << 1U) + 1U;
+      if (l >= k) break;
+      uint32_t r = l + 1U;
+      uint32_t worst = (r < k && fcand_better(out_top[l], out_top[r])) ? r : l;
+      if (fcand_better(out_top[pos], out_top[worst])) {
+        mf_fast_cand_t tmp = out_top[pos];
+        out_top[pos] = out_top[worst];
+        out_top[worst] = tmp;
+        pos = worst;
+      } else {
+        break;
+      }
+    }
+    *io_min_sc = out_top[0].score;
+  }
+}
+
+/* Zero-metadata-scan contiguous AVX-512 BF16 (vdpbf16ps) + SIMD v_min gate + inline
+ * 8-byte compact top-K min-heap over a per-sequence contiguous dense slice: touches
+ * ONLY 64B-aligned vecs_bf16[] for the active tenant's middle pages. */
+__attribute__((target("avx512bf16,avx512f"))) static uint32_t
+score_and_select_128_bf16_slice_avx512(
+    const mf_layer_dense_t* dl, const mf_layer_seq_slice_t* sl, uint32_t layer_id,
+    const float* q, uint32_t sink_end, uint32_t recent_start, uint32_t want_total,
+    mf_vkv_page_id_t* out_mand, uint32_t* out_n_mand, mf_fast_cand_t* out_top) {
+  const __m512bh q0 = _mm512_cvtne2ps_pbh(_mm512_loadu_ps(q + 16U), _mm512_loadu_ps(q + 0U));
+  const __m512bh q1 = _mm512_cvtne2ps_pbh(_mm512_loadu_ps(q + 48U), _mm512_loadu_ps(q + 32U));
+  const __m512bh q2 = _mm512_cvtne2ps_pbh(_mm512_loadu_ps(q + 80U), _mm512_loadu_ps(q + 64U));
+  const __m512bh q3 = _mm512_cvtne2ps_pbh(_mm512_loadu_ps(q + 112U), _mm512_loadu_ps(q + 96U));
+  const __m512 z = _mm512_setzero_ps();
+
+  const uint64_t seq_id = sl->seq_id;
+  const uint32_t dlen = sl->dense_len;
+  const uint16_t* base_vecs = dl->vecs_bf16 + (size_t)sl->dense_first * 128U;
+
+  uint32_t n_mand = 0U;
+  const uint32_t s_end = (sink_end < dlen) ? sink_end : dlen;
+  for (uint32_t c = 0U; c < s_end && n_mand < MF_SPARSE_MAX_SELECTED; ++c) {
+    out_mand[n_mand].seq_id = seq_id;
+    out_mand[n_mand].layer_id = layer_id;
+    out_mand[n_mand].chunk_idx = c;
+    n_mand++;
+  }
+  const uint32_t r_beg = (recent_start > s_end) ? recent_start : s_end;
+  for (uint32_t c = r_beg; c < dlen && n_mand < MF_SPARSE_MAX_SELECTED; ++c) {
+    out_mand[n_mand].seq_id = seq_id;
+    out_mand[n_mand].layer_id = layer_id;
+    out_mand[n_mand].chunk_idx = c;
+    n_mand++;
+  }
+
+  uint32_t hsz = 0U;
+  float min_sc = -INFINITY;
+  __m128 v_min = _mm_set1_ps(min_sc);
+
+  const uint32_t mid_end = (recent_start < dlen) ? recent_start : dlen;
+  if (want_total > 0U && s_end < mid_end) {
+    uint32_t c = s_end;
+    const uint16_t* vp = base_vecs + (size_t)c * 128U;
+    for (; c + 3U < mid_end; c += 4U, vp += 512U) {
+      __m512 s0 = _mm512_dpbf16_ps(z, q0, (__m512bh)_mm512_load_si512((const void*)(vp + 0U)));
+      __m512 s1 = _mm512_dpbf16_ps(z, q0, (__m512bh)_mm512_load_si512((const void*)(vp + 128U)));
+      __m512 s2 = _mm512_dpbf16_ps(z, q0, (__m512bh)_mm512_load_si512((const void*)(vp + 256U)));
+      __m512 s3 = _mm512_dpbf16_ps(z, q0, (__m512bh)_mm512_load_si512((const void*)(vp + 384U)));
+
+      s0 = _mm512_dpbf16_ps(s0, q1, (__m512bh)_mm512_load_si512((const void*)(vp + 32U)));
+      s1 = _mm512_dpbf16_ps(s1, q1, (__m512bh)_mm512_load_si512((const void*)(vp + 160U)));
+      s2 = _mm512_dpbf16_ps(s2, q1, (__m512bh)_mm512_load_si512((const void*)(vp + 288U)));
+      s3 = _mm512_dpbf16_ps(s3, q1, (__m512bh)_mm512_load_si512((const void*)(vp + 416U)));
+
+      s0 = _mm512_dpbf16_ps(s0, q2, (__m512bh)_mm512_load_si512((const void*)(vp + 64U)));
+      s1 = _mm512_dpbf16_ps(s1, q2, (__m512bh)_mm512_load_si512((const void*)(vp + 192U)));
+      s2 = _mm512_dpbf16_ps(s2, q2, (__m512bh)_mm512_load_si512((const void*)(vp + 320U)));
+      s3 = _mm512_dpbf16_ps(s3, q2, (__m512bh)_mm512_load_si512((const void*)(vp + 448U)));
+
+      s0 = _mm512_dpbf16_ps(s0, q3, (__m512bh)_mm512_load_si512((const void*)(vp + 96U)));
+      s1 = _mm512_dpbf16_ps(s1, q3, (__m512bh)_mm512_load_si512((const void*)(vp + 224U)));
+      s2 = _mm512_dpbf16_ps(s2, q3, (__m512bh)_mm512_load_si512((const void*)(vp + 352U)));
+      s3 = _mm512_dpbf16_ps(s3, q3, (__m512bh)_mm512_load_si512((const void*)(vp + 480U)));
+
+      __m256 y0 = _mm256_add_ps(
+          _mm512_castps512_ps256(s0),
+          _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(s0), 1)));
+      __m256 y1 = _mm256_add_ps(
+          _mm512_castps512_ps256(s1),
+          _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(s1), 1)));
+      __m256 y2 = _mm256_add_ps(
+          _mm512_castps512_ps256(s2),
+          _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(s2), 1)));
+      __m256 y3 = _mm256_add_ps(
+          _mm512_castps512_ps256(s3),
+          _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(s3), 1)));
+
+      __m128 r0 = _mm_add_ps(_mm256_castps256_ps128(y0), _mm256_extractf128_ps(y0, 1));
+      __m128 r1 = _mm_add_ps(_mm256_castps256_ps128(y1), _mm256_extractf128_ps(y1, 1));
+      __m128 r2 = _mm_add_ps(_mm256_castps256_ps128(y2), _mm256_extractf128_ps(y2, 1));
+      __m128 r3 = _mm_add_ps(_mm256_castps256_ps128(y3), _mm256_extractf128_ps(y3, 1));
+
+      _MM_TRANSPOSE4_PS(r0, r1, r2, r3);
+      __m128 sums = _mm_add_ps(_mm_add_ps(r0, r1), _mm_add_ps(r2, r3));
+      const int mask = _mm_movemask_ps(_mm_cmpge_ps(sums, v_min));
+      if (__builtin_expect(mask != 0, 0)) {
+        float sc[4];
+        _mm_storeu_ps(sc, sums);
+        for (uint32_t j = 0U; j < 4U; ++j) {
+          if (mask & (1 << j)) {
+            mf_fast_cand_t cand = {c + j, sc[j]};
+            fast_topk_min_heap_push(out_top, &hsz, want_total, &min_sc, cand);
+          }
+        }
+        v_min = _mm_set1_ps(min_sc);
+      }
+    }
+    for (; c < mid_end; ++c, vp += 128U) {
+      __m512 s = _mm512_dpbf16_ps(z, q0, (__m512bh)_mm512_load_si512((const void*)(vp + 0U)));
+      s = _mm512_dpbf16_ps(s, q1, (__m512bh)_mm512_load_si512((const void*)(vp + 32U)));
+      s = _mm512_dpbf16_ps(s, q2, (__m512bh)_mm512_load_si512((const void*)(vp + 64U)));
+      s = _mm512_dpbf16_ps(s, q3, (__m512bh)_mm512_load_si512((const void*)(vp + 96U)));
+      mf_fast_cand_t cand = {c, _mm512_reduce_add_ps(s)};
+      fast_topk_min_heap_push(out_top, &hsz, want_total, &min_sc, cand);
+    }
+  }
+
+  for (uint32_t e = 0U; e < sl->extra_count; ++e) {
+    const uint32_t pos = sl->extra_pos[e];
+    const mf_vkv_page_id_t pid = dl->ids[pos];
+    if (pid.chunk_idx < sink_end || pid.chunk_idx >= recent_start) {
+      if (n_mand < MF_SPARSE_MAX_SELECTED) {
+        out_mand[n_mand++] = pid;
+      }
+    } else if (want_total > 0U) {
+      const uint16_t* v = dl->vecs_bf16 + (size_t)pos * 128U;
+      __m512 s = _mm512_dpbf16_ps(z, q0, (__m512bh)_mm512_load_si512((const void*)(v + 0U)));
+      s = _mm512_dpbf16_ps(s, q1, (__m512bh)_mm512_load_si512((const void*)(v + 32U)));
+      s = _mm512_dpbf16_ps(s, q2, (__m512bh)_mm512_load_si512((const void*)(v + 64U)));
+      s = _mm512_dpbf16_ps(s, q3, (__m512bh)_mm512_load_si512((const void*)(v + 96U)));
+      mf_fast_cand_t cand = {pid.chunk_idx, _mm512_reduce_add_ps(s)};
+      fast_topk_min_heap_push(out_top, &hsz, want_total, &min_sc, cand);
+    }
+  }
+
+  *out_n_mand = n_mand;
+  return hsz;
+}
+
+/* Fused single-pass AVX-512 BF16 (vdpbf16ps) + SIMD v_min gate + inline top-K min-heap:
+ * eliminates the 22+ KiB scratch_all[] write+read pass, skips dot products for mandatory
+ * sink/recent pages and inactive multi-tenant blocks (4-at-a-time), and rejects ~96% of
+ * 4-page blocks in one _mm_movemask_ps(_mm_cmpge_ps(sums, v_min)). */
+__attribute__((target("avx512bf16,avx512f"))) static uint32_t
+score_and_select_128_bf16_fused_avx512(
+    const mf_vkv_page_id_t* ids, const uint16_t* vecs, uint32_t n,
+    uint64_t seq_id, const float* q, uint32_t sink_end, uint32_t recent_start,
+    uint32_t want_total, mf_vkv_page_id_t* out_mand, uint32_t* out_n_mand,
+    mf_cand_t* out_top) {
+  const __m512bh q0 = _mm512_cvtne2ps_pbh(_mm512_loadu_ps(q + 16U), _mm512_loadu_ps(q + 0U));
+  const __m512bh q1 = _mm512_cvtne2ps_pbh(_mm512_loadu_ps(q + 48U), _mm512_loadu_ps(q + 32U));
+  const __m512bh q2 = _mm512_cvtne2ps_pbh(_mm512_loadu_ps(q + 80U), _mm512_loadu_ps(q + 64U));
+  const __m512bh q3 = _mm512_cvtne2ps_pbh(_mm512_loadu_ps(q + 112U), _mm512_loadu_ps(q + 96U));
+  const __m512 z = _mm512_setzero_ps();
+
+  uint32_t n_mand = 0U;
+  uint32_t hsz = 0U;
+  float min_sc = -FLT_MAX;
+  __m128 v_min = _mm_set1_ps(min_sc);
+
+  uint32_t i = 0U;
+  while (i < n) {
+    if (i + 3U < n) {
+      const uint64_t s0_id = ids[i + 0U].seq_id;
+      const uint64_t s1_id = ids[i + 1U].seq_id;
+      const uint64_t s2_id = ids[i + 2U].seq_id;
+      const uint64_t s3_id = ids[i + 3U].seq_id;
+      if (s0_id != seq_id && s1_id != seq_id && s2_id != seq_id && s3_id != seq_id) {
+        i += 4U;
+        continue;
+      }
+      if (s0_id == seq_id && s1_id == seq_id && s2_id == seq_id && s3_id == seq_id) {
+        const uint32_t c0 = ids[i + 0U].chunk_idx;
+        const uint32_t c1 = ids[i + 1U].chunk_idx;
+        const uint32_t c2 = ids[i + 2U].chunk_idx;
+        const uint32_t c3 = ids[i + 3U].chunk_idx;
+        if (c0 >= sink_end && c0 < recent_start && c1 >= sink_end && c1 < recent_start &&
+            c2 >= sink_end && c2 < recent_start && c3 >= sink_end && c3 < recent_start) {
+          if (want_total > 0U) {
+            const uint16_t* v0 = vecs + (size_t)(i + 0U) * 128U;
+            const uint16_t* v1 = vecs + (size_t)(i + 1U) * 128U;
+            const uint16_t* v2 = vecs + (size_t)(i + 2U) * 128U;
+            const uint16_t* v3 = vecs + (size_t)(i + 3U) * 128U;
+
+            __m512 s0 = _mm512_dpbf16_ps(z, q0, (__m512bh)_mm512_loadu_si512((const void*)(v0 + 0U)));
+            __m512 s1 = _mm512_dpbf16_ps(z, q0, (__m512bh)_mm512_loadu_si512((const void*)(v1 + 0U)));
+            __m512 s2 = _mm512_dpbf16_ps(z, q0, (__m512bh)_mm512_loadu_si512((const void*)(v2 + 0U)));
+            __m512 s3 = _mm512_dpbf16_ps(z, q0, (__m512bh)_mm512_loadu_si512((const void*)(v3 + 0U)));
+
+            s0 = _mm512_dpbf16_ps(s0, q1, (__m512bh)_mm512_loadu_si512((const void*)(v0 + 32U)));
+            s1 = _mm512_dpbf16_ps(s1, q1, (__m512bh)_mm512_loadu_si512((const void*)(v1 + 32U)));
+            s2 = _mm512_dpbf16_ps(s2, q1, (__m512bh)_mm512_loadu_si512((const void*)(v2 + 32U)));
+            s3 = _mm512_dpbf16_ps(s3, q1, (__m512bh)_mm512_loadu_si512((const void*)(v3 + 32U)));
+
+            s0 = _mm512_dpbf16_ps(s0, q2, (__m512bh)_mm512_loadu_si512((const void*)(v0 + 64U)));
+            s1 = _mm512_dpbf16_ps(s1, q2, (__m512bh)_mm512_loadu_si512((const void*)(v1 + 64U)));
+            s2 = _mm512_dpbf16_ps(s2, q2, (__m512bh)_mm512_loadu_si512((const void*)(v2 + 64U)));
+            s3 = _mm512_dpbf16_ps(s3, q2, (__m512bh)_mm512_loadu_si512((const void*)(v3 + 64U)));
+
+            s0 = _mm512_dpbf16_ps(s0, q3, (__m512bh)_mm512_loadu_si512((const void*)(v0 + 96U)));
+            s1 = _mm512_dpbf16_ps(s1, q3, (__m512bh)_mm512_loadu_si512((const void*)(v1 + 96U)));
+            s2 = _mm512_dpbf16_ps(s2, q3, (__m512bh)_mm512_loadu_si512((const void*)(v2 + 96U)));
+            s3 = _mm512_dpbf16_ps(s3, q3, (__m512bh)_mm512_loadu_si512((const void*)(v3 + 96U)));
+
+            __m256 y0 = _mm256_add_ps(
+                _mm512_castps512_ps256(s0),
+                _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(s0), 1)));
+            __m256 y1 = _mm256_add_ps(
+                _mm512_castps512_ps256(s1),
+                _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(s1), 1)));
+            __m256 y2 = _mm256_add_ps(
+                _mm512_castps512_ps256(s2),
+                _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(s2), 1)));
+            __m256 y3 = _mm256_add_ps(
+                _mm512_castps512_ps256(s3),
+                _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(s3), 1)));
+
+            __m128 r0 = _mm_add_ps(_mm256_castps256_ps128(y0), _mm256_extractf128_ps(y0, 1));
+            __m128 r1 = _mm_add_ps(_mm256_castps256_ps128(y1), _mm256_extractf128_ps(y1, 1));
+            __m128 r2 = _mm_add_ps(_mm256_castps256_ps128(y2), _mm256_extractf128_ps(y2, 1));
+            __m128 r3 = _mm_add_ps(_mm256_castps256_ps128(y3), _mm256_extractf128_ps(y3, 1));
+
+            _MM_TRANSPOSE4_PS(r0, r1, r2, r3);
+            __m128 sums = _mm_add_ps(_mm_add_ps(r0, r1), _mm_add_ps(r2, r3));
+            const int mask = (hsz < want_total) ? 0xF : _mm_movemask_ps(_mm_cmpge_ps(sums, v_min));
+            if (__builtin_expect(mask != 0, 0)) {
+              float sc[4];
+              _mm_storeu_ps(sc, sums);
+              for (uint32_t j = 0U; j < 4U; ++j) {
+                if (mask & (1 << j)) {
+                  mf_cand_t c;
+                  c.id = ids[i + j];
+                  c.score = sc[j];
+                  c.slot = 0U;
+                  topk_min_heap_push(out_top, &hsz, want_total, &min_sc, c);
+                }
+              }
+              v_min = _mm_set1_ps(min_sc);
+            }
+          }
+          i += 4U;
+          continue;
+        }
+      }
+    }
+    if (ids[i].seq_id == seq_id) {
+      const uint32_t cidx = ids[i].chunk_idx;
+      if (cidx < sink_end || cidx >= recent_start) {
+        if (n_mand < MF_SPARSE_MAX_SELECTED) {
+          out_mand[n_mand++] = ids[i];
+        }
+      } else if (want_total > 0U) {
+        const uint16_t* v = vecs + (size_t)i * 128U;
+        __m512 s = _mm512_dpbf16_ps(z, q0, (__m512bh)_mm512_loadu_si512((const void*)(v + 0U)));
+        s = _mm512_dpbf16_ps(s, q1, (__m512bh)_mm512_loadu_si512((const void*)(v + 32U)));
+        s = _mm512_dpbf16_ps(s, q2, (__m512bh)_mm512_loadu_si512((const void*)(v + 64U)));
+        s = _mm512_dpbf16_ps(s, q3, (__m512bh)_mm512_loadu_si512((const void*)(v + 96U)));
+        mf_cand_t c;
+        c.id = ids[i];
+        c.score = _mm512_reduce_add_ps(s);
+        c.slot = 0U;
+        topk_min_heap_push(out_top, &hsz, want_total, &min_sc, c);
+        v_min = _mm_set1_ps(min_sc);
+      }
+    }
+    ++i;
+  }
+  *out_n_mand = n_mand;
+  return hsz;
+}
+#endif
 
 static inline void sort_cands_score_desc(mf_cand_t* arr, uint32_t n) {
   for (uint32_t i = 1U; i < n; ++i) {
@@ -932,11 +1390,124 @@ int mf_kv_sparse_router_select_ex(mf_kv_sparse_router_t* router, uint64_t seq_id
   if (layer_id < MF_SPARSE_FAST_LAYERS) {
     const mf_layer_dense_t* dl = &router->layers[layer_id];
     const uint32_t n = dl->count;
+    const mf_vkv_page_id_t* ids = dl->ids;
+    const uint32_t* tcs = dl->token_counts;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    /* Fused single-pass AVX-512 BF16 sparse hot path (approx_scores=1): prefers the
+     * O(1) per-sequence contiguous dense slice (zero ids[]/token_counts[] scan and zero
+     * inactive-tenant memory traffic), falling back to the general fused scanner. */
+    if (router->use_bf16 && router->approx_scores && dl->vecs_bf16 != NULL) {
+      const mf_layer_seq_slice_t* sl = NULL;
+      for (uint32_t si = 0U; si < dl->num_slices; ++si) {
+        if (dl->slices[si].seq_id == seq_id) {
+          sl = &dl->slices[si];
+          break;
+        }
+      }
+      if (sl != NULL && sl->usable) {
+        match_count = sl->count;
+        total_tokens = sl->total_tokens;
+        max_chunk_idx = sl->max_chunk_idx;
+      } else {
+        for (uint32_t i = 0U; i < n; ++i) {
+          if (ids[i].seq_id != seq_id) continue;
+          match_count++;
+          total_tokens += tcs[i];
+          if (ids[i].chunk_idx > max_chunk_idx) max_chunk_idx = ids[i].chunk_idx;
+        }
+      }
+      if (match_count == 0U) {
+        router->select_calls++;
+        out_sel->evaluated_pages = 0U;
+        out_sel->total_ctx_tokens = 0U;
+        return MF_KV_OK;
+      }
+      if (total_tokens >= router->min_sparse_ctx_tokens ||
+          match_count > MF_SPARSE_MAX_SELECTED) {
+        router->select_calls++;
+        out_sel->evaluated_pages = match_count;
+        out_sel->total_ctx_tokens = total_tokens;
+        router->total_pages_evaluated += match_count;
+
+        const uint32_t sink_end = router->sink_pages;
+        const uint32_t recent_start = (max_chunk_idx + 1U > router->recent_pages)
+                                          ? (max_chunk_idx + 1U - router->recent_pages)
+                                          : 0U;
+        uint32_t want_total = top_k_cold + ((out_runner_ups != NULL) ? spec_extra : 0U);
+        if (want_total > MF_SPARSE_MAX_SELECTED) want_total = MF_SPARSE_MAX_SELECTED;
+
+        mf_vkv_page_id_t mand_buf[MF_SPARSE_MAX_SELECTED];
+        uint32_t n_mand = 0U;
+        uint32_t out_n = 0U;
+        if (sl != NULL && sl->usable) {
+          mf_fast_cand_t ftop_buf[MF_SPARSE_MAX_SELECTED];
+          const uint32_t got_mid = score_and_select_128_bf16_slice_avx512(
+              dl, sl, layer_id, query_vec, sink_end, recent_start, want_total,
+              mand_buf, &n_mand, ftop_buf);
+          sort_fcands_score_desc(ftop_buf, got_mid);
+          for (uint32_t i = 0U; i < n_mand && out_n < MF_SPARSE_MAX_SELECTED; ++i) {
+            out_sel->pages[out_n] = mand_buf[i];
+            out_sel->scores[out_n] = 0.0f;
+            out_n++;
+          }
+          const uint32_t emit_mid = (top_k_cold < got_mid) ? top_k_cold : got_mid;
+          for (uint32_t i = 0U; i < emit_mid && out_n < MF_SPARSE_MAX_SELECTED; ++i) {
+            out_sel->pages[out_n].seq_id = seq_id;
+            out_sel->pages[out_n].layer_id = layer_id;
+            out_sel->pages[out_n].chunk_idx = ftop_buf[i].chunk_idx;
+            out_sel->scores[out_n] = ftop_buf[i].score;
+            out_n++;
+          }
+          if (out_runner_ups != NULL && out_runner_up_count != NULL && got_mid > emit_mid) {
+            uint32_t r_cnt = 0U;
+            for (uint32_t i = emit_mid; i < got_mid && r_cnt < spec_extra; ++i) {
+              out_runner_ups[r_cnt].seq_id = seq_id;
+              out_runner_ups[r_cnt].layer_id = layer_id;
+              out_runner_ups[r_cnt].chunk_idx = ftop_buf[i].chunk_idx;
+              r_cnt++;
+            }
+            *out_runner_up_count = r_cnt;
+          }
+        } else {
+          mf_cand_t top_buf[MF_SPARSE_MAX_SELECTED];
+          const uint32_t got_mid = score_and_select_128_bf16_fused_avx512(
+              ids, dl->vecs_bf16, n, seq_id, query_vec, sink_end, recent_start,
+              want_total, mand_buf, &n_mand, top_buf);
+          sort_cands_score_desc(top_buf, got_mid);
+          for (uint32_t i = 0U; i < n_mand && out_n < MF_SPARSE_MAX_SELECTED; ++i) {
+            out_sel->pages[out_n] = mand_buf[i];
+            out_sel->scores[out_n] = 0.0f;
+            out_n++;
+          }
+          const uint32_t emit_mid = (top_k_cold < got_mid) ? top_k_cold : got_mid;
+          for (uint32_t i = 0U; i < emit_mid && out_n < MF_SPARSE_MAX_SELECTED; ++i) {
+            out_sel->pages[out_n] = top_buf[i].id;
+            out_sel->scores[out_n] = top_buf[i].score;
+            out_n++;
+          }
+          if (out_runner_ups != NULL && out_runner_up_count != NULL && got_mid > emit_mid) {
+            uint32_t r_cnt = 0U;
+            for (uint32_t i = emit_mid; i < got_mid && r_cnt < spec_extra; ++i) {
+              out_runner_ups[r_cnt++] = top_buf[i].id;
+            }
+            *out_runner_up_count = r_cnt;
+          }
+        }
+        sort_sel_chunk_asc(out_sel->pages, out_sel->scores, out_n);
+        out_sel->count = out_n;
+        out_sel->dense_bypass = 0U;
+        router->sparse_calls++;
+        router->total_pages_selected += out_n;
+        return MF_KV_OK;
+      }
+      match_count = 0U;
+      total_tokens = 0U;
+      max_chunk_idx = 0U;
+    }
+#endif
     if (n > 0U && n > router->scratch_cap && ensure_router_scratch(router, n) != 0) {
       return MF_KV_ERR_NOMEM;
     }
-    const mf_vkv_page_id_t* ids = dl->ids;
-    const uint32_t* tcs = dl->token_counts;
     const float* vecs = dl->vecs;
     const uint32_t dim = router->summary_dim;
     mf_cand_t* dst = router->scratch_all;
