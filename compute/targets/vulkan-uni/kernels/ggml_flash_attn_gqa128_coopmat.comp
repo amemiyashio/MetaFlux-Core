@@ -434,12 +434,16 @@ void main() {
   const bool v_quant = v_q8 || v_q4;
   const bool is_causal = (pc.mask_pass & 16u) != 0u;
   const bool is_sparse_pages =
-      (SPEC_FAST_Q8K_Q4V == 3u) ? true : ((SPEC_FAST_Q8K_Q4V != 0u) ? false : ((pc.mask_pass & 1024u) != 0u));
+      (SPEC_FAST_Q8K_Q4V == 3u || SPEC_FAST_Q8K_Q4V == 4u)
+          ? true
+          : ((SPEC_FAST_Q8K_Q4V != 0u) ? false : ((pc.mask_pass & 1024u) != 0u));
   const bool batched_streams =
       (SPEC_FAST_Q8K_Q4V == 3u) ? true : ((SPEC_FAST_Q8K_Q4V != 0u) ? false : ((pc.mask_pass & 2048u) != 0u));
   const bool has_had_64 = (pc.mask_pass & 16384u) != 0u;
   const bool q_is_f16 =
-      (SPEC_FAST_Q8K_Q4V == 1u || SPEC_FAST_Q8K_Q4V == 2u) ? true : ((pc.mask_pass & 32768u) != 0u);
+      (SPEC_FAST_Q8K_Q4V == 1u || SPEC_FAST_Q8K_Q4V == 2u)
+          ? true
+          : ((SPEC_FAST_Q8K_Q4V == 4u) ? false : ((pc.mask_pass & 32768u) != 0u));
   const uint pack_heads =
       (SPEC_FAST_Q8K_Q4V == 1u || SPEC_FAST_Q8K_Q4V == 2u)
           ? 1u
@@ -454,9 +458,10 @@ void main() {
   uint64_t v_addr = pc.v_addr;
   uint64_t mask_addr = pc.mask_addr;
   uint64_t ranges_addr = pc.ranges_addr;
-  uint64_t step_params_addr = pc.step_params_addr;
+  uint64_t step_params_addr = (SPEC_FAST_Q8K_Q4V == 4u) ? 0ul : pc.step_params_addr;
   uint64_t sinks_addr = pc.sinks_addr;
-  const uint64_t had_addr = has_had_64 ? pc.sinks_addr : 0ul;
+  const uint64_t had_addr = (SPEC_FAST_Q8K_Q4V == 4u) ? pc.step_params_addr
+                                                      : (has_had_64 ? pc.sinks_addr : 0ul);
   if (batched_streams) {
     U64In D = U64In(pc.out_addr + uint64_t(gl_WorkGroupID.z) * 64ul);
     out_addr = D.data[0];

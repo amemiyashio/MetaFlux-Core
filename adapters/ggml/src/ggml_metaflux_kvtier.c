@@ -1458,6 +1458,103 @@ static bool kvtier_ensure_paged_engine(uint32_t n_head_kv, enum ggml_type k_type
 static inline uint64_t kvtier_fast_hash64(const void * data, size_t len);
 static uint32_t kvtier_page_k_hash32(const struct ggml_tensor * k, uint32_t page_idx);
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx512f")))
+static void kvtier_deinterleave4_72_avx512(uint8_t * dst_base, size_t head_bytes,
+                                           const uint8_t * src, uint32_t cnt) {
+    uint8_t * d0 = dst_base + 0U * head_bytes;
+    uint8_t * d1 = dst_base + 1U * head_bytes;
+    uint8_t * d2 = dst_base + 2U * head_bytes;
+    uint8_t * d3 = dst_base + 3U * head_bytes;
+    for (uint32_t t = 0U; t < cnt; ++t) {
+        const uint8_t * s = src + (size_t)t * 288U;
+        const size_t off = (size_t)t * 72U;
+        __m512i v0 = _mm512_loadu_si512((const void *)(s + 0U));
+        __m512i v1 = _mm512_loadu_si512((const void *)(s + 72U));
+        __m512i v2 = _mm512_loadu_si512((const void *)(s + 144U));
+        __m512i v3 = _mm512_loadu_si512((const void *)(s + 216U));
+        uint64_t t0, t1, t2, t3;
+        memcpy(&t0, s + 64U, 8U);
+        memcpy(&t1, s + 136U, 8U);
+        memcpy(&t2, s + 208U, 8U);
+        memcpy(&t3, s + 280U, 8U);
+        _mm512_storeu_si512((void *)(d0 + off), v0);
+        memcpy(d0 + off + 64U, &t0, 8U);
+        _mm512_storeu_si512((void *)(d1 + off), v1);
+        memcpy(d1 + off + 64U, &t1, 8U);
+        _mm512_storeu_si512((void *)(d2 + off), v2);
+        memcpy(d2 + off + 64U, &t2, 8U);
+        _mm512_storeu_si512((void *)(d3 + off), v3);
+        memcpy(d3 + off + 64U, &t3, 8U);
+    }
+}
+
+__attribute__((target("avx512f")))
+static void kvtier_deinterleave4_136_avx512(uint8_t * dst_base, size_t head_bytes,
+                                            const uint8_t * src, uint32_t cnt) {
+    uint8_t * d0 = dst_base + 0U * head_bytes;
+    uint8_t * d1 = dst_base + 1U * head_bytes;
+    uint8_t * d2 = dst_base + 2U * head_bytes;
+    uint8_t * d3 = dst_base + 3U * head_bytes;
+    for (uint32_t t = 0U; t < cnt; ++t) {
+        const uint8_t * s = src + (size_t)t * 544U;
+        const size_t off = (size_t)t * 136U;
+        __m512i a0 = _mm512_loadu_si512((const void *)(s + 0U));
+        __m512i b0 = _mm512_loadu_si512((const void *)(s + 64U));
+        uint64_t r0;
+        memcpy(&r0, s + 128U, 8U);
+        _mm512_storeu_si512((void *)(d0 + off + 0U), a0);
+        _mm512_storeu_si512((void *)(d0 + off + 64U), b0);
+        memcpy(d0 + off + 128U, &r0, 8U);
+
+        __m512i a1 = _mm512_loadu_si512((const void *)(s + 136U));
+        __m512i b1 = _mm512_loadu_si512((const void *)(s + 200U));
+        uint64_t r1;
+        memcpy(&r1, s + 264U, 8U);
+        _mm512_storeu_si512((void *)(d1 + off + 0U), a1);
+        _mm512_storeu_si512((void *)(d1 + off + 64U), b1);
+        memcpy(d1 + off + 128U, &r1, 8U);
+
+        __m512i a2 = _mm512_loadu_si512((const void *)(s + 272U));
+        __m512i b2 = _mm512_loadu_si512((const void *)(s + 336U));
+        uint64_t r2;
+        memcpy(&r2, s + 400U, 8U);
+        _mm512_storeu_si512((void *)(d2 + off + 0U), a2);
+        _mm512_storeu_si512((void *)(d2 + off + 64U), b2);
+        memcpy(d2 + off + 128U, &r2, 8U);
+
+        __m512i a3 = _mm512_loadu_si512((const void *)(s + 408U));
+        __m512i b3 = _mm512_loadu_si512((const void *)(s + 472U));
+        uint64_t r3;
+        memcpy(&r3, s + 536U, 8U);
+        _mm512_storeu_si512((void *)(d3 + off + 0U), a3);
+        _mm512_storeu_si512((void *)(d3 + off + 64U), b3);
+        memcpy(d3 + off + 128U, &r3, 8U);
+    }
+}
+
+__attribute__((target("avx512f")))
+static void kvtier_deinterleave4_256_avx512(uint8_t * dst_base, size_t head_bytes,
+                                            const uint8_t * src, uint32_t cnt) {
+    for (uint32_t t = 0U; t < cnt; ++t) {
+        const uint8_t * s = src + (size_t)t * 1024U;
+        const size_t off = (size_t)t * 256U;
+        for (uint32_t g = 0U; g < 4U; ++g) {
+            const uint8_t * sg = s + (size_t)g * 256U;
+            uint8_t * dg = dst_base + (size_t)g * head_bytes + off;
+            __m512i v0 = _mm512_loadu_si512((const void *)(sg + 0U));
+            __m512i v1 = _mm512_loadu_si512((const void *)(sg + 64U));
+            __m512i v2 = _mm512_loadu_si512((const void *)(sg + 128U));
+            __m512i v3 = _mm512_loadu_si512((const void *)(sg + 192U));
+            _mm512_storeu_si512((void *)(dg + 0U), v0);
+            _mm512_storeu_si512((void *)(dg + 64U), v1);
+            _mm512_storeu_si512((void *)(dg + 128U), v2);
+            _mm512_storeu_si512((void *)(dg + 192U), v3);
+        }
+    }
+}
+#endif
+
 static void kvtier_pack_ggml_kv_page_fused(const struct ggml_tensor * k,
                                            const struct ggml_tensor * v,
                                            uint32_t n_head_kv,
@@ -1467,11 +1564,11 @@ static void kvtier_pack_ggml_kv_page_fused(const struct ggml_tensor * k,
                                            bool do_fence,
                                            float * out_lm,
                                            uint32_t * out_hash) {
-    /* Native zero-dequantization page packing + single-pass L1d-fused landmark &
-     * CRC32C page hashing: while each K head sits contiguous in L1d head_stage
-     * (8.5 KiB Q8_0 / 16 KiB F16), accumulate its 32-dim landmark via AVX2 and
-     * hash head 0 directly from L1d before flushing via 64B-aligned NT stores,
-     * eliminating 2 full strided DRAM/L3 re-read passes (~1.79 GiB on 60.5K)! */
+    /* Native zero-dequantization page packing + single-pass 4-head sequential
+     * deinterleave + L1/L2-fused landmark & CRC32C page hashing: reads token-major
+     * interleaved GPU K/V ONCE sequentially (eliminating 4x strided L1d thrashing),
+     * computes AVX2 landmarks + head-0 hash from staged L1/L2 heads, and trims
+     * ephemeral partial-tail-page NT writes to the next 16-token WMMA tile boundary. */
     const size_t k_row_bytes = kvtier_kv_row128_bytes(k->type);
     const size_t v_row_bytes = kvtier_kv_row128_bytes(v->type);
     const size_t k_head_bytes = (size_t)MF_KVTIER_PAGE_TOKENS * k_row_bytes;
@@ -1486,8 +1583,15 @@ static void kvtier_pack_ggml_kv_page_fused(const struct ggml_tensor * k,
     const size_t v_nb1 = v->nb[1];
     const bool k_contig = (k_nb1 == k_row_bytes);
     const bool v_contig = (v_nb1 == v_row_bytes);
+    const bool v_interleaved4 =
+        (n_head_kv == 4U && !v_contig && v->nb[2] == v_row_bytes && v_nb1 == 4U * v_row_bytes);
+    const bool k_interleaved4 =
+        (n_head_kv == 4U && !k_contig && k->nb[2] == k_row_bytes && k_nb1 == 4U * k_row_bytes);
+    const bool ephemeral_tail =
+        (cnt < MF_KVTIER_PAGE_TOKENS && out_lm == NULL && out_hash == NULL);
+    const uint32_t pad_cnt = ephemeral_tail ? ((cnt + 15U) & ~15U) : MF_KVTIER_PAGE_TOKENS;
     const int nt = kvtier_nt_mode();
-    _Alignas(64) uint8_t head_stage[MF_KVTIER_PAGE_TOKENS * 256U];
+    _Alignas(64) uint8_t heads_stage[4U * MF_KVTIER_PAGE_TOKENS * 256U];
 
     const bool fuse_lm =
         (out_lm != NULL && cnt == MF_KVTIER_PAGE_TOKENS && n_head_kv == 4U &&
@@ -1499,66 +1603,134 @@ static void kvtier_pack_ggml_kv_page_fused(const struct ggml_tensor * k,
         memset(out_lm, 0, sizeof(float) * MF_KVTIER_SUMMARY_DIM);
     }
 
-    for (uint32_t g = 0U; g < n_head_kv; ++g) {
-        uint8_t * vd = v_dst_base + (size_t)g * v_head_bytes;
-        const uint8_t * vs = v_src + (size_t)g * v->nb[2] + (size_t)t0 * v_nb1;
-        if (v_contig) {
-            const size_t copy_b = (size_t)cnt * v_row_bytes;
-            kvtier_nt_memcpy(vd, vs, copy_b, nt);
-            if (cnt < MF_KVTIER_PAGE_TOKENS) {
-                kvtier_nt_zero(vd + copy_b, v_head_bytes - copy_b, nt);
-            }
-        } else {
-            if (v_row_bytes == 72U) {
-                for (uint32_t t = 0U; t < cnt; ++t) {
-                    memcpy(head_stage + (size_t)t * 72U, vs + (size_t)t * v_nb1, 72U);
+    const size_t v_copy_b = (size_t)cnt * v_row_bytes;
+    const size_t v_pad_b = (size_t)pad_cnt * v_row_bytes;
+    size_t v_nt_b = ephemeral_tail ? ((v_pad_b + 63U) & ~((size_t)63U)) : v_head_bytes;
+    if (v_nt_b > v_head_bytes) v_nt_b = v_head_bytes;
+
+    if (v_interleaved4) {
+        const uint8_t * vs_base = v_src + (size_t)t0 * v_nb1;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        if (nt == 2 && v_row_bytes == 72U) {
+            kvtier_deinterleave4_72_avx512(heads_stage, v_head_bytes, vs_base, cnt);
+        } else if (nt == 2 && v_row_bytes == 136U) {
+            kvtier_deinterleave4_136_avx512(heads_stage, v_head_bytes, vs_base, cnt);
+        } else if (nt == 2 && v_row_bytes == 256U) {
+            kvtier_deinterleave4_256_avx512(heads_stage, v_head_bytes, vs_base, cnt);
+        } else
+#endif
+        {
+            for (uint32_t t = 0U; t < cnt; ++t) {
+                const uint8_t * row = vs_base + (size_t)t * v_nb1;
+                const size_t off = (size_t)t * v_row_bytes;
+                for (uint32_t g = 0U; g < 4U; ++g) {
+                    memcpy(heads_stage + (size_t)g * v_head_bytes + off,
+                           row + (size_t)g * v_row_bytes, v_row_bytes);
                 }
-            } else if (v_row_bytes == 136U) {
-                for (uint32_t t = 0U; t < cnt; ++t) {
-                    memcpy(head_stage + (size_t)t * 136U, vs + (size_t)t * v_nb1, 136U);
+            }
+        }
+        for (uint32_t g = 0U; g < 4U; ++g) {
+            uint8_t * vd = v_dst_base + (size_t)g * v_head_bytes;
+            uint8_t * hs = heads_stage + (size_t)g * v_head_bytes;
+            if (v_nt_b > v_copy_b) {
+                memset(hs + v_copy_b, 0, v_nt_b - v_copy_b);
+            }
+            kvtier_nt_memcpy(vd, hs, v_nt_b, nt);
+        }
+    } else {
+        for (uint32_t g = 0U; g < n_head_kv; ++g) {
+            uint8_t * vd = v_dst_base + (size_t)g * v_head_bytes;
+            const uint8_t * vs = v_src + (size_t)g * v->nb[2] + (size_t)t0 * v_nb1;
+            if (v_contig) {
+                kvtier_nt_memcpy(vd, vs, v_copy_b, nt);
+                if (v_nt_b > v_copy_b) {
+                    kvtier_nt_zero(vd + v_copy_b, v_nt_b - v_copy_b, nt);
                 }
             } else {
-                for (uint32_t t = 0U; t < cnt; ++t) {
-                    memcpy(head_stage + (size_t)t * 256U, vs + (size_t)t * v_nb1, 256U);
+                if (v_row_bytes == 72U) {
+                    for (uint32_t t = 0U; t < cnt; ++t) {
+                        memcpy(heads_stage + (size_t)t * 72U, vs + (size_t)t * v_nb1, 72U);
+                    }
+                } else if (v_row_bytes == 136U) {
+                    for (uint32_t t = 0U; t < cnt; ++t) {
+                        memcpy(heads_stage + (size_t)t * 136U, vs + (size_t)t * v_nb1, 136U);
+                    }
+                } else {
+                    for (uint32_t t = 0U; t < cnt; ++t) {
+                        memcpy(heads_stage + (size_t)t * 256U, vs + (size_t)t * v_nb1, 256U);
+                    }
                 }
+                if (v_nt_b > v_copy_b) {
+                    memset(heads_stage + v_copy_b, 0, v_nt_b - v_copy_b);
+                }
+                kvtier_nt_memcpy(vd, heads_stage, v_nt_b, nt);
             }
-            if (cnt < MF_KVTIER_PAGE_TOKENS) {
-                const size_t copy_b = (size_t)cnt * v_row_bytes;
-                memset(head_stage + copy_b, 0, v_head_bytes - copy_b);
-            }
-            kvtier_nt_memcpy(vd, head_stage, v_head_bytes, nt);
         }
     }
+
+    const size_t k_copy_b = (size_t)cnt * k_row_bytes;
+    const size_t k_pad_b = (size_t)pad_cnt * k_row_bytes;
+    size_t k_nt_b = ephemeral_tail ? ((k_pad_b + 63U) & ~((size_t)63U)) : k_head_bytes;
+    if (k_nt_b > k_head_bytes) k_nt_b = k_head_bytes;
+
+    if (k_interleaved4) {
+        const uint8_t * ks_base = k_src + (size_t)t0 * k_nb1;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        if (nt == 2 && k_row_bytes == 136U) {
+            kvtier_deinterleave4_136_avx512(heads_stage, k_head_bytes, ks_base, cnt);
+        } else if (nt == 2 && k_row_bytes == 72U) {
+            kvtier_deinterleave4_72_avx512(heads_stage, k_head_bytes, ks_base, cnt);
+        } else if (nt == 2 && k_row_bytes == 256U) {
+            kvtier_deinterleave4_256_avx512(heads_stage, k_head_bytes, ks_base, cnt);
+        } else
+#endif
+        {
+            for (uint32_t t = 0U; t < cnt; ++t) {
+                const uint8_t * row = ks_base + (size_t)t * k_nb1;
+                const size_t off = (size_t)t * k_row_bytes;
+                for (uint32_t g = 0U; g < 4U; ++g) {
+                    memcpy(heads_stage + (size_t)g * k_head_bytes + off,
+                           row + (size_t)g * k_row_bytes, k_row_bytes);
+                }
+            }
+        }
+    }
+
     for (uint32_t g = 0U; g < n_head_kv; ++g) {
         uint8_t * kd = k_dst_base + (size_t)g * k_head_bytes;
         const uint8_t * ks = k_src + (size_t)g * k->nb[2] + (size_t)t0 * k_nb1;
         const uint8_t * k_l1 = ks;
-        if (k_contig) {
-            const size_t copy_b = (size_t)cnt * k_row_bytes;
-            kvtier_nt_memcpy(kd, ks, copy_b, nt);
-            if (cnt < MF_KVTIER_PAGE_TOKENS) {
-                kvtier_nt_zero(kd + copy_b, k_head_bytes - copy_b, nt);
+        if (k_interleaved4) {
+            uint8_t * hs = heads_stage + (size_t)g * k_head_bytes;
+            if (k_nt_b > k_copy_b) {
+                memset(hs + k_copy_b, 0, k_nt_b - k_copy_b);
+            }
+            kvtier_nt_memcpy(kd, hs, k_nt_b, nt);
+            k_l1 = hs;
+        } else if (k_contig) {
+            kvtier_nt_memcpy(kd, ks, k_copy_b, nt);
+            if (k_nt_b > k_copy_b) {
+                kvtier_nt_zero(kd + k_copy_b, k_nt_b - k_copy_b, nt);
             }
         } else {
             if (k_row_bytes == 136U) {
                 for (uint32_t t = 0U; t < cnt; ++t) {
-                    memcpy(head_stage + (size_t)t * 136U, ks + (size_t)t * k_nb1, 136U);
+                    memcpy(heads_stage + (size_t)t * 136U, ks + (size_t)t * k_nb1, 136U);
                 }
             } else if (k_row_bytes == 72U) {
                 for (uint32_t t = 0U; t < cnt; ++t) {
-                    memcpy(head_stage + (size_t)t * 72U, ks + (size_t)t * k_nb1, 72U);
+                    memcpy(heads_stage + (size_t)t * 72U, ks + (size_t)t * k_nb1, 72U);
                 }
             } else {
                 for (uint32_t t = 0U; t < cnt; ++t) {
-                    memcpy(head_stage + (size_t)t * 256U, ks + (size_t)t * k_nb1, 256U);
+                    memcpy(heads_stage + (size_t)t * 256U, ks + (size_t)t * k_nb1, 256U);
                 }
             }
-            if (cnt < MF_KVTIER_PAGE_TOKENS) {
-                const size_t copy_b = (size_t)cnt * k_row_bytes;
-                memset(head_stage + copy_b, 0, k_head_bytes - copy_b);
+            if (k_nt_b > k_copy_b) {
+                memset(heads_stage + k_copy_b, 0, k_nt_b - k_copy_b);
             }
-            kvtier_nt_memcpy(kd, head_stage, k_head_bytes, nt);
-            k_l1 = head_stage;
+            kvtier_nt_memcpy(kd, heads_stage, k_nt_b, nt);
+            k_l1 = heads_stage;
         }
         if (fuse_lm) {
             float * dst_lm = out_lm + g * 32U;
@@ -1626,7 +1798,7 @@ static void kvtier_pack_ggml_kv_page_fused(const struct ggml_tensor * k,
         *out_hash = kvtier_page_k_hash32(k, t0 / MF_KVTIER_PAGE_TOKENS);
     }
     const size_t used_bytes = k_page_bytes + v_page_bytes;
-    if (g_paged_page_bytes > used_bytes) {
+    if (!ephemeral_tail && g_paged_page_bytes > used_bytes) {
         kvtier_nt_zero(k_dst_base + used_bytes, (size_t)g_paged_page_bytes - used_bytes, nt);
     }
     if (do_fence) {

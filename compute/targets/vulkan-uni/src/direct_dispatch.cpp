@@ -119,6 +119,7 @@ enum ShaderId : std::uint32_t {
   SH_FLASH_ATTN_GQA128_COOPMAT_Q8K_Q4V,
   SH_FLASH_ATTN_GQA128_COOPMAT_Q8K_Q4V_FWHT64,
   SH_FLASH_ATTN_GQA128_COOPMAT_SPARSE_Q8K_Q4V_FWHT64,
+  SH_FLASH_ATTN_GQA128_COOPMAT_SPARSE_Q8K_Q4V_FWHT64_SINGLE,
   SH_FLASH_ATTN_GQA128_COOPMAT128,
   SH_FLASH_ATTN_GQA128_COOPMAT128_Q8K_Q4V,
   SH_FLASH_ATTN_GQA128_COOPMAT128_Q8K_Q4V_FWHT64,
@@ -347,6 +348,8 @@ constexpr std::array<ShaderSpec, SH_COUNT> kShaderSpecs = {{
                      {{{0U, 2U}, {}, {}, {}}}),
     make_spec_shader("ggml_flash_attn_gqa128_coopmat_sparse_q8k_q4v_fwht64", "ggml_flash_attn_gqa128_coopmat", 116U, 1U,
                      {{{0U, 3U}, {}, {}, {}}}),
+    make_spec_shader("ggml_flash_attn_gqa128_coopmat_sparse_q8k_q4v_fwht64_s1", "ggml_flash_attn_gqa128_coopmat", 116U, 1U,
+                     {{{0U, 4U}, {}, {}, {}}}),
     make_spec_shader("ggml_flash_attn_gqa128_coopmat128", "ggml_flash_attn_gqa128_coopmat128", 116U, 1U,
                      {{{0U, 0U}, {}, {}, {}}}),
     make_spec_shader("ggml_flash_attn_gqa128_coopmat128_q8k_q4v", "ggml_flash_attn_gqa128_coopmat128", 116U, 1U,
@@ -3042,12 +3045,31 @@ bool try_dispatch_gpu_sparse_attention(const mf_compute_attention_request* req,
   const std::uint32_t group = req->n_head / req->n_head_kv;
   const std::uint32_t pack_heads = select_coopmat_pack_heads(req->n_q, group);
   const std::uint32_t min_sparse_coopmat_nq = (pack_heads >= 4U) ? 4U : 8U;
+  std::uint64_t coopmat_had_sinks = 0U;
+  const bool sparse_cm_fast_q8k_q4v =
+      ((eff_mask_pass & (2U | 4U | 8U | 32U | 128U | 256U | 512U | 32768U)) ==
+       (2U | 4U | 256U | 512U));
+  bool sparse_cm_fwht64 = false;
   if (had_addr != 0U && req->n_q != 1U) {
-    return false;
+    if (had_flags == 4096U && sinks_va == 0U && step_params_va == 0U &&
+        req->n_q >= min_sparse_coopmat_nq && state().coopmat_fp16 &&
+        sparse_cm_fast_q8k_q4v && attn_mask_prefers_prefill_coopmat(req)) {
+      std::uint64_t comb_had_unused = 0U;
+      std::uint32_t comb_flags_unused = 0U;
+      resolve_attn_hadamard(had_addr, had_flags, &comb_had_unused, &comb_flags_unused,
+                            &coopmat_had_sinks);
+      if ((coopmat_had_sinks & 1ULL) != 0ULL) {
+        sparse_cm_fwht64 = true;
+      }
+    }
+    if (!sparse_cm_fwht64) {
+      return false;
+    }
   }
-  const bool use_sparse_coopmat = (had_addr == 0U) && (req->n_q >= min_sparse_coopmat_nq) &&
-                                  (sinks_va == 0U) && state().coopmat_fp16 &&
-                                  attn_mask_prefers_prefill_coopmat(req);
+  const bool use_sparse_coopmat =
+      (had_addr == 0U || sparse_cm_fwht64) && (req->n_q >= min_sparse_coopmat_nq) &&
+      (sinks_va == 0U) && state().coopmat_fp16 &&
+      attn_mask_prefers_prefill_coopmat(req);
 
   const bool use_sparse_wmma_decode =
       !use_sparse_coopmat && state().coopmat_fp16 && req->n_q == 1U && group >= 2U &&
@@ -3176,8 +3198,15 @@ bool try_dispatch_gpu_sparse_attention(const mf_compute_attention_request* req,
         (pack_heads > 1U) ? (req->n_head_kv * div_ceil(group, pack_heads)) : req->n_head;
     PcFlashAttnGqa128 spc = base_pc;
     spc.sinks_addr = g_gpu_sparse.sel_va; // repurposed as selected_pages_addr
-    spc.mask_pass = (eff_mask_pass & 0xFFFFU) | 1024U | pack_bit | (total_k << 16U);
-    if (!submit_shader(SH_FLASH_ATTN_GQA128_COOPMAT, &spc, sizeof(spc), div_ceil(req->n_q, br_eff),
+    if (sparse_cm_fwht64) {
+      spc.step_params_addr = coopmat_had_sinks; // carries (fwht_sc << 32) | 1 for SPEC=4u
+    }
+    spc.mask_pass = (eff_mask_pass & 0xFFFFU) | 1024U | pack_bit |
+                    (sparse_cm_fwht64 ? 16384U : 0U) | (total_k << 16U);
+    const ShaderId sparse_cm_sh = sparse_cm_fwht64
+                                      ? SH_FLASH_ATTN_GQA128_COOPMAT_SPARSE_Q8K_Q4V_FWHT64_SINGLE
+                                      : SH_FLASH_ATTN_GQA128_COOPMAT;
+    if (!submit_shader(sparse_cm_sh, &spc, sizeof(spc), div_ceil(req->n_q, br_eff),
                        gy, 1U, false, true)) {
       return false;
     }
