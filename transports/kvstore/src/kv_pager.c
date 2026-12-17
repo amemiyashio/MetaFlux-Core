@@ -1389,8 +1389,7 @@ int mf_kv_pager_unpin_batch(mf_kv_pager_t* pager,
   return MF_KV_OK;
 }
 
-static int discard_page_locked(mf_kv_pager_t* pager, mf_vkv_page_id_t page_id) {
-  int eidx = find_page_locked(pager, page_id);
+static int discard_entry_locked(mf_kv_pager_t* pager, int eidx) {
   if (eidx < 0) {
     return MF_KV_ERR_NOT_FOUND;
   }
@@ -1416,6 +1415,10 @@ static int discard_page_locked(mf_kv_pager_t* pager, mf_vkv_page_id_t page_id) {
   return MF_KV_OK;
 }
 
+static int discard_page_locked(mf_kv_pager_t* pager, mf_vkv_page_id_t page_id) {
+  return discard_entry_locked(pager, find_page_locked(pager, page_id));
+}
+
 int mf_kv_pager_release_handle(mf_kv_pager_t* pager,
                                const mf_kv_prefetch_handle_t* handle,
                                int has_discard,
@@ -1424,9 +1427,22 @@ int mf_kv_pager_release_handle(mf_kv_pager_t* pager,
     return MF_KV_ERR_INVALID_ARG;
   }
   pthread_mutex_lock(&pager->mu);
-  unpin_handle_entries_locked(pager, handle);
+  if (handle->req_count > 0U) {
+    unpin_handle_entries_locked(pager, handle);
+  }
   if (has_discard) {
-    (void)discard_page_locked(pager, discard_page_id);
+    int deidx = find_page_locked(pager, discard_page_id);
+    if (deidx >= 0) {
+      mf_vkv_page_entry_t* de = &pager->pages[deidx];
+      if (de->pin_count == 1U) {
+        de->pin_count = 0U;
+        if (pager->pinned_pages > 0U) pager->pinned_pages--;
+        if (de->hot_slot != UINT32_MAX) {
+          hot_slot_sync_locked(pager, de->hot_slot, (uint32_t)deidx, de);
+        }
+      }
+      (void)discard_entry_locked(pager, deidx);
+    }
   }
   pthread_mutex_unlock(&pager->mu);
   return MF_KV_OK;
