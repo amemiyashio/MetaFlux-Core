@@ -2411,6 +2411,9 @@ bool dispatch_rope_gemm_f32_small(const mf_compute_rope_gemm_f32_request* req) n
     }
     std::uint32_t scale_bits = 0U;
     std::memcpy(&scale_bits, &had->scale, sizeof(scale_bits));
+    const std::uint32_t n_tok = (r->n_head > 0U) ? (r->rows / r->n_head) : 0U;
+    const bool tok_batched =
+        dense_f32 && (r->n_head >= 4U) && (n_tok >= 16U) && (n_tok * r->n_head == r->rows);
     PcRopeGemmF32Small pc{req->dst,
                           r->src,
                           static_cast<std::uint64_t>(scale_bits),
@@ -2424,10 +2427,10 @@ bool dispatch_rope_gemm_f32_small(const mf_compute_rope_gemm_f32_request* req) n
                           r->n_dims,
                           req->kv_columns,
                           req->kv_dst_rows,
-                          req->flags & ~1U};
+                          (req->flags & ~1U) | (tok_batched ? 256U : 0U)};
     const ShaderId fsh = dense_f32 ? SH_ROPE_FWHT128 : SH_ROPE_FWHT128_KV;
-    const bool ok = submit_shader(fsh, &pc, sizeof(pc), 1U, div_ceil(r->rows, 4U), 1U,
-                                  no_barrier, true);
+    const std::uint32_t gy = tok_batched ? n_tok : div_ceil(r->rows, 4U);
+    const bool ok = submit_shader(fsh, &pc, sizeof(pc), 1U, gy, 1U, no_barrier, true);
     if (!ok) {
       g_rope_tls.saved_version = 0U;
     }

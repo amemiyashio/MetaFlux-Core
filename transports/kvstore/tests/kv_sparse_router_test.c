@@ -375,13 +375,47 @@ static void test_approx_bf16_fused_slice_and_multitenant(void) {
   assert(mf_kv_sparse_router_select_ex(r_approx, 1ULL, 0U, q, 24U, 16U, &sa, ra, &rna) == MF_KV_OK);
   assert(sa.evaluated_pages == 401U && sa.total_ctx_tokens == 400U * 64U + 17U);
   assert(sa.count == se.count && sa.count == 32U && rna == rne && rna == 16U);
+  int found_n1 = 0, found_n2 = 0, found_n3 = 0;
+  uint32_t overlap = 0U;
   for (uint32_t i = 0U; i < sa.count; ++i) {
     assert(sa.pages[i].seq_id == 1ULL);
-    assert(sa.pages[i].chunk_idx == se.pages[i].chunk_idx);
+    if (i > 0U) assert(sa.pages[i].chunk_idx > sa.pages[i - 1U].chunk_idx);
+    const uint32_t cidx = sa.pages[i].chunk_idx;
+    if (cidx == 77U) found_n1 = 1;
+    if (cidx == 211U) found_n2 = 1;
+    if (cidx == 333U) found_n3 = 1;
+    for (uint32_t j = 0U; j < se.count; ++j) {
+      if (se.pages[j].chunk_idx == cidx) {
+        overlap++;
+        break;
+      }
+    }
   }
+  /* All 3 planted needles, all sinks/recents, and >= 30/32 (>= 93.75%) of exact Top-32 must match. */
+  assert(found_n1 && found_n2 && found_n3);
+  assert(sa.pages[0].chunk_idx == 0U && sa.pages[1].chunk_idx == 1U);
+  assert(sa.pages[sa.count - 1U].chunk_idx == 400U);
+  assert(overlap >= 30U);
   for (uint32_t i = 0U; i < rna; ++i) {
     assert(ra[i].seq_id == 1ULL);
-    assert(ra[i].chunk_idx == re[i].chunk_idx);
+  }
+
+  /* Verify dense bypass in approx mode works cleanly when context < min_sparse_ctx_tokens. */
+  {
+    mf_kv_sparse_router_opts_t bopts;
+    mf_kv_sparse_router_opts_init_default(&bopts, 128U, 64U);
+    bopts.min_sparse_ctx_tokens = 8192U;
+    mf_kv_sparse_router_t* rb = NULL;
+    assert(mf_kv_sparse_router_create(&bopts, NULL, &rb) == MF_KV_OK);
+    mf_kv_sparse_router_set_approx_scores(rb, 1);
+    for (uint32_t c = 0U; c < 4U; ++c) {
+      mf_vkv_page_id_t pid = {7ULL, 0U, c};
+      assert(mf_kv_sparse_router_register_page(rb, pid, v, 64U) == MF_KV_OK);
+    }
+    mf_kv_sparse_selection_t sb;
+    assert(mf_kv_sparse_router_select(rb, 7ULL, 0U, q, 24U, &sb) == MF_KV_OK);
+    assert(sb.dense_bypass == 1U && sb.count == 4U);
+    mf_kv_sparse_router_destroy(rb);
   }
 
   /* Verify truncate + free_sequence rebuilds per-sequence slices cleanly. */

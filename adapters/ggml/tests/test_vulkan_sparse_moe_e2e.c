@@ -2444,6 +2444,73 @@ static void run_gpu_sylvester_fwht_parity_test(void) {
     assert(wip < 1e-5);
     assert(w16 < 2e-3);
 
+    /* Token-batched multi-head RoPE+FWHT128 (n_tok=20, n_head=28) + M=1 GPU q_lm[128] parity */
+    {
+      const uint32_t tb_tok = 20U;
+      const uint32_t tb_head = 28U;
+      const uint32_t tb_rows = tb_tok * tb_head;
+      const size_t tb_bytes = (size_t)tb_rows * d * sizeof(float);
+      void *tb_x_h = NULL, *tb_r_h = NULL, *tb_o_h = NULL, *tb_pos_h = NULL;
+      uint64_t tb_x_va = 0, tb_r_va = 0, tb_o_va = 0, tb_pos_va = 0;
+      assert(mf_vk_direct_alloc_host_cached(tb_bytes, &tb_x_h, &tb_x_va) == 0);
+      assert(mf_vk_direct_alloc_host_cached(tb_bytes, &tb_r_h, &tb_r_va) == 0);
+      assert(mf_vk_direct_alloc_host_cached(tb_bytes, &tb_o_h, &tb_o_va) == 0);
+      assert(mf_vk_direct_alloc_host_cached(tb_tok * sizeof(int32_t), &tb_pos_h, &tb_pos_va) == 0);
+      float* tb_x = (float*)tb_x_h;
+      int32_t* tb_pos = (int32_t*)tb_pos_h;
+      for (uint32_t i = 0U; i < tb_rows * d; ++i) {
+        tb_x[i] = sinf((float)(i * 7U + 3U) * 0.031f) * 0.75f;
+      }
+      for (uint32_t t = 0U; t < tb_tok; ++t) tb_pos[t] = (int32_t)(100U + t * 5U);
+
+      mf_compute_rope_yarn_request trreq;
+      memset(&trreq, 0, sizeof(trreq));
+      trreq.base.dst = tb_r_va;
+      trreq.base.src = tb_x_va;
+      trreq.base.rows = tb_rows;
+      trreq.base.head_dim = d;
+      trreq.base.n_head = tb_head;
+      trreq.base.n_dims = d;
+      trreq.base.n_tokens = tb_tok;
+      trreq.base.positions = tb_pos;
+      trreq.base.freq_base = 1000000.0f;
+      trreq.base.freq_scale = 1.0f;
+      trreq.base.attn_factor = 1.0f;
+      trreq.base.positions_va = tb_pos_va;
+      assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_ROPE, &trreq, sizeof(trreq), NULL, 0U) ==
+             MF_BACKEND_SUCCESS);
+      mf_compute_rope_gemm_f32_request tfreq;
+      memset(&tfreq, 0, sizeof(tfreq));
+      tfreq.rope = trreq.base;
+      tfreq.b = h128_va;
+      tfreq.dst = tb_o_va;
+      tfreq.n = d;
+      tfreq.flags = 8U;
+      assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_ROPE, &tfreq, sizeof(tfreq), NULL, 0U) ==
+             MF_BACKEND_SUCCESS);
+      assert(mf_vk_queue_flush());
+
+      const float* tb_r = (const float*)tb_r_h;
+      const float* tb_o = (const float*)tb_o_h;
+      double worst_tb = 0.0;
+      for (uint32_t r = 0U; r < tb_rows; ++r) {
+        cpu_fwht_f64(tb_r + (size_t)r * d, ref_row, d, sc128);
+        for (uint32_t c = 0U; c < d; ++c) {
+          const double e = fabs((double)tb_o[(size_t)r * d + c] - ref_row[c]);
+          if (e > worst_tb) worst_tb = e;
+        }
+      }
+      assert(worst_tb < 1e-5);
+      printf("Wave32 RoPE+FWHT128 TokenBatched Parity (tok=20, head=28): worst=%.3e (PASS)\n",
+             worst_tb);
+      fflush(stdout);
+
+      assert(mf_vk_direct_free(tb_x_h, tb_bytes) == 0);
+      assert(mf_vk_direct_free(tb_r_h, tb_bytes) == 0);
+      assert(mf_vk_direct_free(tb_o_h, tb_bytes) == 0);
+      assert(mf_vk_direct_free(tb_pos_h, tb_tok * sizeof(int32_t)) == 0);
+    }
+
     /* RoPE+FWHT128_KV Q8_0 & Q4_0 scatter from F16 input */
     const uint32_t qflags[2] = {2U, 4U};
     const uint64_t strides[2] = {(uint64_t)(cols / 32U) * 34ULL, (uint64_t)(cols / 32U) * 18ULL};

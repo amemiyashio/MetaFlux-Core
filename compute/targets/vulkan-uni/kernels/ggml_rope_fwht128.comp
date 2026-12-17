@@ -118,21 +118,66 @@ void emit_kv_4blocks_parallel(uint64_t drow_addr, uint col_sub, vec4 a, uint lan
 }
 
 void main() {
+  const uint lane = gl_SubgroupInvocationID;
+  const uint h = lane & 15u;
+  const bool src_is_f16 = (pc.flags & 128u) != 0u;
+  const float sgn_r = (lane >= 16u) ? 1.0 : -1.0;
+  const float sc = uintBitsToFloat(uint(pc.b_addr & 0xFFFFFFFFul));
+
+  if (SPEC_KV == 0u && (pc.flags & 256u) != 0u) {
+    // Token-batched multi-head fast path: 1 WG = 1 token (4 waves loop over n_head),
+    // eliminating gr / n_head integer division and reusing RoPE sin/cos across all heads!
+    const uint tok = gl_WorkGroupID.y;
+    const uint64_t tbl_row = pc.table_addr + uint64_t(tok) * 512ul;
+    const vec4 cs01 = Vec4In(tbl_row).data[h * 2u + 0u];
+    const vec4 cs23 = Vec4In(tbl_row).data[h * 2u + 1u];
+    const vec4 cv = vec4(cs01.x, cs01.z, cs23.x, cs23.z);
+    const vec4 sv = vec4(cs01.y, cs01.w, cs23.y, cs23.w);
+    const bool dst_is_f16 = (pc.flags & 64u) != 0u;
+    const uint row_base = tok * pc.n_head;
+    for (uint head = gl_SubgroupID; head < pc.n_head; head += 4u) {
+      const uint gr = row_base + head;
+      if (gr >= pc.M) {
+        break;
+      }
+      vec4 x;
+      if (src_is_f16) {
+        const uvec2 raw = Uvec2In(pc.a_addr + uint64_t(gr) * 256ul).data[lane];
+        x = vec4(unpackHalf2x16(raw.x), unpackHalf2x16(raw.y));
+      } else {
+        x = Vec4In(pc.a_addr + uint64_t(gr) * 512ul).data[lane];
+      }
+      const vec4 peer = subgroupShuffleXor(x, 16u);
+      const vec4 r = fma(peer * sv, vec4(sgn_r), x * cv);
+      const vec4 t = vec4(r.x + r.y, r.x - r.y, r.z + r.w, r.z - r.w);
+      vec4 a = vec4(t.x + t.z, t.y + t.w, t.x - t.z, t.y - t.w);
+      [[unroll]] for (uint s = 1u; s <= 16u; s <<= 1u) {
+        const float sgn = ((lane & s) != 0u) ? -1.0 : 1.0;
+        a = fma(vec4(sgn), a, subgroupShuffleXor(a, s));
+      }
+      a *= sc;
+      if (dst_is_f16) {
+        Uvec2Out(pc.dst_addr + uint64_t(gr) * 256ul).data[lane] =
+            uvec2(packHalf2x16(a.xy), packHalf2x16(a.zw));
+      } else {
+        Vec4Out(pc.dst_addr + uint64_t(gr) * 512ul).data[lane] = a;
+      }
+    }
+    return;
+  }
+
   const uint gr = gl_WorkGroupID.y * 4u + gl_SubgroupID;
   if (gr >= pc.M) {
     return;
   }
-  const uint lane = gl_SubgroupInvocationID;
   const uint tok = gr / pc.n_head;
 
   const uint64_t tbl_row = pc.table_addr + uint64_t(tok) * 512ul;
-  const uint h = lane & 15u;
   const vec4 cs01 = Vec4In(tbl_row).data[h * 2u + 0u];
   const vec4 cs23 = Vec4In(tbl_row).data[h * 2u + 1u];
   const vec4 cv = vec4(cs01.x, cs01.z, cs23.x, cs23.z);
   const vec4 sv = vec4(cs01.y, cs01.w, cs23.y, cs23.w);
 
-  const bool src_is_f16 = (pc.flags & 128u) != 0u;
   vec4 x;
   if (src_is_f16) {
     const uvec2 raw = Uvec2In(pc.a_addr + uint64_t(gr) * 256ul).data[lane];
@@ -143,7 +188,6 @@ void main() {
 
   // Exact NeoX RoPE in FP32: lanes 0..15 pair with lanes 16..31 via XOR-16.
   const vec4 peer = subgroupShuffleXor(x, 16u);
-  const float sgn_r = (lane >= 16u) ? 1.0 : -1.0;
   const vec4 r = fma(peer * sv, vec4(sgn_r), x * cv);
 
   // Exact 128-point Sylvester FWHT on contiguous vec4 (stages 0 & 1 local, 2..6 via XOR 1..16).
@@ -155,7 +199,6 @@ void main() {
     a = fma(vec4(sgn), a, subgroupShuffleXor(a, s));
   }
 
-  const float sc = uintBitsToFloat(uint(pc.b_addr & 0xFFFFFFFFul));
   a *= sc;
 
   if (SPEC_KV == 0u) {
