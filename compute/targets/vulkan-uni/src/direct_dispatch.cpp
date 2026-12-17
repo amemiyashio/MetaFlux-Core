@@ -3049,15 +3049,23 @@ bool try_dispatch_gpu_sparse_attention(const mf_compute_attention_request* req,
                                   (sinks_va == 0U) && state().coopmat_fp16 &&
                                   attn_mask_prefers_prefill_coopmat(req);
 
+  const bool use_sparse_wmma_decode =
+      !use_sparse_coopmat && state().coopmat_fp16 && req->n_q == 1U && group >= 2U &&
+      group <= 16U && (eff_mask_pass & 64U) == 0U;
   std::uint32_t num_splits = 1U;
   if (!use_sparse_coopmat) {
     const std::uint32_t base_wgs = req->n_head_kv * q_chunks * req->n_q;
+    /* Match exact 2-WGs/CU single-wave occupancy for WMMA sparse decode (e.g. 24 WGs =
+     * 4 KV heads x 6 splits on 12-CU RDNA3, avoiding the unbalanced 32-WG 3rd tail wave
+     * and cutting split scratch & combine traffic by 25%). */
     const std::uint32_t wanted_splits =
-        (req->n_q == 1U)
-            ? 8U
-            : std::max<std::uint32_t>(
-                  1U, std::min<std::uint32_t>(
-                          8U, div_ceil(48U, std::max<std::uint32_t>(1U, base_wgs))));
+        use_sparse_wmma_decode
+            ? std::clamp<std::uint32_t>((state().cu_count * 2U) / req->n_head_kv, 1U, 8U)
+            : ((req->n_q == 1U)
+                   ? 8U
+                   : std::max<std::uint32_t>(
+                         1U, std::min<std::uint32_t>(
+                                 8U, div_ceil(48U, std::max<std::uint32_t>(1U, base_wgs)))));
     num_splits = std::min<std::uint32_t>(wanted_splits, total_k);
     const std::size_t scratch_needed =
         static_cast<std::size_t>(req->n_q) * static_cast<std::size_t>(req->n_head) *
@@ -3175,9 +3183,6 @@ bool try_dispatch_gpu_sparse_attention(const mf_compute_attention_request* req,
     }
   } else {
     // Stage 3: Indirect page-table Sparse Split-KV FlashDecoding directly over live K/V/Mask.
-    const bool use_sparse_wmma_decode =
-        state().coopmat_fp16 && req->n_q == 1U && group >= 2U && group <= 16U &&
-        (eff_mask_pass & 64U) == 0U;
     const bool sparse_fast_q8k_q4v =
         ((eff_mask_pass & (4U | 8U | 128U | 256U | 512U)) == (4U | 256U | 512U));
     const ShaderId sparse_sh = use_sparse_wmma_decode
@@ -3574,15 +3579,21 @@ bool try_dispatch_gpu_sparse_attention_batch(
       num_splits = 1U;
       direct_sparse_out = true;
     } else {
-      const std::uint32_t base_wgs = req->n_head_kv * q_chunks * req->n_q;
+      const std::uint32_t base_wgs =
+          (wmma_decode_eligible ? req->n_head_kv : (req->n_head_kv * q_chunks)) * req->n_q;
       const std::uint32_t total_base_wgs = std::max<std::uint32_t>(1U, base_wgs * n_streams);
-      // Keep num_splits >= 3 on n_q==1 decode when grid is small so 12-CU grids land on exact
-      // modulo-12 multiples; use single-pass direct F32/F16 (+ FWHT64) when direct-out is active.
+      // For WMMA decode (-np 2/-np 4), target exact single-wave 2*cu_count WGs (24 WGs =
+      // 3 splits on -np 2, 32 WGs = 2 splits on -np 4), slashing split scratch & combine
+      // traffic by 62.5%-66.7% while saturating all 12 CUs in 1 wave!
       const std::uint32_t wanted_splits =
-          (req->n_q == 1U)
-              ? std::max<std::uint32_t>(3U, std::min<std::uint32_t>(8U, div_ceil(96U, total_base_wgs)))
-              : std::max<std::uint32_t>(
-                    1U, std::min<std::uint32_t>(8U, div_ceil(48U, total_base_wgs)));
+          wmma_decode_eligible
+              ? std::clamp<std::uint32_t>(
+                    div_ceil(state().cu_count * 2U, total_base_wgs), 1U, 8U)
+              : ((req->n_q == 1U)
+                     ? std::max<std::uint32_t>(
+                           3U, std::min<std::uint32_t>(8U, div_ceil(96U, total_base_wgs)))
+                     : std::max<std::uint32_t>(
+                           1U, std::min<std::uint32_t>(8U, div_ceil(48U, total_base_wgs))));
       num_splits = std::min<std::uint32_t>(wanted_splits, total_k);
       if (breq->sinks == 0U && had_addr == 0U && num_splits == 1U) {
         direct_sparse_out = true;
