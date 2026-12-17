@@ -150,6 +150,15 @@ void main() {
     return;
   }
 
+  // Always retain attention sinks and recent sliding window without fingerprint loads or
+  // wasted tail-page landmark rebuilds (built once when a page ages out into the cold pool).
+  if (p < pc.sink_pages || (p + pc.recent_pages) >= valid_pages) {
+    if (tid == 0u) {
+      F32Out(scores_addr).data[p] = 3.402823e+30;
+    }
+    return;
+  }
+
   const bool split_kv = (pc.flags & 512u) != 0u;
   const bool kv_q8 = (pc.flags & 4u) != 0u;
   const bool kv_q4 = (pc.flags & 8u) != 0u;
@@ -247,14 +256,6 @@ void main() {
     if (active_dim) {
       lm_val = unpackHalf2x16(uint(U16Buf(landmarks_addr).data[p * 128u + tid])).x;
     }
-  }
-
-  // Always retain attention sinks and recent sliding window.
-  if (p < pc.sink_pages || (p + pc.recent_pages) >= valid_pages) {
-    if (tid == 0u) {
-      F32Out(scores_addr).data[p] = 3.402823e+30;
-    }
-    return;
   }
 
   if (n_q == 1u) {
