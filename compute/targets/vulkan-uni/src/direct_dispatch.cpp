@@ -6083,6 +6083,17 @@ bool mf_vk_queue_is_graph_async(void) {
   return g_tls_graph_async;
 }
 
+void mf_vk_queue_submit_async(void) {
+  if (g_tls_capturing) {
+    return;
+  }
+  auto& s = state();
+  if (s.initialized.load(std::memory_order_acquire) && s.uni_ext != nullptr &&
+      s.uni_ext->flush_queue != nullptr) {
+    (void)s.uni_ext->flush_queue(s.instance, s.queue);
+  }
+}
+
 void mf_vk_set_forbid_sync(bool forbid) {
   g_tls_forbid_sync = forbid;
 }

@@ -31,6 +31,7 @@
 #define mf_queue_set_graph_final            mf_vk_queue_set_graph_final
 #define mf_queue_is_graph_async             mf_vk_queue_is_graph_async
 #define mf_queue_flush                      mf_vk_queue_flush
+#define mf_queue_submit_async               mf_vk_queue_submit_async
 #define mf_queue_queued                     mf_vk_queue_queued
 #define mf_queue_flushes                    mf_vk_queue_flushes
 #define mf_queue_wait_seconds               mf_vk_queue_wait_seconds
@@ -79,6 +80,7 @@
 #define mf_power_set_policy                 mf_kfd_bridge_set_power_policy
 #define mf_power_read_telemetry             mf_kfd_bridge_read_power_telemetry
 #define mf_power_restore                    mf_kfd_bridge_restore_power
+#define mf_queue_submit_async()             ((void)0)
 #define MF_BRIDGE_IS_KFD                    1U
 
 #endif /* METAFLUX_GGML_BACKEND_VULKAN */

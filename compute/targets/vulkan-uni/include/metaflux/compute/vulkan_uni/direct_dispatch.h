@@ -60,6 +60,7 @@ void mf_vk_queue_set_graph_async(bool enabled);
 void mf_vk_queue_set_graph_final(bool enabled);
 bool mf_vk_queue_is_graph_async(void);
 bool mf_vk_queue_flush(void);
+void mf_vk_queue_submit_async(void);
 uint64_t mf_vk_queue_queued(void);
 uint64_t mf_vk_queue_flushes(void);
 double mf_vk_queue_wait_seconds(void);

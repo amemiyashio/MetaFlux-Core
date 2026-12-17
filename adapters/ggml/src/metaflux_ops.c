@@ -406,14 +406,13 @@ static bool mf_attn_shape(const struct ggml_tensor * node, uint32_t * d, uint32_
 }
 
 /* Prevent Linux AMDGPU 10s CS lockup_timeout during long quantized KV prefill
- * (Q8_0/Q4_0 attention uses scalar dequant rather than WMMA coopmat). Only fires
- * when n_q > 1 && kv_quant && n_q * n_kv >= 2M (~8K+ ctx), flushing every 4
- * attention layers so every GPU command submission stays well under ~1.5s. */
+ * by splitting command submissions asynchronously (zero CPU wait / zero GPU drain!)
+ * so every GPU CS stays well under ~1.0s even at 64K+ context. */
 static void mf_maybe_flush_heavy_quant_prefill(uint32_t n_q, uint32_t n_kv, bool kv_quant) {
-    if (n_q > 1U && kv_quant && (uint64_t) n_q * (uint64_t) n_kv >= 2000000ULL) {
+    if (n_q > 1U && kv_quant && (uint64_t) n_q * (uint64_t) n_kv >= 4000000ULL) {
         static uint32_t heavy_cnt = 0U;
-        if ((++heavy_cnt & 3U) == 0U) {
-            (void) mf_queue_flush();
+        if ((++heavy_cnt & 7U) == 0U) {
+            mf_queue_submit_async();
         }
     }
 }

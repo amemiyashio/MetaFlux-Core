@@ -568,12 +568,8 @@ void UniQueue::harvest_slot_timestamps_locked(CommandSlot& slot) noexcept {
 mf_backend_status_v1 UniQueue::prepare_active_slot_locked(std::uint64_t timeline_value) noexcept {
   auto& slot = slots_[active_slot_];
   if (slot.pending_timeline > retired_timeline_) {
-    if (slot.pending_timeline > completed_timeline_) {
-      const auto wait_st = wait_timeline_locked(slot.pending_timeline, kDefaultTimeoutNs);
-      if (wait_st != MF_BACKEND_SUCCESS) {
-        return wait_st;
-      }
-    }
+    // Retire ring-wrap slot directly via timeline semaphore without disturbing
+    // dispatches_since_sync_ or wait_profiles_ belonging to the active batch.
     const auto ret_st = ensure_retired_locked(slot.pending_timeline, kDefaultTimeoutNs);
     if (ret_st != MF_BACKEND_SUCCESS) {
       return ret_st;
