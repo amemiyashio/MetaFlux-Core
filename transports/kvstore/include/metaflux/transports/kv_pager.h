@@ -200,6 +200,17 @@ int mf_kv_pager_release_handle(mf_kv_pager_t* pager,
                                int has_discard,
                                mf_vkv_page_id_t discard_page_id);
 
+/* O(1) zero-tombstone ephemeral hot-slot acquire for an incomplete growing tail
+ * page: pins one hot slab slot without inserting into pager->pages[] hash table. */
+int mf_kv_pager_acquire_ephemeral_slot(mf_kv_pager_t* pager,
+                                       mf_vkv_slot_view_t* out_slot);
+
+/* O(1) release of handle pins plus an ephemeral hot slot (UINT32_MAX = none)
+ * in a single mutex acquisition with zero hash lookups and zero tombstones. */
+int mf_kv_pager_release_handle_ephemeral(mf_kv_pager_t* pager,
+                                         const mf_kv_prefetch_handle_t* handle,
+                                         uint32_t ephemeral_hot_slot);
+
 /* Explicitly spill an unpinned resident page to NVMe cold tier (skips NVMe
  * write if clean and already backed on NVMe). */
 int mf_kv_pager_evict_page(mf_kv_pager_t* pager, mf_vkv_page_id_t page_id);

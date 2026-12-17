@@ -250,8 +250,21 @@ static uint64_t g_paged_hot_ids_va[2] = {0ULL, 0ULL};
 static uint32_t g_paged_buf_idx = 0U;
 static mf_kv_prefetch_handle_t g_paged_prev_ph;
 static uint32_t g_paged_prev_n = 0U;
-static mf_vkv_page_id_t g_paged_prev_tail_pid;
-static int g_paged_prev_tail_valid = 0;
+static uint32_t g_paged_prev_ephemeral_slot = UINT32_MAX;
+static const void * g_paged_prefix_k_ptr = NULL;
+static uint64_t g_paged_prefix_buf_gen = UINT64_MAX;
+static uint64_t g_paged_prefix_pf_gen = UINT64_MAX;
+static uint64_t g_paged_prefill_epoch = 0ULL;
+/* Incremental 1-token L3-warm tail page cache: avoids re-reading 1..63 cold tokens
+ * from 1.35+ GiB GPU K/V on every layer of every steady decode step. */
+static uint8_t * g_tail_cache_buf = NULL;
+static uint32_t g_tail_cache_layers = 0U;
+static uint32_t g_tail_cache_page_bytes = 0U;
+static uint64_t g_tail_cache_seq_id = 0ULL;
+static uint64_t g_tail_cache_buf_gen = UINT64_MAX;
+static uint64_t g_tail_cache_pf_gen = UINT64_MAX;
+static uint32_t g_tail_cache_page[MF_KVTIER_MAX_LAYERS];
+static uint32_t g_tail_cache_tokens[MF_KVTIER_MAX_LAYERS];
 static uint16_t * g_paged_slab_mask = NULL;
 static size_t g_paged_slab_mask_bytes = 0U;
 static uint64_t g_paged_slab_mask_va = 0ULL;
@@ -1070,6 +1083,55 @@ static void kvtier_build_page_landmark(const struct ggml_tensor * k, uint32_t d,
 }
 
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx512f")))
+static void kvtier_build_q_lm_d128_s4_avx512(const uint8_t * q_bytes, size_t nb2,
+                                             uint32_t heads_used, uint32_t gqa_ratio,
+                                             float inv_grp,
+                                             float out_q[MF_KVTIER_SUMMARY_DIM]) {
+    const __m512 v_inv = _mm512_set1_ps(inv_grp);
+    const __m512i idx_lo = _mm512_setr_epi32(0, 4, 8, 12, 16, 20, 24, 28,
+                                             0, 0, 0, 0, 0, 0, 0, 0);
+    const __m512i idx_hi = _mm512_setr_epi32(0, 0, 0, 0, 0, 0, 0, 0,
+                                             0, 4, 8, 12, 16, 20, 24, 28);
+    for (uint32_t g = 0U; g < heads_used; ++g) {
+        __m512 a0 = _mm512_setzero_ps();
+        __m512 a1 = _mm512_setzero_ps();
+        const uint32_t h_base = g * gqa_ratio;
+        for (uint32_t r = 0U; r < gqa_ratio; ++r) {
+            const float * row = (const float *)(q_bytes + (size_t)(h_base + r) * nb2);
+            if (r + 1U < gqa_ratio) {
+                const uint8_t * nxt = q_bytes + (size_t)(h_base + r + 1U) * nb2;
+                __builtin_prefetch(nxt + 0U, 0, 0);
+                __builtin_prefetch(nxt + 64U, 0, 0);
+                __builtin_prefetch(nxt + 128U, 0, 0);
+                __builtin_prefetch(nxt + 192U, 0, 0);
+                __builtin_prefetch(nxt + 256U, 0, 0);
+                __builtin_prefetch(nxt + 320U, 0, 0);
+                __builtin_prefetch(nxt + 384U, 0, 0);
+                __builtin_prefetch(nxt + 448U, 0, 0);
+            }
+            const __m512 z0 = _mm512_loadu_ps(row + 0U);
+            const __m512 z1 = _mm512_loadu_ps(row + 16U);
+            const __m512 z2 = _mm512_loadu_ps(row + 32U);
+            const __m512 z3 = _mm512_loadu_ps(row + 48U);
+            const __m512 p0 = _mm512_permutex2var_ps(z0, idx_lo, z1);
+            const __m512 p1 = _mm512_permutex2var_ps(z2, idx_hi, z3);
+            a0 = _mm512_add_ps(a0, _mm512_mask_mov_ps(p0, (__mmask16)0xFF00U, p1));
+
+            const __m512 z4 = _mm512_loadu_ps(row + 64U);
+            const __m512 z5 = _mm512_loadu_ps(row + 80U);
+            const __m512 z6 = _mm512_loadu_ps(row + 96U);
+            const __m512 z7 = _mm512_loadu_ps(row + 112U);
+            const __m512 p2 = _mm512_permutex2var_ps(z4, idx_lo, z5);
+            const __m512 p3 = _mm512_permutex2var_ps(z6, idx_hi, z7);
+            a1 = _mm512_add_ps(a1, _mm512_mask_mov_ps(p2, (__mmask16)0xFF00U, p3));
+        }
+        float * dst = out_q + g * 32U;
+        _mm512_storeu_ps(dst + 0U, _mm512_mul_ps(a0, v_inv));
+        _mm512_storeu_ps(dst + 16U, _mm512_mul_ps(a1, v_inv));
+    }
+}
+
 __attribute__((target("avx2")))
 static void kvtier_build_q_lm_d128_s4_avx2(const uint8_t * q_bytes, size_t nb2,
                                            uint32_t heads_used, uint32_t gqa_ratio,
@@ -1130,9 +1192,15 @@ static void kvtier_build_query_landmark(const struct ggml_tensor * q, uint32_t d
     const size_t nb2 = q->nb[2];
 
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-    if (d == 128U && heads_used == 4U && slice == 32U && stride == 4U && kvtier_lm_simd_ok()) {
-        kvtier_build_q_lm_d128_s4_avx2(q_bytes, nb2, heads_used, gqa_ratio, inv_grp, out_q);
-        return;
+    if (d == 128U && heads_used == 4U && slice == 32U && stride == 4U) {
+        if (kvtier_nt_mode() == 2) {
+            kvtier_build_q_lm_d128_s4_avx512(q_bytes, nb2, heads_used, gqa_ratio, inv_grp, out_q);
+            return;
+        }
+        if (kvtier_lm_simd_ok()) {
+            kvtier_build_q_lm_d128_s4_avx2(q_bytes, nb2, heads_used, gqa_ratio, inv_grp, out_q);
+            return;
+        }
     }
 #endif
     memset(out_q, 0, sizeof(float) * MF_KVTIER_SUMMARY_DIM);
@@ -1922,6 +1990,122 @@ static inline void kvtier_pack_ggml_kv_page(const struct ggml_tensor * k,
     kvtier_pack_ggml_kv_page_fused(k, v, n_head_kv, t0, cnt, dst_page, true, NULL, NULL);
 }
 
+static void kvtier_tail_cache_invalidate_all(void) {
+    for (uint32_t l = 0U; l < MF_KVTIER_MAX_LAYERS; ++l) {
+        g_tail_cache_page[l] = UINT32_MAX;
+        g_tail_cache_tokens[l] = 0U;
+    }
+}
+
+static bool kvtier_ensure_tail_cache(uint32_t lid, uint32_t page_bytes) {
+    if (lid >= MF_KVTIER_MAX_LAYERS || page_bytes == 0U) return false;
+    if (g_tail_cache_buf != NULL && lid < g_tail_cache_layers &&
+        g_tail_cache_page_bytes == page_bytes) {
+        return true;
+    }
+    uint32_t want_layers = (g_tail_cache_layers > 0U) ? g_tail_cache_layers : 32U;
+    while (want_layers <= lid && want_layers < MF_KVTIER_MAX_LAYERS) {
+        want_layers <<= 1U;
+    }
+    if (want_layers > MF_KVTIER_MAX_LAYERS) want_layers = MF_KVTIER_MAX_LAYERS;
+    const size_t bytes = (size_t)want_layers * (size_t)page_bytes;
+    void * ptr = NULL;
+    if (posix_memalign(&ptr, 64U, bytes) != 0 || ptr == NULL) {
+        return false;
+    }
+    free(g_tail_cache_buf);
+    g_tail_cache_buf = (uint8_t *)ptr;
+    g_tail_cache_layers = want_layers;
+    g_tail_cache_page_bytes = page_bytes;
+    kvtier_tail_cache_invalidate_all();
+    return true;
+}
+
+static void kvtier_pack_ephemeral_tail_cached(const struct ggml_tensor * k,
+                                              const struct ggml_tensor * v,
+                                              uint64_t seq_id,
+                                              uint32_t lid,
+                                              uint32_t n_head_kv,
+                                              uint32_t tail_p,
+                                              uint32_t cnt,
+                                              uint64_t cur_buf_gen,
+                                              uint64_t cur_pf_gen,
+                                              void * dst_page) {
+    const uint32_t t0 = tail_p * MF_KVTIER_PAGE_TOKENS;
+    if (cnt == 0U || cnt >= MF_KVTIER_PAGE_TOKENS ||
+        !kvtier_ensure_tail_cache(lid, g_paged_page_bytes)) {
+        kvtier_pack_ggml_kv_page(k, v, n_head_kv, t0, cnt, dst_page);
+        return;
+    }
+    if (g_tail_cache_seq_id != seq_id || g_tail_cache_buf_gen != cur_buf_gen ||
+        g_tail_cache_pf_gen != cur_pf_gen) {
+        kvtier_tail_cache_invalidate_all();
+        g_tail_cache_seq_id = seq_id;
+        g_tail_cache_buf_gen = cur_buf_gen;
+        g_tail_cache_pf_gen = cur_pf_gen;
+    }
+
+    const size_t k_row_bytes = kvtier_kv_row128_bytes(k->type);
+    const size_t v_row_bytes = kvtier_kv_row128_bytes(v->type);
+    const size_t k_head_bytes = (size_t)MF_KVTIER_PAGE_TOKENS * k_row_bytes;
+    const size_t v_head_bytes = (size_t)MF_KVTIER_PAGE_TOKENS * v_row_bytes;
+    const size_t k_page_bytes = (size_t)n_head_kv * k_head_bytes;
+    uint8_t * cache_base = g_tail_cache_buf + (size_t)lid * (size_t)g_paged_page_bytes;
+    uint8_t * kc_base = cache_base;
+    uint8_t * vc_base = cache_base + k_page_bytes;
+    const uint8_t * k_src = (const uint8_t *)k->data;
+    const uint8_t * v_src = (const uint8_t *)v->data;
+
+    const bool inc_hit =
+        (g_tail_cache_page[lid] == tail_p && g_tail_cache_tokens[lid] + 1U == cnt);
+    if (inc_hit) {
+        const uint32_t ti = cnt - 1U;
+        const size_t k_off = (size_t)ti * k_row_bytes;
+        const size_t v_off = (size_t)ti * v_row_bytes;
+        const uint8_t * k_tok = k_src + (size_t)(t0 + ti) * k->nb[1];
+        const uint8_t * v_tok = v_src + (size_t)(t0 + ti) * v->nb[1];
+        for (uint32_t g = 0U; g < n_head_kv; ++g) {
+            memcpy(kc_base + (size_t)g * k_head_bytes + k_off,
+                   k_tok + (size_t)g * k->nb[2], k_row_bytes);
+            memcpy(vc_base + (size_t)g * v_head_bytes + v_off,
+                   v_tok + (size_t)g * v->nb[2], v_row_bytes);
+        }
+        g_tail_cache_tokens[lid] = cnt;
+    } else {
+        memset(cache_base, 0, k_page_bytes + (size_t)n_head_kv * v_head_bytes);
+        for (uint32_t ti = 0U; ti < cnt; ++ti) {
+            const size_t k_off = (size_t)ti * k_row_bytes;
+            const size_t v_off = (size_t)ti * v_row_bytes;
+            const uint8_t * k_tok = k_src + (size_t)(t0 + ti) * k->nb[1];
+            const uint8_t * v_tok = v_src + (size_t)(t0 + ti) * v->nb[1];
+            for (uint32_t g = 0U; g < n_head_kv; ++g) {
+                memcpy(kc_base + (size_t)g * k_head_bytes + k_off,
+                       k_tok + (size_t)g * k->nb[2], k_row_bytes);
+                memcpy(vc_base + (size_t)g * v_head_bytes + v_off,
+                       v_tok + (size_t)g * v->nb[2], v_row_bytes);
+            }
+        }
+        g_tail_cache_page[lid] = tail_p;
+        g_tail_cache_tokens[lid] = cnt;
+    }
+
+    const uint32_t pad_cnt = (cnt + 15U) & ~15U;
+    size_t k_nt_b = (((size_t)pad_cnt * k_row_bytes) + 63U) & ~((size_t)63U);
+    if (k_nt_b > k_head_bytes) k_nt_b = k_head_bytes;
+    size_t v_nt_b = (((size_t)pad_cnt * v_row_bytes) + 63U) & ~((size_t)63U);
+    if (v_nt_b > v_head_bytes) v_nt_b = v_head_bytes;
+    const int nt = kvtier_nt_mode();
+    uint8_t * kd_base = (uint8_t *)dst_page;
+    uint8_t * vd_base = kd_base + k_page_bytes;
+    for (uint32_t g = 0U; g < n_head_kv; ++g) {
+        kvtier_nt_memcpy(kd_base + (size_t)g * k_head_bytes,
+                         kc_base + (size_t)g * k_head_bytes, k_nt_b, nt);
+        kvtier_nt_memcpy(vd_base + (size_t)g * v_head_bytes,
+                         vc_base + (size_t)g * v_head_bytes, v_nt_b, nt);
+    }
+    kvtier_nt_fence(nt);
+}
+
 static void kvtier_tenant_set_page_hash(mf_kvtier_tenant_t * t, uint32_t lid,
                                         uint32_t page_idx, uint32_t h) {
     if (t == NULL || lid >= MF_KVTIER_MAX_LAYERS) return;
@@ -2308,15 +2492,14 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node,
      * prefetch (completed ~1,400 us ago during GPU compute), then release Layer L-1
      * pins and reap Layer L's completed CQEs in ~4 us (0 syscalls)! */
     kvtier_wait_spec_launch_done();
-    if ((g_paged_prev_n > 0U || g_paged_prev_tail_valid) && g_kv_pager != NULL) {
+    if ((g_paged_prev_n > 0U || g_paged_prev_ephemeral_slot != UINT32_MAX) && g_kv_pager != NULL) {
         if (g_paged_prev_n == 0U) {
             g_paged_prev_ph.req_count = 0U;
         }
-        (void)mf_kv_pager_release_handle(g_kv_pager, &g_paged_prev_ph,
-                                         g_paged_prev_tail_valid,
-                                         g_paged_prev_tail_pid);
+        (void)mf_kv_pager_release_handle_ephemeral(g_kv_pager, &g_paged_prev_ph,
+                                                   g_paged_prev_ephemeral_slot);
         g_paged_prev_n = 0U;
-        g_paged_prev_tail_valid = 0;
+        g_paged_prev_ephemeral_slot = UINT32_MAX;
     }
     if (g_paged_spec_active) {
         kvtier_finish_and_release_spec_prefetch();
@@ -2371,10 +2554,29 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node,
     const uint32_t tail_tokens = n_valid % MF_KVTIER_PAGE_TOKENS;
     const uint32_t total_pages = full_pages + (tail_tokens > 0U ? 1U : 0U);
     const uint32_t lid = layer->layer_id;
+    const uint64_t cur_buf_gen = mf_buffer_host_write_generation();
+    const uint64_t cur_pf_gen = g_paged_prefill_epoch;
     mf_kvtier_tenant_t * ten = NULL;
     if (lid == 0U || g_active_tenant_idx < 0) {
-        const uint64_t sig = kvtier_compute_prefix_hash(k, n_valid);
-        ten = kvtier_activate_tenant(sig, total_pages);
+        /* Steady +1 decode fast path: when neither a host KV write (restore/clear) nor a
+         * prefill (n_q > 1) occurred since the previous token and n_valid > 8192, prefix
+         * pages 0..127 are strictly invariant — skip 313-590 KiB cold-DRAM CRC32C rehash! */
+        if (g_active_tenant_idx >= 0 && n_valid > 8192U &&
+            n_valid == g_tenants[g_active_tenant_idx].indexed_tokens[0] + 1U &&
+            k->data == g_paged_prefix_k_ptr &&
+            cur_buf_gen == g_paged_prefix_buf_gen &&
+            cur_pf_gen == g_paged_prefix_pf_gen) {
+            ten = &g_tenants[g_active_tenant_idx];
+            ten->last_use = ++g_tenant_clock;
+        } else {
+            const uint64_t sig = kvtier_compute_prefix_hash(k, n_valid);
+            ten = kvtier_activate_tenant(sig, total_pages);
+            if (ten != NULL) {
+                g_paged_prefix_k_ptr = k->data;
+                g_paged_prefix_buf_gen = cur_buf_gen;
+                g_paged_prefix_pf_gen = cur_pf_gen;
+            }
+        }
     } else {
         ten = &g_tenants[g_active_tenant_idx];
     }
@@ -2423,6 +2625,10 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node,
             ten->indexed_tokens[lid] = keep * MF_KVTIER_PAGE_TOKENS;
             ten->tail_lm_page[lid] = UINT32_MAX;
             ten->tail_lm_tokens[lid] = 0U;
+            if (lid < MF_KVTIER_MAX_LAYERS) {
+                g_tail_cache_page[lid] = UINT32_MAX;
+                g_tail_cache_tokens[lid] = 0U;
+            }
             g_paged_last_sel_n[lid] = 0U;
         }
     }
@@ -2550,23 +2756,21 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node,
     ten->paged_full_pages[lid] = full_pages;
     layer->paged_full_pages = full_pages;
 
-    /* 2. Pack/refresh the single active partial tail page (1..63 tokens): keep the slot
-     *    pinned directly from acquire_write (avoiding unpin + re-hash + re-pin in prefetch!),
-     *    and register the tail page in the sparse router ONLY ONCE when opened (recent_pages=6
-     *    always force-selects it without scoring its landmark; full-page completion builds the
-     *    exact L1d-fused AVX2 landmark once every 64 tokens!). */
-    bool tail_pinned = false;
+    /* 2. Pack/refresh the single active partial tail page (1..63 tokens) into an O(1)
+     *    zero-tombstone ephemeral hot slot using the L3-warm incremental 1-token tail cache
+     *    (avoiding pager->pages[] hash inserts/tombstones AND 32x cold-DRAM token repacks!). */
+    uint32_t tail_ephemeral_slot = UINT32_MAX;
     mf_vkv_page_id_t tail_pid = {seq_id, lid, full_pages};
     mf_vkv_slot_view_t tail_slot;
     memset(&tail_slot, 0, sizeof(tail_slot));
     if (tail_tokens > 0U) {
         const uint32_t tail_p = full_pages;
-        const uint32_t t0 = tail_p * MF_KVTIER_PAGE_TOKENS;
-        if (mf_kv_pager_acquire_write(g_kv_pager, tail_pid, &tail_slot) != MF_KV_OK) {
+        if (mf_kv_pager_acquire_ephemeral_slot(g_kv_pager, &tail_slot) != MF_KV_OK) {
             return false;
         }
-        tail_pinned = true;
-        kvtier_pack_ggml_kv_page(k, v, n_head_kv, t0, tail_tokens, tail_slot.host_ptr);
+        tail_ephemeral_slot = tail_slot.hot_slot_id;
+        kvtier_pack_ephemeral_tail_cached(k, v, seq_id, lid, n_head_kv, tail_p, tail_tokens,
+                                          cur_buf_gen, cur_pf_gen, tail_slot.host_ptr);
         if (ten->tail_lm_page[lid] != tail_p ||
             (full_pages * MF_KVTIER_PAGE_TOKENS) < thresh) {
             memset(lm, 0, sizeof(lm));
@@ -2575,6 +2779,9 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node,
             ten->tail_lm_tokens[lid] = 0U;
         }
         g_paged_pages_packed++;
+    } else if (lid < MF_KVTIER_MAX_LAYERS) {
+        g_tail_cache_page[lid] = UINT32_MAX;
+        g_tail_cache_tokens[lid] = 0U;
     }
     ten->indexed_pages[lid] = total_pages;
     ten->indexed_tokens[lid] = n_valid;
@@ -2603,10 +2810,10 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node,
                                       want_extra ? runner_ups : NULL,
                                       want_extra ? &runner_up_n : NULL) != MF_KV_OK ||
         sel.dense_bypass || sel.count == 0U) {
-        if (tail_pinned) {
+        if (tail_ephemeral_slot != UINT32_MAX) {
             mf_kv_prefetch_handle_t empty_h;
             empty_h.req_count = 0U;
-            (void)mf_kv_pager_release_handle(g_kv_pager, &empty_h, 1, tail_pid);
+            (void)mf_kv_pager_release_handle_ephemeral(g_kv_pager, &empty_h, tail_ephemeral_slot);
         }
         g_dense_bypass_dispatches++;
         return false;
@@ -2620,10 +2827,10 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node,
         }
     }
     if (n_sel == 0U) {
-        if (tail_pinned) {
+        if (tail_ephemeral_slot != UINT32_MAX) {
             mf_kv_prefetch_handle_t empty_h;
             empty_h.req_count = 0U;
-            (void)mf_kv_pager_release_handle(g_kv_pager, &empty_h, 1, tail_pid);
+            (void)mf_kv_pager_release_handle_ephemeral(g_kv_pager, &empty_h, tail_ephemeral_slot);
         }
         return false;
     }
@@ -2666,12 +2873,13 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node,
      *    (completed full pages only; active partial tail page is already pinned in tail_slot!). */
     const uint64_t t4_route = kvtier_now_us();
     g_paged_us_route += (t4_route - t3_pack);
-    const bool tail_in_sel = (tail_pinned && n_sel > 0U && chunks[n_sel - 1U] == full_pages);
-    if (tail_pinned && !tail_in_sel) {
+    const bool tail_in_sel =
+        (tail_ephemeral_slot != UINT32_MAX && n_sel > 0U && chunks[n_sel - 1U] == full_pages);
+    if (tail_ephemeral_slot != UINT32_MAX && !tail_in_sel) {
         mf_kv_prefetch_handle_t empty_h;
         empty_h.req_count = 0U;
-        (void)mf_kv_pager_release_handle(g_kv_pager, &empty_h, 1, tail_pid);
-        tail_pinned = false;
+        (void)mf_kv_pager_release_handle_ephemeral(g_kv_pager, &empty_h, tail_ephemeral_slot);
+        tail_ephemeral_slot = UINT32_MAX;
     }
     const uint32_t n_prefetch = tail_in_sel ? (n_sel - 1U) : n_sel;
     mf_kv_prefetch_handle_t ph;
@@ -2691,10 +2899,10 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node,
         if (l2_ins.count > 0U) {
             mf_kv_pager_complete_l2_insert(g_kv_pager, &l2_ins);
         }
-        if (tail_pinned) {
+        if (tail_ephemeral_slot != UINT32_MAX) {
             mf_kv_prefetch_handle_t empty_h;
             empty_h.req_count = 0U;
-            (void)mf_kv_pager_release_handle(g_kv_pager, &empty_h, 1, tail_pid);
+            (void)mf_kv_pager_release_handle_ephemeral(g_kv_pager, &empty_h, tail_ephemeral_slot);
         }
         static uint32_t err_log_cnt = 0U;
         if (err_log_cnt < 10U) {
@@ -2784,7 +2992,8 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node,
         if (l2_ins.count > 0U) {
             mf_kv_pager_complete_l2_insert(g_kv_pager, &l2_ins);
         }
-        (void)mf_kv_pager_release_handle(g_kv_pager, &ph, tail_in_sel ? 1 : 0, tail_pid);
+        (void)mf_kv_pager_release_handle_ephemeral(g_kv_pager, &ph,
+                                                   tail_in_sel ? tail_ephemeral_slot : UINT32_MAX);
         return false;
     }
 
@@ -2803,7 +3012,8 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node,
         if (l2_ins.count > 0U) {
             mf_kv_pager_complete_l2_insert(g_kv_pager, &l2_ins);
         }
-        (void)mf_kv_pager_release_handle(g_kv_pager, &ph, tail_in_sel ? 1 : 0, tail_pid);
+        (void)mf_kv_pager_release_handle_ephemeral(g_kv_pager, &ph,
+                                                   tail_in_sel ? tail_ephemeral_slot : UINT32_MAX);
         return false;
     }
     /* Keep pins alive until next layer's opening flush (or graph end): eliminates
@@ -2817,12 +3027,7 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node,
                (size_t)n_prefetch * sizeof(uint32_t));
     }
     g_paged_prev_n = n_prefetch;
-    if (tail_in_sel) {
-        g_paged_prev_tail_pid = tail_pid;
-        g_paged_prev_tail_valid = 1;
-    } else {
-        g_paged_prev_tail_valid = 0;
-    }
+    g_paged_prev_ephemeral_slot = tail_in_sel ? tail_ephemeral_slot : UINT32_MAX;
     g_paged_buf_idx ^= 1U;
 
     /* Record this layer's completed full pages for next-token temporal speculation,
@@ -3191,6 +3396,9 @@ bool metaflux_kvtier_try_sparse_attention(struct ggml_tensor * node, uint64_t ds
 }
 
 void metaflux_kvtier_observe_attention(const struct ggml_tensor * attn_node) {
+    if (attn_node != NULL && attn_node->src[0] != NULL && attn_node->src[0]->ne[1] > 1) {
+        g_paged_prefill_epoch++;
+    }
     if (!g_nvme_active || attn_node == NULL || attn_node->src[1] == NULL) {
         return;
     }
@@ -3713,15 +3921,14 @@ void metaflux_ggml_kvtier_paged_stats(mf_ggml_kvtier_paged_stats_v1 * out) {
 void metaflux_kvtier_end_graph(void) {
     g_graph_mask_cached = 0;
     kvtier_finish_and_release_spec_prefetch();
-    if ((g_paged_prev_n > 0U || g_paged_prev_tail_valid) && g_kv_pager != NULL) {
+    if ((g_paged_prev_n > 0U || g_paged_prev_ephemeral_slot != UINT32_MAX) && g_kv_pager != NULL) {
         if (g_paged_prev_n == 0U) {
             g_paged_prev_ph.req_count = 0U;
         }
-        (void)mf_kv_pager_release_handle(g_kv_pager, &g_paged_prev_ph,
-                                         g_paged_prev_tail_valid,
-                                         g_paged_prev_tail_pid);
+        (void)mf_kv_pager_release_handle_ephemeral(g_kv_pager, &g_paged_prev_ph,
+                                                   g_paged_prev_ephemeral_slot);
         g_paged_prev_n = 0U;
-        g_paged_prev_tail_valid = 0;
+        g_paged_prev_ephemeral_slot = UINT32_MAX;
     }
     kvtier_moe_finish_and_release_spec();
     kvtier_moe_release_prev();
@@ -3797,6 +4004,10 @@ static void metaflux_kvtier_shutdown(void) {
     g_paged_slab_mask = NULL;
     g_paged_slab_mask_bytes = 0U;
     g_paged_slab_mask_va = 0ULL;
+    free(g_tail_cache_buf);
+    g_tail_cache_buf = NULL;
+    g_tail_cache_layers = 0U;
+    g_tail_cache_page_bytes = 0U;
     for (int sb = 0; sb < 2; ++sb) {
         free(g_paged_pack_stage[sb]);
         g_paged_pack_stage[sb] = NULL;

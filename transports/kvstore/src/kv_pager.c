@@ -414,7 +414,7 @@ static int acquire_free_hot_slot_locked(mf_kv_pager_t* p, uint32_t* out_slot) {
   int best_slot = -1;
   uint64_t best_tick = UINT64_MAX;
   for (uint32_t s = 0U; s < n; ++s) {
-    if (hm[s].owner == UINT32_MAX) {
+    if (hm[s].owner == UINT32_MAX && hm[s].pin_count == 0U) {
       *out_slot = s;
       return MF_KV_OK;
     }
@@ -1490,6 +1490,56 @@ int mf_kv_pager_release_handle(mf_kv_pager_t* pager,
         }
       }
       (void)discard_entry_locked(pager, deidx);
+    }
+  }
+  pthread_mutex_unlock(&pager->mu);
+  return MF_KV_OK;
+}
+
+int mf_kv_pager_acquire_ephemeral_slot(mf_kv_pager_t* pager,
+                                       mf_vkv_slot_view_t* out_slot) {
+  if (pager == NULL || out_slot == NULL) {
+    return MF_KV_ERR_INVALID_ARG;
+  }
+  pthread_mutex_lock(&pager->mu);
+  uint32_t hslot = UINT32_MAX;
+  int rc = acquire_free_hot_slot_locked(pager, &hslot);
+  if (rc != MF_KV_OK) {
+    pthread_mutex_unlock(&pager->mu);
+    return rc;
+  }
+  pager->hot_meta[hslot].owner = UINT32_MAX;
+  pager->hot_meta[hslot].pin_count = 1U;
+  pager->hot_meta[hslot].state = MF_VKV_RESIDENT;
+  pager->hot_meta[hslot].last_touch = ++pager->clock_tick;
+  pager->pinned_pages++;
+
+  memset(out_slot, 0, sizeof(*out_slot));
+  out_slot->host_ptr = hot_slot_host_ptr(pager, hslot);
+  out_slot->gpu_va = hot_slot_gpu_va(pager, hslot);
+  out_slot->hot_slot_id = hslot;
+  out_slot->byte_len = pager->page_bytes;
+  out_slot->was_hot_hit = 1U;
+  pthread_mutex_unlock(&pager->mu);
+  return MF_KV_OK;
+}
+
+int mf_kv_pager_release_handle_ephemeral(mf_kv_pager_t* pager,
+                                         const mf_kv_prefetch_handle_t* handle,
+                                         uint32_t ephemeral_hot_slot) {
+  if (pager == NULL || handle == NULL) {
+    return MF_KV_ERR_INVALID_ARG;
+  }
+  pthread_mutex_lock(&pager->mu);
+  if (handle->req_count > 0U) {
+    unpin_handle_entries_locked(pager, handle);
+  }
+  if (ephemeral_hot_slot < pager->hot_slot_count &&
+      pager->hot_meta[ephemeral_hot_slot].owner == UINT32_MAX &&
+      pager->hot_meta[ephemeral_hot_slot].pin_count > 0U) {
+    hot_slot_clear_locked(pager, ephemeral_hot_slot);
+    if (pager->pinned_pages > 0U) {
+      pager->pinned_pages--;
     }
   }
   pthread_mutex_unlock(&pager->mu);

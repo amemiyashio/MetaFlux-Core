@@ -4,6 +4,7 @@
 #include "ggml_metaflux_internal.h"
 
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
@@ -361,8 +362,15 @@ static void metaflux_parallel_memset(void * dst, uint8_t value, size_t size) {
     mf_copy_pool_dispatch(dst, NULL, size, nt_mode, 1, value);
 }
 
+static _Atomic uint64_t g_mf_buffer_host_write_gen = 0ULL;
+
+uint64_t mf_buffer_host_write_generation(void) {
+    return atomic_load_explicit(&g_mf_buffer_host_write_gen, memory_order_acquire);
+}
+
 void metaflux_buffer_copy_set(struct ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     (void) mf_queue_flush();
+    atomic_fetch_add_explicit(&g_mf_buffer_host_write_gen, 1ULL, memory_order_release);
     const uint64_t started = mf_repo_measurement_start();
     metaflux_parallel_memcpy((char *) tensor->data + offset, data, size, true);
     mf_repo_measurement_transfer(started);
@@ -407,6 +415,7 @@ static void metaflux_buffer_memset(ggml_backend_buffer_t buffer, struct ggml_ten
                                    size_t offset, size_t size) {
     (void) buffer;
     (void) mf_queue_flush();
+    atomic_fetch_add_explicit(&g_mf_buffer_host_write_gen, 1ULL, memory_order_release);
     metaflux_parallel_memset((char *) tensor->data + offset, value, size);
 }
 
@@ -445,6 +454,7 @@ static bool metaflux_buffer_cpy_tensor(ggml_backend_buffer_t buffer, const struc
         return false;
     }
     (void) mf_queue_flush();
+    atomic_fetch_add_explicit(&g_mf_buffer_host_write_gen, 1ULL, memory_order_release);
     if (nbytes == 0 || src->data == dst->data) {
         return true;
     }
@@ -462,6 +472,7 @@ static bool metaflux_buffer_cpy_tensor(ggml_backend_buffer_t buffer, const struc
 
 static void metaflux_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
     (void) mf_queue_flush();
+    atomic_fetch_add_explicit(&g_mf_buffer_host_write_gen, 1ULL, memory_order_release);
     metaflux_parallel_memset(buffer->context, value, buffer->size);
 }
 

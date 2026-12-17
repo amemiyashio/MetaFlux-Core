@@ -411,6 +411,57 @@ static void test_dram_l2_cache_hits_and_invalidation(void) {
     assert(mf_kv_pager_unpin_batch(pager, &pid, 1U) == MF_KV_OK);
   }
 
+  /* Zero-tombstone ephemeral hot slot: acquires a pinned GPU-VA hot slot without
+   * inserting into pager->pages[], resists eviction while pinned, and releases cleanly. */
+  {
+    mf_kv_pager_stats_t st0;
+    mf_kv_pager_get_stats(pager, &st0);
+    assert(st0.pinned_pages == 0U);
+
+    mf_vkv_slot_view_t eph;
+    assert(mf_kv_pager_acquire_ephemeral_slot(pager, &eph) == MF_KV_OK);
+    assert(eph.host_ptr != NULL && eph.gpu_va != 0ULL && eph.hot_slot_id < 8U);
+    fill_page_pattern(eph.host_ptr, eph.byte_len, 77U, 123U);
+
+    mf_kv_pager_stats_t st1;
+    mf_kv_pager_get_stats(pager, &st1);
+    assert(st1.pinned_pages == 1U);
+    assert(st1.total_virtual_pages == st0.total_virtual_pages);
+
+    /* Prefetching 4 pages must never evict or corrupt the pinned ephemeral slot. */
+    mf_vkv_page_id_t ids[4];
+    mf_vkv_slot_view_t slots[4];
+    for (uint32_t i = 0U; i < 4U; ++i) ids[i] = (mf_vkv_page_id_t){seq, 0U, i};
+    mf_kv_prefetch_handle_t h;
+    assert(mf_kv_pager_begin_prefetch(pager, ids, 4U, 0ULL, &h) == MF_KV_OK);
+    assert(mf_kv_pager_finish_prefetch(pager, &h, slots) == MF_KV_OK);
+    for (uint32_t i = 0U; i < 4U; ++i) {
+      assert(slots[i].hot_slot_id != eph.hot_slot_id);
+    }
+    verify_page_pattern(eph.host_ptr, eph.byte_len, 77U, 123U);
+    assert(mf_kv_pager_release_handle_ephemeral(pager, &h, eph.hot_slot_id) == MF_KV_OK);
+
+    mf_kv_pager_stats_t st2;
+    mf_kv_pager_get_stats(pager, &st2);
+    assert(st2.pinned_pages == 0U);
+    assert(st2.total_virtual_pages == st0.total_virtual_pages);
+
+    /* Repeated acquire/release cycles must reuse the freed slot with 0 evictions/writebacks. */
+    for (uint32_t iter = 0U; iter < 64U; ++iter) {
+      mf_vkv_slot_view_t es;
+      mf_kv_prefetch_handle_t eh;
+      eh.req_count = 0U;
+      assert(mf_kv_pager_acquire_ephemeral_slot(pager, &es) == MF_KV_OK);
+      assert(es.hot_slot_id == eph.hot_slot_id);
+      assert(mf_kv_pager_release_handle_ephemeral(pager, &eh, es.hot_slot_id) == MF_KV_OK);
+    }
+    mf_kv_pager_stats_t st3;
+    mf_kv_pager_get_stats(pager, &st3);
+    assert(st3.pinned_pages == 0U);
+    assert(st3.evictions == st2.evictions);
+    assert(st3.dirty_writebacks == st2.dirty_writebacks);
+  }
+
   assert(mf_kv_pager_free_sequence(pager, seq) == 64U);
   mf_kv_pager_close(pager);
   cleanup_dir(dir);

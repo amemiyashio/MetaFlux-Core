@@ -132,6 +132,7 @@ void metaflux_kvtier_end_graph(void);
 ggml_backend_buffer_type_t metaflux_buft(ggml_backend_dev_t dev);
 void metaflux_buffer_copy_set(struct ggml_tensor * tensor, const void * data, size_t offset, size_t size);
 void metaflux_buffer_copy_get(const struct ggml_tensor * tensor, void * data, size_t offset, size_t size);
+uint64_t mf_buffer_host_write_generation(void);
 
 /* Norm/elementwise predicates & graph fusion matchers (ggml_metaflux_fusion.c) */
 bool metaflux_ranges_disjoint(const void * a, size_t a_bytes, const void * b, size_t b_bytes);
