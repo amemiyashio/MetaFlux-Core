@@ -269,26 +269,23 @@ void scale_mask_block16(
     uint my_q, uint col_off, uint kv_start, uint tile_len, uint causal_lim,
     bool has_mask, bool is_causal, bool wg_exact_zero_mask,
     uint my_exact_begin, uint my_exact_end, bool blk_mask_zero, uint64_t mask_row_addr) {
-  // Keep vals[] & local_max directly in log2-space so exp2(vals[c] + neg_max) dual-issues!
-  const float sc_l2e = pc.scale * kLog2E;
+  // Q is pre-scaled by (pc.scale * kLog2E) once in the prologue, so vals[] is ALREADY
+  // in log2-space with zero per-tile multiplies! Use 3-input max(max(a,b),c) -> v_max3_f32!
   const bool fast_exact_zero =
       wg_exact_zero_mask && my_q < pc.n_q && (col_off + 16u) <= tile_len &&
       (kv_start + col_off) >= my_exact_begin && (kv_start + col_off + 16u) <= my_exact_end;
   if (blk_mask_zero || fast_exact_zero) {
-    for (uint c = 0u; c < 16u; ++c) {
-      const float v = vals[c] * sc_l2e;
-      vals[c] = v;
-      local_max = max(local_max, v);
+    [[unroll]] for (uint c = 0u; c < 16u; c += 2u) {
+      local_max = max(local_max, max(vals[c], vals[c + 1u]));
     }
   } else if (wg_exact_zero_mask) {
     const bool q_ok = (my_q < pc.n_q);
     const uint eff_end = min(kv_start + tile_len, my_exact_end);
     const uint eff_span = (q_ok && eff_end > my_exact_begin) ? (eff_end - my_exact_begin) : 0u;
     const uint k_base_rel = (kv_start + col_off) - my_exact_begin;
-    for (uint c = 0u; c < 16u; ++c) {
-      const float v_sc = vals[c] * sc_l2e;
+    [[unroll]] for (uint c = 0u; c < 16u; ++c) {
       const bool valid = ((k_base_rel + c) < eff_span);
-      const float v = valid ? v_sc : -3.402823466e+38;
+      const float v = valid ? vals[c] : -3.402823466e+38;
       vals[c] = v;
       local_max = max(local_max, v);
     }
@@ -297,10 +294,9 @@ void scale_mask_block16(
     const uint eff_lim = is_causal ? min(kv_start + tile_len, causal_lim) : (kv_start + tile_len);
     const uint k_base = kv_start + col_off;
     const uint eff_end_rel = (q_ok && eff_lim > k_base) ? (eff_lim - k_base) : 0u;
-    for (uint c = 0u; c < 16u; ++c) {
-      const float v_sc = vals[c] * sc_l2e;
+    [[unroll]] for (uint c = 0u; c < 16u; ++c) {
       const bool valid = (c < eff_end_rel);
-      const float v = valid ? v_sc : -3.402823466e+38;
+      const float v = valid ? vals[c] : -3.402823466e+38;
       vals[c] = v;
       local_max = max(local_max, v);
     }
@@ -311,7 +307,7 @@ void scale_mask_block16(
       const uint k_idx = kv_start + col_off + c;
       const bool in_bounds = q_ok && ((col_off + c) < tile_len);
       const uint mbits = in_bounds ? uint(M16.data[k_idx]) : 0xFC00u;
-      const float v_m = fma(vals[c], sc_l2e, unpackHalf2x16(mbits).x * kLog2E);
+      const float v_m = fma(unpackHalf2x16(mbits).x, kLog2E, vals[c]);
       const float v = (mbits != 0xFC00u) ? v_m : -3.402823466e+38;
       vals[c] = v;
       local_max = max(local_max, v);
@@ -488,7 +484,9 @@ void main() {
   const uint kv_head = q_head / group;
   const uint q_row_base = wg_q_base + sg_id * 16u;
 
-  // Prologue: load Q[0..127] into unified smemKV, then branchlessly hoist q0..q7 into VGPRs (zero phi copies!)
+  // Prologue: load Q[0..127] pre-scaled by (pc.scale * kLog2E) into unified smemKV,
+  // then branchlessly hoist q0..q7 into VGPRs -> ZERO per-tile score scaling & ZERO smemQ reads!
+  const float q_sc_l2e = pc.scale * kLog2E;
   for (uint idx = tid; idx < BR * 16u; idx += 256u) {
     const uint r = idx >> 4u;
     const uint dv = idx & 15u;
@@ -498,12 +496,16 @@ void main() {
       if (q_is_f16) {
         const uint64_t q_row = pc.q_addr + (uint64_t(gr) * uint64_t(pc.q_st_t) +
                                             uint64_t(q_head) * uint64_t(pc.q_st_h)) * 2ul;
-        qpack = Uvec4In(q_row).data[dv];
+        const uvec4 raw = Uvec4In(q_row).data[dv];
+        qpack = uvec4(packHalf2x16(unpackHalf2x16(raw.x) * q_sc_l2e),
+                      packHalf2x16(unpackHalf2x16(raw.y) * q_sc_l2e),
+                      packHalf2x16(unpackHalf2x16(raw.z) * q_sc_l2e),
+                      packHalf2x16(unpackHalf2x16(raw.w) * q_sc_l2e));
       } else {
         const uint64_t q_row = pc.q_addr + (uint64_t(gr) * uint64_t(pc.q_st_t) +
                                             uint64_t(q_head) * uint64_t(pc.q_st_h)) * 4ul;
-        const vec4 q0 = Vec4In(q_row).data[dv * 2u + 0u];
-        const vec4 q1 = Vec4In(q_row).data[dv * 2u + 1u];
+        const vec4 q0 = Vec4In(q_row).data[dv * 2u + 0u] * q_sc_l2e;
+        const vec4 q1 = Vec4In(q_row).data[dv * 2u + 1u] * q_sc_l2e;
         qpack = uvec4(packHalf2x16(q0.xy), packHalf2x16(q0.zw),
                       packHalf2x16(q1.xy), packHalf2x16(q1.zw));
       }
@@ -973,29 +975,32 @@ void main() {
           rescale = (l_sum > 0.0 && new_max > -1.0e+30) ? exp2(m_max - new_max) : 1.0;
         }
 
-        // Branchless log2-space exp2: v_add_f32 dual-issues on RDNA3; masked -3.4e38 + finite -> exp2 = 0.0!
-        float local_sum = 0.0;
+        // Branchless log2-space exp2 interleaved with packHalf2x16 + ds_store_b64 + dual sum:
+        // hides VALU pack/add and LDS stores behind quarter-rate v_exp_f32!
+        float sum0 = 0.0;
+        float sum1 = 0.0;
         const float neg_max = (new_max > -1.0e+30) ? (-new_max) : 0.0;
-        for (uint c = 0u; c < 16u; ++c) {
-          const float pv0 = exp2(vals0[c] + neg_max);
-          const float pv1 = exp2(vals1[c] + neg_max);
-          vals0[c] = pv0;
-          vals1[c] = pv1;
-          local_sum += pv0 + pv1;
+        const uint p_off0 = sg_p_base + row_local * P_STRIDE + half_id * 4u;
+        const uint p_off1 = p_off0 + 8u;
+        [[unroll]] for (uint q4 = 0u; q4 < 4u; ++q4) {
+          const uint c = q4 * 4u;
+          const float a0 = exp2(vals0[c + 0u] + neg_max);
+          const float a1 = exp2(vals0[c + 1u] + neg_max);
+          const float a2 = exp2(vals0[c + 2u] + neg_max);
+          const float a3 = exp2(vals0[c + 3u] + neg_max);
+          smemSP[p_off0 + q4] = uvec2(packHalf2x16(vec2(a0, a1)), packHalf2x16(vec2(a2, a3)));
+          sum0 += (a0 + a1) + (a2 + a3);
+
+          const float b0 = exp2(vals1[c + 0u] + neg_max);
+          const float b1 = exp2(vals1[c + 1u] + neg_max);
+          const float b2 = exp2(vals1[c + 2u] + neg_max);
+          const float b3 = exp2(vals1[c + 3u] + neg_max);
+          smemSP[p_off1 + q4] = uvec2(packHalf2x16(vec2(b0, b1)), packHalf2x16(vec2(b2, b3)));
+          sum1 += (b0 + b1) + (b2 + b3);
         }
+        const float local_sum = sum0 + sum1;
         const float peer_sum = subgroupShuffleXor(local_sum, 1u);
         const float tile_sum = local_sum + peer_sum;
-
-        const uint p_off0 = sg_p_base + row_local * P_STRIDE + half_id * 4u;
-        smemSP[p_off0 + 0u] = uvec2(packHalf2x16(vec2(vals0[0], vals0[1])), packHalf2x16(vec2(vals0[2], vals0[3])));
-        smemSP[p_off0 + 1u] = uvec2(packHalf2x16(vec2(vals0[4], vals0[5])), packHalf2x16(vec2(vals0[6], vals0[7])));
-        smemSP[p_off0 + 2u] = uvec2(packHalf2x16(vec2(vals0[8], vals0[9])), packHalf2x16(vec2(vals0[10], vals0[11])));
-        smemSP[p_off0 + 3u] = uvec2(packHalf2x16(vec2(vals0[12], vals0[13])), packHalf2x16(vec2(vals0[14], vals0[15])));
-        const uint p_off1 = p_off0 + 8u;
-        smemSP[p_off1 + 0u] = uvec2(packHalf2x16(vec2(vals1[0], vals1[1])), packHalf2x16(vec2(vals1[2], vals1[3])));
-        smemSP[p_off1 + 1u] = uvec2(packHalf2x16(vec2(vals1[4], vals1[5])), packHalf2x16(vec2(vals1[6], vals1[7])));
-        smemSP[p_off1 + 2u] = uvec2(packHalf2x16(vec2(vals1[8], vals1[9])), packHalf2x16(vec2(vals1[10], vals1[11])));
-        smemSP[p_off1 + 3u] = uvec2(packHalf2x16(vec2(vals1[12], vals1[13])), packHalf2x16(vec2(vals1[14], vals1[15])));
 
         if (do_rescale_sg) {
           if (half_id == 0u) {

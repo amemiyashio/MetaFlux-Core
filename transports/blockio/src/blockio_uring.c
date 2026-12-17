@@ -310,7 +310,8 @@ int mf_blockio_submit(mf_blockio_t* io, const mf_kv_batch_v1* batch) {
   return 0;
 }
 
-int mf_blockio_finish(mf_blockio_t* io, const mf_kv_batch_v1* batch) {
+int mf_blockio_finish_cb(mf_blockio_t* io, const mf_kv_batch_v1* batch,
+                         mf_blockio_complete_fn on_complete, void* cb_ctx) {
   if (!io || !batch || !batch->results) {
     return -EINVAL;
   }
@@ -343,6 +344,9 @@ int mf_blockio_finish(mf_blockio_t* io, const mf_kv_batch_v1* batch) {
         batch->results[i].latency_us = (uint32_t)dt_us;
         if (is_write) { io->stats.write_ops++; io->stats.write_bytes += (uint64_t)n; }
         else          { io->stats.read_ops++;  io->stats.read_bytes += (uint64_t)n; }
+        if (on_complete != NULL) {
+          on_complete(i, (uint32_t)n, cb_ctx);
+        }
       } else {
         int err = (n < 0) ? errno : EIO;
         batch->results[i].code = MF_KV_IO_DEVICE_ERROR;
@@ -357,6 +361,8 @@ int mf_blockio_finish(mf_blockio_t* io, const mf_kv_batch_v1* batch) {
 
   mf_os_uring_t* ring = (is_write && io->write_ring) ? io->write_ring : io->read_ring;
   mf_os_uring_cqe_t cqes[64];
+  uint32_t ok_idx[64];
+  uint32_t ok_len[64];
   const uint32_t ring_qd = is_write ? io->write_qd : io->read_qd;
   const uint32_t low_water = (ring_qd > 2U) ? (ring_qd >> 1U) : 1U;
 
@@ -384,10 +390,18 @@ int mf_blockio_finish(mf_blockio_t* io, const mf_kv_batch_v1* batch) {
     uint32_t got = mf_os_uring_drain_cq(ring, cqes, 64U);
     if (got == 0U) {
       uint32_t min_wait = 1U;
-      if (io->wave.deadline_ns == 0ULL &&
-          io->wave.next_submit == io->wave.total &&
-          io->wave.inflight > 1U) {
-        min_wait = (io->wave.inflight <= 64U) ? io->wave.inflight : 64U;
+      if (on_complete == NULL) {
+        if (io->wave.deadline_ns == 0ULL &&
+            io->wave.next_submit == io->wave.total &&
+            io->wave.inflight > 1U) {
+          min_wait = (io->wave.inflight <= 64U) ? io->wave.inflight : 64U;
+        }
+      } else if (io->wave.deadline_ns == 0ULL) {
+        if (io->wave.inflight >= 16U) {
+          min_wait = 8U;
+        } else if (io->wave.inflight >= 4U) {
+          min_wait = 2U;
+        }
       }
       int rc = mf_os_uring_submit_and_wait(ring, min_wait);
       if (rc < 0) {
@@ -401,6 +415,7 @@ int mf_blockio_finish(mf_blockio_t* io, const mf_kv_batch_v1* batch) {
       got = mf_os_uring_drain_cq(ring, cqes, 64U);
     }
     uint64_t now = mf_os_monotonic_ns();
+    uint32_t ok_n = 0U;
     for (uint32_t i = 0U; i < got; ++i) {
       uint32_t idx = (uint32_t)cqes[i].user_data;
       if (idx >= io->wave.total) {
@@ -417,6 +432,11 @@ int mf_blockio_finish(mf_blockio_t* io, const mf_kv_batch_v1* batch) {
         batch->results[idx].latency_us = (uint32_t)((now - io->wave.start_ns[idx]) / 1000ULL);
         if (is_write) { io->stats.write_ops++; io->stats.write_bytes += (uint64_t)cqes[i].res; }
         else          { io->stats.read_ops++;  io->stats.read_bytes += (uint64_t)cqes[i].res; }
+        if (on_complete != NULL) {
+          ok_idx[ok_n] = idx;
+          ok_len[ok_n] = (uint32_t)cqes[i].res;
+          ok_n++;
+        }
       } else {
         int err = (cqes[i].res < 0) ? -cqes[i].res : EIO;
         batch->results[idx].code = MF_KV_IO_DEVICE_ERROR;
@@ -435,10 +455,19 @@ int mf_blockio_finish(mf_blockio_t* io, const mf_kv_batch_v1* batch) {
         break;
       }
     }
+    if (on_complete != NULL) {
+      for (uint32_t k = 0U; k < ok_n; ++k) {
+        on_complete(ok_idx[k], ok_len[k], cb_ctx);
+      }
+    }
   }
 
   io->wave.active = 0;
   return overall_rc;
+}
+
+int mf_blockio_finish(mf_blockio_t* io, const mf_kv_batch_v1* batch) {
+  return mf_blockio_finish_cb(io, batch, NULL, NULL);
 }
 
 int mf_blockio_rw_sync(mf_blockio_t* io, mf_kv_io_op_t op, uint64_t file_offset,

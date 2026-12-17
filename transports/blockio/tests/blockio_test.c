@@ -11,6 +11,21 @@
 #include <string.h>
 #include <unistd.h>
 
+typedef struct {
+  uint32_t expected_bs;
+  uint32_t fired_count;
+  uint8_t seen[20];
+} cb_check_ctx_t;
+
+static void check_complete_cb(uint32_t item_idx, uint32_t bytes_transferred, void* arg) {
+  cb_check_ctx_t* c = (cb_check_ctx_t*)arg;
+  assert(item_idx < 20U);
+  assert(bytes_transferred == c->expected_bs);
+  assert(c->seen[item_idx] == 0U);
+  c->seen[item_idx] = 1U;
+  c->fired_count++;
+}
+
 static void run_batch_roundtrip(mf_nvme_io_engine_t engine) {
   char tmpl[] = "mf_blockio_XXXXXX";
   int tfd = mkstemp(tmpl);
@@ -64,9 +79,14 @@ static void run_batch_roundtrip(mf_nvme_io_engine_t engine) {
 
   mf_kv_batch_v1 rb = {rreqs, &count, nchunks, MF_KV_IO_READ, statuses,
                        mf_os_monotonic_ns() + UINT64_C(5000000000)};
+  cb_check_ctx_t cb_ctx;
+  memset(&cb_ctx, 0, sizeof(cb_ctx));
+  cb_ctx.expected_bs = bs;
   assert(mf_blockio_submit(io, &rb) == 0);
-  assert(mf_blockio_finish(io, &rb) == 0);
+  assert(mf_blockio_finish_cb(io, &rb, check_complete_cb, &cb_ctx) == 0);
+  assert(cb_ctx.fired_count == nchunks);
   for (uint32_t i = 0U; i < nchunks; ++i) {
+    assert(cb_ctx.seen[i] == 1U);
     assert(statuses[i].code == MF_KV_IO_SUCCESS);
     assert(statuses[i].bytes_transferred == bs);
     assert(memcmp(wbuf + (size_t)i * bs, rbuf + (size_t)i * bs, bs) == 0);

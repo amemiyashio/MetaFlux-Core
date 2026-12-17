@@ -49,11 +49,16 @@ int mf_blockio_register_buffers(mf_blockio_t* io, void* const* bases,
 /* Grow backing file to at least total_bytes with contiguous extent preallocation. */
 int mf_blockio_preallocate(mf_blockio_t* io, uint64_t total_bytes);
 
+/* Optional per-item completion callback fired as each chunk succeeds inside mf_blockio_finish_cb. */
+typedef void (*mf_blockio_complete_fn)(uint32_t item_idx, uint32_t bytes_transferred, void* ctx);
+
 /* Two-stage IoBatch-style execution:
  *   1. mf_blockio_submit: validates batch, reads *batch->count_ptr, submits first wave.
  *   2. mf_blockio_finish: completes first wave and drains any remaining waves up to deadline. */
 int mf_blockio_submit(mf_blockio_t* io, const mf_kv_batch_v1* batch);
 int mf_blockio_finish(mf_blockio_t* io, const mf_kv_batch_v1* batch);
+int mf_blockio_finish_cb(mf_blockio_t* io, const mf_kv_batch_v1* batch,
+                         mf_blockio_complete_fn on_complete, void* cb_ctx);
 
 /* Convenience synchronous single-chunk read/write helper. */
 int mf_blockio_rw_sync(mf_blockio_t* io, mf_kv_io_op_t op, uint64_t file_offset,
