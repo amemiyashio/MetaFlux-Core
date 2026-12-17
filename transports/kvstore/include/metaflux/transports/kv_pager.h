@@ -152,11 +152,36 @@ int mf_kv_pager_begin_prefetch(mf_kv_pager_t* pager,
                                uint64_t deadline_ns,
                                mf_kv_prefetch_handle_t* out_handle);
 
+/* Deferred Slab->L2 copy batch produced by mf_kv_pager_finish_prefetch_deferred_l2
+ * so cold-miss L2 population can run asynchronously on a background worker while
+ * the GPU executes attention on the already-pinned hot-slab pages. */
+typedef struct mf_kv_l2_copy_batch_s {
+  uint32_t count;
+  uint32_t victim_slot[MF_VKV_MAX_PREFETCH_BATCH];
+  uint32_t cold_slot[MF_VKV_MAX_PREFETCH_BATCH];
+  uint32_t hot_slot[MF_VKV_MAX_PREFETCH_BATCH];
+  uint32_t entry_idx[MF_VKV_MAX_PREFETCH_BATCH];
+} mf_kv_l2_copy_batch_t;
+
 /* Stage 2: Complete all in-flight NVMe DMAs and return pinned slot views
  * (host_ptr + gpu_va) ready for immediate GPU attention dispatch. */
 int mf_kv_pager_finish_prefetch(mf_kv_pager_t* pager,
                                 mf_kv_prefetch_handle_t* handle,
                                 mf_vkv_slot_view_t* out_slots);
+
+/* Stage 2 (deferred L2): Same as mf_kv_pager_finish_prefetch, except any newly
+ * DMA'd pages destined for the host-DRAM L2 cache are kept pinned and returned in
+ * out_l2_batch so the caller can complete Slab->L2 copying off the critical path
+ * via mf_kv_pager_complete_l2_insert(). */
+int mf_kv_pager_finish_prefetch_deferred_l2(mf_kv_pager_t* pager,
+                                            mf_kv_prefetch_handle_t* handle,
+                                            mf_vkv_slot_view_t* out_slots,
+                                            mf_kv_l2_copy_batch_t* out_l2_batch);
+
+/* Execute deferred Slab->L2 copies, publish L2 entries, and release the extra
+ * copy-out pins reserved by mf_kv_pager_finish_prefetch_deferred_l2(). */
+void mf_kv_pager_complete_l2_insert(mf_kv_pager_t* pager,
+                                    mf_kv_l2_copy_batch_t* batch);
 
 /* Stage 2 (speculative): Complete in-flight NVMe DMAs (populating hot slab & L2)
  * and immediately release all pins acquired by handle in O(1) without hash lookups. */

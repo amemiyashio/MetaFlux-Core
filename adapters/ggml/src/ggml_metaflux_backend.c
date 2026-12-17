@@ -1083,8 +1083,7 @@ vk_dispatch_retry:
                     deferred_q_f16_va = 0ULL;
                 }
 #ifdef METAFLUX_GGML_BACKEND_VULKAN
-                if (f16_cast_enabled && fuse_attn_f16_cached != 0 &&
-                    !metaflux_kvtier_paged_exec_enabled()) {
+                if (f16_cast_enabled && fuse_attn_f16_cached != 0) {
                     const struct ggml_tensor * attn_had = NULL;
                     struct ggml_tensor * had_view = NULL;
                     int had_end_idx = -1;
@@ -1096,7 +1095,9 @@ vk_dispatch_retry:
                         const uint32_t k_cols = (uint32_t)had_view->ne[0];
                         if (mf_tensor_address(had_view, &src_va) &&
                             mf_compute_reserve_activation_f16(m_rows, k_cols, &f16_va) &&
-                            mf_ops_dispatch_attn_had_f16(node, attn_had, f16_va, q_f16_ov)) {
+                            ((q_f16_ov == 0ULL &&
+                              metaflux_kvtier_try_sparse_attention_had(node, attn_had, f16_va)) ||
+                             mf_ops_dispatch_attn_had_f16(node, attn_had, f16_va, q_f16_ov))) {
                             retire_written_input(&positions, (uintptr_t)node->data, ggml_nbytes(node));
                             activation.tensor = NULL;
                             const uint64_t v = input_version(&activation, had_view);
@@ -1150,8 +1151,7 @@ vk_dispatch_retry:
                     void * q_f16_host_ptr = NULL;
                     size_t q_f16_host_bytes = 0U;
                     if (rg_kv == NULL && rg_mm != NULL && deferred_q_f16_attn == NULL &&
-                        f16_cast_enabled && fuse_attn_f16_cached != 0 &&
-                        !metaflux_kvtier_paged_exec_enabled()) {
+                        f16_cast_enabled && fuse_attn_f16_cached != 0) {
                         q_f16_attn = metaflux_find_sole_prefill_attn_for_q(
                             cgraph, rg_end_idx, n_nodes, last_exec, &uses, f16_cast_allow_m1, rg_mm);
                         if (q_f16_attn != NULL) {
@@ -1404,8 +1404,7 @@ vk_dispatch_retry:
                         bool redir_f16 = false;
                         bool scratch_ok = true;
                         const int64_t qkv_m = qkv.mm[0]->src[1]->ne[1];
-                        if (qkv_m >= 65 && f16_cast_enabled && fuse_attn_f16_cached != 0 &&
-                            !metaflux_kvtier_paged_exec_enabled()) {
+                        if (qkv_m >= 65 && f16_cast_enabled && fuse_attn_f16_cached != 0) {
                             /* Check if proj 0 (Q_proj) feeds Q_rope -> Q_had -> sole prefill FA2 (FP16 Q handoff!). */
                             struct ggml_tensor * qrope = metaflux_find_sole_prefill_q_rope_for_qkv(
                                 cgraph, qkv.end_idx[0], qkv.dst[0], n_nodes, last_exec, &uses,
@@ -1415,8 +1414,7 @@ vk_dispatch_retry:
                                 q_f16_rope = qrope;
                             }
                         }
-                        if (qkv_m >= 65 && f16_cast_enabled && deferred_kv_skip == NULL &&
-                            !metaflux_kvtier_paged_exec_enabled()) {
+                        if (qkv_m >= 65 && f16_cast_enabled && deferred_kv_skip == NULL) {
                             /* Check if V_proj feeds V_had+SET_ROWS WMMA directly (FP16 V handoff!). */
                             for (uint32_t p = 1U; p < qkv.count; ++p) {
                                 if ((int)p == qkv.redirect_proj) continue;
@@ -1430,7 +1428,7 @@ vk_dispatch_retry:
                             }
                         }
                         if (qkv.redirect_proj >= 0 && qkv.redirect_proj < 3) {
-                            if (qkv_m >= 65 && f16_cast_enabled && !metaflux_kvtier_paged_exec_enabled() &&
+                            if (qkv_m >= 65 && f16_cast_enabled &&
                                 qkv.redirect_rope != NULL && qkv.redirect_rope->ne[0] == 128 &&
                                 qkv.redirect_rope->ne[1] * qkv.redirect_rope->ne[2] >= 256) {
                                 qkv_f16_mask |= (1U << (uint32_t)qkv.redirect_proj);

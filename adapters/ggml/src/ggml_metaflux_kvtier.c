@@ -319,6 +319,7 @@ static uint32_t g_spec_ru_layer = UINT32_MAX;
 static uint32_t g_spec_ru_base_n = 0U;
 static uint32_t g_spec_ru_cap = 0U;
 static uint32_t g_spec_ru_full_pages = 0U;
+static mf_kv_l2_copy_batch_t g_spec_l2_ins;
 static uint32_t g_paged_reaped_chunks[MF_SPARSE_MAX_SELECTED];
 static uint32_t g_paged_reaped_n = 0U;
 static uint32_t g_paged_reaped_layer = UINT32_MAX;
@@ -1200,8 +1201,16 @@ static void * kvtier_spec_worker_fn(void * arg) {
         if (ru_n > 0U) {
             memcpy(ru_pids, g_spec_ru_pids, (size_t)ru_n * sizeof(mf_vkv_page_id_t));
         }
+        mf_kv_l2_copy_batch_t l2_ins = g_spec_l2_ins;
+        g_spec_l2_ins.count = 0U;
         mf_kv_pager_t * pager = g_kv_pager;
         pthread_mutex_unlock(&g_spec_mu);
+
+        /* Complete deferred cold-miss Slab->L2 inserts first (off the main decode critical path)
+         * so hot-slab copy-out pins are released before Layer L+1 speculative prefetch runs. */
+        if (pager != NULL && l2_ins.count > 0U) {
+            mf_kv_pager_complete_l2_insert(pager, &l2_ins);
+        }
 
         int launched = 0;
         int reaped = 0;
@@ -1278,8 +1287,10 @@ static void kvtier_stop_spec_worker(void) {
 static void kvtier_submit_spec_async_ex(const mf_vkv_page_id_t * pids, uint32_t sn, uint32_t next_l,
                                         const mf_vkv_page_id_t * ru_pids, uint32_t ru_n,
                                         uint32_t ru_layer, uint32_t ru_base_n,
-                                        uint32_t ru_cap, uint32_t ru_full_pages) {
-    if ((sn == 0U && ru_n == 0U) || g_kv_pager == NULL) return;
+                                        uint32_t ru_cap, uint32_t ru_full_pages,
+                                        mf_kv_l2_copy_batch_t * l2_ins) {
+    const uint32_t l2_n = (l2_ins != NULL) ? l2_ins->count : 0U;
+    if ((sn == 0U && ru_n == 0U && l2_n == 0U) || g_kv_pager == NULL) return;
     if (!g_spec_thr_started) {
         g_spec_thr_stop = 0;
         if (pthread_create(&g_spec_thr, NULL, kvtier_spec_worker_fn, NULL) == 0) {
@@ -1304,10 +1315,19 @@ static void kvtier_submit_spec_async_ex(const mf_vkv_page_id_t * pids, uint32_t 
         g_spec_ru_base_n = ru_base_n;
         g_spec_ru_cap = ru_cap;
         g_spec_ru_full_pages = ru_full_pages;
+        if (l2_n > 0U) {
+            g_spec_l2_ins = *l2_ins;
+            l2_ins->count = 0U;
+        } else {
+            g_spec_l2_ins.count = 0U;
+        }
         g_spec_job_state = 1;
         pthread_cond_signal(&g_spec_cv);
         pthread_mutex_unlock(&g_spec_mu);
         return;
+    }
+    if (l2_n > 0U) {
+        mf_kv_pager_complete_l2_insert(g_kv_pager, l2_ins);
     }
     if (ru_n > 0U && ru_pids != NULL && ru_layer < MF_KVTIER_MAX_LAYERS && ru_base_n < ru_cap) {
         mf_vkv_page_id_t cold_runners[MF_SPARSE_MAX_SELECTED];
@@ -2213,7 +2233,9 @@ static mf_kvtier_tenant_t * kvtier_activate_tenant(uint64_t sig, uint32_t est_pa
     return NULL;
 }
 
-static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node, uint64_t dst_f16_va) {
+static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node,
+                                            const struct ggml_tensor * had_mat,
+                                            uint64_t dst_f16_va) {
     const struct ggml_tensor * q = node->src[0];
     const struct ggml_tensor * k = node->src[1];
     const struct ggml_tensor * v = node->src[2];
@@ -2225,6 +2247,20 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node, uint64_t 
     const uint32_t n_head_kv = (uint32_t)k->ne[2];
     if (d != 128U || (n_head / n_head_kv) < 2U) {
         return false;
+    }
+    uint64_t had_va = 0ULL;
+    uint32_t had_dim = 0U;
+    if (had_mat != NULL) {
+        if (!had_mat->data || had_mat->type != GGML_TYPE_F32 ||
+            had_mat->ne[2] != 1 || had_mat->ne[3] != 1 ||
+            had_mat->ne[0] != had_mat->ne[1] ||
+            (had_mat->ne[0] != 64 && had_mat->ne[0] != 128) ||
+            (size_t)had_mat->nb[0] != sizeof(float) ||
+            (size_t)had_mat->nb[1] != (size_t)had_mat->ne[0] * sizeof(float) ||
+            !mf_tensor_address(had_mat, &had_va) || (had_va & 15ULL) != 0ULL) {
+            return false;
+        }
+        had_dim = (uint32_t)had_mat->ne[0];
     }
 
     float op_f1 = 0.0f, op_f2 = 0.0f, scale = 0.0f;
@@ -2609,16 +2645,21 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node, uint64_t 
     const uint32_t n_prefetch = tail_in_sel ? (n_sel - 1U) : n_sel;
     mf_kv_prefetch_handle_t ph;
     ph.req_count = 0U;
+    mf_kv_l2_copy_batch_t l2_ins;
+    l2_ins.count = 0U;
     mf_vkv_slot_view_t slots[MF_SPARSE_MAX_SELECTED];
     int p_rc1 = MF_KV_OK;
     int p_rc2 = MF_KV_OK;
     if (n_prefetch > 0U) {
         p_rc1 = mf_kv_pager_begin_prefetch(g_kv_pager, sel_pids, n_prefetch, 0ULL, &ph);
         p_rc2 = (p_rc1 == MF_KV_OK)
-                    ? mf_kv_pager_finish_prefetch(g_kv_pager, &ph, slots)
+                    ? mf_kv_pager_finish_prefetch_deferred_l2(g_kv_pager, &ph, slots, &l2_ins)
                     : p_rc1;
     }
     if (p_rc1 != MF_KV_OK || p_rc2 != MF_KV_OK) {
+        if (l2_ins.count > 0U) {
+            mf_kv_pager_complete_l2_insert(g_kv_pager, &l2_ins);
+        }
         if (tail_pinned) {
             mf_kv_prefetch_handle_t empty_h;
             empty_h.req_count = 0U;
@@ -2709,6 +2750,9 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node, uint64_t 
     if ((out_va == 0ULL && !mf_tensor_address(node, &out_va)) ||
         !mf_tensor_address(q, &q_va) ||
         (sinks != NULL && !mf_tensor_address(sinks, &sinks_va))) {
+        if (l2_ins.count > 0U) {
+            mf_kv_pager_complete_l2_insert(g_kv_pager, &l2_ins);
+        }
         (void)mf_kv_pager_release_handle(g_kv_pager, &ph, tail_in_sel ? 1 : 0, tail_pid);
         return false;
     }
@@ -2719,12 +2763,15 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node, uint64_t 
     const uint32_t out_st_t = (uint32_t)(node->nb[2] / sizeof(float));
 
     const uint32_t kv_flags = kvtier_kv_type_flags(k->type, v->type);
-    const bool ok = mf_vk_direct_nvme_paged_flash_attn_quant(
+    const bool ok = mf_vk_direct_nvme_paged_flash_attn_quant_had(
         out_va, q_va, g_pager_gpu_va, g_paged_hot_ids_va[bidx], g_paged_slab_mask_va,
-        sinks_va, n_sel, hot_slot_count, n_head, n_head_kv,
+        sinks_va, had_va, had_dim, n_sel, hot_slot_count, n_head, n_head_kv,
         q_st_t, q_st_h, out_st_h, out_st_t, dst_f16_va != 0ULL ? 1U : 0U, scale,
         kv_flags, g_paged_page_bytes);
     if (!ok) {
+        if (l2_ins.count > 0U) {
+            mf_kv_pager_complete_l2_insert(g_kv_pager, &l2_ins);
+        }
         (void)mf_kv_pager_release_handle(g_kv_pager, &ph, tail_in_sel ? 1 : 0, tail_pid);
         return false;
     }
@@ -2796,11 +2843,12 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node, uint64_t 
         }
         g_paged_last_sel_n[layer->layer_id] = spec_save_n;
     }
-    if (sn > 0U || offload_ru) {
+    if (sn > 0U || offload_ru || l2_ins.count > 0U) {
         kvtier_submit_spec_async_ex((sn > 0U) ? g_paged_last_sel[next_l] : NULL, sn, next_l,
                                     offload_ru ? runner_ups : NULL,
                                     offload_ru ? runner_up_n : 0U,
-                                    layer->layer_id, spec_save_n, spec_cap, full_pages);
+                                    layer->layer_id, spec_save_n, spec_cap, full_pages,
+                                    (l2_ins.count > 0U) ? &l2_ins : NULL);
     }
 
     g_paged_us_dispatch += (kvtier_now_us() - t5_io);
@@ -2824,7 +2872,9 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node, uint64_t 
 }
 #endif
 
-bool metaflux_kvtier_try_sparse_attention(struct ggml_tensor * node, uint64_t dst_f16_va) {
+bool metaflux_kvtier_try_sparse_attention_had(struct ggml_tensor * node,
+                                              const struct ggml_tensor * had_mat,
+                                              uint64_t dst_f16_va) {
     const bool paged_on = metaflux_kvtier_paged_exec_enabled();
     const bool sparse_on = metaflux_kvtier_sparse_exec_enabled();
     if ((!sparse_on && !paged_on) || !g_nvme_active || node == NULL ||
@@ -2864,7 +2914,7 @@ bool metaflux_kvtier_try_sparse_attention(struct ggml_tensor * node, uint64_t ds
     }
 #ifdef METAFLUX_GGML_BACKEND_VULKAN
     if (paged_on && d == 128U && (n_head / n_head_kv) >= 2U) {
-        return kvtier_try_nvme_paged_attention(node, dst_f16_va);
+        return kvtier_try_nvme_paged_attention(node, had_mat, dst_f16_va);
     }
     /* On Vulkan-Uni, GQA-128 F16/Q8_0/Q4_0 decode runs the 100% GPU-resident 4-stage
      * DeepSelect sparse pipeline directly inside direct_dispatch (0 CPU flushes,
@@ -2873,7 +2923,7 @@ bool metaflux_kvtier_try_sparse_attention(struct ggml_tensor * node, uint64_t ds
         return false;
     }
 #endif
-    if (kv_quant) {
+    if (had_mat != NULL || kv_quant) {
         return false;
     }
     float op_f1 = 0.0f, op_f2 = 0.0f, scale = 0.0f;
@@ -3088,6 +3138,10 @@ bool metaflux_kvtier_try_sparse_attention(struct ggml_tensor * node, uint64_t ds
         fflush(stderr);
     }
     return true;
+}
+
+bool metaflux_kvtier_try_sparse_attention(struct ggml_tensor * node, uint64_t dst_f16_va) {
+    return metaflux_kvtier_try_sparse_attention_had(node, NULL, dst_f16_va);
 }
 
 void metaflux_kvtier_observe_attention(const struct ggml_tensor * attn_node) {

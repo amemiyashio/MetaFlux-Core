@@ -122,6 +122,9 @@ void metaflux_ggml_kvtier_paged_stats(mf_ggml_kvtier_paged_stats_v1 * out);
 bool metaflux_kvtier_sparse_exec_enabled(void);
 bool metaflux_kvtier_paged_exec_enabled(void);
 bool metaflux_kvtier_try_sparse_attention(struct ggml_tensor * node, uint64_t dst_f16_va);
+bool metaflux_kvtier_try_sparse_attention_had(struct ggml_tensor * node,
+                                              const struct ggml_tensor * had_mat,
+                                              uint64_t dst_f16_va);
 bool metaflux_kvtier_try_moe_mul_mat_id(struct ggml_tensor * node);
 void metaflux_kvtier_end_graph(void);
 
