@@ -257,6 +257,13 @@ static size_t g_paged_slab_mask_bytes = 0U;
 static uint64_t g_paged_slab_mask_va = 0ULL;
 static uint8_t * g_paged_slab_mask_zero = NULL;
 static uint32_t g_paged_slab_mask_zero_slots = 0U;
+/* Per-graph immutable mask cache (invalidated in metaflux_kvtier_end_graph):
+ * avoids 27 redundant n_valid scans and ~837 scattered GPU mask reads per token. */
+static const void * g_graph_mask_ptr = NULL;
+static uint32_t g_graph_mask_n_kv = 0U;
+static uint32_t g_graph_mask_n_valid = 0U;
+static int g_graph_mask_full_zero = 0;
+static int g_graph_mask_cached = 0;
 static uint8_t * g_paged_pack_stage[2] = {NULL, NULL};
 static size_t g_paged_pack_stage_bytes = 0U;
 
@@ -777,6 +784,59 @@ static mf_kvtier_layer_state_t * kvtier_find_or_add_layer(const void * k_base) {
     st->layer_id = g_num_layers;
     g_num_layers++;
     return st;
+}
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+static int kvtier_lm_simd_ok(void);
+
+__attribute__((target("avx2")))
+static bool kvtier_mask_range_all_zero_avx2(const uint16_t * m, uint32_t count) {
+    const uint8_t * p = (const uint8_t *)m;
+    const size_t nbytes = (size_t)count * sizeof(uint16_t);
+    size_t i = 0U;
+    __m256i acc0 = _mm256_setzero_si256();
+    __m256i acc1 = _mm256_setzero_si256();
+    for (; i + 64U <= nbytes; i += 64U) {
+        acc0 = _mm256_or_si256(acc0, _mm256_loadu_si256((const __m256i *)(p + i)));
+        acc1 = _mm256_or_si256(acc1, _mm256_loadu_si256((const __m256i *)(p + i + 32U)));
+    }
+    __m256i acc = _mm256_or_si256(acc0, acc1);
+    for (; i + 32U <= nbytes; i += 32U) {
+        acc = _mm256_or_si256(acc, _mm256_loadu_si256((const __m256i *)(p + i)));
+    }
+    if (!_mm256_testz_si256(acc, acc)) {
+        return false;
+    }
+    for (; i < nbytes; ++i) {
+        if (p[i] != 0U) return false;
+    }
+    return true;
+}
+#endif
+
+static bool kvtier_mask_range_all_zero(const struct ggml_tensor * mask, uint32_t count) {
+    if (mask == NULL || mask->data == NULL || count == 0U) {
+        return true;
+    }
+    const uint16_t * m = (const uint16_t *)mask->data;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    if (kvtier_lm_simd_ok()) {
+        return kvtier_mask_range_all_zero_avx2(m, count);
+    }
+#endif
+    const uint64_t * s64 = (const uint64_t *)m;
+    const uint32_t n64 = count / 4U;
+    uint64_t or_bits = 0ULL;
+    for (uint32_t i = 0U; i < n64; ++i) {
+        uint64_t v64;
+        memcpy(&v64, s64 + i, sizeof(v64));
+        or_bits |= v64;
+    }
+    if (or_bits != 0ULL) return false;
+    for (uint32_t i = n64 * 4U; i < count; ++i) {
+        if (m[i] != 0U) return false;
+    }
+    return true;
 }
 
 static uint32_t kvtier_count_valid_tokens(const struct ggml_tensor * mask, uint32_t n_kv) {
@@ -1972,13 +2032,35 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node, uint64_t 
     g_paged_us_spec_reap += (t2_reap - t1_fl);
 
     const uint32_t thresh = kvtier_effective_sparse_thresh();
-    if (mask != NULL && mask->data != NULL && n_kv > 0U &&
-        mf_f16_is_neg_inf_or_nan(((const uint16_t *)mask->data)[0])) {
-        /* Non-zero-origin unified-KV slot (e.g. slot >= 1 under -np >= 2): bypass cleanly. */
-        g_dense_bypass_dispatches++;
-        return false;
+    const void * mask_ptr = (mask != NULL) ? mask->data : NULL;
+    const bool is_layer0 = (g_num_layers == 0U || g_layers[0].k_base == k->data);
+    uint32_t n_valid = 0U;
+    bool full_mask_all_zero = false;
+    if (!is_layer0 && g_graph_mask_cached && g_graph_mask_ptr == mask_ptr &&
+        g_graph_mask_n_kv == n_kv) {
+        n_valid = g_graph_mask_n_valid;
+        full_mask_all_zero = (g_graph_mask_full_zero != 0);
+    } else {
+        g_graph_mask_cached = 0;
+        if (mask_ptr != NULL && n_kv > 0U &&
+            mf_f16_is_neg_inf_or_nan(((const uint16_t *)mask_ptr)[0])) {
+            /* Non-zero-origin unified-KV slot (e.g. slot >= 1 under -np >= 2): bypass cleanly. */
+            g_dense_bypass_dispatches++;
+            return false;
+        }
+        n_valid = kvtier_count_valid_tokens(mask, n_kv);
+        if (n_valid < thresh) {
+            g_dense_bypass_dispatches++;
+            return false;
+        }
+        const uint32_t fp_tok = (n_valid / MF_KVTIER_PAGE_TOKENS) * MF_KVTIER_PAGE_TOKENS;
+        full_mask_all_zero = kvtier_mask_range_all_zero(mask, fp_tok);
+        g_graph_mask_ptr = mask_ptr;
+        g_graph_mask_n_kv = n_kv;
+        g_graph_mask_n_valid = n_valid;
+        g_graph_mask_full_zero = full_mask_all_zero ? 1 : 0;
+        g_graph_mask_cached = 1;
     }
-    const uint32_t n_valid = kvtier_count_valid_tokens(mask, n_kv);
     if (n_valid < thresh) {
         g_dense_bypass_dispatches++;
         return false;
@@ -2326,7 +2408,7 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node, uint64_t 
                                  ? MF_KVTIER_PAGE_TOKENS
                                  : (n_valid - t0);
         if (cnt == MF_KVTIER_PAGE_TOKENS) {
-            bool all_zero = (m_src == NULL);
+            bool all_zero = (full_mask_all_zero || m_src == NULL);
             if (!all_zero) {
                 const uint64_t * s64 = (const uint64_t *)(m_src + t0);
                 uint64_t or_bits = 0ULL;
@@ -3268,6 +3350,7 @@ void metaflux_ggml_kvtier_paged_stats(mf_ggml_kvtier_paged_stats_v1 * out) {
 }
 
 void metaflux_kvtier_end_graph(void) {
+    g_graph_mask_cached = 0;
     kvtier_finish_and_release_spec_prefetch();
     if ((g_paged_prev_n > 0U || g_paged_prev_tail_valid) && g_kv_pager != NULL) {
         if (g_paged_prev_n > 0U) {

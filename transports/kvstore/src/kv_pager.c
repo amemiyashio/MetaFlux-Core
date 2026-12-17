@@ -31,6 +31,14 @@ __attribute__((target("avx512f"))) static void kv_pager_copy_nt_avx512(
   const uint8_t* src = (const uint8_t*)src_p;
   size_t i = 0U;
   for (; i + 256U <= len; i += 256U) {
+    /* Non-temporal read prefetch keeps 192 MiB L2 page streaming from evicting
+     * the sparse router's 6.77 MiB BF16 landmarks out of Zen 4's 16 MiB L3. */
+    if (i + 1280U <= len) {
+      _mm_prefetch((const char*)(src + i + 1024U), _MM_HINT_NTA);
+      _mm_prefetch((const char*)(src + i + 1088U), _MM_HINT_NTA);
+      _mm_prefetch((const char*)(src + i + 1152U), _MM_HINT_NTA);
+      _mm_prefetch((const char*)(src + i + 1216U), _MM_HINT_NTA);
+    }
     __m512i v0 = _mm512_loadu_si512((const void*)(src + i + 0U));
     __m512i v1 = _mm512_loadu_si512((const void*)(src + i + 64U));
     __m512i v2 = _mm512_loadu_si512((const void*)(src + i + 128U));
@@ -49,6 +57,10 @@ __attribute__((target("avx2"))) static void kv_pager_copy_nt_avx2(
   const uint8_t* src = (const uint8_t*)src_p;
   size_t i = 0U;
   for (; i + 128U <= len; i += 128U) {
+    if (i + 896U <= len) {
+      _mm_prefetch((const char*)(src + i + 768U), _MM_HINT_NTA);
+      _mm_prefetch((const char*)(src + i + 832U), _MM_HINT_NTA);
+    }
     __m256i v0 = _mm256_loadu_si256((const __m256i*)(src + i + 0U));
     __m256i v1 = _mm256_loadu_si256((const __m256i*)(src + i + 32U));
     __m256i v2 = _mm256_loadu_si256((const __m256i*)(src + i + 64U));
@@ -959,8 +971,38 @@ int mf_kv_pager_begin_prefetch(mf_kv_pager_t* pager,
   uint32_t l2n = 0U;
   uint32_t io_pages = 0U;
 
+  /* Precompute hash indices and pipeline 4-ahead prefetches into the 10.5 MiB
+   * pager->pages[] table so 32-48 batch lookups overlap in LFBs instead of stalling. */
+  uint32_t h_idx[MF_VKV_MAX_PREFETCH_BATCH];
+  const uint32_t p_cap = pager->max_virtual_pages;
+  const uint32_t p_mask = pager->pages_mask;
+  for (uint32_t i = 0U; i < count; ++i) {
+    uint32_t h = page_id_hash(pages[i]);
+    h_idx[i] = p_mask ? (h & p_mask) : (h % p_cap);
+  }
+#if defined(__GNUC__) || defined(__clang__)
+  for (uint32_t i = 0U; i < count && i < 4U; ++i) {
+    __builtin_prefetch(&pager->pages[h_idx[i]], 0, 1);
+  }
+#endif
+
   for (uint32_t i = 0; i < count; ++i) {
-    int eidx = find_page_locked(pager, pages[i]);
+#if defined(__GNUC__) || defined(__clang__)
+    if (i + 4U < count) {
+      __builtin_prefetch(&pager->pages[h_idx[i + 4U]], 0, 1);
+    }
+#endif
+    int eidx = -1;
+    uint32_t idx = h_idx[i];
+    for (uint32_t step = 0U; step < p_cap; ++step) {
+      uint8_t st = pager->pages[idx].state;
+      if (st == MF_VKV_EMPTY) break;
+      if (st != MF_VKV_TOMBSTONE && page_id_equal(pager->pages[idx].id, pages[i])) {
+        eidx = (int)idx;
+        break;
+      }
+      idx = p_mask ? ((idx + 1U) & p_mask) : ((idx + 1U == p_cap) ? 0U : (idx + 1U));
+    }
     if (eidx < 0) {
       l2_release_pins_locked(pager, l2_slot, l2n);
       /* Roll back pins acquired so far in this batch. */
@@ -1139,6 +1181,16 @@ int mf_kv_pager_begin_prefetch(mf_kv_pager_t* pager,
   if (l2n > 0U) {
     const int nt_mode = kv_pager_nt_mode();
     for (uint32_t k = 0; k < l2n; ++k) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+      if (k + 1U < l2n) {
+        const uint8_t* nxt =
+            pager->l2_base + (size_t)l2_slot[k + 1U] * (size_t)pager->page_bytes;
+        _mm_prefetch((const char*)(nxt + 0U), _MM_HINT_NTA);
+        _mm_prefetch((const char*)(nxt + 64U), _MM_HINT_NTA);
+        _mm_prefetch((const char*)(nxt + 128U), _MM_HINT_NTA);
+        _mm_prefetch((const char*)(nxt + 192U), _MM_HINT_NTA);
+      }
+#endif
       kv_pager_copy_page(
           hot_slot_host_ptr(pager, l2_hslot[k]),
           pager->l2_base + (size_t)l2_slot[k] * (size_t)pager->page_bytes,
