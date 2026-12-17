@@ -1468,6 +1468,8 @@ score_and_select_128_vnni_slice_avx512(
     uint32_t c = s_end;
     const uint8_t* vp = base_vecs + (size_t)c * 128U;
     for (; c + 3U < mid_end; c += 4U, vp += 512U) {
+      __builtin_prefetch(vp + 1024U, 0, 1);
+      __builtin_prefetch(vp + 1280U, 0, 1);
       __m512i a0 = _mm512_dpbusd_epi32(z, _mm512_load_si512((const void*)(vp + 0U)), vq0);
       __m512i a1 = _mm512_dpbusd_epi32(z, _mm512_load_si512((const void*)(vp + 128U)), vq0);
       __m512i a2 = _mm512_dpbusd_epi32(z, _mm512_load_si512((const void*)(vp + 256U)), vq0);
@@ -2065,6 +2067,48 @@ int mf_kv_sparse_router_select(mf_kv_sparse_router_t* router, uint64_t seq_id,
                                mf_kv_sparse_selection_t* out_sel) {
   return mf_kv_sparse_router_select_ex(router, seq_id, layer_id, query_vec,
                                        top_k_cold, 0U, out_sel, NULL, NULL);
+}
+
+void mf_kv_sparse_router_warm_layer(const mf_kv_sparse_router_t* router,
+                                    uint64_t seq_id, uint32_t layer_id) {
+  if (router == NULL || layer_id >= MF_SPARSE_FAST_LAYERS) return;
+  const mf_layer_dense_t* dl = &router->layers[layer_id];
+  if (dl->count == 0U) return;
+  const mf_layer_seq_slice_t* sl = NULL;
+  for (uint32_t si = 0U; si < dl->num_slices; ++si) {
+    if (dl->slices[si].seq_id == seq_id) {
+      sl = &dl->slices[si];
+      break;
+    }
+  }
+  uint32_t first = 0U;
+  uint32_t len = dl->count;
+  if (sl != NULL && sl->usable && sl->dense_len > 0U) {
+    first = sl->dense_first;
+    len = sl->dense_len;
+  }
+  const uint8_t* ptr = NULL;
+  size_t nbytes = 0U;
+  if (dl->vecs_u8 != NULL) {
+    ptr = dl->vecs_u8 + (size_t)first * (size_t)router->summary_dim;
+    nbytes = (size_t)len * (size_t)router->summary_dim;
+  } else if (dl->vecs_bf16 != NULL) {
+    ptr = (const uint8_t*)(dl->vecs_bf16 + (size_t)first * (size_t)router->summary_dim);
+    nbytes = (size_t)len * (size_t)router->summary_dim * sizeof(uint16_t);
+  }
+  if (ptr == NULL || nbytes == 0U) return;
+  uint32_t sink = 0U;
+  for (size_t off = 0U; off < nbytes; off += 64U) {
+    sink += ptr[off];
+  }
+  if (dl->vec_scales != NULL) {
+    const uint8_t* sp = (const uint8_t*)(dl->vec_scales + first);
+    const size_t sb = (size_t)len * sizeof(float);
+    for (size_t off = 0U; off < sb; off += 64U) {
+      sink += sp[off];
+    }
+  }
+  __asm__ volatile("" : : "r"(sink) : "memory");
 }
 
 void mf_kv_sparse_router_get_stats(const mf_kv_sparse_router_t* router,

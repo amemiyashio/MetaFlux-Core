@@ -116,6 +116,11 @@ int mf_kv_sparse_router_select_ex(mf_kv_sparse_router_t* router, uint64_t seq_id
 void mf_kv_sparse_router_get_stats(const mf_kv_sparse_router_t* router,
                                    mf_kv_sparse_router_stats_t* out_stats);
 
+/* Prefetch (seq_id, layer_id)'s compact landmark slice into shared L3 cache
+ * from an idle background worker thread during GPU compute overlap. */
+void mf_kv_sparse_router_warm_layer(const mf_kv_sparse_router_t* router,
+                                    uint64_t seq_id, uint32_t layer_id);
+
 /* Two-stage layer-overlap decode pipeline helpers. */
 void mf_kv_sparse_pipeline_init(mf_kv_sparse_pipeline_t* pipe,
                                 mf_kv_pager_t* pager,

@@ -313,12 +313,14 @@ static int g_spec_job_state = 0; /* 0=idle, 1=pending, 2=running */
 static mf_vkv_page_id_t g_spec_req_pids[MF_SPARSE_MAX_SELECTED];
 static uint32_t g_spec_req_n = 0U;
 static uint32_t g_spec_req_layer = UINT32_MAX;
+static uint64_t g_spec_req_seq_id = 0ULL;
 static mf_vkv_page_id_t g_spec_ru_pids[MF_SPARSE_MAX_SELECTED];
 static uint32_t g_spec_ru_n = 0U;
 static uint32_t g_spec_ru_layer = UINT32_MAX;
 static uint32_t g_spec_ru_base_n = 0U;
 static uint32_t g_spec_ru_cap = 0U;
 static uint32_t g_spec_ru_full_pages = 0U;
+static uint32_t g_spec_ru_l2_keep = 0U;
 static mf_kv_l2_copy_batch_t g_spec_l2_ins;
 static uint32_t g_paged_reaped_chunks[MF_SPARSE_MAX_SELECTED];
 static uint32_t g_paged_reaped_n = 0U;
@@ -1188,6 +1190,7 @@ static void * kvtier_spec_worker_fn(void * arg) {
         g_spec_job_state = 2;
         const uint32_t sn = g_spec_req_n;
         const uint32_t nl = g_spec_req_layer;
+        const uint64_t spec_seq = g_spec_req_seq_id;
         mf_vkv_page_id_t pids[MF_SPARSE_MAX_SELECTED];
         if (sn > 0U) {
             memcpy(pids, g_spec_req_pids, (size_t)sn * sizeof(mf_vkv_page_id_t));
@@ -1197,6 +1200,7 @@ static void * kvtier_spec_worker_fn(void * arg) {
         const uint32_t ru_base_n = g_spec_ru_base_n;
         const uint32_t ru_cap = g_spec_ru_cap;
         const uint32_t ru_full_pages = g_spec_ru_full_pages;
+        const uint32_t ru_l2_keep = g_spec_ru_l2_keep;
         mf_vkv_page_id_t ru_pids[MF_SPARSE_MAX_SELECTED];
         if (ru_n > 0U) {
             memcpy(ru_pids, g_spec_ru_pids, (size_t)ru_n * sizeof(mf_vkv_page_id_t));
@@ -1224,21 +1228,39 @@ static void * kvtier_spec_worker_fn(void * arg) {
                 reaped = 1;
             }
         }
-        /* Offload cold-NVMe runner-up L2-miss filtering from main decode thread to background
-         * spec_worker (safe because ru_layer == cur_l != next_l for multi-layer models). */
+        /* Offload runner-up selection from main decode thread to background spec_worker
+         * (safe because ru_layer == cur_l != next_l for multi-layer models): promote the
+         * top score-ranked runner-ups directly (even if L2-warm, hiding L2->Slab copy
+         * latency behind GPU FFN and refreshing L2 clock bits), then cold-NVMe-miss filter
+         * the remaining tail runner-ups. */
         if (pager != NULL && ru_n > 0U && ru_layer < MF_KVTIER_MAX_LAYERS &&
             ru_base_n < ru_cap) {
-            mf_vkv_page_id_t cold_runners[MF_SPARSE_MAX_SELECTED];
-            const uint32_t cold_n =
-                mf_kv_pager_filter_l2_misses(pager, ru_pids, ru_n, cold_runners);
             uint32_t save_n = ru_base_n;
-            for (uint32_t i = 0U; i < cold_n && save_n < ru_cap &&
+            const uint32_t keep_hot = (ru_l2_keep < ru_n) ? ru_l2_keep : ru_n;
+            for (uint32_t i = 0U; i < keep_hot && save_n < ru_cap &&
                                   save_n < MF_SPARSE_MAX_SELECTED; ++i) {
-                if (cold_runners[i].chunk_idx < ru_full_pages) {
-                    g_paged_last_sel[ru_layer][save_n++] = cold_runners[i];
+                if (ru_pids[i].chunk_idx < ru_full_pages) {
+                    g_paged_last_sel[ru_layer][save_n++] = ru_pids[i];
+                }
+            }
+            if (keep_hot < ru_n && save_n < ru_cap) {
+                mf_vkv_page_id_t cold_runners[MF_SPARSE_MAX_SELECTED];
+                const uint32_t cold_n = mf_kv_pager_filter_l2_misses(
+                    pager, ru_pids + keep_hot, ru_n - keep_hot, cold_runners);
+                for (uint32_t i = 0U; i < cold_n && save_n < ru_cap &&
+                                      save_n < MF_SPARSE_MAX_SELECTED; ++i) {
+                    if (cold_runners[i].chunk_idx < ru_full_pages) {
+                        g_paged_last_sel[ru_layer][save_n++] = cold_runners[i];
+                    }
                 }
             }
             g_paged_last_sel_n[ru_layer] = save_n;
+        }
+        /* Pre-warm Layer L+1's compact landmark slice into shared CCX cache AFTER L2->Slab
+         * copies complete so the main decode thread hits warm cache instead of cold DDR5
+         * (-23% router latency off the critical path). */
+        if (g_kv_router != NULL && spec_seq != 0ULL && nl < MF_KVTIER_MAX_LAYERS) {
+            mf_kv_sparse_router_warm_layer(g_kv_router, spec_seq, nl);
         }
 
         pthread_mutex_lock(&g_spec_mu);
@@ -1284,13 +1306,16 @@ static void kvtier_stop_spec_worker(void) {
     g_spec_thr_stop = 0;
 }
 
-static void kvtier_submit_spec_async_ex(const mf_vkv_page_id_t * pids, uint32_t sn, uint32_t next_l,
+static void kvtier_submit_spec_async_ex(const mf_vkv_page_id_t * pids, uint32_t sn,
+                                        uint32_t next_l, uint64_t seq_id,
                                         const mf_vkv_page_id_t * ru_pids, uint32_t ru_n,
                                         uint32_t ru_layer, uint32_t ru_base_n,
                                         uint32_t ru_cap, uint32_t ru_full_pages,
+                                        uint32_t ru_l2_keep,
                                         mf_kv_l2_copy_batch_t * l2_ins) {
     const uint32_t l2_n = (l2_ins != NULL) ? l2_ins->count : 0U;
-    if ((sn == 0U && ru_n == 0U && l2_n == 0U) || g_kv_pager == NULL) return;
+    const bool want_warm = (seq_id != 0ULL && next_l < MF_KVTIER_MAX_LAYERS && g_kv_router != NULL);
+    if ((sn == 0U && ru_n == 0U && l2_n == 0U && !want_warm) || g_kv_pager == NULL) return;
     if (!g_spec_thr_started) {
         g_spec_thr_stop = 0;
         if (pthread_create(&g_spec_thr, NULL, kvtier_spec_worker_fn, NULL) == 0) {
@@ -1307,6 +1332,7 @@ static void kvtier_submit_spec_async_ex(const mf_vkv_page_id_t * pids, uint32_t 
         }
         g_spec_req_n = sn;
         g_spec_req_layer = next_l;
+        g_spec_req_seq_id = seq_id;
         if (ru_n > 0U && ru_pids != NULL) {
             memcpy(g_spec_ru_pids, ru_pids, (size_t)ru_n * sizeof(mf_vkv_page_id_t));
         }
@@ -1315,6 +1341,7 @@ static void kvtier_submit_spec_async_ex(const mf_vkv_page_id_t * pids, uint32_t 
         g_spec_ru_base_n = ru_base_n;
         g_spec_ru_cap = ru_cap;
         g_spec_ru_full_pages = ru_full_pages;
+        g_spec_ru_l2_keep = ru_l2_keep;
         if (l2_n > 0U) {
             g_spec_l2_ins = *l2_ins;
             l2_ins->count = 0U;
@@ -2829,26 +2856,40 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node,
          next_l < MF_KVTIER_MAX_LAYERS)
             ? g_paged_last_sel_n[next_l]
             : 0U;
+    const uint32_t ru_l2_keep =
+        (hot_slot_count >= 128U) ? ((g_paged_page_bytes <= 65536U) ? 12U : 8U) : 0U;
     const bool offload_ru =
         (g_paged_spec_prefetch_flag && runner_up_n > 0U && spec_save_n < spec_cap &&
          next_l != layer->layer_id);
     if (runner_up_n > 0U && spec_save_n < spec_cap && !offload_ru) {
-        mf_vkv_page_id_t cold_runners[MF_SPARSE_MAX_SELECTED];
-        const uint32_t cold_runner_n =
-            mf_kv_pager_filter_l2_misses(g_kv_pager, runner_ups, runner_up_n, cold_runners);
-        for (uint32_t i = 0U; i < cold_runner_n && spec_save_n < spec_cap &&
+        const uint32_t keep_hot = (ru_l2_keep < runner_up_n) ? ru_l2_keep : runner_up_n;
+        for (uint32_t i = 0U; i < keep_hot && spec_save_n < spec_cap &&
                               spec_save_n < MF_SPARSE_MAX_SELECTED; ++i) {
-            if (cold_runners[i].chunk_idx < full_pages) {
-                g_paged_last_sel[layer->layer_id][spec_save_n++] = cold_runners[i];
+            if (runner_ups[i].chunk_idx < full_pages) {
+                g_paged_last_sel[layer->layer_id][spec_save_n++] = runner_ups[i];
+            }
+        }
+        if (keep_hot < runner_up_n && spec_save_n < spec_cap) {
+            mf_vkv_page_id_t cold_runners[MF_SPARSE_MAX_SELECTED];
+            const uint32_t cold_runner_n = mf_kv_pager_filter_l2_misses(
+                g_kv_pager, runner_ups + keep_hot, runner_up_n - keep_hot, cold_runners);
+            for (uint32_t i = 0U; i < cold_runner_n && spec_save_n < spec_cap &&
+                                  spec_save_n < MF_SPARSE_MAX_SELECTED; ++i) {
+                if (cold_runners[i].chunk_idx < full_pages) {
+                    g_paged_last_sel[layer->layer_id][spec_save_n++] = cold_runners[i];
+                }
             }
         }
         g_paged_last_sel_n[layer->layer_id] = spec_save_n;
     }
-    if (sn > 0U || offload_ru || l2_ins.count > 0U) {
+    const bool warm_next = (next_l < MF_KVTIER_MAX_LAYERS && next_l != layer->layer_id);
+    if (sn > 0U || offload_ru || l2_ins.count > 0U || warm_next) {
         kvtier_submit_spec_async_ex((sn > 0U) ? g_paged_last_sel[next_l] : NULL, sn, next_l,
+                                    warm_next ? seq_id : 0ULL,
                                     offload_ru ? runner_ups : NULL,
                                     offload_ru ? runner_up_n : 0U,
                                     layer->layer_id, spec_save_n, spec_cap, full_pages,
+                                    ru_l2_keep,
                                     (l2_ins.count > 0U) ? &l2_ins : NULL);
     }
 

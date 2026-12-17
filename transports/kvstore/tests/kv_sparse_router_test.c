@@ -400,6 +400,22 @@ static void test_approx_bf16_fused_slice_and_multitenant(void) {
     assert(ra[i].seq_id == 1ULL);
   }
 
+  /* Verify background L3 landmark warming is safe on NULL/empty/OOB and preserves exact selection. */
+  mf_kv_sparse_router_warm_layer(NULL, 1ULL, 0U);
+  mf_kv_sparse_router_warm_layer(r_approx, 1ULL, 9999U);
+  mf_kv_sparse_router_warm_layer(r_approx, 1ULL, 5U);
+  mf_kv_sparse_router_warm_layer(r_approx, 1ULL, 0U);
+  {
+    mf_kv_sparse_selection_t sa2;
+    mf_vkv_page_id_t ra2[MF_SPARSE_MAX_SELECTED];
+    uint32_t rna2 = 0U;
+    assert(mf_kv_sparse_router_select_ex(r_approx, 1ULL, 0U, q, 24U, 16U, &sa2, ra2, &rna2) == MF_KV_OK);
+    assert(sa2.count == sa.count && rna2 == rna);
+    for (uint32_t i = 0U; i < sa.count; ++i) {
+      assert(sa2.pages[i].chunk_idx == sa.pages[i].chunk_idx);
+    }
+  }
+
   /* Verify dense bypass in approx mode works cleanly when context < min_sparse_ctx_tokens. */
   {
     mf_kv_sparse_router_opts_t bopts;
