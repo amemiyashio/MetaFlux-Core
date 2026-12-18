@@ -53,6 +53,8 @@ KERNEL_SPECS = [
     ("ggml_gemm_w4a16_coopmat", "ggml_gemm_w4a16_coopmat.comp", "main", MODE_BDA_PUSH_CONST, 32, 56, 0),
     ("ggml_gemm_w4a16_coopmat_qkv", "ggml_gemm_w4a16_coopmat_qkv.comp", "main", MODE_BDA_PUSH_CONST, 32, 128, 0),
     ("ggml_ffn_w4a16_coopmat_swiglu", "ggml_ffn_w4a16_coopmat_swiglu.comp", "main", MODE_BDA_PUSH_CONST, 32, 64, 0),
+    ("ggml_ffn_w4a16_gemv_swiglu", "ggml_ffn_w4a16_gemv_swiglu.comp", "main", MODE_BDA_PUSH_CONST, 32, 64, 0),
+    ("ggml_gemv_w4a16_qkv", "ggml_gemv_w4a16_qkv.comp", "main", MODE_BDA_PUSH_CONST, 32, 128, 0),
     ("ggml_gemv_w4a16_m1", "ggml_gemv_w4a16_m1.comp", "main", MODE_BDA_PUSH_CONST, 32, 60, 0),
     ("ggml_gemv_w4a16_rows", "ggml_gemv_w4a16_rows.comp", "main", MODE_BDA_PUSH_CONST, 32, 60, 0),
     ("ggml_split_k_reduce_f4", "ggml_split_k_reduce_f4.comp", "main", MODE_BDA_PUSH_CONST, 0, 40, 0),

@@ -1,0 +1,203 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Fused M in [1, 4] Zero-Split-K W4A16 FFN Gate+Up+SwiGLU GEMV (4 cols/thread uvec4, 256 cols/WG):
+//   - Full 16B global_load_b128 (512B/Wave32) coalescing matching ggml_gemv_w4a16_m1, with 2x A reuse!
+//   - Eliminates split_k partials, global inter-GEMV VkMemoryBarrier, and SH_SPLIT_K_REDUCE_SWIGLU.
+//   - Intra-group gate <-> up ping-pong overlaps VMEM weight loads with VALU FMAs at half VGPR cost.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint SPEC_ROWS_CAP = 1u;
+layout(constant_id = 1) const uint SPEC_FUSED_F32 = 0u;
+
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer F16Buf {
+  float16_t data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32Buf {
+  float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Uvec2Buf {
+  uvec2 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Uvec4Buf {
+  uvec4 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Vec4WriteBuf {
+  vec4 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer F16Vec4WriteBuf {
+  f16vec4 data[];
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t out_addr;
+  uint64_t a_addr;
+  uint64_t bg_addr;
+  uint64_t sg_addr;
+  uint64_t bu_addr;
+  uint64_t su_addr;
+  uint M;
+  uint N;
+  uint K;
+  uint out_f16;
+} pc;
+
+const float kNegLog2E = -1.4426950408889634;
+
+void fma_w4_word4(uvec4 w, float a_lane[SPEC_ROWS_CAP], uint k_off,
+                  inout vec4 gacc[SPEC_ROWS_CAP]) {
+  const f16vec2 bias2 = f16vec2(-1032.0hf);
+  [[unroll]] for (uint q = 0u; q < 4u; ++q) {
+    const uint sh = q << 2u;
+    const f16vec2 qx = uint16BitsToFloat16(unpack16(((w.x >> sh) & 0x000F000Fu) | 0x64006400u)) + bias2;
+    const f16vec2 qy = uint16BitsToFloat16(unpack16(((w.y >> sh) & 0x000F000Fu) | 0x64006400u)) + bias2;
+    const f16vec2 qz = uint16BitsToFloat16(unpack16(((w.z >> sh) & 0x000F000Fu) | 0x64006400u)) + bias2;
+    const f16vec2 qw = uint16BitsToFloat16(unpack16(((w.w >> sh) & 0x000F000Fu) | 0x64006400u)) + bias2;
+    [[unroll]] for (uint r = 0u; r < SPEC_ROWS_CAP; ++r) {
+      const float a0 = subgroupBroadcast(a_lane[r], k_off + (q << 1u));
+      const float a1 = subgroupBroadcast(a_lane[r], k_off + (q << 1u) + 1u);
+      gacc[r].x = fma(a1, float(qx.y), fma(a0, float(qx.x), gacc[r].x));
+      gacc[r].y = fma(a1, float(qy.y), fma(a0, float(qy.x), gacc[r].y));
+      gacc[r].z = fma(a1, float(qz.y), fma(a0, float(qz.x), gacc[r].z));
+      gacc[r].w = fma(a1, float(qw.y), fma(a0, float(qw.x), gacc[r].w));
+    }
+  }
+}
+
+void main() {
+  const uint col4 = gl_GlobalInvocationID.x;
+  const uint n4 = pc.N >> 2u;
+  const uint sg_base_col4 = (gl_WorkGroupID.x * 64u) + (gl_SubgroupID * 32u);
+  if (sg_base_col4 >= n4) {
+    return;
+  }
+  const bool col_valid = (col4 < n4);
+  const uint c4 = col_valid ? col4 : 0u;
+  const uint lane = gl_SubgroupInvocationID;
+  const uint groups = pc.K >> 5u;
+
+  F16Buf A16 = F16Buf(pc.a_addr);
+  F32Buf A32 = F32Buf(pc.a_addr);
+  Uvec4Buf Bg = Uvec4Buf(pc.bg_addr);
+  Uvec2Buf Sg = Uvec2Buf(pc.sg_addr);
+  Uvec4Buf Bu = Uvec4Buf(pc.bu_addr);
+  Uvec2Buf Su = Uvec2Buf(pc.su_addr);
+
+  vec4 acc_g[SPEC_ROWS_CAP];
+  vec4 acc_u[SPEC_ROWS_CAP];
+  uint a_row_off[SPEC_ROWS_CAP];
+  [[unroll]] for (uint r = 0u; r < SPEC_ROWS_CAP; ++r) {
+    acc_g[r] = vec4(0.0);
+    acc_u[r] = vec4(0.0);
+    const uint rr = (r < pc.M) ? r : 0u;
+    a_row_off[r] = rr * pc.K;
+  }
+
+  if (groups > 0u) {
+    float a_lane[SPEC_ROWS_CAP];
+    [[unroll]] for (uint r = 0u; r < SPEC_ROWS_CAP; ++r) {
+      const uint idx = a_row_off[r] + lane;
+      a_lane[r] = (SPEC_FUSED_F32 != 0u)
+          ? unpackHalf2x16(uint(float16BitsToUint16(float16_t(A32.data[idx])))).x
+          : float(A16.data[idx]);
+    }
+    uvec2 sp_g = Sg.data[c4];
+    uint b_base = c4;
+    uvec4 wg0 = Bg.data[b_base + 0u * n4];
+    uvec4 wg1 = Bg.data[b_base + 1u * n4];
+    uvec4 wg2 = Bg.data[b_base + 2u * n4];
+    uvec4 wg3 = Bg.data[b_base + 3u * n4];
+
+    for (uint g = 0u; g < groups; ++g) {
+      float cur_a[SPEC_ROWS_CAP];
+      [[unroll]] for (uint r = 0u; r < SPEC_ROWS_CAP; ++r) {
+        cur_a[r] = a_lane[r];
+      }
+      const vec4 sc_g = vec4(unpackHalf2x16(sp_g.x), unpackHalf2x16(sp_g.y));
+      const uvec4 cwg0 = wg0;
+      const uvec4 cwg1 = wg1;
+      const uvec4 cwg2 = wg2;
+      const uvec4 cwg3 = wg3;
+
+      // Issue up-projection 16B VMEM loads to overlap with gate VALU FMAs.
+      const uvec2 sp_u = Su.data[g * n4 + c4];
+      const uvec4 wu0 = Bu.data[b_base + 0u * n4];
+      const uvec4 wu1 = Bu.data[b_base + 1u * n4];
+      const uvec4 wu2 = Bu.data[b_base + 2u * n4];
+      const uvec4 wu3 = Bu.data[b_base + 3u * n4];
+
+      vec4 gacc[SPEC_ROWS_CAP];
+      [[unroll]] for (uint r = 0u; r < SPEC_ROWS_CAP; ++r) {
+        gacc[r] = vec4(0.0);
+      }
+      fma_w4_word4(cwg0, cur_a, 0u, gacc);
+      fma_w4_word4(cwg1, cur_a, 8u, gacc);
+      fma_w4_word4(cwg2, cur_a, 16u, gacc);
+      fma_w4_word4(cwg3, cur_a, 24u, gacc);
+      [[unroll]] for (uint r = 0u; r < SPEC_ROWS_CAP; ++r) {
+        acc_g[r] = fma(gacc[r], sc_g, acc_g[r]);
+      }
+
+      const vec4 sc_u = vec4(unpackHalf2x16(sp_u.x), unpackHalf2x16(sp_u.y));
+      const uint ng = g + 1u;
+      b_base += 4u * n4;
+      if (ng < groups) {
+        // Issue next group's activation + gate 16B VMEM loads to overlap with up VALU FMAs.
+        const uint kbase = ng * 32u + lane;
+        [[unroll]] for (uint r = 0u; r < SPEC_ROWS_CAP; ++r) {
+          const uint idx = a_row_off[r] + kbase;
+          a_lane[r] = (SPEC_FUSED_F32 != 0u)
+              ? unpackHalf2x16(uint(float16BitsToUint16(float16_t(A32.data[idx])))).x
+              : float(A16.data[idx]);
+        }
+        sp_g = Sg.data[ng * n4 + c4];
+        wg0 = Bg.data[b_base + 0u * n4];
+        wg1 = Bg.data[b_base + 1u * n4];
+        wg2 = Bg.data[b_base + 2u * n4];
+        wg3 = Bg.data[b_base + 3u * n4];
+      }
+
+      vec4 uacc[SPEC_ROWS_CAP];
+      [[unroll]] for (uint r = 0u; r < SPEC_ROWS_CAP; ++r) {
+        uacc[r] = vec4(0.0);
+      }
+      fma_w4_word4(wu0, cur_a, 0u, uacc);
+      fma_w4_word4(wu1, cur_a, 8u, uacc);
+      fma_w4_word4(wu2, cur_a, 16u, uacc);
+      fma_w4_word4(wu3, cur_a, 24u, uacc);
+      [[unroll]] for (uint r = 0u; r < SPEC_ROWS_CAP; ++r) {
+        acc_u[r] = fma(uacc[r], sc_u, acc_u[r]);
+      }
+    }
+  }
+
+  if (col_valid) {
+    if (pc.out_f16 != 0u) {
+      F16Vec4WriteBuf Out16 = F16Vec4WriteBuf(pc.out_addr);
+      [[unroll]] for (uint r = 0u; r < SPEC_ROWS_CAP; ++r) {
+        if (r < pc.M) {
+          const vec4 g = acc_g[r];
+          const vec4 res = (g / (vec4(1.0) + exp2(g * kNegLog2E))) * acc_u[r];
+          Out16.data[r * n4 + col4] = f16vec4(res);
+        }
+      }
+    } else {
+      Vec4WriteBuf Out32 = Vec4WriteBuf(pc.out_addr);
+      [[unroll]] for (uint r = 0u; r < SPEC_ROWS_CAP; ++r) {
+        if (r < pc.M) {
+          const vec4 g = acc_g[r];
+          const vec4 res = (g / (vec4(1.0) + exp2(g * kNegLog2E))) * acc_u[r];
+          Out32.data[r * n4 + col4] = res;
+        }
+      }
+    }
+  }
+}

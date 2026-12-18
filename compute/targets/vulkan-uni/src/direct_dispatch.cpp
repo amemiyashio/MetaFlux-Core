@@ -62,6 +62,18 @@ enum ShaderId : std::uint32_t {
   SH_FFN_W4A16_COOPMAT32_SWIGLU,
   SH_FFN_W4A16_COOPMAT16_SWIGLU,
   SH_FFN_W4A16_COOPMAT16_64_SWIGLU,
+  SH_FFN_W4A16_GEMV_M1_F16,
+  SH_FFN_W4A16_GEMV_M1_F32,
+  SH_FFN_W4A16_GEMV_R2_F16,
+  SH_FFN_W4A16_GEMV_R2_F32,
+  SH_FFN_W4A16_GEMV_R4_F16,
+  SH_FFN_W4A16_GEMV_R4_F32,
+  SH_GEMV_W4A16_QKV_M1_F16,
+  SH_GEMV_W4A16_QKV_M1_F32,
+  SH_GEMV_W4A16_QKV_R2_F16,
+  SH_GEMV_W4A16_QKV_R2_F32,
+  SH_GEMV_W4A16_QKV_R4_F16,
+  SH_GEMV_W4A16_QKV_R4_F32,
   SH_GEMV_W4A16_M1_W4_F16,
   SH_GEMV_W4A16_M1_W4_F32,
   SH_GEMV_W4A16_M1_W8_F16,
@@ -235,6 +247,31 @@ constexpr std::array<ShaderSpec, SH_COUNT> kShaderSpecs = {{
                      {{{0U, 16U}, {1U, 0U}, {2U, 128U}, {3U, 256U}}}),
     make_spec_shader("ggml_ffn_w4a16_coopmat16x64_swiglu", "ggml_ffn_w4a16_coopmat_swiglu", 64U, 4U,
                      {{{0U, 16U}, {1U, 0U}, {2U, 64U}, {3U, 128U}}}),
+    // Fused M in [1, 4] zero-split-K FFN Gate+Up+SwiGLU & QKV GEMVs (specialized on rows x F16/F32 A).
+    make_spec_shader("ggml_ffn_w4a16_gemv_m1_f16", "ggml_ffn_w4a16_gemv_swiglu", 64U, 2U,
+                     {{{0U, 1U}, {1U, 0U}, {}, {}}}),
+    make_spec_shader("ggml_ffn_w4a16_gemv_m1_f32", "ggml_ffn_w4a16_gemv_swiglu", 64U, 2U,
+                     {{{0U, 1U}, {1U, 1U}, {}, {}}}),
+    make_spec_shader("ggml_ffn_w4a16_gemv_r2_f16", "ggml_ffn_w4a16_gemv_swiglu", 64U, 2U,
+                     {{{0U, 2U}, {1U, 0U}, {}, {}}}),
+    make_spec_shader("ggml_ffn_w4a16_gemv_r2_f32", "ggml_ffn_w4a16_gemv_swiglu", 64U, 2U,
+                     {{{0U, 2U}, {1U, 1U}, {}, {}}}),
+    make_spec_shader("ggml_ffn_w4a16_gemv_r4_f16", "ggml_ffn_w4a16_gemv_swiglu", 64U, 2U,
+                     {{{0U, 4U}, {1U, 0U}, {}, {}}}),
+    make_spec_shader("ggml_ffn_w4a16_gemv_r4_f32", "ggml_ffn_w4a16_gemv_swiglu", 64U, 2U,
+                     {{{0U, 4U}, {1U, 1U}, {}, {}}}),
+    make_spec_shader("ggml_gemv_w4a16_qkv_m1_f16", "ggml_gemv_w4a16_qkv", 128U, 2U,
+                     {{{0U, 1U}, {1U, 0U}, {}, {}}}),
+    make_spec_shader("ggml_gemv_w4a16_qkv_m1_f32", "ggml_gemv_w4a16_qkv", 128U, 2U,
+                     {{{0U, 1U}, {1U, 1U}, {}, {}}}),
+    make_spec_shader("ggml_gemv_w4a16_qkv_r2_f16", "ggml_gemv_w4a16_qkv", 128U, 2U,
+                     {{{0U, 2U}, {1U, 0U}, {}, {}}}),
+    make_spec_shader("ggml_gemv_w4a16_qkv_r2_f32", "ggml_gemv_w4a16_qkv", 128U, 2U,
+                     {{{0U, 2U}, {1U, 1U}, {}, {}}}),
+    make_spec_shader("ggml_gemv_w4a16_qkv_r4_f16", "ggml_gemv_w4a16_qkv", 128U, 2U,
+                     {{{0U, 4U}, {1U, 0U}, {}, {}}}),
+    make_spec_shader("ggml_gemv_w4a16_qkv_r4_f32", "ggml_gemv_w4a16_qkv", 128U, 2U,
+                     {{{0U, 4U}, {1U, 1U}, {}, {}}}),
     // W4/W8 GEMV specialized on quant width & fused F32 activation cast.
     make_spec_shader("ggml_gemv_w4a16_m1_w4_f16", "ggml_gemv_w4a16_m1", 60U, 1U,
                      {{{0U, 1U}, {}, {}, {}}}),
@@ -4679,7 +4716,16 @@ bool dispatch_matmul_qkv(const mf_compute_matmul_qkv_request* req,
     return false;
   }
   const std::uint32_t m = req->m;
-  if (m > 2048U || (m < 5U && state().hw_desc.batch_invariant == 0U)) {
+  if (m == 0U || m > 2048U) {
+    return false;
+  }
+  static int fused_qkv_gemv_cached = -1;
+  if (fused_qkv_gemv_cached < 0) {
+    const char* env = std::getenv("MF_METAFLUX_FUSED_QKV_GEMV");
+    fused_qkv_gemv_cached = (!env || std::strcmp(env, "0") != 0) ? 1 : 0;
+  }
+  const bool use_qkv_gemv = (m <= 4U && state().hw_desc.batch_invariant == 0U);
+  if (use_qkv_gemv && fused_qkv_gemv_cached == 0) {
     return false;
   }
   const std::uint64_t gen = mf_vk_direct_generation();
@@ -4711,10 +4757,56 @@ bool dispatch_matmul_qkv(const mf_compute_matmul_qkv_request* req,
                           gen == tls.saved_gen && req->activation_va == tls.saved_source &&
                           m == tls.saved_m && k == tls.saved_k;
   const bool reuse = tls.saved_cast_valid && tls.a_cap >= act_bytes && same_input;
+  const double started = now_seconds();
+
+  if (use_qkv_gemv) {
+    const bool fused_f32 = !reuse;
+    PcGemmW4CoopMatQkv pc{};
+    pc.a_addr = fused_f32 ? req->activation_va : tls.a_va;
+    pc.c0_addr = req->output_va[0];
+    pc.b0_addr = req->weights[0]->packed_va;
+    pc.s0_addr = req->weights[0]->scales_va;
+    pc.bias0_addr = req->bias_va[0];
+    pc.c1_addr = req->output_va[1];
+    pc.b1_addr = req->weights[1]->packed_va;
+    pc.s1_addr = req->weights[1]->scales_va;
+    pc.bias1_addr = req->bias_va[1];
+    if (proj_count == 3U) {
+      pc.c2_addr = req->output_va[2];
+      pc.b2_addr = req->weights[2]->packed_va;
+      pc.s2_addr = req->weights[2]->scales_va;
+      pc.bias2_addr = req->bias_va[2];
+      pc.N2 = req->weights[2]->n;
+    }
+    pc.M = m;
+    pc.K = k;
+    pc.N0 = req->weights[0]->n;
+    pc.N1 = req->weights[1]->n;
+    pc.pad = f16_mask;
+    const ShaderId sh =
+        (m == 1U) ? (fused_f32 ? SH_GEMV_W4A16_QKV_M1_F32 : SH_GEMV_W4A16_QKV_M1_F16)
+                  : ((m <= 2U)
+                         ? (fused_f32 ? SH_GEMV_W4A16_QKV_R2_F32 : SH_GEMV_W4A16_QKV_R2_F16)
+                         : (fused_f32 ? SH_GEMV_W4A16_QKV_R4_F32 : SH_GEMV_W4A16_QKV_R4_F16));
+    const std::uint32_t total_wgs = total_tiles << 1U; // 64 cols/WG vs 128 cols/tile
+    if (!submit_shader(sh, &pc, sizeof(pc), total_wgs, 1U, 1U, false, true)) {
+      return false;
+    }
+    if (!reuse) {
+      tls.saved_version = 0U;
+      tls.saved_cast_valid = false;
+    }
+    tls.saved_out_count = 0U;
+    tls.partials_slot = 0U;
+    tls.partials_slot_stride = 0U;
+    res->batched = false;
+    res->gpu_seconds = now_seconds() - started;
+    return true;
+  }
+
   if (!reuse && !ensure_scratch(&tls.a_cpu, &tls.a_va, &tls.a_cap, act_bytes)) {
     return false;
   }
-  const double started = now_seconds();
   if (!reuse) {
     PcCastF32ToF16 cpc{tls.a_va, req->activation_va, m * k, 0U};
     if (!submit_shader(SH_CAST_F32_TO_F16, &cpc, sizeof(cpc), div_ceil(div_ceil(m * k, 4U), 256U),
@@ -4959,6 +5051,55 @@ bool dispatch_ffn_swiglu(const mf_compute_ffn_swiglu_request* req,
 
   if (m > 8U) {
     return false;
+  }
+  static int fused_ffn_gemv_cached = -1;
+  if (fused_ffn_gemv_cached < 0) {
+    const char* env = std::getenv("MF_METAFLUX_FUSED_FFN_GEMV");
+    fused_ffn_gemv_cached = (!env || std::strcmp(env, "0") != 0) ? 1 : 0;
+  }
+  // Fused uvec4 FFN SwiGLU GEMV hits VGPR=64 (Subg=16) at M=1 (20.87 tok/s at 60.5K!), whereas
+  // M=2..4 spills past the 64-VGPR cliff (Subg=12/9) and loses to 8-wave rows2/rows4 + reduce.
+  if (m == 1U && fused_ffn_gemv_cached != 0 && state().hw_desc.batch_invariant == 0U) {
+    const bool fused_f32 = !reuse;
+    if (out_f16 && !ensure_scratch(&tls.a_alt_cpu, &tls.a_alt_va, &tls.a_alt_cap, out_f16_bytes)) {
+      return false;
+    }
+    PcFfnW4CoopMat fpc{};
+    fpc.c_f16_addr = out_f16 ? tls.a_alt_va : req->output_va;
+    fpc.a_addr = fused_f32 ? req->activation_va : tls.a_va;
+    fpc.bg_addr = wg->packed_va;
+    fpc.sg_addr = wg->scales_va;
+    fpc.bu_addr = wu->packed_va;
+    fpc.su_addr = wu->scales_va;
+    fpc.M = m;
+    fpc.N = n;
+    fpc.K = k;
+    fpc.pad = out_f16 ? 1U : 0U;
+    const ShaderId sh = fused_f32 ? SH_FFN_W4A16_GEMV_M1_F32 : SH_FFN_W4A16_GEMV_M1_F16;
+    const std::uint32_t gx = div_ceil(n >> 2U, 64U);
+    if (!submit_shader(sh, &fpc, sizeof(fpc), gx, 1U, 1U, false, true)) {
+      return false;
+    }
+    if (out_f16) {
+      std::swap(tls.a_cpu, tls.a_alt_cpu);
+      std::swap(tls.a_va, tls.a_alt_va);
+      std::swap(tls.a_cap, tls.a_alt_cap);
+      tls.saved_version = req->output_version;
+      tls.saved_gen = gen;
+      tls.saved_source = req->output_va;
+      tls.saved_m = m;
+      tls.saved_k = n;
+      tls.saved_cast_valid = (req->output_version != 0U);
+    } else {
+      tls.saved_version = 0U;
+      tls.saved_cast_valid = false;
+    }
+    tls.saved_out_count = 0U;
+    tls.partials_slot = 0U;
+    tls.partials_slot_stride = 0U;
+    res->batched = false;
+    res->gpu_seconds = now_seconds() - started;
+    return true;
   }
   const std::uint32_t split_k = choose_split_k_gemv(n, k);
   const bool fused_cast = (!reuse && m <= 4U);

@@ -711,7 +711,7 @@ bool metaflux_can_fuse_qkv(const struct ggml_cgraph * cgraph, int index, int n_n
     }
     struct ggml_tensor * cur = mm0->src[1];
     const int64_t m = cur->ne[1];
-    if (m < 5 || m > 2048 || cur->ne[2] != 1 || cur->ne[3] != 1) return false;
+    if (m < 1 || m > 2048 || cur->ne[2] != 1 || cur->ne[3] != 1) return false;
     if (mf_use_table_count(uses, cur) < 2U) return false;
 
     struct ggml_tensor * bias0 = NULL;

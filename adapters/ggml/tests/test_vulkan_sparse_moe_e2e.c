@@ -2039,7 +2039,7 @@ static void run_gpu_w4_qkv_parity_test(void) {
   const uint64_t gen = mf_vk_direct_generation();
   const uint32_t k = 256U;
   const uint32_t ns[3] = {384U, 256U, 128U};
-  const uint32_t ms[3] = {16U, 20U, 70U};
+  const uint32_t ms[7] = {1U, 2U, 3U, 4U, 16U, 20U, 70U};
   void *b_host[3] = {NULL, NULL, NULL}, *s_host[3] = {NULL, NULL, NULL}, *bi_host[3] = {NULL, NULL, NULL};
   uint64_t b_va[3] = {0, 0, 0}, s_va[3] = {0, 0, 0}, bi_va[3] = {0, 0, 0};
   mf_compute_weight w[3];
@@ -2074,7 +2074,7 @@ static void run_gpu_w4_qkv_parity_test(void) {
     w[p].generation = gen;
   }
 
-  for (uint32_t mi = 0U; mi < 3U; ++mi) {
+  for (uint32_t mi = 0U; mi < 7U; ++mi) {
     const uint32_t m = ms[mi];
     const size_t a_bytes = (size_t)m * k * sizeof(float);
     void* a_host = NULL;
@@ -2098,13 +2098,13 @@ static void run_gpu_w4_qkv_parity_test(void) {
       freq.request.output_cpu = ref_h[p];
       freq.request.output_row_stride = (size_t)ns[p] * sizeof(float);
       freq.input_version = (uint64_t)(mi + 1U) * 100ULL + 1ULL;
-      freq.bias_va = (p == 2U && mi == 0U) ? 0ULL : bi_va[p];
+      freq.bias_va = bi_va[p];
       mf_compute_matmul_result res;
       assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_GEMM, &freq, sizeof(freq), &res, sizeof(res)) ==
              MF_BACKEND_SUCCESS);
     }
 
-    const uint32_t pc_cnt = (mi == 0U) ? 2U : 3U;
+    const uint32_t pc_cnt = (m == 2U || m == 16U) ? 2U : 3U;
     mf_compute_matmul_qkv_request qreq;
     memset(&qreq, 0, sizeof(qreq));
     qreq.activation_va = a_va;
@@ -2134,6 +2134,65 @@ static void run_gpu_w4_qkv_parity_test(void) {
            m, pc_cnt, worst);
     fflush(stdout);
     assert(worst < 1e-4);
+
+    if (m <= 4U) {
+      /* Also lock M in [1, 4] zero-split-K fused FFN Gate+Up+SwiGLU GEMV parity against ref_h[0] (w[0]) and ref_h[1] (w[1] -> use w[0] twice with distinct bias=0). */
+      const size_t ffn_b = (size_t)m * ns[0] * sizeof(float);
+      void *ffn_h = NULL, *rg_h = NULL, *ru_h = NULL;
+      uint64_t ffn_v = 0ULL, rg_v = 0ULL, ru_v = 0ULL;
+      assert(mf_vk_direct_alloc_host_cached(ffn_b, &ffn_h, &ffn_v) == 0);
+      assert(mf_vk_direct_alloc_host_cached(ffn_b, &rg_h, &rg_v) == 0);
+      assert(mf_vk_direct_alloc_host_cached(ffn_b, &ru_h, &ru_v) == 0);
+      mf_compute_fused_matmul fg, fu;
+      memset(&fg, 0, sizeof(fg));
+      memset(&fu, 0, sizeof(fu));
+      fg.request.weight = &w[0];
+      fg.request.m = m;
+      fg.request.activation_va = a_va;
+      fg.request.output_va = rg_v;
+      fg.request.output_cpu = rg_h;
+      fg.request.output_row_stride = (size_t)ns[0] * sizeof(float);
+      fg.input_version = (uint64_t)(mi + 1U) * 100ULL + 10ULL;
+      fu = fg;
+      fu.request.output_va = ru_v;
+      fu.request.output_cpu = ru_h;
+      fu.input_version = (uint64_t)(mi + 1U) * 100ULL + 11ULL;
+      mf_compute_matmul_result fres;
+      assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_GEMM, &fg, sizeof(fg), &fres, sizeof(fres)) ==
+             MF_BACKEND_SUCCESS);
+      assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_GEMM, &fu, sizeof(fu), &fres, sizeof(fres)) ==
+             MF_BACKEND_SUCCESS);
+      mf_compute_ffn_swiglu_request sreq;
+      memset(&sreq, 0, sizeof(sreq));
+      sreq.gate_weight = &w[0];
+      sreq.up_weight = &w[0];
+      sreq.m = m;
+      sreq.activation_va = a_va;
+      sreq.output_va = ffn_v;
+      sreq.output_f16 = 0U;
+      sreq.input_version = (uint64_t)(mi + 1U) * 100ULL + 12ULL;
+      mf_vk_queue_set_graph_async(true);
+      assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_FFN, &sreq, sizeof(sreq), &fres, sizeof(fres)) ==
+             MF_BACKEND_SUCCESS);
+      mf_vk_queue_set_graph_async(false);
+      assert(mf_vk_queue_flush());
+      double ffn_worst = 0.0;
+      const float* rgf = (const float*)rg_h;
+      const float* ruf = (const float*)ru_h;
+      const float* ff = (const float*)ffn_h;
+      for (uint32_t i = 0U; i < m * ns[0]; ++i) {
+        const double gv = (double)rgf[i];
+        const double ref_s = (gv / (1.0 + exp(-gv))) * (double)ruf[i];
+        const double e = fabs(ref_s - (double)ff[i]);
+        if (e > ffn_worst) ffn_worst = e;
+      }
+      printf("Fused W4A16 FFN SwiGLU GEMV Parity (m=%u): worst_err=%.3e (PASS)\n", m, ffn_worst);
+      fflush(stdout);
+      assert(ffn_worst < 1e-4);
+      (void)mf_vk_direct_free(ru_h, ffn_b);
+      (void)mf_vk_direct_free(rg_h, ffn_b);
+      (void)mf_vk_direct_free(ffn_h, ffn_b);
+    }
 
     for (uint32_t p = 0U; p < 3U; ++p) {
       const size_t cb = (size_t)m * ns[p] * sizeof(float);

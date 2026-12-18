@@ -1,0 +1,200 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Fused M in [1, 4] Zero-Split-K W4A16 Multi-Projection QKV GEMV + Bias (1 col/thread, 64 cols/WG):
+//   - Collapses Q, K, V GEMVs + 3x SH_SPLIT_K_REDUCE_F4 + barriers into ONE zero-split-K dispatch.
+//   - 128 B coalesced uint loads per Wave32, 0-ULP packed f16vec2 bit-trick, 1-deep weight prefetch.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint SPEC_ROWS_CAP = 1u;
+layout(constant_id = 1) const uint SPEC_FUSED_F32 = 0u;
+
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer F16ReadBuf {
+  float16_t data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer F16WriteBuf {
+  float16_t data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32ReadBuf {
+  float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32WriteBuf {
+  float data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer UintBuf {
+  uint data[];
+};
+
+layout(push_constant, std430) uniform Push {
+  uint64_t a_addr;
+  uint64_t c0_addr;
+  uint64_t b0_addr;
+  uint64_t s0_addr;
+  uint64_t bias0_addr;
+  uint64_t c1_addr;
+  uint64_t b1_addr;
+  uint64_t s1_addr;
+  uint64_t bias1_addr;
+  uint64_t c2_addr;
+  uint64_t b2_addr;
+  uint64_t s2_addr;
+  uint64_t bias2_addr;
+  uint M;
+  uint K;
+  uint N0;
+  uint N1;
+  uint N2;
+  uint f16_mask; // bit p = write proj p output as F16
+} pc;
+
+void fma_w4_word1(uint w, float a_lane[SPEC_ROWS_CAP], uint k_off,
+                  inout float gacc[SPEC_ROWS_CAP]) {
+  const f16vec2 bias2 = f16vec2(-1032.0hf);
+  [[unroll]] for (uint q = 0u; q < 4u; ++q) {
+    const uint sh = q << 2u;
+    const f16vec2 qx = uint16BitsToFloat16(unpack16(((w >> sh) & 0x000F000Fu) | 0x64006400u)) + bias2;
+    [[unroll]] for (uint r = 0u; r < SPEC_ROWS_CAP; ++r) {
+      const float a0 = subgroupBroadcast(a_lane[r], k_off + (q << 1u));
+      const float a1 = subgroupBroadcast(a_lane[r], k_off + (q << 1u) + 1u);
+      gacc[r] = fma(a1, float(qx.y), fma(a0, float(qx.x), gacc[r]));
+    }
+  }
+}
+
+void main() {
+  const uint t0 = pc.N0 >> 6u;
+  const uint t1 = pc.N1 >> 6u;
+  const uint wg_x = gl_WorkGroupID.x;
+
+  uint64_t c_addr, b_addr, s_addr, bias_addr;
+  uint N_cur;
+  uint local_wg;
+  bool out_f16;
+  if (wg_x < t0) {
+    c_addr = pc.c0_addr;
+    b_addr = pc.b0_addr;
+    s_addr = pc.s0_addr;
+    bias_addr = pc.bias0_addr;
+    N_cur = pc.N0;
+    local_wg = wg_x;
+    out_f16 = (pc.f16_mask & 1u) != 0u;
+  } else if (wg_x < t0 + t1) {
+    c_addr = pc.c1_addr;
+    b_addr = pc.b1_addr;
+    s_addr = pc.s1_addr;
+    bias_addr = pc.bias1_addr;
+    N_cur = pc.N1;
+    local_wg = wg_x - t0;
+    out_f16 = (pc.f16_mask & 2u) != 0u;
+  } else {
+    c_addr = pc.c2_addr;
+    b_addr = pc.b2_addr;
+    s_addr = pc.s2_addr;
+    bias_addr = pc.bias2_addr;
+    N_cur = pc.N2;
+    local_wg = wg_x - t0 - t1;
+    out_f16 = (pc.f16_mask & 4u) != 0u;
+  }
+
+  const uint col = local_wg * 64u + gl_LocalInvocationID.x;
+  if (col >= N_cur) {
+    return;
+  }
+  const uint lane = gl_SubgroupInvocationID;
+  const uint groups = pc.K >> 5u;
+
+  F16ReadBuf A16 = F16ReadBuf(pc.a_addr);
+  F32ReadBuf A32 = F32ReadBuf(pc.a_addr);
+  UintBuf B1 = UintBuf(b_addr);
+  F16ReadBuf S1 = F16ReadBuf(s_addr);
+
+  float acc[SPEC_ROWS_CAP];
+  uint a_row_off[SPEC_ROWS_CAP];
+  [[unroll]] for (uint r = 0u; r < SPEC_ROWS_CAP; ++r) {
+    acc[r] = 0.0;
+    const uint rr = (r < pc.M) ? r : 0u;
+    a_row_off[r] = rr * pc.K;
+  }
+
+  if (groups > 0u) {
+    float a_lane[SPEC_ROWS_CAP];
+    [[unroll]] for (uint r = 0u; r < SPEC_ROWS_CAP; ++r) {
+      const uint idx = a_row_off[r] + lane;
+      a_lane[r] = (SPEC_FUSED_F32 != 0u)
+          ? unpackHalf2x16(uint(float16BitsToUint16(float16_t(A32.data[idx])))).x
+          : float(A16.data[idx]);
+    }
+    float16_t sp = S1.data[col];
+    uint b_base = col;
+    uint w0 = B1.data[b_base + 0u * N_cur];
+    uint w1 = B1.data[b_base + 1u * N_cur];
+    uint w2 = B1.data[b_base + 2u * N_cur];
+    uint w3 = B1.data[b_base + 3u * N_cur];
+
+    for (uint g = 0u; g < groups; ++g) {
+      float cur_a[SPEC_ROWS_CAP];
+      [[unroll]] for (uint r = 0u; r < SPEC_ROWS_CAP; ++r) {
+        cur_a[r] = a_lane[r];
+      }
+      const float sc = float(sp);
+      const uint cw0 = w0;
+      const uint cw1 = w1;
+      const uint cw2 = w2;
+      const uint cw3 = w3;
+
+      const uint ng = g + 1u;
+      if (ng < groups) {
+        const uint kbase = ng * 32u + lane;
+        [[unroll]] for (uint r = 0u; r < SPEC_ROWS_CAP; ++r) {
+          const uint idx = a_row_off[r] + kbase;
+          a_lane[r] = (SPEC_FUSED_F32 != 0u)
+              ? unpackHalf2x16(uint(float16BitsToUint16(float16_t(A32.data[idx])))).x
+              : float(A16.data[idx]);
+        }
+        sp = S1.data[ng * N_cur + col];
+        b_base += 4u * N_cur;
+        w0 = B1.data[b_base + 0u * N_cur];
+        w1 = B1.data[b_base + 1u * N_cur];
+        w2 = B1.data[b_base + 2u * N_cur];
+        w3 = B1.data[b_base + 3u * N_cur];
+      }
+
+      float gacc[SPEC_ROWS_CAP];
+      [[unroll]] for (uint r = 0u; r < SPEC_ROWS_CAP; ++r) {
+        gacc[r] = 0.0;
+      }
+      fma_w4_word1(cw0, cur_a, 0u, gacc);
+      fma_w4_word1(cw1, cur_a, 8u, gacc);
+      fma_w4_word1(cw2, cur_a, 16u, gacc);
+      fma_w4_word1(cw3, cur_a, 24u, gacc);
+      [[unroll]] for (uint r = 0u; r < SPEC_ROWS_CAP; ++r) {
+        acc[r] = fma(gacc[r], sc, acc[r]);
+      }
+    }
+  }
+
+  const float bv = (bias_addr != 0ul) ? F32ReadBuf(bias_addr).data[col] : 0.0;
+  if (out_f16) {
+    F16WriteBuf Out16 = F16WriteBuf(c_addr);
+    [[unroll]] for (uint r = 0u; r < SPEC_ROWS_CAP; ++r) {
+      if (r < pc.M) {
+        Out16.data[r * N_cur + col] = float16_t(acc[r] + bv);
+      }
+    }
+  } else {
+    F32WriteBuf Out32 = F32WriteBuf(c_addr);
+    [[unroll]] for (uint r = 0u; r < SPEC_ROWS_CAP; ++r) {
+      if (r < pc.M) {
+        Out32.data[r * N_cur + col] = acc[r] + bv;
+      }
+    }
+  }
+}
