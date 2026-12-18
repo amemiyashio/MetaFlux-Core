@@ -325,6 +325,60 @@ int main(void) {
   }
   assert(isfinite(worst_err) && worst_err < 1e-3f);
 
+  /* Odd-N parity & out-of-bounds write guard (N = MOE_N - 1 = 767): verifies
+   * the 2-row/Wave32 kernel computes the lone trailing row exactly and never
+   * overwrites the sentinel at row N. */
+  {
+    const uint32_t odd_n = MOE_N - 1U;
+    const uint32_t l_last = MOE_LAYERS - 1U;
+    mf_moe_prefetch_handle_t ph_odd;
+    mf_moe_expert_view_t views_odd[MOE_TOPK];
+    assert(mf_moe_tier_begin_prefetch(tier, l_last, routed[l_last], MOE_TOPK,
+                                      0ULL, &ph_odd) == MF_KV_OK);
+    assert(mf_moe_tier_finish_prefetch(tier, &ph_odd, views_odd) == MF_KV_OK);
+    int32_t* ids_odd = (int32_t*)ids_host[0];
+    for (uint32_t s = 0U; s < MOE_TOPK; ++s) {
+      ids_odd[s] = (int32_t)views_odd[s].hot_slot_id;
+    }
+    float* out_f = (float*)out_host;
+    for (uint32_t s = 0U; s < MOE_TOPK; ++s) {
+      out_f[(size_t)s * MOE_N + odd_n] = 12345.0f;
+    }
+    mf_compute_mul_mat_id_request oreq;
+    memset(&oreq, 0, sizeof(oreq));
+    oreq.dst = out_va;
+    oreq.as = mst0.base_gpu_va;
+    oreq.b = x_va;
+    oreq.ids = ids_va[0];
+    oreq.as_nb1 = Q4K_ROW_BYTES;
+    oreq.as_nb2 = mst0.expert_bytes_aligned;
+    oreq.b_nb1 = MOE_K * sizeof(float);
+    oreq.b_nb2 = MOE_K * sizeof(float);
+    oreq.ids_nb1 = MOE_TOPK * sizeof(int32_t);
+    oreq.dst_nb1 = MOE_N * sizeof(float);
+    oreq.dst_nb2 = (uint64_t)MOE_TOPK * MOE_N * sizeof(float);
+    oreq.k = MOE_K;
+    oreq.n = odd_n;
+    oreq.n_experts = MOE_HOT_SLOTS;
+    oreq.n_used = MOE_TOPK;
+    oreq.b_ne1 = 1U;
+    oreq.n_tokens = 1U;
+    oreq.flags = 4U; /* Q4_K */
+    assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_GEMM, &oreq, sizeof(oreq),
+                                NULL, 0U) == MF_BACKEND_SUCCESS);
+    assert(mf_vk_queue_flush());
+    for (uint32_t s = 0U; s < MOE_TOPK; ++s) {
+      assert(out_f[(size_t)s * MOE_N + odd_n] == 12345.0f);
+      const float* ref_row =
+          all_outs + ((size_t)l_last * MOE_TOPK + s) * MOE_N;
+      for (uint32_t r = 0U; r < odd_n; ++r) {
+        assert(fabsf(out_f[(size_t)s * MOE_N + r] - ref_row[r]) < 1e-5f);
+      }
+    }
+    assert(mf_moe_tier_unpin_experts(tier, l_last, routed[l_last], MOE_TOPK) ==
+           MF_KV_OK);
+  }
+
   const double total_nvme_mib =
       ((double)MOE_LAYERS * MOE_EXPERTS * EXPERT_BYTES) / (1024.0 * 1024.0);
   const double hot_mib =

@@ -469,8 +469,8 @@ int mf_moe_tier_store_experts_batch(mf_moe_tier_t* tier, uint32_t layer_id,
   }
 
   const uint32_t aligned_sz = tier->expert_bytes_aligned;
-  enum { MOE_STAGE_MAX_EXPERTS = 16U, MOE_MAX_COALESCE = 2U * 1024U * 1024U };
-  uint32_t wave_max = (8U * 1024U * 1024U) / aligned_sz;
+  enum { MOE_STAGE_MAX_EXPERTS = 64U, MOE_MAX_COALESCE = 1024U * 1024U };
+  uint32_t wave_max = (32U * 1024U * 1024U) / aligned_sz;
   if (wave_max < 1U) wave_max = 1U;
   if (wave_max > MOE_STAGE_MAX_EXPERTS) wave_max = MOE_STAGE_MAX_EXPERTS;
   if (wave_max > count) wave_max = count;
@@ -492,6 +492,10 @@ int mf_moe_tier_store_experts_batch(mf_moe_tier_t* tier, uint32_t layer_id,
     }
     return MF_KV_OK;
   }
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+  (void)madvise(stg[0], stage_bytes, MADV_HUGEPAGE);
+  (void)madvise(stg[1], stage_bytes, MADV_HUGEPAGE);
+#endif
 
   pthread_mutex_lock(&tier->mu);
   const uint32_t last_gidx =

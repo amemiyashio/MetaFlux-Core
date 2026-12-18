@@ -5434,7 +5434,7 @@ bool dispatch_mul_mat_id(const mf_compute_mul_mat_id_request* r) noexcept {
   PcMulMatIdF16 pc{r->dst,     r->as,      r->b,       r->ids,     r->as_nb1, r->as_nb2,
                    r->b_nb1,   r->b_nb2,   r->ids_nb1, r->dst_nb1, r->dst_nb2, r->k,
                    r->n,       r->n_experts, r->n_used, r->b_ne1,  r->n_tokens, r->flags};
-  return submit_shader(SH_MUL_MAT_ID_F16, &pc, 116U, div_ceil(r->n, 4U), r->n_used, r->n_tokens);
+  return submit_shader(SH_MUL_MAT_ID_F16, &pc, 116U, div_ceil(r->n, 8U), r->n_used, r->n_tokens);
 }
 
 bool dispatch_argmax(const mf_compute_argmax_request* r) noexcept {

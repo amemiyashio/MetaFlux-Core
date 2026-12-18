@@ -508,8 +508,10 @@ void main() {
   const bool head_valid = (q_head < q_head_end);
   const uint q_row_base = wg_q_base + (sg_id % sgs_per_head) * 16u;
 
-  // Prologue: load Q[64, 128] into smemKV[0..2111], hoist q0..q7 into VGPRs (eliminates 16.9 KiB smemQ -> 3 WGs/CU!),
+  // Prologue: load Q[64, 128] pre-scaled by (pc.scale * kLog2E) into smemKV[0..2111]
+  // (hoists 16x per-tile VALU muls out of every KV tile!), hoist q0..q7 into VGPRs,
   // and issue tile 0's Q8_0 K prefetch before the barrier.
+  const float q_sc_l2e = pc.scale * kLog2E;
   for (uint idx = tid; idx < BR * 16u; idx += 128u) {
     const uint r = idx >> 4u;
     const uint dv = idx & 15u;
@@ -520,12 +522,16 @@ void main() {
       if (q_is_f16) {
         const uint64_t q_row = q_addr + (uint64_t(gr) * uint64_t(pc.q_st_t) +
                                          uint64_t(r_q_head) * uint64_t(pc.q_st_h)) * 2ul;
-        qpack = Uvec4In(q_row).data[dv];
+        const uvec4 raw = Uvec4In(q_row).data[dv];
+        qpack = uvec4(packHalf2x16(unpackHalf2x16(raw.x) * q_sc_l2e),
+                      packHalf2x16(unpackHalf2x16(raw.y) * q_sc_l2e),
+                      packHalf2x16(unpackHalf2x16(raw.z) * q_sc_l2e),
+                      packHalf2x16(unpackHalf2x16(raw.w) * q_sc_l2e));
       } else {
         const uint64_t q_row = q_addr + (uint64_t(gr) * uint64_t(pc.q_st_t) +
                                          uint64_t(r_q_head) * uint64_t(pc.q_st_h)) * 4ul;
-        const vec4 q0 = Vec4In(q_row).data[dv * 2u + 0u];
-        const vec4 q1 = Vec4In(q_row).data[dv * 2u + 1u];
+        const vec4 q0 = Vec4In(q_row).data[dv * 2u + 0u] * q_sc_l2e;
+        const vec4 q1 = Vec4In(q_row).data[dv * 2u + 1u] * q_sc_l2e;
         qpack = uvec4(packHalf2x16(q0.xy), packHalf2x16(q0.zw),
                       packHalf2x16(q1.xy), packHalf2x16(q1.zw));
       }
@@ -855,22 +861,22 @@ void main() {
       const bool fast_exact_zero =
           wg_exact_zero_mask && my_q < pc.n_q && (c_base + 16u) <= tile_len &&
           (kv_start + c_base) >= my_exact_begin && (kv_start + c_base + 16u) <= my_exact_end;
-      const float sc_l2e = pc.scale * kLog2E;
       if (my_mask_zero || fast_exact_zero) {
-        for (uint c = 0u; c < 16u; ++c) {
-          const float v = vals[c] * sc_l2e;
-          vals[c] = v;
-          local_max = max(local_max, v);
-        }
+        // S is already pre-scaled by (pc.scale * kLog2E) via prologue Q!
+        // Balanced v_max3_f32 reduction tree cuts 16-deep serial dependency to 4 levels.
+        const float mx0 = max(max(vals[0], vals[1]), max(vals[2], vals[3]));
+        const float mx1 = max(max(vals[4], vals[5]), max(vals[6], vals[7]));
+        const float mx2 = max(max(vals[8], vals[9]), max(vals[10], vals[11]));
+        const float mx3 = max(max(vals[12], vals[13]), max(vals[14], vals[15]));
+        local_max = max(max(mx0, mx1), max(mx2, mx3));
       } else if (wg_exact_zero_mask) {
         const bool q_ok = (my_q < pc.n_q);
         const uint eff_end = min(kv_start + tile_len, my_exact_end);
         const uint eff_span = (q_ok && eff_end > my_exact_begin) ? (eff_end - my_exact_begin) : 0u;
         const uint k_base_rel = (kv_start + c_base) - my_exact_begin;
-        for (uint c = 0u; c < 16u; ++c) {
-          const float v_sc = vals[c] * sc_l2e;
+        [[unroll]] for (uint c = 0u; c < 16u; ++c) {
           const bool valid = ((k_base_rel + c) < eff_span);
-          const float v = valid ? v_sc : -3.402823466e+38;
+          const float v = valid ? vals[c] : -3.402823466e+38;
           vals[c] = v;
           local_max = max(local_max, v);
         }
@@ -879,10 +885,9 @@ void main() {
         const uint eff_lim = is_causal ? min(kv_start + tile_len, causal_lim) : (kv_start + tile_len);
         const uint k_base = kv_start + c_base;
         const uint eff_end_rel = (q_ok && eff_lim > k_base) ? (eff_lim - k_base) : 0u;
-        for (uint c = 0u; c < 16u; ++c) {
-          const float v_sc = vals[c] * sc_l2e;
+        [[unroll]] for (uint c = 0u; c < 16u; ++c) {
           const bool valid = (c < eff_end_rel);
-          const float v = valid ? v_sc : -3.402823466e+38;
+          const float v = valid ? vals[c] : -3.402823466e+38;
           vals[c] = v;
           local_max = max(local_max, v);
         }
@@ -893,7 +898,7 @@ void main() {
           const uint k_idx = kv_start + c_base + c;
           const bool in_bounds = q_ok && ((c_base + c) < tile_len);
           const uint mbits = in_bounds ? uint(M16.data[k_idx]) : 0xFC00u;
-          const float v_m = fma(vals[c], sc_l2e, unpackHalf2x16(mbits).x * kLog2E);
+          const float v_m = fma(unpackHalf2x16(mbits).x, kLog2E, vals[c]);
           const float v = (mbits != 0xFC00u) ? v_m : -3.402823466e+38;
           vals[c] = v;
           local_max = max(local_max, v);
@@ -920,21 +925,23 @@ void main() {
         rescale = (l_sum > 0.0 && new_max > -1.0e+30) ? exp2(m_max - new_max) : 1.0;
       }
 
-      float local_sum = 0.0;
+      // Interleave quarter-rate v_exp_f32 with packHalf2x16 + ds_store_b64 + dual sum accumulators!
+      float sum0 = 0.0;
+      float sum1 = 0.0;
       const float neg_max = (new_max > -1.0e+30) ? (-new_max) : 0.0;
-      for (uint c = 0u; c < 16u; ++c) {
-        const float pv = exp2(vals[c] + neg_max);
-        vals[c] = pv;
-        local_sum += pv;
+      const uint p_off = sg_p_base + row_local * P_STRIDE + half_id * 4u;
+      [[unroll]] for (uint q = 0u; q < 4u; ++q) {
+        const float p0 = exp2(vals[q * 4u + 0u] + neg_max);
+        const float p1 = exp2(vals[q * 4u + 1u] + neg_max);
+        const float p2 = exp2(vals[q * 4u + 2u] + neg_max);
+        const float p3 = exp2(vals[q * 4u + 3u] + neg_max);
+        sum0 += p0 + p1;
+        sum1 += p2 + p3;
+        smemSP[p_off + q] = uvec2(packHalf2x16(vec2(p0, p1)), packHalf2x16(vec2(p2, p3)));
       }
+      const float local_sum = sum0 + sum1;
       const float peer_sum = subgroupShuffleXor(local_sum, 1u);
       const float tile_sum = local_sum + peer_sum;
-
-      const uint p_off = sg_p_base + row_local * P_STRIDE + half_id * 4u;
-      smemSP[p_off + 0u] = uvec2(packHalf2x16(vec2(vals[0], vals[1])), packHalf2x16(vec2(vals[2], vals[3])));
-      smemSP[p_off + 1u] = uvec2(packHalf2x16(vec2(vals[4], vals[5])), packHalf2x16(vec2(vals[6], vals[7])));
-      smemSP[p_off + 2u] = uvec2(packHalf2x16(vec2(vals[8], vals[9])), packHalf2x16(vec2(vals[10], vals[11])));
-      smemSP[p_off + 3u] = uvec2(packHalf2x16(vec2(vals[12], vals[13])), packHalf2x16(vec2(vals[14], vals[15])));
 
       if (do_rescale_sg) {
         const float peer_rs = subgroupShuffleXor(rescale, 2u);
