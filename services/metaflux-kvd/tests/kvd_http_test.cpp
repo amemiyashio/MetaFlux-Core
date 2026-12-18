@@ -76,8 +76,11 @@ struct MockUpstream {
   std::string slot_dir;
   std::vector<uint8_t> expected_slot;
   int mock_slots = 1;
+  int restore_delay_ms = 0;
   std::atomic<int> save_calls{0};
   std::atomic<int> restore_calls{0};
+  std::atomic<int> restore_completed{0};
+  std::atomic<int> restores_done_at_first_completion{-1};
   std::atomic<int> slots_probe_calls{0};
   std::atomic<int> inflight_completions{0};
   std::atomic<int> max_inflight_completions{0};
@@ -136,12 +139,19 @@ struct MockUpstream {
       std::vector<uint8_t> got((std::istreambuf_iterator<char>(in)),
                                std::istreambuf_iterator<char>());
       assert(got == expected_slot);
+      if (restore_delay_ms > 0) {
+        usleep(static_cast<useconds_t>(restore_delay_ms) * 1000U);
+      }
       slot_restored_in_ram.store(true);
+      restore_completed.fetch_add(1);
       resp_body = "{\"id_slot\":0,\"n_restored\":4096}";
     } else if (req.find("GET /v1/models") != std::string::npos) {
       resp_body = "{\"object\":\"list\",\"data\":[{\"id\":\"Qwen2.5-7B\"}]}";
     } else if (req.find("POST /completion") != std::string::npos ||
                req.find("POST /v1/chat/completions") != std::string::npos) {
+      int expected_unset = -1;
+      (void)restores_done_at_first_completion.compare_exchange_strong(
+          expected_unset, restore_completed.load());
       int cur = inflight_completions.fetch_add(1) + 1;
       int prev_max = max_inflight_completions.load();
       while (cur > prev_max &&
@@ -504,6 +514,7 @@ int main() {
     mp_up.slot_dir = slot_dir;
     mp_up.expected_slot = upstream.expected_slot;
     mp_up.mock_slots = 2;
+    mp_up.restore_delay_ms = 60;
     mp_up.start();
 
     metaflux::kvd::KvDaemonEngine engine;
@@ -543,8 +554,9 @@ int main() {
     assert(st_b == 200 && resp_b.find("warm-sse") != std::string::npos);
     assert(mp_up.max_inflight_completions.load() == 2);
     assert(mp_up.slots_probe_calls.load() == 1);
+    assert(mp_up.restores_done_at_first_completion.load() == 2);
     assert(mp_up.seen_slot0.load() >= 1 && mp_up.seen_slot1.load() >= 1);
-    assert(conc_ms < 450); /* two 250ms streams overlapped in parallel! */
+    assert(conc_ms < 500); /* 60ms coalesced restore + two 250ms streams overlapped! */
 
     /* Second round: both prefixes are now resident in slot 0 and slot 1 ->
      * zero additional NVMe restores (slot_resident_skips == 2)! */

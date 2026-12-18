@@ -833,6 +833,56 @@ bool KvHttpServer::restore_slot_into_upstream(
   return ok;
 }
 
+/* Multi-slot concurrent cold-restore drain gate (active for -np 2..8): when a
+ * burst of cold restores arrives across 2..8 slots (~150-400 ms total), let all
+ * in-flight /slots/K?action=restore calls finish uncontended before forwarding
+ * /v1/chat/completions to llama-server so an early stream's GPU decode does not
+ * starve sibling restores behind the single-threaded upstream slot loop
+ * (bounded 600 ms cap prevents starvation; zero wait when active_restores_ == 0,
+ * single-slot mode, or -np > 8 where early overlap beats full-burst draining). */
+bool KvHttpServer::restore_slot_parallel_coalesced(const std::string& model,
+                                                   const std::string& prefix_key,
+                                                   uint64_t slot_id,
+                                                   const std::string& res_key) {
+  {
+    std::lock_guard<std::mutex> rg(restore_gate_mu_);
+    active_restores_++;
+  }
+  bool ok = false;
+  {
+    struct ActiveRestoreGuard {
+      KvHttpServer* srv;
+      ~ActiveRestoreGuard() {
+        std::lock_guard<std::mutex> rg(srv->restore_gate_mu_);
+        if (srv->active_restores_ > 0U && --srv->active_restores_ == 0U) {
+          srv->restore_gate_cv_.notify_all();
+        }
+      }
+    } guard{this};
+    ok = restore_slot_into_upstream(model, prefix_key, slot_id, nullptr,
+                                    nullptr, nullptr, true);
+    if (ok) {
+      set_slot_resident_key(slot_id, res_key);
+    }
+  }
+  if (ok) {
+    std::unique_lock<std::mutex> rg(restore_gate_mu_);
+    if (active_restores_ > 0U) {
+      const uint64_t my_epoch = restore_gate_epoch_;
+      const bool drained = restore_gate_cv_.wait_for(
+          rg, std::chrono::milliseconds(600), [this, my_epoch]() {
+            return active_restores_ == 0U || restore_gate_epoch_ != my_epoch ||
+                   !running_.load();
+          });
+      if (!drained && active_restores_ > 0U && restore_gate_epoch_ == my_epoch) {
+        restore_gate_epoch_++;
+        restore_gate_cv_.notify_all();
+      }
+    }
+  }
+  return ok;
+}
+
 bool KvHttpServer::save_slot_from_upstream(
     const std::string& model, const std::string& prefix_key, uint64_t slot_id,
     bool async_mode, double* out_upstream_ms, double* out_nvme_ms,
@@ -970,6 +1020,7 @@ int KvHttpServer::start() {
 
 void KvHttpServer::stop() {
   running_.store(false);
+  restore_gate_cv_.notify_all();
   if (listen_fd_ >= 0) {
     shutdown(listen_fd_, SHUT_RDWR);
     close(listen_fd_);
@@ -1160,6 +1211,7 @@ void KvHttpServer::release_slot(uint64_t slot_id) {
     std::lock_guard<std::mutex> lk(slots_mu_);
     if (slot_id < kMaxSlots) {
       slot_states_[slot_id].busy = false;
+      slot_states_[slot_id].last_use = ++slot_clock_;
     }
     if (active_slot_dispatches_ > 0U) {
       active_slot_dispatches_--;
@@ -1416,7 +1468,10 @@ void KvHttpServer::handle_client(int client_fd) {
         resident_hit = true;
         slot_resident_skips_.fetch_add(1U);
       } else if (engine_.has_prefix_state(model, prefix_key)) {
-        if (par_slots) {
+        if (par_slots && cur_slots <= 8U) {
+          restored_from_nvme =
+              restore_slot_parallel_coalesced(model, prefix_key, slot_id, res_key);
+        } else if (par_slots) {
           if (restore_slot_into_upstream(model, prefix_key, slot_id, nullptr,
                                          nullptr, nullptr, true)) {
             restored_from_nvme = true;
@@ -1651,7 +1706,10 @@ std::string KvHttpServer::handle_request(const std::string& method,
         resident_hit = true;
         slot_resident_skips_.fetch_add(1U);
       } else if (engine_.has_prefix_state(model, prefix_key)) {
-        if (par_slots) {
+        if (par_slots && cur_slots <= 8U) {
+          restored_from_nvme =
+              restore_slot_parallel_coalesced(model, prefix_key, slot_id, res_key);
+        } else if (par_slots) {
           if (restore_slot_into_upstream(model, prefix_key, slot_id, nullptr,
                                          nullptr, nullptr, true)) {
             restored_from_nvme = true;

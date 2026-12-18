@@ -93,6 +93,10 @@ class KvHttpServer {
                                   uint64_t slot_id, double* out_nvme_ms,
                                   double* out_upstream_ms, bool* out_used_memfd,
                                   bool parallel_mode = false);
+  bool restore_slot_parallel_coalesced(const std::string& model,
+                                       const std::string& prefix_key,
+                                       uint64_t slot_id,
+                                       const std::string& res_key);
   bool save_slot_from_upstream(const std::string& model,
                                const std::string& prefix_key, uint64_t slot_id,
                                bool async_mode, double* out_upstream_ms,
@@ -144,6 +148,11 @@ class KvHttpServer {
   std::mutex clients_mu_;
   std::condition_variable clients_cv_;
   uint32_t active_clients_ = 0U;
+
+  std::mutex restore_gate_mu_;
+  std::condition_variable restore_gate_cv_;
+  uint32_t active_restores_ = 0U;
+  uint64_t restore_gate_epoch_ = 0U;
 
   mutable std::mutex persist_mu_;
   std::condition_variable persist_cv_;
