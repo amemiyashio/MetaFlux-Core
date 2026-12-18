@@ -58,10 +58,10 @@ class KvHttpServer {
     void* map = nullptr;
     size_t cap = 0;
     std::string symlink_fname;
-    std::mutex mu;
+    bool in_use = false;
   };
   static constexpr size_t kNumMemfdBuckets = 4U;
-  static constexpr size_t kRestoreBanks = 2U;
+  static constexpr size_t kRestoreBanks = 4U;
   static constexpr size_t kMaxSlots = 16U;
 
   struct SlotState {
@@ -75,6 +75,9 @@ class KvHttpServer {
                        std::string slot_file_path, int memfd = -1);
 
   static size_t memfd_bucket_index(uint32_t payload_bytes);
+  static size_t active_restore_banks_for_bucket(size_t bucket_idx);
+  size_t acquire_restore_bank(size_t bucket_idx, bool parallel_mode);
+  void release_restore_bank(size_t bucket_idx, size_t bank);
   bool ensure_bucket_ready(size_t bucket_idx, size_t bank = 0U);
   void prewarm_restore_bucket_bank(size_t bucket_idx, size_t bank, uint32_t payload_bytes);
   void prewarm_restore_bucket(uint32_t payload_bytes);
@@ -123,8 +126,9 @@ class KvHttpServer {
   KvHttpServerConfig cfg_;
   int listen_fd_ = -1;
   int upstream_fd_ = -1;
+  std::mutex bank_pool_mu_;
+  std::condition_variable bank_pool_cv_;
   MemfdBucket memfd_buckets_[kNumMemfdBuckets][kRestoreBanks];
-  std::atomic<uint32_t> restore_bank_rr_{0};
   uint16_t bound_port_ = 0;
   std::atomic<bool> running_{false};
   std::atomic<bool> memfd_ipc_used_{false};

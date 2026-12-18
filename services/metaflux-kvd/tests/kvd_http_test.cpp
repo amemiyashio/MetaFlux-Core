@@ -77,8 +77,11 @@ struct MockUpstream {
   std::vector<uint8_t> expected_slot;
   int mock_slots = 1;
   int restore_delay_ms = 0;
+  int slot0_restore_delay_ms = 0;
   std::atomic<int> save_calls{0};
   std::atomic<int> restore_calls{0};
+  std::atomic<int> inflight_restores{0};
+  std::atomic<int> max_inflight_restores{0};
   std::atomic<int> restore_completed{0};
   std::atomic<int> restores_done_at_first_completion{-1};
   std::atomic<int> slots_probe_calls{0};
@@ -104,11 +107,14 @@ struct MockUpstream {
     std::string resp_body = "{}";
     if (req.find("GET /slots ") != std::string::npos) {
       slots_probe_calls++;
-      if (mock_slots >= 2) {
-        resp_body = "[{\"id\":0,\"is_processing\":false},{\"id\":1,\"is_processing\":false}]";
-      } else {
-        resp_body = "[{\"id\":0,\"is_processing\":false}]";
+      std::ostringstream sl;
+      sl << "[";
+      for (int i = 0; i < mock_slots; ++i) {
+        if (i > 0) sl << ",";
+        sl << "{\"id\":" << i << ",\"is_processing\":false}";
       }
+      sl << "]";
+      resp_body = sl.str();
     } else if (req.find("POST /slots/") != std::string::npos &&
                req.find("?action=save") != std::string::npos) {
       save_calls++;
@@ -128,6 +134,10 @@ struct MockUpstream {
     } else if (req.find("POST /slots/") != std::string::npos &&
                req.find("?action=restore") != std::string::npos) {
       restore_calls++;
+      int rcur = inflight_restores.fetch_add(1) + 1;
+      int rprev = max_inflight_restores.load();
+      while (rcur > rprev &&
+             !max_inflight_restores.compare_exchange_weak(rprev, rcur)) {}
       std::string fname = "mf_slot_0.bin";
       auto fpos = req.find("\"filename\":\"");
       if (fpos != std::string::npos) {
@@ -139,9 +149,15 @@ struct MockUpstream {
       std::vector<uint8_t> got((std::istreambuf_iterator<char>(in)),
                                std::istreambuf_iterator<char>());
       assert(got == expected_slot);
-      if (restore_delay_ms > 0) {
-        usleep(static_cast<useconds_t>(restore_delay_ms) * 1000U);
+      int dms = restore_delay_ms;
+      if (slot0_restore_delay_ms > 0 &&
+          req.find("POST /slots/0?action=restore") != std::string::npos) {
+        dms = slot0_restore_delay_ms;
       }
+      if (dms > 0) {
+        usleep(static_cast<useconds_t>(dms) * 1000U);
+      }
+      inflight_restores.fetch_sub(1);
       slot_restored_in_ram.store(true);
       restore_completed.fetch_add(1);
       resp_body = "{\"id_slot\":0,\"n_restored\":4096}";
@@ -580,6 +596,71 @@ int main() {
     srv_th.join();
     engine.shutdown();
     mp_up.shutdown();
+  }
+
+  /* Phase 4: 4-slot (-np 4) CV-pooled 4-bank memfd restore concurrency &
+   * zero head-of-line blocking under asymmetric slow slot-0 restore! */
+  {
+    MockUpstream mp4;
+    mp4.slot_dir = slot_dir;
+    mp4.expected_slot = upstream.expected_slot;
+    mp4.mock_slots = 4;
+    mp4.restore_delay_ms = 80;
+    mp4.slot0_restore_delay_ms = 180;
+    mp4.start();
+
+    metaflux::kvd::KvDaemonEngine engine;
+    assert(engine.initialize(dopts) == MF_KV_OK);
+
+    metaflux::kvd::KvHttpServerConfig hcfg;
+    hcfg.listen_port = 0;
+    hcfg.upstream_port = mp4.port;
+    hcfg.slot_cache_dir = slot_dir;
+    hcfg.default_model = "Qwen2.5-7B";
+    metaflux::kvd::KvHttpServer srv(engine, hcfg);
+    int port = srv.start();
+    assert(port > 0);
+    std::thread srv_th([&]() { srv.serve_forever(); });
+
+    const std::string reqs[4] = {
+        "{\"kv_prefix_key\":\"sys-4k\",\"stream\":true,\"prompt\":\"SLOW_PROBE_250MS\"}",
+        "{\"kv_prefix_key\":\"sse-cold-key\",\"stream\":true,\"prompt\":\"SLOW_PROBE_250MS\"}",
+        "{\"kv_prefix_key\":\"sys-4k\",\"stream\":true,\"prompt\":\"SLOW_PROBE_250MS\"}",
+        "{\"kv_prefix_key\":\"sse-cold-key\",\"stream\":true,\"prompt\":\"SLOW_PROBE_250MS\"}",
+    };
+    int sts[4] = {0, 0, 0, 0};
+    std::string resps[4];
+    auto t0 = std::chrono::steady_clock::now();
+    std::thread ths[4];
+    for (int i = 0; i < 4; ++i) {
+      ths[i] = std::thread([&, i]() {
+        resps[i] = http_request(static_cast<uint16_t>(port), "POST",
+                                "/completion", reqs[i], sts[i]);
+      });
+    }
+    for (int i = 0; i < 4; ++i) ths[i].join();
+    auto conc_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                       std::chrono::steady_clock::now() - t0)
+                       .count();
+    for (int i = 0; i < 4; ++i) {
+      assert(sts[i] == 200 && resps[i].find("warm-sse") != std::string::npos);
+    }
+    assert(mp4.max_inflight_restores.load() == 4);
+    assert(mp4.restores_done_at_first_completion.load() == 4);
+    assert(mp4.max_inflight_completions.load() == 4);
+    assert(conc_ms < 750);
+
+    int sst = 0;
+    std::string st_json = http_request(static_cast<uint16_t>(port), "GET",
+                                       "/v1/nvme/status", "", sst);
+    assert(sst == 200);
+    assert(st_json.find("\"num_slots\":4") != std::string::npos);
+    assert(st_json.find("\"max_concurrent_slots\":4") != std::string::npos);
+
+    srv.stop();
+    srv_th.join();
+    engine.shutdown();
+    mp4.shutdown();
   }
 
   upstream.shutdown();

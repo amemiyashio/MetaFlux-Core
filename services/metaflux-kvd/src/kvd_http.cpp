@@ -684,9 +684,62 @@ bool KvHttpServer::ensure_bucket_ready(size_t bucket_idx, size_t bank) {
   return true;
 }
 
+size_t KvHttpServer::active_restore_banks_for_bucket(size_t bucket_idx) {
+  if (bucket_idx == 0U) return kRestoreBanks;
+  return (kRestoreBanks >= 2U) ? 2U : kRestoreBanks;
+}
+
+size_t KvHttpServer::acquire_restore_bank(size_t bucket_idx, bool parallel_mode) {
+  std::unique_lock<std::mutex> lk(bank_pool_mu_);
+  if (!parallel_mode || kRestoreBanks <= 1U) {
+    bank_pool_cv_.wait(lk, [&]() { return !memfd_buckets_[bucket_idx][0U].in_use; });
+    memfd_buckets_[bucket_idx][0U].in_use = true;
+    return 0U;
+  }
+  const size_t avail = active_restore_banks_for_bucket(bucket_idx);
+  size_t chosen = avail;
+  bank_pool_cv_.wait(lk, [&]() {
+    /* Prefer an already-mapped/prewarmed free bank to avoid cold page faults. */
+    for (size_t b = 0U; b < avail; ++b) {
+      if (!memfd_buckets_[bucket_idx][b].in_use &&
+          memfd_buckets_[bucket_idx][b].map != nullptr) {
+        chosen = b;
+        return true;
+      }
+    }
+    for (size_t b = 0U; b < avail; ++b) {
+      if (!memfd_buckets_[bucket_idx][b].in_use) {
+        chosen = b;
+        return true;
+      }
+    }
+    return false;
+  });
+  memfd_buckets_[bucket_idx][chosen].in_use = true;
+  return chosen;
+}
+
+void KvHttpServer::release_restore_bank(size_t bucket_idx, size_t bank) {
+  {
+    std::lock_guard<std::mutex> lk(bank_pool_mu_);
+    memfd_buckets_[bucket_idx][bank].in_use = false;
+  }
+  bank_pool_cv_.notify_one();
+}
+
 void KvHttpServer::prewarm_restore_bucket_bank(size_t idx, size_t bank,
                                                uint32_t payload_bytes) {
-  std::lock_guard<std::mutex> blk(memfd_buckets_[idx][bank].mu);
+  {
+    std::unique_lock<std::mutex> lk(bank_pool_mu_);
+    bank_pool_cv_.wait(lk, [&]() { return !memfd_buckets_[idx][bank].in_use; });
+    memfd_buckets_[idx][bank].in_use = true;
+  }
+  struct BankGuard {
+    KvHttpServer* srv;
+    size_t bidx;
+    size_t b;
+    ~BankGuard() { srv->release_restore_bank(bidx, b); }
+  } guard{this, idx, bank};
   if (!ensure_bucket_ready(idx, bank)) return;
   MemfdBucket& b = memfd_buckets_[idx][bank];
   size_t aligned = (static_cast<size_t>(payload_bytes) + 4095U) & ~size_t(4095U);
@@ -712,21 +765,39 @@ void KvHttpServer::prewarm_restore_bucket_bank(size_t idx, size_t bank,
 }
 
 void KvHttpServer::prewarm_restore_bucket(uint32_t payload_bytes) {
-  constexpr uint64_t kMaxPrewarmBytes = 3584ULL * 1024ULL * 1024ULL; /* 3.5 GiB */
-  constexpr uint32_t kMaxDualBankPrewarmBytes = 512U * 1024U * 1024U; /* 512 MiB */
+  constexpr uint64_t kMaxPrewarmBytes = 3584ULL * 1024ULL * 1024ULL;    /* 3.5 GiB */
+  constexpr uint32_t kMaxDualBankPrewarmBytes = 512U * 1024U * 1024U;   /* 512 MiB */
+  constexpr uint32_t kMaxQuadBankPrewarmBytes = 300U * 1024U * 1024U;   /* 300 MiB */
   if (payload_bytes == 0U || static_cast<uint64_t>(payload_bytes) > kMaxPrewarmBytes) return;
   size_t idx = memfd_bucket_index(payload_bytes);
-  prewarm_restore_bucket_bank(idx, 0U, payload_bytes);
-  if (payload_bytes <= kMaxDualBankPrewarmBytes) {
-    prewarm_restore_bucket_bank(idx, 1U, payload_bytes);
+  size_t num_banks = 1U;
+  if (payload_bytes <= kMaxQuadBankPrewarmBytes) {
+    num_banks = active_restore_banks_for_bucket(idx);
+  } else if (payload_bytes <= kMaxDualBankPrewarmBytes) {
+    num_banks = (kRestoreBanks >= 2U) ? 2U : kRestoreBanks;
+  }
+  if (num_banks <= 1U) {
+    prewarm_restore_bucket_bank(idx, 0U, payload_bytes);
+    return;
+  }
+  std::vector<std::thread> workers;
+  workers.reserve(num_banks);
+  for (size_t bank = 0U; bank < num_banks; ++bank) {
+    workers.emplace_back([this, idx, bank, payload_bytes]() {
+      prewarm_restore_bucket_bank(idx, bank, payload_bytes);
+    });
+  }
+  for (auto& w : workers) {
+    if (w.joinable()) w.join();
   }
 }
 
 void KvHttpServer::release_memfd_buckets() {
+  std::lock_guard<std::mutex> lk(bank_pool_mu_);
   for (size_t i = 0U; i < kNumMemfdBuckets; ++i) {
     for (size_t bank = 0U; bank < kRestoreBanks; ++bank) {
       MemfdBucket& b = memfd_buckets_[i][bank];
-      std::lock_guard<std::mutex> blk(b.mu);
+      b.in_use = false;
       if (!b.symlink_fname.empty() && !cfg_.slot_cache_dir.empty()) {
         std::error_code ec;
         fs::remove(cfg_.slot_cache_dir + "/" + b.symlink_fname, ec);
@@ -757,29 +828,17 @@ bool KvHttpServer::restore_slot_into_upstream(
   uint32_t expected_bytes = engine_.prefix_payload_bytes(model, prefix_key);
   size_t bidx = memfd_bucket_index(expected_bytes);
 
-  /* Acquire a pre-warmed ping-pong restore bank: single-slot uses bank 0 only;
-   * multi-slot acquires whichever bank is free via try_lock so NVMe reads
-   * overlap with upstream llama-server slot restores with zero cold page faults. */
-  size_t bank = 0U;
-  std::unique_lock<std::mutex> bank_lk;
-  if (parallel_mode && kRestoreBanks > 1U) {
-    bool locked = false;
-    for (size_t b = 0U; b < kRestoreBanks; ++b) {
-      std::unique_lock<std::mutex> try_lk(memfd_buckets_[bidx][b].mu, std::try_to_lock);
-      if (try_lk.owns_lock()) {
-        bank = b;
-        bank_lk = std::move(try_lk);
-        locked = true;
-        break;
-      }
-    }
-    if (!locked) {
-      bank = restore_bank_rr_.fetch_add(1U, std::memory_order_relaxed) % kRestoreBanks;
-      bank_lk = std::unique_lock<std::mutex>(memfd_buckets_[bidx][bank].mu);
-    }
-  } else {
-    bank_lk = std::unique_lock<std::mutex>(memfd_buckets_[bidx][0].mu);
-  }
+  /* Acquire any free pre-warmed restore bank from the CV pool: single-slot uses
+   * bank 0 only; multi-slot wakes immediately on whichever bank releases first
+   * (up to 4 banks for <= 300 MiB slots) so NVMe reads overlap continuously with
+   * upstream llama-server slot restores with zero head-of-line blocking. */
+  const size_t bank = acquire_restore_bank(bidx, parallel_mode);
+  struct RestoreBankGuard {
+    KvHttpServer* srv;
+    size_t idx;
+    size_t b;
+    ~RestoreBankGuard() { srv->release_restore_bank(idx, b); }
+  } bank_guard{this, bidx, bank};
 
   auto t0 = std::chrono::steady_clock::now();
   bool use_memfd = ensure_bucket_ready(bidx, bank);
@@ -835,11 +894,12 @@ bool KvHttpServer::restore_slot_into_upstream(
 
 /* Multi-slot concurrent cold-restore drain gate (active for -np 2..8): when a
  * burst of cold restores arrives across 2..8 slots (~150-400 ms total), let all
- * in-flight /slots/K?action=restore calls finish uncontended before forwarding
- * /v1/chat/completions to llama-server so an early stream's GPU decode does not
- * starve sibling restores behind the single-threaded upstream slot loop
- * (bounded 600 ms cap prevents starvation; zero wait when active_restores_ == 0,
- * single-slot mode, or -np > 8 where early overlap beats full-burst draining). */
+ * in-flight /slots/K?action=restore calls finish uncontended across the 4-bank
+ * CV memfd pool before forwarding /v1/chat/completions to llama-server so an
+ * early stream's GPU decode does not starve sibling restores behind the
+ * single-threaded upstream slot loop (bounded 600 ms cap prevents starvation;
+ * zero wait when active_restores_ == 0, single-slot mode, or -np > 8 where
+ * early GPU suffix-prefill overlap beats full-burst draining). */
 bool KvHttpServer::restore_slot_parallel_coalesced(const std::string& model,
                                                    const std::string& prefix_key,
                                                    uint64_t slot_id,
@@ -1469,8 +1529,8 @@ void KvHttpServer::handle_client(int client_fd) {
         slot_resident_skips_.fetch_add(1U);
       } else if (engine_.has_prefix_state(model, prefix_key)) {
         if (par_slots && cur_slots <= 8U) {
-          restored_from_nvme =
-              restore_slot_parallel_coalesced(model, prefix_key, slot_id, res_key);
+          restored_from_nvme = restore_slot_parallel_coalesced(
+              model, prefix_key, slot_id, res_key);
         } else if (par_slots) {
           if (restore_slot_into_upstream(model, prefix_key, slot_id, nullptr,
                                          nullptr, nullptr, true)) {
@@ -1707,8 +1767,8 @@ std::string KvHttpServer::handle_request(const std::string& method,
         slot_resident_skips_.fetch_add(1U);
       } else if (engine_.has_prefix_state(model, prefix_key)) {
         if (par_slots && cur_slots <= 8U) {
-          restored_from_nvme =
-              restore_slot_parallel_coalesced(model, prefix_key, slot_id, res_key);
+          restored_from_nvme = restore_slot_parallel_coalesced(
+              model, prefix_key, slot_id, res_key);
         } else if (par_slots) {
           if (restore_slot_into_upstream(model, prefix_key, slot_id, nullptr,
                                          nullptr, nullptr, true)) {
