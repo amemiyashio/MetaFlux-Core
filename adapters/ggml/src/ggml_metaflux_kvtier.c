@@ -15,6 +15,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 #if defined(__linux__)
 #include <sys/mman.h>
 #endif
@@ -4052,7 +4053,7 @@ static void metaflux_kvtier_shutdown(void) {
                 "hot_slots=%u page=%uKiB hot_hits=%llu cold_faults=%llu "
                 "clean_evicts=%llu writebacks=%llu dma_read=%.1fMiB dma_written=%.1fMiB "
                 "spec_overlap=%llu(hit=%.1f%%) tenants=%u(hits=%llu,evicts=%llu) "
-                "l2_hits=%llu\n"
+                "l2_hits=%llu(l2=%.0fMiB)\n"
                 "MetaFlux NVMe Paged KV profile (us/layer avg): flush=%.0f spec_reap=%.0f "
                 "pack=%.0f route=%.0f delta_io=%.0f dispatch+spec_launch=%.0f\n",
                 (unsigned long long)g_paged_exec_dispatches,
@@ -4071,6 +4072,7 @@ static void metaflux_kvtier_shutdown(void) {
                 (unsigned long long)g_paged_tenant_hits,
                 (unsigned long long)g_paged_tenant_evicts,
                 (unsigned long long)pst.l2_hits,
+                (double)pst.l2_cache_bytes / (1024.0 * 1024.0),
                 (double)g_paged_us_flush / (double)g_paged_exec_dispatches,
                 (double)g_paged_us_spec_reap / (double)g_paged_exec_dispatches,
                 (double)g_paged_us_pack / (double)g_paged_exec_dispatches,
