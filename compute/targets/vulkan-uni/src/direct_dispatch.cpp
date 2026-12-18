@@ -5057,17 +5057,15 @@ bool dispatch_matmul_residual_norm(const mf_compute_matmul_residual_norm_request
     split_k = 1U;
   }
 
-  // Direct residual epilogue path: fuse "+ residual_in" directly into W4A16 CoopMat epilogue
-  // -> write residual_out directly (eliminating 2x M*N*4B intermediate partial traffic), then run
-  // standalone RMSNorm(+gamma+F16) over residual_out.
+  // Direct residual epilogue path: whenever W4A16 CoopMat runs with split_k == 1
+  // (including M in [33, 128] multi-slot suffix prefills as well as M > 128 prefill
+  // and O_proj M <= 32), fuse "+ residual_in" directly into the GEMM epilogue
+  // -> write residual_out directly (eliminating 2x M*N*4B intermediate partial traffic),
+  // then run standalone RMSNorm(+gamma+F16) over residual_out.
   if (m > 128U && (!use_coop || split_k != 1U)) {
     return false;
   }
-  const bool prefill_res_epilogue =
-      (m > 128U) || (use_coop && split_k == 1U && k <= 4096U && m <= 32U && (n / tile_n) >= 24U);
-  if (prefill_res_epilogue && (!use_coop || split_k != 1U)) {
-    return false;
-  }
+  const bool prefill_res_epilogue = (use_coop && split_k == 1U);
 
   const std::size_t act_bytes = static_cast<std::size_t>(m) * k * sizeof(std::uint16_t);
   const std::size_t out_f16_bytes = static_cast<std::size_t>(m) * n * sizeof(std::uint16_t);

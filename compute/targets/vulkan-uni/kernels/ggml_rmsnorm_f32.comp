@@ -10,7 +10,8 @@
 #extension GL_EXT_control_flow_attributes : require
 
 // Unified single-pass register-cached Compensated Double-FP32 RMSNorm / Residual+RMSNorm
-// with hoisted s_clause SGPR-base loads, zero cache[] muxes, and single-barrier wave reduction.
+// with tree-parallel vec4 two_sum, 3-depth 8-wave tree reduction, pairwise hoisted
+// s_clause gamma/residual bursts (zero serialized vmcnt(0) waits), and single-barrier sync.
 // flags bit 0: has_residual (res_out = x + res_in, norm operates on res_out)
 // flags bit 1: out_f16 (y points to uint16_t FP16 buffer instead of float32)
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
@@ -65,11 +66,14 @@ void acc_sq(inout float s_hi, inout float s_lo, float x) {
   s_lo += s.y + p_lo;
 }
 
-void acc_sq4(inout float s_hi, inout float s_lo, vec4 v) {
-  acc_sq(s_hi, s_lo, v.x);
-  acc_sq(s_hi, s_lo, v.y);
-  acc_sq(s_hi, s_lo, v.z);
-  acc_sq(s_hi, s_lo, v.w);
+vec2 sq_vec4_dd(vec4 v) {
+  precise vec4 p_hi = v * v;
+  precise vec4 p_lo = fma(v, v, -p_hi);
+  vec2 s01 = two_sum(p_hi.x, p_hi.y);
+  vec2 s23 = two_sum(p_hi.z, p_hi.w);
+  vec2 tot = two_sum(s01.x, s23.x);
+  precise float lo = (s01.y + s23.y) + tot.y + ((p_lo.x + p_lo.y) + (p_lo.z + p_lo.w));
+  return vec2(tot.x, lo);
 }
 
 vec2 subgroup_dd_add(vec2 v) {
@@ -131,27 +135,26 @@ void main() {
   const bool v2_ok = (tid + 512u < hidden4);
   const bool v3_ok = (tid + 768u < hidden4);
 
-  float s_hi = 0.0;
-  float s_lo = 0.0;
+  vec2 acc_dd = vec2(0.0);
   vec4 c0 = vec4(0.0), c1 = vec4(0.0), c2 = vec4(0.0), c3 = vec4(0.0);
 
   if (cached_ok) {
-    // Hoist all 4 vec4 loads with SGPR row bases + loop-invariant 32-bit offsets (0 array muxes!).
+    // Pairwise hoisted vec4 loads with tree-parallel double-double sum of squares.
     if (has_res) {
-      vec4 x0 = v0_ok ? Vec4Buf(row_x_addr + uint64_t(off16)).data[0] : vec4(0.0);
-      vec4 r0 = v0_ok ? Vec4Buf(row_rin_addr + uint64_t(off16)).data[0] : vec4(0.0);
-      vec4 x1 = v1_ok ? Vec4Buf(row_x_addr + 4096ul + uint64_t(off16)).data[0] : vec4(0.0);
-      vec4 r1 = v1_ok ? Vec4Buf(row_rin_addr + 4096ul + uint64_t(off16)).data[0] : vec4(0.0);
-      vec4 x2 = v2_ok ? Vec4Buf(row_x_addr + 8192ul + uint64_t(off16)).data[0] : vec4(0.0);
-      vec4 r2 = v2_ok ? Vec4Buf(row_rin_addr + 8192ul + uint64_t(off16)).data[0] : vec4(0.0);
-      vec4 x3 = v3_ok ? Vec4Buf(row_x_addr + 12288ul + uint64_t(off16)).data[0] : vec4(0.0);
-      vec4 r3 = v3_ok ? Vec4Buf(row_rin_addr + 12288ul + uint64_t(off16)).data[0] : vec4(0.0);
+      const vec4 x0 = v0_ok ? Vec4Buf(row_x_addr + uint64_t(off16)).data[0] : vec4(0.0);
+      const vec4 r0 = v0_ok ? Vec4Buf(row_rin_addr + uint64_t(off16)).data[0] : vec4(0.0);
+      const vec4 x1 = v1_ok ? Vec4Buf(row_x_addr + 4096ul + uint64_t(off16)).data[0] : vec4(0.0);
+      const vec4 r1 = v1_ok ? Vec4Buf(row_rin_addr + 4096ul + uint64_t(off16)).data[0] : vec4(0.0);
       c0 = x0 + r0;
       c1 = x1 + r1;
-      c2 = x2 + r2;
-      c3 = x3 + r3;
       if (v0_ok) Vec4Buf(row_rout_addr + uint64_t(off16)).data[0] = c0;
       if (v1_ok) Vec4Buf(row_rout_addr + 4096ul + uint64_t(off16)).data[0] = c1;
+      const vec4 x2 = v2_ok ? Vec4Buf(row_x_addr + 8192ul + uint64_t(off16)).data[0] : vec4(0.0);
+      const vec4 r2 = v2_ok ? Vec4Buf(row_rin_addr + 8192ul + uint64_t(off16)).data[0] : vec4(0.0);
+      const vec4 x3 = v3_ok ? Vec4Buf(row_x_addr + 12288ul + uint64_t(off16)).data[0] : vec4(0.0);
+      const vec4 r3 = v3_ok ? Vec4Buf(row_rin_addr + 12288ul + uint64_t(off16)).data[0] : vec4(0.0);
+      c2 = x2 + r2;
+      c3 = x3 + r3;
       if (v2_ok) Vec4Buf(row_rout_addr + 8192ul + uint64_t(off16)).data[0] = c2;
       if (v3_ok) Vec4Buf(row_rout_addr + 12288ul + uint64_t(off16)).data[0] = c3;
     } else {
@@ -160,10 +163,9 @@ void main() {
       c2 = v2_ok ? Vec4Buf(row_x_addr + 8192ul + uint64_t(off16)).data[0] : vec4(0.0);
       c3 = v3_ok ? Vec4Buf(row_x_addr + 12288ul + uint64_t(off16)).data[0] : vec4(0.0);
     }
-    acc_sq4(s_hi, s_lo, c0);
-    acc_sq4(s_hi, s_lo, c1);
-    acc_sq4(s_hi, s_lo, c2);
-    acc_sq4(s_hi, s_lo, c3);
+    const vec2 a01 = dd_add(sq_vec4_dd(c0), sq_vec4_dd(c1));
+    const vec2 a23 = dd_add(sq_vec4_dd(c2), sq_vec4_dd(c3));
+    acc_dd = dd_add(a01, a23);
   } else if (vec4_ok) {
     Vec4Buf vx = Vec4Buf(row_x_addr);
     if (has_res) {
@@ -172,15 +174,15 @@ void main() {
       for (uint i = tid; i < hidden4; i += 256u) {
         const vec4 v = vx.data[i] + vr.data[i];
         vh.data[i] = v;
-        acc_sq4(s_hi, s_lo, v);
+        acc_dd = dd_add(acc_dd, sq_vec4_dd(v));
       }
     } else {
       for (uint i = tid; i < hidden4; i += 256u) {
-        const vec4 v = vx.data[i];
-        acc_sq4(s_hi, s_lo, v);
+        acc_dd = dd_add(acc_dd, sq_vec4_dd(vx.data[i]));
       }
     }
   } else {
+    float s_hi = 0.0, s_lo = 0.0;
     F32Buf fx = F32Buf(row_x_addr);
     if (has_res) {
       F32Buf fr = F32Buf(row_rin_addr);
@@ -192,24 +194,25 @@ void main() {
       }
     } else {
       for (uint i = tid; i < pc.hidden; i += 256u) {
-        const float v = fx.data[i];
-        acc_sq(s_hi, s_lo, v);
+        acc_sq(s_hi, s_lo, fx.data[i]);
       }
     }
+    acc_dd = two_sum(s_hi, s_lo);
   }
 
-  // Single-barrier compensated reduction: every wave computes inv_rms locally (eliminating 2nd barrier!).
-  const vec2 sg_sum = subgroup_dd_add(two_sum(s_hi, s_lo));
+  // Single-barrier compensated reduction with 3-depth binary tree across 8 waves.
+  const vec2 sg_sum = subgroup_dd_add(acc_dd);
   if (subgroupElect()) {
     s_wave_hi[gl_SubgroupID] = sg_sum.x;
     s_wave_lo[gl_SubgroupID] = sg_sum.y;
   }
   barrier();
 
-  vec2 total = vec2(s_wave_hi[0], s_wave_lo[0]);
-  [[unroll]] for (uint w = 1u; w < 8u; ++w) {
-    total = dd_add(total, vec2(s_wave_hi[w], s_wave_lo[w]));
-  }
+  const vec2 w01 = dd_add(vec2(s_wave_hi[0], s_wave_lo[0]), vec2(s_wave_hi[1], s_wave_lo[1]));
+  const vec2 w23 = dd_add(vec2(s_wave_hi[2], s_wave_lo[2]), vec2(s_wave_hi[3], s_wave_lo[3]));
+  const vec2 w45 = dd_add(vec2(s_wave_hi[4], s_wave_lo[4]), vec2(s_wave_hi[5], s_wave_lo[5]));
+  const vec2 w67 = dd_add(vec2(s_wave_hi[6], s_wave_lo[6]), vec2(s_wave_hi[7], s_wave_lo[7]));
+  const vec2 total = dd_add(dd_add(w01, w23), dd_add(w45, w67));
   const float scale = compensated_inv_rms(total, pc.hidden, pc.eps);
 
   if (cached_ok) {
@@ -218,10 +221,15 @@ void main() {
     vec4 y2 = c2 * scale;
     vec4 y3 = c3 * scale;
     if (has_gamma) {
-      if (v0_ok) y0 *= Vec4Buf(pc.gamma_addr + uint64_t(off16)).data[0];
-      if (v1_ok) y1 *= Vec4Buf(pc.gamma_addr + 4096ul + uint64_t(off16)).data[0];
-      if (v2_ok) y2 *= Vec4Buf(pc.gamma_addr + 8192ul + uint64_t(off16)).data[0];
-      if (v3_ok) y3 *= Vec4Buf(pc.gamma_addr + 12288ul + uint64_t(off16)).data[0];
+      // Pairwise hoisted gamma bursts: eliminates 4 serialized vmcnt(0) stalls.
+      const vec4 g0 = v0_ok ? Vec4Buf(pc.gamma_addr + uint64_t(off16)).data[0] : vec4(0.0);
+      const vec4 g1 = v1_ok ? Vec4Buf(pc.gamma_addr + 4096ul + uint64_t(off16)).data[0] : vec4(0.0);
+      y0 *= g0;
+      y1 *= g1;
+      const vec4 g2 = v2_ok ? Vec4Buf(pc.gamma_addr + 8192ul + uint64_t(off16)).data[0] : vec4(0.0);
+      const vec4 g3 = v3_ok ? Vec4Buf(pc.gamma_addr + 12288ul + uint64_t(off16)).data[0] : vec4(0.0);
+      y2 *= g2;
+      y3 *= g3;
     }
     if (out_f16) {
       if (v0_ok) F16Vec4Out(row_y_addr + uint64_t(off8)).data[0] = f16vec4(y0);
