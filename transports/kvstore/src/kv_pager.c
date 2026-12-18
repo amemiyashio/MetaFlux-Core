@@ -285,7 +285,7 @@ static void maybe_preallocate_cold_locked(mf_kv_pager_t* p, uint32_t cold_slot) 
   if (need_bytes <= p->cold_preallocated_bytes || p->cold_io == NULL) {
     return;
   }
-  const uint64_t chunk = 64ULL * 1024ULL * 1024ULL;
+  const uint64_t chunk = 256ULL * 1024ULL * 1024ULL;
   uint64_t target = align_up_u64(need_bytes, chunk);
   const uint64_t cap_bytes = (uint64_t)p->cold_slot_count * (uint64_t)p->page_bytes;
   if (target > cap_bytes) target = cap_bytes;
@@ -1663,6 +1663,80 @@ uint32_t mf_kv_pager_filter_l2_misses(const mf_kv_pager_t* pager,
       continue; /* already warm in host-DRAM L2; avoid speculative DDR5 copy */
     }
     out_pages[out_n++] = in_pages[i];
+  }
+  pthread_mutex_unlock(&mut->mu);
+  return out_n;
+}
+
+uint32_t mf_kv_pager_select_spec_runners(const mf_kv_pager_t* pager,
+                                         const mf_vkv_page_id_t* in_pages,
+                                         uint32_t count,
+                                         uint32_t max_out,
+                                         uint32_t cold_budget,
+                                         mf_vkv_page_id_t* out_pages) {
+  if (pager == NULL || in_pages == NULL || out_pages == NULL ||
+      count == 0U || max_out == 0U) {
+    return 0U;
+  }
+  mf_kv_pager_t* mut = (mf_kv_pager_t*)pager;
+  pthread_mutex_lock(&mut->mu);
+  if (mut->l2_base == NULL) {
+    const uint32_t lim = (cold_budget < max_out) ? cold_budget : max_out;
+    const uint32_t n = (count < lim) ? count : lim;
+    memcpy(out_pages, in_pages, (size_t)n * sizeof(mf_vkv_page_id_t));
+    pthread_mutex_unlock(&mut->mu);
+    return n;
+  }
+  uint32_t out_n = 0U;
+  uint32_t cold_used = 0U;
+  uint32_t h_idx[MF_VKV_MAX_PREFETCH_BATCH];
+  const uint32_t p_cap = mut->max_virtual_pages;
+  const uint32_t p_mask = mut->pages_mask;
+  const uint32_t use_pf = (count <= MF_VKV_MAX_PREFETCH_BATCH) ? 1U : 0U;
+  if (use_pf) {
+    for (uint32_t i = 0U; i < count; ++i) {
+      uint32_t h = page_id_hash(in_pages[i]);
+      h_idx[i] = p_mask ? (h & p_mask) : (h % p_cap);
+    }
+#if defined(__GNUC__) || defined(__clang__)
+    for (uint32_t i = 0U; i < count && i < 4U; ++i) {
+      __builtin_prefetch(&mut->pages[h_idx[i]], 0, 1);
+    }
+#endif
+  }
+  for (uint32_t i = 0U; i < count && out_n < max_out; ++i) {
+    int eidx = -1;
+    if (use_pf) {
+#if defined(__GNUC__) || defined(__clang__)
+      if (i + 4U < count) {
+        __builtin_prefetch(&mut->pages[h_idx[i + 4U]], 0, 1);
+      }
+#endif
+      uint32_t idx = h_idx[i];
+      for (uint32_t step = 0U; step < p_cap; ++step) {
+        uint8_t st = mut->pages[idx].state;
+        if (st == MF_VKV_EMPTY) break;
+        if (st != MF_VKV_TOMBSTONE && page_id_equal(mut->pages[idx].id, in_pages[i])) {
+          eidx = (int)idx;
+          break;
+        }
+        idx = p_mask ? ((idx + 1U) & p_mask) : ((idx + 1U == p_cap) ? 0U : (idx + 1U));
+      }
+    } else {
+      eidx = find_page_locked(mut, in_pages[i]);
+    }
+    if (eidx < 0) continue;
+    const mf_vkv_page_entry_t* e = &mut->pages[eidx];
+    const int is_warm =
+        (e->state == MF_VKV_RESIDENT || e->state == MF_VKV_PREFETCHING ||
+         (e->has_cold_copy && e->cold_slot < mut->cold_slot_count &&
+          mut->l2_of_cold[e->cold_slot] != UINT32_MAX));
+    if (is_warm) {
+      out_pages[out_n++] = in_pages[i];
+    } else if (cold_used < cold_budget) {
+      out_pages[out_n++] = in_pages[i];
+      cold_used++;
+    }
   }
   pthread_mutex_unlock(&mut->mu);
   return out_n;

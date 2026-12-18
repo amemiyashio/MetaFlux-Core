@@ -462,6 +462,43 @@ static void test_dram_l2_cache_hits_and_invalidation(void) {
     assert(st3.dirty_writebacks == st2.dirty_writebacks);
   }
 
+  /* Verify mf_kv_pager_select_spec_runners promotes all L2-warm/resident candidates
+   * while strictly bounding cold NVMe-only promotions to cold_budget. */
+  {
+    /* Pages 0..3 are resident/L2-warm from the prefetch above; pages 40..47 are cold-only
+     * (evicted when pages 0..63 overflowed the 32-slot L2). Force pages 40..47 cold-only
+     * by checking via filter_l2_misses first, then test mixed candidate ordering. */
+    mf_vkv_page_id_t probe[24];
+    for (uint32_t i = 0U; i < 24U; ++i) probe[i] = (mf_vkv_page_id_t){seq, 0U, 32U + i};
+    mf_vkv_page_id_t cold_only[24];
+    const uint32_t n_cold = mf_kv_pager_filter_l2_misses(pager, probe, 24U, cold_only);
+    assert(n_cold >= 4U);
+
+    mf_vkv_page_id_t mixed[8];
+    mixed[0] = cold_only[0];                      /* cold #1 -> keep (budget 2) */
+    mixed[1] = (mf_vkv_page_id_t){seq, 0U, 0U};   /* warm/res -> keep (0 budget) */
+    mixed[2] = cold_only[1];                      /* cold #2 -> keep (budget 2) */
+    mixed[3] = cold_only[2];                      /* cold #3 -> skip (budget full) */
+    mixed[4] = (mf_vkv_page_id_t){seq, 0U, 1U};   /* warm/res -> keep (0 budget) */
+    mixed[5] = cold_only[3];                      /* cold #4 -> skip (budget full) */
+    mixed[6] = (mf_vkv_page_id_t){seq, 0U, 2U};   /* warm/res -> keep (0 budget) */
+    mixed[7] = (mf_vkv_page_id_t){seq, 0U, 3U};   /* warm/res -> keep (0 budget) */
+
+    mf_vkv_page_id_t out[8];
+    const uint32_t got = mf_kv_pager_select_spec_runners(pager, mixed, 8U, 8U, 2U, out);
+    assert(got == 6U);
+    assert(out[0].chunk_idx == cold_only[0].chunk_idx);
+    assert(out[1].chunk_idx == 0U);
+    assert(out[2].chunk_idx == cold_only[1].chunk_idx);
+    assert(out[3].chunk_idx == 1U);
+    assert(out[4].chunk_idx == 2U);
+    assert(out[5].chunk_idx == 3U);
+
+    /* max_out cap is also enforced cleanly. */
+    const uint32_t got_cap = mf_kv_pager_select_spec_runners(pager, mixed, 8U, 3U, 2U, out);
+    assert(got_cap == 3U);
+  }
+
   assert(mf_kv_pager_free_sequence(pager, seq) == 64U);
   mf_kv_pager_close(pager);
   cleanup_dir(dir);

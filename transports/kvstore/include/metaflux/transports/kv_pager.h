@@ -25,7 +25,7 @@
 extern "C" {
 #endif
 
-#define MF_VKV_MAX_PREFETCH_BATCH 64U
+#define MF_VKV_MAX_PREFETCH_BATCH 96U
 
 typedef struct mf_kv_pager mf_kv_pager_t;
 
@@ -229,6 +229,17 @@ uint32_t mf_kv_pager_filter_l2_misses(const mf_kv_pager_t* pager,
                                       const mf_vkv_page_id_t* in_pages,
                                       uint32_t count,
                                       mf_vkv_page_id_t* out_pages);
+
+/* Select score-ranked speculative runner-up pages under a strict NVMe cold-DMA
+ * budget: promotes already-resident and host-DRAM L2-warm pages unconditionally
+ * (zero extra NVMe I/O; L2->Slab copy hides behind GPU compute), while capping
+ * cold NVMe-miss promotions to cold_budget. Returns count written (<= max_out). */
+uint32_t mf_kv_pager_select_spec_runners(const mf_kv_pager_t* pager,
+                                         const mf_vkv_page_id_t* in_pages,
+                                         uint32_t count,
+                                         uint32_t max_out,
+                                         uint32_t cold_budget,
+                                         mf_vkv_page_id_t* out_pages);
 
 void mf_kv_pager_get_stats(const mf_kv_pager_t* pager,
                            mf_kv_pager_stats_t* out_stats);
