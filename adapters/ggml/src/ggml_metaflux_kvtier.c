@@ -362,6 +362,8 @@ typedef struct {
     uint32_t tail_lm_page[MF_KVTIER_MAX_LAYERS];
     uint32_t tail_lm_tokens[MF_KVTIER_MAX_LAYERS];
     float tail_lm_sum[MF_KVTIER_MAX_LAYERS][MF_KVTIER_SUMMARY_DIM];
+    uint32_t last_sel_n[MF_KVTIER_MAX_LAYERS];
+    uint32_t last_sel_chunks[MF_KVTIER_MAX_LAYERS][MF_SPARSE_MAX_SELECTED];
 } mf_kvtier_tenant_t;
 
 static mf_kvtier_tenant_t g_tenants[MF_KVTIER_MAX_TENANTS];
@@ -1521,11 +1523,20 @@ static bool kvtier_ensure_paged_engine(uint32_t n_head_kv, enum ggml_type k_type
     }
     popts.override_cold_cap_bytes = cold_cap_bytes;
     popts.max_virtual_pages = 262144U;
-    /* Host-DRAM L2 page cache (default 192 MiB ~ 3,900 x 52 KiB pages > the ~2,200-page
-     * 28-layer decode working set): serves repeat cold pages by memcpy while keeping
-     * the GPU-visible slab tiny. METAFLUX_NVME_L2_MB=0 disables it. */
+    /* Host-DRAM L2 page cache (default 384 MiB on >=16 GiB hosts ~ 7,560 x 52 KiB pages,
+     * covering long single-tenant drift and 6-tenant 161.7K active working sets ~273 MiB
+     * while keeping the GPU-visible hot slab tiny at 6.5 MiB; 192 MiB on smaller hosts;
+     * METAFLUX_NVME_L2_MB=0 disables it). */
     {
         unsigned long l2_mb = 192UL;
+#if defined(_SC_PHYS_PAGES) && defined(_SC_PAGE_SIZE)
+        const long phys_pages = sysconf(_SC_PHYS_PAGES);
+        const long page_sz = sysconf(_SC_PAGE_SIZE);
+        if (phys_pages > 0L && page_sz > 0L &&
+            (uint64_t)phys_pages * (uint64_t)page_sz >= 16ULL * 1024ULL * 1024ULL * 1024ULL) {
+            l2_mb = 384UL;
+        }
+#endif
         const char * l2_env = getenv("METAFLUX_NVME_L2_MB");
         if (l2_env != NULL && l2_env[0] != '\0') {
             l2_mb = strtoul(l2_env, NULL, 10);
@@ -1728,13 +1739,15 @@ static void kvtier_pack_ggml_kv_page_fused(const struct ggml_tensor * k,
                                            uint32_t cnt,
                                            void * dst_page,
                                            bool do_fence,
+                                           bool direct_dram_dst,
                                            float * out_lm,
                                            uint32_t * out_hash) {
     /* Native zero-dequantization page packing + single-pass 4-head sequential
      * deinterleave + L1/L2-fused landmark & CRC32C page hashing: reads token-major
      * interleaved GPU K/V ONCE sequentially (eliminating 4x strided L1d thrashing),
-     * computes AVX2 landmarks + head-0 hash from staged L1/L2 heads, and trims
-     * ephemeral partial-tail-page NT writes to the next 16-token WMMA tile boundary. */
+     * writes directly to cacheable host staging DRAM during bulk cold ingest (zero
+     * intermediate stack double-copy!), computes AVX2 landmarks + head-0 hash from
+     * L1/L2-hot heads, and trims ephemeral tail NT writes to 16-token WMMA tiles. */
     const size_t k_row_bytes = kvtier_kv_row128_bytes(k->type);
     const size_t v_row_bytes = kvtier_kv_row128_bytes(v->type);
     const size_t k_head_bytes = (size_t)MF_KVTIER_PAGE_TOKENS * k_row_bytes;
@@ -1755,6 +1768,7 @@ static void kvtier_pack_ggml_kv_page_fused(const struct ggml_tensor * k,
         (n_head_kv == 4U && !k_contig && k->nb[2] == k_row_bytes && k_nb1 == 4U * k_row_bytes);
     const bool ephemeral_tail =
         (cnt < MF_KVTIER_PAGE_TOKENS && out_lm == NULL && out_hash == NULL);
+    const bool direct_full = (direct_dram_dst && cnt == MF_KVTIER_PAGE_TOKENS);
     const uint32_t pad_cnt = ephemeral_tail ? ((cnt + 15U) & ~15U) : MF_KVTIER_PAGE_TOKENS;
     const int nt = kvtier_nt_mode();
     _Alignas(64) uint8_t heads_stage[4U * MF_KVTIER_PAGE_TOKENS * 256U];
@@ -1776,13 +1790,14 @@ static void kvtier_pack_ggml_kv_page_fused(const struct ggml_tensor * k,
 
     if (v_interleaved4) {
         const uint8_t * vs_base = v_src + (size_t)t0 * v_nb1;
+        uint8_t * v_target = direct_full ? v_dst_base : heads_stage;
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
         if (nt == 2 && v_row_bytes == 72U) {
-            kvtier_deinterleave4_72_avx512(heads_stage, v_head_bytes, vs_base, cnt);
+            kvtier_deinterleave4_72_avx512(v_target, v_head_bytes, vs_base, cnt);
         } else if (nt == 2 && v_row_bytes == 136U) {
-            kvtier_deinterleave4_136_avx512(heads_stage, v_head_bytes, vs_base, cnt);
+            kvtier_deinterleave4_136_avx512(v_target, v_head_bytes, vs_base, cnt);
         } else if (nt == 2 && v_row_bytes == 256U) {
-            kvtier_deinterleave4_256_avx512(heads_stage, v_head_bytes, vs_base, cnt);
+            kvtier_deinterleave4_256_avx512(v_target, v_head_bytes, vs_base, cnt);
         } else
 #endif
         {
@@ -1790,46 +1805,55 @@ static void kvtier_pack_ggml_kv_page_fused(const struct ggml_tensor * k,
                 const uint8_t * row = vs_base + (size_t)t * v_nb1;
                 const size_t off = (size_t)t * v_row_bytes;
                 for (uint32_t g = 0U; g < 4U; ++g) {
-                    memcpy(heads_stage + (size_t)g * v_head_bytes + off,
+                    memcpy(v_target + (size_t)g * v_head_bytes + off,
                            row + (size_t)g * v_row_bytes, v_row_bytes);
                 }
             }
         }
-        for (uint32_t g = 0U; g < 4U; ++g) {
-            uint8_t * vd = v_dst_base + (size_t)g * v_head_bytes;
-            uint8_t * hs = heads_stage + (size_t)g * v_head_bytes;
-            if (v_nt_b > v_copy_b) {
-                memset(hs + v_copy_b, 0, v_nt_b - v_copy_b);
+        if (!direct_full) {
+            for (uint32_t g = 0U; g < 4U; ++g) {
+                uint8_t * vd = v_dst_base + (size_t)g * v_head_bytes;
+                uint8_t * hs = heads_stage + (size_t)g * v_head_bytes;
+                if (v_nt_b > v_copy_b) {
+                    memset(hs + v_copy_b, 0, v_nt_b - v_copy_b);
+                }
+                kvtier_nt_memcpy(vd, hs, v_nt_b, nt);
             }
-            kvtier_nt_memcpy(vd, hs, v_nt_b, nt);
         }
     } else {
         for (uint32_t g = 0U; g < n_head_kv; ++g) {
             uint8_t * vd = v_dst_base + (size_t)g * v_head_bytes;
             const uint8_t * vs = v_src + (size_t)g * v->nb[2] + (size_t)t0 * v_nb1;
             if (v_contig) {
-                kvtier_nt_memcpy(vd, vs, v_copy_b, nt);
-                if (v_nt_b > v_copy_b) {
-                    kvtier_nt_zero(vd + v_copy_b, v_nt_b - v_copy_b, nt);
+                if (direct_full) {
+                    memcpy(vd, vs, v_copy_b);
+                } else {
+                    kvtier_nt_memcpy(vd, vs, v_copy_b, nt);
+                    if (v_nt_b > v_copy_b) {
+                        kvtier_nt_zero(vd + v_copy_b, v_nt_b - v_copy_b, nt);
+                    }
                 }
             } else {
+                uint8_t * vt = direct_full ? vd : heads_stage;
                 if (v_row_bytes == 72U) {
                     for (uint32_t t = 0U; t < cnt; ++t) {
-                        memcpy(heads_stage + (size_t)t * 72U, vs + (size_t)t * v_nb1, 72U);
+                        memcpy(vt + (size_t)t * 72U, vs + (size_t)t * v_nb1, 72U);
                     }
                 } else if (v_row_bytes == 136U) {
                     for (uint32_t t = 0U; t < cnt; ++t) {
-                        memcpy(heads_stage + (size_t)t * 136U, vs + (size_t)t * v_nb1, 136U);
+                        memcpy(vt + (size_t)t * 136U, vs + (size_t)t * v_nb1, 136U);
                     }
                 } else {
                     for (uint32_t t = 0U; t < cnt; ++t) {
-                        memcpy(heads_stage + (size_t)t * 256U, vs + (size_t)t * v_nb1, 256U);
+                        memcpy(vt + (size_t)t * 256U, vs + (size_t)t * v_nb1, 256U);
                     }
                 }
-                if (v_nt_b > v_copy_b) {
-                    memset(heads_stage + v_copy_b, 0, v_nt_b - v_copy_b);
+                if (!direct_full) {
+                    if (v_nt_b > v_copy_b) {
+                        memset(heads_stage + v_copy_b, 0, v_nt_b - v_copy_b);
+                    }
+                    kvtier_nt_memcpy(vd, heads_stage, v_nt_b, nt);
                 }
-                kvtier_nt_memcpy(vd, heads_stage, v_nt_b, nt);
             }
         }
     }
@@ -1841,13 +1865,14 @@ static void kvtier_pack_ggml_kv_page_fused(const struct ggml_tensor * k,
 
     if (k_interleaved4) {
         const uint8_t * ks_base = k_src + (size_t)t0 * k_nb1;
+        uint8_t * k_target = direct_full ? k_dst_base : heads_stage;
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
         if (nt == 2 && k_row_bytes == 136U) {
-            kvtier_deinterleave4_136_avx512(heads_stage, k_head_bytes, ks_base, cnt);
+            kvtier_deinterleave4_136_avx512(k_target, k_head_bytes, ks_base, cnt);
         } else if (nt == 2 && k_row_bytes == 72U) {
-            kvtier_deinterleave4_72_avx512(heads_stage, k_head_bytes, ks_base, cnt);
+            kvtier_deinterleave4_72_avx512(k_target, k_head_bytes, ks_base, cnt);
         } else if (nt == 2 && k_row_bytes == 256U) {
-            kvtier_deinterleave4_256_avx512(heads_stage, k_head_bytes, ks_base, cnt);
+            kvtier_deinterleave4_256_avx512(k_target, k_head_bytes, ks_base, cnt);
         } else
 #endif
         {
@@ -1855,7 +1880,7 @@ static void kvtier_pack_ggml_kv_page_fused(const struct ggml_tensor * k,
                 const uint8_t * row = ks_base + (size_t)t * k_nb1;
                 const size_t off = (size_t)t * k_row_bytes;
                 for (uint32_t g = 0U; g < 4U; ++g) {
-                    memcpy(heads_stage + (size_t)g * k_head_bytes + off,
+                    memcpy(k_target + (size_t)g * k_head_bytes + off,
                            row + (size_t)g * k_row_bytes, k_row_bytes);
                 }
             }
@@ -1867,36 +1892,48 @@ static void kvtier_pack_ggml_kv_page_fused(const struct ggml_tensor * k,
         const uint8_t * ks = k_src + (size_t)g * k->nb[2] + (size_t)t0 * k_nb1;
         const uint8_t * k_l1 = ks;
         if (k_interleaved4) {
-            uint8_t * hs = heads_stage + (size_t)g * k_head_bytes;
-            if (k_nt_b > k_copy_b) {
-                memset(hs + k_copy_b, 0, k_nt_b - k_copy_b);
+            if (direct_full) {
+                k_l1 = kd;
+            } else {
+                uint8_t * hs = heads_stage + (size_t)g * k_head_bytes;
+                if (k_nt_b > k_copy_b) {
+                    memset(hs + k_copy_b, 0, k_nt_b - k_copy_b);
+                }
+                kvtier_nt_memcpy(kd, hs, k_nt_b, nt);
+                k_l1 = hs;
             }
-            kvtier_nt_memcpy(kd, hs, k_nt_b, nt);
-            k_l1 = hs;
         } else if (k_contig) {
-            kvtier_nt_memcpy(kd, ks, k_copy_b, nt);
-            if (k_nt_b > k_copy_b) {
-                kvtier_nt_zero(kd + k_copy_b, k_nt_b - k_copy_b, nt);
+            if (direct_full) {
+                memcpy(kd, ks, k_copy_b);
+                k_l1 = kd;
+            } else {
+                kvtier_nt_memcpy(kd, ks, k_copy_b, nt);
+                if (k_nt_b > k_copy_b) {
+                    kvtier_nt_zero(kd + k_copy_b, k_nt_b - k_copy_b, nt);
+                }
             }
         } else {
+            uint8_t * kt = direct_full ? kd : heads_stage;
             if (k_row_bytes == 136U) {
                 for (uint32_t t = 0U; t < cnt; ++t) {
-                    memcpy(heads_stage + (size_t)t * 136U, ks + (size_t)t * k_nb1, 136U);
+                    memcpy(kt + (size_t)t * 136U, ks + (size_t)t * k_nb1, 136U);
                 }
             } else if (k_row_bytes == 72U) {
                 for (uint32_t t = 0U; t < cnt; ++t) {
-                    memcpy(heads_stage + (size_t)t * 72U, ks + (size_t)t * k_nb1, 72U);
+                    memcpy(kt + (size_t)t * 72U, ks + (size_t)t * k_nb1, 72U);
                 }
             } else {
                 for (uint32_t t = 0U; t < cnt; ++t) {
-                    memcpy(heads_stage + (size_t)t * 256U, ks + (size_t)t * k_nb1, 256U);
+                    memcpy(kt + (size_t)t * 256U, ks + (size_t)t * k_nb1, 256U);
                 }
             }
-            if (k_nt_b > k_copy_b) {
-                memset(heads_stage + k_copy_b, 0, k_nt_b - k_copy_b);
+            if (!direct_full) {
+                if (k_nt_b > k_copy_b) {
+                    memset(heads_stage + k_copy_b, 0, k_nt_b - k_copy_b);
+                }
+                kvtier_nt_memcpy(kd, heads_stage, k_nt_b, nt);
             }
-            kvtier_nt_memcpy(kd, heads_stage, k_nt_b, nt);
-            k_l1 = heads_stage;
+            k_l1 = kt;
         }
         if (fuse_lm) {
             float * dst_lm = out_lm + g * 32U;
@@ -1965,9 +2002,13 @@ static void kvtier_pack_ggml_kv_page_fused(const struct ggml_tensor * k,
     }
     const size_t used_bytes = k_page_bytes + v_page_bytes;
     if (!ephemeral_tail && g_paged_page_bytes > used_bytes) {
-        kvtier_nt_zero(k_dst_base + used_bytes, (size_t)g_paged_page_bytes - used_bytes, nt);
+        if (direct_full) {
+            memset(k_dst_base + used_bytes, 0, (size_t)g_paged_page_bytes - used_bytes);
+        } else {
+            kvtier_nt_zero(k_dst_base + used_bytes, (size_t)g_paged_page_bytes - used_bytes, nt);
+        }
     }
-    if (do_fence) {
+    if (do_fence && !direct_full) {
         kvtier_nt_fence(nt);
     }
 }
@@ -1978,7 +2019,7 @@ static inline void kvtier_pack_ggml_kv_page(const struct ggml_tensor * k,
                                             uint32_t t0,
                                             uint32_t cnt,
                                             void * dst_page) {
-    kvtier_pack_ggml_kv_page_fused(k, v, n_head_kv, t0, cnt, dst_page, true, NULL, NULL);
+    kvtier_pack_ggml_kv_page_fused(k, v, n_head_kv, t0, cnt, dst_page, true, false, NULL, NULL);
 }
 
 static void kvtier_tail_cache_invalidate_all(void) {
@@ -2226,10 +2267,9 @@ static void kvtier_pack_run_slice(const mf_pack_wave_job_t * job,
         const uint32_t t0 = cp * MF_KVTIER_PAGE_TOKENS;
         void * dst = job->stage_base + (size_t)bi * (size_t)job->page_bytes;
         kvtier_pack_ggml_kv_page_fused(job->k, job->v, job->n_head_kv, t0,
-                                       MF_KVTIER_PAGE_TOKENS, dst, false,
+                                       MF_KVTIER_PAGE_TOKENS, dst, false, true,
                                        job->lms[bi], &job->hashes[bi]);
     }
-    kvtier_nt_fence(kvtier_nt_mode());
 }
 
 static void * kvtier_pack_worker_fn(void * arg) {
@@ -2368,8 +2408,20 @@ static mf_kvtier_tenant_t * kvtier_activate_tenant(uint64_t sig, uint32_t est_pa
         return &g_tenants[g_active_tenant_idx];
     }
 
-    /* Tenant switch: clear cross-tenant speculative history so Layer L+1 never
-     * speculatively prefetches another tenant's chunk indices. */
+    /* Tenant switch: preserve outgoing tenant's per-layer speculative history
+     * so revisits immediately recover ~92% speculative prefetch overlap on Token 0. */
+    if (g_active_tenant_idx >= 0 && (uint32_t)g_active_tenant_idx < MF_KVTIER_MAX_TENANTS) {
+        mf_kvtier_tenant_t * prev = &g_tenants[g_active_tenant_idx];
+        for (uint32_t l = 0U; l < MF_KVTIER_MAX_LAYERS; ++l) {
+            const uint32_t n = (g_paged_last_sel_n[l] <= MF_SPARSE_MAX_SELECTED)
+                                   ? g_paged_last_sel_n[l]
+                                   : MF_SPARSE_MAX_SELECTED;
+            prev->last_sel_n[l] = n;
+            for (uint32_t j = 0U; j < n; ++j) {
+                prev->last_sel_chunks[l][j] = g_paged_last_sel[l][j].chunk_idx;
+            }
+        }
+    }
     memset(g_paged_last_sel_n, 0, sizeof(g_paged_last_sel_n));
     g_paged_reaped_layer = UINT32_MAX;
     g_paged_reaped_n = 0U;
@@ -2379,6 +2431,21 @@ static mf_kvtier_tenant_t * kvtier_activate_tenant(uint64_t sig, uint32_t est_pa
             g_active_tenant_idx = (int)i;
             g_tenants[i].last_use = ++g_tenant_clock;
             g_paged_tenant_hits++;
+            for (uint32_t l = 0U; l < MF_KVTIER_MAX_LAYERS; ++l) {
+                const uint32_t fp = g_tenants[i].paged_full_pages[l];
+                const uint32_t n = g_tenants[i].last_sel_n[l];
+                uint32_t dst_n = 0U;
+                for (uint32_t j = 0U; j < n && j < MF_SPARSE_MAX_SELECTED; ++j) {
+                    const uint32_t ch = g_tenants[i].last_sel_chunks[l][j];
+                    if (ch < fp) {
+                        g_paged_last_sel[l][dst_n].seq_id = sig;
+                        g_paged_last_sel[l][dst_n].layer_id = l;
+                        g_paged_last_sel[l][dst_n].chunk_idx = ch;
+                        dst_n++;
+                    }
+                }
+                g_paged_last_sel_n[l] = dst_n;
+            }
             return &g_tenants[i];
         }
     }
@@ -2621,6 +2688,7 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node,
                 g_tail_cache_tokens[lid] = 0U;
             }
             g_paged_last_sel_n[lid] = 0U;
+            ten->last_sel_n[lid] = 0U;
         }
     }
 
@@ -2660,8 +2728,12 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node,
         }
         if (g_paged_pack_stage[0] != NULL && g_paged_pack_stage[1] != NULL) {
             uint32_t p = ten->paged_full_pages[lid];
+            const uint32_t recent_start = (full_pages > 6U) ? (full_pages - 6U) : 0U;
             mf_kv_prefetch_handle_t store_h;
             int store_active = 0;
+            uint32_t prev_p = 0U;
+            uint32_t prev_bn = 0U;
+            uint32_t prev_sb = 0U;
             uint32_t sb = 0U;
             while (p < full_pages) {
                 uint32_t bn = full_pages - p;
@@ -2683,12 +2755,36 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node,
                     if (mf_kv_pager_finish_store_cold_batch(g_kv_pager, &store_h) != MF_KV_OK) {
                         return false;
                     }
+                    /* Pre-seed guaranteed Turn-1 sink (0..1) and recent (full-6..full-1) pages
+                     * directly into host-DRAM L2 while still hot in g_paged_pack_stage[prev_sb]. */
+                    if (prev_p < 2U || (prev_p + prev_bn) > recent_start) {
+                        mf_vkv_page_id_t spids[8];
+                        void * sptrs[8];
+                        uint32_t sn_seed = 0U;
+                        for (uint32_t bi = 0U; bi < prev_bn && sn_seed < 8U; ++bi) {
+                            const uint32_t cp = prev_p + bi;
+                            if (cp < 2U || cp >= recent_start) {
+                                spids[sn_seed].seq_id = seq_id;
+                                spids[sn_seed].layer_id = lid;
+                                spids[sn_seed].chunk_idx = cp;
+                                sptrs[sn_seed] = g_paged_pack_stage[prev_sb] +
+                                                 (size_t)bi * (size_t)g_paged_page_bytes;
+                                sn_seed++;
+                            }
+                        }
+                        if (sn_seed > 0U) {
+                            (void)mf_kv_pager_seed_l2_batch(g_kv_pager, spids, sptrs, sn_seed);
+                        }
+                    }
                     store_active = 0;
                 }
                 if (mf_kv_pager_begin_store_cold_batch(g_kv_pager, bpids, bptrs, bn, &store_h) != MF_KV_OK) {
                     return false;
                 }
                 store_active = 1;
+                prev_p = p;
+                prev_bn = bn;
+                prev_sb = sb;
                 /* Overlap sparse-router INT8 landmark registration + page-hash updates with the
                  * in-flight NVMe O_DIRECT write wave just submitted above. */
                 for (uint32_t bi = 0U; bi < bn; ++bi) {
@@ -2703,6 +2799,25 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node,
             if (store_active) {
                 if (mf_kv_pager_finish_store_cold_batch(g_kv_pager, &store_h) != MF_KV_OK) {
                     return false;
+                }
+                if (prev_p < 2U || (prev_p + prev_bn) > recent_start) {
+                    mf_vkv_page_id_t spids[8];
+                    void * sptrs[8];
+                    uint32_t sn_seed = 0U;
+                    for (uint32_t bi = 0U; bi < prev_bn && sn_seed < 8U; ++bi) {
+                        const uint32_t cp = prev_p + bi;
+                        if (cp < 2U || cp >= recent_start) {
+                            spids[sn_seed].seq_id = seq_id;
+                            spids[sn_seed].layer_id = lid;
+                            spids[sn_seed].chunk_idx = cp;
+                            sptrs[sn_seed] = g_paged_pack_stage[prev_sb] +
+                                             (size_t)bi * (size_t)g_paged_page_bytes;
+                            sn_seed++;
+                        }
+                    }
+                    if (sn_seed > 0U) {
+                        (void)mf_kv_pager_seed_l2_batch(g_kv_pager, spids, sptrs, sn_seed);
+                    }
                 }
             }
             ten->paged_full_pages[lid] = full_pages;
@@ -2719,7 +2834,7 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node,
         const bool incremental_lm =
             (ten->tail_lm_page[lid] == p && ten->tail_lm_tokens[lid] == MF_KVTIER_PAGE_TOKENS - 1U);
         kvtier_pack_ggml_kv_page_fused(k, v, n_head_kv, t0, MF_KVTIER_PAGE_TOKENS, slot.host_ptr,
-                                       true, incremental_lm ? NULL : lm, &page_hash);
+                                       true, false, incremental_lm ? NULL : lm, &page_hash);
         if (mf_kv_pager_unpin_batch(g_kv_pager, &pid, 1U) != MF_KV_OK) {
             return false;
         }

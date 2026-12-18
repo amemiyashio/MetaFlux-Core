@@ -499,6 +499,56 @@ static void test_dram_l2_cache_hits_and_invalidation(void) {
     assert(got_cap == 3U);
   }
 
+  /* Verify mf_kv_pager_seed_l2_batch pre-warms cold-stored pages into L2 with
+   * zero NVMe read-back DMA on first prefetch and bit-exact data integrity. */
+  {
+    const uint64_t sseq = 7777ULL;
+    uint8_t* stage = NULL;
+    assert(posix_memalign((void**)&stage, 4096U, 8U * 65536U) == 0 && stage != NULL);
+    mf_vkv_page_id_t bpids[8];
+    void* bptrs[8];
+    for (uint32_t i = 0U; i < 8U; ++i) {
+      bpids[i] = (mf_vkv_page_id_t){sseq, 1U, i};
+      bptrs[i] = stage + (size_t)i * 65536U;
+      fill_page_pattern(bptrs[i], 65536U, 1U, i);
+    }
+    assert(mf_kv_pager_store_cold_batch(pager, bpids, bptrs, 8U) == MF_KV_OK);
+
+    mf_vkv_page_id_t seed_ids[4] = {bpids[0], bpids[1], bpids[6], bpids[7]};
+    void* seed_ptrs[4] = {bptrs[0], bptrs[1], bptrs[6], bptrs[7]};
+    assert(mf_kv_pager_seed_l2_batch(pager, seed_ids, seed_ptrs, 4U) == 4U);
+    assert(mf_kv_pager_seed_l2_batch(pager, seed_ids, seed_ptrs, 4U) == 0U);
+
+    mf_kv_pager_stats_t b0;
+    mf_kv_pager_get_stats(pager, &b0);
+    mf_kv_prefetch_handle_t sh;
+    mf_vkv_slot_view_t sslots[4];
+    assert(mf_kv_pager_begin_prefetch(pager, seed_ids, 4U, 0ULL, &sh) == MF_KV_OK);
+    assert(mf_kv_pager_finish_prefetch(pager, &sh, sslots) == MF_KV_OK);
+    for (uint32_t i = 0U; i < 4U; ++i) {
+      verify_page_pattern(sslots[i].host_ptr, sslots[i].byte_len, 1U, seed_ids[i].chunk_idx);
+    }
+    assert(mf_kv_pager_unpin_batch(pager, seed_ids, 4U) == MF_KV_OK);
+    mf_kv_pager_stats_t b1;
+    mf_kv_pager_get_stats(pager, &b1);
+    assert(b1.bytes_dma_read == b0.bytes_dma_read);
+    assert(b1.l2_hits == b0.l2_hits + 4ULL);
+
+    /* Unseeded page still faults cleanly from NVMe cold storage. */
+    mf_kv_prefetch_handle_t ch;
+    mf_vkv_slot_view_t cslot;
+    assert(mf_kv_pager_begin_prefetch(pager, &bpids[2], 1U, 0ULL, &ch) == MF_KV_OK);
+    assert(mf_kv_pager_finish_prefetch(pager, &ch, &cslot) == MF_KV_OK);
+    verify_page_pattern(cslot.host_ptr, cslot.byte_len, 1U, 2U);
+    assert(mf_kv_pager_unpin_batch(pager, &bpids[2], 1U) == MF_KV_OK);
+    mf_kv_pager_stats_t b2;
+    mf_kv_pager_get_stats(pager, &b2);
+    assert(b2.bytes_dma_read == b1.bytes_dma_read + 65536ULL);
+
+    assert(mf_kv_pager_free_sequence(pager, sseq) == 8U);
+    free(stage);
+  }
+
   assert(mf_kv_pager_free_sequence(pager, seq) == 64U);
   mf_kv_pager_close(pager);
   cleanup_dir(dir);

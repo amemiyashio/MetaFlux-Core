@@ -145,6 +145,15 @@ int mf_kv_pager_begin_store_cold_batch(mf_kv_pager_t* pager,
 int mf_kv_pager_finish_store_cold_batch(mf_kv_pager_t* pager,
                                         mf_kv_prefetch_handle_t* handle);
 
+/* Pre-seed already-stored cold pages into the host-DRAM L2 cache from
+ * caller-owned page buffers (e.g., sink/recent pages still hot in cold-ingest
+ * staging RAM) so Turn-1 Token-0 avoids immediate NVMe read-back faults.
+ * Safe no-op when L2 is disabled; returns number of newly seeded pages. */
+uint32_t mf_kv_pager_seed_l2_batch(mf_kv_pager_t* pager,
+                                   const mf_vkv_page_id_t* page_ids,
+                                   void* const* page_bufs,
+                                   uint32_t count);
+
 /* Stage 1 (Non-blocking): Submit async NVMe->ImportedHost DMA for all cold
  * pages in a layer's Top-K sparse attention set; hot pages are pinned immediately. */
 int mf_kv_pager_begin_prefetch(mf_kv_pager_t* pager,

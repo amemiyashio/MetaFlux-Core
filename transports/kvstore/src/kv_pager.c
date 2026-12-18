@@ -940,6 +940,69 @@ int mf_kv_pager_store_cold_batch(mf_kv_pager_t* pager,
   return mf_kv_pager_finish_store_cold_batch(pager, &h);
 }
 
+uint32_t mf_kv_pager_seed_l2_batch(mf_kv_pager_t* pager,
+                                   const mf_vkv_page_id_t* page_ids,
+                                   void* const* page_bufs,
+                                   uint32_t count) {
+  if (pager == NULL || page_ids == NULL || page_bufs == NULL || count == 0U ||
+      pager->l2_base == NULL) {
+    return 0U;
+  }
+  if (count > MF_VKV_MAX_PREFETCH_BATCH) {
+    count = MF_VKV_MAX_PREFETCH_BATCH;
+  }
+  uint32_t vslots[MF_VKV_MAX_PREFETCH_BATCH];
+  uint32_t cslots[MF_VKV_MAX_PREFETCH_BATCH];
+  const void* srcs[MF_VKV_MAX_PREFETCH_BATCH];
+  uint32_t n = 0U;
+
+  pthread_mutex_lock(&pager->mu);
+  for (uint32_t i = 0U; i < count; ++i) {
+    if (page_bufs[i] == NULL) continue;
+    const int eidx = find_page_locked(pager, page_ids[i]);
+    if (eidx < 0) continue;
+    const mf_vkv_page_entry_t* e = &pager->pages[eidx];
+    if (e->state != MF_VKV_COLD || !e->has_cold_copy ||
+        e->cold_slot >= pager->cold_slot_count) {
+      continue;
+    }
+    uint32_t vslot = UINT32_MAX;
+    if (l2_reserve_locked(pager, e->cold_slot, &vslot)) {
+      vslots[n] = vslot;
+      cslots[n] = e->cold_slot;
+      srcs[n] = page_bufs[i];
+      n++;
+    }
+  }
+  pthread_mutex_unlock(&pager->mu);
+
+  if (n == 0U) return 0U;
+
+  const int nt_mode = kv_pager_nt_mode();
+  for (uint32_t i = 0U; i < n; ++i) {
+    kv_pager_copy_page(
+        pager->l2_base + (size_t)vslots[i] * (size_t)pager->page_bytes,
+        srcs[i], pager->page_bytes, nt_mode);
+  }
+  kv_pager_copy_fence(nt_mode);
+
+  uint32_t seeded = 0U;
+  pthread_mutex_lock(&pager->mu);
+  for (uint32_t i = 0U; i < n; ++i) {
+    const uint32_t vslot = vslots[i];
+    const uint32_t cslot = cslots[i];
+    if (pager->l2_of_cold[cslot] == UINT32_MAX && pager->cold_slot_used[cslot]) {
+      pager->l2_owner[vslot] = cslot;
+      pager->l2_of_cold[cslot] = vslot;
+      pager->l2_ref[vslot] = 1U;
+      seeded++;
+    }
+    if (pager->l2_pin[vslot] > 0U) pager->l2_pin[vslot]--;
+  }
+  pthread_mutex_unlock(&pager->mu);
+  return seeded;
+}
+
 int mf_kv_pager_begin_prefetch(mf_kv_pager_t* pager,
                                const mf_vkv_page_id_t* pages, uint32_t count,
                                uint64_t deadline_ns,
