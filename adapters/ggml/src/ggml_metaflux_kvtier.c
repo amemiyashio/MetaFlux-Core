@@ -1524,18 +1524,25 @@ static bool kvtier_ensure_paged_engine(uint32_t n_head_kv, enum ggml_type k_type
     }
     popts.override_cold_cap_bytes = cold_cap_bytes;
     popts.max_virtual_pages = 262144U;
-    /* Host-DRAM L2 page cache (default 384 MiB on >=16 GiB hosts ~ 7,560 x 52 KiB pages,
-     * covering long single-tenant drift and 6-tenant 161.7K active working sets ~273 MiB
-     * while keeping the GPU-visible hot slab tiny at 6.5 MiB; 192 MiB on smaller hosts;
-     * METAFLUX_NVME_L2_MB=0 disables it). */
+    /* Tiered adaptive host-DRAM L2 page cache (lazily demand-paged, 0 GPU VRAM change):
+     *   - >= 28 GiB RAM: 1024 MiB (~20,160 x 52 KiB / 8,192 x 128 KiB slots; holds all 6
+     *     tenants' active working sets in 161.7K multi-tenant serving simultaneously while
+     *     single-tenant workloads only fault ~280 MiB physical RSS!)
+     *   - >= 16 GiB RAM: 384 MiB (~7,560 x 52 KiB slots)
+     *   - <  16 GiB RAM: 192 MiB (~3,780 x 52 KiB slots)
+     * METAFLUX_NVME_L2_MB=<N> overrides (0 disables). */
     {
         unsigned long l2_mb = 192UL;
 #if defined(_SC_PHYS_PAGES) && defined(_SC_PAGE_SIZE)
         const long phys_pages = sysconf(_SC_PHYS_PAGES);
         const long page_sz = sysconf(_SC_PAGE_SIZE);
-        if (phys_pages > 0L && page_sz > 0L &&
-            (uint64_t)phys_pages * (uint64_t)page_sz >= 16ULL * 1024ULL * 1024ULL * 1024ULL) {
-            l2_mb = 384UL;
+        if (phys_pages > 0L && page_sz > 0L) {
+            const uint64_t total_ram = (uint64_t)phys_pages * (uint64_t)page_sz;
+            if (total_ram >= 28ULL * 1024ULL * 1024ULL * 1024ULL) {
+                l2_mb = 1024UL;
+            } else if (total_ram >= 16ULL * 1024ULL * 1024ULL * 1024ULL) {
+                l2_mb = 384UL;
+            }
         }
 #endif
         const char * l2_env = getenv("METAFLUX_NVME_L2_MB");
@@ -2503,6 +2510,87 @@ static mf_kvtier_tenant_t * kvtier_activate_tenant(uint64_t sig, uint32_t est_pa
     return NULL;
 }
 
+static float kvtier_dot_summary(const float a[MF_KVTIER_SUMMARY_DIM],
+                                const float b[MF_KVTIER_SUMMARY_DIM]) {
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    for (uint32_t j = 0U; j < MF_KVTIER_SUMMARY_DIM; j += 4U) {
+        s0 += a[j + 0U] * b[j + 0U];
+        s1 += a[j + 1U] * b[j + 1U];
+        s2 += a[j + 2U] * b[j + 2U];
+        s3 += a[j + 3U] * b[j + 3U];
+    }
+    return (s0 + s1) + (s2 + s3);
+}
+
+static void kvtier_seed_wave_topk_l2(mf_kv_pager_t * pager,
+                                     uint64_t seq_id,
+                                     uint32_t lid,
+                                     uint32_t prev_p,
+                                     uint32_t prev_bn,
+                                     uint32_t recent_start,
+                                     uint8_t * stage_buf,
+                                     uint32_t page_bytes,
+                                     const float * prev_scores,
+                                     float * top_sc,
+                                     uint32_t * top_pg,
+                                     uint32_t k_seed,
+                                     float * io_min_sc,
+                                     uint32_t * io_min_idx) {
+    float min_sc = *io_min_sc;
+    uint32_t min_idx = *io_min_idx;
+    if (k_seed > 0U && prev_scores != NULL) {
+        for (uint32_t bi = 0U; bi < prev_bn; ++bi) {
+            const uint32_t cp = prev_p + bi;
+            if (cp < 2U || cp >= recent_start) continue;
+            const float sc = prev_scores[bi];
+            if (sc > min_sc) {
+                top_sc[min_idx] = sc;
+                top_pg[min_idx] = cp;
+                uint32_t nmin = 0U;
+                float nval = top_sc[0];
+                for (uint32_t j = 1U; j < k_seed; ++j) {
+                    if (top_sc[j] < nval) {
+                        nval = top_sc[j];
+                        nmin = j;
+                    }
+                }
+                min_sc = nval;
+                min_idx = nmin;
+            }
+        }
+        *io_min_sc = min_sc;
+        *io_min_idx = min_idx;
+    }
+
+    mf_vkv_page_id_t spids[MF_VKV_MAX_PREFETCH_BATCH];
+    void * sptrs[MF_VKV_MAX_PREFETCH_BATCH];
+    uint32_t sn_seed = 0U;
+    for (uint32_t bi = 0U; bi < prev_bn && sn_seed < MF_VKV_MAX_PREFETCH_BATCH; ++bi) {
+        const uint32_t cp = prev_p + bi;
+        if (cp < 2U || cp >= recent_start) {
+            spids[sn_seed].seq_id = seq_id;
+            spids[sn_seed].layer_id = lid;
+            spids[sn_seed].chunk_idx = cp;
+            sptrs[sn_seed] = stage_buf + (size_t)bi * (size_t)page_bytes;
+            sn_seed++;
+        }
+    }
+    const uint32_t prev_end = prev_p + prev_bn;
+    for (uint32_t j = 0U; j < k_seed && sn_seed < MF_VKV_MAX_PREFETCH_BATCH; ++j) {
+        const uint32_t cp = top_pg[j];
+        if (cp >= prev_p && cp < prev_end) {
+            spids[sn_seed].seq_id = seq_id;
+            spids[sn_seed].layer_id = lid;
+            spids[sn_seed].chunk_idx = cp;
+            sptrs[sn_seed] = stage_buf + (size_t)(cp - prev_p) * (size_t)page_bytes;
+            sn_seed++;
+        }
+    }
+    if (sn_seed > 0U) {
+        (void)mf_kv_pager_seed_l2_batch(pager, spids, sptrs, sn_seed);
+    }
+}
+
 static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node,
                                             const struct ggml_tensor * had_mat,
                                             uint64_t dst_f16_va) {
@@ -2699,10 +2787,16 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node,
      *    via overlapped wQD>=32 async io_uring write waves (CPU pack + NVMe DMA
      *    execute in hardware parallel without touching the GPU hot slab!). */
     float lm[MF_KVTIER_SUMMARY_DIM];
+    float q_lm[MF_KVTIER_SUMMARY_DIM];
+    bool q_lm_ready = false;
     const uint32_t new_full =
         (full_pages > ten->paged_full_pages[lid]) ? (full_pages - ten->paged_full_pages[lid]) : 0U;
     if (new_full >= 4U) {
-        enum { BULK_N = 96U };
+        kvtier_build_query_landmark(q, 128U, n_head, n_head_kv, q_lm);
+        q_lm_ready = true;
+        enum { BULK_N = 96U, K_SEED_MAX = 32U };
+        const uint32_t k_seed_want = g_sparse_top_k_cold + 4U;
+        const uint32_t k_seed = (k_seed_want < K_SEED_MAX) ? k_seed_want : K_SEED_MAX;
         const size_t need_stage = (size_t)BULK_N * (size_t)g_paged_page_bytes;
         if (g_paged_pack_stage[0] == NULL || g_paged_pack_stage[1] == NULL ||
             g_paged_pack_stage_bytes < need_stage) {
@@ -2730,6 +2824,15 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node,
         if (g_paged_pack_stage[0] != NULL && g_paged_pack_stage[1] != NULL) {
             uint32_t p = ten->paged_full_pages[lid];
             const uint32_t recent_start = (full_pages > 6U) ? (full_pages - 6U) : 0U;
+            float top_sc[K_SEED_MAX];
+            uint32_t top_pg[K_SEED_MAX];
+            for (uint32_t j = 0U; j < k_seed; ++j) {
+                top_sc[j] = -1.0e30f;
+                top_pg[j] = UINT32_MAX;
+            }
+            float min_sc = -1.0e30f;
+            uint32_t min_idx = 0U;
+            float prev_scores[BULK_N];
             mf_kv_prefetch_handle_t store_h;
             int store_active = 0;
             uint32_t prev_p = 0U;
@@ -2756,27 +2859,12 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node,
                     if (mf_kv_pager_finish_store_cold_batch(g_kv_pager, &store_h) != MF_KV_OK) {
                         return false;
                     }
-                    /* Pre-seed guaranteed Turn-1 sink (0..1) and recent (full-6..full-1) pages
-                     * directly into host-DRAM L2 while still hot in g_paged_pack_stage[prev_sb]. */
-                    if (prev_p < 2U || (prev_p + prev_bn) > recent_start) {
-                        mf_vkv_page_id_t spids[8];
-                        void * sptrs[8];
-                        uint32_t sn_seed = 0U;
-                        for (uint32_t bi = 0U; bi < prev_bn && sn_seed < 8U; ++bi) {
-                            const uint32_t cp = prev_p + bi;
-                            if (cp < 2U || cp >= recent_start) {
-                                spids[sn_seed].seq_id = seq_id;
-                                spids[sn_seed].layer_id = lid;
-                                spids[sn_seed].chunk_idx = cp;
-                                sptrs[sn_seed] = g_paged_pack_stage[prev_sb] +
-                                                 (size_t)bi * (size_t)g_paged_page_bytes;
-                                sn_seed++;
-                            }
-                        }
-                        if (sn_seed > 0U) {
-                            (void)mf_kv_pager_seed_l2_batch(g_kv_pager, spids, sptrs, sn_seed);
-                        }
-                    }
+                    /* Pre-seed Turn-1 sink (0..1), recent (full-6..full-1), and running-Top-K
+                     * pages directly into host-DRAM L2 while still L3-hot in stage[prev_sb]
+                     * (eliminates synchronous NVMe reads on Token 0 of all 28 layers!). */
+                    kvtier_seed_wave_topk_l2(g_kv_pager, seq_id, lid, prev_p, prev_bn, recent_start,
+                                             g_paged_pack_stage[prev_sb], g_paged_page_bytes,
+                                             prev_scores, top_sc, top_pg, k_seed, &min_sc, &min_idx);
                     store_active = 0;
                 }
                 if (mf_kv_pager_begin_store_cold_batch(g_kv_pager, bpids, bptrs, bn, &store_h) != MF_KV_OK) {
@@ -2786,11 +2874,12 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node,
                 prev_p = p;
                 prev_bn = bn;
                 prev_sb = sb;
-                /* Overlap sparse-router INT8 landmark registration + page-hash updates with the
-                 * in-flight NVMe O_DIRECT write wave just submitted above. */
+                /* Overlap sparse-router INT8 landmark registration, page-hash updates, and
+                 * Turn-1 query dot-scoring with the in-flight NVMe O_DIRECT write wave. */
                 for (uint32_t bi = 0U; bi < bn; ++bi) {
                     (void)mf_kv_sparse_router_register_page(g_kv_router, bpids[bi], blms[bi], MF_KVTIER_PAGE_TOKENS);
                     kvtier_tenant_set_page_hash(ten, lid, p + bi, bhashes[bi]);
+                    prev_scores[bi] = kvtier_dot_summary(q_lm, blms[bi]);
                 }
                 sb ^= 1U;
                 g_paged_pages_packed += bn;
@@ -2801,25 +2890,9 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node,
                 if (mf_kv_pager_finish_store_cold_batch(g_kv_pager, &store_h) != MF_KV_OK) {
                     return false;
                 }
-                if (prev_p < 2U || (prev_p + prev_bn) > recent_start) {
-                    mf_vkv_page_id_t spids[8];
-                    void * sptrs[8];
-                    uint32_t sn_seed = 0U;
-                    for (uint32_t bi = 0U; bi < prev_bn && sn_seed < 8U; ++bi) {
-                        const uint32_t cp = prev_p + bi;
-                        if (cp < 2U || cp >= recent_start) {
-                            spids[sn_seed].seq_id = seq_id;
-                            spids[sn_seed].layer_id = lid;
-                            spids[sn_seed].chunk_idx = cp;
-                            sptrs[sn_seed] = g_paged_pack_stage[prev_sb] +
-                                             (size_t)bi * (size_t)g_paged_page_bytes;
-                            sn_seed++;
-                        }
-                    }
-                    if (sn_seed > 0U) {
-                        (void)mf_kv_pager_seed_l2_batch(g_kv_pager, spids, sptrs, sn_seed);
-                    }
-                }
+                kvtier_seed_wave_topk_l2(g_kv_pager, seq_id, lid, prev_p, prev_bn, recent_start,
+                                         g_paged_pack_stage[prev_sb], g_paged_page_bytes,
+                                         prev_scores, top_sc, top_pg, k_seed, &min_sc, &min_idx);
             }
             ten->paged_full_pages[lid] = full_pages;
         }
@@ -2898,8 +2971,9 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node,
     g_paged_us_pack += (t3_pack - t2_reap);
 
     /* 3. Route Top-K sparse pages (2 sinks + top_k_cold + 6 recent) + runner-ups for spec overlap. */
-    float q_lm[MF_KVTIER_SUMMARY_DIM];
-    kvtier_build_query_landmark(q, 128U, n_head, n_head_kv, q_lm);
+    if (!q_lm_ready) {
+        kvtier_build_query_landmark(q, 128U, n_head, n_head_kv, q_lm);
+    }
     mf_kv_sparse_selection_t sel;
     mf_vkv_page_id_t runner_ups[MF_SPARSE_MAX_SELECTED];
     uint32_t runner_up_n = 0U;
