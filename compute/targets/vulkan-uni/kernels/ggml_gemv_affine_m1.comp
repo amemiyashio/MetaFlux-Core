@@ -11,6 +11,8 @@
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_8bit_storage : require
 
+#extension GL_EXT_control_flow_attributes : require
+
 // Dedicated M=1 Wave32 Zero-LDS Low-VGPR Split-K Affine GEMV (4 cols/thread coalesced):
 //   mode == 0: I8_AFFINE_GROUP16
 //   mode == 1: U4_AFFINE_GROUP32
@@ -56,25 +58,42 @@ layout(push_constant, std430) uniform Push {
   uint mode;
 } pc;
 
-vec4 unpack4_u4_f32(uvec4 w, uint p) {
-  const uint sh = ((p & 1u) << 4u) + ((p >> 1u) << 2u);
-  const u16vec4 u = u16vec4(
-      uint16_t(((w.x >> sh) & 15u) | 0x6400u),
-      uint16_t(((w.y >> sh) & 15u) | 0x6400u),
-      uint16_t(((w.z >> sh) & 15u) | 0x6400u),
-      uint16_t(((w.w >> sh) & 15u) | 0x6400u));
-  return vec4(uint16BitsToFloat16(u) + f16vec4(-1024.0hf));
+void fma_u4_word(uvec4 w, float a_lane, uint k_off, inout vec4 gacc) {
+  const f16vec2 bias2 = f16vec2(-1024.0hf);
+  [[unroll]] for (uint q = 0u; q < 4u; ++q) {
+    const uint sh = q << 2u;
+    const float a0 = subgroupBroadcast(a_lane, k_off + (q << 1u));
+    const float a1 = subgroupBroadcast(a_lane, k_off + (q << 1u) + 1u);
+    const f16vec2 qx = uint16BitsToFloat16(unpack16(((w.x >> sh) & 0x000F000Fu) | 0x64006400u)) + bias2;
+    const f16vec2 qy = uint16BitsToFloat16(unpack16(((w.y >> sh) & 0x000F000Fu) | 0x64006400u)) + bias2;
+    const f16vec2 qz = uint16BitsToFloat16(unpack16(((w.z >> sh) & 0x000F000Fu) | 0x64006400u)) + bias2;
+    const f16vec2 qw = uint16BitsToFloat16(unpack16(((w.w >> sh) & 0x000F000Fu) | 0x64006400u)) + bias2;
+    gacc.x = fma(a1, float(qx.y), fma(a0, float(qx.x), gacc.x));
+    gacc.y = fma(a1, float(qy.y), fma(a0, float(qy.x), gacc.y));
+    gacc.z = fma(a1, float(qz.y), fma(a0, float(qz.x), gacc.z));
+    gacc.w = fma(a1, float(qw.y), fma(a0, float(qw.x), gacc.w));
+  }
 }
 
-vec4 unpack4_i6_f32(uvec4 wl, uvec4 w2, uint l, uint hi_base) {
-  const uint sh4 = ((l & 1u) << 4u) + ((l >> 1u) << 2u);
-  const uint sh2 = hi_base + ((l & 1u) << 3u) + ((l >> 1u) << 1u);
-  const u16vec4 u = u16vec4(
-      uint16_t((((wl.x >> sh4) & 15u) | (((w2.x >> sh2) & 3u) << 4u)) | 0x6400u),
-      uint16_t((((wl.y >> sh4) & 15u) | (((w2.y >> sh2) & 3u) << 4u)) | 0x6400u),
-      uint16_t((((wl.z >> sh4) & 15u) | (((w2.z >> sh2) & 3u) << 4u)) | 0x6400u),
-      uint16_t((((wl.w >> sh4) & 15u) | (((w2.w >> sh2) & 3u) << 4u)) | 0x6400u));
-  return vec4(uint16BitsToFloat16(u) + f16vec4(-1056.0hf));
+void fma_i6_word(uvec4 wl, uvec4 w2, bool hi_half, float a_lane, uint k_off, inout vec4 gacc) {
+  const f16vec2 bias2 = f16vec2(-1056.0hf);
+  const uvec4 h16 = hi_half ? (w2 >> 16u) : (w2 & 0xFFFFu);
+  const uvec4 w2_exp = (h16 & 0x00FFu) | ((h16 & 0xFF00u) << 8u);
+  [[unroll]] for (uint q = 0u; q < 4u; ++q) {
+    const uint sh4 = q << 2u;
+    const uint sh2 = q << 1u;
+    const float a0 = subgroupBroadcast(a_lane, k_off + (q << 1u));
+    const float a1 = subgroupBroadcast(a_lane, k_off + (q << 1u) + 1u);
+    const uvec4 p = ((wl >> sh4) & 0x000F000Fu) | (((w2_exp >> sh2) & 0x00030003u) << 4u) | 0x64006400u;
+    const f16vec2 qx = uint16BitsToFloat16(unpack16(p.x)) + bias2;
+    const f16vec2 qy = uint16BitsToFloat16(unpack16(p.y)) + bias2;
+    const f16vec2 qz = uint16BitsToFloat16(unpack16(p.z)) + bias2;
+    const f16vec2 qw = uint16BitsToFloat16(unpack16(p.w)) + bias2;
+    gacc.x = fma(a1, float(qx.y), fma(a0, float(qx.x), gacc.x));
+    gacc.y = fma(a1, float(qy.y), fma(a0, float(qy.x), gacc.y));
+    gacc.z = fma(a1, float(qz.y), fma(a0, float(qz.x), gacc.z));
+    gacc.w = fma(a1, float(qw.y), fma(a0, float(qw.x), gacc.w));
+  }
 }
 
 void main() {
@@ -104,30 +123,46 @@ void main() {
     Vec4ReadBuf Sc = Vec4ReadBuf(pc.scales_addr);
     Vec4ReadBuf Off = Vec4ReadBuf(pc.offsets_addr);
     const bool has_off = eff_has_off;
-    for (uint g = g_begin; g < g_end; ++g) {
-      const float a_lane = A.data[g * 32u + lane];
-      const float asum = has_off ? subgroupAdd(a_lane) : 0.0;
-      const vec4 sc = Sc.data[g * n4 + c4];
-      const vec4 off = has_off ? Off.data[g * n4 + c4] : vec4(0.0);
-      const uint qb = (g * 4u) * n4 + c4;
-      const uvec4 w0 = Q4.data[qb + 0u * n4];
-      const uvec4 w1 = Q4.data[qb + 1u * n4];
-      const uvec4 w2 = Q4.data[qb + 2u * n4];
-      const uvec4 w3 = Q4.data[qb + 3u * n4];
-      vec4 gacc = vec4(0.0);
-      for (uint p = 0u; p < 8u; ++p) {
-        gacc = fma(vec4(subgroupBroadcast(a_lane, p)), unpack4_u4_f32(w0, p), gacc);
+    if (g_begin < g_end) {
+      float a_lane = A.data[g_begin * 32u + lane];
+      vec4 sc = Sc.data[g_begin * n4 + c4];
+      vec4 off = has_off ? Off.data[g_begin * n4 + c4] : vec4(0.0);
+      uint qb = (g_begin * 4u) * n4 + c4;
+      uvec4 w0 = Q4.data[qb + 0u * n4];
+      uvec4 w1 = Q4.data[qb + 1u * n4];
+      uvec4 w2 = Q4.data[qb + 2u * n4];
+      uvec4 w3 = Q4.data[qb + 3u * n4];
+      for (uint g = g_begin; g < g_end; ++g) {
+        const float cur_a = a_lane;
+        const vec4 cur_sc = sc;
+        const vec4 cur_off = off;
+        const uvec4 cw0 = w0;
+        const uvec4 cw1 = w1;
+        const uvec4 cw2 = w2;
+        const uvec4 cw3 = w3;
+
+        const uint ng = g + 1u;
+        if (ng < g_end) {
+          a_lane = A.data[ng * 32u + lane];
+          sc = Sc.data[ng * n4 + c4];
+          if (has_off) {
+            off = Off.data[ng * n4 + c4];
+          }
+          qb += 4u * n4;
+          w0 = Q4.data[qb + 0u * n4];
+          w1 = Q4.data[qb + 1u * n4];
+          w2 = Q4.data[qb + 2u * n4];
+          w3 = Q4.data[qb + 3u * n4];
+        }
+
+        const float asum = has_off ? subgroupAdd(cur_a) : 0.0;
+        vec4 gacc = vec4(0.0);
+        fma_u4_word(cw0, cur_a, 0u, gacc);
+        fma_u4_word(cw1, cur_a, 8u, gacc);
+        fma_u4_word(cw2, cur_a, 16u, gacc);
+        fma_u4_word(cw3, cur_a, 24u, gacc);
+        acc = has_off ? fma(gacc, cur_sc, fma(vec4(asum), cur_off, acc)) : fma(gacc, cur_sc, acc);
       }
-      for (uint p = 0u; p < 8u; ++p) {
-        gacc = fma(vec4(subgroupBroadcast(a_lane, 8u + p)), unpack4_u4_f32(w1, p), gacc);
-      }
-      for (uint p = 0u; p < 8u; ++p) {
-        gacc = fma(vec4(subgroupBroadcast(a_lane, 16u + p)), unpack4_u4_f32(w2, p), gacc);
-      }
-      for (uint p = 0u; p < 8u; ++p) {
-        gacc = fma(vec4(subgroupBroadcast(a_lane, 24u + p)), unpack4_u4_f32(w3, p), gacc);
-      }
-      acc = has_off ? fma(gacc, sc, fma(vec4(asum), off, acc)) : fma(gacc, sc, acc);
     }
   } else if (eff_mode == 3u || eff_mode == 2u) {
     const uint k32_total = pc.K >> 5u;
@@ -136,33 +171,76 @@ void main() {
     I8Vec4Buf SubS4 = I8Vec4Buf(pc.scales_addr);
     Uvec2Buf SupD4 = Uvec2Buf(pc.offsets_addr);
     Vec4ReadBuf F32Sc = Vec4ReadBuf(pc.scales_addr);
-    vec4 sup_cached = vec4(0.0);
-    for (uint t = t_begin; t < t_end; ++t) {
-      const float a_lane = A.data[t * 32u + lane];
-      if (eff_mode == 3u && (t == t_begin || (t & 7u) == 0u)) {
-        const uvec2 dp = SupD4.data[(t >> 3u) * n4 + c4];
+    if (t_begin < t_end) {
+      float a_lane = A.data[t_begin * 32u + lane];
+      vec4 sup_cached = vec4(0.0);
+      if (eff_mode == 3u) {
+        const uvec2 dp = SupD4.data[(t_begin >> 3u) * n4 + c4];
         sup_cached = vec4(unpackHalf2x16(dp.x), unpackHalf2x16(dp.y));
       }
-      for (uint h = 0u; h < 2u; ++h) {
-        const uint g16 = t * 2u + h;
-        const vec4 sc = (eff_mode == 3u)
-            ? (vec4(SubS4.data[g16 * n4 + c4]) * sup_cached)
-            : F32Sc.data[g16 * n4 + c4];
-        const uint qb = (g16 * 3u) * n4 + c4;
-        const uvec4 w0 = Q4.data[qb + 0u * n4];
-        const uvec4 w1 = Q4.data[qb + 1u * n4];
-        const uvec4 w2 = Q4.data[qb + 2u * n4];
-        vec4 gacc = vec4(0.0);
-        const uint hb = h * 16u;
-        for (uint l = 0u; l < 8u; ++l) {
-          gacc = fma(vec4(subgroupBroadcast(a_lane, hb + l)),
-                     unpack4_i6_f32(w0, w2, l, 0u), gacc);
+      uint g16_0 = t_begin * 2u;
+      i8vec4 sub_i8 = (eff_mode == 3u) ? SubS4.data[g16_0 * n4 + c4] : i8vec4(0);
+      vec4 f32_sc = (eff_mode == 3u) ? vec4(0.0) : F32Sc.data[g16_0 * n4 + c4];
+      uint qb = (g16_0 * 3u) * n4 + c4;
+      uvec4 w0 = Q4.data[qb + 0u * n4];
+      uvec4 w1 = Q4.data[qb + 1u * n4];
+      uvec4 w2 = Q4.data[qb + 2u * n4];
+
+      for (uint t = t_begin; t < t_end; ++t) {
+        const float cur_a = a_lane;
+        const vec4 cur_sup = sup_cached;
+
+        // Half 0 (hb = 0): prefetch Half 1 weights before computing 64 FMAs!
+        const vec4 sc0 = (eff_mode == 3u) ? (vec4(sub_i8) * cur_sup) : f32_sc;
+        const uvec4 h0_w0 = w0;
+        const uvec4 h0_w1 = w1;
+        const uvec4 h0_w2 = w2;
+
+        const uint g16_1 = t * 2u + 1u;
+        if (eff_mode == 3u) {
+          sub_i8 = SubS4.data[g16_1 * n4 + c4];
+        } else {
+          f32_sc = F32Sc.data[g16_1 * n4 + c4];
         }
-        for (uint l = 0u; l < 8u; ++l) {
-          gacc = fma(vec4(subgroupBroadcast(a_lane, hb + 8u + l)),
-                     unpack4_i6_f32(w1, w2, l, 16u), gacc);
+        qb += 3u * n4;
+        w0 = Q4.data[qb + 0u * n4];
+        w1 = Q4.data[qb + 1u * n4];
+        w2 = Q4.data[qb + 2u * n4];
+
+        vec4 gacc0 = vec4(0.0);
+        fma_i6_word(h0_w0, h0_w2, false, cur_a, 0u, gacc0);
+        fma_i6_word(h0_w1, h0_w2, true, cur_a, 8u, gacc0);
+        acc = fma(gacc0, sc0, acc);
+
+        // Half 1 (hb = 16): prefetch next t's a_lane, sup, and Half 0 weights before 64 FMAs!
+        const vec4 sc1 = (eff_mode == 3u) ? (vec4(sub_i8) * cur_sup) : f32_sc;
+        const uvec4 h1_w0 = w0;
+        const uvec4 h1_w1 = w1;
+        const uvec4 h1_w2 = w2;
+
+        const uint nt = t + 1u;
+        if (nt < t_end) {
+          a_lane = A.data[nt * 32u + lane];
+          if (eff_mode == 3u && (nt & 7u) == 0u) {
+            const uvec2 dp = SupD4.data[(nt >> 3u) * n4 + c4];
+            sup_cached = vec4(unpackHalf2x16(dp.x), unpackHalf2x16(dp.y));
+          }
+          const uint ng16_0 = nt * 2u;
+          if (eff_mode == 3u) {
+            sub_i8 = SubS4.data[ng16_0 * n4 + c4];
+          } else {
+            f32_sc = F32Sc.data[ng16_0 * n4 + c4];
+          }
+          qb += 3u * n4;
+          w0 = Q4.data[qb + 0u * n4];
+          w1 = Q4.data[qb + 1u * n4];
+          w2 = Q4.data[qb + 2u * n4];
         }
-        acc = fma(gacc, sc, acc);
+
+        vec4 gacc1 = vec4(0.0);
+        fma_i6_word(h1_w0, h1_w2, false, cur_a, 16u, gacc1);
+        fma_i6_word(h1_w1, h1_w2, true, cur_a, 24u, gacc1);
+        acc = fma(gacc1, sc1, acc);
       }
     }
   } else {

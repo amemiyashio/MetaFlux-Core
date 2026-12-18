@@ -33,7 +33,16 @@ void main() {
   Vec4In P = Vec4In(pc.partials_addr);
   vec4 acc = vec4(0.0);
   const uint base = row * pc.split_k * n4 + col4;
-  for (uint p = 0u; p < pc.split_k; ++p) {
+  uint p = 0u;
+  for (; p + 3u < pc.split_k; p += 4u) {
+    const uint pb = base + p * n4;
+    const vec4 v0 = P.data[pb + 0u * n4];
+    const vec4 v1 = P.data[pb + 1u * n4];
+    const vec4 v2 = P.data[pb + 2u * n4];
+    const vec4 v3 = P.data[pb + 3u * n4];
+    acc += (v0 + v1) + (v2 + v3);
+  }
+  for (; p < pc.split_k; ++p) {
     acc += P.data[base + p * n4];
   }
   if (pc.bias_addr != 0ul) {
