@@ -301,14 +301,14 @@ void main() {
 
     if (sg_active) {
       if (SPEC_TILE_M == 128u) {
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b0, b1;
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a0, a1;
+        coopMatLoad(b0, smemB, cb + (sg_col + 0u) * SB_STRIDE + 0u, SB_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(b1, smemB, cb + (sg_col + 16u) * SB_STRIDE + 0u, SB_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(a0, smemA, ca + (sg_row + 0u) * SA_STRIDE + 0u, SA_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(a1, smemA, ca + (sg_row + 16u) * SA_STRIDE + 0u, SA_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
         [[unroll]] for (uint ks = 0u; ks < 2u; ++ks) {
           const uint kv = ks * 4u;
-          coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b0, b1;
-          coopMatLoad(b0, smemB, cb + (sg_col + 0u) * SB_STRIDE + kv, SB_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
-          coopMatLoad(b1, smemB, cb + (sg_col + 16u) * SB_STRIDE + kv, SB_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
-          coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a0, a1;
-          coopMatLoad(a0, smemA, ca + (sg_row + 0u) * SA_STRIDE + kv, SA_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-          coopMatLoad(a1, smemA, ca + (sg_row + 16u) * SA_STRIDE + kv, SA_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
           acc00 = coopMatMulAdd(a0, b0, acc00);
           acc01 = coopMatMulAdd(a0, b1, acc01);
           coopMatLoad(a0, smemA, ca + (sg_row + 32u) * SA_STRIDE + kv, SA_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
@@ -317,8 +317,18 @@ void main() {
           coopMatLoad(a1, smemA, ca + (sg_row + 48u) * SA_STRIDE + kv, SA_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
           acc20 = coopMatMulAdd(a0, b0, acc20);
           acc21 = coopMatMulAdd(a0, b1, acc21);
+          if (ks == 0u) {
+            coopMatLoad(a0, smemA, ca + (sg_row + 0u) * SA_STRIDE + 4u, SA_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+          }
           acc30 = coopMatMulAdd(a1, b0, acc30);
+          if (ks == 0u) {
+            coopMatLoad(b0, smemB, cb + (sg_col + 0u) * SB_STRIDE + 4u, SB_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+          }
           acc31 = coopMatMulAdd(a1, b1, acc31);
+          if (ks == 0u) {
+            coopMatLoad(a1, smemA, ca + (sg_row + 16u) * SA_STRIDE + 4u, SA_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b1, smemB, cb + (sg_col + 16u) * SB_STRIDE + 4u, SB_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+          }
         }
       } else if (SPEC_TILE_M == 16u) {
         // BM=16 has 1 accumulator (48 VGPRs << 64-VGPR cliff): unroll ks=0..1 and overlap

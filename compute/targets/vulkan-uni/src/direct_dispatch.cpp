@@ -238,7 +238,7 @@ constexpr std::array<ShaderSpec, SH_COUNT> kShaderSpecs = {{
                      {{{0U, 16U}, {1U, 0U}, {2U, 128U}, {}}}),
     // Fused FFN SwiGLU CoopMat: single template specialized over BM in {16,32,64,128} x BN in {64,128}.
     make_spec_shader("ggml_ffn_w4a16_coopmat128x128_swiglu", "ggml_ffn_w4a16_coopmat_swiglu", 64U, 4U,
-                     {{{0U, 128U}, {1U, 3U}, {2U, 128U}, {3U, 512U}}}),
+                     {{{0U, 128U}, {1U, 4U}, {2U, 128U}, {3U, 512U}}}),
     make_spec_shader("ggml_ffn_w4a16_coopmat128x64_swiglu", "ggml_ffn_w4a16_coopmat_swiglu", 64U, 4U,
                      {{{0U, 128U}, {1U, 0U}, {2U, 64U}, {3U, 256U}}}),
     make_spec_shader("ggml_ffn_w4a16_coopmat64_swiglu", "ggml_ffn_w4a16_coopmat_swiglu", 64U, 4U,
@@ -333,7 +333,7 @@ constexpr std::array<ShaderSpec, SH_COUNT> kShaderSpecs = {{
                      {{{0U, 3U}, {1U, 16U}, {2U, 0U}, {3U, 1U}}}),
     // Fused Precision-Preserving Affine U4 (Q4_K) FFN Gate+Up+SwiGLU -> Direct FP16 Output.
     make_spec_shader("ggml_ffn_affine_u4_coopmat128_swiglu", "ggml_ffn_affine_u4_coopmat_swiglu", 80U, 4U,
-                     {{{0U, 128U}, {1U, 2U}, {2U, 512U}, {3U, 128U}}}),
+                     {{{0U, 128U}, {1U, 4U}, {2U, 512U}, {3U, 128U}}}),
     make_spec_shader("ggml_ffn_affine_u4_coopmat64_swiglu", "ggml_ffn_affine_u4_coopmat_swiglu", 80U, 4U,
                      {{{0U, 64U}, {1U, 0U}, {2U, 256U}, {3U, 128U}}}),
     make_spec_shader("ggml_ffn_affine_u4_coopmat32_swiglu", "ggml_ffn_affine_u4_coopmat_swiglu", 80U, 4U,
