@@ -3327,9 +3327,9 @@ bool try_dispatch_gpu_sparse_attention(const mf_compute_attention_request* req,
   return true;
 }
 
-bool dispatch_attention(const mf_compute_attention_request* req,
-                        std::uint64_t sinks_va = 0U, std::uint64_t had_addr = 0U,
-                        std::uint32_t had_flags = 0U) noexcept {
+bool dispatch_attention_impl(const mf_compute_attention_request* req,
+                             std::uint64_t sinks_va, std::uint64_t had_addr,
+                             std::uint32_t had_flags) noexcept {
   if (!req || !req->out || !req->q || !req->k || !req->v || !req->dv || !req->n_head ||
       !req->n_head_kv || !req->n_q || !req->n_kv || !std::isfinite(req->scale)) {
     return false;
@@ -3457,7 +3457,7 @@ bool dispatch_attention(const mf_compute_attention_request* req,
         dpc.mask_pass = eff_mask_pass | pack_bit;
       }
       static int fa2_br128_cached = -1;
-      static std::uint32_t fa2_br128_min_kv = 2048U;
+      static std::uint32_t fa2_br128_min_kv = 512U;
       if (fa2_br128_cached < 0) {
         const char* env = std::getenv("MF_VK_FA2_BR128");
         fa2_br128_cached = (!env || std::strcmp(env, "0") != 0) ? 1 : 0;
@@ -3546,7 +3546,18 @@ bool dispatch_attention(const mf_compute_attention_request* req,
     }
 
     if (had_addr != 0U) {
-      return false;
+      if (sinks_va != 0U) {
+        return false;
+      }
+      std::uint64_t fwht_field = 0U;
+      std::uint32_t fwht_flags = 0U;
+      std::uint64_t coopmat_unused = 0U;
+      resolve_attn_hadamard(had_addr, had_flags, &fwht_field, &fwht_flags, &coopmat_unused);
+      if (fwht_flags != 16384U && fwht_flags != 32768U) {
+        return false;
+      }
+      pc.sinks_addr = fwht_field;
+      pc.mask_pass = eff_mask_pass | fwht_flags;
     }
     return submit_shader(SH_FLASH_ATTN_GQA128, &pc, sizeof(pc), req->n_head_kv * q_chunks, req->n_q,
                          1U);
@@ -3576,6 +3587,19 @@ bool dispatch_attention(const mf_compute_attention_request* req,
   pc.out_st_t = req->out_st_t;
   pc.mask_pass = eff_mask_pass;
   return submit_shader(SH_FLASH_ATTN_GENERIC, &pc, sizeof(pc), req->n_head, req->n_q, 1U);
+}
+
+bool dispatch_attention(const mf_compute_attention_request* req,
+                        std::uint64_t sinks_va = 0U, std::uint64_t had_addr = 0U,
+                        std::uint32_t had_flags = 0U) noexcept {
+  const std::uint32_t saved_attn_idx = g_tls_capture_attn_idx;
+  const bool ok = dispatch_attention_impl(req, sinks_va, had_addr, had_flags);
+  if (!ok && g_tls_capturing) {
+    // Roll back step_params slot consumption when a speculative fused attempt (e.g. had_addr != 0
+    // on single-pass GQA128) declines and the caller retries unfused attention for the same node.
+    g_tls_capture_attn_idx = saved_attn_idx;
+  }
+  return ok;
 }
 
 bool try_dispatch_gpu_sparse_attention_batch(
@@ -4146,15 +4170,15 @@ bool try_dispatch_gpu_sparse_attention_batch(
   return true;
 }
 
-bool dispatch_attention_batch(const mf_compute_attention_batch_request* breq,
-                              std::uint64_t had_addr = 0U,
-                              std::uint32_t had_flags = 0U) noexcept {
+bool dispatch_attention_batch_impl(const mf_compute_attention_batch_request* breq,
+                                   std::uint64_t had_addr,
+                                   std::uint32_t had_flags) noexcept {
   if (!breq || breq->n_streams == 0U || breq->n_streams > 32U) return false;
   const std::uint32_t n_streams = breq->n_streams;
   if (n_streams == 1U) {
     mf_compute_attention_request r = breq->base;
     if ((breq->disjoint_mask_bits & 1U) != 0U) r.mask_pass |= 2048U;
-    return dispatch_attention(&r, breq->sinks);
+    return dispatch_attention(&r, breq->sinks, had_addr, had_flags);
   }
   const mf_compute_attention_request* req = &breq->base;
   if (!req->out || !req->q || !req->k || !req->v || !req->dv || !req->n_head ||
@@ -4506,11 +4530,24 @@ bool dispatch_attention_batch(const mf_compute_attention_batch_request* breq,
     }
   }
 
+  std::uint64_t single_sinks = breq->sinks;
+  std::uint32_t single_mask_pass = eff_mask_pass;
   if (had_addr != 0U) {
-    return false;
+    if (breq->sinks != 0U) {
+      return false;
+    }
+    std::uint64_t fwht_field = 0U;
+    std::uint32_t fwht_flags = 0U;
+    std::uint64_t coopmat_unused = 0U;
+    resolve_attn_hadamard(had_addr, had_flags, &fwht_field, &fwht_flags, &coopmat_unused);
+    if (fwht_flags != 16384U && fwht_flags != 32768U) {
+      return false;
+    }
+    single_sinks = fwht_field;
+    single_mask_pass = eff_mask_pass | fwht_flags;
   }
 
-  // Fast Path D: Multi-stream parallel single-pass GQA128.
+  // Fast Path D: Multi-stream parallel single-pass GQA128 (supports fused in-register FWHT64/128!).
   for (std::uint32_t st = 0U; st < n_streams; ++st) {
     PcFlashAttnGqa128 pc{};
     pc.out_addr = req->out + static_cast<std::uint64_t>(st) * breq->out_stride_s;
@@ -4522,7 +4559,7 @@ bool dispatch_attention_batch(const mf_compute_attention_batch_request* breq,
                        : 0U;
     pc.ranges_addr = ranges_va[st];
     pc.step_params_addr = step_params_va[st];
-    pc.sinks_addr = breq->sinks;
+    pc.sinks_addr = single_sinks;
     pc.n_kv = req->n_kv;
     pc.n_head = req->n_head;
     pc.n_head_kv = req->n_head_kv;
@@ -4535,13 +4572,24 @@ bool dispatch_attention_batch(const mf_compute_attention_batch_request* breq,
     pc.mask_st_t = req->mask_st_t;
     pc.out_st_h = req->out_st_h;
     pc.out_st_t = req->out_st_t;
-    pc.mask_pass = eff_mask_pass;
+    pc.mask_pass = single_mask_pass;
     if (!submit_shader(SH_FLASH_ATTN_GQA128, &pc, sizeof(pc), req->n_head_kv * q_chunks,
                        req->n_q, 1U, st > 0U, st + 1U == n_streams)) {
       return false;
     }
   }
   return true;
+}
+
+bool dispatch_attention_batch(const mf_compute_attention_batch_request* breq,
+                              std::uint64_t had_addr = 0U,
+                              std::uint32_t had_flags = 0U) noexcept {
+  const std::uint32_t saved_attn_idx = g_tls_capture_attn_idx;
+  const bool ok = dispatch_attention_batch_impl(breq, had_addr, had_flags);
+  if (!ok && g_tls_capturing) {
+    g_tls_capture_attn_idx = saved_attn_idx;
+  }
+  return ok;
 }
 
 bool dispatch_matmul_fused(const mf_compute_matmul_request* req, mf_compute_matmul_result* res,
@@ -6653,13 +6701,18 @@ uint64_t mf_vk_graph_end_capture(bool commit) {
   if (!g_tls_capturing) {
     return 0U;
   }
-  const bool aborted = g_tls_capture_aborted;
+  auto& s = state();
+  bool step_params_overflow = false;
+  {
+    std::lock_guard lock(s.step_params_mu);
+    step_params_overflow = (g_tls_capture_attn_idx > s.last_step_params_count);
+  }
+  const bool aborted = g_tls_capture_aborted || step_params_overflow;
   const std::uint64_t cap_sp_d = g_tls_cap_sparse_dispatches;
   const std::uint64_t cap_sp_e = g_tls_cap_sparse_eval;
   const std::uint64_t cap_sp_s = g_tls_cap_sparse_sel;
   g_tls_capturing = false;
   g_tls_capture_aborted = false;
-  auto& s = state();
   mf_backend_graph_v1 graph = 0U;
   const mf_backend_status_v1 st = s.uni_ext->end_capture(s.instance, s.queue, &graph);
   if (st != MF_BACKEND_SUCCESS || graph == 0U) {

@@ -10,6 +10,7 @@
 #extension GL_EXT_buffer_reference2 : require
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_control_flow_attributes : require
 
 // Peak-Throughput Compacted-KV Software-Pipelined GQA-128 FlashAttention-2 (D=128, F16/Q8_0/Q4_0 KV):
 //   - Wave-0-only 512-token coarse uvec4 ballot skip + 16-active-token compactor into 3-slot LDS ring:
@@ -283,7 +284,10 @@ void main() {
   const bool v_q8 = split_kv ? ((pc.mask_pass & 128u) != 0u) : k_q8;
   const bool v_q4 = split_kv ? ((pc.mask_pass & 256u) != 0u) : k_q4;
   const bool is_causal = (pc.mask_pass & 16u) != 0u;
-  const bool has_sinks = ((pc.mask_pass & 32u) != 0u) && (pc.sinks_addr != 0ul);
+  const bool has_fwht64 = (pc.mask_pass & 16384u) != 0u;
+  const bool has_fwht128 = (pc.mask_pass & 32768u) != 0u;
+  const bool has_sinks =
+      ((pc.mask_pass & 32u) != 0u) && (pc.sinks_addr != 0ul) && !has_fwht64 && !has_fwht128;
   const bool k_quant = k_q8 || k_q4;
   const bool v_quant = v_q8 || v_q4;
 
@@ -470,7 +474,28 @@ void main() {
       }
       inv_l = (denom > 0.0) ? (1.0 / denom) : 0.0;
     }
-    const vec4 out_v = acc * inv_l;
+    vec4 out_v = acc * inv_l;
+    if (has_fwht64) {
+      // Zero-DRAM Wave32 in-register exact 64-pt Sylvester FWHT (2 independent 64-dim halves).
+      const float sc = uintBitsToFloat(uint(pc.sinks_addr & 0xFFFFFFFFul));
+      const vec4 t = vec4(out_v.x + out_v.y, out_v.x - out_v.y, out_v.z + out_v.w, out_v.z - out_v.w);
+      vec4 a = vec4(t.x + t.z, t.y + t.w, t.x - t.z, t.y - t.w);
+      [[unroll]] for (uint s = 1u; s <= 8u; s <<= 1u) {
+        const float sgn = ((lane & s) != 0u) ? -1.0 : 1.0;
+        a = fma(vec4(sgn), a, subgroupShuffleXor(a, s));
+      }
+      out_v = a * sc;
+    } else if (has_fwht128) {
+      // Zero-DRAM Wave32 in-register exact 128-pt Sylvester FWHT.
+      const float sc = uintBitsToFloat(uint(pc.sinks_addr & 0xFFFFFFFFul));
+      const vec4 t = vec4(out_v.x + out_v.y, out_v.x - out_v.y, out_v.z + out_v.w, out_v.z - out_v.w);
+      vec4 a = vec4(t.x + t.z, t.y + t.w, t.x - t.z, t.y - t.w);
+      [[unroll]] for (uint s = 1u; s <= 16u; s <<= 1u) {
+        const float sgn = ((lane & s) != 0u) ? -1.0 : 1.0;
+        a = fma(vec4(sgn), a, subgroupShuffleXor(a, s));
+      }
+      out_v = a * sc;
+    }
     if (out_f16) {
       const uint64_t o_row =
           pc.out_addr + (uint64_t(token) * uint64_t(pc.out_st_t) + uint64_t(head) * uint64_t(pc.out_st_h)) * 2ul;

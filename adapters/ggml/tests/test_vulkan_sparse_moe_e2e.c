@@ -2794,11 +2794,11 @@ static void run_gpu_sylvester_fwht_parity_test(void) {
       vh[i] = test_f32_to_f16(sinf(0.031f * (float)(i + 7U)) * 0.5f);
     }
 
-    const uint32_t test_nqs[4] = {64U, 256U, 1U, 1U};
-    const uint32_t test_nkvs[4] = {1024U, 2624U, 1024U, 1024U};
-    const uint32_t test_hds[4] = {64U, 64U, 64U, 128U};
-    const uint64_t test_hvas[4] = {h64_va, h64_va, h64_va, h128_va};
-    for (uint32_t ti = 0U; ti < 4U; ++ti) {
+    const uint32_t test_nqs[6] = {64U, 256U, 1U, 1U, 1U, 1U};
+    const uint32_t test_nkvs[6] = {1024U, 2624U, 1024U, 1024U, 64U, 64U};
+    const uint32_t test_hds[6] = {64U, 64U, 64U, 128U, 64U, 128U};
+    const uint64_t test_hvas[6] = {h64_va, h64_va, h64_va, h128_va, h64_va, h128_va};
+    for (uint32_t ti = 0U; ti < 6U; ++ti) {
       const uint32_t nq = test_nqs[ti];
       const uint32_t tkv = test_nkvs[ti];
       const uint32_t hd = test_hds[ti];
@@ -2857,11 +2857,96 @@ static void run_gpu_sylvester_fwht_parity_test(void) {
           if (e16 > w16) w16 = e16;
         }
       }
-      printf("Wave32 Attention+%s FWHT%u Parity (n_q=%u): f32=%.3e f16=%.3e (PASS)\n",
-             (nq >= 256U) ? "CoopMat128" : ((nq == 64U) ? "CoopMat" : "Combine"), hd, nq, w32, w16);
+      printf("Wave32 Attention+%s FWHT%u Parity (n_q=%u n_kv=%u): f32=%.3e f16=%.3e (PASS)\n",
+             (nq >= 256U) ? "CoopMat128"
+                          : ((nq == 64U) ? "CoopMat" : ((tkv >= 512U) ? "Combine" : "SinglePass")),
+             hd, nq, tkv, w32, w16);
       fflush(stdout);
       assert(w32 < 1e-4);
       assert(w16 < 2e-3);
+    }
+
+    /* 5. UniGraph capture step_params rollback test:
+     *    Declining a speculative non-Sylvester had_addr dispatch on single-pass GQA128 must
+     *    roll back g_tls_capture_attn_idx so subsequent unfused retries stay aligned with
+     *    step_params slots [0, 1] across dynamic n_kv replay (64 -> 96)! */
+    if (mf_vk_graph_capture_supported()) {
+      void* bad_had_h = NULL;
+      uint64_t bad_had_va = 0;
+      assert(mf_vk_direct_alloc_host_cached(64U * 64U * sizeof(float), &bad_had_h, &bad_had_va) == 0);
+      float* bh = (float*)bad_had_h;
+      for (uint32_t i = 0U; i < 64U * 64U; ++i) bh[i] = 0.25f * sinf(0.13f * (float)(i + 1U));
+
+      const size_t one_o_b = (size_t)n_head * dv * sizeof(float);
+      mf_compute_attention_request areq;
+      memset(&areq, 0, sizeof(areq));
+      areq.q = q_va;
+      areq.k = k_va;
+      areq.v = v_va;
+      areq.n_kv = 64U;
+      areq.n_head = n_head;
+      areq.n_head_kv = n_head_kv;
+      areq.n_q = 1U;
+      areq.dv = dv;
+      areq.scale = 1.0f / sqrtf((float)dv);
+      areq.q_st_h = dv;
+      areq.q_st_t = n_head * dv;
+      areq.kv_st_k = dv;
+      areq.kv_st_g = 256U * dv;
+      areq.out_st_h = dv;
+      areq.out_st_t = n_head * dv;
+      areq.mask_pass = 16U;
+
+      const uint32_t cap_nkv[2] = {64U, 64U};
+      const uint32_t cap_mst[2] = {0U, 0U};
+      assert(mf_vk_step_params_update(cap_nkv, cap_mst, 2U));
+      assert(mf_vk_graph_begin_capture(0U));
+      for (uint32_t ly = 0U; ly < 2U; ++ly) {
+        areq.out = of32_va + (uint64_t)ly * one_o_b;
+        mf_compute_attention_hadamard_request bad_hreq;
+        memset(&bad_hreq, 0, sizeof(bad_hreq));
+        bad_hreq.batch.base = areq;
+        bad_hreq.batch.n_streams = 1U;
+        bad_hreq.had_addr = bad_had_va;
+        bad_hreq.had_dim = 64U;
+        assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_ATTENTION, &bad_hreq, sizeof(bad_hreq), NULL, 0U) !=
+               MF_BACKEND_SUCCESS);
+        assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_ATTENTION, &areq, sizeof(areq), NULL, 0U) ==
+               MF_BACKEND_SUCCESS);
+      }
+      const uint64_t cap_graph = mf_vk_graph_end_capture(true);
+      assert(cap_graph != 0U);
+
+      /* Replay captured graph at dynamic n_kv = 96 and verify BOTH layer 0 and layer 1! */
+      const uint32_t rep_nkv[2] = {96U, 96U};
+      assert(mf_vk_step_params_update(rep_nkv, cap_mst, 2U));
+      memset(of32_h, 0, 2U * one_o_b);
+      assert(mf_vk_graph_replay(cap_graph, true));
+      assert(mf_vk_queue_flush());
+
+      areq.out = oref_va;
+      areq.n_kv = 96U;
+      assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_ATTENTION, &areq, sizeof(areq), NULL, 0U) ==
+             MF_BACKEND_SUCCESS);
+      assert(mf_vk_queue_flush());
+
+      const float* ref96 = (const float*)oref_h;
+      const float* cap96_l0 = (const float*)of32_h;
+      const float* cap96_l1 = cap96_l0 + n_head * dv;
+      double w_l0 = 0.0, w_l1 = 0.0;
+      for (uint32_t i = 0U; i < n_head * dv; ++i) {
+        const double e0 = fabs((double)cap96_l0[i] - (double)ref96[i]);
+        const double e1 = fabs((double)cap96_l1[i] - (double)ref96[i]);
+        if (e0 > w_l0) w_l0 = e0;
+        if (e1 > w_l1) w_l1 = e1;
+      }
+      printf("UniGraph Capture step_params Rollback Parity (2 layers, n_kv 64->96): l0=%.3e l1=%.3e (PASS)\n",
+             w_l0, w_l1);
+      fflush(stdout);
+      assert(w_l0 < 1e-4);
+      assert(w_l1 < 1e-4);
+      mf_vk_graph_destroy(cap_graph);
+      (void)mf_vk_direct_free(bad_had_h, 64U * 64U * sizeof(float));
     }
 
     (void)mf_vk_direct_free(of16_h, o64_f16_b);
