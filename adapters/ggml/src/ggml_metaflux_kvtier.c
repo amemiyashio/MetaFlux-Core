@@ -2832,7 +2832,7 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node,
             }
             float min_sc = -1.0e30f;
             uint32_t min_idx = 0U;
-            float prev_scores[BULK_N];
+            float wave_scores[2][BULK_N];
             mf_kv_prefetch_handle_t store_h;
             int store_active = 0;
             uint32_t prev_p = 0U;
@@ -2846,6 +2846,8 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node,
                 void * bptrs[BULK_N];
                 float blms[BULK_N][MF_KVTIER_SUMMARY_DIM];
                 uint32_t bhashes[BULK_N];
+                /* Pack stage[sb] + register INT8 landmarks + score against q_lm while the
+                 * previous wave's NVMe O_DIRECT write (stage[prev_sb]) is still in flight. */
                 kvtier_pack_wave_parallel(k, v, n_head_kv, p, bn, g_paged_pack_stage[sb],
                                           g_paged_page_bytes, blms, bhashes);
                 for (uint32_t bi = 0U; bi < bn; ++bi) {
@@ -2854,33 +2856,33 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node,
                     bpids[bi].layer_id = lid;
                     bpids[bi].chunk_idx = cp;
                     bptrs[bi] = g_paged_pack_stage[sb] + (size_t)bi * (size_t)g_paged_page_bytes;
+                    (void)mf_kv_sparse_router_register_page(g_kv_router, bpids[bi], blms[bi], MF_KVTIER_PAGE_TOKENS);
+                    kvtier_tenant_set_page_hash(ten, lid, cp, bhashes[bi]);
+                    wave_scores[sb][bi] = kvtier_dot_summary(q_lm, blms[bi]);
                 }
+                const int had_prev = store_active;
                 if (store_active) {
                     if (mf_kv_pager_finish_store_cold_batch(g_kv_pager, &store_h) != MF_KV_OK) {
                         return false;
                     }
-                    /* Pre-seed Turn-1 sink (0..1), recent (full-6..full-1), and running-Top-K
-                     * pages directly into host-DRAM L2 while still L3-hot in stage[prev_sb]
-                     * (eliminates synchronous NVMe reads on Token 0 of all 28 layers!). */
-                    kvtier_seed_wave_topk_l2(g_kv_pager, seq_id, lid, prev_p, prev_bn, recent_start,
-                                             g_paged_pack_stage[prev_sb], g_paged_page_bytes,
-                                             prev_scores, top_sc, top_pg, k_seed, &min_sc, &min_idx);
                     store_active = 0;
                 }
+                /* Submit stage[sb] NVMe write IMMEDIATELY after prev_sb finishes so the NVMe
+                 * queue has zero idle bubble, then overlap prev_sb Top-K L2 pre-seeding with
+                 * stage[sb]'s in-flight NVMe write wave! */
                 if (mf_kv_pager_begin_store_cold_batch(g_kv_pager, bpids, bptrs, bn, &store_h) != MF_KV_OK) {
                     return false;
                 }
                 store_active = 1;
+                if (had_prev) {
+                    kvtier_seed_wave_topk_l2(g_kv_pager, seq_id, lid, prev_p, prev_bn, recent_start,
+                                             g_paged_pack_stage[prev_sb], g_paged_page_bytes,
+                                             wave_scores[prev_sb], top_sc, top_pg, k_seed,
+                                             &min_sc, &min_idx);
+                }
                 prev_p = p;
                 prev_bn = bn;
                 prev_sb = sb;
-                /* Overlap sparse-router INT8 landmark registration, page-hash updates, and
-                 * Turn-1 query dot-scoring with the in-flight NVMe O_DIRECT write wave. */
-                for (uint32_t bi = 0U; bi < bn; ++bi) {
-                    (void)mf_kv_sparse_router_register_page(g_kv_router, bpids[bi], blms[bi], MF_KVTIER_PAGE_TOKENS);
-                    kvtier_tenant_set_page_hash(ten, lid, p + bi, bhashes[bi]);
-                    prev_scores[bi] = kvtier_dot_summary(q_lm, blms[bi]);
-                }
                 sb ^= 1U;
                 g_paged_pages_packed += bn;
                 g_sparse_pages_indexed += bn;
@@ -2892,7 +2894,8 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node,
                 }
                 kvtier_seed_wave_topk_l2(g_kv_pager, seq_id, lid, prev_p, prev_bn, recent_start,
                                          g_paged_pack_stage[prev_sb], g_paged_page_bytes,
-                                         prev_scores, top_sc, top_pg, k_seed, &min_sc, &min_idx);
+                                         wave_scores[prev_sb], top_sc, top_pg, k_seed,
+                                         &min_sc, &min_idx);
             }
             ten->paged_full_pages[lid] = full_pages;
         }
