@@ -99,7 +99,8 @@ class KvHttpServer {
   bool restore_slot_parallel_coalesced(const std::string& model,
                                        const std::string& prefix_key,
                                        uint64_t slot_id,
-                                       const std::string& res_key);
+                                       const std::string& res_key,
+                                       uint32_t cur_slots);
   bool save_slot_from_upstream(const std::string& model,
                                const std::string& prefix_key, uint64_t slot_id,
                                bool async_mode, double* out_upstream_ms,

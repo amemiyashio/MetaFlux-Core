@@ -663,6 +663,63 @@ int main() {
     mp4.shutdown();
   }
 
+  /* Phase 5: 10-slot (-np 10 > 8) cold-restore drain coalescing: verifies
+   * cur_slots > 8 uses the slot-scaled drain gate so all 10 restores finish
+   * uncontended before the first /completion enters upstream llama-server. */
+  {
+    MockUpstream mp10;
+    mp10.slot_dir = slot_dir;
+    mp10.expected_slot = upstream.expected_slot;
+    mp10.mock_slots = 10;
+    mp10.restore_delay_ms = 50;
+    mp10.start();
+
+    metaflux::kvd::KvDaemonEngine engine;
+    assert(engine.initialize(dopts) == MF_KV_OK);
+
+    metaflux::kvd::KvHttpServerConfig hcfg;
+    hcfg.listen_port = 0;
+    hcfg.upstream_port = mp10.port;
+    hcfg.slot_cache_dir = slot_dir;
+    hcfg.default_model = "Qwen2.5-7B";
+    metaflux::kvd::KvHttpServer srv(engine, hcfg);
+    int port = srv.start();
+    assert(port > 0);
+    std::thread srv_th([&]() { srv.serve_forever(); });
+
+    constexpr int kN = 10;
+    int sts[kN] = {};
+    std::string resps[kN];
+    std::thread ths[kN];
+    for (int i = 0; i < kN; ++i) {
+      std::string key = (i % 2 == 0) ? "sys-4k" : "sse-cold-key";
+      std::string body = "{\"kv_prefix_key\":\"" + key +
+                         "\",\"stream\":true,\"prompt\":\"SLOW_PROBE_250MS\"}";
+      ths[i] = std::thread([&, i, body]() {
+        resps[i] = http_request(static_cast<uint16_t>(port), "POST",
+                                "/completion", body, sts[i]);
+      });
+    }
+    for (int i = 0; i < kN; ++i) ths[i].join();
+    for (int i = 0; i < kN; ++i) {
+      assert(sts[i] == 200 && resps[i].find("warm-sse") != std::string::npos);
+    }
+    assert(mp10.restores_done_at_first_completion.load() == kN);
+    assert(mp10.max_inflight_completions.load() == kN);
+
+    int sst = 0;
+    std::string st_json = http_request(static_cast<uint16_t>(port), "GET",
+                                       "/v1/nvme/status", "", sst);
+    assert(sst == 200);
+    assert(st_json.find("\"num_slots\":10") != std::string::npos);
+    assert(st_json.find("\"max_concurrent_slots\":10") != std::string::npos);
+
+    srv.stop();
+    srv_th.join();
+    engine.shutdown();
+    mp10.shutdown();
+  }
+
   upstream.shutdown();
   std::error_code ec;
   fs::remove_all(dir, ec);

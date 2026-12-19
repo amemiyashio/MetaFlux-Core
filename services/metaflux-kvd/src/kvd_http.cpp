@@ -892,18 +892,20 @@ bool KvHttpServer::restore_slot_into_upstream(
   return ok;
 }
 
-/* Multi-slot concurrent cold-restore drain gate (active for -np 2..8): when a
- * burst of cold restores arrives across 2..8 slots (~150-400 ms total), let all
+/* Multi-slot concurrent cold-restore drain gate (active for all -np >= 2):
+ * when a burst of cold restores arrives across parallel slots, let all
  * in-flight /slots/K?action=restore calls finish uncontended across the 4-bank
  * CV memfd pool before forwarding /v1/chat/completions to llama-server so an
- * early stream's GPU decode does not starve sibling restores behind the
- * single-threaded upstream slot loop (bounded 600 ms cap prevents starvation;
- * zero wait when active_restores_ == 0, single-slot mode, or -np > 8 where
- * early GPU suffix-prefill overlap beats full-burst draining). */
+ * early stream's GPU decode never starves sibling restores behind the
+ * single-threaded upstream slot loop. The bounded slot-scaled cap (600..1600 ms
+ * for 2..16 slots) prevents indefinite stalling while eliminating >2 s upstream
+ * restore starvation spikes at -np 16; zero wait when active_restores_ == 0 or
+ * in single-slot mode. */
 bool KvHttpServer::restore_slot_parallel_coalesced(const std::string& model,
                                                    const std::string& prefix_key,
                                                    uint64_t slot_id,
-                                                   const std::string& res_key) {
+                                                   const std::string& res_key,
+                                                   uint32_t cur_slots) {
   {
     std::lock_guard<std::mutex> rg(restore_gate_mu_);
     active_restores_++;
@@ -929,8 +931,11 @@ bool KvHttpServer::restore_slot_parallel_coalesced(const std::string& model,
     std::unique_lock<std::mutex> rg(restore_gate_mu_);
     if (active_restores_ > 0U) {
       const uint64_t my_epoch = restore_gate_epoch_;
+      uint32_t cap_ms = cur_slots * 100U;
+      if (cap_ms < 600U) cap_ms = 600U;
+      if (cap_ms > 1600U) cap_ms = 1600U;
       const bool drained = restore_gate_cv_.wait_for(
-          rg, std::chrono::milliseconds(600), [this, my_epoch]() {
+          rg, std::chrono::milliseconds(cap_ms), [this, my_epoch]() {
             return active_restores_ == 0U || restore_gate_epoch_ != my_epoch ||
                    !running_.load();
           });
@@ -1528,15 +1533,9 @@ void KvHttpServer::handle_client(int client_fd) {
         resident_hit = true;
         slot_resident_skips_.fetch_add(1U);
       } else if (engine_.has_prefix_state(model, prefix_key)) {
-        if (par_slots && cur_slots <= 8U) {
+        if (par_slots) {
           restored_from_nvme = restore_slot_parallel_coalesced(
-              model, prefix_key, slot_id, res_key);
-        } else if (par_slots) {
-          if (restore_slot_into_upstream(model, prefix_key, slot_id, nullptr,
-                                         nullptr, nullptr, true)) {
-            restored_from_nvme = true;
-            set_slot_resident_key(slot_id, res_key);
-          }
+              model, prefix_key, slot_id, res_key, cur_slots);
         } else {
           std::lock_guard<std::mutex> up_lk(upstream_mu_);
           if (restore_slot_into_upstream(model, prefix_key, slot_id, nullptr,
@@ -1766,15 +1765,9 @@ std::string KvHttpServer::handle_request(const std::string& method,
         resident_hit = true;
         slot_resident_skips_.fetch_add(1U);
       } else if (engine_.has_prefix_state(model, prefix_key)) {
-        if (par_slots && cur_slots <= 8U) {
+        if (par_slots) {
           restored_from_nvme = restore_slot_parallel_coalesced(
-              model, prefix_key, slot_id, res_key);
-        } else if (par_slots) {
-          if (restore_slot_into_upstream(model, prefix_key, slot_id, nullptr,
-                                         nullptr, nullptr, true)) {
-            restored_from_nvme = true;
-            set_slot_resident_key(slot_id, res_key);
-          }
+              model, prefix_key, slot_id, res_key, cur_slots);
         } else {
           std::lock_guard<std::mutex> up_lk(upstream_mu_);
           if (restore_slot_into_upstream(model, prefix_key, slot_id, nullptr,
