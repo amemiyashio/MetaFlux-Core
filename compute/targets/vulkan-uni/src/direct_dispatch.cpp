@@ -688,6 +688,7 @@ struct AllocRecord {
   std::size_t bytes = 0U;
   bool host_cached = false;
   bool is_imported = false;
+  bool sparse_tracked = false;
 };
 
 struct MruEntry {
@@ -2257,6 +2258,10 @@ bool dispatch_rope(const mf_compute_rope_request* req, std::uint64_t version,
   return ok;
 }
 
+std::uint64_t find_sparse_fp_va_for_k_scatter(std::uint64_t dst_va, std::uint32_t kv_dst_rows,
+                                              std::uint64_t dst_stride) noexcept;
+void disable_sparse_fast_fp_for_k_range(std::uint64_t dst_va, std::uint64_t bytes) noexcept;
+
 bool dispatch_rope_kv(const mf_compute_rope_kv_request* req,
                       float ext_factor = 0.0f, float corr_low = 0.0f,
                       float corr_high = 0.0f) noexcept {
@@ -2292,6 +2297,8 @@ bool dispatch_rope_kv(const mf_compute_rope_kv_request* req,
   pc.n_dims = r->n_dims;
   pc.dst_rows = req->kv_dst_rows;
   pc.kv_fmt = kv_q4 ? 2U : (kv_q8 ? 1U : 0U);
+  disable_sparse_fast_fp_for_k_range(
+      req->kv_dst, static_cast<std::uint64_t>(req->kv_dst_rows) * req->kv_dst_stride);
   const bool ok = submit_shader(SH_ROPE_NEOX_KV, &pc, sizeof(pc), div_ceil(pairs, 64U),
                                 r->n_head, r->n_tokens, no_barrier, true);
   if (!ok) {
@@ -2490,6 +2497,9 @@ bool dispatch_rope_gemm_f32_small(const mf_compute_rope_gemm_f32_request* req) n
     const std::uint32_t n_tok = (r->n_head > 0U) ? (r->rows / r->n_head) : 0U;
     const bool tok_batched =
         dense_f32 && (r->n_head >= 4U) && (n_tok >= 16U) && (n_tok * r->n_head == r->rows);
+    const std::uint64_t kv_fp_va =
+        dense_f32 ? 0ULL
+                  : find_sparse_fp_va_for_k_scatter(req->dst, req->kv_dst_rows, req->kv_dst_stride);
     PcRopeGemmF32Small pc{req->dst,
                           r->src,
                           static_cast<std::uint64_t>(scale_bits),
@@ -2497,8 +2507,9 @@ bool dispatch_rope_gemm_f32_small(const mf_compute_rope_gemm_f32_request* req) n
                           req->kv_indices,
                           req->kv_dst_stride,
                           r->rows,
-                          req->n,
-                          r->head_dim,
+                          dense_f32 ? req->n : static_cast<std::uint32_t>(kv_fp_va & 0xFFFFFFFFULL),
+                          dense_f32 ? r->head_dim
+                                    : static_cast<std::uint32_t>(kv_fp_va >> 32ULL),
                           r->n_head,
                           r->n_dims,
                           req->kv_columns,
@@ -2542,6 +2553,10 @@ bool dispatch_rope_gemm_f32_small(const mf_compute_rope_gemm_f32_request* req) n
                         req->kv_indices, req->kv_dst_stride, r->rows,      req->n,
                         r->head_dim,     r->n_head,       r->n_dims,       req->kv_columns,
                         req->kv_dst_rows, req->flags & ~1U};
+  if (!dense_f32) {
+    disable_sparse_fast_fp_for_k_range(
+        req->dst, static_cast<std::uint64_t>(req->kv_dst_rows) * req->kv_dst_stride);
+  }
   const bool ok = submit_shader(sh, &pc, sizeof(pc), gx, div_ceil(r->rows, bm), 1U,
                                 no_barrier, true);
   if (!ok) {
@@ -2585,6 +2600,8 @@ bool dispatch_kv_rows(const mf_compute_kv_rows_request* r) noexcept {
   pc.rows = r->rows;
   pc.dst_rows = r->dst_rows;
   pc.flags = r->pad;
+  disable_sparse_fast_fp_for_k_range(
+      r->dst, static_cast<std::uint64_t>(r->dst_rows) * r->dst_stride);
   const bool no_barrier = (r->pad & 1U) != 0U;
   return submit_shader(SH_KV_SET_ROWS, &pc, sizeof(pc), gx, r->rows, 1U, no_barrier, true);
 }
@@ -2786,6 +2803,7 @@ bool ensure_attn_split_scratch_buf(std::size_t needed) noexcept {
 
 struct GpuSparseLayerEntry {
   std::uint64_t k_va = 0U;
+  std::uint64_t k_span_bytes = 0U;
   void* lm_cpu = nullptr;
   std::uint64_t lm_va = 0U;
   std::size_t lm_bytes = 0U;
@@ -2793,6 +2811,9 @@ struct GpuSparseLayerEntry {
   std::uint64_t fp_va = 0U;
   std::size_t fp_bytes = 0U;
   std::uint32_t max_pages = 0U;
+  std::uint64_t fp_bound_capture_seq = 0U;
+  bool tracked_k = false;
+  bool fast_fp_disabled = false;
 };
 
 struct GpuSparseGraphMeta {
@@ -2839,6 +2860,13 @@ struct GpuSparseState {
   std::uint32_t scratch_max_pages = 0U;
   std::uint32_t scratch_max_streams = 0U;
 
+  struct KvCapHint {
+    std::uint64_t dst_va = 0U;
+    std::uint32_t pages = 0U;
+  };
+  std::array<KvCapHint, 128U> kv_cap_hints{};
+  std::uint32_t kv_cap_hint_count = 0U;
+
   std::array<GpuSparseGraphMeta, kMaxGraphs> graphs{};
   std::uint32_t next_graph_slot = 0U;
 
@@ -2853,6 +2881,7 @@ GpuSparseState g_gpu_sparse{};
 thread_local std::uint64_t g_tls_cap_sparse_dispatches = 0U;
 thread_local std::uint64_t g_tls_cap_sparse_eval = 0U;
 thread_local std::uint64_t g_tls_cap_sparse_sel = 0U;
+thread_local std::uint64_t g_tls_capture_seq = 0U;
 
 struct GpuSparseConfig {
   bool enabled = false;
@@ -2895,6 +2924,8 @@ void reset_gpu_sparse_on_gen(std::uint64_t gen) noexcept {
   if (sp.gen == gen) return;
   sp.layers = {};
   sp.num_layers = 0U;
+  sp.kv_cap_hints = {};
+  sp.kv_cap_hint_count = 0U;
   sp.scores_cpu = nullptr;
   sp.scores_va = 0U;
   sp.scores_bytes = 0U;
@@ -3050,8 +3081,16 @@ bool alloc_gpu_sparse_desc_slot(std::uint64_t** out_cpu, std::uint64_t* out_va) 
 
 GpuSparseLayerEntry* ensure_gpu_sparse_layer(std::uint64_t k_va, std::uint32_t need_pages,
                                              std::uint32_t need_streams = 1U) noexcept {
-  if (!ensure_gpu_sparse_scratch(need_pages, need_streams)) return nullptr;
   auto& sp = g_gpu_sparse;
+  for (std::uint32_t i = 0U; i < sp.kv_cap_hint_count; ++i) {
+    if (sp.kv_cap_hints[i].dst_va == k_va) {
+      if (sp.kv_cap_hints[i].pages > need_pages && sp.kv_cap_hints[i].pages <= 16384U) {
+        need_pages = sp.kv_cap_hints[i].pages;
+      }
+      break;
+    }
+  }
+  if (!ensure_gpu_sparse_scratch(need_pages, need_streams)) return nullptr;
   std::uint32_t alloc_pages = 256U;
   while (alloc_pages < need_pages && alloc_pages < 4096U) alloc_pages <<= 1U;
   if (alloc_pages < need_pages) alloc_pages = need_pages;
@@ -3067,6 +3106,18 @@ GpuSparseLayerEntry* ensure_gpu_sparse_layer(std::uint64_t k_va, std::uint32_t n
     if (g_tls_capturing || sp.num_layers >= GpuSparseState::kMaxLayers) return nullptr;
     slot = &sp.layers[sp.num_layers++];
     slot->k_va = k_va;
+    slot->k_span_bytes = 0U;
+    slot->fp_bound_capture_seq = 0U;
+    slot->tracked_k = false;
+    slot->fast_fp_disabled = false;
+    auto& s = state();
+    std::shared_lock lock(s.alloc_mu);
+    for (const auto& r : s.allocs) {
+      if (k_va >= r.va_begin && k_va < r.va_end) {
+        slot->tracked_k = r.sparse_tracked;
+        break;
+      }
+    }
   }
 
   if (slot->lm_cpu == nullptr || slot->max_pages < need_pages) {
@@ -3090,12 +3141,124 @@ GpuSparseLayerEntry* ensure_gpu_sparse_layer(std::uint64_t k_va, std::uint32_t n
     slot->lm_bytes = lmb;
     slot->fp_bytes = fpb;
     slot->max_pages = alloc_pages;
+    slot->fp_bound_capture_seq = 0U;
     sp.pages_allocated.fetch_add(alloc_pages, std::memory_order_relaxed);
     if (sp.first_lm_va.load(std::memory_order_relaxed) == 0U) {
       sp.first_lm_va.store(slot->lm_va, std::memory_order_relaxed);
     }
   }
   return slot;
+}
+
+inline std::uint64_t sparse_k_span_bytes_for_req(const mf_compute_attention_request* req,
+                                                 std::uint32_t eff_mask_pass) noexcept {
+  const bool split_kv = (eff_mask_pass & 512U) != 0U;
+  const bool k_q8 = (eff_mask_pass & 4U) != 0U;
+  const bool k_q4 = (eff_mask_pass & 8U) != 0U;
+  const std::uint64_t elem_b =
+      split_kv ? (k_q8 ? 136ULL : (k_q4 ? 72ULL : 256ULL)) : ((k_q8 || k_q4) ? 1ULL : 2ULL);
+  const std::uint64_t rows_span = static_cast<std::uint64_t>(req->n_kv) * req->kv_st_k * elem_b;
+  const std::uint64_t heads_span =
+      static_cast<std::uint64_t>(req->n_head_kv) * req->kv_st_g * elem_b;
+  return std::max(rows_span, heads_span);
+}
+
+inline std::uint32_t resolve_sparse_fast_fp_bit(const GpuSparseLayerEntry* ly) noexcept {
+  static int fast_fp_cached = -1;
+  if (fast_fp_cached < 0) {
+    const char* env = std::getenv("MF_METAFLUX_SPARSE_FAST_FP");
+    fast_fp_cached = (!env || std::strcmp(env, "0") != 0) ? 1 : 0;
+  }
+  if (fast_fp_cached == 0 || ly == nullptr || !ly->tracked_k || ly->fast_fp_disabled) {
+    return 0U;
+  }
+  if (g_tls_capturing && ly->fp_bound_capture_seq != g_tls_capture_seq) {
+    return 0U;
+  }
+  return 1048576U;
+}
+
+std::uint64_t find_sparse_fp_va_for_k_scatter(std::uint64_t dst_va, std::uint32_t kv_dst_rows,
+                                              std::uint64_t dst_stride) noexcept {
+  const std::uint64_t gen = mf_vk_direct_generation();
+  if (!gen || dst_va == 0U || kv_dst_rows == 0U || dst_stride == 0U) {
+    return 0U;
+  }
+  reset_gpu_sparse_on_gen(gen);
+  const std::uint32_t need_kv_pages = div_ceil(kv_dst_rows, 64U);
+  if (need_kv_pages <= 16384U) {
+    bool found_hint = false;
+    for (std::uint32_t i = 0U; i < g_gpu_sparse.kv_cap_hint_count; ++i) {
+      if (g_gpu_sparse.kv_cap_hints[i].dst_va == dst_va) {
+        if (need_kv_pages > g_gpu_sparse.kv_cap_hints[i].pages) {
+          g_gpu_sparse.kv_cap_hints[i].pages = need_kv_pages;
+        }
+        found_hint = true;
+        break;
+      }
+    }
+    if (!found_hint && g_gpu_sparse.kv_cap_hint_count < g_gpu_sparse.kv_cap_hints.size()) {
+      g_gpu_sparse.kv_cap_hints[g_gpu_sparse.kv_cap_hint_count++] = {dst_va, need_kv_pages};
+    }
+  }
+  if (g_gpu_sparse.num_layers == 0U) {
+    return 0U;
+  }
+  const std::uint64_t write_end = dst_va + static_cast<std::uint64_t>(kv_dst_rows) * dst_stride;
+  GpuSparseLayerEntry* unique_match = nullptr;
+  std::uint32_t overlap_count = 0U;
+  for (std::uint32_t i = 0U; i < g_gpu_sparse.num_layers; ++i) {
+    auto& ly = g_gpu_sparse.layers[i];
+    if (ly.k_va == 0U) continue;
+    const std::uint64_t ly_end = ly.k_va + std::max<std::uint64_t>(ly.k_span_bytes, 1ULL);
+    if (ly.k_va < write_end && dst_va < ly_end) {
+      ++overlap_count;
+      unique_match = &ly;
+    }
+  }
+  if (overlap_count == 0U) {
+    return 0U;
+  }
+  if (overlap_count == 1U && unique_match->k_va == dst_va && !unique_match->fast_fp_disabled) {
+    if (need_kv_pages > unique_match->max_pages && need_kv_pages <= 16384U && !g_tls_capturing) {
+      unique_match = ensure_gpu_sparse_layer(dst_va, need_kv_pages);
+    }
+    if (unique_match != nullptr && unique_match->fp_va != 0U &&
+        need_kv_pages <= unique_match->max_pages) {
+      unique_match->k_span_bytes = std::max(
+          unique_match->k_span_bytes, static_cast<std::uint64_t>(kv_dst_rows) * dst_stride);
+      if (g_tls_capturing) {
+        unique_match->fp_bound_capture_seq = g_tls_capture_seq;
+      }
+      return unique_match->fp_va;
+    }
+  }
+  for (std::uint32_t i = 0U; i < g_gpu_sparse.num_layers; ++i) {
+    auto& ly = g_gpu_sparse.layers[i];
+    if (ly.k_va == 0U) continue;
+    const std::uint64_t ly_end = ly.k_va + std::max<std::uint64_t>(ly.k_span_bytes, 1ULL);
+    if (ly.k_va < write_end && dst_va < ly_end) {
+      ly.fast_fp_disabled = true;
+    }
+  }
+  return 0U;
+}
+
+void disable_sparse_fast_fp_for_k_range(std::uint64_t dst_va, std::uint64_t bytes) noexcept {
+  const std::uint64_t gen = mf_vk_direct_generation();
+  if (!gen || g_gpu_sparse.gen != gen || g_gpu_sparse.num_layers == 0U || dst_va == 0U ||
+      bytes == 0U) {
+    return;
+  }
+  const std::uint64_t write_end = dst_va + bytes;
+  for (std::uint32_t i = 0U; i < g_gpu_sparse.num_layers; ++i) {
+    auto& ly = g_gpu_sparse.layers[i];
+    if (ly.k_va == 0U) continue;
+    const std::uint64_t ly_end = ly.k_va + std::max<std::uint64_t>(ly.k_span_bytes, 1ULL);
+    if (ly.k_va < write_end && dst_va < ly_end) {
+      ly.fast_fp_disabled = true;
+    }
+  }
 }
 
 inline std::uint32_t select_coopmat_pack_heads(std::uint32_t n_q, std::uint32_t group) noexcept {
@@ -3136,6 +3299,8 @@ bool try_dispatch_gpu_sparse_attention(const mf_compute_attention_request* req,
   if (layer == nullptr) {
     return false;
   }
+  layer->k_span_bytes =
+      std::max(layer->k_span_bytes, sparse_k_span_bytes_for_req(req, eff_mask_pass));
 
   const std::uint32_t group = req->n_head / req->n_head_kv;
   const std::uint32_t pack_heads = select_coopmat_pack_heads(req->n_q, group);
@@ -3213,7 +3378,8 @@ bool try_dispatch_gpu_sparse_attention(const mf_compute_attention_request* req,
     fpc.max_pages = launch_pages;
     fpc.sink_pages = cfg.sink_pages;
     fpc.recent_pages = cfg.recent_pages;
-    fpc.flags = (eff_mask_pass & (1U | 4U | 8U | 512U));
+    fpc.flags =
+        (eff_mask_pass & (1U | 4U | 8U | 512U)) | resolve_sparse_fast_fp_bit(layer);
     fpc.n_q = total_k;
     fpc.q_st_t = req->q_st_t;
     if (!submit_shader(SH_KV_SPARSE_SCORE_TOPK, &fpc, sizeof(fpc), 1U, 1U, 1U, false, false)) {
@@ -3482,6 +3648,8 @@ bool try_dispatch_gpu_sparse_attention_unified(
   if (layer == nullptr) {
     return false;
   }
+  layer->k_span_bytes =
+      std::max(layer->k_span_bytes, sparse_k_span_bytes_for_req(req, eff_mask_pass));
   const std::uint32_t max_pages_cap = std::min<std::uint32_t>(layer->max_pages, 4096U);
 
   std::uint32_t num_splits = 1U;
@@ -3521,6 +3689,13 @@ bool try_dispatch_gpu_sparse_attention_unified(
     e[6] = g_gpu_sparse.sel_va + static_cast<std::uint64_t>(st) * g_gpu_sparse.sel_stride;
     e[7] = req->mask;
   }
+  static int page_az_cached = -1;
+  if (page_az_cached < 0) {
+    const char* env = std::getenv("MF_METAFLUX_UNIFIED_PAGE_AZ");
+    page_az_cached = (!env || std::strcmp(env, "0") != 0) ? 1 : 0;
+  }
+  const std::uint32_t page_az_bit = (page_az_cached != 0) ? 524288U : 0U;
+  const std::uint32_t fast_fp_bit = resolve_sparse_fast_fp_bit(layer);
   std::uint64_t pids_cache_va = 0U;
   const std::uint32_t pids_cache_bit =
       resolve_unified_pids_cache_flags(req, 1U, n_q, &pids_cache_va);
@@ -3536,7 +3711,8 @@ bool try_dispatch_gpu_sparse_attention_unified(
   fpc.max_pages = max_pages_cap;
   fpc.sink_pages = cfg.sink_pages;
   fpc.recent_pages = cfg.recent_pages;
-  fpc.flags = (eff_mask_pass & (1U | 4U | 8U | 512U)) | 8192U | 16384U | pids_cache_bit;
+  fpc.flags = (eff_mask_pass & (1U | 4U | 8U | 512U)) | 8192U | 16384U | pids_cache_bit |
+              page_az_bit | fast_fp_bit;
   fpc.n_q = total_k;
   fpc.q_st_t = req->mask_st_t;
   if (!submit_shader(SH_KV_SPARSE_SCORE_TOPK, &fpc, sizeof(fpc), n_q, 1U, 1U, false, false)) {
@@ -3873,6 +4049,8 @@ bool try_dispatch_gpu_sparse_attention_unified_suffix(
   if (layer == nullptr) {
     return false;
   }
+  layer->k_span_bytes =
+      std::max(layer->k_span_bytes, sparse_k_span_bytes_for_req(req, eff_mask_pass));
   const std::uint32_t max_pages_cap = std::min<std::uint32_t>(layer->max_pages, 4096U);
 
   // Stage 1+2: Single-dispatch per-segment mask compaction + dual-anchor (q_last + q_mid)
@@ -3913,7 +4091,8 @@ bool try_dispatch_gpu_sparse_attention_unified_suffix(
   fpc.sink_pages = cfg.sink_pages;
   fpc.recent_pages = cfg.recent_pages;
   fpc.flags = (eff_mask_pass & (1U | 4U | 8U | 512U)) | 8192U | 16384U |
-              (q_is_f16 ? 32768U : 0U) | 65536U | pids_cache_bit;
+              (q_is_f16 ? 32768U : 0U) | 65536U | pids_cache_bit |
+              resolve_sparse_fast_fp_bit(layer);
   fpc.n_q = total_k;
   fpc.q_st_t = req->mask_st_t;
   if (!submit_shader(SH_KV_SPARSE_SCORE_TOPK, &fpc, sizeof(fpc), num_segs, 1U, 1U, false, false)) {
@@ -6301,6 +6480,8 @@ bool dispatch_dense_f32_matmul_kv(const mf_compute_dense_f32_matmul_kv_request* 
     return false;
   }
   const bool allow_wmma = (r->flags & 32U) != 0U;
+  disable_sparse_fast_fp_for_k_range(
+      r->dst_kv, static_cast<std::uint64_t>(r->dst_rows) * r->dst_stride);
   const HadamardDetectEntry* had =
       ((r->n == 64U && r->k == 64U) || (r->n == 128U && r->k == 128U))
           ? detect_sylvester_hadamard(r->b, r->n)
@@ -6782,8 +6963,20 @@ int mf_vk_direct_free(void* host, size_t bytes) {
   if (va_begin != 0U && va_end > va_begin && g_gpu_sparse.gen == s.generation.load(std::memory_order_acquire)) {
     for (std::uint32_t i = 0U; i < g_gpu_sparse.num_layers; ++i) {
       auto& ly = g_gpu_sparse.layers[i];
-      if (ly.k_va >= va_begin && ly.k_va < va_end && ly.fp_cpu != nullptr && ly.fp_bytes > 0U) {
-        std::memset(ly.fp_cpu, 0, ly.fp_bytes);
+      if (ly.k_va >= va_begin && ly.k_va < va_end) {
+        if (ly.fp_cpu != nullptr && ly.fp_bytes > 0U) {
+          std::memset(ly.fp_cpu, 0, ly.fp_bytes);
+        }
+        ly.tracked_k = false;
+        ly.fast_fp_disabled = false;
+        ly.fp_bound_capture_seq = 0U;
+      }
+    }
+    for (std::uint32_t i = 0U; i < g_gpu_sparse.kv_cap_hint_count; ++i) {
+      if (g_gpu_sparse.kv_cap_hints[i].dst_va >= va_begin &&
+          g_gpu_sparse.kv_cap_hints[i].dst_va < va_end) {
+        g_gpu_sparse.kv_cap_hints[i].dst_va = 0U;
+        g_gpu_sparse.kv_cap_hints[i].pages = 0U;
       }
     }
   }
@@ -7050,6 +7243,71 @@ void mf_vk_direct_sparse_attn_stats(mf_vk_sparse_attn_stats_t* out_stats) {
   out_stats->tokens_evaluated = g_gpu_sparse.tokens_eval.load(std::memory_order_relaxed);
   out_stats->tokens_selected = g_gpu_sparse.tokens_sel.load(std::memory_order_relaxed);
   out_stats->landmark_gpu_va = g_gpu_sparse.first_lm_va.load(std::memory_order_relaxed);
+}
+
+void mf_vk_direct_mark_sparse_tracked(const void* host_base) {
+  if (host_base == nullptr || !ensure_initialized()) return;
+  auto& s = state();
+  const auto addr = reinterpret_cast<std::uintptr_t>(host_base);
+  std::uint64_t va_begin = 0U;
+  std::uint64_t va_end = 0U;
+  {
+    std::unique_lock lock(s.alloc_mu);
+    const auto it = std::lower_bound(
+        s.allocs.begin(), s.allocs.end(), addr,
+        [](const AllocRecord& r, std::uintptr_t a) { return r.host_begin < a; });
+    if (it != s.allocs.end() && it->host_begin == addr) {
+      it->sparse_tracked = true;
+      va_begin = it->va_begin;
+      va_end = it->va_end;
+    }
+  }
+  if (va_begin != 0U && va_end > va_begin &&
+      g_gpu_sparse.gen == s.generation.load(std::memory_order_acquire)) {
+    for (std::uint32_t i = 0U; i < g_gpu_sparse.num_layers; ++i) {
+      auto& ly = g_gpu_sparse.layers[i];
+      if (ly.k_va >= va_begin && ly.k_va < va_end) {
+        ly.tracked_k = true;
+      }
+    }
+  }
+}
+
+void mf_vk_direct_invalidate_sparse_host_range(const void* host_ptr, size_t bytes) {
+  if (host_ptr == nullptr || bytes == 0U || g_gpu_sparse.num_layers == 0U || !ensure_initialized()) {
+    return;
+  }
+  auto& s = state();
+  const std::uint64_t gen = s.generation.load(std::memory_order_acquire);
+  if (g_gpu_sparse.gen != gen) return;
+  const auto addr = reinterpret_cast<std::uintptr_t>(host_ptr);
+  const auto end = addr + bytes;
+  std::uint64_t va0 = 0U;
+  std::uint64_t va1 = 0U;
+  {
+    std::shared_lock lock(s.alloc_mu);
+    const auto it = std::upper_bound(
+        s.allocs.begin(), s.allocs.end(), addr,
+        [](std::uintptr_t a, const AllocRecord& r) { return a < r.host_begin; });
+    if (it != s.allocs.begin()) {
+      const auto& r = *(it - 1);
+      if (addr >= r.host_begin && addr < r.host_end) {
+        const std::uintptr_t clamped_end = std::min(end, r.host_end);
+        va0 = r.va_begin + static_cast<std::uint64_t>(addr - r.host_begin);
+        va1 = r.va_begin + static_cast<std::uint64_t>(clamped_end - r.host_begin);
+      }
+    }
+  }
+  if (va0 == 0U || va1 <= va0) return;
+  for (std::uint32_t i = 0U; i < g_gpu_sparse.num_layers; ++i) {
+    auto& ly = g_gpu_sparse.layers[i];
+    if (ly.k_va == 0U || ly.fp_cpu == nullptr || ly.fp_bytes == 0U) continue;
+    const std::uint64_t ly_end = ly.k_va + std::max<std::uint64_t>(ly.k_span_bytes, 1ULL);
+    if (ly.k_va < va1 && va0 < ly_end) {
+      std::memset(ly.fp_cpu, 0, ly.fp_bytes);
+      ly.fast_fp_disabled = false;
+    }
+  }
 }
 
 bool mf_vk_direct_nvme_paged_flash_attn_quant_had(uint64_t out_va, uint64_t q_va,
@@ -7393,6 +7651,7 @@ bool mf_vk_graph_begin_capture(uint32_t slot_index) {
   for (auto& sl : g_attn_ranges_tls.slots) sl.valid = false;
   g_attn_ranges_tls.next_slot = 0U;
   g_unified_pids_tls.valid = false;
+  ++g_tls_capture_seq;
 
   if (s.uni_ext->begin_capture(s.instance, s.queue) != MF_BACKEND_SUCCESS) {
     return false;

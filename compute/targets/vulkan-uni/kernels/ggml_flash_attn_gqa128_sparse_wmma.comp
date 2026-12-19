@@ -192,21 +192,24 @@ void load_kv_quant_block32(uint64_t row_addr, uint blk, bool is_q4, uint dst_row
 }
 
 uint next_valid_page(uint64_t sel_addr, uint start_p, uint end_p, uint kv_end,
-                     out uint out_page_kv, out uint out_page_len) {
+                     out uint out_page_kv, out uint out_page_len, out bool out_all_zero) {
   for (uint p = start_p; p < end_p; ++p) {
-    const int pid = I32In(sel_addr).data[p];
-    if (pid < 0) {
+    const int raw_pid = I32In(sel_addr).data[p];
+    if (raw_pid < 0) {
       break;
     }
-    const uint pkv = uint(pid) << 6u;
+    const uint pid = uint(raw_pid) & 0x3FFFFFFFu;
+    const uint pkv = pid << 6u;
     if (pkv < kv_end) {
       out_page_kv = pkv;
       out_page_len = min(64u, kv_end - pkv);
+      out_all_zero = ((uint(raw_pid) & 0x40000000u) != 0u) && (out_page_len == 64u);
       return p;
     }
   }
   out_page_kv = 0u;
   out_page_len = 0u;
+  out_all_zero = false;
   return end_p;
 }
 
@@ -374,14 +377,16 @@ void main() {
   // right before Q hoist; Stage 4 overlaps page p+1's Q8_0 K loads with the 8 P x V WMMAs.
   uint page_kv = 0u;
   uint page_len = 0u;
-  uint cur_p = next_valid_page(selected_pages_addr, my_p_start, my_p_end, kv_end, page_kv, page_len);
+  bool page_all_zero = false;
+  uint cur_p = next_valid_page(selected_pages_addr, my_p_start, my_p_end, kv_end, page_kv,
+                               page_len, page_all_zero);
 
   uint16_t kq0_ex = uint16_t(0u), kq1_ex = uint16_t(0u);
   uvec4 kq0_v0 = uvec4(0u), kq0_v1 = uvec4(0u);
   uvec4 kq1_v0 = uvec4(0u), kq1_v1 = uvec4(0u);
   uint16_t pre_mask = uint16_t(0xFC00u);
   if (cur_p < my_p_end && k_q8) {
-    if (has_mask && !exact_zero && tid < 64u) {
+    if (has_mask && !exact_zero && !page_all_zero && tid < 64u) {
       pre_mask = (tid < page_len) ? U16In(mask_addr).data[page_kv + tid] : uint16_t(0xFC00u);
     }
     const uint64_t k_p0_base =
@@ -437,7 +442,7 @@ void main() {
   while (cur_p < my_p_end) {
     // Stage 1: Unpack prefetched Q8_0 K (or load F16/Q4_0 K) into smemKV[0..63] (+ page mask)
     if (k_q8) {
-      if (has_mask && !exact_zero && tid < 64u) {
+      if (has_mask && !exact_zero && !page_all_zero && tid < 64u) {
         smemMask[tid] = pre_mask;
       }
       const uint kb0_off = load_j0 * KV_STRIDE + load_blk * 8u;
@@ -453,7 +458,7 @@ void main() {
         for (uint g = 0u; g < 8u; ++g) smemKV[kb1_off + g] = uvec2(0u);
       }
     } else {
-      if (has_mask && !exact_zero && tid < 64u) {
+      if (has_mask && !exact_zero && !page_all_zero && tid < 64u) {
         smemMask[tid] = (tid < page_len) ? U16In(mask_addr).data[page_kv + tid] : uint16_t(0xFC00u);
       }
       const uint64_t k_p0_base =
@@ -512,8 +517,9 @@ void main() {
     bool sg_active = false;
     if (sg_has_toks) {
       const uint sg_len = min(16u, page_len - sg_kv_row);
+      const bool page_zero = !has_mask || page_all_zero;
       uint my_mb = 0u;
-      if (has_mask && lane < 16u) {
+      if (!page_zero && lane < 16u) {
         if (exact_zero) {
           const uint k_idx = page_kv + sg_kv_row + lane;
           my_mb = (lane < sg_len && k_idx >= exact_begin && k_idx < exact_end) ? 0u : 0xFC00u;
@@ -521,9 +527,9 @@ void main() {
           my_mb = (lane < sg_len) ? uint(smemMask[sg_kv_row + lane]) : 0xFC00u;
         }
       }
-      const bool sg_any_unmasked = !has_mask || subgroupAny(lane < sg_len && my_mb != 0xFC00u);
+      const bool sg_any_unmasked = page_zero || subgroupAny(lane < sg_len && my_mb != 0xFC00u);
       const bool sg_all_zero_mask =
-          !has_mask || (sg_len == 16u && subgroupAll(lane >= 16u || my_mb == 0u));
+          page_zero || (sg_len == 16u && subgroupAll(lane >= 16u || my_mb == 0u));
       if (sg_any_unmasked) {
         coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> s =
             coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
@@ -700,9 +706,11 @@ void main() {
     // latency overlaps with the 8 P x V WMMAs (reusing dead vq*/vals[] registers).
     uint nxt_pkv = 0u;
     uint nxt_plen = 0u;
-    const uint nxt_p = next_valid_page(selected_pages_addr, cur_p + 1u, my_p_end, kv_end, nxt_pkv, nxt_plen);
+    bool nxt_all_zero = false;
+    const uint nxt_p = next_valid_page(selected_pages_addr, cur_p + 1u, my_p_end, kv_end,
+                                       nxt_pkv, nxt_plen, nxt_all_zero);
     if (nxt_p < my_p_end && k_q8) {
-      if (has_mask && !exact_zero && tid < 64u) {
+      if (has_mask && !exact_zero && !nxt_all_zero && tid < 64u) {
         pre_mask = (tid < nxt_plen) ? U16In(mask_addr).data[nxt_pkv + tid] : uint16_t(0xFC00u);
       }
       const uint64_t k_n0_base =
@@ -750,6 +758,7 @@ void main() {
     cur_p = nxt_p;
     page_kv = nxt_pkv;
     page_len = nxt_plen;
+    page_all_zero = nxt_all_zero;
     if (cur_p < my_p_end) {
       barrier();
     }

@@ -95,6 +95,8 @@ typedef struct mf_vk_sparse_attn_stats_s {
   uint64_t landmark_gpu_va;
 } mf_vk_sparse_attn_stats_t;
 void mf_vk_direct_sparse_attn_stats(mf_vk_sparse_attn_stats_t *out_stats);
+void mf_vk_direct_mark_sparse_tracked(const void *host_base);
+void mf_vk_direct_invalidate_sparse_host_range(const void *host_ptr, size_t bytes);
 
 /* Launch indirect NVMe-paged Sparse FlashAttention (D=128, F16 KV, 64-tok pages)
  * directly on a mf_kv_pager_t ImportedHost GPU BDA hot slab. */

@@ -198,7 +198,7 @@ void advance_sparse_tile(uint64_t sel_addr, uint p_end, uint t_end, inout uint p
   }
   while (p_idx < p_end) {
     const int pid = I32In(sel_addr).data[p_idx];
-    if (pid >= 0 && (uint(pid) * 4u + sub_tile) < t_end) {
+    if (pid >= 0 && ((uint(pid) & 0x3FFFFFFFu) * 4u + sub_tile) < t_end) {
       return;
     }
     sub_tile = 0u;
@@ -225,7 +225,7 @@ void collect_batch16_sparse(uint slot, uint64_t sel_addr, uint p_end, uint64_t m
         ++p_idx;
         continue;
       }
-      const uint tile = uint(pid) * 4u + sub_tile;
+      const uint tile = (uint(pid) & 0x3FFFFFFFu) * 4u + sub_tile;
       if (tile >= t_end) {
         sub_tile = 0u;
         ++p_idx;

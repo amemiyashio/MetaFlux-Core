@@ -644,7 +644,7 @@ void main() {
       const int pid0 = I32In(sinks_addr).data[0];
       valid0 = (pid0 >= 0);
       if (valid0) {
-        kv0 = uint(pid0) * 64u;
+        kv0 = (uint(pid0) & 0x3FFFFFFFu) * 64u;
         valid0 = (kv0 < kv_end);
       }
     }
@@ -705,7 +705,7 @@ void main() {
       if (pid < 0) {
         break;
       } else {
-        kv_start = uint(pid) * 64u + ((tile_iter & 1u) * BC);
+        kv_start = (uint(pid) & 0x3FFFFFFFu) * 64u + ((tile_iter & 1u) * BC);
         if (kv_start >= kv_end || (wg_exact_zero_mask && (kv_start + BC) <= wg_exact_begin)) {
           tile_active = false;
         }
@@ -1005,7 +1005,7 @@ void main() {
         const int npid = I32In(sinks_addr).data[nxt_iter >> 1u];
         nxt_valid = (npid >= 0);
         if (nxt_valid) {
-          nxt_kv = uint(npid) * 64u + ((nxt_iter & 1u) * BC);
+          nxt_kv = (uint(npid) & 0x3FFFFFFFu) * 64u + ((nxt_iter & 1u) * BC);
           nxt_valid = (nxt_kv < kv_end);
         }
       }

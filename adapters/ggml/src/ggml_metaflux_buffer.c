@@ -371,8 +371,12 @@ uint64_t mf_buffer_host_write_generation(void) {
 void metaflux_buffer_copy_set(struct ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     (void) mf_queue_flush();
     atomic_fetch_add_explicit(&g_mf_buffer_host_write_gen, 1ULL, memory_order_release);
+    void * dst = (char *) tensor->data + offset;
+#ifdef METAFLUX_GGML_BACKEND_VULKAN
+    mf_vk_direct_invalidate_sparse_host_range(dst, size);
+#endif
     const uint64_t started = mf_repo_measurement_start();
-    metaflux_parallel_memcpy((char *) tensor->data + offset, data, size, true);
+    metaflux_parallel_memcpy(dst, data, size, true);
     mf_repo_measurement_transfer(started);
 }
 
@@ -416,7 +420,11 @@ static void metaflux_buffer_memset(ggml_backend_buffer_t buffer, struct ggml_ten
     (void) buffer;
     (void) mf_queue_flush();
     atomic_fetch_add_explicit(&g_mf_buffer_host_write_gen, 1ULL, memory_order_release);
-    metaflux_parallel_memset((char *) tensor->data + offset, value, size);
+    void * dst = (char *) tensor->data + offset;
+#ifdef METAFLUX_GGML_BACKEND_VULKAN
+    mf_vk_direct_invalidate_sparse_host_range(dst, size);
+#endif
+    metaflux_parallel_memset(dst, value, size);
 }
 
 static void metaflux_buffer_set(ggml_backend_buffer_t buffer, struct ggml_tensor * tensor, const void * data,
@@ -455,6 +463,9 @@ static bool metaflux_buffer_cpy_tensor(ggml_backend_buffer_t buffer, const struc
     }
     (void) mf_queue_flush();
     atomic_fetch_add_explicit(&g_mf_buffer_host_write_gen, 1ULL, memory_order_release);
+#ifdef METAFLUX_GGML_BACKEND_VULKAN
+    mf_vk_direct_invalidate_sparse_host_range(dst->data, nbytes);
+#endif
     if (nbytes == 0 || src->data == dst->data) {
         return true;
     }
@@ -473,6 +484,9 @@ static bool metaflux_buffer_cpy_tensor(ggml_backend_buffer_t buffer, const struc
 static void metaflux_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
     (void) mf_queue_flush();
     atomic_fetch_add_explicit(&g_mf_buffer_host_write_gen, 1ULL, memory_order_release);
+#ifdef METAFLUX_GGML_BACKEND_VULKAN
+    mf_vk_direct_invalidate_sparse_host_range(buffer->context, buffer->size);
+#endif
     metaflux_parallel_memset(buffer->context, value, buffer->size);
 }
 
@@ -497,6 +511,9 @@ static ggml_backend_buffer_t metaflux_buft_alloc_buffer(ggml_backend_buffer_type
     void * base = NULL;
     uint64_t va = 0;
     if (metaflux_bridge_up() && mf_kfd_bridge_alloc(size, &base, &va) == 0) {
+#ifdef METAFLUX_GGML_BACKEND_VULKAN
+        mf_vk_direct_mark_sparse_tracked(base);
+#endif
         return ggml_backend_buffer_init(buft, metaflux_buffer_iface, base, size);
     }
     return NULL;

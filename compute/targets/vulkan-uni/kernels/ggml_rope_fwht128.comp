@@ -42,6 +42,9 @@ layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer U1
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I32In {
   int data[];
 };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer U32Out {
+  uint data[];
+};
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer I64In {
   int64_t data[];
 };
@@ -220,6 +223,10 @@ void main() {
     if (target >= 0l && uint64_t(target) < uint64_t(pc.kv_dst_rows)) {
       const uint64_t drow_addr = pc.dst_addr + uint64_t(target) * pc.dst_stride;
       emit_kv_4blocks_parallel(drow_addr, sub * 128u, a, lane, dst_q8, dst_q4);
+      const uint64_t fp_addr = uint64_t(pc.N) | (uint64_t(pc.K) << 32ul);
+      if (fp_addr != 0ul && sub == 0u && lane == 0u) {
+        U32Out(fp_addr).data[uint(target) >> 6u] = 0u;
+      }
     }
   }
 }

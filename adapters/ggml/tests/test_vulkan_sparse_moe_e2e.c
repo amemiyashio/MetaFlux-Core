@@ -2546,6 +2546,278 @@ static void run_gpu_unified_kv_cached_pids_unigraph_test(void) {
   }
 }
 
+static void run_gpu_unified_kv_page_az_and_fast_fp_test(void) {
+  /* Batch 69 hardware parity:
+   * 1) PAGE_ALL_ZERO_MASK (Bit 30) skips mask loads on all-zero pages while NEVER skipping a page
+   *    containing finite non-zero mask bias (+10.0f on t1 vs 0.0f on t0 with identical keys).
+   * 2) FAST_FP (MF_METAFLUX_SPARSE_FAST_FP) on a sparse-tracked token-major K=Q8_0 buffer:
+   *    - GPU in-place overwrite via SH_ROPE_FWHT128_KV automatically dirties fp_va[target >> 6]
+   *      inside UniGraph capture+replay (planting a new needle & zeroing the old needle).
+   *    - Host-side overwrite + mf_vk_direct_invalidate_sparse_host_range() invalidates fp_cpu. */
+  const uint32_t n_head = 28U;
+  const uint32_t n_head_kv = 4U;
+  const uint32_t dv = 128U;
+  const uint32_t k_rb = 136U;
+  const uint32_t v_rb = 72U;
+  const uint32_t n_q = 4U;
+  const uint32_t n_kv = 8192U;
+  const uint32_t mask_st = n_kv;
+  const float scale = 1.0f / sqrtf((float)dv);
+  const uint32_t mask_pass_f32 = 1U | 4U | 256U | 512U | 2048U; /* has_mask|Q8K|Q4V|split_kv|disjoint */
+  mf_compute_context ctx = mf_vk_direct_context();
+
+  const size_t q_bytes = (size_t)n_q * n_head * dv * sizeof(float);
+  const size_t o_bytes = q_bytes;
+  const size_t k_bytes = (size_t)n_kv * n_head_kv * k_rb;
+  const size_t v_bytes = (size_t)n_kv * n_head_kv * v_rb;
+  const size_t m_bytes = (size_t)n_q * mask_st * sizeof(uint16_t);
+  const size_t h128_bytes = 128U * 128U * sizeof(float);
+  const size_t rsrc_bytes = (size_t)2U * n_head_kv * dv * sizeof(float);
+  const size_t rpos_bytes = 2U * sizeof(int32_t);
+  const size_t ridx_bytes = 2U * sizeof(int32_t);
+
+  void *q_h = NULL, *k_h = NULL, *v_h = NULL, *m_h = NULL, *o_h = NULL;
+  void *h128_h = NULL, *rsrc_h = NULL, *rpos_h = NULL, *ridx_h = NULL;
+  uint64_t q_va = 0, k_va = 0, v_va = 0, m_va = 0, o_va = 0;
+  uint64_t h128_va = 0, rsrc_va = 0, rpos_va = 0, ridx_va = 0;
+  assert(mf_vk_direct_alloc_host_cached(q_bytes, &q_h, &q_va) == 0);
+  assert(mf_vk_direct_alloc_host_cached(k_bytes, &k_h, &k_va) == 0);
+  assert(mf_vk_direct_alloc_host_cached(v_bytes, &v_h, &v_va) == 0);
+  assert(mf_vk_direct_alloc_host_cached(m_bytes, &m_h, &m_va) == 0);
+  assert(mf_vk_direct_alloc_host_cached(o_bytes, &o_h, &o_va) == 0);
+  assert(mf_vk_direct_alloc_host_cached(h128_bytes, &h128_h, &h128_va) == 0);
+  assert(mf_vk_direct_alloc_host_cached(rsrc_bytes, &rsrc_h, &rsrc_va) == 0);
+  assert(mf_vk_direct_alloc_host_cached(rpos_bytes, &rpos_h, &rpos_va) == 0);
+  assert(mf_vk_direct_alloc_host_cached(ridx_bytes, &ridx_h, &ridx_va) == 0);
+
+  /* Mark K buffer as tracked (matching ggml_metaflux_buffer.c production contract -> enables FAST_FP). */
+  mf_vk_direct_mark_sparse_tracked(k_h);
+
+  float* hm128 = (float*)h128_h;
+  const float sc128 = 1.0f / sqrtf(128.0f);
+  for (uint32_t r = 0U; r < 128U; ++r) {
+    for (uint32_t c = 0U; c < 128U; ++c) {
+      hm128[r * 128U + c] = (__builtin_popcount(r & c) & 1) ? -sc128 : sc128;
+    }
+  }
+
+  /* Query: positive constant on all dims so H_128(pos=0, [100,0,0,...]) -> uniform +100/sqrt(128) scores huge! */
+  float* qf = (float*)q_h;
+  for (uint32_t i = 0U; i < n_q * n_head * dv; ++i) qf[i] = 0.6f;
+
+  /* Token-major layout matching GGML (kv_st_k = n_head_kv = 4, kv_st_g = 1):
+   * - Slot 0 (tq=0): page 14 has TWO identical-key tokens t0 (v=1.0, mask=0.0) & t1 (v=3.0, mask=+10.0)
+   *   -> finite non-zero bias MUST NOT be treated as PAGE_ALL_ZERO_MASK, so softmax selects t1 (out=3.0)!
+   * - Slot 1 (tq=1): all-zero active pages [31..60], initial needle at p=45 (v=2.0),
+   *   then GPU SH_ROPE_FWHT128_KV overwrites p=45 to 0 and plants new needle at p=38 (v=3.5),
+   *   then host write + mf_vk_direct_invalidate_sparse_host_range() moves needle to p=52 (v=1.0). */
+  const uint32_t s0_t0 = 14U * 64U + 10U;
+  const uint32_t s0_t1 = 14U * 64U + 20U;
+  const uint32_t s1_old = 45U * 64U + 7U;
+  const uint32_t s1_gpu = 38U * 64U + 11U;
+  const uint32_t s1_cpu = 52U * 64U + 3U;
+
+  uint8_t* kb = (uint8_t*)k_h;
+  uint8_t* vb = (uint8_t*)v_h;
+  for (uint32_t t = 0U; t < n_kv; ++t) {
+    const bool is_k_hot = (t == s0_t0 || t == s0_t1 || t == s1_old);
+    uint8_t vq_val = 8U; /* 0.0 */
+    if (t == s0_t0) vq_val = 10U;       /* 0.5 * (10 - 8) = 1.0 */
+    else if (t == s0_t1) vq_val = 14U;  /* 0.5 * (14 - 8) = 3.0 */
+    else if (t == s1_old) vq_val = 12U; /* 0.5 * (12 - 8) = 2.0 */
+    else if (t == s1_gpu) vq_val = 15U; /* 0.5 * (15 - 8) = 3.5 */
+    else if (t == s1_cpu) vq_val = 10U; /* 0.5 * (10 - 8) = 1.0 */
+    for (uint32_t g = 0U; g < n_head_kv; ++g) {
+      uint8_t* kr = kb + ((size_t)t * n_head_kv + g) * k_rb;
+      uint8_t* vr = vb + ((size_t)t * n_head_kv + g) * v_rb;
+      for (uint32_t b = 0U; b < 4U; ++b) {
+        const uint16_t dk_h = test_f32_to_f16(is_k_hot ? 0.12f : 0.002f);
+        const uint16_t dv_h = test_f32_to_f16(vq_val != 8U ? 0.5f : 0.02f);
+        memcpy(kr + b * 34U, &dk_h, 2U);
+        memcpy(vr + b * 18U, &dv_h, 2U);
+        for (uint32_t i = 0U; i < 32U; ++i) {
+          kr[b * 34U + 2U + i] = (uint8_t)(is_k_hot ? 100 : 0);
+        }
+        for (uint32_t i = 0U; i < 16U; ++i) {
+          vr[b * 18U + 2U + i] = (uint8_t)(vq_val | (vq_val << 4U));
+        }
+      }
+    }
+  }
+
+  uint16_t* mf = (uint16_t*)m_h;
+  for (uint32_t tq = 0U; tq < n_q; ++tq) {
+    for (uint32_t t = 0U; t < n_kv; ++t) mf[(size_t)tq * mask_st + t] = 0xFC00U;
+    const uint32_t p_lo = tq * 31U;
+    /* Make page p_lo+29 a partial page (48 active, 16 -inf) and [p_lo..p_lo+28] full all-zero pages */
+    for (uint32_t t = p_lo * 64U; t < (p_lo + 29U) * 64U + 48U; ++t) {
+      mf[(size_t)tq * mask_st + t] = 0x0000U;
+    }
+  }
+  /* Finite non-zero mask bias (+10.0f = 0x4900) on s0_t1 in page 14 for tq=0! */
+  mf[(size_t)0U * mask_st + s0_t1] = test_f32_to_f16(10.0f);
+
+  mf_compute_attention_request req;
+  memset(&req, 0, sizeof(req));
+  req.out = o_va;
+  req.q = q_va;
+  req.k = k_va;
+  req.v = v_va;
+  req.mask = m_va;
+  req.dv = dv;
+  req.n_kv = n_kv;
+  req.n_head = n_head;
+  req.n_head_kv = n_head_kv;
+  req.n_q = n_q;
+  req.scale = scale;
+  req.q_st_t = n_head * dv;
+  req.q_st_h = dv;
+  req.kv_st_k = n_head_kv;
+  req.kv_st_g = 1U;
+  req.mask_st_t = mask_st;
+  req.out_st_h = dv;
+  req.out_st_t = n_head * dv;
+  req.mask_pass = mask_pass_f32;
+
+  /* Step 1: Eager dispatch (populates fp_va + tests PAGE_ALL_ZERO_MASK non-zero finite bias safety). */
+  mf_vk_queue_begin_graph();
+  mf_vk_queue_set_graph_async(true);
+  assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_ATTENTION, &req, sizeof(req), NULL, 0U) ==
+         MF_BACKEND_SUCCESS);
+  assert(mf_vk_queue_flush());
+  mf_vk_queue_set_graph_async(false);
+
+  const float* of = (const float*)o_h;
+  double err_bias = 0.0, err_s1_init = 0.0;
+  for (uint32_t h = 0U; h < n_head; ++h) {
+    for (uint32_t d = 0U; d < dv; ++d) {
+      const double e0 = fabs((double)of[((size_t)0U * n_head + h) * dv + d] - 3.0);
+      const double e1 = fabs((double)of[((size_t)1U * n_head + h) * dv + d] - 2.0);
+      if (e0 > err_bias) err_bias = e0;
+      if (e1 > err_s1_init) err_s1_init = e1;
+    }
+  }
+  assert(err_bias < 5e-2);
+  assert(err_s1_init < 5e-2);
+
+  /* Step 2: Capture & Replay UniGraph containing SH_ROPE_FWHT128_KV (overwriting s1_old->0 and
+   * planting s1_gpu->hot on GPU!) followed by sparse attention with FAST_FP active! */
+  float* rsrc = (float*)rsrc_h;
+  memset(rsrc, 0, rsrc_bytes);
+  /* Token 0 -> s1_old (all zeros -> erases old needle!);
+   * Token 1 -> s1_gpu (x[0] = +160.0 at pos=0 -> RoPE(0) leaves x[0]=+160 -> FWHT128 produces
+   * uniform +160/sqrt(128) = +14.14 across all 128 dims!). */
+  for (uint32_t g = 0U; g < n_head_kv; ++g) {
+    rsrc[((size_t)1U * n_head_kv + g) * dv + 0U] = 160.0f;
+  }
+  int32_t* rpos = (int32_t*)rpos_h;
+  rpos[0] = 0;
+  rpos[1] = 0;
+  int32_t* ridx = (int32_t*)ridx_h;
+  ridx[0] = (int32_t)s1_old;
+  ridx[1] = (int32_t)s1_gpu;
+
+  mf_compute_rope_gemm_f32_request rreq;
+  memset(&rreq, 0, sizeof(rreq));
+  rreq.rope.src = rsrc_va;
+  rreq.rope.positions = rpos;
+  rreq.rope.positions_va = rpos_va;
+  rreq.rope.rows = 2U * n_head_kv;
+  rreq.rope.n_dims = dv;
+  rreq.rope.n_tokens = 2U;
+  rreq.rope.head_dim = dv;
+  rreq.rope.n_head = n_head_kv;
+  rreq.rope.freq_base = 1000000.0f;
+  rreq.rope.freq_scale = 1.0f;
+  rreq.rope.attn_factor = 1.0f;
+  rreq.dst = k_va;
+  rreq.b = h128_va;
+  rreq.kv_indices = ridx_va;
+  rreq.kv_dst_stride = (uint64_t)n_head_kv * k_rb;
+  rreq.n = dv;
+  rreq.kv_columns = n_head_kv * dv;
+  rreq.kv_dst_rows = n_kv;
+  rreq.flags = 2U | 16U; /* dst_q8 | idx_i32 */
+
+  double err_gpu_dirty = 0.0;
+  if (mf_vk_graph_capture_supported()) {
+    const uint32_t cap_nkv[1] = {n_kv};
+    const uint32_t cap_mst[1] = {mask_st};
+    mf_vk_queue_begin_graph();
+    assert(mf_vk_step_params_update(cap_nkv, cap_mst, 1U));
+    assert(mf_vk_graph_begin_capture(2U));
+    assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_ROPE, &rreq, sizeof(rreq), NULL, 0U) ==
+           MF_BACKEND_SUCCESS);
+    assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_ATTENTION, &req, sizeof(req), NULL, 0U) ==
+           MF_BACKEND_SUCCESS);
+    const uint64_t graph = mf_vk_graph_end_capture(true);
+    assert(graph != 0U);
+
+    memset(o_h, 0, o_bytes);
+    assert(mf_vk_step_params_update(cap_nkv, cap_mst, 1U));
+    assert(mf_vk_graph_replay(graph, true));
+    assert(mf_vk_queue_flush());
+    mf_vk_graph_destroy(graph);
+  } else {
+    assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_ROPE, &rreq, sizeof(rreq), NULL, 0U) ==
+           MF_BACKEND_SUCCESS);
+    assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_ATTENTION, &req, sizeof(req), NULL, 0U) ==
+           MF_BACKEND_SUCCESS);
+    assert(mf_vk_queue_flush());
+  }
+  for (uint32_t h = 0U; h < n_head; ++h) {
+    for (uint32_t d = 0U; d < dv; ++d) {
+      const double e = fabs((double)of[((size_t)1U * n_head + h) * dv + d] - 3.5);
+      if (e > err_gpu_dirty) err_gpu_dirty = e;
+    }
+  }
+  assert(err_gpu_dirty < 5e-2);
+
+  /* Step 3: Host-side K overwrite + mf_vk_direct_invalidate_sparse_host_range() moves needle to s1_cpu (v=1.0). */
+  for (uint32_t g = 0U; g < n_head_kv; ++g) {
+    uint8_t* kold = kb + ((size_t)s1_gpu * n_head_kv + g) * k_rb;
+    uint8_t* knew = kb + ((size_t)s1_cpu * n_head_kv + g) * k_rb;
+    memset(kold, 0, k_rb);
+    for (uint32_t b = 0U; b < 4U; ++b) {
+      const uint16_t dk_h = test_f32_to_f16(0.15f);
+      memcpy(knew + b * 34U, &dk_h, 2U);
+      for (uint32_t i = 0U; i < 32U; ++i) knew[b * 34U + 2U + i] = 100U;
+    }
+  }
+  mf_vk_direct_invalidate_sparse_host_range(kb + (size_t)s1_gpu * n_head_kv * k_rb,
+                                            (size_t)n_head_kv * k_rb);
+  mf_vk_direct_invalidate_sparse_host_range(kb + (size_t)s1_cpu * n_head_kv * k_rb,
+                                            (size_t)n_head_kv * k_rb);
+
+  mf_vk_queue_begin_graph();
+  assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_ATTENTION, &req, sizeof(req), NULL, 0U) ==
+         MF_BACKEND_SUCCESS);
+  assert(mf_vk_queue_flush());
+
+  double err_cpu_inval = 0.0;
+  for (uint32_t h = 0U; h < n_head; ++h) {
+    for (uint32_t d = 0U; d < dv; ++d) {
+      const double e = fabs((double)of[((size_t)1U * n_head + h) * dv + d] - 1.0);
+      if (e > err_cpu_inval) err_cpu_inval = e;
+    }
+  }
+  assert(err_cpu_inval < 5e-2);
+
+  printf("Unified-KV PAGE_AZ (finite-bias=%.3e) + FAST_FP Dirty-Tracking (init=%.3e gpu_rope_dirty=%.3e cpu_inval=%.3e) (PASS)\n",
+         err_bias, err_s1_init, err_gpu_dirty, err_cpu_inval);
+  fflush(stdout);
+
+  (void)mf_vk_direct_free(ridx_h, ridx_bytes);
+  (void)mf_vk_direct_free(rpos_h, rpos_bytes);
+  (void)mf_vk_direct_free(rsrc_h, rsrc_bytes);
+  (void)mf_vk_direct_free(h128_h, h128_bytes);
+  (void)mf_vk_direct_free(o_h, o_bytes);
+  (void)mf_vk_direct_free(m_h, m_bytes);
+  (void)mf_vk_direct_free(v_h, v_bytes);
+  (void)mf_vk_direct_free(k_h, k_bytes);
+  (void)mf_vk_direct_free(q_h, q_bytes);
+}
+
 static void run_gpu_multistream_sparse_batch_parity_test(void) {
   run_gpu_multistream_sparse_batch_parity_case(2U, 1U);  /* Single-dispatch 2-stream Split-KV + Combine */
   run_gpu_multistream_sparse_batch_parity_case(4U, 1U);  /* Single-dispatch 4-stream Direct-Out SparseWMMA F32/F16 */
@@ -2556,6 +2828,7 @@ static void run_gpu_multistream_sparse_batch_parity_test(void) {
   run_gpu_unified_kv_disjoint_parity_test();
   run_gpu_unified_kv_segmented_suffix_parity_test();
   run_gpu_unified_kv_cached_pids_unigraph_test();
+  run_gpu_unified_kv_page_az_and_fast_fp_test();
 }
 
 static float small_gemm_f16_to_f32(uint16_t h) {

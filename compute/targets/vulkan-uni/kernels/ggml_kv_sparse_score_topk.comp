@@ -69,7 +69,7 @@ layout(push_constant, std430) uniform Push {
   uint max_pages;
   uint sink_pages;
   uint recent_pages;
-  uint flags; // bit0: has_mask, bit2: kv_q8_0, bit3: kv_q4_0, bit9: split_kv, bit13: batched_streams, bit14: unified_mask, bit15: q_is_f16, bit16: seg_direct_mask, bit17: cache_pids_write, bit18: cache_pids_read
+  uint flags; // bit0: has_mask, bit2: kv_q8_0, bit3: kv_q4_0, bit9: split_kv, bit13: batched_streams, bit14: unified_mask, bit15: q_is_f16, bit16: seg_direct_mask, bit17: cache_pids_write, bit18: cache_pids_read, bit19: emit_page_az
   uint total_k;
   uint q_st_t; // carries mask_st_t when unified_mask is set
 } pc;
@@ -171,6 +171,8 @@ void main() {
   const bool seg_direct_mask = (pc.flags & 65536u) != 0u;
   const bool cache_pids_write = unified_mask && batched_streams && ((pc.flags & 131072u) != 0u);
   const bool cache_pids_read = unified_mask && batched_streams && ((pc.flags & 262144u) != 0u);
+  const bool emit_page_az = unified_mask && !seg_direct_mask && ((pc.flags & 524288u) != 0u);
+  const bool fast_fp = (pc.flags & 1048576u) != 0u;
   const uint n = pc.max_pages;
   if (n == 0u || n > (unified_mask ? 4096u : 1024u) || pc.total_k == 0u) {
     return;
@@ -221,7 +223,13 @@ void main() {
       if (num_active <= k_eff) {
         I32Out DstIdx = I32Out(dst_idx_addr);
         for (uint i = tid; i < k_eff; i += 128u) {
-          DstIdx.data[i] = (i < num_active) ? int(Cp.data[1u + i] & 0x7FFFFFFFu) : -1;
+          if (i < num_active) {
+            const uint pe = Cp.data[1u + i];
+            const uint az = (emit_page_az && ((pe & 0x80000000u) == 0u)) ? 0x40000000u : 0u;
+            DstIdx.data[i] = int((pe & 0x7FFFFFFFu) | az);
+          } else {
+            DstIdx.data[i] = -1;
+          }
         }
         return;
       }
@@ -254,11 +262,10 @@ void main() {
           m32 = uint(U16In(mask_row + uint64_t(kv2) * 2ul).data[0]) | 0xFC000000u;
         }
         if (subgroupAny(m32 != 0xFC00FC00u)) {
-          const bool all_act =
-              subgroupAll(((m32 & 0xFFFFu) != 0xFC00u) && ((m32 >> 16u) != 0xFC00u));
+          const bool all_zero = (((p << 6u) + 64u) <= eff_n_kv) && subgroupAll(m32 == 0u);
           if (lane == 0u) {
             atomicOr(s_active_bits[p >> 5u], 1u << (p & 31u));
-            if (!all_act) {
+            if (!all_zero) {
               atomicOr(s_partial_bits[p >> 5u], 1u << (p & 31u));
             }
           }
@@ -306,7 +313,13 @@ void main() {
       if (num_active <= k_eff) {
         I32Out DstIdx = I32Out(dst_idx_addr);
         for (uint i = tid; i < k_eff; i += 128u) {
-          DstIdx.data[i] = (i < num_active) ? int(s_pids[i] & 0x7FFFFFFFu) : -1;
+          if (i < num_active) {
+            const uint pe = s_pids[i];
+            const uint az = (emit_page_az && ((pe & 0x80000000u) == 0u)) ? 0x40000000u : 0u;
+            DstIdx.data[i] = int((pe & 0x7FFFFFFFu) | az);
+          } else {
+            DstIdx.data[i] = -1;
+          }
         }
         return;
       }
@@ -427,19 +440,23 @@ void main() {
         const uint t_base = p * 64u;
         const uint cur_tok_cnt = min(64u, (unified_mask ? eff_n_kv : valid_tokens) - t_base);
         const uint stored_fp = U32Buf(meta_fp_addr).data[p];
-        const uint64_t kp0 = k_addr + uint64_t(t_base) * row_bytes;
-        const uint64_t kpm = k_addr + uint64_t(t_base + (cur_tok_cnt >> 1u)) * row_bytes;
-        const uint64_t kp1 = k_addr + uint64_t(t_base + cur_tok_cnt - 1u) * row_bytes;
-        const uint p_fp0 = U32In(kp0).data[0] ^ (U32In(kp0).data[7] * 2654435761u);
-        const uint p_fpm = U32In(kpm).data[1] ^ (U32In(kpm).data[5] * 2246822519u);
-        const uint p_fp1 = U32In(kp1).data[2] ^ (U32In(kp1).data[6] * 3266489917u);
-        const uint page_fp =
-            p_fp0 ^ ((p_fpm << 7u) | (p_fpm >> 25u)) ^ ((p_fp1 << 13u) | (p_fp1 >> 19u));
-        expected_fp = (page_fp & 0x00FFFFFFu) | ((cur_tok_cnt & 0x7Fu) << 24u) | 0x80000000u;
-        if (stored_fp != expected_fp) {
-          dirty = true;
-        } else {
+        if (fast_fp && cur_tok_cnt == 64u && (stored_fp & 0xFF000000u) == 0xC0000000u) {
           clean_score = true;
+        } else {
+          const uint64_t kp0 = k_addr + uint64_t(t_base) * row_bytes;
+          const uint64_t kpm = k_addr + uint64_t(t_base + (cur_tok_cnt >> 1u)) * row_bytes;
+          const uint64_t kp1 = k_addr + uint64_t(t_base + cur_tok_cnt - 1u) * row_bytes;
+          const uint p_fp0 = U32In(kp0).data[0] ^ (U32In(kp0).data[7] * 2654435761u);
+          const uint p_fpm = U32In(kpm).data[1] ^ (U32In(kpm).data[5] * 2246822519u);
+          const uint p_fp1 = U32In(kp1).data[2] ^ (U32In(kp1).data[6] * 3266489917u);
+          const uint page_fp =
+              p_fp0 ^ ((p_fpm << 7u) | (p_fpm >> 25u)) ^ ((p_fp1 << 13u) | (p_fp1 >> 19u));
+          expected_fp = (page_fp & 0x00FFFFFFu) | ((cur_tok_cnt & 0x7Fu) << 24u) | 0x80000000u;
+          if (stored_fp != expected_fp) {
+            dirty = true;
+          } else {
+            clean_score = true;
+          }
         }
       }
     }
@@ -692,7 +709,13 @@ void main() {
     if (sel) {
       const uint out_pos = out_written + sel_sg_base + sel_sg_rank;
       if (out_pos < k_eff) {
-        DstIdx.data[out_pos] = int(unified_mask ? (s_pids[idx] & 0x7FFFFFFFu) : idx);
+        if (unified_mask) {
+          const uint pe = s_pids[idx];
+          const uint az = (emit_page_az && ((pe & 0x80000000u) == 0u)) ? 0x40000000u : 0u;
+          DstIdx.data[out_pos] = int((pe & 0x7FFFFFFFu) | az);
+        } else {
+          DstIdx.data[out_pos] = int(idx);
+        }
       }
     }
     eq_seen += eq_prefix;
