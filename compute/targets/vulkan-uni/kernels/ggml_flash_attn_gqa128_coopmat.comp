@@ -458,10 +458,15 @@ void main() {
   uint64_t v_addr = pc.v_addr;
   uint64_t mask_addr = pc.mask_addr;
   uint64_t ranges_addr = pc.ranges_addr;
-  uint64_t step_params_addr = (SPEC_FAST_Q8K_Q4V == 4u) ? 0ul : pc.step_params_addr;
+  const bool spec4_dyn_step = (SPEC_FAST_Q8K_Q4V == 4u) && (pc.step_params_addr != 0ul) &&
+                              ((pc.step_params_addr & 1ul) == 0ul);
+  uint64_t step_params_addr =
+      (SPEC_FAST_Q8K_Q4V == 4u) ? (spec4_dyn_step ? pc.step_params_addr : 0ul) : pc.step_params_addr;
   uint64_t sinks_addr = pc.sinks_addr;
-  const uint64_t had_addr = (SPEC_FAST_Q8K_Q4V == 4u) ? pc.step_params_addr
-                                                      : (has_had_64 ? pc.sinks_addr : 0ul);
+  const uint64_t had_addr =
+      (SPEC_FAST_Q8K_Q4V == 4u)
+          ? (spec4_dyn_step ? ((uint64_t(pc.n_kv) << 32ul) | 1ul) : pc.step_params_addr)
+          : (has_had_64 ? pc.sinks_addr : 0ul);
   if (batched_streams) {
     U64In D = U64In(pc.out_addr + uint64_t(gl_WorkGroupID.z) * 64ul);
     out_addr = D.data[0];

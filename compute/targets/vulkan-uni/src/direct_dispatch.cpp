@@ -3113,7 +3113,8 @@ bool try_dispatch_gpu_sparse_attention(const mf_compute_attention_request* req,
        (2U | 4U | 256U | 512U));
   bool sparse_cm_fwht64 = false;
   if (had_addr != 0U && req->n_q != 1U) {
-    if (had_flags == 4096U && sinks_va == 0U && step_params_va == 0U &&
+    if (had_flags == 4096U && sinks_va == 0U &&
+        (step_params_va == 0U || (step_params_va & 1ULL) == 0ULL) &&
         req->n_q >= min_sparse_coopmat_nq && state().coopmat_fp16 &&
         sparse_cm_fast_q8k_q4v && attn_mask_prefers_prefill_coopmat(req)) {
       std::uint64_t comb_had_unused = 0U;
@@ -3261,7 +3262,14 @@ bool try_dispatch_gpu_sparse_attention(const mf_compute_attention_request* req,
     PcFlashAttnGqa128 spc = base_pc;
     spc.sinks_addr = g_gpu_sparse.sel_va; // repurposed as selected_pages_addr
     if (sparse_cm_fwht64) {
-      spc.step_params_addr = coopmat_had_sinks; // carries (fwht_sc << 32) | 1 for SPEC=4u
+      if (step_params_va != 0U) {
+        // UniGraph capture/replay: step_params_va is 8-byte aligned (bit0 == 0), so pass live
+        // dynamic step_params_addr and carry floatBitsToUint(fwht_sc) in the otherwise-ignored pc.n_kv.
+        spc.step_params_addr = step_params_va;
+        spc.n_kv = static_cast<std::uint32_t>(coopmat_had_sinks >> 32ULL);
+      } else {
+        spc.step_params_addr = coopmat_had_sinks; // carries (fwht_sc << 32) | 1 for SPEC=4u
+      }
     }
     spc.mask_pass = (eff_mask_pass & 0xFFFFU) | 1024U | pack_bit |
                     (sparse_cm_fwht64 ? 16384U : 0U) | (total_k << 16U);
@@ -3546,7 +3554,10 @@ bool dispatch_attention_impl(const mf_compute_attention_request* req,
     }
 
     if (had_addr != 0U) {
-      if (sinks_va != 0U) {
+      if (sinks_va != 0U || req->n_q >= 16U ||
+          (!disjoint_batch && req->n_q <= 64U &&
+           req->n_kv >= gpu_sparse_config().min_ctx_tokens &&
+           (gpu_sparse_config().enabled || gpu_sparse_config().paged_suffix_enabled))) {
         return false;
       }
       std::uint64_t fwht_field = 0U;
@@ -4533,7 +4544,9 @@ bool dispatch_attention_batch_impl(const mf_compute_attention_batch_request* bre
   std::uint64_t single_sinks = breq->sinks;
   std::uint32_t single_mask_pass = eff_mask_pass;
   if (had_addr != 0U) {
-    if (breq->sinks != 0U) {
+    if (breq->sinks != 0U || req->n_q >= 16U ||
+        (req->n_q <= 64U && req->n_kv >= gpu_sparse_config().min_ctx_tokens &&
+         (gpu_sparse_config().enabled || gpu_sparse_config().paged_suffix_enabled))) {
       return false;
     }
     std::uint64_t fwht_field = 0U;

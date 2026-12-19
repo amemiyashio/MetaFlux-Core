@@ -815,6 +815,108 @@ static void run_gpu_sparse_multiquery_parity_case(uint32_t n_q, uint32_t needle_
   fflush(stdout);
   assert(worst_needle < 5e-3);
 
+  /* Batch 59 regression: verify SPEC_FAST_Q8K_Q4V=4 (Sparse CoopMat Q8K/Q4V + FWHT64 + F16)
+   * inside UniGraph capture & replay (step_params_va != 0), AND verify that an unsupported
+   * had_dim=128 request declines cleanly instead of falling through to dense single-pass GQA128. */
+  if (n_q == 28U) {
+    const size_t h64_b = 64U * 64U * sizeof(float);
+    const size_t h128_b = 128U * 128U * sizeof(float);
+    const size_t of16_b = (size_t)n_q * n_head * dv * sizeof(uint16_t);
+    void *h64_h = NULL, *h128_h = NULL, *ref_f16_h = NULL, *cap_f16_h = NULL;
+    uint64_t h64_va = 0, h128_va = 0, ref_f16_va = 0, cap_f16_va = 0;
+    assert(mf_vk_direct_alloc_host_cached(h64_b, &h64_h, &h64_va) == 0);
+    assert(mf_vk_direct_alloc_host_cached(h128_b, &h128_h, &h128_va) == 0);
+    assert(mf_vk_direct_alloc_host_cached(of16_b, &ref_f16_h, &ref_f16_va) == 0);
+    assert(mf_vk_direct_alloc_host_cached(of16_b, &cap_f16_h, &cap_f16_va) == 0);
+    float* hm64 = (float*)h64_h;
+    for (uint32_t r = 0U; r < 64U; ++r) {
+      for (uint32_t c = 0U; c < 64U; ++c) {
+        hm64[r * 64U + c] = (__builtin_popcount(r & c) & 1) ? -0.125f : 0.125f;
+      }
+    }
+    float* hm128 = (float*)h128_h;
+    const float sc128 = 1.0f / sqrtf(128.0f);
+    for (uint32_t r = 0U; r < 128U; ++r) {
+      for (uint32_t c = 0U; c < 128U; ++c) {
+        hm128[r * 128U + c] = (__builtin_popcount(r & c) & 1) ? -sc128 : sc128;
+      }
+    }
+
+    /* Reference: F32 sparse output from above -> matmul by H_64 -> F16. */
+    mf_compute_dense_f32_matmul_request mreq;
+    memset(&mreq, 0, sizeof(mreq));
+    mreq.c = ref_f16_va;
+    mreq.a = o_va;
+    mreq.b = h64_va;
+    mreq.m = (uint32_t)(((size_t)n_q * n_head * dv) / 64U);
+    mreq.n = 64U;
+    mreq.k = 64U;
+    mreq.pad = 2U; /* out_f16 */
+    assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_GEMM, &mreq, sizeof(mreq), NULL, 0U) ==
+           MF_BACKEND_SUCCESS);
+    assert(mf_vk_queue_flush());
+
+    mf_compute_attention_hadamard_request hreq;
+    memset(&hreq, 0, sizeof(hreq));
+    hreq.batch.base = areq;
+    hreq.batch.base.out = cap_f16_va;
+    hreq.batch.base.mask_pass = areq.mask_pass | 2U; /* out_f16 */
+    hreq.batch.n_streams = 1U;
+    hreq.had_addr = h64_va;
+    hreq.had_dim = 64U;
+
+    /* Warmup layer metadata outside capture so capture takes the steady-state path. */
+    assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_ATTENTION, &hreq, sizeof(hreq), NULL, 0U) ==
+           MF_BACKEND_SUCCESS);
+    assert(mf_vk_queue_flush());
+
+    /* Capture: first verify had_dim=128 declines cleanly (does not steal into scalar dense GQA128
+     * and rolls back step_params slot), then capture SPEC_FAST_Q8K_Q4V=4 with step_params_va != 0! */
+    const uint32_t cap_nkv[1] = {n_kv};
+    const uint32_t cap_mst[1] = {0U};
+    assert(mf_vk_step_params_update(cap_nkv, cap_mst, 1U));
+    assert(mf_vk_graph_begin_capture(0U));
+    mf_compute_attention_hadamard_request h128_req = hreq;
+    h128_req.had_addr = h128_va;
+    h128_req.had_dim = 128U;
+    assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_ATTENTION, &h128_req, sizeof(h128_req), NULL, 0U) !=
+           MF_BACKEND_SUCCESS);
+    assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_ATTENTION, &hreq, sizeof(hreq), NULL, 0U) ==
+           MF_BACKEND_SUCCESS);
+    const uint64_t cap_graph = mf_vk_graph_end_capture(true);
+    assert(cap_graph != 0U);
+
+    /* Replay captured UniGraph and verify both sparse counter increment and F16 parity. */
+    mf_vk_sparse_attn_stats_t rep_before, rep_after;
+    mf_vk_direct_sparse_attn_stats(&rep_before);
+    memset(cap_f16_h, 0, of16_b);
+    assert(mf_vk_step_params_update(cap_nkv, cap_mst, 1U));
+    assert(mf_vk_graph_replay(cap_graph, true));
+    assert(mf_vk_queue_flush());
+    mf_vk_direct_sparse_attn_stats(&rep_after);
+    assert(rep_after.dispatches == rep_before.dispatches + 1ULL);
+
+    const uint16_t* r16 = (const uint16_t*)ref_f16_h;
+    const uint16_t* c16 = (const uint16_t*)cap_f16_h;
+    double worst_cap = 0.0;
+    const size_t total_elems = (size_t)n_q * n_head * dv;
+    for (size_t i = 0U; i < total_elems; ++i) {
+      const double err = fabs((double)test_f16_to_f32(r16[i]) - (double)test_f16_to_f32(c16[i]));
+      if (err > worst_cap) worst_cap = err;
+    }
+    printf("GPU-Sparse Multi-Query UniGraph Capture+Replay SpecConst4+FWHT64 Parity (n_q=%u, n_kv=%u): "
+           "worst_err=%.3e (PASS)\n",
+           n_q, n_kv, worst_cap);
+    fflush(stdout);
+    assert(worst_cap < 2e-3);
+
+    mf_vk_graph_destroy(cap_graph);
+    (void)mf_vk_direct_free(cap_f16_h, of16_b);
+    (void)mf_vk_direct_free(ref_f16_h, of16_b);
+    (void)mf_vk_direct_free(h128_h, h128_b);
+    (void)mf_vk_direct_free(h64_h, h64_b);
+  }
+
   (void)mf_vk_direct_free(v_host, v_bytes);
   (void)mf_vk_direct_free(k_host, k_bytes);
   (void)mf_vk_direct_free(o_host, o_bytes);
