@@ -76,6 +76,8 @@ enum ShaderId : std::uint32_t {
   SH_GEMV_W4A16_QKV_R4_F32,
   SH_GEMV_W4A16_M1_W4_F16,
   SH_GEMV_W4A16_M1_W4_F32,
+  SH_GEMV_W4A16_M1_WG64_W4_F16,
+  SH_GEMV_W4A16_M1_WG64_W4_F32,
   SH_GEMV_W4A16_M1_W8_F16,
   SH_GEMV_W4A16_M1_W8_F32,
   SH_GEMV_W4A16_ROWS2_W4_F16,
@@ -272,15 +274,19 @@ constexpr std::array<ShaderSpec, SH_COUNT> kShaderSpecs = {{
                      {{{0U, 4U}, {1U, 0U}, {}, {}}}),
     make_spec_shader("ggml_gemv_w4a16_qkv_r4_f32", "ggml_gemv_w4a16_qkv", 128U, 2U,
                      {{{0U, 4U}, {1U, 1U}, {}, {}}}),
-    // W4/W8 GEMV specialized on quant width & fused F32 activation cast.
-    make_spec_shader("ggml_gemv_w4a16_m1_w4_f16", "ggml_gemv_w4a16_m1", 60U, 1U,
-                     {{{0U, 1U}, {}, {}, {}}}),
-    make_spec_shader("ggml_gemv_w4a16_m1_w4_f32", "ggml_gemv_w4a16_m1", 60U, 1U,
-                     {{{0U, 3U}, {}, {}, {}}}),
-    make_spec_shader("ggml_gemv_w4a16_m1_w8_f16", "ggml_gemv_w4a16_m1", 60U, 1U,
-                     {{{0U, 0U}, {}, {}, {}}}),
-    make_spec_shader("ggml_gemv_w4a16_m1_w8_f32", "ggml_gemv_w4a16_m1", 60U, 1U,
-                     {{{0U, 2U}, {}, {}, {}}}),
+    // W4/W8 GEMV specialized on quant width, workgroup size (64/256), & fused F32 activation cast.
+    make_spec_shader("ggml_gemv_w4a16_m1_w4_f16", "ggml_gemv_w4a16_m1", 60U, 2U,
+                     {{{0U, 1U}, {1U, 256U}, {}, {}}}),
+    make_spec_shader("ggml_gemv_w4a16_m1_w4_f32", "ggml_gemv_w4a16_m1", 60U, 2U,
+                     {{{0U, 3U}, {1U, 256U}, {}, {}}}),
+    make_spec_shader("ggml_gemv_w4a16_m1_wg64_w4_f16", "ggml_gemv_w4a16_m1", 60U, 2U,
+                     {{{0U, 1U}, {1U, 64U}, {}, {}}}),
+    make_spec_shader("ggml_gemv_w4a16_m1_wg64_w4_f32", "ggml_gemv_w4a16_m1", 60U, 2U,
+                     {{{0U, 3U}, {1U, 64U}, {}, {}}}),
+    make_spec_shader("ggml_gemv_w4a16_m1_w8_f16", "ggml_gemv_w4a16_m1", 60U, 2U,
+                     {{{0U, 0U}, {1U, 256U}, {}, {}}}),
+    make_spec_shader("ggml_gemv_w4a16_m1_w8_f32", "ggml_gemv_w4a16_m1", 60U, 2U,
+                     {{{0U, 2U}, {1U, 256U}, {}, {}}}),
     make_spec_shader("ggml_gemv_w4a16_rows2_w4_f16", "ggml_gemv_w4a16_rows", 60U, 3U,
                      {{{0U, 1U}, {1U, 2U}, {2U, 0U}, {}}}),
     make_spec_shader("ggml_gemv_w4a16_rows2_w4_f32", "ggml_gemv_w4a16_rows", 60U, 3U,
@@ -4583,7 +4589,11 @@ bool dispatch_matmul_fused(const mf_compute_matmul_request* req, mf_compute_matm
       use_coop ? select_w4_coopmat_plan(m, n, k) : SelectedCoopPlan{};
   const std::uint32_t tile_m = coop_plan.tile_m;
   const std::uint32_t tile_n = coop_plan.tile_n;
-  std::uint32_t split_k = use_coop ? coop_plan.split_k : choose_split_k_gemv(n, k);
+  const bool use_m1_wg64_sk2 =
+      (!use_coop && w->w4 && m == 1U && state().hw_desc.batch_invariant == 0U &&
+       (n % 256U) == 0U && n >= 2048U && n <= 4096U && (k / 32U) >= 2U);
+  std::uint32_t split_k =
+      use_m1_wg64_sk2 ? 2U : (use_coop ? coop_plan.split_k : choose_split_k_gemv(n, k));
   // On standalone W4 CoopMat where output tiles already fill >= 2x 12 CUs (e.g. Q_proj N=3584,
   // 28 WGs at BN=128) and K <= 4096, split-K > 1 adds a full SH_SPLIT_K_REDUCE_F4 barrier (~39 us)
   // and blocks bias fusion for zero speedup. Keep split-K on small-N K/V_proj (8 WGs) & res_rmsnorm.
@@ -4668,8 +4678,14 @@ bool dispatch_matmul_fused(const mf_compute_matmul_request* req, mf_compute_matm
     pc.split_k = split_k;
     pc.is_w4 = (w->w4 ? 1U : 0U) | (fused_cast ? 2U : 0U);
     std::uint32_t rows_cap = 8U;
-    const ShaderId gemv_sh = select_w4_gemv_shader(m, w->w4, fused_cast, &rows_cap);
-    if (!submit_shader(gemv_sh, &pc, sizeof(pc), div_ceil(n >> 2U, 256U), split_k,
+    const ShaderId gemv_sh =
+        use_m1_wg64_sk2
+            ? (rows_cap = 1U,
+               fused_cast ? SH_GEMV_W4A16_M1_WG64_W4_F32 : SH_GEMV_W4A16_M1_WG64_W4_F16)
+            : select_w4_gemv_shader(m, w->w4, fused_cast, &rows_cap);
+    const std::uint32_t gx_gemv =
+        use_m1_wg64_sk2 ? div_ceil(n >> 2U, 64U) : div_ceil(n >> 2U, 256U);
+    if (!submit_shader(gemv_sh, &pc, sizeof(pc), gx_gemv, split_k,
                        div_ceil(m, rows_cap), sibling_disjoint, is_tail)) {
       return false;
     }
@@ -5190,7 +5206,14 @@ bool dispatch_matmul_residual_norm(const mf_compute_matmul_residual_norm_request
       use_coop ? select_w4_coopmat_plan(m, n, k) : SelectedCoopPlan{};
   const std::uint32_t tile_m = coop_plan.tile_m;
   const std::uint32_t tile_n = coop_plan.tile_n;
-  std::uint32_t split_k = use_coop ? coop_plan.split_k : choose_split_k_gemv(n, k);
+  // On M=1 W4 res_rmsnorm GEMV where N is an exact multiple of 256 (e.g. O_proj/down_proj N=3584),
+  // 64-thread uvec4 WGs (256 cols/WG -> 14 exact WGs x split_k=2 = 28 WGs / 56 waves) eliminate
+  // half-empty 256-thread tail WGs and slash split_k partial traffic 4x (8 -> 2 partials)!
+  const bool use_m1_wg64_sk2 =
+      (!use_coop && m == 1U && state().hw_desc.batch_invariant == 0U &&
+       (n % 256U) == 0U && n >= 2048U && n <= 4096U && (k / 32U) >= 2U);
+  std::uint32_t split_k =
+      use_m1_wg64_sk2 ? 2U : (use_coop ? coop_plan.split_k : choose_split_k_gemv(n, k));
   // On W4 CoopMat res_rmsnorm where output tiles already fill >= 2x 12 CUs (e.g. O_proj N=3584,
   // 28 WGs at BN=128) and K <= 4096, collapse split_k to 1 and fuse "+ residual_in" directly
   // into the GEMM epilogue -> standalone RMSNorm (eliminating 2x split_k*M*N*4B partial traffic!).
@@ -5266,6 +5289,22 @@ bool dispatch_matmul_residual_norm(const mf_compute_matmul_residual_norm_request
           tls.partials_va, tls.a_va, w->packed_va, w->scales_va, 0U, m, n, k, split_k};
       if (!submit_shader(coop_plan.shader, &pc, sizeof(pc), n / tile_n, div_ceil(m, tile_m),
                          split_k, false, false)) {
+        return false;
+      }
+    } else if (use_m1_wg64_sk2) {
+      PcGemvW4Rows pc{tls.partials_va,
+                      fused_cast ? req->request.activation_va : tls.a_va,
+                      w->packed_va,
+                      w->scales_va,
+                      0U,
+                      1U,
+                      n,
+                      k,
+                      split_k,
+                      1U | (fused_cast ? 2U : 0U)};
+      const ShaderId sh =
+          fused_cast ? SH_GEMV_W4A16_M1_WG64_W4_F32 : SH_GEMV_W4A16_M1_WG64_W4_F16;
+      if (!submit_shader(sh, &pc, sizeof(pc), div_ceil(n >> 2U, 64U), split_k, 1U, false, false)) {
         return false;
       }
     } else {

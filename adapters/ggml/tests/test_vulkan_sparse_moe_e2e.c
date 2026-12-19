@@ -2209,6 +2209,149 @@ static void run_gpu_w4_qkv_parity_test(void) {
   }
 }
 
+static void run_gpu_w4_m1_wg64_parity_test(void) {
+  /* Lock M=1 64-thread uvec4 split_k=2 W4A16 GEMV (N=3584 -> 14 exact WGs x 2 = 28 WGs / 56 waves)
+   * on both standalone matmul and fused matmul+residual+RMSNorm against exact CPU FP64 reference. */
+  mf_compute_context ctx = mf_vk_direct_context();
+  const uint64_t gen = mf_vk_direct_generation();
+  const uint32_t n = 3584U;
+  const uint32_t k = 256U;
+  const size_t pb = (size_t)(k / 8U) * n * sizeof(uint32_t);
+  const size_t sb = (size_t)(k / 32U) * n * sizeof(uint16_t);
+  const size_t ab = (size_t)k * sizeof(float);
+  const size_t ob = (size_t)n * sizeof(float);
+  void *b_h = NULL, *s_h = NULL, *a_h = NULL, *res_in_h = NULL, *gamma_h = NULL;
+  void *mm_h = NULL, *res_out_h = NULL, *norm_h = NULL;
+  uint64_t b_v = 0, s_v = 0, a_v = 0, res_in_v = 0, gamma_v = 0;
+  uint64_t mm_v = 0, res_out_v = 0, norm_v = 0;
+  assert(mf_vk_direct_alloc_host_cached(pb, &b_h, &b_v) == 0);
+  assert(mf_vk_direct_alloc_host_cached(sb, &s_h, &s_v) == 0);
+  assert(mf_vk_direct_alloc_host_cached(ab, &a_h, &a_v) == 0);
+  assert(mf_vk_direct_alloc_host_cached(ob, &res_in_h, &res_in_v) == 0);
+  assert(mf_vk_direct_alloc_host_cached(ob, &gamma_h, &gamma_v) == 0);
+  assert(mf_vk_direct_alloc_host_cached(ob, &mm_h, &mm_v) == 0);
+  assert(mf_vk_direct_alloc_host_cached(ob, &res_out_h, &res_out_v) == 0);
+  assert(mf_vk_direct_alloc_host_cached(ob, &norm_h, &norm_v) == 0);
+
+  uint32_t* pw = (uint32_t*)b_h;
+  uint16_t* ps = (uint16_t*)s_h;
+  float* af = (float*)a_h;
+  float* rin = (float*)res_in_h;
+  float* gm = (float*)gamma_h;
+  for (size_t i = 0U; i < pb / sizeof(uint32_t); ++i) {
+    pw[i] = (uint32_t)((i * 2654435761U + 131U) ^ 0xA53C695AU);
+  }
+  for (size_t i = 0U; i < sb / sizeof(uint16_t); ++i) {
+    const _Float16 hv = (_Float16)(0.04f + 0.01f * (float)(i % 7U));
+    memcpy(&ps[i], &hv, sizeof(uint16_t));
+  }
+  for (uint32_t i = 0U; i < k; ++i) af[i] = sinf(0.053f * (float)(i + 1U)) * 0.5f;
+  for (uint32_t i = 0U; i < n; ++i) {
+    rin[i] = cosf(0.019f * (float)(i + 3U)) * 0.35f;
+    gm[i] = 0.85f + 0.25f * sinf(0.011f * (float)i);
+  }
+
+  mf_compute_weight w;
+  memset(&w, 0, sizeof(w));
+  w.packed_va = b_v;
+  w.scales_va = s_v;
+  w.k = k;
+  w.n = n;
+  w.w4 = true;
+  w.generation = gen;
+
+  mf_compute_fused_matmul mreq;
+  memset(&mreq, 0, sizeof(mreq));
+  mreq.request.weight = &w;
+  mreq.request.m = 1U;
+  mreq.request.activation_va = a_v;
+  mreq.request.output_va = mm_v;
+  mreq.request.output_cpu = mm_h;
+  mreq.request.output_row_stride = ob;
+  mreq.input_version = 7701ULL;
+
+  mf_compute_matmul_residual_norm_request rreq;
+  memset(&rreq, 0, sizeof(rreq));
+  rreq.request.weight = &w;
+  rreq.request.m = 1U;
+  rreq.request.activation_va = a_v;
+  rreq.request.output_va = res_out_v;
+  rreq.request.output_cpu = res_out_h;
+  rreq.request.output_row_stride = ob;
+  rreq.residual_in = res_in_v;
+  rreq.residual_out = res_out_v;
+  rreq.gamma = gamma_v;
+  rreq.norm_out = norm_v;
+  rreq.eps = 1e-6f;
+  rreq.input_version = 7702ULL;
+
+  mf_compute_matmul_result mres;
+  mf_vk_queue_set_graph_async(true);
+  assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_GEMM, &mreq, sizeof(mreq), &mres, sizeof(mres)) ==
+         MF_BACKEND_SUCCESS);
+  assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_GEMM, &rreq, sizeof(rreq), &mres, sizeof(mres)) ==
+         MF_BACKEND_SUCCESS);
+  mf_vk_queue_set_graph_async(false);
+  assert(mf_vk_queue_flush());
+
+  double* ref_mm = (double*)malloc((size_t)n * sizeof(double));
+  double* ref_res = (double*)malloc((size_t)n * sizeof(double));
+  assert(ref_mm != NULL && ref_res != NULL);
+  double ss = 0.0;
+  for (uint32_t col = 0U; col < n; ++col) {
+    double acc = 0.0;
+    for (uint32_t g = 0U; g < k / 32U; ++g) {
+      _Float16 sc_h = 0;
+      memcpy(&sc_h, &ps[g * n + col], sizeof(uint16_t));
+      const double sc = (double)sc_h;
+      double gacc = 0.0;
+      for (uint32_t j = 0U; j < 4U; ++j) {
+        const uint32_t word = pw[(g * 4U + j) * n + col];
+        for (uint32_t q = 0U; q < 4U; ++q) {
+          const uint32_t sh = q << 2U;
+          const int q0 = (int)((word >> sh) & 0xFU) - 8;
+          const int q1 = (int)((word >> (sh + 16U)) & 0xFU) - 8;
+          const double a0 = (double)(_Float16)af[g * 32U + j * 8U + q * 2U + 0U];
+          const double a1 = (double)(_Float16)af[g * 32U + j * 8U + q * 2U + 1U];
+          gacc += a0 * (double)q0 + a1 * (double)q1;
+        }
+      }
+      acc += gacc * sc;
+    }
+    ref_mm[col] = acc;
+    ref_res[col] = acc + (double)rin[col];
+    ss += ref_res[col] * ref_res[col];
+  }
+  const double inv_rms = 1.0 / sqrt(ss / (double)n + 1e-6);
+  const float* got_mm = (const float*)mm_h;
+  const float* got_res = (const float*)res_out_h;
+  const float* got_norm = (const float*)norm_h;
+  double worst_mm = 0.0, worst_res = 0.0, worst_norm = 0.0;
+  for (uint32_t col = 0U; col < n; ++col) {
+    const double em = fabs(ref_mm[col] - (double)got_mm[col]);
+    const double er = fabs(ref_res[col] - (double)got_res[col]);
+    const double en = fabs(ref_res[col] * inv_rms * (double)gm[col] - (double)got_norm[col]);
+    if (em > worst_mm) worst_mm = em;
+    if (er > worst_res) worst_res = er;
+    if (en > worst_norm) worst_norm = en;
+  }
+  printf("M=1 WG64 Split-K=2 W4A16 GEMV+ResRMSNorm Parity (N=%u K=%u): mm=%.3e res=%.3e norm=%.3e (PASS)\n",
+         n, k, worst_mm, worst_res, worst_norm);
+  fflush(stdout);
+  assert(worst_mm < 1e-4 && worst_res < 1e-4 && worst_norm < 1e-4);
+
+  free(ref_res);
+  free(ref_mm);
+  (void)mf_vk_direct_free(norm_h, ob);
+  (void)mf_vk_direct_free(res_out_h, ob);
+  (void)mf_vk_direct_free(mm_h, ob);
+  (void)mf_vk_direct_free(gamma_h, ob);
+  (void)mf_vk_direct_free(res_in_h, ob);
+  (void)mf_vk_direct_free(a_h, ab);
+  (void)mf_vk_direct_free(s_h, sb);
+  (void)mf_vk_direct_free(b_h, pb);
+}
+
 static void fill_sylvester_hadamard(float* h, uint32_t dim) {
   const double sc = 1.0 / sqrt((double)dim);
   for (uint32_t r = 0U; r < dim; ++r) {
@@ -2766,6 +2909,7 @@ int main(void) {
 
   run_gpu_yarn_rope_parity_test();
   run_gpu_w4_qkv_parity_test();
+  run_gpu_w4_m1_wg64_parity_test();
   run_gpu_small_f32_tiled64_parity_test();
   run_gpu_small_f32_matmul_kv_parity_test();
   run_gpu_rope_small_f32_matmul_parity_test();
