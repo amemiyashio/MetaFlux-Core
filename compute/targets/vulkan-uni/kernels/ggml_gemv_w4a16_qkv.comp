@@ -9,9 +9,10 @@
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_control_flow_attributes : require
 
-// Fused M in [1, 4] Zero-Split-K W4A16 Multi-Projection QKV GEMV + Bias (1 col/thread, 64 cols/WG):
+// Fused M in [1, 4] Zero-Split-K W4A16 Multi-Projection QKV GEMV + Bias (2 cols/thread uvec2, 128 cols/WG):
 //   - Collapses Q, K, V GEMVs + 3x SH_SPLIT_K_REDUCE_F4 + barriers into ONE zero-split-K dispatch.
-//   - 128 B coalesced uint loads per Wave32, 0-ULP packed f16vec2 bit-trick, 1-deep weight prefetch.
+//   - 256 B coalesced uvec2 loads per Wave32, 2x subgroupBroadcast & A reuse, exact 36 WGs = 3x12 CUs on Qwen2.5-7B.
+//   - 0-ULP packed f16vec2 bit-trick, 1-deep weight prefetch, VGPR <= 64 (Subg=16) for M=1..4.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(constant_id = 0) const uint SPEC_ROWS_CAP = 1u;
@@ -20,17 +21,23 @@ layout(constant_id = 1) const uint SPEC_FUSED_F32 = 0u;
 layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer F16ReadBuf {
   float16_t data[];
 };
-layout(buffer_reference, std430, buffer_reference_align = 2) writeonly buffer F16WriteBuf {
-  float16_t data[];
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F16Vec2WriteBuf {
+  f16vec2 data[];
 };
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32ReadBuf {
   float data[];
 };
-layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer F32WriteBuf {
-  float data[];
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Vec2ReadBuf {
+  vec2 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer Vec2WriteBuf {
+  vec2 data[];
 };
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer UintBuf {
   uint data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Uvec2Buf {
+  uvec2 data[];
 };
 
 layout(push_constant, std430) uniform Push {
@@ -55,23 +62,25 @@ layout(push_constant, std430) uniform Push {
   uint f16_mask; // bit p = write proj p output as F16
 } pc;
 
-void fma_w4_word1(uint w, float a_lane[SPEC_ROWS_CAP], uint k_off,
-                  inout float gacc[SPEC_ROWS_CAP]) {
+void fma_w4_word2(uvec2 w, float a_lane[SPEC_ROWS_CAP], uint k_off,
+                  inout vec2 gacc[SPEC_ROWS_CAP]) {
   const f16vec2 bias2 = f16vec2(-1032.0hf);
   [[unroll]] for (uint q = 0u; q < 4u; ++q) {
     const uint sh = q << 2u;
-    const f16vec2 qx = uint16BitsToFloat16(unpack16(((w >> sh) & 0x000F000Fu) | 0x64006400u)) + bias2;
+    const f16vec2 qx = uint16BitsToFloat16(unpack16(((w.x >> sh) & 0x000F000Fu) | 0x64006400u)) + bias2;
+    const f16vec2 qy = uint16BitsToFloat16(unpack16(((w.y >> sh) & 0x000F000Fu) | 0x64006400u)) + bias2;
     [[unroll]] for (uint r = 0u; r < SPEC_ROWS_CAP; ++r) {
       const float a0 = subgroupBroadcast(a_lane[r], k_off + (q << 1u));
       const float a1 = subgroupBroadcast(a_lane[r], k_off + (q << 1u) + 1u);
-      gacc[r] = fma(a1, float(qx.y), fma(a0, float(qx.x), gacc[r]));
+      gacc[r].x = fma(a1, float(qx.y), fma(a0, float(qx.x), gacc[r].x));
+      gacc[r].y = fma(a1, float(qy.y), fma(a0, float(qy.x), gacc[r].y));
     }
   }
 }
 
 void main() {
-  const uint t0 = pc.N0 >> 6u;
-  const uint t1 = pc.N1 >> 6u;
+  const uint t0 = pc.N0 >> 7u;
+  const uint t1 = pc.N1 >> 7u;
   const uint wg_x = gl_WorkGroupID.x;
 
   uint64_t c_addr, b_addr, s_addr, bias_addr;
@@ -104,8 +113,9 @@ void main() {
     out_f16 = (pc.f16_mask & 4u) != 0u;
   }
 
-  const uint col = local_wg * 64u + gl_LocalInvocationID.x;
-  if (col >= N_cur) {
+  const uint n2 = N_cur >> 1u;
+  const uint col2 = local_wg * 64u + gl_LocalInvocationID.x;
+  if (col2 >= n2) {
     return;
   }
   const uint lane = gl_SubgroupInvocationID;
@@ -113,13 +123,13 @@ void main() {
 
   F16ReadBuf A16 = F16ReadBuf(pc.a_addr);
   F32ReadBuf A32 = F32ReadBuf(pc.a_addr);
-  UintBuf B1 = UintBuf(b_addr);
-  F16ReadBuf S1 = F16ReadBuf(s_addr);
+  Uvec2Buf B2 = Uvec2Buf(b_addr);
+  UintBuf S2 = UintBuf(s_addr);
 
-  float acc[SPEC_ROWS_CAP];
+  vec2 acc[SPEC_ROWS_CAP];
   uint a_row_off[SPEC_ROWS_CAP];
   [[unroll]] for (uint r = 0u; r < SPEC_ROWS_CAP; ++r) {
-    acc[r] = 0.0;
+    acc[r] = vec2(0.0);
     const uint rr = (r < pc.M) ? r : 0u;
     a_row_off[r] = rr * pc.K;
   }
@@ -132,23 +142,23 @@ void main() {
           ? unpackHalf2x16(uint(float16BitsToUint16(float16_t(A32.data[idx])))).x
           : float(A16.data[idx]);
     }
-    float16_t sp = S1.data[col];
-    uint b_base = col;
-    uint w0 = B1.data[b_base + 0u * N_cur];
-    uint w1 = B1.data[b_base + 1u * N_cur];
-    uint w2 = B1.data[b_base + 2u * N_cur];
-    uint w3 = B1.data[b_base + 3u * N_cur];
+    uint sp = S2.data[col2];
+    uint b_base = col2;
+    uvec2 w0 = B2.data[b_base + 0u * n2];
+    uvec2 w1 = B2.data[b_base + 1u * n2];
+    uvec2 w2 = B2.data[b_base + 2u * n2];
+    uvec2 w3 = B2.data[b_base + 3u * n2];
 
     for (uint g = 0u; g < groups; ++g) {
       float cur_a[SPEC_ROWS_CAP];
       [[unroll]] for (uint r = 0u; r < SPEC_ROWS_CAP; ++r) {
         cur_a[r] = a_lane[r];
       }
-      const float sc = float(sp);
-      const uint cw0 = w0;
-      const uint cw1 = w1;
-      const uint cw2 = w2;
-      const uint cw3 = w3;
+      const vec2 sc = unpackHalf2x16(sp);
+      const uvec2 cw0 = w0;
+      const uvec2 cw1 = w1;
+      const uvec2 cw2 = w2;
+      const uvec2 cw3 = w3;
 
       const uint ng = g + 1u;
       if (ng < groups) {
@@ -159,41 +169,49 @@ void main() {
               ? unpackHalf2x16(uint(float16BitsToUint16(float16_t(A32.data[idx])))).x
               : float(A16.data[idx]);
         }
-        sp = S1.data[ng * N_cur + col];
-        b_base += 4u * N_cur;
-        w0 = B1.data[b_base + 0u * N_cur];
-        w1 = B1.data[b_base + 1u * N_cur];
-        w2 = B1.data[b_base + 2u * N_cur];
-        w3 = B1.data[b_base + 3u * N_cur];
+        sp = S2.data[ng * n2 + col2];
+        b_base += 4u * n2;
+        w0 = B2.data[b_base + 0u * n2];
+        w1 = B2.data[b_base + 1u * n2];
+        w2 = B2.data[b_base + 2u * n2];
+        w3 = B2.data[b_base + 3u * n2];
       }
 
-      float gacc[SPEC_ROWS_CAP];
+      vec2 gacc[SPEC_ROWS_CAP];
       [[unroll]] for (uint r = 0u; r < SPEC_ROWS_CAP; ++r) {
-        gacc[r] = 0.0;
+        gacc[r] = vec2(0.0);
       }
-      fma_w4_word1(cw0, cur_a, 0u, gacc);
-      fma_w4_word1(cw1, cur_a, 8u, gacc);
-      fma_w4_word1(cw2, cur_a, 16u, gacc);
-      fma_w4_word1(cw3, cur_a, 24u, gacc);
+      fma_w4_word2(cw0, cur_a, 0u, gacc);
+      fma_w4_word2(cw1, cur_a, 8u, gacc);
+      fma_w4_word2(cw2, cur_a, 16u, gacc);
+      fma_w4_word2(cw3, cur_a, 24u, gacc);
       [[unroll]] for (uint r = 0u; r < SPEC_ROWS_CAP; ++r) {
         acc[r] = fma(gacc[r], sc, acc[r]);
       }
     }
   }
 
-  const float bv = (bias_addr != 0ul) ? F32ReadBuf(bias_addr).data[col] : 0.0;
+  vec2 bv = vec2(0.0);
+  if (bias_addr != 0ul) {
+    if ((bias_addr & 7ul) == 0ul) {
+      bv = Vec2ReadBuf(bias_addr).data[col2];
+    } else {
+      F32ReadBuf Bv = F32ReadBuf(bias_addr);
+      bv = vec2(Bv.data[col2 * 2u], Bv.data[col2 * 2u + 1u]);
+    }
+  }
   if (out_f16) {
-    F16WriteBuf Out16 = F16WriteBuf(c_addr);
+    F16Vec2WriteBuf Out16 = F16Vec2WriteBuf(c_addr);
     [[unroll]] for (uint r = 0u; r < SPEC_ROWS_CAP; ++r) {
       if (r < pc.M) {
-        Out16.data[r * N_cur + col] = float16_t(acc[r] + bv);
+        Out16.data[r * n2 + col2] = f16vec2(acc[r] + bv);
       }
     }
   } else {
-    F32WriteBuf Out32 = F32WriteBuf(c_addr);
+    Vec2WriteBuf Out32 = Vec2WriteBuf(c_addr);
     [[unroll]] for (uint r = 0u; r < SPEC_ROWS_CAP; ++r) {
       if (r < pc.M) {
-        Out32.data[r * N_cur + col] = acc[r] + bv;
+        Out32.data[r * n2 + col2] = acc[r] + bv;
       }
     }
   }

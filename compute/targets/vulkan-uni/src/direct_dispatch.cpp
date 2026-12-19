@@ -4894,7 +4894,7 @@ bool dispatch_matmul_qkv(const mf_compute_matmul_qkv_request* req,
                   : ((m <= 2U)
                          ? (fused_f32 ? SH_GEMV_W4A16_QKV_R2_F32 : SH_GEMV_W4A16_QKV_R2_F16)
                          : (fused_f32 ? SH_GEMV_W4A16_QKV_R4_F32 : SH_GEMV_W4A16_QKV_R4_F16));
-    const std::uint32_t total_wgs = total_tiles << 1U; // 64 cols/WG vs 128 cols/tile
+    const std::uint32_t total_wgs = total_tiles; // 128 cols/WG (uvec2 x 64 threads = exact 36 WGs)
     if (!submit_shader(sh, &pc, sizeof(pc), total_wgs, 1U, 1U, false, true)) {
       return false;
     }
