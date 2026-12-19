@@ -289,6 +289,55 @@ static inline bool mf_attn_mask_is_disjoint_batch_at(const struct ggml_tensor * 
             return true; /* row r does not attend to token 0 (multi-slot -np >= 2 unified KV) */
         }
     }
+    if (n_kv >= 2048U) {
+        /* Detect Slot 0 running alone under --kv-unified with an interior -inf hole
+         * between its prefix and its tail tokens at the end of the unified KV buffer. */
+        const uint16_t * row_last = (const uint16_t *) (base + (size_t) (n_q - 1U) * nb1);
+        uint32_t last_k = 0U;
+        bool found = false;
+        uint32_t c = n_kv;
+        while (c > 0U && (c & 3U) != 0U) {
+            --c;
+            if ((row_last[c] & 0x7FFFU) < 0x7C00U) {
+                last_k = c;
+                found = true;
+                break;
+            }
+        }
+        if (!found && (((uintptr_t) row_last) & 7U) == 0U) {
+            const uint64_t * r64 = (const uint64_t *) row_last;
+            for (uint32_t i = c >> 2U; i > 0U; --i) {
+                if (r64[i - 1U] != UINT64_C(0xFC00FC00FC00FC00)) {
+                    const uint32_t b = (i - 1U) << 2U;
+                    for (uint32_t k = 4U; k > 0U; --k) {
+                        if ((row_last[b + k - 1U] & 0x7FFFU) < 0x7C00U) {
+                            last_k = b + k - 1U;
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (found) break;
+                }
+            }
+        } else if (!found) {
+            while (c > 0U) {
+                --c;
+                if ((row_last[c] & 0x7FFFU) < 0x7C00U) {
+                    last_k = c;
+                    found = true;
+                    break;
+                }
+            }
+        }
+        if (found && last_k >= 1024U) {
+            for (uint32_t p = 1U; p <= 7U; ++p) {
+                const uint32_t probe = (uint32_t) (((uint64_t) last_k * p) >> 3U);
+                if ((row_last[probe] & 0x7FFFU) >= 0x7C00U) {
+                    return true;
+                }
+            }
+        }
+    }
     return false;
 }
 

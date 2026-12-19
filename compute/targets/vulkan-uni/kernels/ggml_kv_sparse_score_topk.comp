@@ -69,7 +69,7 @@ layout(push_constant, std430) uniform Push {
   uint max_pages;
   uint sink_pages;
   uint recent_pages;
-  uint flags; // bit0: has_mask, bit2: kv_q8_0, bit3: kv_q4_0, bit9: split_kv, bit13: batched_streams, bit14: unified_mask, bit15: q_is_f16, bit16: seg_direct_mask
+  uint flags; // bit0: has_mask, bit2: kv_q8_0, bit3: kv_q4_0, bit9: split_kv, bit13: batched_streams, bit14: unified_mask, bit15: q_is_f16, bit16: seg_direct_mask, bit17: cache_pids_write, bit18: cache_pids_read
   uint total_k;
   uint q_st_t; // carries mask_st_t when unified_mask is set
 } pc;
@@ -169,6 +169,8 @@ void main() {
   const bool unified_mask = (pc.flags & 16384u) != 0u;
   const bool q_is_f16 = (pc.flags & 32768u) != 0u;
   const bool seg_direct_mask = (pc.flags & 65536u) != 0u;
+  const bool cache_pids_write = unified_mask && batched_streams && ((pc.flags & 131072u) != 0u);
+  const bool cache_pids_read = unified_mask && batched_streams && ((pc.flags & 262144u) != 0u);
   const uint n = pc.max_pages;
   if (n == 0u || n > (unified_mask ? 4096u : 1024u) || pc.total_k == 0u) {
     return;
@@ -176,6 +178,7 @@ void main() {
 
   uint64_t q_addr = pc.q_addr;
   uint64_t k_addr = pc.k_addr;
+  const uint64_t cached_pids_base = pc.k_addr; // unused by batched_streams; carries cached s_pids VA!
   uint64_t ranges_addr = pc.ranges_addr;
   uint64_t step_params_addr = pc.step_params_addr;
   uint64_t q_mid_addr = 0ul;
@@ -211,77 +214,104 @@ void main() {
   uint valid_tokens = eff_n_kv;
   uint scan_n = 0u;
   if (unified_mask) {
-    const uint64_t mask_row =
-        seg_direct_mask
-            ? mask_base_addr
-            : (mask_base_addr + uint64_t(gl_WorkGroupID.x) * uint64_t(eff_mask_st_t) * 2ul);
-    uint p_start = 0u;
-    uint p_end = min(n, (eff_n_kv + 63u) >> 6u);
-    if (ranges_addr != 0ul) {
-      const uvec2 rng = Uvec2In(ranges_addr).data[0];
-      p_start = rng.x >> 2u;
-      p_end = min(n, (min(eff_n_kv, rng.y << 4u) + 63u) >> 6u);
-    }
-    s_active_bits[tid] = 0u;
-    s_partial_bits[tid] = 0u;
-    barrier();
-    for (uint p = p_start + wave; p < p_end; p += 4u) {
-      const uint kv2 = (p << 6u) + (lane << 1u);
-      uint m32 = 0xFC00FC00u;
-      if (kv2 + 1u < eff_n_kv) {
-        m32 = U32In(mask_row + uint64_t(kv2) * 2ul).data[0];
-      } else if (kv2 < eff_n_kv) {
-        m32 = uint(U16In(mask_row + uint64_t(kv2) * 2ul).data[0]) | 0xFC000000u;
+    const uint64_t cached_pids_slot = cached_pids_base + uint64_t(gl_WorkGroupID.x) * 8192ul;
+    if (cache_pids_read) {
+      U32In Cp = U32In(cached_pids_slot);
+      const uint num_active = min(Cp.data[0], 1024u);
+      if (num_active <= k_eff) {
+        I32Out DstIdx = I32Out(dst_idx_addr);
+        for (uint i = tid; i < k_eff; i += 128u) {
+          DstIdx.data[i] = (i < num_active) ? int(Cp.data[1u + i] & 0x7FFFFFFFu) : -1;
+        }
+        return;
       }
-      if (subgroupAny(m32 != 0xFC00FC00u)) {
-        const bool all_act =
-            subgroupAll(((m32 & 0xFFFFu) != 0xFC00u) && ((m32 >> 16u) != 0xFC00u));
-        if (lane == 0u) {
-          atomicOr(s_active_bits[p >> 5u], 1u << (p & 31u));
-          if (!all_act) {
-            atomicOr(s_partial_bits[p >> 5u], 1u << (p & 31u));
+      for (uint i = tid; i < num_active; i += 128u) {
+        s_pids[i] = Cp.data[1u + i];
+      }
+      barrier();
+      scan_n = num_active;
+    } else {
+      const uint64_t mask_row =
+          seg_direct_mask
+              ? mask_base_addr
+              : (mask_base_addr + uint64_t(gl_WorkGroupID.x) * uint64_t(eff_mask_st_t) * 2ul);
+      uint p_start = 0u;
+      uint p_end = min(n, (eff_n_kv + 63u) >> 6u);
+      if (ranges_addr != 0ul) {
+        const uvec2 rng = Uvec2In(ranges_addr).data[0];
+        p_start = rng.x >> 2u;
+        p_end = min(n, (min(eff_n_kv, rng.y << 4u) + 63u) >> 6u);
+      }
+      s_active_bits[tid] = 0u;
+      s_partial_bits[tid] = 0u;
+      barrier();
+      for (uint p = p_start + wave; p < p_end; p += 4u) {
+        const uint kv2 = (p << 6u) + (lane << 1u);
+        uint m32 = 0xFC00FC00u;
+        if (kv2 + 1u < eff_n_kv) {
+          m32 = U32In(mask_row + uint64_t(kv2) * 2ul).data[0];
+        } else if (kv2 < eff_n_kv) {
+          m32 = uint(U16In(mask_row + uint64_t(kv2) * 2ul).data[0]) | 0xFC000000u;
+        }
+        if (subgroupAny(m32 != 0xFC00FC00u)) {
+          const bool all_act =
+              subgroupAll(((m32 & 0xFFFFu) != 0xFC00u) && ((m32 >> 16u) != 0xFC00u));
+          if (lane == 0u) {
+            atomicOr(s_active_bits[p >> 5u], 1u << (p & 31u));
+            if (!all_act) {
+              atomicOr(s_partial_bits[p >> 5u], 1u << (p & 31u));
+            }
           }
         }
       }
-    }
-    barrier();
-    const uint w_act = s_active_bits[tid];
-    const uint w_part = s_partial_bits[tid];
-    const uint w_cnt = uint(bitCount(w_act));
-    const uint sg_inc = subgroupInclusiveAdd(w_cnt);
-    if (lane == 31u) {
-      s_sg_counts[wave] = sg_inc;
-    }
-    barrier();
-    uint sg_base = 0u;
-    for (uint sg = 0u; sg < wave; ++sg) {
-      sg_base += s_sg_counts[sg];
-    }
-    uint dst = sg_base + sg_inc - w_cnt;
-    uint bits = w_act;
-    while (bits != 0u) {
-      const uint b = findLSB(bits);
-      bits &= bits - 1u;
-      if (dst < 1024u) {
-        const uint pid = (tid << 5u) + b;
-        const uint pflag = ((w_part >> b) & 1u) << 31u;
-        s_pids[dst] = pid | pflag;
+      barrier();
+      const uint w_act = s_active_bits[tid];
+      const uint w_part = s_partial_bits[tid];
+      const uint w_cnt = uint(bitCount(w_act));
+      const uint sg_inc = subgroupInclusiveAdd(w_cnt);
+      if (lane == 31u) {
+        s_sg_counts[wave] = sg_inc;
       }
-      ++dst;
-    }
-    if (tid == 127u) {
-      s_num_active = sg_base + sg_inc;
-    }
-    barrier();
-    const uint num_active = min(s_num_active, 1024u);
-    if (num_active <= k_eff) {
-      I32Out DstIdx = I32Out(dst_idx_addr);
-      for (uint i = tid; i < k_eff; i += 128u) {
-        DstIdx.data[i] = (i < num_active) ? int(s_pids[i] & 0x7FFFFFFFu) : -1;
+      barrier();
+      uint sg_base = 0u;
+      for (uint sg = 0u; sg < wave; ++sg) {
+        sg_base += s_sg_counts[sg];
       }
-      return;
+      uint dst = sg_base + sg_inc - w_cnt;
+      uint bits = w_act;
+      while (bits != 0u) {
+        const uint b = findLSB(bits);
+        bits &= bits - 1u;
+        if (dst < 1024u) {
+          const uint pid = (tid << 5u) + b;
+          const uint pflag = ((w_part >> b) & 1u) << 31u;
+          s_pids[dst] = pid | pflag;
+        }
+        ++dst;
+      }
+      if (tid == 127u) {
+        s_num_active = sg_base + sg_inc;
+      }
+      barrier();
+      const uint num_active = min(s_num_active, 1024u);
+      if (cache_pids_write) {
+        U32Buf Cp = U32Buf(cached_pids_slot);
+        if (tid == 0u) {
+          Cp.data[0] = num_active;
+        }
+        for (uint i = tid; i < num_active; i += 128u) {
+          Cp.data[1u + i] = s_pids[i];
+        }
+      }
+      if (num_active <= k_eff) {
+        I32Out DstIdx = I32Out(dst_idx_addr);
+        for (uint i = tid; i < k_eff; i += 128u) {
+          DstIdx.data[i] = (i < num_active) ? int(s_pids[i] & 0x7FFFFFFFu) : -1;
+        }
+        return;
+      }
+      scan_n = num_active;
     }
-    scan_n = num_active;
   } else {
     if ((pc.flags & 1u) != 0u && ranges_addr != 0ul) {
       const uvec2 rng = Uvec2In(ranges_addr).data[0];

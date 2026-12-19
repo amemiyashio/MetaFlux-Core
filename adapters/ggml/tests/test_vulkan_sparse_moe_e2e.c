@@ -2243,6 +2243,309 @@ static void run_gpu_unified_kv_segmented_suffix_parity_test(void) {
   (void)mf_vk_direct_free(h64_host, h64_bytes);
 }
 
+static void run_gpu_unified_kv_cached_pids_unigraph_test(void) {
+  /* Verify cross-layer cached compacted unified-KV page table (cache_pids_write on Layer 0 ->
+   * cache_pids_read on Layer 1) across UniGraph capture + in-place mutated-mask replay AND
+   * Slot-0 interior-hole isolation (M=1, n_kv=8192 with 6,208-token -inf distractor hole). */
+  const uint32_t n_head = 28U;
+  const uint32_t n_head_kv = 4U;
+  const uint32_t dv = 128U;
+  const uint32_t k_rb = 136U;
+  const uint32_t v_rb = 72U;
+  const float scale = 1.0f / sqrtf((float)dv);
+  const uint32_t mask_pass_f32 = 1U | 4U | 256U | 512U | 2048U; /* has_mask|Q8K|Q4V|split_kv|disjoint */
+  mf_compute_context ctx = mf_vk_direct_context();
+
+  /* Part 1: 2-Layer UniGraph Capture + Mutated-Mask Replay (M=4, n_kv=8192) */
+  if (mf_vk_graph_capture_supported()) {
+    const uint32_t n_q = 4U;
+    const uint32_t n_kv = 8192U;
+    const uint32_t mask_st = n_kv;
+    const size_t q_bytes = (size_t)n_q * n_head * dv * sizeof(float);
+    const size_t o_bytes = q_bytes;
+    const size_t k_bytes = (size_t)n_head_kv * n_kv * k_rb;
+    const size_t v_bytes = (size_t)n_head_kv * n_kv * v_rb;
+    const size_t m_bytes = (size_t)n_q * mask_st * sizeof(uint16_t);
+
+    void *q_h = NULL, *k0_h = NULL, *v0_h = NULL, *k1_h = NULL, *v1_h = NULL;
+    void *m_h = NULL, *o0_h = NULL, *o1_h = NULL;
+    uint64_t q_va = 0, k0_va = 0, v0_va = 0, k1_va = 0, v1_va = 0, m_va = 0, o0_va = 0, o1_va = 0;
+    assert(mf_vk_direct_alloc_host_cached(q_bytes, &q_h, &q_va) == 0);
+    assert(mf_vk_direct_alloc_host_cached(k_bytes, &k0_h, &k0_va) == 0);
+    assert(mf_vk_direct_alloc_host_cached(v_bytes, &v0_h, &v0_va) == 0);
+    assert(mf_vk_direct_alloc_host_cached(k_bytes, &k1_h, &k1_va) == 0);
+    assert(mf_vk_direct_alloc_host_cached(v_bytes, &v1_h, &v1_va) == 0);
+    assert(mf_vk_direct_alloc_host_cached(m_bytes, &m_h, &m_va) == 0);
+    assert(mf_vk_direct_alloc_host_cached(o_bytes, &o0_h, &o0_va) == 0);
+    assert(mf_vk_direct_alloc_host_cached(o_bytes, &o1_h, &o1_va) == 0);
+
+    float* qf = (float*)q_h;
+    uint8_t* k0b = (uint8_t*)k0_h;
+    uint8_t* v0b = (uint8_t*)v0_h;
+    uint8_t* k1b = (uint8_t*)k1_h;
+    uint8_t* v1b = (uint8_t*)v1_h;
+    uint16_t* mf = (uint16_t*)m_h;
+
+    for (uint32_t tq = 0U; tq < n_q; ++tq) {
+      for (uint32_t h = 0U; h < n_head; ++h) {
+        for (uint32_t d = 0U; d < dv; ++d) {
+          qf[(tq * n_head + h) * dv + d] = (((d >> 2U) & 3U) == tq) ? 0.8f : 0.1f;
+        }
+      }
+    }
+    /* Plant needles in every 31-page slot block for Layer 0 (val=10+slot) and Layer 1 (val=11+slot) */
+    uint32_t needle_toks[4];
+    for (uint32_t slot = 0U; slot < 4U; ++slot) {
+      needle_toks[slot] = (slot * 31U + 14U) * 64U + 19U;
+    }
+    for (uint32_t g = 0U; g < n_head_kv; ++g) {
+      for (uint32_t t = 0U; t < n_kv; ++t) {
+        int slot_owner = -1;
+        for (uint32_t s = 0U; s < 4U; ++s) {
+          if (t == needle_toks[s]) slot_owner = (int)s;
+        }
+        uint8_t* k0r = k0b + ((size_t)g * n_kv + t) * k_rb;
+        uint8_t* v0r = v0b + ((size_t)g * n_kv + t) * v_rb;
+        uint8_t* k1r = k1b + ((size_t)g * n_kv + t) * k_rb;
+        uint8_t* v1r = v1b + ((size_t)g * n_kv + t) * v_rb;
+        for (uint32_t b = 0U; b < 4U; ++b) {
+          const uint16_t dk_h = test_f32_to_f16(slot_owner >= 0 ? 0.12f : 0.005f);
+          const uint16_t dv_h = test_f32_to_f16(slot_owner >= 0 ? 0.5f : 0.02f);
+          memcpy(k0r + b * 34U, &dk_h, 2U);
+          memcpy(v0r + b * 18U, &dv_h, 2U);
+          memcpy(k1r + b * 34U, &dk_h, 2U);
+          memcpy(v1r + b * 18U, &dv_h, 2U);
+          for (uint32_t i = 0U; i < 32U; ++i) {
+            const uint32_t d = b * 32U + i;
+            /* Key matches ALL 4 query signatures strongly so whichever query's mask points to slot s recovers slot s's needle! */
+            const int8_t qv = (slot_owner >= 0) ? (int8_t)100
+                                                : (int8_t)(((int)((t + g + d) % 7U)) - 3);
+            k0r[b * 34U + 2U + i] = (uint8_t)qv;
+            k1r[b * 34U + 2U + i] = (uint8_t)qv;
+          }
+          for (uint32_t i = 0U; i < 16U; ++i) {
+            const uint8_t v0 = (slot_owner >= 0) ? (uint8_t)(10U + (uint32_t)slot_owner) : 8U;
+            const uint8_t v1 = (slot_owner >= 0) ? (uint8_t)(11U + (uint32_t)slot_owner) : 8U;
+            v0r[b * 18U + 2U + i] = (uint8_t)(v0 | (v0 << 4U));
+            v1r[b * 18U + 2U + i] = (uint8_t)(v1 | (v1 << 4U));
+          }
+        }
+      }
+    }
+
+    /* Helper lambda-equivalent via loop: phase 0 maps tq->slot=tq; phase 1 rotates tq->slot=(tq+2)&3 */
+    for (uint32_t tq = 0U; tq < n_q; ++tq) {
+      for (uint32_t t = 0U; t < n_kv; ++t) mf[(size_t)tq * mask_st + t] = 0xFC00U;
+      const uint32_t p_lo = tq * 31U;
+      for (uint32_t t = p_lo * 64U; t < (p_lo + 30U) * 64U; ++t) mf[(size_t)tq * mask_st + t] = 0x0000U;
+    }
+
+    mf_compute_attention_request req0;
+    memset(&req0, 0, sizeof(req0));
+    req0.out = o0_va;
+    req0.q = q_va;
+    req0.k = k0_va;
+    req0.v = v0_va;
+    req0.mask = m_va;
+    req0.dv = dv;
+    req0.n_kv = n_kv;
+    req0.n_head = n_head;
+    req0.n_head_kv = n_head_kv;
+    req0.n_q = n_q;
+    req0.scale = scale;
+    req0.q_st_t = n_head * dv;
+    req0.q_st_h = dv;
+    req0.kv_st_k = 1U;
+    req0.kv_st_g = n_kv;
+    req0.mask_st_t = mask_st;
+    req0.out_st_h = dv;
+    req0.out_st_t = n_head * dv;
+    req0.mask_pass = mask_pass_f32;
+
+    mf_compute_attention_request req1 = req0;
+    req1.out = o1_va;
+    req1.k = k1_va;
+    req1.v = v1_va;
+
+    /* Warmup layer metadata outside capture */
+    mf_vk_queue_begin_graph();
+    mf_vk_queue_set_graph_async(true);
+    assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_ATTENTION, &req0, sizeof(req0), NULL, 0U) ==
+           MF_BACKEND_SUCCESS);
+    assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_ATTENTION, &req1, sizeof(req1), NULL, 0U) ==
+           MF_BACKEND_SUCCESS);
+    assert(mf_vk_queue_flush());
+    mf_vk_queue_set_graph_async(false);
+
+    /* Capture 2-layer unified-KV UniGraph (Layer 0 = cache_pids_write, Layer 1 = cache_pids_read) */
+    mf_vk_sparse_attn_stats_t sp_before, sp_after;
+    mf_vk_direct_sparse_attn_stats(&sp_before);
+    const uint32_t cap_nkv[2] = {n_kv, n_kv};
+    const uint32_t cap_mst[2] = {mask_st, mask_st};
+    mf_vk_queue_begin_graph();
+    assert(mf_vk_step_params_update(cap_nkv, cap_mst, 2U));
+    assert(mf_vk_graph_begin_capture(1U));
+    assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_ATTENTION, &req0, sizeof(req0), NULL, 0U) ==
+           MF_BACKEND_SUCCESS);
+    assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_ATTENTION, &req1, sizeof(req1), NULL, 0U) ==
+           MF_BACKEND_SUCCESS);
+    const uint64_t graph = mf_vk_graph_end_capture(true);
+    assert(graph != 0U);
+
+    /* Replay 1 (identity slot map) and Replay 2 (mutated mask rotating slots by +2 in-place!) */
+    double worst_r1 = 0.0, worst_r2 = 0.0;
+    for (uint32_t phase = 0U; phase < 2U; ++phase) {
+      if (phase == 1U) {
+        for (uint32_t tq = 0U; tq < n_q; ++tq) {
+          for (uint32_t t = 0U; t < n_kv; ++t) mf[(size_t)tq * mask_st + t] = 0xFC00U;
+          const uint32_t slot = (tq + 2U) & 3U;
+          const uint32_t p_lo = slot * 31U;
+          for (uint32_t t = p_lo * 64U; t < (p_lo + 30U) * 64U; ++t) {
+            mf[(size_t)tq * mask_st + t] = 0x0000U;
+          }
+        }
+      }
+      memset(o0_h, 0, o_bytes);
+      memset(o1_h, 0, o_bytes);
+      assert(mf_vk_step_params_update(cap_nkv, cap_mst, 2U));
+      assert(mf_vk_graph_replay(graph, true));
+      assert(mf_vk_queue_flush());
+      const float* o0 = (const float*)o0_h;
+      const float* o1 = (const float*)o1_h;
+      double worst = 0.0;
+      for (uint32_t tq = 0U; tq < n_q; ++tq) {
+        const uint32_t slot = (phase == 0U) ? tq : ((tq + 2U) & 3U);
+        const double exp0 = 0.5 * (double)((int)(10U + slot) - 8);
+        const double exp1 = 0.5 * (double)((int)(11U + slot) - 8);
+        for (uint32_t h = 0U; h < n_head; ++h) {
+          for (uint32_t d = 0U; d < dv; ++d) {
+            const size_t idx = ((size_t)tq * n_head + h) * dv + d;
+            const double e0 = fabs((double)o0[idx] - exp0);
+            const double e1 = fabs((double)o1[idx] - exp1);
+            if (e0 > worst) worst = e0;
+            if (e1 > worst) worst = e1;
+          }
+        }
+      }
+      if (phase == 0U) worst_r1 = worst; else worst_r2 = worst;
+      assert(worst < 5e-2);
+    }
+    mf_vk_direct_sparse_attn_stats(&sp_after);
+    assert(sp_after.dispatches - sp_before.dispatches == 24U); /* 2 layers * 4 queries * (1 cap + 2 replays) */
+    mf_vk_graph_destroy(graph);
+    printf("Unified-KV 2-Layer Cached-Pids UniGraph Capture+Mutated-Mask Replay (M=4, n_kv=8192): replay1=%.3e replay2=%.3e (PASS)\n",
+           worst_r1, worst_r2);
+    fflush(stdout);
+
+    (void)mf_vk_direct_free(o1_h, o_bytes);
+    (void)mf_vk_direct_free(o0_h, o_bytes);
+    (void)mf_vk_direct_free(m_h, m_bytes);
+    (void)mf_vk_direct_free(v1_h, v_bytes);
+    (void)mf_vk_direct_free(k1_h, k_bytes);
+    (void)mf_vk_direct_free(v0_h, v_bytes);
+    (void)mf_vk_direct_free(k0_h, k_bytes);
+    (void)mf_vk_direct_free(q_h, q_bytes);
+  }
+
+  /* Part 2: Slot-0 Interior-Hole Isolation (M=1, n_kv=8192, [0..1920) + [8128..8192) with distractor in hole) */
+  {
+    const uint32_t n_q = 1U;
+    const uint32_t n_kv = 8192U;
+    const uint32_t mask_st = n_kv;
+    const size_t q_bytes = (size_t)n_head * dv * sizeof(float);
+    const size_t o_bytes = q_bytes;
+    const size_t k_bytes = (size_t)n_head_kv * n_kv * k_rb;
+    const size_t v_bytes = (size_t)n_head_kv * n_kv * v_rb;
+    const size_t m_bytes = (size_t)mask_st * sizeof(uint16_t);
+    void *q_h = NULL, *k_h = NULL, *v_h = NULL, *m_h = NULL, *o_h = NULL;
+    uint64_t q_va = 0, k_va = 0, v_va = 0, m_va = 0, o_va = 0;
+    assert(mf_vk_direct_alloc_host_cached(q_bytes, &q_h, &q_va) == 0);
+    assert(mf_vk_direct_alloc_host_cached(k_bytes, &k_h, &k_va) == 0);
+    assert(mf_vk_direct_alloc_host_cached(v_bytes, &v_h, &v_va) == 0);
+    assert(mf_vk_direct_alloc_host_cached(m_bytes, &m_h, &m_va) == 0);
+    assert(mf_vk_direct_alloc_host_cached(o_bytes, &o_h, &o_va) == 0);
+
+    float* qf = (float*)q_h;
+    for (uint32_t i = 0U; i < n_head * dv; ++i) qf[i] = 0.6f;
+    uint16_t* mf = (uint16_t*)m_h;
+    for (uint32_t t = 0U; t < n_kv; ++t) {
+      mf[t] = (t < 1920U || t >= 8128U) ? 0x0000U : 0xFC00U;
+    }
+    const uint32_t true_needle = 14U * 64U + 13U;  /* inside [0..1920) */
+    const uint32_t hole_distractor = 60U * 64U + 7U; /* inside masked-out [1920..8128) hole! */
+    uint8_t* kb = (uint8_t*)k_h;
+    uint8_t* vb = (uint8_t*)v_h;
+    for (uint32_t g = 0U; g < n_head_kv; ++g) {
+      for (uint32_t t = 0U; t < n_kv; ++t) {
+        uint8_t* kr = kb + ((size_t)g * n_kv + t) * k_rb;
+        uint8_t* vr = vb + ((size_t)g * n_kv + t) * v_rb;
+        const bool is_true = (t == true_needle);
+        const bool is_hole = (t == hole_distractor);
+        for (uint32_t b = 0U; b < 4U; ++b) {
+          const uint16_t dk_h = test_f32_to_f16(is_hole ? 0.5f : (is_true ? 0.12f : 0.005f));
+          const uint16_t dv_h = test_f32_to_f16((is_true || is_hole) ? 0.5f : 0.02f);
+          memcpy(kr + b * 34U, &dk_h, 2U);
+          memcpy(vr + b * 18U, &dv_h, 2U);
+          for (uint32_t i = 0U; i < 32U; ++i) {
+            kr[b * 34U + 2U + i] = (uint8_t)((is_true || is_hole) ? 100 : 0);
+          }
+          for (uint32_t i = 0U; i < 16U; ++i) {
+            const uint8_t vq = is_hole ? 15U : (is_true ? 12U : 8U);
+            vr[b * 18U + 2U + i] = (uint8_t)(vq | (vq << 4U));
+          }
+        }
+      }
+    }
+
+    mf_compute_attention_request req;
+    memset(&req, 0, sizeof(req));
+    req.out = o_va;
+    req.q = q_va;
+    req.k = k_va;
+    req.v = v_va;
+    req.mask = m_va;
+    req.dv = dv;
+    req.n_kv = n_kv;
+    req.n_head = n_head;
+    req.n_head_kv = n_head_kv;
+    req.n_q = n_q;
+    req.scale = scale;
+    req.q_st_t = n_head * dv;
+    req.q_st_h = dv;
+    req.kv_st_k = 1U;
+    req.kv_st_g = n_kv;
+    req.mask_st_t = mask_st;
+    req.out_st_h = dv;
+    req.out_st_t = n_head * dv;
+    req.mask_pass = mask_pass_f32;
+
+    mf_vk_queue_begin_graph();
+    mf_vk_queue_set_graph_async(true);
+    assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_ATTENTION, &req, sizeof(req), NULL, 0U) ==
+           MF_BACKEND_SUCCESS);
+    assert(mf_vk_queue_flush());
+    mf_vk_queue_set_graph_async(false);
+
+    const float* of = (const float*)o_h;
+    const double expected = 0.5 * (12.0 - 8.0); /* 2.0, NOT hole distractor 3.5! */
+    double worst_hole = 0.0;
+    for (uint32_t i = 0U; i < n_head * dv; ++i) {
+      const double e = fabs((double)of[i] - expected);
+      if (e > worst_hole) worst_hole = e;
+    }
+    printf("Unified-KV Slot-0 Interior-Hole Isolation (M=1, n_kv=8192, hole=6208 tok): worst_err=%.3e (PASS)\n",
+           worst_hole);
+    fflush(stdout);
+    assert(worst_hole < 5e-2);
+
+    (void)mf_vk_direct_free(o_h, o_bytes);
+    (void)mf_vk_direct_free(m_h, m_bytes);
+    (void)mf_vk_direct_free(v_h, v_bytes);
+    (void)mf_vk_direct_free(k_h, k_bytes);
+    (void)mf_vk_direct_free(q_h, q_bytes);
+  }
+}
+
 static void run_gpu_multistream_sparse_batch_parity_test(void) {
   run_gpu_multistream_sparse_batch_parity_case(2U, 1U);  /* Single-dispatch 2-stream Split-KV + Combine */
   run_gpu_multistream_sparse_batch_parity_case(4U, 1U);  /* Single-dispatch 4-stream Direct-Out SparseWMMA F32/F16 */
@@ -2252,6 +2555,7 @@ static void run_gpu_multistream_sparse_batch_parity_test(void) {
   run_gpu_multistream_sparse_batch_parity_case(8U, 20U); /* Single-dispatch 8-stream Sparse CoopMat (pack_heads=2) */
   run_gpu_unified_kv_disjoint_parity_test();
   run_gpu_unified_kv_segmented_suffix_parity_test();
+  run_gpu_unified_kv_cached_pids_unigraph_test();
 }
 
 static float small_gemm_f16_to_f32(uint16_t h) {
