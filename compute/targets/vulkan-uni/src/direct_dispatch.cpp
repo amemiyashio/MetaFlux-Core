@@ -4236,7 +4236,7 @@ bool dispatch_attention_batch_impl(const mf_compute_attention_batch_request* bre
       r.v = req->v + static_cast<std::uint64_t>(st) * breq->v_stride_s;
       r.mask = (req->mask != 0U) ? (req->mask + static_cast<std::uint64_t>(st) * breq->mask_stride_s) : 0U;
       r.mask_pass = clean_mask_pass | (((breq->disjoint_mask_bits >> st) & 1U) ? 2048U : 0U);
-      if (!dispatch_attention(&r, breq->sinks)) return false;
+      if (!dispatch_attention(&r, breq->sinks, had_addr, had_flags)) return false;
     }
     return true;
   }

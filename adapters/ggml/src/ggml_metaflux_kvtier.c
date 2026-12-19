@@ -2607,7 +2607,8 @@ static void kvtier_seed_wave_topk_l2(mf_kv_pager_t * pager,
 
 static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node,
                                             const struct ggml_tensor * had_mat,
-                                            uint64_t dst_f16_va) {
+                                            uint64_t dst_va,
+                                            bool dst_is_f16) {
     const struct ggml_tensor * q = node->src[0];
     const struct ggml_tensor * k = node->src[1];
     const struct ggml_tensor * v = node->src[2];
@@ -3194,7 +3195,7 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node,
     kvtier_nt_memcpy(ids_dst, tmp_ids, (size_t)n_sel * sizeof(int32_t), nt_gpu);
     kvtier_nt_fence(nt_gpu);
 
-    uint64_t out_va = dst_f16_va;
+    uint64_t out_va = dst_va;
     uint64_t q_va = 0ULL;
     uint64_t sinks_va = 0ULL;
     if ((out_va == 0ULL && !mf_tensor_address(node, &out_va)) ||
@@ -3217,7 +3218,7 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node,
     const bool ok = mf_vk_direct_nvme_paged_flash_attn_quant_had(
         out_va, q_va, g_pager_gpu_va, g_paged_hot_ids_va[bidx], g_paged_slab_mask_va,
         sinks_va, had_va, had_dim, n_sel, hot_slot_count, n_head, n_head_kv,
-        q_st_t, q_st_h, out_st_h, out_st_t, dst_f16_va != 0ULL ? 1U : 0U, scale,
+        q_st_t, q_st_h, out_st_h, out_st_t, dst_is_f16 ? 1U : 0U, scale,
         kv_flags, g_paged_page_bytes);
     if (!ok) {
         if (l2_ins.count > 0U) {
@@ -3327,9 +3328,10 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node,
 }
 #endif
 
-bool metaflux_kvtier_try_sparse_attention_had(struct ggml_tensor * node,
-                                              const struct ggml_tensor * had_mat,
-                                              uint64_t dst_f16_va) {
+bool metaflux_kvtier_try_sparse_attention_had_ex(struct ggml_tensor * node,
+                                                 const struct ggml_tensor * had_mat,
+                                                 uint64_t dst_va,
+                                                 bool dst_is_f16) {
     const bool paged_on = metaflux_kvtier_paged_exec_enabled();
     const bool sparse_on = metaflux_kvtier_sparse_exec_enabled();
     if ((!sparse_on && !paged_on) || !g_nvme_active || node == NULL ||
@@ -3363,13 +3365,13 @@ bool metaflux_kvtier_try_sparse_attention_had(struct ggml_tensor * node,
     const uint32_t n_head_kv = (uint32_t)k->ne[2];
     const uint32_t thresh = kvtier_effective_sparse_thresh();
     if (n_kv < thresh || d == 0U || (d % 8U) != 0U || d > 256U ||
-        (dst_f16_va != 0ULL && d != 128U) || n_head_kv == 0U ||
+        (dst_is_f16 && d != 128U) || n_head_kv == 0U ||
         (n_head % n_head_kv) != 0U) {
         return false;
     }
 #ifdef METAFLUX_GGML_BACKEND_VULKAN
     if (paged_on && d == 128U && (n_head / n_head_kv) >= 2U) {
-        return kvtier_try_nvme_paged_attention(node, had_mat, dst_f16_va);
+        return kvtier_try_nvme_paged_attention(node, had_mat, dst_va, dst_is_f16);
     }
     /* On Vulkan-Uni, GQA-128 F16/Q8_0/Q4_0 decode runs the 100% GPU-resident 4-stage
      * DeepSelect sparse pipeline directly inside direct_dispatch (0 CPU flushes,
@@ -3537,7 +3539,7 @@ bool metaflux_kvtier_try_sparse_attention_had(struct ggml_tensor * node,
         }
     }
 
-    uint64_t out_va = dst_f16_va;
+    uint64_t out_va = dst_va;
     uint64_t q_va = 0ULL;
     uint64_t sinks_va = 0ULL;
     if ((out_va == 0ULL && !mf_tensor_address(node, &out_va)) ||
@@ -3568,7 +3570,7 @@ bool metaflux_kvtier_try_sparse_attention_had(struct ggml_tensor * node,
     args->out_st_h = (uint32_t)(node->nb[1] / sizeof(float));
     args->out_st_t = (uint32_t)(node->nb[2] / sizeof(float));
     args->mask_pass = (mask != NULL ? 1U : 0U) |
-                      (dst_f16_va != 0ULL ? 2U : 0U) |
+                      (dst_is_f16 ? 2U : 0U) |
                       (sinks_va != 0ULL ? 32U : 0U);
     sargs.sinks = sinks_va;
 
@@ -3595,8 +3597,16 @@ bool metaflux_kvtier_try_sparse_attention_had(struct ggml_tensor * node,
     return true;
 }
 
+bool metaflux_kvtier_try_sparse_attention_had(struct ggml_tensor * node,
+                                              const struct ggml_tensor * had_mat,
+                                              uint64_t dst_f16_va) {
+    return metaflux_kvtier_try_sparse_attention_had_ex(node, had_mat, dst_f16_va,
+                                                       dst_f16_va != 0ULL);
+}
+
 bool metaflux_kvtier_try_sparse_attention(struct ggml_tensor * node, uint64_t dst_f16_va) {
-    return metaflux_kvtier_try_sparse_attention_had(node, NULL, dst_f16_va);
+    return metaflux_kvtier_try_sparse_attention_had_ex(node, NULL, dst_f16_va,
+                                                       dst_f16_va != 0ULL);
 }
 
 void metaflux_kvtier_observe_attention(const struct ggml_tensor * attn_node) {

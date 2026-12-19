@@ -1108,6 +1108,35 @@ vk_dispatch_retry:
                         }
                     }
                 }
+                if (fuse_attn_f16_cached != 0) {
+                    const struct ggml_tensor * attn_had = NULL;
+                    struct ggml_tensor * had_mm = NULL;
+                    int had_end_idx = -1;
+                    if (metaflux_can_fuse_attn_had_f32(cgraph, i, n_nodes, last_exec, &uses,
+                                                       &attn_had, &had_mm, &had_end_idx)) {
+                        uint64_t mm_va = 0ULL;
+                        if (mf_tensor_address(had_mm, &mm_va) && (mm_va & 15ULL) == 0ULL) {
+                            const bool set_final = (had_end_idx == last_exec);
+                            if (set_final) mf_queue_set_graph_final(true);
+                            if ((q_f16_ov == 0ULL &&
+                                 metaflux_kvtier_try_sparse_attention_had_ex(node, attn_had, mm_va, false)) ||
+                                mf_ops_dispatch_attn_had_f32(node, attn_had, had_mm, q_f16_ov)) {
+                                const size_t mm_bytes = ggml_nbytes(had_mm);
+                                retire_written_input(&positions, (uintptr_t)had_mm->data, mm_bytes);
+                                retire_written_input(&activation, (uintptr_t)had_mm->data, mm_bytes);
+                                if (node->data != had_mm->data) {
+                                    const size_t n_bytes = ggml_nbytes(node);
+                                    retire_written_input(&positions, (uintptr_t)node->data, n_bytes);
+                                    retire_written_input(&activation, (uintptr_t)node->data, n_bytes);
+                                }
+                                last_gpu_node = had_mm;
+                                i = had_end_idx;
+                                continue;
+                            }
+                            if (set_final) mf_queue_set_graph_final(false);
+                        }
+                    }
+                }
 #endif
                 struct ggml_tensor * attn_view = NULL;
                 if (f16_cast_enabled && fuse_attn_f16_cached != 0 &&

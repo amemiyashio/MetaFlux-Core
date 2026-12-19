@@ -125,6 +125,10 @@ bool metaflux_kvtier_try_sparse_attention(struct ggml_tensor * node, uint64_t ds
 bool metaflux_kvtier_try_sparse_attention_had(struct ggml_tensor * node,
                                               const struct ggml_tensor * had_mat,
                                               uint64_t dst_f16_va);
+bool metaflux_kvtier_try_sparse_attention_had_ex(struct ggml_tensor * node,
+                                                 const struct ggml_tensor * had_mat,
+                                                 uint64_t dst_va,
+                                                 bool dst_is_f16);
 bool metaflux_kvtier_try_moe_mul_mat_id(struct ggml_tensor * node);
 void metaflux_kvtier_end_graph(void);
 
@@ -207,6 +211,10 @@ bool metaflux_can_fuse_attn_had_f16(const struct ggml_cgraph * cgraph, int index
                                     int last_exec, const mf_use_table_t * uses, bool allow_m1,
                                     const struct ggml_tensor ** out_had_mat,
                                     struct ggml_tensor ** out_view, int * out_end_idx);
+bool metaflux_can_fuse_attn_had_f32(const struct ggml_cgraph * cgraph, int index, int n_nodes,
+                                    int last_exec, const mf_use_table_t * uses,
+                                    const struct ggml_tensor ** out_had_mat,
+                                    struct ggml_tensor ** out_mm, int * out_end_idx);
 bool metaflux_can_fuse_small_f32_matmul_f16(const struct ggml_cgraph * cgraph, int index,
                                             int n_nodes, int last_exec,
                                             const mf_use_table_t * uses, bool allow_m1,

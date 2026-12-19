@@ -539,12 +539,12 @@ static bool mf_attn_dispatch(struct ggml_tensor * node) {
     return launched;
 }
 
-static bool mf_ops_dispatch_attn_f16_ex(struct ggml_tensor * node, uint64_t dst_f16_va,
-                                        uint64_t had_va, uint32_t had_dim,
-                                        uint64_t q_f16_override_va) {
+static bool mf_ops_dispatch_attn_ex(struct ggml_tensor * node, uint64_t dst_va,
+                                    bool dst_is_f16, uint64_t had_va, uint32_t had_dim,
+                                    uint64_t q_f16_override_va) {
     uint32_t d = 0, n_kv = 0, n_head = 0, n_head_kv = 0, n_q = 0, mask_pass = 0;
     float scale = 0.0f;
-    if (!dst_f16_va || mf_attn_audit_requested() ||
+    if (!dst_va || mf_attn_audit_requested() ||
         !mf_attn_shape(node, &d, &n_kv, &n_head, &n_head_kv, &n_q, &mask_pass, &scale) ||
         d != 128U || node->ne[3] < 1 || node->ne[3] > 32) {
         return false;
@@ -577,7 +577,7 @@ static bool mf_ops_dispatch_attn_f16_ex(struct ggml_tensor * node, uint64_t dst_
     mf_compute_attention_sinks_request sargs;
     memset(&sargs, 0, sizeof(sargs));
     mf_compute_attention_request * args = &sargs.base;
-    args->out = dst_f16_va;
+    args->out = dst_va;
     args->q = (q_f16_override_va != 0ULL) ? q_f16_override_va : q_va;
     args->k = k_va;
     args->v = v_va;
@@ -607,10 +607,11 @@ static bool mf_ops_dispatch_attn_f16_ex(struct ggml_tensor * node, uint64_t dst_
     args->mask_st_t = (mask != NULL) ? (uint32_t) (mask->nb[1] / sizeof(uint16_t)) : 0U;
     args->out_st_h = (uint32_t) (node->nb[1] / sizeof(float));
     args->out_st_t = (uint32_t) (node->nb[2] / sizeof(float));
-    const uint32_t base_mask_pass = mask_pass | 2U | (k_q8_0 ? 4U : 0U) | (k_q4_0 ? 8U : 0U) |
+    const uint32_t base_mask_pass = mask_pass | (dst_is_f16 ? 2U : 0U) | (k_q8_0 ? 4U : 0U) | (k_q4_0 ? 8U : 0U) |
                                     (sinks_va != 0ULL ? 32U : 0U) |
                                     (q_f16_override_va != 0ULL ? 32768U : 0U) |
                                     (split_kv ? (512U | (v_q8_0 ? 128U : 0U) | (v_q4_0 ? 256U : 0U)) : 0U);
+    const uint64_t out_elem_bytes = dst_is_f16 ? sizeof(uint16_t) : sizeof(float);
     bool launched = false;
     if (had_va != 0ULL) {
         mf_compute_attention_hadamard_request hreq;
@@ -618,7 +619,7 @@ static bool mf_ops_dispatch_attn_f16_ex(struct ggml_tensor * node, uint64_t dst_
         hreq.batch.base = *args;
         hreq.batch.base.mask_pass = base_mask_pass;
         hreq.batch.sinks = sinks_va;
-        hreq.batch.out_stride_s = (uint64_t) n_q * (uint64_t) n_head * 128ULL * sizeof(uint16_t);
+        hreq.batch.out_stride_s = (uint64_t) n_q * (uint64_t) n_head * 128ULL * out_elem_bytes;
         hreq.batch.q_stride_s = (uint64_t) q->nb[3];
         hreq.batch.k_stride_s = (uint64_t) k->nb[3];
         hreq.batch.v_stride_s = (uint64_t) v->nb[3];
@@ -645,7 +646,7 @@ static bool mf_ops_dispatch_attn_f16_ex(struct ggml_tensor * node, uint64_t dst_
         breq.base = *args;
         breq.base.mask_pass = base_mask_pass;
         breq.sinks = sinks_va;
-        breq.out_stride_s = (uint64_t) n_q * (uint64_t) n_head * 128ULL * sizeof(uint16_t);
+        breq.out_stride_s = (uint64_t) n_q * (uint64_t) n_head * 128ULL * out_elem_bytes;
         breq.q_stride_s = (uint64_t) q->nb[3];
         breq.k_stride_s = (uint64_t) k->nb[3];
         breq.v_stride_s = (uint64_t) v->nb[3];
@@ -676,11 +677,11 @@ static bool mf_ops_dispatch_attn_f16_ex(struct ggml_tensor * node, uint64_t dst_
 
 bool mf_ops_dispatch_attn_f16(struct ggml_tensor * node, uint64_t dst_f16_va,
                               uint64_t q_f16_override_va) {
-    return mf_ops_dispatch_attn_f16_ex(node, dst_f16_va, 0ULL, 0U, q_f16_override_va);
+    return mf_ops_dispatch_attn_ex(node, dst_f16_va, true, 0ULL, 0U, q_f16_override_va);
 }
 
-bool mf_ops_dispatch_attn_had_f16(struct ggml_tensor * node, const struct ggml_tensor * had_mat,
-                                  uint64_t dst_f16_va, uint64_t q_f16_override_va) {
+static bool mf_ops_resolve_had_mat(const struct ggml_tensor * had_mat, uint64_t * out_had_va,
+                                   uint32_t * out_had_dim) {
     if (!had_mat || !had_mat->data || had_mat->type != GGML_TYPE_F32 ||
         had_mat->ne[2] != 1 || had_mat->ne[3] != 1 ||
         had_mat->ne[0] != had_mat->ne[1] ||
@@ -693,8 +694,31 @@ bool mf_ops_dispatch_attn_had_f16(struct ggml_tensor * node, const struct ggml_t
     if (!mf_tensor_address(had_mat, &had_va) || (had_va & 15ULL) != 0ULL) {
         return false;
     }
-    return mf_ops_dispatch_attn_f16_ex(node, dst_f16_va, had_va, (uint32_t)had_mat->ne[0],
-                                       q_f16_override_va);
+    *out_had_va = had_va;
+    *out_had_dim = (uint32_t)had_mat->ne[0];
+    return true;
+}
+
+bool mf_ops_dispatch_attn_had_f16(struct ggml_tensor * node, const struct ggml_tensor * had_mat,
+                                  uint64_t dst_f16_va, uint64_t q_f16_override_va) {
+    uint64_t had_va = 0ULL;
+    uint32_t had_dim = 0U;
+    if (!mf_ops_resolve_had_mat(had_mat, &had_va, &had_dim)) {
+        return false;
+    }
+    return mf_ops_dispatch_attn_ex(node, dst_f16_va, true, had_va, had_dim, q_f16_override_va);
+}
+
+bool mf_ops_dispatch_attn_had_f32(struct ggml_tensor * node, const struct ggml_tensor * had_mat,
+                                  struct ggml_tensor * out_mm, uint64_t q_f16_override_va) {
+    uint64_t had_va = 0ULL, mm_va = 0ULL;
+    uint32_t had_dim = 0U;
+    if (!out_mm || !out_mm->data || out_mm->type != GGML_TYPE_F32 ||
+        !mf_ops_resolve_had_mat(had_mat, &had_va, &had_dim) ||
+        !mf_tensor_address(out_mm, &mm_va) || (mm_va & 15ULL) != 0ULL) {
+        return false;
+    }
+    return mf_ops_dispatch_attn_ex(node, mm_va, false, had_va, had_dim, q_f16_override_va);
 }
 
 /* ----------------------------------------------------------- metadata ops */

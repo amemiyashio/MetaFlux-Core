@@ -1285,11 +1285,13 @@ bool metaflux_can_fuse_rope_small_f32_matmul(const struct ggml_cgraph * cgraph, 
     return true;
 }
 
-bool metaflux_can_fuse_attn_had_f16(const struct ggml_cgraph * cgraph, int index, int n_nodes,
-                                    int last_exec, const mf_use_table_t * uses, bool allow_m1,
-                                    const struct ggml_tensor ** out_had_mat,
-                                    struct ggml_tensor ** out_view, int * out_end_idx) {
-    if (!uses || !uses->valid || index + 2 >= last_exec) return false;
+static bool metaflux_match_attn_had_mm(const struct ggml_cgraph * cgraph, int index,
+                                       int last_exec, const mf_use_table_t * uses,
+                                       struct ggml_tensor ** out_attn,
+                                       const struct ggml_tensor ** out_had_mat,
+                                       struct ggml_tensor ** out_mm,
+                                       int * out_mm_idx) {
+    if (!uses || !uses->valid || index + 1 > last_exec) return false;
     struct ggml_tensor * attn = ggml_graph_node((struct ggml_cgraph *) cgraph, index);
     if (!attn || ggml_is_empty(attn) || attn->op != GGML_OP_FLASH_ATTN_EXT || !attn->data ||
         attn->ne[0] != 128 || attn->ne[2] < 1 || attn->ne[3] < 1 || attn->ne[3] > 32 ||
@@ -1305,7 +1307,7 @@ bool metaflux_can_fuse_attn_had_f16(const struct ggml_cgraph * cgraph, int index
     chain[0] = attn;
     struct ggml_tensor * mm = NULL;
     int mm_idx = -1;
-    const int max_pre = (index + 5 < last_exec) ? (index + 5) : last_exec;
+    const int max_pre = (index + 5 <= last_exec) ? (index + 5) : (last_exec + 1);
     for (int idx = index + 1; idx < max_pre; ++idx) {
         struct ggml_tensor * nxt = ggml_graph_node((struct ggml_cgraph *) cgraph, idx);
         if (!nxt || ggml_is_empty(nxt)) return false;
@@ -1347,6 +1349,25 @@ bool metaflux_can_fuse_attn_had_f16(const struct ggml_cgraph * cgraph, int index
             return false;
         }
     }
+    *out_attn = attn;
+    *out_had_mat = had;
+    *out_mm = mm;
+    *out_mm_idx = mm_idx;
+    return true;
+}
+
+bool metaflux_can_fuse_attn_had_f16(const struct ggml_cgraph * cgraph, int index, int n_nodes,
+                                    int last_exec, const mf_use_table_t * uses, bool allow_m1,
+                                    const struct ggml_tensor ** out_had_mat,
+                                    struct ggml_tensor ** out_view, int * out_end_idx) {
+    if (index + 2 >= last_exec) return false;
+    struct ggml_tensor * attn = NULL;
+    const struct ggml_tensor * had = NULL;
+    struct ggml_tensor * mm = NULL;
+    int mm_idx = -1;
+    if (!metaflux_match_attn_had_mm(cgraph, index, last_exec, uses, &attn, &had, &mm, &mm_idx)) {
+        return false;
+    }
     struct ggml_tensor * final_view = NULL;
     int end_idx = -1;
     if (!metaflux_can_fuse_small_f32_matmul_f16(cgraph, mm_idx, n_nodes, last_exec, uses, allow_m1,
@@ -1361,6 +1382,53 @@ bool metaflux_can_fuse_attn_had_f16(const struct ggml_cgraph * cgraph, int index
     *out_had_mat = had;
     *out_view = final_view;
     *out_end_idx = end_idx;
+    return true;
+}
+
+bool metaflux_can_fuse_attn_had_f32(const struct ggml_cgraph * cgraph, int index, int n_nodes,
+                                    int last_exec, const mf_use_table_t * uses,
+                                    const struct ggml_tensor ** out_had_mat,
+                                    struct ggml_tensor ** out_mm, int * out_end_idx) {
+    (void)n_nodes;
+    struct ggml_tensor * attn = NULL;
+    const struct ggml_tensor * had = NULL;
+    struct ggml_tensor * mm = NULL;
+    int mm_idx = -1;
+    if (!metaflux_match_attn_had_mm(cgraph, index, last_exec, uses, &attn, &had, &mm, &mm_idx)) {
+        return false;
+    }
+    if (!mm->data || mm->type != GGML_TYPE_F32 || (((uintptr_t)mm->data) & 15U) != 0U) {
+        return false;
+    }
+    if (attn->ne[2] > 1 && had->ne[0] != 64) {
+        return false;
+    }
+    const size_t mm_bytes = ggml_nbytes(mm);
+    if (!metaflux_ranges_disjoint(mm->data, mm_bytes, had->data, ggml_nbytes(had))) {
+        return false;
+    }
+    for (int s = 0; s < 5; ++s) {
+        const struct ggml_tensor * src = attn->src[s];
+        if (!src || !src->data) continue;
+        if (metaflux_ranges_disjoint(mm->data, mm_bytes, src->data, ggml_nbytes(src))) {
+            continue;
+        }
+        /* ggml_gallocr frequently reuses Q's dead buffer (src[0]) for O_had (mm).
+         * Exact element-wise aliasing (out[s,t,h] === q[s,t,h]) is 100% race-free because
+         * every GQA-128 shader loads Q into registers in the prologue (or finishes Split-KV
+         * before Combine) and only writes its own (s,t,h) output row in the epilogue. */
+        const bool exact_q_inplace =
+            (s == 0 && mm->data == src->data && mm_bytes == ggml_nbytes(src) &&
+             src->type == GGML_TYPE_F32 && (size_t)src->nb[0] == sizeof(float) &&
+             src->nb[1] == attn->nb[2] && src->nb[2] == attn->nb[1] &&
+             (attn->ne[3] == 1 || src->nb[3] == attn->nb[3]));
+        if (!exact_q_inplace) {
+            return false;
+        }
+    }
+    *out_had_mat = had;
+    *out_mm = mm;
+    *out_end_idx = mm_idx;
     return true;
 }
 
