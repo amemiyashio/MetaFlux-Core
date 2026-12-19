@@ -2454,6 +2454,184 @@ static void run_gpu_w4_m1_wg64_parity_test(void) {
   (void)mf_vk_direct_free(b_h, pb);
 }
 
+static void run_gpu_w4_rows_wg128_parity_test(void) {
+  /* Lock M=2 & M=4 128-thread exact-tile (512 cols/WG, 4 waves/WG) W4A16 GEMV:
+   * - N=3584, K=512 (7 exact WGs x split_k=6 = 42 WGs / 168 waves) standalone + fused res_rmsnorm
+   * - N=1536, K=256 (3 exact WGs) fused FFN Gate+Up+SwiGLU GEMV */
+  mf_compute_context ctx = mf_vk_direct_context();
+  const uint64_t gen = mf_vk_direct_generation();
+  const uint32_t n = 3584U;
+  const uint32_t k = 512U;
+  const uint32_t max_m = 4U;
+  const size_t pb = (size_t)(k / 8U) * n * sizeof(uint32_t);
+  const size_t sb = (size_t)(k / 32U) * n * sizeof(uint16_t);
+  const size_t ab = (size_t)max_m * k * sizeof(float);
+  const size_t ob = (size_t)max_m * n * sizeof(float);
+  const size_t gb = (size_t)n * sizeof(float);
+  void *b_h = NULL, *s_h = NULL, *a_h = NULL, *res_in_h = NULL, *gamma_h = NULL;
+  void *mm_h = NULL, *res_out_h = NULL, *norm_h = NULL;
+  uint64_t b_v = 0, s_v = 0, a_v = 0, res_in_v = 0, gamma_v = 0;
+  uint64_t mm_v = 0, res_out_v = 0, norm_v = 0;
+  assert(mf_vk_direct_alloc_host_cached(pb, &b_h, &b_v) == 0);
+  assert(mf_vk_direct_alloc_host_cached(sb, &s_h, &s_v) == 0);
+  assert(mf_vk_direct_alloc_host_cached(ab, &a_h, &a_v) == 0);
+  assert(mf_vk_direct_alloc_host_cached(ob, &res_in_h, &res_in_v) == 0);
+  assert(mf_vk_direct_alloc_host_cached(gb, &gamma_h, &gamma_v) == 0);
+  assert(mf_vk_direct_alloc_host_cached(ob, &mm_h, &mm_v) == 0);
+  assert(mf_vk_direct_alloc_host_cached(ob, &res_out_h, &res_out_v) == 0);
+  assert(mf_vk_direct_alloc_host_cached(ob, &norm_h, &norm_v) == 0);
+
+  uint32_t* pw = (uint32_t*)b_h;
+  uint16_t* ps = (uint16_t*)s_h;
+  float* af = (float*)a_h;
+  float* rin = (float*)res_in_h;
+  float* gm = (float*)gamma_h;
+  for (size_t i = 0U; i < pb / sizeof(uint32_t); ++i) {
+    pw[i] = (uint32_t)((i * 2246822519U + 193U) ^ 0x5AC396A5U);
+  }
+  for (size_t i = 0U; i < sb / sizeof(uint16_t); ++i) {
+    const _Float16 hv = (_Float16)(0.03f + 0.008f * (float)(i % 9U));
+    memcpy(&ps[i], &hv, sizeof(uint16_t));
+  }
+  for (size_t i = 0U; i < (size_t)max_m * k; ++i) af[i] = sinf(0.041f * (float)(i + 1U)) * 0.45f;
+  for (size_t i = 0U; i < (size_t)max_m * n; ++i) rin[i] = cosf(0.017f * (float)(i + 5U)) * 0.3f;
+  for (uint32_t i = 0U; i < n; ++i) gm[i] = 0.8f + 0.3f * sinf(0.013f * (float)i);
+
+  mf_compute_weight w;
+  memset(&w, 0, sizeof(w));
+  w.packed_va = b_v;
+  w.scales_va = s_v;
+  w.k = k;
+  w.n = n;
+  w.w4 = true;
+  w.generation = gen;
+
+  const uint32_t ms[2] = {2U, 4U};
+  for (uint32_t mi = 0U; mi < 2U; ++mi) {
+    const uint32_t m = ms[mi];
+    mf_compute_fused_matmul mreq;
+    memset(&mreq, 0, sizeof(mreq));
+    mreq.request.weight = &w;
+    mreq.request.m = m;
+    mreq.request.activation_va = a_v;
+    mreq.request.output_va = mm_v;
+    mreq.request.output_cpu = mm_h;
+    mreq.request.output_row_stride = (size_t)n * sizeof(float);
+    mreq.input_version = 7801ULL + mi * 10ULL;
+
+    mf_compute_matmul_residual_norm_request rreq;
+    memset(&rreq, 0, sizeof(rreq));
+    rreq.request.weight = &w;
+    rreq.request.m = m;
+    rreq.request.activation_va = a_v;
+    rreq.request.output_va = res_out_v;
+    rreq.request.output_cpu = res_out_h;
+    rreq.request.output_row_stride = (size_t)n * sizeof(float);
+    rreq.residual_in = res_in_v;
+    rreq.residual_out = res_out_v;
+    rreq.gamma = gamma_v;
+    rreq.norm_out = norm_v;
+    rreq.eps = 1e-6f;
+    rreq.input_version = 7802ULL + mi * 10ULL;
+
+    mf_compute_matmul_result mres;
+    mf_vk_queue_set_graph_async(true);
+    assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_GEMM, &mreq, sizeof(mreq), &mres, sizeof(mres)) ==
+           MF_BACKEND_SUCCESS);
+    assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_GEMM, &rreq, sizeof(rreq), &mres, sizeof(mres)) ==
+           MF_BACKEND_SUCCESS);
+    mf_vk_queue_set_graph_async(false);
+    assert(mf_vk_queue_flush());
+
+    const float* got_mm = (const float*)mm_h;
+    const float* got_res = (const float*)res_out_h;
+    const float* got_norm = (const float*)norm_h;
+    double worst_mm = 0.0, worst_res = 0.0, worst_norm = 0.0;
+    double* ref_res = (double*)malloc((size_t)n * sizeof(double));
+    assert(ref_res != NULL);
+    for (uint32_t r = 0U; r < m; ++r) {
+      double ss = 0.0;
+      for (uint32_t col = 0U; col < n; ++col) {
+        double acc = 0.0;
+        for (uint32_t g = 0U; g < k / 32U; ++g) {
+          _Float16 sc_h = 0;
+          memcpy(&sc_h, &ps[g * n + col], sizeof(uint16_t));
+          const double sc = (double)sc_h;
+          double gacc = 0.0;
+          for (uint32_t j = 0U; j < 4U; ++j) {
+            const uint32_t word = pw[(g * 4U + j) * n + col];
+            for (uint32_t q = 0U; q < 4U; ++q) {
+              const uint32_t sh = q << 2U;
+              const int q0 = (int)((word >> sh) & 0xFU) - 8;
+              const int q1 = (int)((word >> (sh + 16U)) & 0xFU) - 8;
+              const double a0 = (double)(_Float16)af[r * k + g * 32U + j * 8U + q * 2U + 0U];
+              const double a1 = (double)(_Float16)af[r * k + g * 32U + j * 8U + q * 2U + 1U];
+              gacc += a0 * (double)q0 + a1 * (double)q1;
+            }
+          }
+          acc += gacc * sc;
+        }
+        const size_t idx = (size_t)r * n + col;
+        const double em = fabs(acc - (double)got_mm[idx]);
+        if (em > worst_mm) worst_mm = em;
+        ref_res[col] = acc + (double)rin[idx];
+        const double er = fabs(ref_res[col] - (double)got_res[idx]);
+        if (er > worst_res) worst_res = er;
+        ss += ref_res[col] * ref_res[col];
+      }
+      const double inv_rms = 1.0 / sqrt(ss / (double)n + 1e-6);
+      for (uint32_t col = 0U; col < n; ++col) {
+        const double en =
+            fabs(ref_res[col] * inv_rms * (double)gm[col] - (double)got_norm[(size_t)r * n + col]);
+        if (en > worst_norm) worst_norm = en;
+      }
+    }
+    free(ref_res);
+    printf("M=%u WG128 Split-K=6 W4A16 GEMV+ResRMSNorm Parity (N=%u K=%u): mm=%.3e res=%.3e norm=%.3e (PASS)\n",
+           m, n, k, worst_mm, worst_res, worst_norm);
+    fflush(stdout);
+    assert(worst_mm < 2e-4 && worst_res < 2e-4 && worst_norm < 2e-4);
+  }
+
+  /* Also lock M=4 WG128 FFN Gate+Up+SwiGLU path (N=3584 -> 7 exact WGs). */
+  mf_compute_ffn_swiglu_request freq;
+  memset(&freq, 0, sizeof(freq));
+  freq.gate_weight = &w;
+  freq.up_weight = &w;
+  freq.m = 4U;
+  freq.activation_va = a_v;
+  freq.output_va = res_out_v;
+  freq.input_version = 7899ULL;
+  freq.output_f16 = 0U;
+  mf_compute_matmul_result fres;
+  mf_vk_queue_set_graph_async(true);
+  assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_FFN, &freq, sizeof(freq), &fres, sizeof(fres)) ==
+         MF_BACKEND_SUCCESS);
+  mf_vk_queue_set_graph_async(false);
+  assert(mf_vk_queue_flush());
+  const float* got_mm4 = (const float*)mm_h;
+  const float* got_ffn = (const float*)res_out_h;
+  double worst_ffn = 0.0;
+  for (size_t i = 0U; i < (size_t)4U * n; ++i) {
+    const double g = (double)got_mm4[i];
+    const double ref_s = (g / (1.0 + exp(-g))) * g;
+    const double ef = fabs(ref_s - (double)got_ffn[i]);
+    if (ef > worst_ffn) worst_ffn = ef;
+  }
+  printf("M=4 WG128 FFN SwiGLU Parity (N=%u K=%u): err=%.3e (PASS)\n", n, k, worst_ffn);
+  fflush(stdout);
+  assert(worst_ffn < 5e-4);
+
+  (void)mf_vk_direct_free(norm_h, ob);
+  (void)mf_vk_direct_free(res_out_h, ob);
+  (void)mf_vk_direct_free(mm_h, ob);
+  (void)mf_vk_direct_free(gamma_h, gb);
+  (void)mf_vk_direct_free(res_in_h, ob);
+  (void)mf_vk_direct_free(a_h, ab);
+  (void)mf_vk_direct_free(s_h, sb);
+  (void)mf_vk_direct_free(b_h, pb);
+}
+
 static void fill_sylvester_hadamard(float* h, uint32_t dim) {
   const double sc = 1.0 / sqrt((double)dim);
   for (uint32_t r = 0U; r < dim; ++r) {
@@ -3097,6 +3275,7 @@ int main(void) {
   run_gpu_yarn_rope_parity_test();
   run_gpu_w4_qkv_parity_test();
   run_gpu_w4_m1_wg64_parity_test();
+  run_gpu_w4_rows_wg128_parity_test();
   run_gpu_small_f32_tiled64_parity_test();
   run_gpu_small_f32_matmul_kv_parity_test();
   run_gpu_rope_small_f32_matmul_parity_test();
