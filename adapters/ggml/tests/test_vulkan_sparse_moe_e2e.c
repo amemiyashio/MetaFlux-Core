@@ -1460,8 +1460,9 @@ static void run_gpu_multistream_sparse_batch_parity_case(uint32_t n_streams, uin
 }
 
 static void run_gpu_multistream_sparse_batch_parity_test(void) {
-  run_gpu_multistream_sparse_batch_parity_case(4U, 1U);  /* Single-dispatch 4-stream Split-KV + Combine */
-  run_gpu_multistream_sparse_batch_parity_case(8U, 1U);  /* Single-dispatch 8-stream Split-KV + Combine */
+  run_gpu_multistream_sparse_batch_parity_case(2U, 1U);  /* Single-dispatch 2-stream Split-KV + Combine */
+  run_gpu_multistream_sparse_batch_parity_case(4U, 1U);  /* Single-dispatch 4-stream Direct-Out SparseWMMA F32/F16 */
+  run_gpu_multistream_sparse_batch_parity_case(8U, 1U);  /* Single-dispatch 8-stream Direct-Out SparseWMMA */
   run_gpu_multistream_sparse_batch_parity_case(16U, 1U); /* Single-dispatch 16-stream Direct-Out SparseWMMA (SpecConst2/3) */
   run_gpu_multistream_sparse_batch_parity_case(8U, 2U);  /* Single-dispatch 8-stream Direct-Out F32/F16 */
   run_gpu_multistream_sparse_batch_parity_case(8U, 20U); /* Single-dispatch 8-stream Sparse CoopMat (pack_heads=2) */

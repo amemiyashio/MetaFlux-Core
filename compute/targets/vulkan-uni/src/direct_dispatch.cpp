@@ -3712,11 +3712,12 @@ bool try_dispatch_gpu_sparse_attention_batch(
   std::size_t split_stride = 0U;
   bool direct_sparse_out = false;
   if (!use_sparse_coopmat) {
-    // Enable single-pass direct-out (splits=1, 0 combine, 0 scratch, fused FWHT64+F16) once
-    // base WGs >= 2 * cu_count (>= 24 WGs on 12-CU RDNA3 -> -np 6/8/12/16, where 32 WGs on -np 8
-    // fits in ONE 3-WG/CU wave [32/36 slots] and cuts sparse attention -14.8% by eliminating
-    // 28 combine dispatches + 10 MB/step partial scratch traffic!).
-    const std::uint32_t wmma_direct_min_wgs = 2U * std::max<std::uint32_t>(1U, state().cu_count);
+    // Enable single-pass direct-out (splits=1, 0 combine, 0 scratch, fused FWHT64+F16/F32) once
+    // base WGs >= cu_count (>= 12 WGs on 12-CU RDNA3 -> -np 3/4/6/8/12/16): at -np 4 (16 WGs),
+    // split=2 overflows 2 WGs/CU (24 WGs) into a 2nd 8-WG wave + combine, whereas direct fits in
+    // ONE single wave and eliminates 28 combine dispatches + barriers + split scratch traffic.
+    // Below cu_count (-np 1/2: 4/8 WGs), keep split-KV (24 WGs = 2x CUs) to saturate all 12 CUs.
+    const std::uint32_t wmma_direct_min_wgs = std::max<std::uint32_t>(1U, state().cu_count);
     const bool use_wmma_direct =
         wmma_decode_eligible && use_batched_desc && sparse_fast_q8k_q4v && breq->sinks == 0U &&
         wmma_direct_had_ok && (req->n_head_kv * n_streams) >= wmma_direct_min_wgs;
@@ -4042,7 +4043,7 @@ bool try_dispatch_gpu_sparse_attention_batch(
             : 0U;
     const bool sparse_fast_q8k_q4v_direct_fwht64 =
         use_sparse_wmma_decode && direct_sparse_out && use_batched_desc &&
-        (wmma_direct_had_bit != 0U) && sparse_fast_q8k_q4v && ((eff_mask_pass & 2U) != 0U);
+        (wmma_direct_had_bit != 0U) && sparse_fast_q8k_q4v;
     const bool sparse_fast_q8k_q4v_direct_nohad =
         use_sparse_wmma_decode && direct_sparse_out && use_batched_desc &&
         (wmma_direct_had_bit == 0U) && sparse_fast_q8k_q4v;
