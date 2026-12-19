@@ -546,6 +546,38 @@ static void test_dram_l2_cache_hits_and_invalidation(void) {
     assert(b2.bytes_dma_read == b1.bytes_dma_read + 65536ULL);
 
     assert(mf_kv_pager_free_sequence(pager, sseq) == 8U);
+
+    /* Verify in-flight overlapped L2 seeding: seed_l2_batch succeeds while
+     * begin_store_cold_batch is still in flight (MF_VKV_PREFETCHING), hiding final-wave
+     * L2 copies behind NVMe O_DIRECT writes with zero NVMe read-back DMA afterwards. */
+    const uint64_t oseq = 8888ULL;
+    for (uint32_t i = 0U; i < 8U; ++i) {
+      bpids[i] = (mf_vkv_page_id_t){oseq, 2U, i};
+      fill_page_pattern(bptrs[i], 65536U, 2U, i);
+    }
+    mf_kv_prefetch_handle_t wh;
+    assert(mf_kv_pager_begin_store_cold_batch(pager, bpids, bptrs, 8U, &wh) == MF_KV_OK);
+    mf_vkv_page_id_t oseed_ids[4] = {bpids[0], bpids[3], bpids[5], bpids[7]};
+    void* oseed_ptrs[4] = {bptrs[0], bptrs[3], bptrs[5], bptrs[7]};
+    assert(mf_kv_pager_seed_l2_batch(pager, oseed_ids, oseed_ptrs, 4U) == 4U);
+    assert(mf_kv_pager_finish_store_cold_batch(pager, &wh) == MF_KV_OK);
+
+    mf_kv_pager_stats_t o0;
+    mf_kv_pager_get_stats(pager, &o0);
+    mf_kv_prefetch_handle_t oh;
+    mf_vkv_slot_view_t oslots[4];
+    assert(mf_kv_pager_begin_prefetch(pager, oseed_ids, 4U, 0ULL, &oh) == MF_KV_OK);
+    assert(mf_kv_pager_finish_prefetch(pager, &oh, oslots) == MF_KV_OK);
+    for (uint32_t i = 0U; i < 4U; ++i) {
+      verify_page_pattern(oslots[i].host_ptr, oslots[i].byte_len, 2U, oseed_ids[i].chunk_idx);
+    }
+    assert(mf_kv_pager_unpin_batch(pager, oseed_ids, 4U) == MF_KV_OK);
+    mf_kv_pager_stats_t o1;
+    mf_kv_pager_get_stats(pager, &o1);
+    assert(o1.bytes_dma_read == o0.bytes_dma_read);
+    assert(o1.l2_hits == o0.l2_hits + 4ULL);
+    assert(mf_kv_pager_free_sequence(pager, oseq) == 8U);
+
     free(stage);
   }
 

@@ -280,6 +280,7 @@ static int g_graph_mask_full_zero = 0;
 static int g_graph_mask_cached = 0;
 static uint8_t * g_paged_pack_stage[2] = {NULL, NULL};
 static size_t g_paged_pack_stage_bytes = 0U;
+static uint32_t g_paged_l2_slot_count = 0U;
 
 /* Persistent 8-thread (main + 7 worker pthreads) parallel cold-ingest pack pool:
  * splits BULK_N=64 page waves (8 MiB) across 8 cores so AVX2+F16C dequant /
@@ -648,8 +649,11 @@ mf_kv_pager_t * metaflux_ggml_kv_pager(void) {
         mf_kv_pager_stats_t pst;
         mf_kv_pager_get_stats(g_kv_pager, &pst);
         g_pager_gpu_va = pst.base_gpu_va;
-    g_paged_hot_slot_count = pst.hot_slot_count;
-    g_paged_hot_pool_bytes = pst.hot_pool_bytes;
+        g_paged_hot_slot_count = pst.hot_slot_count;
+        g_paged_hot_pool_bytes = pst.hot_pool_bytes;
+        g_paged_l2_slot_count = (pst.hot_slot_count > 0U && pst.hot_pool_bytes > 0ULL)
+                                    ? (uint32_t)(pst.l2_cache_bytes / (pst.hot_pool_bytes / pst.hot_slot_count))
+                                    : 0U;
     } else {
         g_kv_pager = NULL;
     }
@@ -1567,6 +1571,8 @@ static bool kvtier_ensure_paged_engine(uint32_t n_head_kv, enum ggml_type k_type
     g_pager_gpu_va = pst.base_gpu_va;
     g_paged_hot_slot_count = pst.hot_slot_count;
     g_paged_hot_pool_bytes = pst.hot_pool_bytes;
+    g_paged_l2_slot_count =
+        (page_bytes > 0U) ? (uint32_t)(pst.l2_cache_bytes / (uint64_t)page_bytes) : 0U;
 
     mf_kv_sparse_router_opts_t ropts;
     mf_kv_sparse_router_opts_init_default(&ropts, MF_KVTIER_SUMMARY_DIM, MF_KVTIER_PAGE_TOKENS);
@@ -2565,7 +2571,7 @@ static void kvtier_seed_wave_topk_l2(mf_kv_pager_t * pager,
     mf_vkv_page_id_t spids[MF_VKV_MAX_PREFETCH_BATCH];
     void * sptrs[MF_VKV_MAX_PREFETCH_BATCH];
     uint32_t sn_seed = 0U;
-    for (uint32_t bi = 0U; bi < prev_bn && sn_seed < MF_VKV_MAX_PREFETCH_BATCH; ++bi) {
+    for (uint32_t bi = 0U; bi < prev_bn; ++bi) {
         const uint32_t cp = prev_p + bi;
         if (cp < 2U || cp >= recent_start) {
             spids[sn_seed].seq_id = seq_id;
@@ -2573,10 +2579,14 @@ static void kvtier_seed_wave_topk_l2(mf_kv_pager_t * pager,
             spids[sn_seed].chunk_idx = cp;
             sptrs[sn_seed] = stage_buf + (size_t)bi * (size_t)page_bytes;
             sn_seed++;
+            if (sn_seed == MF_VKV_MAX_PREFETCH_BATCH) {
+                (void)mf_kv_pager_seed_l2_batch(pager, spids, sptrs, sn_seed);
+                sn_seed = 0U;
+            }
         }
     }
     const uint32_t prev_end = prev_p + prev_bn;
-    for (uint32_t j = 0U; j < k_seed && sn_seed < MF_VKV_MAX_PREFETCH_BATCH; ++j) {
+    for (uint32_t j = 0U; j < k_seed; ++j) {
         const uint32_t cp = top_pg[j];
         if (cp >= prev_p && cp < prev_end) {
             spids[sn_seed].seq_id = seq_id;
@@ -2584,6 +2594,10 @@ static void kvtier_seed_wave_topk_l2(mf_kv_pager_t * pager,
             spids[sn_seed].chunk_idx = cp;
             sptrs[sn_seed] = stage_buf + (size_t)(cp - prev_p) * (size_t)page_bytes;
             sn_seed++;
+            if (sn_seed == MF_VKV_MAX_PREFETCH_BATCH) {
+                (void)mf_kv_pager_seed_l2_batch(pager, spids, sptrs, sn_seed);
+                sn_seed = 0U;
+            }
         }
     }
     if (sn_seed > 0U) {
@@ -2794,9 +2808,21 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node,
     if (new_full >= 4U) {
         kvtier_build_query_landmark(q, 128U, n_head, n_head_kv, q_lm);
         q_lm_ready = true;
-        enum { BULK_N = 96U, K_SEED_MAX = 32U };
-        const uint32_t k_seed_want = g_sparse_top_k_cold + 4U;
-        const uint32_t k_seed = (k_seed_want < K_SEED_MAX) ? k_seed_want : K_SEED_MAX;
+        enum { BULK_N = 96U, K_SEED_MAX = 96U };
+        uint32_t k_seed_want = 0U;
+        if (g_paged_l2_slot_count >= 16000U) {
+            k_seed_want = 64U;
+        } else if (g_paged_l2_slot_count >= 6000U) {
+            k_seed_want = 48U;
+        } else if (g_paged_l2_slot_count > 0U) {
+            k_seed_want = g_sparse_top_k_cold + 4U;
+        }
+        const char * ks_env = getenv("METAFLUX_NVME_K_SEED");
+        if (ks_env != NULL && ks_env[0] != '\0') {
+            unsigned long v = strtoul(ks_env, NULL, 10);
+            k_seed_want = (v > K_SEED_MAX) ? K_SEED_MAX : (uint32_t)v;
+        }
+        const uint32_t k_seed = (k_seed_want <= K_SEED_MAX) ? k_seed_want : K_SEED_MAX;
         const size_t need_stage = (size_t)BULK_N * (size_t)g_paged_page_bytes;
         if (g_paged_pack_stage[0] == NULL || g_paged_pack_stage[1] == NULL ||
             g_paged_pack_stage_bytes < need_stage) {
@@ -2889,13 +2915,14 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node,
                 p += bn;
             }
             if (store_active) {
-                if (mf_kv_pager_finish_store_cold_batch(g_kv_pager, &store_h) != MF_KV_OK) {
-                    return false;
-                }
+                /* Overlap final wave's Top-K L2 seeding behind the final in-flight NVMe write! */
                 kvtier_seed_wave_topk_l2(g_kv_pager, seq_id, lid, prev_p, prev_bn, recent_start,
                                          g_paged_pack_stage[prev_sb], g_paged_page_bytes,
                                          wave_scores[prev_sb], top_sc, top_pg, k_seed,
                                          &min_sc, &min_idx);
+                if (mf_kv_pager_finish_store_cold_batch(g_kv_pager, &store_h) != MF_KV_OK) {
+                    return false;
+                }
             }
             ten->paged_full_pages[lid] = full_pages;
         }

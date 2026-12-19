@@ -915,6 +915,7 @@ int mf_kv_pager_finish_store_cold_batch(mf_kv_pager_t* pager,
       pager->bytes_dma_written += pager->page_bytes;
     } else {
       rc = MF_KV_ERR_IO;
+      l2_invalidate_locked(pager, e->cold_slot);
       if (e->has_cold_copy) {
         e->state = MF_VKV_COLD;
         pager->cold_pages++;
@@ -962,8 +963,9 @@ uint32_t mf_kv_pager_seed_l2_batch(mf_kv_pager_t* pager,
     const int eidx = find_page_locked(pager, page_ids[i]);
     if (eidx < 0) continue;
     const mf_vkv_page_entry_t* e = &pager->pages[eidx];
-    if (e->state != MF_VKV_COLD || !e->has_cold_copy ||
-        e->cold_slot >= pager->cold_slot_count) {
+    const int cold_ready =
+        ((e->state == MF_VKV_COLD && e->has_cold_copy) || e->state == MF_VKV_PREFETCHING);
+    if (!cold_ready || e->cold_slot >= pager->cold_slot_count) {
       continue;
     }
     uint32_t vslot = UINT32_MAX;
