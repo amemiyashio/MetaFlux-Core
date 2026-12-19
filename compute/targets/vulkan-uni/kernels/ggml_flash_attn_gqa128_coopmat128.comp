@@ -303,7 +303,7 @@ void scale_mask_block16(
   } else {
     const bool q_ok = (my_q < pc.n_q);
     U16In M16 = U16In(mask_row_addr);
-    for (uint c = 0u; c < 16u; ++c) {
+    [[unroll]] for (uint c = 0u; c < 16u; ++c) {
       const uint k_idx = kv_start + col_off + c;
       const bool in_bounds = q_ok && ((col_off + c) < tile_len);
       const uint mbits = in_bounds ? uint(M16.data[k_idx]) : 0xFC00u;
@@ -528,16 +528,20 @@ void main() {
   bool wg_exact_zero_mask = false;
   uint my_exact_begin = 0u;
   uint my_exact_end = 0u;
+  uint wg_ex_begin = 0u;
+  uint wg_min_exact_end = eff_n_kv;
   if (is_causal && !has_mask) {
     const uint causal_base = (eff_n_kv >= pc.n_q) ? (eff_n_kv - pc.n_q) : 0u;
     const uint wg_max_q = min(wg_q_base + (BR - 1u), pc.n_q - 1u);
     kv_end = min(eff_n_kv, causal_base + wg_max_q + 1u);
+    wg_min_exact_end = min(eff_n_kv, causal_base + wg_q_base + 1u);
   } else if (has_mask && pc.ranges_addr != 0ul) {
     uint tmin = 0xFFFFFFFFu;
     uint tmax = 0u;
     bool all_exact = true;
     bool have_ex_begin = false;
     uint common_ex_begin = 0u;
+    uint min_ex_end = 0xFFFFFFFFu;
     Uvec2In R = Uvec2In(pc.ranges_addr);
     const uint q_lim = min(wg_q_base + BR, pc.n_q);
     for (uint qr = wg_q_base; qr < q_lim; ++qr) {
@@ -550,15 +554,20 @@ void main() {
       if (ex.x == 0xFFFFFFFFu) {
         all_exact = false;
       } else if (ex.y > ex.x) {
+        min_ex_end = min(min_ex_end, ex.y);
         if (!have_ex_begin) {
           common_ex_begin = ex.x;
           have_ex_begin = true;
         } else if (ex.x != common_ex_begin) {
           all_exact = false;
         }
+      } else {
+        min_ex_end = 0u;
       }
     }
     wg_exact_zero_mask = all_exact && have_ex_begin;
+    wg_ex_begin = common_ex_begin;
+    wg_min_exact_end = wg_exact_zero_mask ? min_ex_end : 0u;
     const uint my_q_init = q_row_base + row_local;
     if (wg_exact_zero_mask && my_q_init < pc.n_q) {
       const uvec2 my_ex = R.data[pc.n_q + my_q_init];
@@ -573,6 +582,8 @@ void main() {
       kv_end = 0u;
     }
   }
+  const bool wg_fast_mask_ok =
+      (wg_q_base + BR <= pc.n_q) && (wg_exact_zero_mask || !has_mask);
 
   const uint64_t k_unit = split_kv ? (k_q8 ? 136ul : (k_q4 ? 72ul : 256ul))
                                    : (k_quant ? 1ul : 2ul);
@@ -677,6 +688,8 @@ void main() {
   for (uint tile_iter = 0u; tile_iter < total_tiles; ++tile_iter) {
     const uint kv_start = kv_begin + tile_iter * BC;
     const uint tile_len = min(BC, kv_end - kv_start);
+    const bool tile_all_valid = wg_fast_mask_ok && (tile_len == BC) &&
+                                (kv_start >= wg_ex_begin) && ((kv_start + BC) <= wg_min_exact_end);
     bool tile_active = true;
     bool my_mask_zero0 = false;
     bool my_mask_zero1 = false;
@@ -752,22 +765,32 @@ void main() {
         }
         if (is_k_loader) {
           const uint kb0 = kv_j0 * KV_STRIDE + kv_blk * 8u;
-          if (kv_j0 < tile_len) {
-            store_k_quant_q8_regs(p0_ex, p0_v0, p0_v1, kv_blk_odd, kb0);
-          } else {
-            for (uint g = 0u; g < 8u; ++g) smemKV[kb0 + g] = uvec2(0u);
-          }
           const uint kb1 = kv_j1 * KV_STRIDE + kv_blk * 8u;
-          if (kv_j1 < tile_len) {
+          if (tile_len == BC) {
+            store_k_quant_q8_regs(p0_ex, p0_v0, p0_v1, kv_blk_odd, kb0);
             store_k_quant_q8_regs(p1_ex, p1_v0, p1_v1, kv_blk_odd, kb1);
           } else {
-            for (uint g = 0u; g < 8u; ++g) smemKV[kb1 + g] = uvec2(0u);
+            if (kv_j0 < tile_len) {
+              store_k_quant_q8_regs(p0_ex, p0_v0, p0_v1, kv_blk_odd, kb0);
+            } else {
+              for (uint g = 0u; g < 8u; ++g) smemKV[kb0 + g] = uvec2(0u);
+            }
+            if (kv_j1 < tile_len) {
+              store_k_quant_q8_regs(p1_ex, p1_v0, p1_v1, kv_blk_odd, kb1);
+            } else {
+              for (uint g = 0u; g < 8u; ++g) smemKV[kb1 + g] = uvec2(0u);
+            }
           }
         } else {
           const uint v_sub_t = (lane >> 2u) & 3u;
           const uint v_d_base = kv_blk * 32u;
-          store_v_quant_q4_regs_t(p0_ex, p0_v0, kv_blk_odd, kv_j0 < tile_len, v_d_base, kv_j0 >> 2u, v_sub_t);
-          store_v_quant_q4_regs_t(p1_ex, p1_v0, kv_blk_odd, kv_j1 < tile_len, v_d_base, kv_j1 >> 2u, v_sub_t);
+          if (tile_len == BC) {
+            store_v_quant_q4_regs_t(p0_ex, p0_v0, kv_blk_odd, true, v_d_base, kv_j0 >> 2u, v_sub_t);
+            store_v_quant_q4_regs_t(p1_ex, p1_v0, kv_blk_odd, true, v_d_base, kv_j1 >> 2u, v_sub_t);
+          } else {
+            store_v_quant_q4_regs_t(p0_ex, p0_v0, kv_blk_odd, kv_j0 < tile_len, v_d_base, kv_j0 >> 2u, v_sub_t);
+            store_v_quant_q4_regs_t(p1_ex, p1_v0, kv_blk_odd, kv_j1 < tile_len, v_d_base, kv_j1 >> 2u, v_sub_t);
+          }
         }
       } else if (is_k_loader) {
         if (!k_quant) {
@@ -921,9 +944,10 @@ void main() {
         s3 = coopMatMulAdd(q7, kb1, s3);
 
         // Side-by-side S0+S1 then S2+S3 staging in smemSP (stride P_STRIDE=17 uvec2):
-        // half_id=0 reads S0/S2, half_id=1 reads S1/S3 -> ZERO wasted reads, HALF the barriers!
+        // overlap coopMatStore(s2, s3) LDS writes with vals0's v_max3_f32 reduction on interior tiles!
         float vals0[16];
         float vals1[16];
+        float local_max = -3.402823466e+38;
         const uint s_row_u2 = sg_p_base + row_local * P_STRIDE + half_id * 8u;
         coopMatStore(s0, smemSP, sg_p_base + 0u, P_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
         coopMatStore(s1, smemSP, sg_p_base + 8u, P_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
@@ -936,25 +960,38 @@ void main() {
         subgroupBarrier();
         coopMatStore(s2, smemSP, sg_p_base + 0u, P_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
         coopMatStore(s3, smemSP, sg_p_base + 8u, P_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+        if (tile_all_valid) {
+          const float m0 = max(max(vals0[0], vals0[1]), max(vals0[2], vals0[3]));
+          const float m1 = max(max(vals0[4], vals0[5]), max(vals0[6], vals0[7]));
+          const float m2 = max(max(vals0[8], vals0[9]), max(vals0[10], vals0[11]));
+          const float m3 = max(max(vals0[12], vals0[13]), max(vals0[14], vals0[15]));
+          local_max = max(max(m0, m1), max(m2, m3));
+        }
         subgroupBarrier();
-        for (uint c2 = 0u; c2 < 8u; ++c2) {
+        [[unroll]] for (uint c2 = 0u; c2 < 8u; ++c2) {
           const uvec2 sv = smemSP[s_row_u2 + c2];
           vals1[c2 * 2u + 0u] = uintBitsToFloat(sv.x);
           vals1[c2 * 2u + 1u] = uintBitsToFloat(sv.y);
         }
         subgroupBarrier();
 
-        const uint my_q = q_row_base + row_local;
-        const uint64_t mask_row_addr = pc.mask_addr + uint64_t(my_q) * uint64_t(eff_mask_st_t) * 2ul;
-        const uint causal_lim = causal_base + my_q + 1u;
-
-        float local_max = -3.402823466e+38;
-        scale_mask_block16(vals0, local_max, my_q, c_base, kv_start, tile_len, causal_lim,
-                           has_mask, is_causal, wg_exact_zero_mask, my_exact_begin, my_exact_end,
-                           my_mask_zero0, mask_row_addr);
-        scale_mask_block16(vals1, local_max, my_q, 32u + c_base, kv_start, tile_len, causal_lim,
-                           has_mask, is_causal, wg_exact_zero_mask, my_exact_begin, my_exact_end,
-                           my_mask_zero1, mask_row_addr);
+        if (tile_all_valid) {
+          const float m4 = max(max(vals1[0], vals1[1]), max(vals1[2], vals1[3]));
+          const float m5 = max(max(vals1[4], vals1[5]), max(vals1[6], vals1[7]));
+          const float m6 = max(max(vals1[8], vals1[9]), max(vals1[10], vals1[11]));
+          const float m7 = max(max(vals1[12], vals1[13]), max(vals1[14], vals1[15]));
+          local_max = max(local_max, max(max(m4, m5), max(m6, m7)));
+        } else {
+          const uint my_q = q_row_base + row_local;
+          const uint64_t mask_row_addr = pc.mask_addr + uint64_t(my_q) * uint64_t(eff_mask_st_t) * 2ul;
+          const uint causal_lim = causal_base + my_q + 1u;
+          scale_mask_block16(vals0, local_max, my_q, c_base, kv_start, tile_len, causal_lim,
+                             has_mask, is_causal, wg_exact_zero_mask, my_exact_begin, my_exact_end,
+                             my_mask_zero0, mask_row_addr);
+          scale_mask_block16(vals1, local_max, my_q, 32u + c_base, kv_start, tile_len, causal_lim,
+                             has_mask, is_causal, wg_exact_zero_mask, my_exact_begin, my_exact_end,
+                             my_mask_zero1, mask_row_addr);
+        }
 
         const float peer_max = subgroupShuffleXor(local_max, 1u);
         const float tile_max = max(local_max, peer_max);
@@ -1025,30 +1062,47 @@ void main() {
       if ((tile_iter + 1u) < total_tiles) {
         const uint nxt_kv = kv_begin + (tile_iter + 1u) * BC;
         const uint nxt_tlen = min(BC, kv_end - nxt_kv);
+        const bool nxt_full = (nxt_tlen == BC);
         if (is_k_loader && k_q8) {
           const uint64_t k0_n = k_head_addr + uint64_t(nxt_kv) * k_row_bytes;
           const uint64_t k1_n = k0_n + k_half_tile_b;
-          if (kv_j0 < nxt_tlen) {
+          if (nxt_full) {
             Uvec4A4 KQ0 = Uvec4A4(k0_n + uint64_t(k_a4_off_b));
-            p0_v0 = KQ0.data[0]; p0_v1 = KQ0.data[1];
-            p0_ex = U16In(k0_n + uint64_t(k_ex_off_b)).data[0];
-          }
-          if (kv_j1 < nxt_tlen) {
             Uvec4A4 KQ1 = Uvec4A4(k1_n + uint64_t(k_a4_off_b));
+            p0_v0 = KQ0.data[0]; p0_v1 = KQ0.data[1];
             p1_v0 = KQ1.data[0]; p1_v1 = KQ1.data[1];
+            p0_ex = U16In(k0_n + uint64_t(k_ex_off_b)).data[0];
             p1_ex = U16In(k1_n + uint64_t(k_ex_off_b)).data[0];
+          } else {
+            if (kv_j0 < nxt_tlen) {
+              Uvec4A4 KQ0 = Uvec4A4(k0_n + uint64_t(k_a4_off_b));
+              p0_v0 = KQ0.data[0]; p0_v1 = KQ0.data[1];
+              p0_ex = U16In(k0_n + uint64_t(k_ex_off_b)).data[0];
+            }
+            if (kv_j1 < nxt_tlen) {
+              Uvec4A4 KQ1 = Uvec4A4(k1_n + uint64_t(k_a4_off_b));
+              p1_v0 = KQ1.data[0]; p1_v1 = KQ1.data[1];
+              p1_ex = U16In(k1_n + uint64_t(k_ex_off_b)).data[0];
+            }
           }
           kv_prefetched = true;
         } else if (!is_k_loader && v_q4) {
           const uint64_t v0_n = v_head_addr + uint64_t(nxt_kv) * v_row_bytes;
           const uint64_t v1_n = v0_n + v_half_tile_b;
-          if (kv_j0 < nxt_tlen) {
+          if (nxt_full) {
             p0_v0 = Uvec4A4(v0_n + uint64_t(v_a4_off_b)).data[0];
-            p0_ex = U16In(v0_n + uint64_t(v_ex_off_b)).data[0];
-          }
-          if (kv_j1 < nxt_tlen) {
             p1_v0 = Uvec4A4(v1_n + uint64_t(v_a4_off_b)).data[0];
+            p0_ex = U16In(v0_n + uint64_t(v_ex_off_b)).data[0];
             p1_ex = U16In(v1_n + uint64_t(v_ex_off_b)).data[0];
+          } else {
+            if (kv_j0 < nxt_tlen) {
+              p0_v0 = Uvec4A4(v0_n + uint64_t(v_a4_off_b)).data[0];
+              p0_ex = U16In(v0_n + uint64_t(v_ex_off_b)).data[0];
+            }
+            if (kv_j1 < nxt_tlen) {
+              p1_v0 = Uvec4A4(v1_n + uint64_t(v_a4_off_b)).data[0];
+              p1_ex = U16In(v1_n + uint64_t(v_ex_off_b)).data[0];
+            }
           }
           kv_prefetched = true;
         }
