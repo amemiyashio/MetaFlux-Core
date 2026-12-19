@@ -1459,6 +1459,377 @@ static void run_gpu_multistream_sparse_batch_parity_case(uint32_t n_streams, uin
   (void)mf_vk_direct_free(q_host, q_s_bytes * n_streams);
 }
 
+static void run_gpu_unified_kv_disjoint_parity_test(void) {
+  /* Verify unified-KV (disjoint_batch bit 2048U) mask-aware page compaction + DeepSelect Top-K
+   * + SparseWMMA across:
+   *  1. Exact active-page compaction (active_pages <= total_k): M=2 (Split-KV+Combine F32/F16)
+   *     and M=4 (Direct-Out F32/F16 + fused FWHT64 F32/F16) with disjoint contiguous blocks AND
+   *     a shared interleaved partial tail page, verified against exact CPU FP64 attention.
+   *  2. Sparse selection (active_pages > total_k, n_kv=8192): M=4 disjoint 30-page sequences +
+   *     shared partial tail page + distinct planted needle per sequence -> verifies 0 cross-slot
+   *     leakage and exact needle recovery. */
+  const uint32_t n_head = 28U;
+  const uint32_t n_head_kv = 4U;
+  const uint32_t group = n_head / n_head_kv;
+  const uint32_t dv = 128U;
+  const uint32_t k_rb = 136U;
+  const uint32_t v_rb = 72U;
+  const float scale = 1.0f / sqrtf((float)dv);
+  const uint32_t mask_pass_f32 = 1U | 4U | 256U | 512U | 2048U; /* has_mask|Q8K|Q4V|split_kv|disjoint */
+  mf_compute_context ctx = mf_vk_direct_context();
+
+  /* Build 64x64 Sylvester Hadamard matrix (1/8 scale) for fused FWHT64 verification. */
+  const size_t h64_bytes = 64U * 64U * sizeof(float);
+  void* h64_host = NULL;
+  uint64_t h64_va = 0ULL;
+  assert(mf_vk_direct_alloc_host_cached(h64_bytes, &h64_host, &h64_va) == 0);
+  float* h64 = (float*)h64_host;
+  for (uint32_t r = 0U; r < 64U; ++r) {
+    for (uint32_t c = 0U; c < 64U; ++c) {
+      h64[r * 64U + c] = (__builtin_parity(r & c) ? -0.125f : 0.125f);
+    }
+  }
+
+  /* Part 1: Exact active-page compaction + shared partial tail page (M=2 Split-KV, M=4 Direct-Out) */
+  const uint32_t exact_nqs[2] = {2U, 4U};
+  for (uint32_t ci = 0U; ci < 2U; ++ci) {
+    const uint32_t n_q = exact_nqs[ci];
+    const uint32_t n_kv = 2048U; /* 32 pages */
+    const uint32_t mask_st = n_kv;
+    const size_t q_bytes = (size_t)n_q * n_head * dv * sizeof(float);
+    const size_t o32_bytes = q_bytes;
+    const size_t o16_bytes = (size_t)n_q * n_head * dv * sizeof(uint16_t);
+    const size_t k_bytes = (size_t)n_head_kv * n_kv * k_rb;
+    const size_t v_bytes = (size_t)n_head_kv * n_kv * v_rb;
+    const size_t m_bytes = (size_t)n_q * mask_st * sizeof(uint16_t);
+
+    void *q_h = NULL, *k_h = NULL, *v_h = NULL, *m_h = NULL;
+    void *o32_h = NULL, *o16_h = NULL, *oh32_h = NULL, *oh16_h = NULL;
+    uint64_t q_va = 0, k_va = 0, v_va = 0, m_va = 0;
+    uint64_t o32_va = 0, o16_va = 0, oh32_va = 0, oh16_va = 0;
+    assert(mf_vk_direct_alloc_host_cached(q_bytes, &q_h, &q_va) == 0);
+    assert(mf_vk_direct_alloc_host_cached(k_bytes, &k_h, &k_va) == 0);
+    assert(mf_vk_direct_alloc_host_cached(v_bytes, &v_h, &v_va) == 0);
+    assert(mf_vk_direct_alloc_host_cached(m_bytes, &m_h, &m_va) == 0);
+    assert(mf_vk_direct_alloc_host_cached(o32_bytes, &o32_h, &o32_va) == 0);
+    assert(mf_vk_direct_alloc_host_cached(o16_bytes, &o16_h, &o16_va) == 0);
+    assert(mf_vk_direct_alloc_host_cached(o32_bytes, &oh32_h, &oh32_va) == 0);
+    assert(mf_vk_direct_alloc_host_cached(o16_bytes, &oh16_h, &oh16_va) == 0);
+
+    float* qf = (float*)q_h;
+    uint8_t* kb = (uint8_t*)k_h;
+    uint8_t* vb = (uint8_t*)v_h;
+    uint16_t* mf = (uint16_t*)m_h;
+    for (uint32_t tq = 0U; tq < n_q; ++tq) {
+      for (uint32_t h = 0U; h < n_head; ++h) {
+        for (uint32_t d = 0U; d < dv; ++d) {
+          qf[(tq * n_head + h) * dv + d] =
+              sinf(0.11f * (float)(tq * 37U + h * 7U + d + 1U)) * 0.45f;
+        }
+      }
+      for (uint32_t t = 0U; t < n_kv; ++t) mf[(size_t)tq * mask_st + t] = 0xFC00U; /* -inf */
+      /* Disjoint 5-page contiguous interior block per query (pages [1 + tq*6 .. 5 + tq*6]) */
+      const uint32_t p_lo = 1U + tq * 6U;
+      for (uint32_t t = p_lo * 64U; t < (p_lo + 5U) * 64U; ++t) {
+        mf[(size_t)tq * mask_st + t] = 0x0000U;
+      }
+      /* Shared partial tail page 31: interleaved 1 token per query! */
+      for (uint32_t t = 31U * 64U; t < 32U * 64U; ++t) {
+        if ((t % n_q) == tq) {
+          mf[(size_t)tq * mask_st + t] = 0x0000U;
+        }
+      }
+    }
+
+    /* Populate quantized K (Q8_0) & V (Q4_0) and keep exact dequantized host arrays for FP64 ref */
+    float* k_deq = (float*)malloc((size_t)n_head_kv * n_kv * dv * sizeof(float));
+    float* v_deq = (float*)malloc((size_t)n_head_kv * n_kv * dv * sizeof(float));
+    assert(k_deq != NULL && v_deq != NULL);
+    for (uint32_t g = 0U; g < n_head_kv; ++g) {
+      for (uint32_t t = 0U; t < n_kv; ++t) {
+        uint8_t* kr = kb + ((size_t)g * n_kv + t) * k_rb;
+        uint8_t* vr = vb + ((size_t)g * n_kv + t) * v_rb;
+        float* kd = k_deq + ((size_t)g * n_kv + t) * dv;
+        float* vd = v_deq + ((size_t)g * n_kv + t) * dv;
+        for (uint32_t b = 0U; b < 4U; ++b) {
+          uint8_t* kp = kr + b * 34U;
+          uint8_t* vp = vr + b * 18U;
+          const uint16_t dk_h = test_f32_to_f16(0.02f + 0.005f * (float)((t + g + b) & 7U));
+          const uint16_t dv_h = test_f32_to_f16(0.05f + 0.01f * (float)((t + g + b) & 7U));
+          const float dk = test_f16_to_f32(dk_h);
+          const float dvf = test_f16_to_f32(dv_h);
+          memcpy(kp, &dk_h, 2U);
+          memcpy(vp, &dv_h, 2U);
+          for (uint32_t i = 0U; i < 32U; ++i) {
+            const int8_t qv = (int8_t)(((int)((g * 19U + t * 13U + b * 7U + i * 5U) % 29U)) - 14);
+            kp[2U + i] = (uint8_t)qv;
+            kd[b * 32U + i] = dk * (float)qv;
+          }
+          for (uint32_t i = 0U; i < 16U; ++i) {
+            const uint8_t lo = (uint8_t)((g + t + b + i * 3U) & 15U);
+            const uint8_t hi = (uint8_t)((g + t * 5U + b + i * 7U) & 15U);
+            vp[2U + i] = (uint8_t)(lo | (hi << 4U));
+            vd[b * 32U + i] = dvf * (float)((int)lo - 8);
+            vd[b * 32U + 16U + i] = dvf * (float)((int)hi - 8);
+          }
+        }
+      }
+    }
+
+    mf_compute_attention_request req;
+    memset(&req, 0, sizeof(req));
+    req.out = o32_va;
+    req.q = q_va;
+    req.k = k_va;
+    req.v = v_va;
+    req.mask = m_va;
+    req.dv = dv;
+    req.n_kv = n_kv;
+    req.n_head = n_head;
+    req.n_head_kv = n_head_kv;
+    req.n_q = n_q;
+    req.scale = scale;
+    req.q_st_t = n_head * dv;
+    req.q_st_h = dv;
+    req.kv_st_k = 1U;
+    req.kv_st_g = n_kv;
+    req.mask_st_t = mask_st;
+    req.out_st_h = dv;
+    req.out_st_t = n_head * dv;
+    req.mask_pass = mask_pass_f32;
+
+    mf_vk_sparse_attn_stats_t s0, s1;
+    mf_vk_direct_sparse_attn_stats(&s0);
+    mf_vk_queue_set_graph_async(true);
+    assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_ATTENTION, &req, sizeof(req), NULL, 0U) ==
+           MF_BACKEND_SUCCESS);
+    mf_compute_attention_request req16 = req;
+    req16.out = o16_va;
+    req16.mask_pass = mask_pass_f32 | 2U;
+    assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_ATTENTION, &req16, sizeof(req16), NULL, 0U) ==
+           MF_BACKEND_SUCCESS);
+    mf_compute_attention_hadamard_request hreq32;
+    memset(&hreq32, 0, sizeof(hreq32));
+    hreq32.batch.base = req;
+    hreq32.batch.base.out = oh32_va;
+    hreq32.batch.n_streams = 1U;
+    hreq32.had_addr = h64_va;
+    hreq32.had_dim = 64U;
+    assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_ATTENTION, &hreq32, sizeof(hreq32), NULL, 0U) ==
+           MF_BACKEND_SUCCESS);
+    mf_compute_attention_hadamard_request hreq16 = hreq32;
+    hreq16.batch.base.out = oh16_va;
+    hreq16.batch.base.mask_pass = mask_pass_f32 | 2U;
+    assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_ATTENTION, &hreq16, sizeof(hreq16), NULL, 0U) ==
+           MF_BACKEND_SUCCESS);
+    assert(mf_vk_queue_flush());
+    mf_vk_queue_set_graph_async(false);
+    mf_vk_direct_sparse_attn_stats(&s1);
+    assert(s1.dispatches - s0.dispatches == 4U * n_q);
+
+    /* Exact CPU FP64 reference */
+    const float* o32 = (const float*)o32_h;
+    const uint16_t* o16 = (const uint16_t*)o16_h;
+    const float* oh32 = (const float*)oh32_h;
+    const uint16_t* oh16 = (const uint16_t*)oh16_h;
+    double w32 = 0.0, w16 = 0.0, wh32 = 0.0, wh16 = 0.0;
+    for (uint32_t tq = 0U; tq < n_q; ++tq) {
+      const uint16_t* mrow = mf + (size_t)tq * mask_st;
+      for (uint32_t h = 0U; h < n_head; ++h) {
+        const uint32_t g = h / group;
+        const float* qv = qf + (tq * n_head + h) * dv;
+        double m_max = -1e30;
+        for (uint32_t t = 0U; t < n_kv; ++t) {
+          if (mrow[t] == 0xFC00U) continue;
+          const float* kv = k_deq + ((size_t)g * n_kv + t) * dv;
+          double dot = 0.0;
+          for (uint32_t d = 0U; d < dv; ++d) dot += (double)qv[d] * (double)kv[d];
+          dot *= (double)scale;
+          if (dot > m_max) m_max = dot;
+        }
+        double acc[128] = {0.0};
+        double l_sum = 0.0;
+        for (uint32_t t = 0U; t < n_kv; ++t) {
+          if (mrow[t] == 0xFC00U) continue;
+          const float* kv = k_deq + ((size_t)g * n_kv + t) * dv;
+          const float* vv = v_deq + ((size_t)g * n_kv + t) * dv;
+          double dot = 0.0;
+          for (uint32_t d = 0U; d < dv; ++d) dot += (double)qv[d] * (double)kv[d];
+          const double w = exp(dot * (double)scale - m_max);
+          l_sum += w;
+          for (uint32_t d = 0U; d < dv; ++d) acc[d] += w * (double)vv[d];
+        }
+        double ref_o[128];
+        for (uint32_t d = 0U; d < dv; ++d) ref_o[d] = acc[d] / l_sum;
+        double ref_h[128];
+        for (uint32_t blk = 0U; blk < 2U; ++blk) {
+          for (uint32_t c = 0U; c < 64U; ++c) {
+            double s = 0.0;
+            for (uint32_t r = 0U; r < 64U; ++r) {
+              s += ref_o[blk * 64U + r] * (double)h64[r * 64U + c];
+            }
+            ref_h[blk * 64U + c] = s;
+          }
+        }
+        const size_t base = ((size_t)tq * n_head + h) * dv;
+        for (uint32_t d = 0U; d < dv; ++d) {
+          const double e32 = fabs((double)o32[base + d] - ref_o[d]);
+          const double e16 = fabs((double)test_f16_to_f32(o16[base + d]) - ref_o[d]);
+          const double eh32 = fabs((double)oh32[base + d] - ref_h[d]);
+          const double eh16 = fabs((double)test_f16_to_f32(oh16[base + d]) - ref_h[d]);
+          if (e32 > w32) w32 = e32;
+          if (e16 > w16) w16 = e16;
+          if (eh32 > wh32) wh32 = eh32;
+          if (eh16 > wh16) wh16 = eh16;
+        }
+      }
+    }
+    printf("Unified-KV Disjoint Exact WMMA Parity (M=%u, %s, shared_tail=1): f32=%.3e f16=%.3e fwht64_f32=%.3e fwht64_f16=%.3e (PASS)\n",
+           n_q, (n_q >= 3U) ? "direct-out" : "split-kv", w32, w16, wh32, wh16);
+    fflush(stdout);
+    assert(w32 < 2e-3);
+    assert(w16 < 4e-3);
+    assert(wh32 < 2e-3);
+    assert(wh16 < 4e-3);
+
+    free(v_deq);
+    free(k_deq);
+    (void)mf_vk_direct_free(oh16_h, o16_bytes);
+    (void)mf_vk_direct_free(oh32_h, o32_bytes);
+    (void)mf_vk_direct_free(o16_h, o16_bytes);
+    (void)mf_vk_direct_free(o32_h, o32_bytes);
+    (void)mf_vk_direct_free(m_h, m_bytes);
+    (void)mf_vk_direct_free(v_h, v_bytes);
+    (void)mf_vk_direct_free(k_h, k_bytes);
+    (void)mf_vk_direct_free(q_h, q_bytes);
+  }
+
+  /* Part 2: Sparse unified-KV needle selection (M=4, n_kv=8192=128 pages, 30 active pages/query > total_k=24) */
+  {
+    const uint32_t n_q = 4U;
+    const uint32_t n_kv = 8192U; /* 128 pages */
+    const uint32_t mask_st = n_kv;
+    const size_t q_bytes = (size_t)n_q * n_head * dv * sizeof(float);
+    const size_t o_bytes = q_bytes;
+    const size_t k_bytes = (size_t)n_head_kv * n_kv * k_rb;
+    const size_t v_bytes = (size_t)n_head_kv * n_kv * v_rb;
+    const size_t m_bytes = (size_t)n_q * mask_st * sizeof(uint16_t);
+    void *q_h = NULL, *k_h = NULL, *v_h = NULL, *m_h = NULL, *o_h = NULL;
+    uint64_t q_va = 0, k_va = 0, v_va = 0, m_va = 0, o_va = 0;
+    assert(mf_vk_direct_alloc_host_cached(q_bytes, &q_h, &q_va) == 0);
+    assert(mf_vk_direct_alloc_host_cached(k_bytes, &k_h, &k_va) == 0);
+    assert(mf_vk_direct_alloc_host_cached(v_bytes, &v_h, &v_va) == 0);
+    assert(mf_vk_direct_alloc_host_cached(m_bytes, &m_h, &m_va) == 0);
+    assert(mf_vk_direct_alloc_host_cached(o_bytes, &o_h, &o_va) == 0);
+
+    float* qf = (float*)q_h;
+    uint8_t* kb = (uint8_t*)k_h;
+    uint8_t* vb = (uint8_t*)v_h;
+    uint16_t* mf = (uint16_t*)m_h;
+    uint32_t needle_toks[4];
+    for (uint32_t tq = 0U; tq < n_q; ++tq) {
+      for (uint32_t h = 0U; h < n_head; ++h) {
+        for (uint32_t d = 0U; d < dv; ++d) {
+          qf[(tq * n_head + h) * dv + d] =
+              ((d & 3U) == tq) ? 0.8f : -0.1f;
+        }
+      }
+      for (uint32_t t = 0U; t < n_kv; ++t) mf[(size_t)tq * mask_st + t] = 0xFC00U;
+      const uint32_t p_lo = tq * 31U;
+      for (uint32_t t = p_lo * 64U; t < (p_lo + 30U) * 64U; ++t) {
+        mf[(size_t)tq * mask_st + t] = 0x0000U;
+      }
+      /* Shared partial tail page 127 */
+      for (uint32_t t = 127U * 64U; t < 128U * 64U; ++t) {
+        if ((t % n_q) == tq) mf[(size_t)tq * mask_st + t] = 0x0000U;
+      }
+      needle_toks[tq] = (p_lo + 14U) * 64U + 19U;
+    }
+
+    for (uint32_t g = 0U; g < n_head_kv; ++g) {
+      for (uint32_t t = 0U; t < n_kv; ++t) {
+        uint8_t* kr = kb + ((size_t)g * n_kv + t) * k_rb;
+        uint8_t* vr = vb + ((size_t)g * n_kv + t) * v_rb;
+        int needle_owner = -1;
+        for (uint32_t tq = 0U; tq < n_q; ++tq) {
+          if (t == needle_toks[tq]) needle_owner = (int)tq;
+        }
+        for (uint32_t b = 0U; b < 4U; ++b) {
+          uint8_t* kp = kr + b * 34U;
+          uint8_t* vp = vr + b * 18U;
+          const uint16_t dk_h = test_f32_to_f16(needle_owner >= 0 ? 0.12f : 0.005f);
+          const uint16_t dv_h = test_f32_to_f16(needle_owner >= 0 ? 0.5f : 0.02f);
+          memcpy(kp, &dk_h, 2U);
+          memcpy(vp, &dv_h, 2U);
+          for (uint32_t i = 0U; i < 32U; ++i) {
+            const uint32_t d = b * 32U + i;
+            const int8_t qv = (needle_owner >= 0)
+                                  ? (int8_t)(((d & 3U) == (uint32_t)needle_owner) ? 100 : -12)
+                                  : (int8_t)(((int)((t + g + d) % 7U)) - 3);
+            kp[2U + i] = (uint8_t)qv;
+          }
+          for (uint32_t i = 0U; i < 16U; ++i) {
+            const uint8_t val = (needle_owner >= 0) ? (uint8_t)(10U + (uint32_t)needle_owner) : 8U;
+            vp[2U + i] = (uint8_t)(val | (val << 4U));
+          }
+        }
+      }
+    }
+
+    mf_compute_attention_request req;
+    memset(&req, 0, sizeof(req));
+    req.out = o_va;
+    req.q = q_va;
+    req.k = k_va;
+    req.v = v_va;
+    req.mask = m_va;
+    req.dv = dv;
+    req.n_kv = n_kv;
+    req.n_head = n_head;
+    req.n_head_kv = n_head_kv;
+    req.n_q = n_q;
+    req.scale = scale;
+    req.q_st_t = n_head * dv;
+    req.q_st_h = dv;
+    req.kv_st_k = 1U;
+    req.kv_st_g = n_kv;
+    req.mask_st_t = mask_st;
+    req.out_st_h = dv;
+    req.out_st_t = n_head * dv;
+    req.mask_pass = mask_pass_f32;
+
+    mf_vk_queue_set_graph_async(true);
+    assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_ATTENTION, &req, sizeof(req), NULL, 0U) ==
+           MF_BACKEND_SUCCESS);
+    assert(mf_vk_queue_flush());
+    mf_vk_queue_set_graph_async(false);
+
+    const float* of = (const float*)o_h;
+    double worst_needle = 0.0;
+    for (uint32_t tq = 0U; tq < n_q; ++tq) {
+      const double expected = 0.5 * (double)((int)(10U + tq) - 8);
+      for (uint32_t h = 0U; h < n_head; ++h) {
+        for (uint32_t d = 0U; d < dv; ++d) {
+          const double e = fabs((double)of[(tq * n_head + h) * dv + d] - expected);
+          if (e > worst_needle) worst_needle = e;
+        }
+      }
+    }
+    printf("Unified-KV Disjoint Sparse Needle Recovery (M=4, n_kv=8192, 30->24 pages/slot): worst_err=%.3e (PASS)\n",
+           worst_needle);
+    fflush(stdout);
+    assert(worst_needle < 5e-2);
+
+    (void)mf_vk_direct_free(o_h, o_bytes);
+    (void)mf_vk_direct_free(m_h, m_bytes);
+    (void)mf_vk_direct_free(v_h, v_bytes);
+    (void)mf_vk_direct_free(k_h, k_bytes);
+    (void)mf_vk_direct_free(q_h, q_bytes);
+  }
+
+  (void)mf_vk_direct_free(h64_host, h64_bytes);
+}
+
 static void run_gpu_multistream_sparse_batch_parity_test(void) {
   run_gpu_multistream_sparse_batch_parity_case(2U, 1U);  /* Single-dispatch 2-stream Split-KV + Combine */
   run_gpu_multistream_sparse_batch_parity_case(4U, 1U);  /* Single-dispatch 4-stream Direct-Out SparseWMMA F32/F16 */
@@ -1466,6 +1837,7 @@ static void run_gpu_multistream_sparse_batch_parity_test(void) {
   run_gpu_multistream_sparse_batch_parity_case(16U, 1U); /* Single-dispatch 16-stream Direct-Out SparseWMMA (SpecConst2/3) */
   run_gpu_multistream_sparse_batch_parity_case(8U, 2U);  /* Single-dispatch 8-stream Direct-Out F32/F16 */
   run_gpu_multistream_sparse_batch_parity_case(8U, 20U); /* Single-dispatch 8-stream Sparse CoopMat (pack_heads=2) */
+  run_gpu_unified_kv_disjoint_parity_test();
 }
 
 static float small_gemm_f16_to_f32(uint16_t h) {

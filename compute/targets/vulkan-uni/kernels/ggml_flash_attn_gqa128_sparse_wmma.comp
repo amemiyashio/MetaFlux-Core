@@ -195,13 +195,14 @@ uint next_valid_page(uint64_t sel_addr, uint start_p, uint end_p, uint kv_end,
                      out uint out_page_kv, out uint out_page_len) {
   for (uint p = start_p; p < end_p; ++p) {
     const int pid = I32In(sel_addr).data[p];
-    if (pid >= 0) {
-      const uint pkv = uint(pid) << 6u;
-      if (pkv < kv_end) {
-        out_page_kv = pkv;
-        out_page_len = min(64u, kv_end - pkv);
-        return p;
-      }
+    if (pid < 0) {
+      break;
+    }
+    const uint pkv = uint(pid) << 6u;
+    if (pkv < kv_end) {
+      out_page_kv = pkv;
+      out_page_len = min(64u, kv_end - pkv);
+      return p;
     }
   }
   out_page_kv = 0u;
@@ -307,8 +308,14 @@ void main() {
   }
 
   uint eff_n_kv = pc.n_kv;
+  uint eff_mask_st_t = pc.mask_st_t;
   if (!is_paged_spec && step_params_addr != 0ul) {
-    eff_n_kv = StepParamsIn(step_params_addr).n_kv;
+    StepParamsIn sp = StepParamsIn(step_params_addr);
+    eff_n_kv = sp.n_kv;
+    eff_mask_st_t = sp.mask_st_t;
+  }
+  if (!is_paged_spec && batched_streams && has_mask && pc.n_q > 1u && mask_addr != 0ul) {
+    mask_addr += uint64_t(st) * uint64_t(eff_mask_st_t) * 2ul;
   }
   if (!has_mask && is_causal) {
     const uint causal_base = (eff_n_kv >= pc.n_q) ? (eff_n_kv - pc.n_q) : 0u;
