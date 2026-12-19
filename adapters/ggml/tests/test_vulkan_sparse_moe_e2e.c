@@ -1830,6 +1830,419 @@ static void run_gpu_unified_kv_disjoint_parity_test(void) {
   (void)mf_vk_direct_free(h64_host, h64_bytes);
 }
 
+static void run_gpu_unified_kv_segmented_suffix_parity_test(void) {
+  /* Verify unified-KV segmented multi-slot suffix Sparse CoopMat across:
+   *  1. Exact active-page compaction with heterogeneous segment lengths ([12, 16, 5, 11] = 44 tok,
+   *     max_seg_len=16 -> pack_heads=4, F32 Q & F16 Q, F32/F16/FWHT64_F32/FWHT64_F16 outputs) AND
+   *     n_q > 64 ([20, 20, 20, 20] = 80 tok, max_seg_len=20 -> pack_heads=2, F16 Q + FWHT64 F16),
+   *     including per-segment causal tail growth + shared interleaved partial tail page, verified
+   *     against exact CPU FP64 attention.
+   *  2. Sparse needle recovery at n_kv=8192 (128 pages, 30 active pages/slot > total_k=24) with
+   *     4 heterogeneous segments ([18, 22, 14, 20] = 74 tok > 64, F16 Q + F32 Q) and distinct
+   *     planted needles per slot -> verifies 0 cross-slot leakage and exact needle recovery for
+   *     both q_mid and q_last tokens. */
+  const uint32_t n_head = 28U;
+  const uint32_t n_head_kv = 4U;
+  const uint32_t group = n_head / n_head_kv;
+  const uint32_t dv = 128U;
+  const uint32_t k_rb = 136U;
+  const uint32_t v_rb = 72U;
+  const float scale = 1.0f / sqrtf((float)dv);
+  const uint32_t base_mp = 1U | 4U | 256U | 512U; /* has_mask|Q8K|Q4V|split_kv */
+  mf_compute_context ctx = mf_vk_direct_context();
+
+  const size_t h64_bytes = 64U * 64U * sizeof(float);
+  void* h64_host = NULL;
+  uint64_t h64_va = 0ULL;
+  assert(mf_vk_direct_alloc_host_cached(h64_bytes, &h64_host, &h64_va) == 0);
+  float* h64 = (float*)h64_host;
+  for (uint32_t r = 0U; r < 64U; ++r) {
+    for (uint32_t c = 0U; c < 64U; ++c) {
+      h64[r * 64U + c] = (__builtin_parity(r & c) ? -0.125f : 0.125f);
+    }
+  }
+
+  /* Part 1: Exact compaction — Case 0: heterogeneous [12,16,5,11]=44 (pack_heads=4);
+   *         Case 1: n_q>64 [20,20,20,20]=80 (pack_heads=2, F16 Q + FWHT64 F16). */
+  const uint32_t seg_lens_cases[2][4] = {{12U, 16U, 5U, 11U}, {20U, 20U, 20U, 20U}};
+  for (uint32_t ci = 0U; ci < 2U; ++ci) {
+    const uint32_t num_segs = 4U;
+    uint32_t seg_starts[4];
+    uint32_t n_q = 0U;
+    for (uint32_t s = 0U; s < num_segs; ++s) {
+      seg_starts[s] = n_q;
+      n_q += seg_lens_cases[ci][s];
+    }
+    const uint32_t n_kv = 2048U; /* 32 pages */
+    const uint32_t mask_st = n_kv;
+    const size_t q32_bytes = (size_t)n_q * n_head * dv * sizeof(float);
+    const size_t q16_bytes = (size_t)n_q * n_head * dv * sizeof(uint16_t);
+    const size_t o32_bytes = q32_bytes;
+    const size_t o16_bytes = q16_bytes;
+    const size_t k_bytes = (size_t)n_head_kv * n_kv * k_rb;
+    const size_t v_bytes = (size_t)n_head_kv * n_kv * v_rb;
+    const size_t m_bytes = (size_t)n_q * mask_st * sizeof(uint16_t);
+
+    void *q32_h = NULL, *q16_h = NULL, *k_h = NULL, *v_h = NULL, *m_h = NULL;
+    void *o32_h = NULL, *o16_h = NULL, *oh16_f32q_h = NULL, *oh16_f16q_h = NULL;
+    uint64_t q32_va = 0, q16_va = 0, k_va = 0, v_va = 0, m_va = 0;
+    uint64_t o32_va = 0, o16_va = 0, oh16_f32q_va = 0, oh16_f16q_va = 0;
+    assert(mf_vk_direct_alloc_host_cached(q32_bytes, &q32_h, &q32_va) == 0);
+    assert(mf_vk_direct_alloc_host_cached(q16_bytes, &q16_h, &q16_va) == 0);
+    assert(mf_vk_direct_alloc_host_cached(k_bytes, &k_h, &k_va) == 0);
+    assert(mf_vk_direct_alloc_host_cached(v_bytes, &v_h, &v_va) == 0);
+    assert(mf_vk_direct_alloc_host_cached(m_bytes, &m_h, &m_va) == 0);
+    assert(mf_vk_direct_alloc_host_cached(o32_bytes, &o32_h, &o32_va) == 0);
+    assert(mf_vk_direct_alloc_host_cached(o16_bytes, &o16_h, &o16_va) == 0);
+    assert(mf_vk_direct_alloc_host_cached(o16_bytes, &oh16_f32q_h, &oh16_f32q_va) == 0);
+    assert(mf_vk_direct_alloc_host_cached(o16_bytes, &oh16_f16q_h, &oh16_f16q_va) == 0);
+
+    float* qf = (float*)q32_h;
+    uint16_t* qh = (uint16_t*)q16_h;
+    uint8_t* kb = (uint8_t*)k_h;
+    uint8_t* vb = (uint8_t*)v_h;
+    uint16_t* mf = (uint16_t*)m_h;
+
+    for (uint32_t tq = 0U; tq < n_q; ++tq) {
+      for (uint32_t h = 0U; h < n_head; ++h) {
+        for (uint32_t d = 0U; d < dv; ++d) {
+          const float v = sinf(0.09f * (float)(tq * 29U + h * 11U + d + 1U)) * 0.42f;
+          const uint16_t vh = test_f32_to_f16(v);
+          qf[(tq * n_head + h) * dv + d] = test_f16_to_f32(vh);
+          qh[(tq * n_head + h) * dv + d] = vh;
+        }
+      }
+      for (uint32_t t = 0U; t < n_kv; ++t) mf[(size_t)tq * mask_st + t] = 0xFC00U;
+    }
+
+    /* Build per-segment disjoint historical pages + causal suffix tokens + shared tail page 31 */
+    for (uint32_t s = 0U; s < num_segs; ++s) {
+      const uint32_t p_lo = 1U + s * 6U; /* 4 full historical pages [p_lo..p_lo+3] */
+      const uint32_t suffix_base = (p_lo + 4U) * 64U;
+      for (uint32_t off = 0U; off < seg_lens_cases[ci][s]; ++off) {
+        const uint32_t tq = seg_starts[s] + off;
+        uint16_t* mrow = mf + (size_t)tq * mask_st;
+        for (uint32_t t = p_lo * 64U; t < (p_lo + 4U) * 64U; ++t) mrow[t] = 0x0000U;
+        for (uint32_t t = 0U; t <= off; ++t) mrow[suffix_base + t] = 0x0000U;
+        /* Interleaved shared partial tail page 31 owned per segment */
+        for (uint32_t t = 31U * 64U; t < 32U * 64U; ++t) {
+          if ((t % num_segs) == s) mrow[t] = 0x0000U;
+        }
+      }
+    }
+
+    float* k_deq = (float*)malloc((size_t)n_head_kv * n_kv * dv * sizeof(float));
+    float* v_deq = (float*)malloc((size_t)n_head_kv * n_kv * dv * sizeof(float));
+    assert(k_deq != NULL && v_deq != NULL);
+    for (uint32_t g = 0U; g < n_head_kv; ++g) {
+      for (uint32_t t = 0U; t < n_kv; ++t) {
+        uint8_t* kr = kb + ((size_t)g * n_kv + t) * k_rb;
+        uint8_t* vr = vb + ((size_t)g * n_kv + t) * v_rb;
+        float* kd = k_deq + ((size_t)g * n_kv + t) * dv;
+        float* vd = v_deq + ((size_t)g * n_kv + t) * dv;
+        for (uint32_t b = 0U; b < 4U; ++b) {
+          uint8_t* kp = kr + b * 34U;
+          uint8_t* vp = vr + b * 18U;
+          const uint16_t dk_h = test_f32_to_f16(0.02f + 0.004f * (float)((t + g + b) & 7U));
+          const uint16_t dv_h = test_f32_to_f16(0.05f + 0.01f * (float)((t + g + b) & 7U));
+          const float dk = test_f16_to_f32(dk_h);
+          const float dvf = test_f16_to_f32(dv_h);
+          memcpy(kp, &dk_h, 2U);
+          memcpy(vp, &dv_h, 2U);
+          for (uint32_t i = 0U; i < 32U; ++i) {
+            const int8_t qv = (int8_t)(((int)((g * 17U + t * 11U + b * 7U + i * 5U) % 29U)) - 14);
+            kp[2U + i] = (uint8_t)qv;
+            kd[b * 32U + i] = dk * (float)qv;
+          }
+          for (uint32_t i = 0U; i < 16U; ++i) {
+            const uint8_t lo = (uint8_t)((g + t + b + i * 3U) & 15U);
+            const uint8_t hi = (uint8_t)((g + t * 5U + b + i * 7U) & 15U);
+            vp[2U + i] = (uint8_t)(lo | (hi << 4U));
+            vd[b * 32U + i] = dvf * (float)((int)lo - 8);
+            vd[b * 32U + 16U + i] = dvf * (float)((int)hi - 8);
+          }
+        }
+      }
+    }
+
+    mf_compute_attention_request req;
+    memset(&req, 0, sizeof(req));
+    req.out = o32_va;
+    req.q = q32_va;
+    req.k = k_va;
+    req.v = v_va;
+    req.mask = m_va;
+    req.dv = dv;
+    req.n_kv = n_kv;
+    req.n_head = n_head;
+    req.n_head_kv = n_head_kv;
+    req.n_q = n_q;
+    req.scale = scale;
+    req.q_st_t = n_head * dv;
+    req.q_st_h = dv;
+    req.kv_st_k = 1U;
+    req.kv_st_g = n_kv;
+    req.mask_st_t = mask_st;
+    req.out_st_h = dv;
+    req.out_st_t = n_head * dv;
+    req.mask_pass = base_mp | 2048U;
+
+    mf_vk_sparse_attn_stats_t s0, s1;
+    mf_vk_direct_sparse_attn_stats(&s0);
+    mf_vk_queue_set_graph_async(true);
+    assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_ATTENTION, &req, sizeof(req), NULL, 0U) ==
+           MF_BACKEND_SUCCESS);
+    mf_compute_attention_request req16 = req;
+    req16.out = o16_va;
+    req16.mask_pass = base_mp | 2U | 2048U;
+    assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_ATTENTION, &req16, sizeof(req16), NULL, 0U) ==
+           MF_BACKEND_SUCCESS);
+    mf_compute_attention_hadamard_request hreq_f32q;
+    memset(&hreq_f32q, 0, sizeof(hreq_f32q));
+    hreq_f32q.batch.base = req16;
+    hreq_f32q.batch.base.out = oh16_f32q_va;
+    hreq_f32q.batch.n_streams = 1U;
+    hreq_f32q.had_addr = h64_va;
+    hreq_f32q.had_dim = 64U;
+    assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_ATTENTION, &hreq_f32q, sizeof(hreq_f32q), NULL, 0U) ==
+           MF_BACKEND_SUCCESS);
+    mf_compute_attention_hadamard_request hreq_f16q = hreq_f32q;
+    hreq_f16q.batch.base.q = q16_va;
+    hreq_f16q.batch.base.out = oh16_f16q_va;
+    hreq_f16q.batch.base.mask_pass = base_mp | 2U | 2048U | 32768U; /* q_is_f16 */
+    assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_ATTENTION, &hreq_f16q, sizeof(hreq_f16q), NULL, 0U) ==
+           MF_BACKEND_SUCCESS);
+    assert(mf_vk_queue_flush());
+    mf_vk_queue_set_graph_async(false);
+    mf_vk_direct_sparse_attn_stats(&s1);
+    assert(s1.dispatches - s0.dispatches == 4U * num_segs);
+
+    const float* o32 = (const float*)o32_h;
+    const uint16_t* o16 = (const uint16_t*)o16_h;
+    const uint16_t* oh16_32 = (const uint16_t*)oh16_f32q_h;
+    const uint16_t* oh16_16 = (const uint16_t*)oh16_f16q_h;
+    double w32 = 0.0, w16 = 0.0, wh32 = 0.0, wh16 = 0.0;
+    /* Verify first, middle, and last query of every segment against exact CPU FP64 */
+    for (uint32_t s = 0U; s < num_segs; ++s) {
+      const uint32_t slen = seg_lens_cases[ci][s];
+      const uint32_t check_offs[3] = {0U, slen / 2U, slen - 1U};
+      for (uint32_t co = 0U; co < 3U; ++co) {
+        const uint32_t tq = seg_starts[s] + check_offs[co];
+        const uint16_t* mrow = mf + (size_t)tq * mask_st;
+        for (uint32_t h = 0U; h < n_head; ++h) {
+          const uint32_t g = h / group;
+          const float* qv = qf + (tq * n_head + h) * dv;
+          double m_max = -1e30;
+          for (uint32_t t = 0U; t < n_kv; ++t) {
+            if (mrow[t] == 0xFC00U) continue;
+            const float* kv = k_deq + ((size_t)g * n_kv + t) * dv;
+            double dot = 0.0;
+            for (uint32_t d = 0U; d < dv; ++d) dot += (double)qv[d] * (double)kv[d];
+            dot *= (double)scale;
+            if (dot > m_max) m_max = dot;
+          }
+          double acc[128] = {0.0};
+          double l_sum = 0.0;
+          for (uint32_t t = 0U; t < n_kv; ++t) {
+            if (mrow[t] == 0xFC00U) continue;
+            const float* kv = k_deq + ((size_t)g * n_kv + t) * dv;
+            const float* vv = v_deq + ((size_t)g * n_kv + t) * dv;
+            double dot = 0.0;
+            for (uint32_t d = 0U; d < dv; ++d) dot += (double)qv[d] * (double)kv[d];
+            const double w = exp(dot * (double)scale - m_max);
+            l_sum += w;
+            for (uint32_t d = 0U; d < dv; ++d) acc[d] += w * (double)vv[d];
+          }
+          double ref_o[128], ref_h[128];
+          for (uint32_t d = 0U; d < dv; ++d) ref_o[d] = acc[d] / l_sum;
+          for (uint32_t blk = 0U; blk < 2U; ++blk) {
+            for (uint32_t c = 0U; c < 64U; ++c) {
+              double sum = 0.0;
+              for (uint32_t r = 0U; r < 64U; ++r) {
+                sum += ref_o[blk * 64U + r] * (double)h64[r * 64U + c];
+              }
+              ref_h[blk * 64U + c] = sum;
+            }
+          }
+          const size_t base = ((size_t)tq * n_head + h) * dv;
+          for (uint32_t d = 0U; d < dv; ++d) {
+            const double e32 = fabs((double)o32[base + d] - ref_o[d]);
+            const double e16 = fabs((double)test_f16_to_f32(o16[base + d]) - ref_o[d]);
+            const double eh32 = fabs((double)test_f16_to_f32(oh16_32[base + d]) - ref_h[d]);
+            const double eh16 = fabs((double)test_f16_to_f32(oh16_16[base + d]) - ref_h[d]);
+            if (e32 > w32) w32 = e32;
+            if (e16 > w16) w16 = e16;
+            if (eh32 > wh32) wh32 = eh32;
+            if (eh16 > wh16) wh16 = eh16;
+          }
+        }
+      }
+    }
+    printf("Unified-KV Segmented Suffix Exact CoopMat Parity (n_q=%u, segs=4, pack=%u): f32=%.3e f16=%.3e fwht64_f32q=%.3e fwht64_f16q=%.3e (PASS)\n",
+           n_q, (ci == 0U) ? 4U : 2U, w32, w16, wh32, wh16);
+    fflush(stdout);
+    assert(w32 < 2e-3);
+    assert(w16 < 4e-3);
+    assert(wh32 < 4e-3);
+    assert(wh16 < 4e-3);
+
+    free(v_deq);
+    free(k_deq);
+    (void)mf_vk_direct_free(oh16_f16q_h, o16_bytes);
+    (void)mf_vk_direct_free(oh16_f32q_h, o16_bytes);
+    (void)mf_vk_direct_free(o16_h, o16_bytes);
+    (void)mf_vk_direct_free(o32_h, o32_bytes);
+    (void)mf_vk_direct_free(m_h, m_bytes);
+    (void)mf_vk_direct_free(v_h, v_bytes);
+    (void)mf_vk_direct_free(k_h, k_bytes);
+    (void)mf_vk_direct_free(q16_h, q16_bytes);
+    (void)mf_vk_direct_free(q32_h, q32_bytes);
+  }
+
+  /* Part 2: Sparse needle recovery across 4 heterogeneous segments (n_q=74 > 64, F16 Q, n_kv=8192) */
+  {
+    const uint32_t num_segs = 4U;
+    const uint32_t slens[4] = {18U, 22U, 14U, 20U};
+    uint32_t sstarts[4];
+    uint32_t n_q = 0U;
+    for (uint32_t s = 0U; s < num_segs; ++s) {
+      sstarts[s] = n_q;
+      n_q += slens[s];
+    }
+    const uint32_t n_kv = 8192U; /* 128 pages */
+    const uint32_t mask_st = n_kv;
+    const size_t q16_bytes = (size_t)n_q * n_head * dv * sizeof(uint16_t);
+    const size_t o16_bytes = q16_bytes;
+    const size_t k_bytes = (size_t)n_head_kv * n_kv * k_rb;
+    const size_t v_bytes = (size_t)n_head_kv * n_kv * v_rb;
+    const size_t m_bytes = (size_t)n_q * mask_st * sizeof(uint16_t);
+    void *q16_h = NULL, *k_h = NULL, *v_h = NULL, *m_h = NULL, *o16_h = NULL;
+    uint64_t q16_va = 0, k_va = 0, v_va = 0, m_va = 0, o16_va = 0;
+    assert(mf_vk_direct_alloc_host_cached(q16_bytes, &q16_h, &q16_va) == 0);
+    assert(mf_vk_direct_alloc_host_cached(k_bytes, &k_h, &k_va) == 0);
+    assert(mf_vk_direct_alloc_host_cached(v_bytes, &v_h, &v_va) == 0);
+    assert(mf_vk_direct_alloc_host_cached(m_bytes, &m_h, &m_va) == 0);
+    assert(mf_vk_direct_alloc_host_cached(o16_bytes, &o16_h, &o16_va) == 0);
+
+    uint16_t* qh = (uint16_t*)q16_h;
+    uint8_t* kb = (uint8_t*)k_h;
+    uint8_t* vb = (uint8_t*)v_h;
+    uint16_t* mf = (uint16_t*)m_h;
+    uint32_t needle_toks[4];
+    for (uint32_t tq = 0U; tq < n_q; ++tq) {
+      for (uint32_t t = 0U; t < n_kv; ++t) mf[(size_t)tq * mask_st + t] = 0xFC00U;
+    }
+    for (uint32_t s = 0U; s < num_segs; ++s) {
+      const uint32_t p_lo = s * 31U;
+      needle_toks[s] = (p_lo + 14U) * 64U + 17U;
+      for (uint32_t off = 0U; off < slens[s]; ++off) {
+        const uint32_t tq = sstarts[s] + off;
+        for (uint32_t h = 0U; h < n_head; ++h) {
+          for (uint32_t d = 0U; d < dv; ++d) {
+            const float val = ((d & 3U) == s) ? 0.8f : -0.1f;
+            qh[(tq * n_head + h) * dv + d] = test_f32_to_f16(val);
+          }
+        }
+        uint16_t* mrow = mf + (size_t)tq * mask_st;
+        for (uint32_t t = p_lo * 64U; t < (p_lo + 29U) * 64U; ++t) mrow[t] = 0x0000U;
+        for (uint32_t t = 0U; t <= off; ++t) mrow[(p_lo + 29U) * 64U + t] = 0x0000U;
+        for (uint32_t t = 127U * 64U; t < 128U * 64U; ++t) {
+          if ((t % num_segs) == s) mrow[t] = 0x0000U;
+        }
+      }
+    }
+    for (uint32_t g = 0U; g < n_head_kv; ++g) {
+      for (uint32_t t = 0U; t < n_kv; ++t) {
+        uint8_t* kr = kb + ((size_t)g * n_kv + t) * k_rb;
+        uint8_t* vr = vb + ((size_t)g * n_kv + t) * v_rb;
+        int owner = -1;
+        for (uint32_t s = 0U; s < num_segs; ++s) {
+          if (t == needle_toks[s]) owner = (int)s;
+        }
+        for (uint32_t b = 0U; b < 4U; ++b) {
+          uint8_t* kp = kr + b * 34U;
+          uint8_t* vp = vr + b * 18U;
+          const uint16_t dk_h = test_f32_to_f16(owner >= 0 ? 0.12f : 0.005f);
+          const uint16_t dv_h = test_f32_to_f16(owner >= 0 ? 0.5f : 0.02f);
+          memcpy(kp, &dk_h, 2U);
+          memcpy(vp, &dv_h, 2U);
+          for (uint32_t i = 0U; i < 32U; ++i) {
+            const uint32_t d = b * 32U + i;
+            const int8_t qv = (owner >= 0)
+                                  ? (int8_t)(((d & 3U) == (uint32_t)owner) ? 100 : -12)
+                                  : (int8_t)(((int)((t + g + d) % 7U)) - 3);
+            kp[2U + i] = (uint8_t)qv;
+          }
+          for (uint32_t i = 0U; i < 16U; ++i) {
+            const uint8_t val = (owner >= 0) ? (uint8_t)(10U + (uint32_t)owner) : 8U;
+            vp[2U + i] = (uint8_t)(val | (val << 4U));
+          }
+        }
+      }
+    }
+
+    mf_compute_attention_request req;
+    memset(&req, 0, sizeof(req));
+    req.out = o16_va;
+    req.q = q16_va;
+    req.k = k_va;
+    req.v = v_va;
+    req.mask = m_va;
+    req.dv = dv;
+    req.n_kv = n_kv;
+    req.n_head = n_head;
+    req.n_head_kv = n_head_kv;
+    req.n_q = n_q;
+    req.scale = scale;
+    req.q_st_t = n_head * dv;
+    req.q_st_h = dv;
+    req.kv_st_k = 1U;
+    req.kv_st_g = n_kv;
+    req.mask_st_t = mask_st;
+    req.out_st_h = dv;
+    req.out_st_t = n_head * dv;
+    req.mask_pass = base_mp | 2U | 32768U; /* F16 Q + F16 Out, n_q=74 > 64 */
+
+    mf_vk_sparse_attn_stats_t s0, s1;
+    mf_vk_direct_sparse_attn_stats(&s0);
+    mf_vk_queue_set_graph_async(true);
+    assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_ATTENTION, &req, sizeof(req), NULL, 0U) ==
+           MF_BACKEND_SUCCESS);
+    assert(mf_vk_queue_flush());
+    mf_vk_queue_set_graph_async(false);
+    mf_vk_direct_sparse_attn_stats(&s1);
+    assert(s1.dispatches - s0.dispatches == num_segs);
+
+    const uint16_t* o16 = (const uint16_t*)o16_h;
+    double worst_needle = 0.0;
+    for (uint32_t s = 0U; s < num_segs; ++s) {
+      const double expected = 0.5 * (double)((int)(10U + s) - 8);
+      const uint32_t check_qs[2] = {sstarts[s] + slens[s] / 2U, sstarts[s] + slens[s] - 1U};
+      for (uint32_t cq = 0U; cq < 2U; ++cq) {
+        const uint32_t tq = check_qs[cq];
+        for (uint32_t h = 0U; h < n_head; ++h) {
+          for (uint32_t d = 0U; d < dv; ++d) {
+            const double e = fabs((double)test_f16_to_f32(o16[(tq * n_head + h) * dv + d]) - expected);
+            if (e > worst_needle) worst_needle = e;
+          }
+        }
+      }
+    }
+    printf("Unified-KV Segmented Suffix Sparse Needle Recovery (n_q=74, segs=4, F16Q, n_kv=8192): worst_err=%.3e (PASS)\n",
+           worst_needle);
+    fflush(stdout);
+    assert(worst_needle < 5e-2);
+
+    (void)mf_vk_direct_free(o16_h, o16_bytes);
+    (void)mf_vk_direct_free(m_h, m_bytes);
+    (void)mf_vk_direct_free(v_h, v_bytes);
+    (void)mf_vk_direct_free(k_h, k_bytes);
+    (void)mf_vk_direct_free(q16_h, q16_bytes);
+  }
+
+  (void)mf_vk_direct_free(h64_host, h64_bytes);
+}
+
 static void run_gpu_multistream_sparse_batch_parity_test(void) {
   run_gpu_multistream_sparse_batch_parity_case(2U, 1U);  /* Single-dispatch 2-stream Split-KV + Combine */
   run_gpu_multistream_sparse_batch_parity_case(4U, 1U);  /* Single-dispatch 4-stream Direct-Out SparseWMMA F32/F16 */
@@ -1838,6 +2251,7 @@ static void run_gpu_multistream_sparse_batch_parity_test(void) {
   run_gpu_multistream_sparse_batch_parity_case(8U, 2U);  /* Single-dispatch 8-stream Direct-Out F32/F16 */
   run_gpu_multistream_sparse_batch_parity_case(8U, 20U); /* Single-dispatch 8-stream Sparse CoopMat (pack_heads=2) */
   run_gpu_unified_kv_disjoint_parity_test();
+  run_gpu_unified_kv_segmented_suffix_parity_test();
 }
 
 static float small_gemm_f16_to_f32(uint16_t h) {

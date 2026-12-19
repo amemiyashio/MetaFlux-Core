@@ -3565,6 +3565,354 @@ bool try_dispatch_gpu_sparse_attention_unified(
   return true;
 }
 
+struct UnifiedSuffixSegment {
+  std::uint32_t q_start = 0U;
+  std::uint32_t q_len = 0U;
+};
+
+bool attn_detect_unified_segments(const mf_compute_attention_request* req,
+                                  UnifiedSuffixSegment* out_segs,
+                                  std::uint32_t* out_num_segs,
+                                  std::uint32_t* out_max_seg_len) noexcept {
+  *out_num_segs = 0U;
+  *out_max_seg_len = 0U;
+  if (req == nullptr || (req->mask_pass & 1U) == 0U || req->mask == 0U ||
+      req->n_q < 2U || req->n_q > 1024U || req->n_kv < 64U) {
+    return false;
+  }
+  const std::uint64_t gen = mf_vk_direct_generation();
+  if (!gen) return false;
+  struct SegCache {
+    std::uint64_t gen = 0U;
+    std::uint64_t epoch = 0U;
+    std::uint64_t mask = 0U;
+    std::uint32_t n_q = 0U;
+    std::uint32_t n_kv = 0U;
+    std::uint32_t st = 0U;
+    bool valid = false;
+    bool ok = false;
+    std::uint32_t num_segs = 0U;
+    std::uint32_t max_seg_len = 0U;
+    UnifiedSuffixSegment segs[GpuSparseState::kMaxBatchStreams]{};
+  };
+  static thread_local SegCache sc{};
+  const std::uint64_t epoch =
+      mf_vk_queue_flushes() ^ (mf_vk_queue_graph_epoch() * UINT64_C(0x9e3779b97f4a7c15));
+  if (g_tls_graph_async && sc.valid && sc.gen == gen && sc.epoch == epoch &&
+      sc.mask == req->mask && sc.n_q == req->n_q && sc.n_kv == req->n_kv &&
+      sc.st == req->mask_st_t) {
+    if (!sc.ok) return false;
+    std::memcpy(out_segs, sc.segs, sc.num_segs * sizeof(UnifiedSuffixSegment));
+    *out_num_segs = sc.num_segs;
+    *out_max_seg_len = sc.max_seg_len;
+    return true;
+  }
+
+  auto finish_cache = [&](bool ok_val, std::uint32_t nseg, std::uint32_t max_len) noexcept -> bool {
+    sc.gen = gen;
+    sc.epoch = epoch;
+    sc.mask = req->mask;
+    sc.n_q = req->n_q;
+    sc.n_kv = req->n_kv;
+    sc.st = req->mask_st_t;
+    sc.ok = ok_val;
+    sc.num_segs = nseg;
+    sc.max_seg_len = max_len;
+    sc.valid = g_tls_graph_async;
+    if (ok_val) {
+      std::memcpy(out_segs, sc.segs, nseg * sizeof(UnifiedSuffixSegment));
+      *out_num_segs = nseg;
+      *out_max_seg_len = max_len;
+    }
+    return ok_val;
+  };
+
+  const std::size_t mask_bytes =
+      static_cast<std::size_t>(req->n_q) * req->mask_st_t * sizeof(std::uint16_t);
+  void* mask_host = nullptr;
+  if (mf_vk_direct_resolve_host(gen, req->mask, mask_bytes, &mask_host) != 0 || !mask_host) {
+    return finish_cache(false, 0U, 0U);
+  }
+  const auto* m = static_cast<const std::uint16_t*>(mask_host);
+  const std::uint32_t n_q = req->n_q;
+  const std::uint32_t n_kv = req->n_kv;
+  const std::size_t st = req->mask_st_t;
+
+  auto find_first_active = [&](const std::uint16_t* row) noexcept -> std::uint32_t {
+    std::uint32_t c = 0U;
+    if ((reinterpret_cast<std::uintptr_t>(row) & 7U) == 0U) {
+      const auto* row64 = reinterpret_cast<const std::uint64_t*>(row);
+      const std::uint32_t n4 = n_kv >> 2U;
+      for (std::uint32_t i = 0U; i < n4; ++i) {
+        if (row64[i] != UINT64_C(0xFC00FC00FC00FC00)) {
+          c = i << 2U;
+          for (std::uint32_t k = 0U; k < 4U; ++k) {
+            if (row[c + k] != 0xFC00U) return c + k;
+          }
+        }
+      }
+      c = n4 << 2U;
+    }
+    for (; c < n_kv; ++c) {
+      if (row[c] != 0xFC00U) return c;
+    }
+    return UINT32_MAX;
+  };
+
+  auto find_last_active = [&](const std::uint16_t* row) noexcept -> std::uint32_t {
+    std::uint32_t c = n_kv;
+    while (c > 0U && (c & 3U) != 0U) {
+      --c;
+      if (row[c] != 0xFC00U) return c;
+    }
+    if ((reinterpret_cast<std::uintptr_t>(row) & 7U) == 0U) {
+      const auto* row64 = reinterpret_cast<const std::uint64_t*>(row);
+      for (std::uint32_t i = c >> 2U; i > 0U; --i) {
+        if (row64[i - 1U] != UINT64_C(0xFC00FC00FC00FC00)) {
+          const std::uint32_t base = (i - 1U) << 2U;
+          for (std::uint32_t k = 4U; k > 0U; --k) {
+            if (row[base + k - 1U] != 0xFC00U) return base + k - 1U;
+          }
+        }
+      }
+      return UINT32_MAX;
+    }
+    while (c > 0U) {
+      --c;
+      if (row[c] != 0xFC00U) return c;
+    }
+    return UINT32_MAX;
+  };
+
+  std::uint32_t num_segs = 0U;
+  std::uint32_t cur_first = 0U;
+  std::uint32_t cur_mid = 0U;
+  std::uint32_t cur_last = 0U;
+
+  for (std::uint32_t qr = 0U; qr < n_q; ++qr) {
+    const std::uint16_t* row = m + static_cast<std::size_t>(qr) * st;
+    if (qr == 0U) {
+      cur_first = find_first_active(row);
+      if (cur_first == UINT32_MAX) return finish_cache(false, 0U, 0U);
+      cur_last = find_last_active(row);
+      cur_mid = (cur_first + cur_last) >> 1U;
+      if (row[cur_mid] == 0xFC00U) cur_mid = cur_first;
+      sc.segs[0] = UnifiedSuffixSegment{0U, 1U};
+      num_segs = 1U;
+      continue;
+    }
+    const bool same =
+        (row[cur_first] != 0xFC00U) && (row[cur_mid] != 0xFC00U) && (row[cur_last] != 0xFC00U);
+    if (same) {
+      auto& cur = sc.segs[num_segs - 1U];
+      if (cur.q_len >= 64U) {
+        return finish_cache(false, 0U, 0U);
+      }
+      ++cur.q_len;
+      if (cur_last + 1U < n_kv && row[cur_last + 1U] != 0xFC00U) {
+        ++cur_last;
+      }
+    } else {
+      if (num_segs >= GpuSparseState::kMaxBatchStreams) {
+        return finish_cache(false, 0U, 0U);
+      }
+      cur_first = find_first_active(row);
+      if (cur_first == UINT32_MAX) return finish_cache(false, 0U, 0U);
+      cur_last = find_last_active(row);
+      cur_mid = (cur_first + cur_last) >> 1U;
+      if (row[cur_mid] == 0xFC00U) cur_mid = cur_first;
+      sc.segs[num_segs++] = UnifiedSuffixSegment{qr, 1U};
+    }
+  }
+
+  std::uint32_t max_len = 0U;
+  for (std::uint32_t s = 0U; s < num_segs; ++s) {
+    max_len = std::max(max_len, sc.segs[s].q_len);
+  }
+  if (max_len < 2U || max_len > 64U) {
+    return finish_cache(false, 0U, 0U);
+  }
+  return finish_cache(true, num_segs, max_len);
+}
+
+bool try_dispatch_gpu_sparse_attention_unified_suffix(
+    const mf_compute_attention_request* req, std::uint64_t sinks_va, std::uint64_t ranges_va,
+    std::uint32_t eff_mask_pass, std::uint64_t had_addr = 0U,
+    std::uint32_t had_flags = 0U) noexcept {
+  static int unified_suffix_cached = -1;
+  if (unified_suffix_cached < 0) {
+    const char* env = std::getenv("MF_METAFLUX_UNIFIED_SPARSE_SUFFIX");
+    unified_suffix_cached = (!env || std::strcmp(env, "0") != 0) ? 1 : 0;
+  }
+  const auto& cfg = gpu_sparse_config();
+  const bool active_for_suffix = cfg.enabled || cfg.paged_suffix_enabled;
+  if (unified_suffix_cached == 0 || !active_for_suffix || g_tls_capturing ||
+      !state().coopmat_fp16 || req == nullptr || sinks_va != 0U || req->mask == 0U ||
+      (eff_mask_pass & 1U) == 0U || (eff_mask_pass & 64U) != 0U ||
+      (req->mask & 3ULL) != 0ULL || (req->mask_st_t & 1U) != 0U ||
+      req->n_q < 2U || req->n_q > 1024U || req->n_kv < cfg.min_ctx_tokens) {
+    return false;
+  }
+  if (had_addr != 0U && had_flags != 4096U) {
+    return false;
+  }
+  const std::uint32_t group = req->n_head / req->n_head_kv;
+  if (group < 2U || group > 16U) {
+    return false;
+  }
+  const std::uint32_t launch_pages = div_ceil(req->n_kv, 64U);
+  if (launch_pages == 0U || launch_pages > 4096U) {
+    return false;
+  }
+  const bool out_f16 = (eff_mask_pass & 2U) != 0U;
+  const bool q_is_f16 = (eff_mask_pass & 32768U) != 0U;
+  const std::uint64_t out_elem_b = out_f16 ? 2ULL : 4ULL;
+  const std::uint64_t q_elem_b = q_is_f16 ? 2ULL : 4ULL;
+  const std::uint64_t out_stride_q = static_cast<std::uint64_t>(req->out_st_t) * out_elem_b;
+  const std::uint64_t q_stride_q = static_cast<std::uint64_t>(req->q_st_t) * q_elem_b;
+  const std::uint64_t mask_stride_q = static_cast<std::uint64_t>(req->mask_st_t) * 2ULL;
+  if ((q_stride_q & 15ULL) != 0ULL || (out_stride_q & (out_f16 ? 7ULL : 15ULL)) != 0ULL ||
+      (mask_stride_q & 3ULL) != 0ULL) {
+    return false;
+  }
+
+  UnifiedSuffixSegment segs[GpuSparseState::kMaxBatchStreams]{};
+  std::uint32_t num_segs = 0U;
+  std::uint32_t max_seg_len = 0U;
+  if (!attn_detect_unified_segments(req, segs, &num_segs, &max_seg_len) ||
+      num_segs == 0U || num_segs > GpuSparseState::kMaxBatchStreams) {
+    return false;
+  }
+  if (req->n_kv < max_seg_len * 16U) {
+    return false;
+  }
+
+  const std::uint32_t eff_top_k_cold =
+      !cfg.top_k_explicit ? std::max<std::uint32_t>(cfg.top_k_cold, 40U) : cfg.top_k_cold;
+  const std::uint32_t total_k =
+      std::min<std::uint32_t>(launch_pages, cfg.sink_pages + eff_top_k_cold + cfg.recent_pages);
+  if (total_k == 0U || total_k > 1024U) {
+    return false;
+  }
+
+  GpuSparseLayerEntry* layer = ensure_gpu_sparse_layer(req->k, launch_pages, num_segs);
+  if (layer == nullptr) {
+    return false;
+  }
+  const std::uint32_t max_pages_cap = std::min<std::uint32_t>(layer->max_pages, 4096U);
+
+  // Stage 1+2: Single-dispatch per-segment mask compaction + dual-anchor (q_last + q_mid)
+  // DeepSelect Top-K across all homogeneous slot segments (zero cross-slot leakage!).
+  std::uint64_t* t_cpu = nullptr;
+  std::uint64_t t_va = 0U;
+  if (!alloc_gpu_sparse_desc_slot(&t_cpu, &t_va)) {
+    return false;
+  }
+  for (std::uint32_t s = 0U; s < num_segs; ++s) {
+    const std::uint32_t q_start = segs[s].q_start;
+    const std::uint32_t q_len = segs[s].q_len;
+    const std::uint32_t q_last = q_start + q_len - 1U;
+    const std::uint32_t q_mid = q_start + (q_len >> 1U);
+    std::uint64_t* e = t_cpu + static_cast<std::size_t>(s) * 8U;
+    e[0] = req->q + static_cast<std::uint64_t>(q_last) * q_stride_q;
+    e[1] = req->k;
+    e[2] = (ranges_va != 0U) ? (ranges_va + static_cast<std::uint64_t>(q_last) * 8ULL) : 0U;
+    e[3] = (q_len >= 4U) ? (req->q + static_cast<std::uint64_t>(q_mid) * q_stride_q) : 0U;
+    e[4] = layer->lm_va;
+    e[5] = layer->fp_va;
+    e[6] = g_gpu_sparse.sel_va + static_cast<std::uint64_t>(s) * g_gpu_sparse.sel_stride;
+    e[7] = req->mask + static_cast<std::uint64_t>(q_last) * mask_stride_q;
+  }
+  PcKvSparseScoreF16 fpc{};
+  fpc.q_addr = t_va;
+  fpc.n_kv = req->n_kv;
+  fpc.n_head = req->n_head;
+  fpc.n_head_kv = req->n_head_kv;
+  fpc.q_st_h = req->q_st_h;
+  fpc.kv_st_k = req->kv_st_k;
+  fpc.kv_st_g = req->kv_st_g;
+  fpc.max_pages = max_pages_cap;
+  fpc.sink_pages = cfg.sink_pages;
+  fpc.recent_pages = cfg.recent_pages;
+  fpc.flags = (eff_mask_pass & (1U | 4U | 8U | 512U)) | 8192U | 16384U |
+              (q_is_f16 ? 32768U : 0U) | 65536U;
+  fpc.n_q = total_k;
+  fpc.q_st_t = req->mask_st_t;
+  if (!submit_shader(SH_KV_SPARSE_SCORE_TOPK, &fpc, sizeof(fpc), num_segs, 1U, 1U, false, false)) {
+    return false;
+  }
+
+  // Stage 3: Single-dispatch GQA-packed Sparse WMMA CoopMat across all num_segs segments,
+  // with per-segment exact eff_n_q carried in D[s].data[6] = (seg_len << 32) | 1.
+  std::uint64_t* d_cpu = nullptr;
+  std::uint64_t d_va = 0U;
+  if (!alloc_gpu_sparse_desc_slot(&d_cpu, &d_va)) {
+    return false;
+  }
+  for (std::uint32_t s = 0U; s < num_segs; ++s) {
+    const std::uint32_t q_start = segs[s].q_start;
+    const std::uint32_t q_len = segs[s].q_len;
+    std::uint64_t* e = d_cpu + static_cast<std::size_t>(s) * 8U;
+    e[0] = req->out + static_cast<std::uint64_t>(q_start) * out_stride_q;
+    e[1] = req->q + static_cast<std::uint64_t>(q_start) * q_stride_q;
+    e[2] = req->k;
+    e[3] = req->v;
+    e[4] = req->mask + static_cast<std::uint64_t>(q_start) * mask_stride_q;
+    e[5] = 0U; // sparse page table already filters active pages; avoid stale req->n_q ranges offset
+    e[6] = (static_cast<std::uint64_t>(q_len) << 32ULL) | 1ULL;
+    e[7] = g_gpu_sparse.sel_va + static_cast<std::uint64_t>(s) * g_gpu_sparse.sel_stride;
+  }
+  std::uint64_t comb_had_unused = 0U;
+  std::uint32_t comb_flags_unused = 0U;
+  std::uint64_t coopmat_had_sinks = 0U;
+  if (had_addr != 0U) {
+    resolve_attn_hadamard(had_addr, had_flags, &comb_had_unused, &comb_flags_unused,
+                          &coopmat_had_sinks);
+  }
+  const std::uint32_t pack_heads = select_coopmat_pack_heads(max_seg_len, group);
+  const std::uint32_t br_eff = 64U / pack_heads;
+  const std::uint32_t pack_bit =
+      (pack_heads == 4U) ? 8192U : ((pack_heads == 2U) ? 4096U : 0U);
+  const std::uint32_t gy =
+      (pack_heads > 1U) ? (req->n_head_kv * div_ceil(group, pack_heads)) : req->n_head;
+  const std::uint32_t had_bit = (had_addr != 0U && had_flags == 4096U) ? 16384U : 0U;
+  PcFlashAttnGqa128 spc{};
+  spc.out_addr = d_va;
+  spc.sinks_addr = coopmat_had_sinks;
+  spc.n_kv = req->n_kv;
+  spc.n_head = req->n_head;
+  spc.n_head_kv = req->n_head_kv;
+  spc.n_q = max_seg_len;
+  spc.scale = req->scale;
+  spc.q_st_t = req->q_st_t;
+  spc.q_st_h = req->q_st_h;
+  spc.kv_st_k = req->kv_st_k;
+  spc.kv_st_g = req->kv_st_g;
+  spc.mask_st_t = req->mask_st_t;
+  spc.out_st_h = req->out_st_h;
+  spc.out_st_t = req->out_st_t;
+  spc.mask_pass =
+      (eff_mask_pass & 0xFFFFU) | 1024U | 2048U | pack_bit | had_bit | (total_k << 16U);
+  const bool sparse_fast_q8k_q4v_fwht64 =
+      (had_bit != 0U) && ((coopmat_had_sinks & 1ULL) != 0ULL) &&
+      ((eff_mask_pass & (2U | 4U | 8U | 32U | 128U | 256U | 512U)) ==
+       (2U | 4U | 256U | 512U));
+  const ShaderId batch_cm_sh = sparse_fast_q8k_q4v_fwht64
+                                   ? SH_FLASH_ATTN_GQA128_COOPMAT_SPARSE_Q8K_Q4V_FWHT64
+                                   : SH_FLASH_ATTN_GQA128_COOPMAT;
+  if (!submit_shader(batch_cm_sh, &spc, sizeof(spc), div_ceil(max_seg_len, br_eff), gy, num_segs,
+                     false, true)) {
+    return false;
+  }
+
+  const std::uint64_t sel_tokens = static_cast<std::uint64_t>(total_k) * 64ULL;
+  g_gpu_sparse.dispatches.fetch_add(num_segs, std::memory_order_relaxed);
+  g_gpu_sparse.tokens_eval.fetch_add(static_cast<std::uint64_t>(req->n_kv) * num_segs,
+                                     std::memory_order_relaxed);
+  g_gpu_sparse.tokens_sel.fetch_add(sel_tokens * num_segs, std::memory_order_relaxed);
+  return true;
+}
+
 bool dispatch_attention_impl(const mf_compute_attention_request* req,
                              std::uint64_t sinks_va, std::uint64_t had_addr,
                              std::uint32_t had_flags) noexcept {
@@ -3660,6 +4008,10 @@ bool dispatch_attention_impl(const mf_compute_attention_request* req,
     if (!disjoint_batch && !q_is_f16 &&
         try_dispatch_gpu_sparse_attention(req, sinks_va, ranges_va, step_params_va, eff_mask_pass,
                                           pc, q_chunks, had_addr, had_flags)) {
+      return true;
+    }
+    if (try_dispatch_gpu_sparse_attention_unified_suffix(req, sinks_va, ranges_va, eff_mask_pass,
+                                                         had_addr, had_flags)) {
       return true;
     }
     if (disjoint_batch && !q_is_f16 &&

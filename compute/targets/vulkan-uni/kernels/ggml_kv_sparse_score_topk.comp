@@ -69,7 +69,7 @@ layout(push_constant, std430) uniform Push {
   uint max_pages;
   uint sink_pages;
   uint recent_pages;
-  uint flags; // bit0: has_mask, bit2: kv_q8_0, bit3: kv_q4_0, bit9: split_kv, bit13: batched_streams, bit14: unified_mask
+  uint flags; // bit0: has_mask, bit2: kv_q8_0, bit3: kv_q4_0, bit9: split_kv, bit13: batched_streams, bit14: unified_mask, bit15: q_is_f16, bit16: seg_direct_mask
   uint total_k;
   uint q_st_t; // carries mask_st_t when unified_mask is set
 } pc;
@@ -167,6 +167,8 @@ void main() {
   const uint lane = gl_SubgroupInvocationID; // 0..31
   const bool batched_streams = (pc.flags & 8192u) != 0u;
   const bool unified_mask = (pc.flags & 16384u) != 0u;
+  const bool q_is_f16 = (pc.flags & 32768u) != 0u;
+  const bool seg_direct_mask = (pc.flags & 65536u) != 0u;
   const uint n = pc.max_pages;
   if (n == 0u || n > (unified_mask ? 4096u : 1024u) || pc.total_k == 0u) {
     return;
@@ -176,6 +178,7 @@ void main() {
   uint64_t k_addr = pc.k_addr;
   uint64_t ranges_addr = pc.ranges_addr;
   uint64_t step_params_addr = pc.step_params_addr;
+  uint64_t q_mid_addr = 0ul;
   uint64_t landmarks_addr = pc.landmarks_addr;
   uint64_t meta_fp_addr = pc.meta_fp_addr;
   uint64_t dst_idx_addr = pc.dst_idx_addr;
@@ -185,7 +188,12 @@ void main() {
     q_addr = D.data[0];
     k_addr = D.data[1];
     ranges_addr = D.data[2];
-    step_params_addr = D.data[3];
+    if (seg_direct_mask) {
+      q_mid_addr = D.data[3];
+      step_params_addr = 0ul;
+    } else {
+      step_params_addr = D.data[3];
+    }
     landmarks_addr = D.data[4];
     meta_fp_addr = D.data[5];
     dst_idx_addr = D.data[6];
@@ -204,7 +212,9 @@ void main() {
   uint scan_n = 0u;
   if (unified_mask) {
     const uint64_t mask_row =
-        mask_base_addr + uint64_t(gl_WorkGroupID.x) * uint64_t(eff_mask_st_t) * 2ul;
+        seg_direct_mask
+            ? mask_base_addr
+            : (mask_base_addr + uint64_t(gl_WorkGroupID.x) * uint64_t(eff_mask_st_t) * 2ul);
     uint p_start = 0u;
     uint p_end = min(n, (eff_n_kv + 63u) >> 6u);
     if (ranges_addr != 0ul) {
@@ -295,17 +305,20 @@ void main() {
   const uint heads_used = min(pc.n_head_kv, 128u);
   const uint slice = 128u / heads_used;
   const uint stride = (slice > 0u && 128u >= slice) ? (128u / slice) : 1u;
+  const uint group = pc.n_head / pc.n_head_kv;
+  const uint q_g = tid / slice;
+  const uint q_c = (q_g < heads_used) ? min((tid - q_g * slice) * stride, 127u) : 0u;
   {
-    const uint g = tid / slice;
     float q_avg = 0.0;
-    if (g < heads_used) {
-      const uint j = tid - g * slice;
-      const uint c = min(j * stride, 127u);
-      const uint group = pc.n_head / pc.n_head_kv;
+    if (q_g < heads_used) {
       float q_sum = 0.0;
       for (uint r = 0u; r < group; ++r) {
-        const uint h = g * group + r;
-        q_sum += F32In(q_addr + uint64_t(h) * uint64_t(pc.q_st_h) * 4ul).data[c];
+        const uint h = q_g * group + r;
+        if (q_is_f16) {
+          q_sum += unpackHalf2x16(uint(U16In(q_addr + uint64_t(h) * uint64_t(pc.q_st_h) * 2ul).data[q_c])).x;
+        } else {
+          q_sum += F32In(q_addr + uint64_t(h) * uint64_t(pc.q_st_h) * 4ul).data[q_c];
+        }
       }
       q_avg = q_sum / float(group);
     }
@@ -332,7 +345,32 @@ void main() {
   const uint64_t row_bytes = uint64_t(pc.kv_st_k) * elem_bytes;
 
   const uint d0 = lane * 4u;
-  const vec4 qv = vec4(s_q[d0 + 0u], s_q[d0 + 1u], s_q[d0 + 2u], s_q[d0 + 3u]);
+  vec4 qv = vec4(s_q[d0 + 0u], s_q[d0 + 1u], s_q[d0 + 2u], s_q[d0 + 3u]);
+  vec4 qv2 = qv;
+  const bool has_q2 = seg_direct_mask && (q_mid_addr != 0ul);
+  if (has_q2) {
+    const float n1 = subgroupAdd(dot(qv, qv));
+    qv *= inversesqrt(max(n1, 1e-12));
+    barrier();
+    float q_avg2 = 0.0;
+    if (q_g < heads_used) {
+      float q_sum2 = 0.0;
+      for (uint r = 0u; r < group; ++r) {
+        const uint h = q_g * group + r;
+        if (q_is_f16) {
+          q_sum2 += unpackHalf2x16(uint(U16In(q_mid_addr + uint64_t(h) * uint64_t(pc.q_st_h) * 2ul).data[q_c])).x;
+        } else {
+          q_sum2 += F32In(q_mid_addr + uint64_t(h) * uint64_t(pc.q_st_h) * 4ul).data[q_c];
+        }
+      }
+      q_avg2 = q_sum2 / float(group);
+    }
+    s_q[tid] = q_avg2;
+    barrier();
+    qv2 = vec4(s_q[d0 + 0u], s_q[d0 + 1u], s_q[d0 + 2u], s_q[d0 + 3u]);
+    const float n2 = subgroupAdd(dot(qv2, qv2));
+    qv2 *= inversesqrt(max(n2, 1e-12));
+  }
   const uint kSinkRecentKey = distort_f32(3.402823e+30);
   const uint lane_off_b = lane << 3u;
 
@@ -404,10 +442,20 @@ void main() {
             const uvec2 m1 = Uvec2In(landmarks_addr + uint64_t(p1) * 256ul + uint64_t(lane_off_b)).data[0];
             const uvec2 m2 = Uvec2In(landmarks_addr + uint64_t(p2) * 256ul + uint64_t(lane_off_b)).data[0];
             const uvec2 m3 = Uvec2In(landmarks_addr + uint64_t(p3) * 256ul + uint64_t(lane_off_b)).data[0];
-            const float t0 = subgroupAdd(dot(qv, vec4(unpackHalf2x16(m0.x), unpackHalf2x16(m0.y))));
-            const float t1 = subgroupAdd(dot(qv, vec4(unpackHalf2x16(m1.x), unpackHalf2x16(m1.y))));
-            const float t2 = subgroupAdd(dot(qv, vec4(unpackHalf2x16(m2.x), unpackHalf2x16(m2.y))));
-            const float t3 = subgroupAdd(dot(qv, vec4(unpackHalf2x16(m3.x), unpackHalf2x16(m3.y))));
+            const vec4 l0 = vec4(unpackHalf2x16(m0.x), unpackHalf2x16(m0.y));
+            const vec4 l1 = vec4(unpackHalf2x16(m1.x), unpackHalf2x16(m1.y));
+            const vec4 l2 = vec4(unpackHalf2x16(m2.x), unpackHalf2x16(m2.y));
+            const vec4 l3 = vec4(unpackHalf2x16(m3.x), unpackHalf2x16(m3.y));
+            float t0 = subgroupAdd(dot(qv, l0));
+            float t1 = subgroupAdd(dot(qv, l1));
+            float t2 = subgroupAdd(dot(qv, l2));
+            float t3 = subgroupAdd(dot(qv, l3));
+            if (has_q2) {
+              t0 = max(t0, subgroupAdd(dot(qv2, l0)));
+              t1 = max(t1, subgroupAdd(dot(qv2, l1)));
+              t2 = max(t2, subgroupAdd(dot(qv2, l2)));
+              t3 = max(t3, subgroupAdd(dot(qv2, l3)));
+            }
             if (lane == 0u) {
               s_keys[i0] = distort_f32(t0);
               s_keys[i1] = distort_f32(t1);
@@ -418,9 +466,17 @@ void main() {
             const uvec2 m0 = Uvec2In(landmarks_addr + uint64_t(p0) * 256ul + uint64_t(lane_off_b)).data[0];
             const uvec2 m1 = Uvec2In(landmarks_addr + uint64_t(p1) * 256ul + uint64_t(lane_off_b)).data[0];
             const uvec2 m2 = Uvec2In(landmarks_addr + uint64_t(p2) * 256ul + uint64_t(lane_off_b)).data[0];
-            const float t0 = subgroupAdd(dot(qv, vec4(unpackHalf2x16(m0.x), unpackHalf2x16(m0.y))));
-            const float t1 = subgroupAdd(dot(qv, vec4(unpackHalf2x16(m1.x), unpackHalf2x16(m1.y))));
-            const float t2 = subgroupAdd(dot(qv, vec4(unpackHalf2x16(m2.x), unpackHalf2x16(m2.y))));
+            const vec4 l0 = vec4(unpackHalf2x16(m0.x), unpackHalf2x16(m0.y));
+            const vec4 l1 = vec4(unpackHalf2x16(m1.x), unpackHalf2x16(m1.y));
+            const vec4 l2 = vec4(unpackHalf2x16(m2.x), unpackHalf2x16(m2.y));
+            float t0 = subgroupAdd(dot(qv, l0));
+            float t1 = subgroupAdd(dot(qv, l1));
+            float t2 = subgroupAdd(dot(qv, l2));
+            if (has_q2) {
+              t0 = max(t0, subgroupAdd(dot(qv2, l0)));
+              t1 = max(t1, subgroupAdd(dot(qv2, l1)));
+              t2 = max(t2, subgroupAdd(dot(qv2, l2)));
+            }
             if (lane == 0u) {
               s_keys[i0] = distort_f32(t0);
               s_keys[i1] = distort_f32(t1);
@@ -430,8 +486,14 @@ void main() {
         } else {
           const uvec2 m0 = Uvec2In(landmarks_addr + uint64_t(p0) * 256ul + uint64_t(lane_off_b)).data[0];
           const uvec2 m1 = Uvec2In(landmarks_addr + uint64_t(p1) * 256ul + uint64_t(lane_off_b)).data[0];
-          const float t0 = subgroupAdd(dot(qv, vec4(unpackHalf2x16(m0.x), unpackHalf2x16(m0.y))));
-          const float t1 = subgroupAdd(dot(qv, vec4(unpackHalf2x16(m1.x), unpackHalf2x16(m1.y))));
+          const vec4 l0 = vec4(unpackHalf2x16(m0.x), unpackHalf2x16(m0.y));
+          const vec4 l1 = vec4(unpackHalf2x16(m1.x), unpackHalf2x16(m1.y));
+          float t0 = subgroupAdd(dot(qv, l0));
+          float t1 = subgroupAdd(dot(qv, l1));
+          if (has_q2) {
+            t0 = max(t0, subgroupAdd(dot(qv2, l0)));
+            t1 = max(t1, subgroupAdd(dot(qv2, l1)));
+          }
           if (lane == 0u) {
             s_keys[i0] = distort_f32(t0);
             s_keys[i1] = distort_f32(t1);
@@ -439,7 +501,11 @@ void main() {
         }
       } else {
         const uvec2 m0 = Uvec2In(landmarks_addr + uint64_t(p0) * 256ul + uint64_t(lane_off_b)).data[0];
-        const float t0 = subgroupAdd(dot(qv, vec4(unpackHalf2x16(m0.x), unpackHalf2x16(m0.y))));
+        const vec4 l0 = vec4(unpackHalf2x16(m0.x), unpackHalf2x16(m0.y));
+        float t0 = subgroupAdd(dot(qv, l0));
+        if (has_q2) {
+          t0 = max(t0, subgroupAdd(dot(qv2, l0)));
+        }
         if (lane == 0u) {
           s_keys[i0] = distort_f32(t0);
         }
@@ -466,7 +532,11 @@ void main() {
       Uvec2Buf(landmarks_addr + uint64_t(p_d) * 256ul + uint64_t(lane_off_b)).data[0] =
           uvec2(packHalf2x16(vec2(v0, v1)), packHalf2x16(vec2(v2, v3)));
       subgroupMemoryBarrierBuffer();
-      const float total = subgroupAdd(dot(qv, vec4(v0, v1, v2, v3)));
+      const vec4 lv = vec4(v0, v1, v2, v3);
+      float total = subgroupAdd(dot(qv, lv));
+      if (has_q2) {
+        total = max(total, subgroupAdd(dot(qv2, lv)));
+      }
       if (lane == 0u) {
         U32Buf(meta_fp_addr).data[p_d] = exp_d;
         s_keys[i_d] = distort_f32(total);
