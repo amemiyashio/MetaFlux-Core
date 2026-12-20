@@ -3403,7 +3403,10 @@ bool try_dispatch_gpu_sparse_attention(const mf_compute_attention_request* req,
 
   // Stage 1+2: Fused single-pass Stream-Per-WG landmark scorer + in-LDS radix Top-K for n_q == 1
   // (up to 131,072 tokens / 2048 pages): reads Q 1x, eliminates deep_select_topk_f32 + barrier!
-  if (req->n_q == 1U && launch_pages <= 2048U) {
+  // On cold Turn-1 after slot restore (warm_pages + 16 < launch_pages), fan out across all
+  // launch_pages WGs via SH_KV_SPARSE_SCORE_F16 so all 12 CUs rebuild landmarks in parallel!
+  const bool warm_single_slot = g_tls_capturing || (layer->warm_pages + 16U >= launch_pages);
+  if (req->n_q == 1U && launch_pages <= 2048U && warm_single_slot) {
     PcKvSparseScoreF16 fpc{};
     fpc.q_addr = req->q;
     fpc.k_addr = req->k;
@@ -4792,7 +4795,9 @@ bool try_dispatch_gpu_sparse_attention_batch(
     }
   }
   const std::uint32_t batch_fast_fp_bit = all_streams_fast_fp ? 1048576U : 0U;
-  if (req->n_q == 1U && launch_pages <= 2048U && use_batched_desc) {
+  const bool batch_cold_underfilled =
+      !g_tls_capturing && !all_streams_warm && n_streams < state().cu_count;
+  if (req->n_q == 1U && launch_pages <= 2048U && use_batched_desc && !batch_cold_underfilled) {
     std::uint64_t* d_cpu = nullptr;
     std::uint64_t d_va = 0U;
     if (alloc_gpu_sparse_desc_slot(&d_cpu, &d_va)) {

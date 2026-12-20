@@ -20,10 +20,8 @@ REPOSITORY_ROOT = SCRIPT_DIR.parent.parent
 DEFAULT_CLIENT_MANIFEST = REPOSITORY_ROOT / "toolchains" / "pytorch-cuda-clients-1.json"
 DEFAULT_PTX_MANIFEST = (
     REPOSITORY_ROOT
-    / "plugins"
-    / "compat"
-    / "cuda"
     / "compiler"
+    / "frontends"
     / "ptx"
     / "manifest"
     / "capabilities.json"

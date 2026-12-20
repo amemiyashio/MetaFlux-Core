@@ -233,6 +233,16 @@ if(BUILD_TESTING AND METAFLUX_BUILD_TESTS)
       metaflux_session_vulkan_uni_exec_test
       PRIVATE MetaFlux::RuntimeAssembly MetaFlux::CompilerCore MetaFlux::ComputeVulkanUni
     )
+    if(TARGET MetaFlux::CompilerPtx AND TARGET MetaFlux::CompilerVulkan)
+      target_compile_definitions(
+        metaflux_session_vulkan_uni_exec_test
+        PRIVATE METAFLUX_TEST_PTX_TO_VULKAN_UNI=1
+      )
+      target_link_libraries(
+        metaflux_session_vulkan_uni_exec_test
+        PRIVATE MetaFlux::CompilerPtx MetaFlux::CompilerVulkan
+      )
+    endif()
     metaflux_configure_target(metaflux_session_vulkan_uni_exec_test CXX)
     add_test(
       NAME metaflux.architecture-integration.session-vulkan-uni-exec

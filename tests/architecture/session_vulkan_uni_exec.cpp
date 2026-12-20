@@ -3,6 +3,10 @@
 #endif
 
 #include "metaflux/compiler/kernel_ir.hpp"
+#ifdef METAFLUX_TEST_PTX_TO_VULKAN_UNI
+#include "metaflux/backend/vulkan_lowering.hpp"
+#include "metaflux/compiler/ptx_frontend.hpp"
+#endif
 #include "metaflux/compute/vulkan_uni/spirv_kernels_blob.hpp"
 #include "metaflux/runtime/assembly.hpp"
 #include "metaflux/runtime/backend_plugin.hpp"
@@ -376,6 +380,318 @@ int main(int argc, char** argv) {
       api.free_memory(h, gpu_recv);
       api.free_memory(h, gpu_send);
     }
+
+#ifdef METAFLUX_TEST_PTX_TO_VULKAN_UNI
+    // Frontier F2 live GPU qualification:
+    // Real PTX 9.0 -> compiler/frontends/ptx -> compiler/core Kernel IR ->
+    // compiler/targets/vulkan MLIR-to-SPIR-V (zero LLVM IR) -> MFSPV1 ->
+    // exec-native -> platform/vulkan-uni LIVE execution on AMD Radeon 780M.
+    {
+      namespace vk = metaflux::backend::vulkan;
+      mf_vulkan_capability_profile_v1 profile{};
+      profile.struct_size = sizeof(profile);
+      profile.abi_version = MF_VULKAN_CAPABILITY_ABI_VERSION_1;
+      profile.status = MF_VULKAN_PROBE_SUCCESS;
+      profile.api_version = MF_VULKAN_API_VERSION_1_3;
+      profile.vendor_id = 0x1002U;
+      profile.queue_family_index = 0U;
+      profile.queue_count = 1U;
+      profile.subgroup_size_min = 32U;
+      profile.subgroup_size_max = 64U;
+      profile.max_compute_workgroup_invocations = 1024U;
+      profile.max_compute_workgroup_size[0] = 1024U;
+      profile.max_compute_workgroup_size[1] = 1024U;
+      profile.max_compute_workgroup_size[2] = 64U;
+      profile.max_storage_buffer_range = 1U;
+      profile.max_uniform_buffer_range = 1U;
+      profile.feature_flags = MF_VULKAN_FEATURE_BUFFER_DEVICE_ADDRESS;
+      profile.memory_tier_flags = MF_VULKAN_MEMORY_TIER_STAGING;
+      profile.memory_heap_count = 1U;
+      profile.memory_type_count = 1U;
+      profile.device_local_heap_bytes = 1U;
+      profile.host_visible_heap_bytes = 1U;
+      profile.device_uuid[0] = 1U;
+      profile.driver_uuid[0] = 1U;
+      profile.pipeline_cache_uuid[0] = 1U;
+      std::strcpy(profile.target_environment, "schema=metaflux.vulkan.target.v1");
+      std::memset(profile.target_digest, 0x4AU, sizeof(profile.target_digest));
+
+      auto pack_mfspv1 = [](const vk::SpirvLoweredModule& lowered) -> std::vector<std::uint8_t> {
+        static constexpr char kSpv1Magic[8] = {'M', 'F', 'S', 'P', 'V', '\0', '\0', '\0'};
+        const auto name_len = static_cast<std::uint32_t>(lowered.entry_point.size());
+        const std::size_t spv_bytes = lowered.spirv_binary.size() * sizeof(std::uint32_t);
+        std::vector<std::uint8_t> env;
+        env.reserve(12U + name_len + spv_bytes);
+        env.insert(env.end(), reinterpret_cast<const std::uint8_t*>(kSpv1Magic),
+                   reinterpret_cast<const std::uint8_t*>(kSpv1Magic) + 8U);
+        const auto* lp = reinterpret_cast<const std::uint8_t*>(&name_len);
+        env.insert(env.end(), lp, lp + sizeof(name_len));
+        env.insert(env.end(), reinterpret_cast<const std::uint8_t*>(lowered.entry_point.data()),
+                   reinterpret_cast<const std::uint8_t*>(lowered.entry_point.data()) + name_len);
+        const auto* sp = reinterpret_cast<const std::uint8_t*>(lowered.spirv_binary.data());
+        env.insert(env.end(), sp, sp + spv_bytes);
+        return env;
+      };
+
+      constexpr std::uint32_t kPtxN = 256U;
+      constexpr std::uint32_t kPtxActive = 191U;
+      constexpr std::uint64_t kPtxBytes = kPtxN * sizeof(std::uint32_t);
+      mf_backend_memory_v1 p_dst = 0U, p_lhs = 0U, p_rhs = 0U, p_cnt = 0U;
+      assert(native_fp->allocate_memory_ex(h, gpu_ctx, kPtxBytes, 256U, MF_BACKEND_MEM_HOST_CACHED,
+                                           &p_dst) == MF_BACKEND_SUCCESS);
+      assert(native_fp->allocate_memory_ex(h, gpu_ctx, kPtxBytes, 256U, MF_BACKEND_MEM_HOST_CACHED,
+                                           &p_lhs) == MF_BACKEND_SUCCESS);
+      assert(native_fp->allocate_memory_ex(h, gpu_ctx, kPtxBytes, 256U, MF_BACKEND_MEM_HOST_CACHED,
+                                           &p_rhs) == MF_BACKEND_SUCCESS);
+      assert(native_fp->allocate_memory_ex(h, gpu_ctx, sizeof(std::uint32_t), 256U,
+                                           MF_BACKEND_MEM_HOST_CACHED, &p_cnt) ==
+             MF_BACKEND_SUCCESS);
+
+      auto upload_buf = [&](mf_backend_memory_v1 dst_mem, const void* src_ptr, std::uint64_t nbytes) {
+        mf_backend_copy_v1 c{};
+        c.struct_size = sizeof(c);
+        c.flags = MF_BACKEND_COPY_FLAG_HOST_SOURCE;
+        c.destination = dst_mem;
+        c.source = reinterpret_cast<std::uintptr_t>(src_ptr);
+        c.byte_count = nbytes;
+        assert(api.copy(h, gpu_q, &c, 0U) == MF_BACKEND_SUCCESS);
+      };
+      auto download_buf = [&](void* dst_ptr, mf_backend_memory_v1 src_mem, std::uint64_t nbytes) {
+        mf_backend_copy_v1 c{};
+        c.struct_size = sizeof(c);
+        c.flags = MF_BACKEND_COPY_FLAG_HOST_DESTINATION;
+        c.source = src_mem;
+        c.destination = reinterpret_cast<std::uintptr_t>(dst_ptr);
+        c.byte_count = nbytes;
+        assert(api.copy(h, gpu_q, &c, 0U) == MF_BACKEND_SUCCESS);
+      };
+
+      auto run_ptx_kernel = [&](const char* ptx_source, const void* lhs_in, const void* rhs_in,
+                                void* dst_inout, std::uint32_t active_count) -> std::size_t {
+        auto parsed = cm::ptx::parse(ptx_source);
+        assert(parsed.ok() && parsed.kernel.has_value());
+        vk::SpirvLoweredModule lowered{};
+        const auto lr = vk::lower_kernel(*parsed.kernel, profile, {64U, 1U, 1U}, &lowered);
+        assert(lr.status == vk::LoweringStatus::success);
+        assert(lowered.spirv_binary.size() > 5U && lowered.spirv_binary[0] == 0x07230203U);
+        assert(lowered.reflection.argument_count == 4U);
+
+        const auto env = pack_mfspv1(lowered);
+        mf_backend_module_v1 ptx_mod = 0U;
+        assert(api.load_module(h, 0U, env.data(), env.size(), &ptx_mod) == MF_BACKEND_SUCCESS);
+
+        upload_buf(p_dst, dst_inout, kPtxBytes);
+        upload_buf(p_lhs, lhs_in, kPtxBytes);
+        upload_buf(p_rhs, rhs_in, kPtxBytes);
+        upload_buf(p_cnt, &active_count, sizeof(active_count));
+
+        const mf_backend_memory_v1 param_mems[4] = {p_dst, p_lhs, p_rhs, p_cnt};
+        alignas(8) std::uint8_t ptx_args[4U * 48U]{};
+        for (std::uint32_t b = 0U; b < 4U; ++b) {
+          const std::uint8_t src_idx = lowered.reflection.argument_sources[b];
+          assert(src_idx < 4U);
+          const std::uint32_t access = (lowered.reflection.argument_roles[b] == vk::kBindingRoleWrite)
+                                           ? MF_BACKEND_ARG_BUFFER_ACCESS_WO
+                                           : MF_BACKEND_ARG_BUFFER_ACCESS_RO;
+          pack_arg(ptx_args + b * 48U, 1U, access, 8U, param_mems[src_idx]);
+        }
+
+        mf_backend_launch_v1 ptx_launch{};
+        ptx_launch.struct_size = sizeof(ptx_launch);
+        ptx_launch.module = ptx_mod;
+        ptx_launch.argument_bytes = ptx_args;
+        ptx_launch.argument_size = sizeof(ptx_args);
+        ptx_launch.grid[0] = (kPtxN + 63U) / 64U;
+        ptx_launch.grid[1] = 1U;
+        ptx_launch.grid[2] = 1U;
+        ptx_launch.block[0] = 64U;
+        ptx_launch.block[1] = 1U;
+        ptx_launch.block[2] = 1U;
+
+        mf_backend_event_v1 ptx_ev = 0U;
+        assert(api.create_event(h, gpu_ctx, &ptx_ev) == MF_BACKEND_SUCCESS);
+        assert(api.submit(h, gpu_q, &ptx_launch, ptx_ev) == MF_BACKEND_SUCCESS);
+        assert(api.wait_event(h, ptx_ev, UINT64_C(5000000000)) == MF_BACKEND_SUCCESS);
+        download_buf(dst_inout, p_dst, kPtxBytes);
+
+        api.destroy_event(h, ptx_ev);
+        api.unload_module(h, ptx_mod);
+        return lowered.spirv_binary.size();
+      };
+
+      // (A) Template MLIR-to-SPIR-V path: PTX add.u32 with OOB guard
+      static constexpr const char* kPtxAddU32 = R"ptx(
+.version 9.0
+.target sm_70
+.address_size 64
+.visible .entry ptx_live_add_u32(
+  .param .u64 dst, .param .u64 lhs, .param .u64 rhs, .param .u32 count
+) {
+  .reg .pred %p;
+  .reg .b32 %r<10>;
+  .reg .b64 %rd<10>;
+  ld.param.u64 %rd0, [dst];
+  ld.param.u64 %rd1, [lhs];
+  ld.param.u64 %rd2, [rhs];
+  ld.param.u32 %r0, [count];
+  mov.u32 %r1, %tid.x;
+  mov.u32 %r2, %ctaid.x;
+  mov.u32 %r3, %ntid.x;
+  mad.lo.u32 %r4, %r2, %r3, %r1;
+  setp.ge.u32 %p, %r4, %r0;
+  @%p bra done;
+  mul.wide.u32 %rd3, %r4, 4;
+  add.u64 %rd4, %rd0, %rd3;
+  add.u64 %rd5, %rd1, %rd3;
+  add.u64 %rd6, %rd2, %rd3;
+  ld.global.u32 %r5, [%rd5];
+  ld.global.u32 %r6, [%rd6];
+  add.u32 %r7, %r5, %r6;
+  st.global.u32 [%rd4], %r7;
+done:
+  ret;
+}
+)ptx";
+      std::size_t spv_words_add = 0U, spv_words_fma = 0U, spv_words_div_sqrt = 0U;
+      float max_fma_err = 0.0f, max_div_sqrt_err = 0.0f;
+      {
+        std::vector<std::uint32_t> a(kPtxN), b(kPtxN), out(kPtxN, 0xDEADBEEFU);
+        for (std::uint32_t i = 0U; i < kPtxN; ++i) {
+          a[i] = 1000U + i * 11U;
+          b[i] = 250U + i * 17U;
+        }
+        spv_words_add = run_ptx_kernel(kPtxAddU32, a.data(), b.data(), out.data(), kPtxActive);
+        for (std::uint32_t i = 0U; i < kPtxActive; ++i) {
+          assert(out[i] == a[i] + b[i]);
+        }
+        for (std::uint32_t i = kPtxActive; i < kPtxN; ++i) {
+          assert(out[i] == 0xDEADBEEFU);
+        }
+      }
+
+      // (B) Template MLIR-to-SPIR-V path: PTX fma.rn.f32 (a * b + a)
+      static constexpr const char* kPtxFmaF32 = R"ptx(
+.version 9.0
+.target sm_70
+.address_size 64
+.visible .entry ptx_live_fma_f32(
+  .param .u64 dst, .param .u64 lhs, .param .u64 rhs, .param .u32 count
+) {
+  .reg .pred %p;
+  .reg .b32 %r<8>;
+  .reg .f32 %f<4>;
+  .reg .b64 %rd<10>;
+  ld.param.u64 %rd0, [dst];
+  ld.param.u64 %rd1, [lhs];
+  ld.param.u64 %rd2, [rhs];
+  ld.param.u32 %r0, [count];
+  mov.u32 %r1, %tid.x;
+  mov.u32 %r2, %ctaid.x;
+  mov.u32 %r3, %ntid.x;
+  mad.lo.u32 %r4, %r2, %r3, %r1;
+  setp.ge.u32 %p, %r4, %r0;
+  @%p bra done;
+  mul.wide.u32 %rd3, %r4, 4;
+  add.u64 %rd4, %rd0, %rd3;
+  add.u64 %rd5, %rd1, %rd3;
+  add.u64 %rd6, %rd2, %rd3;
+  ld.global.f32 %f0, [%rd5];
+  ld.global.f32 %f1, [%rd6];
+  fma.rn.f32 %f2, %f0, %f1, %f0;
+  st.global.f32 [%rd4], %f2;
+done:
+  ret;
+}
+)ptx";
+      {
+        std::vector<float> a(kPtxN), b(kPtxN), out(kPtxN, -999.25f);
+        for (std::uint32_t i = 0U; i < kPtxN; ++i) {
+          a[i] = 0.25f * static_cast<float>(i + 1U);
+          b[i] = -0.125f * static_cast<float>(i % 13U) + 1.5f;
+        }
+        spv_words_fma = run_ptx_kernel(kPtxFmaF32, a.data(), b.data(), out.data(), kPtxActive);
+        for (std::uint32_t i = 0U; i < kPtxActive; ++i) {
+          const float expected = std::fmaf(a[i], b[i], a[i]);
+          const float err = std::fabs(out[i] - expected);
+          if (err > max_fma_err) {
+            max_fma_err = err;
+          }
+          assert(err < 1e-5f);
+        }
+        for (std::uint32_t i = kPtxActive; i < kPtxN; ++i) {
+          assert(out[i] == -999.25f);
+        }
+      }
+
+      // (C) General straight-line MLIR-to-SPIR-V path: PTX sqrt.rn.f32 + div.rn.f32
+      //     (exercises GeneralEmitter scf.if + Float64 IEEE-754 correctly-rounded lowering)
+      static constexpr const char* kPtxDivSqrtF32 = R"ptx(
+.version 9.0
+.target sm_70
+.address_size 64
+.visible .entry ptx_live_div_sqrt_f32(
+  .param .u64 dst, .param .u64 lhs, .param .u64 rhs, .param .u32 count
+) {
+  .reg .pred %p;
+  .reg .b32 %r<8>;
+  .reg .f32 %f<6>;
+  .reg .b64 %rd<10>;
+  ld.param.u64 %rd0, [dst];
+  ld.param.u64 %rd1, [lhs];
+  ld.param.u64 %rd2, [rhs];
+  ld.param.u32 %r0, [count];
+  mov.u32 %r1, %tid.x;
+  mov.u32 %r2, %ctaid.x;
+  mov.u32 %r3, %ntid.x;
+  mad.lo.u32 %r4, %r2, %r3, %r1;
+  setp.ge.u32 %p, %r4, %r0;
+  @%p bra done;
+  mul.wide.u32 %rd3, %r4, 4;
+  add.u64 %rd4, %rd0, %rd3;
+  add.u64 %rd5, %rd1, %rd3;
+  add.u64 %rd6, %rd2, %rd3;
+  ld.global.f32 %f0, [%rd5];
+  ld.global.f32 %f1, [%rd6];
+  sqrt.rn.f32 %f2, %f1;
+  div.rn.f32 %f3, %f0, %f2;
+  st.global.f32 [%rd4], %f3;
+done:
+  ret;
+}
+)ptx";
+      {
+        std::vector<float> a(kPtxN), b(kPtxN), out(kPtxN, -777.5f);
+        for (std::uint32_t i = 0U; i < kPtxN; ++i) {
+          a[i] = 1.5f * static_cast<float>(i + 1U);
+          b[i] = 1.0f + 0.75f * static_cast<float>(i + 1U);
+        }
+        spv_words_div_sqrt =
+            run_ptx_kernel(kPtxDivSqrtF32, a.data(), b.data(), out.data(), kPtxActive);
+        for (std::uint32_t i = 0U; i < kPtxActive; ++i) {
+          const float expected = a[i] / std::sqrt(b[i]);
+          const float err = std::fabs(out[i] - expected);
+          if (err > max_div_sqrt_err) {
+            max_div_sqrt_err = err;
+          }
+          assert(err <= 1e-6f * (1.0f + std::fabs(expected)));
+        }
+        for (std::uint32_t i = kPtxActive; i < kPtxN; ++i) {
+          assert(out[i] == -777.5f);
+        }
+      }
+
+      std::cout << "PTX -> Kernel IR -> MLIR-to-SPIR-V -> exec-native -> platform/vulkan-uni "
+                   "live GPU parity passed (add_u32="
+                << spv_words_add << "w bit-exact, fma_f32=" << spv_words_fma
+                << "w max_err=" << max_fma_err << ", div_sqrt_f32=" << spv_words_div_sqrt
+                << "w max_err=" << max_div_sqrt_err << ")\n";
+
+      api.free_memory(h, p_cnt);
+      api.free_memory(h, p_rhs);
+      api.free_memory(h, p_lhs);
+      api.free_memory(h, p_dst);
+    }
+#endif
 
     native_fp->destroy_graph(h, graph);
     api.destroy_event(h, ev);
