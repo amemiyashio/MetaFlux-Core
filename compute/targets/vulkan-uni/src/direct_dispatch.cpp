@@ -141,6 +141,7 @@ enum ShaderId : std::uint32_t {
   SH_FLASH_ATTN_GQA128_COOPMAT128,
   SH_FLASH_ATTN_GQA128_COOPMAT128_Q8K_Q4V,
   SH_FLASH_ATTN_GQA128_COOPMAT128_Q8K_Q4V_FWHT64,
+  SH_FLASH_ATTN_GQA128_COOPMAT128_SPARSE_Q8K_Q4V_FWHT64,
   SH_FLASH_ATTN_GQA128_SPLIT,
   SH_FLASH_ATTN_GQA128_SPARSE,
   SH_FLASH_ATTN_GQA128_SPARSE_WMMA,
@@ -411,6 +412,8 @@ constexpr std::array<ShaderSpec, SH_COUNT> kShaderSpecs = {{
                      {{{0U, 1U}, {}, {}, {}}}),
     make_spec_shader("ggml_flash_attn_gqa128_coopmat128_q8k_q4v_fwht64", "ggml_flash_attn_gqa128_coopmat128", 116U, 1U,
                      {{{0U, 2U}, {}, {}, {}}}),
+    make_spec_shader("ggml_flash_attn_gqa128_coopmat128_sparse_q8k_q4v_fwht64", "ggml_flash_attn_gqa128_coopmat128", 116U, 1U,
+                     {{{0U, 3U}, {}, {}, {}}}),
     make_shader_spec("ggml_flash_attn_gqa128_split", 116U),
     make_shader_spec("ggml_flash_attn_gqa128_sparse", 116U),
     make_spec_shader("ggml_flash_attn_gqa128_sparse_wmma", "ggml_flash_attn_gqa128_sparse_wmma", 116U, 1U,
@@ -3271,6 +3274,19 @@ inline std::uint32_t select_coopmat_pack_heads(std::uint32_t n_q, std::uint32_t 
   return 1U;
 }
 
+inline std::uint32_t select_coopmat128_pack_heads(std::uint32_t n_q, std::uint32_t group) noexcept {
+  if (n_q <= 16U && group >= 5U) {
+    return 8U;
+  }
+  if (n_q <= 32U && group >= 3U) {
+    return 4U;
+  }
+  if (n_q <= 64U && group >= 2U) {
+    return 2U;
+  }
+  return 1U;
+}
+
 bool try_dispatch_gpu_sparse_attention(const mf_compute_attention_request* req,
                                        std::uint64_t sinks_va, std::uint64_t ranges_va,
                                        std::uint64_t step_params_va,
@@ -4140,13 +4156,27 @@ bool try_dispatch_gpu_sparse_attention_unified_suffix(
     resolve_attn_hadamard(had_addr, had_flags, &comb_had_unused, &comb_flags_unused,
                           &coopmat_had_sinks);
   }
-  const std::uint32_t pack_heads = select_coopmat_pack_heads(max_seg_len, group);
-  const std::uint32_t br_eff = 64U / pack_heads;
-  const std::uint32_t pack_bit =
-      (pack_heads == 4U) ? 8192U : ((pack_heads == 2U) ? 4096U : 0U);
-  const std::uint32_t gy =
-      (pack_heads > 1U) ? (req->n_head_kv * div_ceil(group, pack_heads)) : req->n_head;
   const std::uint32_t had_bit = (had_addr != 0U && had_flags == 4096U) ? 16384U : 0U;
+  const bool sparse_fast_q8k_q4v_fwht64 =
+      (had_bit != 0U) && ((coopmat_had_sinks & 1ULL) != 0ULL) &&
+      ((eff_mask_pass & (2U | 4U | 8U | 32U | 128U | 256U | 512U)) ==
+       (2U | 4U | 256U | 512U));
+  const std::uint32_t pack128 = select_coopmat128_pack_heads(max_seg_len, group);
+  const std::uint32_t br128 = 128U / pack128;
+  const std::uint32_t gy128 =
+      (pack128 > 1U) ? (req->n_head_kv * div_ceil(group, pack128)) : req->n_head;
+  const std::uint32_t gx128 = div_ceil(max_seg_len, br128);
+  const bool use_cm128 =
+      sparse_fast_q8k_q4v_fwht64 && q_is_f16 && (pack128 >= 2U) &&
+      (gx128 * gy128 * num_segs >= state().cu_count);
+
+  const std::uint32_t pack_heads = use_cm128 ? pack128 : select_coopmat_pack_heads(max_seg_len, group);
+  const std::uint32_t br_eff = use_cm128 ? br128 : (64U / pack_heads);
+  const std::uint32_t pack_bit =
+      (pack_heads == 8U) ? 12288U : ((pack_heads == 4U) ? 8192U : ((pack_heads == 2U) ? 4096U : 0U));
+  const std::uint32_t gy =
+      use_cm128 ? gy128
+                : ((pack_heads > 1U) ? (req->n_head_kv * div_ceil(group, pack_heads)) : req->n_head);
   PcFlashAttnGqa128 spc{};
   spc.out_addr = d_va;
   spc.sinks_addr = coopmat_had_sinks;
@@ -4164,13 +4194,11 @@ bool try_dispatch_gpu_sparse_attention_unified_suffix(
   spc.out_st_t = req->out_st_t;
   spc.mask_pass =
       (eff_mask_pass & 0xFFFFU) | 1024U | 2048U | pack_bit | had_bit | (total_k << 16U);
-  const bool sparse_fast_q8k_q4v_fwht64 =
-      (had_bit != 0U) && ((coopmat_had_sinks & 1ULL) != 0ULL) &&
-      ((eff_mask_pass & (2U | 4U | 8U | 32U | 128U | 256U | 512U)) ==
-       (2U | 4U | 256U | 512U));
-  const ShaderId batch_cm_sh = sparse_fast_q8k_q4v_fwht64
-                                   ? SH_FLASH_ATTN_GQA128_COOPMAT_SPARSE_Q8K_Q4V_FWHT64
-                                   : SH_FLASH_ATTN_GQA128_COOPMAT;
+  const ShaderId batch_cm_sh =
+      use_cm128
+          ? SH_FLASH_ATTN_GQA128_COOPMAT128_SPARSE_Q8K_Q4V_FWHT64
+          : (sparse_fast_q8k_q4v_fwht64 ? SH_FLASH_ATTN_GQA128_COOPMAT_SPARSE_Q8K_Q4V_FWHT64
+                                        : SH_FLASH_ATTN_GQA128_COOPMAT);
   if (!submit_shader(batch_cm_sh, &spc, sizeof(spc), div_ceil(max_seg_len, br_eff), gy, num_segs,
                      false, true)) {
     return false;
@@ -4822,17 +4850,33 @@ bool try_dispatch_gpu_sparse_attention_batch(
       spc.out_st_h = req->out_st_h;
       spc.out_st_t = req->out_st_t;
       const std::uint32_t had_bit = (had_addr != 0U && had_flags == 4096U) ? 16384U : 0U;
-      spc.mask_pass =
-          (eff_mask_pass & 0xFFFFU) | 1024U | 2048U | pack_bit | had_bit | (total_k << 16U);
       const bool sparse_fast_q8k_q4v_fwht64 =
           (had_bit != 0U) && ((coopmat_had_sinks & 1ULL) != 0ULL) &&
           ((eff_mask_pass & (2U | 4U | 8U | 32U | 128U | 256U | 512U)) ==
            (2U | 4U | 256U | 512U));
-      const ShaderId batch_cm_sh = sparse_fast_q8k_q4v_fwht64
-                                       ? SH_FLASH_ATTN_GQA128_COOPMAT_SPARSE_Q8K_Q4V_FWHT64
-                                       : SH_FLASH_ATTN_GQA128_COOPMAT;
+      const bool q_is_f16_b = (eff_mask_pass & 32768U) != 0U;
+      const std::uint32_t pack128_b = select_coopmat128_pack_heads(req->n_q, group);
+      const std::uint32_t br128_b = 128U / pack128_b;
+      const std::uint32_t gy128_b =
+          (pack128_b > 1U) ? (req->n_head_kv * div_ceil(group, pack128_b)) : req->n_head;
+      const std::uint32_t gx128_b = div_ceil(req->n_q, br128_b);
+      const bool use_cm128_b =
+          sparse_fast_q8k_q4v_fwht64 && q_is_f16_b && (pack128_b >= 2U) &&
+          (gx128_b * gy128_b * n_streams >= state().cu_count);
+      const std::uint32_t eff_pack_b = use_cm128_b ? pack128_b : pack_heads;
+      const std::uint32_t eff_br_b = use_cm128_b ? br128_b : br_eff;
+      const std::uint32_t eff_pack_bit_b =
+          (eff_pack_b == 8U) ? 12288U : ((eff_pack_b == 4U) ? 8192U : ((eff_pack_b == 2U) ? 4096U : 0U));
+      const std::uint32_t eff_gy_b = use_cm128_b ? gy128_b : gy;
+      spc.mask_pass =
+          (eff_mask_pass & 0xFFFFU) | 1024U | 2048U | eff_pack_bit_b | had_bit | (total_k << 16U);
+      const ShaderId batch_cm_sh =
+          use_cm128_b
+              ? SH_FLASH_ATTN_GQA128_COOPMAT128_SPARSE_Q8K_Q4V_FWHT64
+              : (sparse_fast_q8k_q4v_fwht64 ? SH_FLASH_ATTN_GQA128_COOPMAT_SPARSE_Q8K_Q4V_FWHT64
+                                            : SH_FLASH_ATTN_GQA128_COOPMAT);
       if (!submit_shader(batch_cm_sh, &spc, sizeof(spc),
-                         div_ceil(req->n_q, br_eff), gy, n_streams, false, true)) {
+                         div_ceil(req->n_q, eff_br_b), eff_gy_b, n_streams, false, true)) {
         return false;
       }
     } else {

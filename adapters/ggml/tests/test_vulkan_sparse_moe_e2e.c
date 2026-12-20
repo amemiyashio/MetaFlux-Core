@@ -1115,6 +1115,192 @@ static void run_gpu_unified_suffix_page_az_parity_test(void) {
   (void)mf_vk_direct_free(q_h, q_bytes);
 }
 
+/* Batch 72 regression: verify BR=128/BC=64 GQA head-packed (pack_heads in {8, 4, 2})
+ * ggml_flash_attn_gqa128_coopmat128_sparse_q8k_q4v_fwht64 across 2 layers (cache_pids
+ * write+read) with PAGE_ALL_ZERO_MASK and future causal distractors on tail pages! */
+static void run_gpu_unified_suffix_cm128_sparse_case(uint32_t num_segs, uint32_t seg_len) {
+  const uint32_t n_head = 28U;
+  const uint32_t n_head_kv = 4U;
+  const uint32_t dv = 128U;
+  const uint32_t seg_kv = 2048U;
+  const uint32_t n_kv = num_segs * seg_kv;
+  const uint32_t n_q = num_segs * seg_len;
+  const float scale = 1.0f / sqrtf((float)dv);
+
+  const size_t q_bytes = (size_t)n_q * n_head * dv * sizeof(uint16_t);
+  const size_t o_bytes = (size_t)n_q * n_head * dv * sizeof(uint16_t);
+  const size_t k_row_b = 4U * 34U;
+  const size_t v_row_b = 4U * 18U;
+  const size_t k_bytes = (size_t)n_kv * n_head_kv * k_row_b;
+  const size_t v_bytes = (size_t)n_kv * n_head_kv * v_row_b;
+  const size_t mask_bytes = (size_t)n_q * n_kv * sizeof(uint16_t);
+  const size_t h64_bytes = 64U * 64U * sizeof(float);
+
+  void *q_h = NULL, *o0_h = NULL, *o1_h = NULL, *k0_h = NULL, *v0_h = NULL,
+       *k1_h = NULL, *v1_h = NULL, *m_h = NULL, *h64_h = NULL;
+  uint64_t q_va = 0, o0_va = 0, o1_va = 0, k0_va = 0, v0_va = 0,
+           k1_va = 0, v1_va = 0, m_va = 0, h64_va = 0;
+  assert(mf_vk_direct_alloc_host_cached(q_bytes, &q_h, &q_va) == 0);
+  assert(mf_vk_direct_alloc_host_cached(o_bytes, &o0_h, &o0_va) == 0);
+  assert(mf_vk_direct_alloc_host_cached(o_bytes, &o1_h, &o1_va) == 0);
+  assert(mf_vk_direct_alloc_host_cached(k_bytes, &k0_h, &k0_va) == 0);
+  assert(mf_vk_direct_alloc_host_cached(v_bytes, &v0_h, &v0_va) == 0);
+  assert(mf_vk_direct_alloc_host_cached(k_bytes, &k1_h, &k1_va) == 0);
+  assert(mf_vk_direct_alloc_host_cached(v_bytes, &v1_h, &v1_va) == 0);
+  assert(mf_vk_direct_alloc_host_cached(mask_bytes, &m_h, &m_va) == 0);
+  assert(mf_vk_direct_alloc_host_cached(h64_bytes, &h64_h, &h64_va) == 0);
+
+  /* Exact Sylvester H_64 (normalized by 1/8) triggers FWHT64 fast path! */
+  float* h64 = (float*)h64_h;
+  for (uint32_t r = 0U; r < 64U; ++r) {
+    for (uint32_t c = 0U; c < 64U; ++c) {
+      h64[r * 64U + c] = (__builtin_popcount(r & c) & 1) ? -0.125f : 0.125f;
+    }
+  }
+
+  uint16_t* q = (uint16_t*)q_h;
+  const uint16_t one_h = test_f32_to_f16(1.0f);
+  for (size_t i = 0U; i < (size_t)n_q * n_head * dv; ++i) q[i] = one_h;
+
+  uint16_t* m = (uint16_t*)m_h;
+  for (uint32_t s = 0U; s < num_segs; ++s) {
+    const uint32_t kv_base = s * seg_kv;
+    for (uint32_t sr = 0U; sr < seg_len; ++sr) {
+      uint16_t* row = m + (size_t)(s * seg_len + sr) * n_kv;
+      for (uint32_t c = 0U; c < n_kv; ++c) row[c] = 0xFC00U;
+      const uint32_t lim = kv_base + seg_kv - seg_len + sr + 1U;
+      for (uint32_t c = kv_base; c < lim; ++c) row[c] = 0U;
+    }
+  }
+
+  const uint16_t d_k_past = test_f32_to_f16(0.25f);
+  const uint16_t d_k_fut = test_f32_to_f16(0.50f);
+  const uint16_t d_v_half = test_f32_to_f16(0.50f);
+  const uint16_t d_v_fut = test_f32_to_f16(1.00f);
+  memset(k0_h, 0, k_bytes);
+  memset(v0_h, 0, v_bytes);
+  for (uint32_t t = 0U; t < n_kv; ++t) {
+    const uint32_t local_t = t % seg_kv;
+    const bool is_past_needle = (local_t == 10U * 64U + 5U);
+    const bool is_fut_distractor = (local_t == seg_kv - 1U);
+    for (uint32_t g = 0U; g < n_head_kv; ++g) {
+      uint8_t* kp = (uint8_t*)k0_h + ((size_t)t * n_head_kv + g) * k_row_b;
+      uint8_t* vp = (uint8_t*)v0_h + ((size_t)t * n_head_kv + g) * v_row_b;
+      for (uint32_t b = 0U; b < 4U; ++b) {
+        uint8_t* kb = kp + b * 34U;
+        uint8_t* vb = vp + b * 18U;
+        if (is_fut_distractor) {
+          memcpy(kb, &d_k_fut, 2U);
+          memset(kb + 2U, 32, 32U);
+          memcpy(vb, &d_v_fut, 2U);
+          memset(vb + 2U, 0x00U, 16U); /* V = -8.0 */
+        } else if (is_past_needle) {
+          memcpy(kb, &d_k_past, 2U);
+          memset(kb + 2U, 16, 32U);
+          memcpy(vb, &d_v_half, 2U);
+          memset(vb + 2U, 0xCCU, 16U); /* V = +2.0 constant across all 128 dims */
+        } else {
+          memcpy(vb, &d_v_half, 2U);
+          memset(vb + 2U, 0x88U, 16U); /* V = 0.0 */
+        }
+      }
+    }
+  }
+  memcpy(k1_h, k0_h, k_bytes);
+  memcpy(v1_h, v0_h, v_bytes);
+
+  mf_compute_attention_request areq;
+  memset(&areq, 0, sizeof(areq));
+  areq.q = q_va;
+  areq.mask = m_va;
+  areq.dv = dv;
+  areq.n_kv = n_kv;
+  areq.n_head = n_head;
+  areq.n_head_kv = n_head_kv;
+  areq.n_q = n_q;
+  areq.scale = scale;
+  areq.q_st_t = n_head * dv;
+  areq.q_st_h = dv;
+  areq.kv_st_k = n_head_kv;
+  areq.kv_st_g = 1U;
+  areq.mask_st_t = n_kv;
+  areq.out_st_h = dv;
+  areq.out_st_t = n_head * dv;
+  /* has_mask (1) | out_f16 (2) | K=Q8_0 (4) | V=Q4_0 (256) | split_kv (512) | q_is_f16 (32768) */
+  areq.mask_pass = 1U | 2U | 4U | 256U | 512U | 32768U;
+
+  mf_compute_context ctx = mf_vk_direct_context();
+  mf_compute_attention_hadamard_request hreq;
+  memset(&hreq, 0, sizeof(hreq));
+  hreq.batch.base = areq;
+  hreq.batch.n_streams = 1U;
+  hreq.had_addr = h64_va;
+  hreq.had_dim = 64U;
+
+  mf_vk_queue_begin_graph();
+  mf_vk_queue_set_graph_async(true);
+  hreq.batch.base.out = o0_va;
+  hreq.batch.base.k = k0_va;
+  hreq.batch.base.v = v0_va;
+  assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_ATTENTION, &hreq, sizeof(hreq), NULL, 0U) ==
+         MF_BACKEND_SUCCESS);
+  hreq.batch.base.out = o1_va;
+  hreq.batch.base.k = k1_va;
+  hreq.batch.base.v = v1_va;
+  assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_ATTENTION, &hreq, sizeof(hreq), NULL, 0U) ==
+         MF_BACKEND_SUCCESS);
+  mf_vk_queue_set_graph_async(false);
+  assert(mf_vk_queue_flush());
+
+  /* Under normalized 64-pt Sylvester FWHT: constant vector c maps to (8*c, 0, ..., 0)
+   * on BOTH 64-element halves (d=0 and d=64), 0 elsewhere! */
+  double worst_first = 0.0, worst_last = 0.0;
+  for (int layer = 0; layer < 2; ++layer) {
+    const uint16_t* out = (const uint16_t*)(layer == 0 ? o0_h : o1_h);
+    for (uint32_t s = 0U; s < num_segs; ++s) {
+      const uint32_t r_first = s * seg_len;
+      const uint32_t r_last = s * seg_len + seg_len - 1U;
+      for (uint32_t h = 0U; h < n_head; ++h) {
+        const uint16_t* pf = out + ((size_t)r_first * n_head + h) * dv;
+        const uint16_t* pl = out + ((size_t)r_last * n_head + h) * dv;
+        for (uint32_t d = 0U; d < dv; ++d) {
+          const float vf = test_f16_to_f32(pf[d]);
+          const float vl = test_f16_to_f32(pl[d]);
+          assert(isfinite(vf) && isfinite(vl));
+          const double wf = ((d & 63U) == 0U) ? 16.0 : 0.0;
+          const double wl = ((d & 63U) == 0U) ? -64.0 : 0.0;
+          const double ef = fabs((double)vf - wf);
+          const double el = fabs((double)vl - wl);
+          if (ef > worst_first) worst_first = ef;
+          if (el > worst_last) worst_last = el;
+        }
+      }
+    }
+  }
+  printf("GPU-Sparse CoopMat128 Unified-Suffix FWHT64 Parity (segs=%u, seg_len=%u): "
+         "q_first_err=%.3e q_last_err=%.3e (PASS)\n",
+         num_segs, seg_len, worst_first, worst_last);
+  fflush(stdout);
+  assert(worst_first < 5e-2);
+  assert(worst_last < 5e-2);
+
+  (void)mf_vk_direct_free(h64_h, h64_bytes);
+  (void)mf_vk_direct_free(m_h, mask_bytes);
+  (void)mf_vk_direct_free(v1_h, v_bytes);
+  (void)mf_vk_direct_free(k1_h, k_bytes);
+  (void)mf_vk_direct_free(v0_h, v_bytes);
+  (void)mf_vk_direct_free(k0_h, k_bytes);
+  (void)mf_vk_direct_free(o1_h, o_bytes);
+  (void)mf_vk_direct_free(o0_h, o_bytes);
+  (void)mf_vk_direct_free(q_h, q_bytes);
+}
+
+static void run_gpu_unified_suffix_cm128_sparse_parity_test(void) {
+  run_gpu_unified_suffix_cm128_sparse_case(4U, 10U); /* pack_heads=8 (all 7 GQA heads in 1 WG!) */
+  run_gpu_unified_suffix_cm128_sparse_case(2U, 22U); /* pack_heads=4 (Wave-1/Wave-2 production shape) */
+  run_gpu_unified_suffix_cm128_sparse_case(2U, 36U); /* pack_heads=2 (medium 33..64 follow-up) */
+}
+
 static void run_gpu_quant_nvme_paged_slab_parity_test(
     const mf_nvme_optimal_config_v1* cfg) {
   char tmpl[512];
@@ -4833,6 +5019,7 @@ int main(void) {
   run_gpu_quant_coopmat_flash_attn_parity_test();
   run_gpu_sparse_multiquery_parity_test();
   run_gpu_unified_suffix_page_az_parity_test();
+  run_gpu_unified_suffix_cm128_sparse_parity_test();
   run_gpu_multistream_sparse_batch_parity_test();
   run_gpu_quant_nvme_paged_slab_parity_test(&cfg);
   run_p3_live_sparse_kv_gpu_test(&cfg);
