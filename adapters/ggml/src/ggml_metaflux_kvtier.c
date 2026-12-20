@@ -3647,6 +3647,8 @@ void metaflux_kvtier_observe_moe(const struct ggml_tensor * moe_node) {
     }
     g_moe_nodes_observed++;
     const char * moe_env = getenv("METAFLUX_NVME_MOE_TIER");
+#define MF_KVTIER_MAX_MOE_LAYERS 256U
+
     const char * exec_env = getenv("METAFLUX_NVME_MOE_EXEC");
     if ((moe_env != NULL && strcmp(moe_env, "1") == 0) ||
         (exec_env != NULL && strcmp(exec_env, "1") == 0)) {
@@ -3656,7 +3658,8 @@ void metaflux_kvtier_observe_moe(const struct ggml_tensor * moe_node) {
             (moe_node->src[0]->nb[2] >= 4096U && moe_node->src[0]->nb[2] <= 64U * 1024U * 1024U)
                 ? (uint32_t)moe_node->src[0]->nb[2]
                 : 65536U;
-        mf_moe_tier_t * tier = metaflux_ggml_moe_tier(64U, n_experts, expert_bytes);
+        mf_moe_tier_t * tier =
+        metaflux_ggml_moe_tier(MF_KVTIER_MAX_MOE_LAYERS, n_experts, expert_bytes);
         if (tier != NULL && !g_moe_armed_logged) {
             g_moe_armed_logged = 1;
             fprintf(stderr,
@@ -3681,7 +3684,7 @@ typedef struct {
     uint64_t first_hash;
 } mf_kvtier_moe_layer_t;
 
-static mf_kvtier_moe_layer_t g_moe_layers[64];
+static mf_kvtier_moe_layer_t g_moe_layers[MF_KVTIER_MAX_MOE_LAYERS];
 static uint32_t g_moe_num_layers = 0U;
 static int32_t * g_moe_hot_ids[2] = {NULL, NULL};
 static size_t g_moe_hot_ids_bytes[2] = {0U, 0U};
@@ -3807,7 +3810,8 @@ bool metaflux_kvtier_try_moe_mul_mat_id(struct ggml_tensor * node) {
         return false;
     }
 
-    mf_moe_tier_t * tier = metaflux_ggml_moe_tier(64U, n_experts, expert_bytes);
+    mf_moe_tier_t * tier =
+        metaflux_ggml_moe_tier(MF_KVTIER_MAX_MOE_LAYERS, n_experts, expert_bytes);
     if (tier == NULL) return false;
     mf_moe_tier_stats_t mst;
     mf_moe_tier_get_stats(tier, &mst);
@@ -3843,7 +3847,7 @@ bool metaflux_kvtier_try_moe_mul_mat_id(struct ggml_tensor * node) {
     }
     const uint64_t fhash = mf_kvstore_hash64(as->data, (expert_bytes < 256U) ? expert_bytes : 256U);
     if (ml == NULL) {
-        if (g_moe_num_layers >= 64U) return false;
+        if (g_moe_num_layers >= MF_KVTIER_MAX_MOE_LAYERS) return false;
         ml = &g_moe_layers[g_moe_num_layers];
         memset(ml, 0, sizeof(*ml));
         ml->as_base = as->data;
@@ -3963,28 +3967,9 @@ bool metaflux_kvtier_try_moe_mul_mat_id(struct ggml_tensor * node) {
     req.n_used = n_used;
     req.b_ne1 = (uint32_t)b->ne[1];
     req.n_tokens = n_tokens;
-    req.flags = as_fmt;
-
-    const bool ok = mf_adapter_compute(MF_COMPUTE_GEMM, &req, sizeof(req), NULL, 0);
-    if (!ok) {
-        (void)mf_moe_tier_unpin_experts(tier, ml->layer_id, uniq_ids, u_cnt);
-        return false;
-    }
-
-    /* Defer unpin until next MoE node's opening flush or graph end (halves GPU flushes!),
-     * and record routing metadata for intra-layer exact (gate->up->down) / temporal overlap. */
-    g_moe_prev_tier = tier;
-    g_moe_prev_layer_id = ml->layer_id;
-    memcpy(g_moe_prev_ids, uniq_ids, (size_t)u_cnt * sizeof(uint32_t));
-    g_moe_prev_cnt = u_cnt;
-    g_moe_buf_idx ^= 1U;
-    ml->last_ids_ptr = ids->data;
-    memcpy(ml->last_uniq_ids, uniq_ids, (size_t)u_cnt * sizeof(uint32_t));
-    ml->last_uniq_cnt = u_cnt;
-    g_moe_exec_dispatches++;
-
-    /* Launch next MoE node's async io_uring O_DIRECT prefetch in hardware parallel
-     * with this node's GPU Q4_K/Q6_K/F16 MUL_MAT_ID execution! */
+    /* Launch next MoE node's async io_uring O_DIRECT prefetch FIRST (before
+     * GPU FLUSH_ASYNC vkQueueSubmit ioctl!) so NVMe DMA starts immediately on
+     * the critical path and overlaps Layer L's GPU MUL_MAT_ID submission + run! */
     const uint32_t next_idx = ml->layer_id + 1U;
     if (g_moe_spec_prefetch_flag && next_idx < g_moe_num_layers) {
         const mf_kvtier_moe_layer_t * next_ml = &g_moe_layers[next_idx];
@@ -4020,6 +4005,29 @@ bool metaflux_kvtier_try_moe_mul_mat_id(struct ggml_tensor * node) {
             }
         }
     }
+
+    /* Bit 4 (16U) triggers FLUSH_ASYNC so the Radeon GPU immediately starts
+     * Layer L MUL_MAT_ID in hardware parallel with the in-flight io_uring DMA. */
+    req.flags = as_fmt | 16U;
+
+    const bool ok = mf_adapter_compute(MF_COMPUTE_GEMM, &req, sizeof(req), NULL, 0);
+    if (!ok) {
+        kvtier_moe_finish_and_release_spec();
+        (void)mf_moe_tier_unpin_experts(tier, ml->layer_id, uniq_ids, u_cnt);
+        return false;
+    }
+
+    /* Defer unpin until next MoE node's opening flush or graph end (halves GPU flushes!),
+     * and record routing metadata for intra-layer exact (gate->up->down) / temporal overlap. */
+    g_moe_prev_tier = tier;
+    g_moe_prev_layer_id = ml->layer_id;
+    memcpy(g_moe_prev_ids, uniq_ids, (size_t)u_cnt * sizeof(uint32_t));
+    g_moe_prev_cnt = u_cnt;
+    g_moe_buf_idx ^= 1U;
+    ml->last_ids_ptr = ids->data;
+    memcpy(ml->last_uniq_ids, uniq_ids, (size_t)u_cnt * sizeof(uint32_t));
+    ml->last_uniq_cnt = u_cnt;
+    g_moe_exec_dispatches++;
     return true;
 #endif
 }

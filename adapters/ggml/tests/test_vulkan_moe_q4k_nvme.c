@@ -111,9 +111,10 @@ static void fill_q4k_expert(uint32_t layer, uint32_t expert, uint8_t* dst) {
 }
 
 /* Exact float64 CPU Q4_K row dot-product reference matching ggml_mul_mat_id_f16 fmt=4. */
-static float cpu_q4k_row_dot(const uint8_t* row, const float* x) {
+static float cpu_q4k_row_dot_k(const uint8_t* row, const float* x,
+                               uint32_t n_blocks) {
   double acc = 0.0;
-  for (uint32_t blk = 0U; blk < Q4K_BLOCKS_PER_ROW; ++blk) {
+  for (uint32_t blk = 0U; blk < n_blocks; ++blk) {
     const uint8_t* b = row + (size_t)blk * Q4K_BLOCK_BYTES;
     uint16_t dh = (uint16_t)b[0] | ((uint16_t)b[1] << 8U);
     uint16_t dmh = (uint16_t)b[2] | ((uint16_t)b[3] << 8U);
@@ -141,6 +142,10 @@ static float cpu_q4k_row_dot(const uint8_t* row, const float* x) {
     }
   }
   return (float)acc;
+}
+
+static float cpu_q4k_row_dot(const uint8_t* row, const float* x) {
+  return cpu_q4k_row_dot_k(row, x, Q4K_BLOCKS_PER_ROW);
 }
 
 int main(void) {
@@ -254,9 +259,9 @@ int main(void) {
       mf_moe_expert_view_t views[MOE_TOPK];
       assert(mf_moe_tier_finish_prefetch(tier, &ph[l & 1U], views) == MF_KV_OK);
 
-      /* Immediately submit Layer L+1's async io_uring O_DIRECT prefetch into
-       * disjoint hot slots (8 pinned for L + 8 prefetching for L+1 = 16 slots!)
-       * so NVMe DMA overlaps in hardware parallel with Layer L's GPU Q4_K GEMV! */
+      /* Immediately submit Layer L+1's async io_uring O_DIRECT prefetch FIRST
+       * into disjoint hot slots (8 pinned + 8 prefetching = 16 slots) so NVMe
+       * DMA starts before vkQueueSubmit and overlaps Layer L's GPU Q4_K GEMV! */
       if (l + 1U < MOE_LAYERS) {
         assert(mf_moe_tier_begin_prefetch(tier, l + 1U, routed[l + 1U], MOE_TOPK,
                                           0ULL, &ph[(l + 1U) & 1U]) == MF_KV_OK);
@@ -325,11 +330,11 @@ int main(void) {
   }
   assert(isfinite(worst_err) && worst_err < 1e-3f);
 
-  /* Odd-N parity & out-of-bounds write guard (N = MOE_N - 1 = 767): verifies
-   * the 2-row/Wave32 kernel computes the lone trailing row exactly and never
-   * overwrites the sentinel at row N. */
+  /* Edge-shape parity & out-of-bounds write guard for the 4-row/Wave32 2-block
+   * Q4_K kernel: verifies all trailing row remainders N = 767, 766, 765
+   * (N % 4 == 3, 2, 1) never overwrite sentinels at [N..767], AND odd n_blk
+   * (K = 768 = 3 super-blocks) exercising the 2-block + 1-block tail path. */
   {
-    const uint32_t odd_n = MOE_N - 1U;
     const uint32_t l_last = MOE_LAYERS - 1U;
     mf_moe_prefetch_handle_t ph_odd;
     mf_moe_expert_view_t views_odd[MOE_TOPK];
@@ -341,38 +346,82 @@ int main(void) {
       ids_odd[s] = (int32_t)views_odd[s].hot_slot_id;
     }
     float* out_f = (float*)out_host;
-    for (uint32_t s = 0U; s < MOE_TOPK; ++s) {
-      out_f[(size_t)s * MOE_N + odd_n] = 12345.0f;
+    for (uint32_t trim = 1U; trim <= 3U; ++trim) {
+      const uint32_t odd_n = MOE_N - trim;
+      for (uint32_t s = 0U; s < MOE_TOPK; ++s) {
+        for (uint32_t r = odd_n; r < MOE_N; ++r) {
+          out_f[(size_t)s * MOE_N + r] = 12345.0f;
+        }
+      }
+      mf_compute_mul_mat_id_request oreq;
+      memset(&oreq, 0, sizeof(oreq));
+      oreq.dst = out_va;
+      oreq.as = mst0.base_gpu_va;
+      oreq.b = x_va;
+      oreq.ids = ids_va[0];
+      oreq.as_nb1 = Q4K_ROW_BYTES;
+      oreq.as_nb2 = mst0.expert_bytes_aligned;
+      oreq.b_nb1 = MOE_K * sizeof(float);
+      oreq.b_nb2 = MOE_K * sizeof(float);
+      oreq.ids_nb1 = MOE_TOPK * sizeof(int32_t);
+      oreq.dst_nb1 = MOE_N * sizeof(float);
+      oreq.dst_nb2 = (uint64_t)MOE_TOPK * MOE_N * sizeof(float);
+      oreq.k = MOE_K;
+      oreq.n = odd_n;
+      oreq.n_experts = MOE_HOT_SLOTS;
+      oreq.n_used = MOE_TOPK;
+      oreq.b_ne1 = 1U;
+      oreq.n_tokens = 1U;
+      oreq.flags = 4U; /* Q4_K */
+      assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_GEMM, &oreq, sizeof(oreq),
+                                  NULL, 0U) == MF_BACKEND_SUCCESS);
+      assert(mf_vk_queue_flush());
+      for (uint32_t s = 0U; s < MOE_TOPK; ++s) {
+        for (uint32_t r = odd_n; r < MOE_N; ++r) {
+          assert(out_f[(size_t)s * MOE_N + r] == 12345.0f);
+        }
+        const float* ref_row =
+            all_outs + ((size_t)l_last * MOE_TOPK + s) * MOE_N;
+        for (uint32_t r = 0U; r < odd_n; ++r) {
+          assert(fabsf(out_f[(size_t)s * MOE_N + r] - ref_row[r]) < 1e-5f);
+        }
+      }
     }
-    mf_compute_mul_mat_id_request oreq;
-    memset(&oreq, 0, sizeof(oreq));
-    oreq.dst = out_va;
-    oreq.as = mst0.base_gpu_va;
-    oreq.b = x_va;
-    oreq.ids = ids_va[0];
-    oreq.as_nb1 = Q4K_ROW_BYTES;
-    oreq.as_nb2 = mst0.expert_bytes_aligned;
-    oreq.b_nb1 = MOE_K * sizeof(float);
-    oreq.b_nb2 = MOE_K * sizeof(float);
-    oreq.ids_nb1 = MOE_TOPK * sizeof(int32_t);
-    oreq.dst_nb1 = MOE_N * sizeof(float);
-    oreq.dst_nb2 = (uint64_t)MOE_TOPK * MOE_N * sizeof(float);
-    oreq.k = MOE_K;
-    oreq.n = odd_n;
-    oreq.n_experts = MOE_HOT_SLOTS;
-    oreq.n_used = MOE_TOPK;
-    oreq.b_ne1 = 1U;
-    oreq.n_tokens = 1U;
-    oreq.flags = 4U; /* Q4_K */
-    assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_GEMM, &oreq, sizeof(oreq),
-                                NULL, 0U) == MF_BACKEND_SUCCESS);
-    assert(mf_vk_queue_flush());
-    for (uint32_t s = 0U; s < MOE_TOPK; ++s) {
-      assert(out_f[(size_t)s * MOE_N + odd_n] == 12345.0f);
-      const float* ref_row =
-          all_outs + ((size_t)l_last * MOE_TOPK + s) * MOE_N;
-      for (uint32_t r = 0U; r < odd_n; ++r) {
-        assert(fabsf(out_f[(size_t)s * MOE_N + r] - ref_row[r]) < 1e-5f);
+
+    /* Odd n_blk (K = 768 = 3 blocks, N = 765): exercises Q4_K 2-block + 1-block tail. */
+    {
+      const uint32_t odd_k = 768U;
+      const uint32_t odd_n = MOE_N - 3U;
+      mf_compute_mul_mat_id_request kreq;
+      memset(&kreq, 0, sizeof(kreq));
+      kreq.dst = out_va;
+      kreq.as = mst0.base_gpu_va;
+      kreq.b = x_va;
+      kreq.ids = ids_va[0];
+      kreq.as_nb1 = Q4K_ROW_BYTES;
+      kreq.as_nb2 = mst0.expert_bytes_aligned;
+      kreq.b_nb1 = MOE_K * sizeof(float);
+      kreq.b_nb2 = MOE_K * sizeof(float);
+      kreq.ids_nb1 = MOE_TOPK * sizeof(int32_t);
+      kreq.dst_nb1 = MOE_N * sizeof(float);
+      kreq.dst_nb2 = (uint64_t)MOE_TOPK * MOE_N * sizeof(float);
+      kreq.k = odd_k;
+      kreq.n = odd_n;
+      kreq.n_experts = MOE_HOT_SLOTS;
+      kreq.n_used = MOE_TOPK;
+      kreq.b_ne1 = 1U;
+      kreq.n_tokens = 1U;
+      kreq.flags = 4U; /* Q4_K */
+      assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_GEMM, &kreq, sizeof(kreq),
+                                  NULL, 0U) == MF_BACKEND_SUCCESS);
+      assert(mf_vk_queue_flush());
+      for (uint32_t s = 0U; s < MOE_TOPK; ++s) {
+        fill_q4k_expert(l_last, routed[l_last][s], exp_tmp);
+        for (uint32_t r = 0U; r < odd_n; ++r) {
+          float ref = cpu_q4k_row_dot_k(exp_tmp + (size_t)r * Q4K_ROW_BYTES, x,
+                                        odd_k / Q4K_BLOCK_ELEMS);
+          assert(fabsf(out_f[(size_t)s * MOE_N + r] - ref) < 1e-3f);
+        }
       }
     }
     assert(mf_moe_tier_unpin_experts(tier, l_last, routed[l_last], MOE_TOPK) ==

@@ -180,6 +180,11 @@ enum ShaderId : std::uint32_t {
   SH_FWHT64_KV,
   SH_FWHT128_KV,
   SH_MUL_MAT_ID_F16,
+  SH_MUL_MAT_ID_F32,
+  SH_MUL_MAT_ID_Q8_0,
+  SH_MUL_MAT_ID_Q4_0,
+  SH_MUL_MAT_ID_Q4_K,
+  SH_MUL_MAT_ID_Q6_K,
   SH_SAMPLE_FIXED_F32,
   SH_REJECTION_SAMPLE_F32,
   SH_PACK_Q4K_W4,
@@ -473,7 +478,18 @@ constexpr std::array<ShaderSpec, SH_COUNT> kShaderSpecs = {{
                      {{{0U, 64U}, {1U, 1U}, {}, {}}}),
     make_spec_shader("ggml_fwht128_kv", "ggml_fwht_kv", 64U, 2U,
                      {{{0U, 128U}, {1U, 1U}, {}, {}}}),
-    make_shader_spec("ggml_mul_mat_id_f16", 116U),
+    make_spec_shader("ggml_mul_mat_id_f16", "ggml_mul_mat_id_f16", 116U, 1U,
+                     {{{0U, 0U}, {}, {}, {}}}),
+    make_spec_shader("ggml_mul_mat_id_f32", "ggml_mul_mat_id_f16", 116U, 1U,
+                     {{{0U, 1U}, {}, {}, {}}}),
+    make_spec_shader("ggml_mul_mat_id_q8_0", "ggml_mul_mat_id_f16", 116U, 1U,
+                     {{{0U, 2U}, {}, {}, {}}}),
+    make_spec_shader("ggml_mul_mat_id_q4_0", "ggml_mul_mat_id_f16", 116U, 1U,
+                     {{{0U, 3U}, {}, {}, {}}}),
+    make_spec_shader("ggml_mul_mat_id_q4_k", "ggml_mul_mat_id_f16", 116U, 1U,
+                     {{{0U, 4U}, {}, {}, {}}}),
+    make_spec_shader("ggml_mul_mat_id_q6_k", "ggml_mul_mat_id_f16", 116U, 1U,
+                     {{{0U, 5U}, {}, {}, {}}}),
     make_shader_spec("ggml_sample_fixed_f32", 64U),
     make_shader_spec("ggml_rejection_sample_f32", 72U),
     make_spec_shader("ggml_pack_q4k_w4", "ggml_pack_weights", 48U, 1U,
@@ -6745,10 +6761,16 @@ bool dispatch_mul_mat_id(const mf_compute_mul_mat_id_request* r) noexcept {
   if (fmt > 5U) return false;
   if ((fmt == 2U || fmt == 3U) && (r->k % 32U) != 0U) return false;
   if ((fmt == 4U || fmt == 5U) && (r->k % 256U) != 0U) return false;
+  static constexpr ShaderId kFmtShaders[6] = {
+      SH_MUL_MAT_ID_F16,  SH_MUL_MAT_ID_F32,  SH_MUL_MAT_ID_Q8_0,
+      SH_MUL_MAT_ID_Q4_0, SH_MUL_MAT_ID_Q4_K, SH_MUL_MAT_ID_Q6_K,
+  };
+  const bool async_kick = (r->flags & 16U) != 0U;
   PcMulMatIdF16 pc{r->dst,     r->as,      r->b,       r->ids,     r->as_nb1, r->as_nb2,
                    r->b_nb1,   r->b_nb2,   r->ids_nb1, r->dst_nb1, r->dst_nb2, r->k,
                    r->n,       r->n_experts, r->n_used, r->b_ne1,  r->n_tokens, r->flags};
-  return submit_shader(SH_MUL_MAT_ID_F16, &pc, 116U, div_ceil(r->n, 8U), r->n_used, r->n_tokens);
+  return submit_shader(kFmtShaders[fmt], &pc, 116U, div_ceil(r->n, 16U), r->n_used, r->n_tokens,
+                       false, true, async_kick);
 }
 
 bool dispatch_argmax(const mf_compute_argmax_request* r) noexcept {

@@ -1,6 +1,7 @@
 #version 460
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
@@ -10,15 +11,18 @@
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_8bit_storage : require
 
-// Vectorized 2-Row/Wave32 GGML_OP_MUL_MAT_ID Subgroup-Cooperative Kernel:
-//   as[K, N, n_experts] with format in (pc.flags & 7u):
+// SpecConst-Specialized Vectorized 4-Row/Wave32 GGML_OP_MUL_MAT_ID Kernel:
+//   SPEC_FMT (constant_id = 0):
 //     0 = F16, 1 = F32, 2 = Q8_0 (K%32==0), 3 = Q4_0 (K%32==0),
 //     4 = Q4_K (K%256==0), 5 = Q6_K (K%256==0)
+//   as[K, N, n_experts]
 //   b[K, b_ne1, n_tokens] (F32, broadcast across expert slots via slot % b_ne1)
 //   ids[n_used, n_tokens] (I32, expert ID per (tok, slot))
 //   dst[N, n_used, n_tokens] (F32)
-// Grid: (div_ceil(N, 8), n_used, n_tokens), local_size_x = 128 (4 Wave32 subgroups, 2 rows/subgroup).
+// Grid: (div_ceil(N, 16), n_used, n_tokens), local_size_x = 128 (4 Wave32 subgroups, 4 rows/subgroup).
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint SPEC_FMT = 0u;
 
 layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer F16ReadBuf {
   float16_t data[];
@@ -31,6 +35,9 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32
 };
 layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer F16Vec4A2Buf {
   f16vec4 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Uvec2A4Buf {
+  uvec2 data[];
 };
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Uvec4A4Buf {
   uvec4 data[];
@@ -75,12 +82,11 @@ layout(push_constant, std430) uniform Push {
   uint n_used;
   uint b_ne1;
   uint n_tokens;
-  uint flags; // bits 0..2: 0=F16, 1=F32, 2=Q8_0, 3=Q4_0, 4=Q4_K, 5=Q6_K
+  uint flags;
 } pc;
 
-float accum_q4k_row(uint64_t ba, uint lane, uint sh, bool hi_half,
+float accum_q4k_u32(uvec4 hdr, uint q4, uint sh, bool hi_half,
                     vec4 b_lo, vec4 b_hi, float sum_b_lo, float sum_b_hi, float acc) {
-  const uvec4 hdr = Uvec4A4Buf(ba).data[0];
   const vec2 dm_sup = unpackHalf2x16(hdr.x);
   const uint py = hdr.y >> sh;
   const uint pz = hdr.z >> sh;
@@ -97,53 +103,110 @@ float accum_q4k_row(uint64_t ba, uint lane, uint sh, bool hi_half,
     sc_hi = ((pw >> 8u) & 15u) | (((py >> 14u) & 3u) << 4u);
     mn_hi = ((pw >> 12u) & 15u) | (((pz >> 14u) & 3u) << 4u);
   }
-  const uint q4 = U32ReadBuf(ba + 16ul).data[lane];
-  const vec4 qlo = vec4(float(q4 & 15u), float((q4 >> 8u) & 15u),
-                        float((q4 >> 16u) & 15u), float((q4 >> 24u) & 15u));
-  const vec4 qhi = vec4(float((q4 >> 4u) & 15u), float((q4 >> 12u) & 15u),
-                        float((q4 >> 20u) & 15u), float((q4 >> 28u) & 15u));
-  acc = fma(dm_sup.x * float(sc_lo), dot(qlo, b_lo), fma(-(dm_sup.y * float(mn_lo)), sum_b_lo, acc));
-  acc = fma(dm_sup.x * float(sc_hi), dot(qhi, b_hi), fma(-(dm_sup.y * float(mn_hi)), sum_b_hi, acc));
+  const f16vec2 c1024 = f16vec2(-1024.0hf);
+  const f16vec2 l02 = uint16BitsToFloat16(unpack16((q4 & 0x000F000Fu) | 0x64006400u)) + c1024;
+  const f16vec2 l13 = uint16BitsToFloat16(unpack16(((q4 >> 8u) & 0x000F000Fu) | 0x64006400u)) + c1024;
+  const f16vec2 h02 = uint16BitsToFloat16(unpack16(((q4 >> 4u) & 0x000F000Fu) | 0x64006400u)) + c1024;
+  const f16vec2 h13 = uint16BitsToFloat16(unpack16(((q4 >> 12u) & 0x000F000Fu) | 0x64006400u)) + c1024;
+  const float d_lo = fma(float(l02.x), b_lo.x,
+                     fma(float(l13.x), b_lo.y,
+                     fma(float(l02.y), b_lo.z, float(l13.y) * b_lo.w)));
+  const float d_hi = fma(float(h02.x), b_hi.x,
+                     fma(float(h13.x), b_hi.y,
+                     fma(float(h02.y), b_hi.z, float(h13.y) * b_hi.w)));
+  acc = fma(dm_sup.x * float(sc_lo), d_lo, fma(-(dm_sup.y * float(mn_lo)), sum_b_lo, acc));
+  acc = fma(dm_sup.x * float(sc_hi), d_hi, fma(-(dm_sup.y * float(mn_hi)), sum_b_hi, acc));
   return acc;
 }
 
-float accum_q6k_row(uint64_t ba, uint h, uint t, uint sc_base,
-                    vec2 b0, vec2 b1, vec2 b2v, vec2 b3, float acc) {
-  const float d = unpackHalf2x16(uint(U16ReadBuf(ba + 208ul).data[0])).x;
-  const uint ql0 = uint(U16ReadBuf(ba + uint64_t(h) * 64ul).data[t]);
-  const uint ql1 = uint(U16ReadBuf(ba + uint64_t(h) * 64ul + 32ul).data[t]);
-  const uint qh  = uint(U16ReadBuf(ba + 128ul + uint64_t(h) * 32ul).data[t]);
-  I8ReadBuf sc_buf = I8ReadBuf(ba + 192ul);
-  const float sc0 = d * float(sc_buf.data[sc_base + 0u]);
-  const float sc1 = d * float(sc_buf.data[sc_base + 2u]);
-  const float sc2 = d * float(sc_buf.data[sc_base + 4u]);
-  const float sc3 = d * float(sc_buf.data[sc_base + 6u]);
-  const vec2 q0 = vec2(float(int((ql0 & 15u) | ((qh & 3u) << 4u)) - 32),
-                       float(int(((ql0 >> 8u) & 15u) | (((qh >> 8u) & 3u) << 4u)) - 32));
-  const vec2 q1 = vec2(float(int((ql1 & 15u) | (((qh >> 2u) & 3u) << 4u)) - 32),
-                       float(int(((ql1 >> 8u) & 15u) | (((qh >> 10u) & 3u) << 4u)) - 32));
-  const vec2 q2 = vec2(float(int(((ql0 >> 4u) & 15u) | (((qh >> 4u) & 3u) << 4u)) - 32),
-                       float(int((ql0 >> 12u) | (((qh >> 12u) & 3u) << 4u)) - 32));
-  const vec2 q3 = vec2(float(int(((ql1 >> 4u) & 15u) | (((qh >> 6u) & 3u) << 4u)) - 32),
-                       float(int((ql1 >> 12u) | (((qh >> 14u) & 3u) << 4u)) - 32));
-  acc = fma(sc0, dot(q0, b0), acc);
-  acc = fma(sc1, dot(q1, b1), acc);
-  acc = fma(sc2, dot(q2, b2v), acc);
-  acc = fma(sc3, dot(q3, b3), acc);
+float accum_q4k_uvec2(uvec4 hdr, uvec2 q8, uint sh, bool hi_half,
+                      vec4 blo0, vec4 blo1, vec4 bhi0, vec4 bhi1,
+                      float sum_b_lo, float sum_b_hi, float acc) {
+  const vec2 dm_sup = unpackHalf2x16(hdr.x);
+  const uint py = hdr.y >> sh;
+  const uint pz = hdr.z >> sh;
+  const uint pw = hdr.w >> sh;
+  uint sc_lo, mn_lo, sc_hi, mn_hi;
+  if (!hi_half) {
+    sc_lo = py & 63u;
+    mn_lo = pz & 63u;
+    sc_hi = (py >> 8u) & 63u;
+    mn_hi = (pz >> 8u) & 63u;
+  } else {
+    sc_lo = (pw & 15u) | (((py >> 6u) & 3u) << 4u);
+    mn_lo = ((pw >> 4u) & 15u) | (((pz >> 6u) & 3u) << 4u);
+    sc_hi = ((pw >> 8u) & 15u) | (((py >> 14u) & 3u) << 4u);
+    mn_hi = ((pw >> 12u) & 15u) | (((pz >> 14u) & 3u) << 4u);
+  }
+  const f16vec2 c1024 = f16vec2(-1024.0hf);
+  const uint qa = q8.x;
+  const uint qb = q8.y;
+  const f16vec2 la02 = uint16BitsToFloat16(unpack16((qa & 0x000F000Fu) | 0x64006400u)) + c1024;
+  const f16vec2 la13 = uint16BitsToFloat16(unpack16(((qa >> 8u) & 0x000F000Fu) | 0x64006400u)) + c1024;
+  const f16vec2 lb02 = uint16BitsToFloat16(unpack16((qb & 0x000F000Fu) | 0x64006400u)) + c1024;
+  const f16vec2 lb13 = uint16BitsToFloat16(unpack16(((qb >> 8u) & 0x000F000Fu) | 0x64006400u)) + c1024;
+  const f16vec2 ha02 = uint16BitsToFloat16(unpack16(((qa >> 4u) & 0x000F000Fu) | 0x64006400u)) + c1024;
+  const f16vec2 ha13 = uint16BitsToFloat16(unpack16(((qa >> 12u) & 0x000F000Fu) | 0x64006400u)) + c1024;
+  const f16vec2 hb02 = uint16BitsToFloat16(unpack16(((qb >> 4u) & 0x000F000Fu) | 0x64006400u)) + c1024;
+  const f16vec2 hb13 = uint16BitsToFloat16(unpack16(((qb >> 12u) & 0x000F000Fu) | 0x64006400u)) + c1024;
+  const float d_lo = fma(float(la02.x), blo0.x, fma(float(la13.x), blo0.y,
+                     fma(float(la02.y), blo0.z, fma(float(la13.y), blo0.w,
+                     fma(float(lb02.x), blo1.x, fma(float(lb13.x), blo1.y,
+                     fma(float(lb02.y), blo1.z, float(lb13.y) * blo1.w)))))));
+  const float d_hi = fma(float(ha02.x), bhi0.x, fma(float(ha13.x), bhi0.y,
+                     fma(float(ha02.y), bhi0.z, fma(float(ha13.y), bhi0.w,
+                     fma(float(hb02.x), bhi1.x, fma(float(hb13.x), bhi1.y,
+                     fma(float(hb02.y), bhi1.z, float(hb13.y) * bhi1.w)))))));
+  acc = fma(dm_sup.x * float(sc_lo), d_lo, fma(-(dm_sup.y * float(mn_lo)), sum_b_lo, acc));
+  acc = fma(dm_sup.x * float(sc_hi), d_hi, fma(-(dm_sup.y * float(mn_hi)), sum_b_hi, acc));
   return acc;
+}
+
+float accum_q6k_loaded(float d, uint ql0, uint ql1, uint qh,
+                       uint s01, uint s23, uint s45, uint s67, int sc_sh,
+                       vec2 b0, vec2 b1, vec2 b2v, vec2 b3, float acc) {
+  const float sc0 = d * float(bitfieldExtract(int(s01), sc_sh, 8));
+  const float sc1 = d * float(bitfieldExtract(int(s23), sc_sh, 8));
+  const float sc2 = d * float(bitfieldExtract(int(s45), sc_sh, 8));
+  const float sc3 = d * float(bitfieldExtract(int(s67), sc_sh, 8));
+  const f16vec2 c1056 = f16vec2(-1056.0hf);
+  const uint q0p = ((ql0 & 0x0F0Fu) | ((qh & 0x0303u) << 4u));
+  const uint q1p = ((ql1 & 0x0F0Fu) | (((qh >> 2u) & 0x0303u) << 4u));
+  const uint q2p = (((ql0 >> 4u) & 0x0F0Fu) | (((qh >> 4u) & 0x0303u) << 4u));
+  const uint q3p = (((ql1 >> 4u) & 0x0F0Fu) | (((qh >> 6u) & 0x0303u) << 4u));
+  const f16vec2 f0 = uint16BitsToFloat16(unpack16(((q0p & 0xFFu) | ((q0p & 0xFF00u) << 8u)) | 0x64006400u)) + c1056;
+  const f16vec2 f1 = uint16BitsToFloat16(unpack16(((q1p & 0xFFu) | ((q1p & 0xFF00u) << 8u)) | 0x64006400u)) + c1056;
+  const f16vec2 f2 = uint16BitsToFloat16(unpack16(((q2p & 0xFFu) | ((q2p & 0xFF00u) << 8u)) | 0x64006400u)) + c1056;
+  const f16vec2 f3 = uint16BitsToFloat16(unpack16(((q3p & 0xFFu) | ((q3p & 0xFF00u) << 8u)) | 0x64006400u)) + c1056;
+  acc = fma(sc0, fma(float(f0.x), b0.x, float(f0.y) * b0.y), acc);
+  acc = fma(sc1, fma(float(f1.x), b1.x, float(f1.y) * b1.y), acc);
+  acc = fma(sc2, fma(float(f2.x), b2v.x, float(f2.y) * b2v.y), acc);
+  acc = fma(sc3, fma(float(f3.x), b3.x, float(f3.y) * b3.y), acc);
+  return acc;
+}
+
+float accum_q40_u16(float d, uint q16, vec2 blo, vec2 bhi, float acc) {
+  const f16vec2 c1032 = f16vec2(-1032.0hf);
+  const f16vec2 flo = uint16BitsToFloat16(unpack16(((q16 & 0x000Fu) | ((q16 & 0x0F00u) << 8u)) | 0x64006400u)) + c1032;
+  const f16vec2 fhi = uint16BitsToFloat16(unpack16((((q16 >> 4u) & 0x000Fu) | (((q16 >> 4u) & 0x0F00u) << 8u)) | 0x64006400u)) + c1032;
+  return fma(d, fma(float(flo.x), blo.x, fma(float(flo.y), blo.y, fma(float(fhi.x), bhi.x, float(fhi.y) * bhi.y))), acc);
 }
 
 void main() {
   const uint sg_id = gl_SubgroupID;
   const uint lane = gl_SubgroupInvocationID;
-  const uint row0 = gl_WorkGroupID.x * 8u + sg_id * 2u;
+  const uint row0 = gl_WorkGroupID.x * 16u + sg_id * 4u;
   const uint row1 = row0 + 1u;
+  const uint row2 = row0 + 2u;
+  const uint row3 = row0 + 3u;
   const uint slot = gl_WorkGroupID.y;
   const uint tok = gl_WorkGroupID.z;
   if (row0 >= pc.N || slot >= pc.n_used || tok >= pc.n_tokens) {
     return;
   }
   const bool has_r1 = (row1 < pc.N);
+  const bool has_r2 = (row2 < pc.N);
+  const bool has_r3 = (row3 < pc.N);
 
   const uint64_t ids_row_addr = pc.ids_addr + uint64_t(tok) * pc.ids_nb1;
   const int expert_id = I32ReadBuf(ids_row_addr).data[slot];
@@ -151,8 +214,11 @@ void main() {
     if (lane == 0u) {
       const uint64_t out_addr =
           pc.dst_addr + uint64_t(tok) * pc.dst_nb2 + uint64_t(slot) * pc.dst_nb1;
-      F32WriteBuf(out_addr).data[row0] = 0.0;
-      if (has_r1) F32WriteBuf(out_addr).data[row1] = 0.0;
+      F32WriteBuf out_b = F32WriteBuf(out_addr);
+      out_b.data[row0] = 0.0;
+      if (has_r1) out_b.data[row1] = 0.0;
+      if (has_r2) out_b.data[row2] = 0.0;
+      if (has_r3) out_b.data[row3] = 0.0;
     }
     return;
   }
@@ -163,130 +229,282 @@ void main() {
   const uint64_t a_row0 =
       pc.as_addr + uint64_t(uint(expert_id)) * pc.as_nb2 + uint64_t(row0) * pc.as_nb1;
   const uint64_t a_row1 = has_r1 ? (a_row0 + pc.as_nb1) : a_row0;
+  const uint64_t a_row2 = has_r2 ? (a_row0 + pc.as_nb1 * 2ul) : a_row0;
+  const uint64_t a_row3 = has_r3 ? (a_row0 + pc.as_nb1 * 3ul) : a_row0;
 
   F32ReadBuf Bv = F32ReadBuf(b_vec_addr);
   Vec2A4Buf Bv2 = Vec2A4Buf(b_vec_addr);
   Vec4A4Buf Bv4 = Vec4A4Buf(b_vec_addr);
-  const uint fmt = pc.flags & 7u;
 
   float acc0 = 0.0;
   float acc1 = 0.0;
-  if (fmt == 0u) {
+  float acc2 = 0.0;
+  float acc3 = 0.0;
+
+  if (SPEC_FMT == 0u) {
+    // F16: 128-bit global_load_b128 (8 FP16/lane = 512 B/Wave32) across 4 rows!
+    const uint k8_end = pc.K >> 3u;
     const uint k4_end = pc.K >> 2u;
-    F16Vec4A2Buf A0 = F16Vec4A2Buf(a_row0);
-    F16Vec4A2Buf A1 = F16Vec4A2Buf(a_row1);
-    for (uint k4 = lane; k4 < k4_end; k4 += 32u) {
-      const vec4 bv = Bv4.data[k4];
-      acc0 += dot(vec4(A0.data[k4]), bv);
-      acc1 += dot(vec4(A1.data[k4]), bv);
+    if (((a_row0 | pc.as_nb1) & 3ul) == 0ul) {
+      Uvec4A4Buf A0 = Uvec4A4Buf(a_row0);
+      Uvec4A4Buf A1 = Uvec4A4Buf(a_row1);
+      Uvec4A4Buf A2 = Uvec4A4Buf(a_row2);
+      Uvec4A4Buf A3 = Uvec4A4Buf(a_row3);
+      for (uint k8 = lane; k8 < k8_end; k8 += 32u) {
+        const vec4 bv0 = Bv4.data[k8 * 2u + 0u];
+        const vec4 bv1 = Bv4.data[k8 * 2u + 1u];
+        const uvec4 w0 = A0.data[k8];
+        const uvec4 w1 = A1.data[k8];
+        const uvec4 w2 = A2.data[k8];
+        const uvec4 w3 = A3.data[k8];
+        acc0 += (dot(unpackHalf2x16(w0.x), bv0.xy) + dot(unpackHalf2x16(w0.y), bv0.zw)) +
+                (dot(unpackHalf2x16(w0.z), bv1.xy) + dot(unpackHalf2x16(w0.w), bv1.zw));
+        acc1 += (dot(unpackHalf2x16(w1.x), bv0.xy) + dot(unpackHalf2x16(w1.y), bv0.zw)) +
+                (dot(unpackHalf2x16(w1.z), bv1.xy) + dot(unpackHalf2x16(w1.w), bv1.zw));
+        acc2 += (dot(unpackHalf2x16(w2.x), bv0.xy) + dot(unpackHalf2x16(w2.y), bv0.zw)) +
+                (dot(unpackHalf2x16(w2.z), bv1.xy) + dot(unpackHalf2x16(w2.w), bv1.zw));
+        acc3 += (dot(unpackHalf2x16(w3.x), bv0.xy) + dot(unpackHalf2x16(w3.y), bv0.zw)) +
+                (dot(unpackHalf2x16(w3.z), bv1.xy) + dot(unpackHalf2x16(w3.w), bv1.zw));
+      }
+      const uint k_tail = (k8_end << 3u) + lane;
+      if (k_tail < pc.K) {
+        const float bv = Bv.data[k_tail];
+        acc0 = fma(float(F16ReadBuf(a_row0).data[k_tail]), bv, acc0);
+        acc1 = fma(float(F16ReadBuf(a_row1).data[k_tail]), bv, acc1);
+        acc2 = fma(float(F16ReadBuf(a_row2).data[k_tail]), bv, acc2);
+        acc3 = fma(float(F16ReadBuf(a_row3).data[k_tail]), bv, acc3);
+      }
+    } else {
+      F16Vec4A2Buf A0 = F16Vec4A2Buf(a_row0);
+      F16Vec4A2Buf A1 = F16Vec4A2Buf(a_row1);
+      F16Vec4A2Buf A2 = F16Vec4A2Buf(a_row2);
+      F16Vec4A2Buf A3 = F16Vec4A2Buf(a_row3);
+      for (uint k4 = lane; k4 < k4_end; k4 += 32u) {
+        const vec4 bv = Bv4.data[k4];
+        const vec4 v0 = vec4(A0.data[k4]);
+        const vec4 v1 = vec4(A1.data[k4]);
+        const vec4 v2 = vec4(A2.data[k4]);
+        const vec4 v3 = vec4(A3.data[k4]);
+        acc0 += dot(v0, bv);
+        acc1 += dot(v1, bv);
+        acc2 += dot(v2, bv);
+        acc3 += dot(v3, bv);
+      }
+      const uint k_tail = (k4_end << 2u) + lane;
+      if (k_tail < pc.K) {
+        const float bv = Bv.data[k_tail];
+        acc0 = fma(float(F16ReadBuf(a_row0).data[k_tail]), bv, acc0);
+        acc1 = fma(float(F16ReadBuf(a_row1).data[k_tail]), bv, acc1);
+        acc2 = fma(float(F16ReadBuf(a_row2).data[k_tail]), bv, acc2);
+        acc3 = fma(float(F16ReadBuf(a_row3).data[k_tail]), bv, acc3);
+      }
     }
-    const uint k_tail = (k4_end << 2u) + lane;
-    if (k_tail < pc.K) {
-      const float bv = Bv.data[k_tail];
-      acc0 = fma(float(F16ReadBuf(a_row0).data[k_tail]), bv, acc0);
-      acc1 = fma(float(F16ReadBuf(a_row1).data[k_tail]), bv, acc1);
-    }
-  } else if (fmt == 1u) {
+  } else if (SPEC_FMT == 1u) {
     const uint k4_end = pc.K >> 2u;
     Vec4A4Buf A0 = Vec4A4Buf(a_row0);
     Vec4A4Buf A1 = Vec4A4Buf(a_row1);
+    Vec4A4Buf A2 = Vec4A4Buf(a_row2);
+    Vec4A4Buf A3 = Vec4A4Buf(a_row3);
     for (uint k4 = lane; k4 < k4_end; k4 += 32u) {
       const vec4 bv = Bv4.data[k4];
-      acc0 += dot(A0.data[k4], bv);
-      acc1 += dot(A1.data[k4], bv);
+      const vec4 v0 = A0.data[k4];
+      const vec4 v1 = A1.data[k4];
+      const vec4 v2 = A2.data[k4];
+      const vec4 v3 = A3.data[k4];
+      acc0 += dot(v0, bv);
+      acc1 += dot(v1, bv);
+      acc2 += dot(v2, bv);
+      acc3 += dot(v3, bv);
     }
     const uint k_tail = (k4_end << 2u) + lane;
     if (k_tail < pc.K) {
       const float bv = Bv.data[k_tail];
       acc0 = fma(F32ReadBuf(a_row0).data[k_tail], bv, acc0);
       acc1 = fma(F32ReadBuf(a_row1).data[k_tail], bv, acc1);
+      acc2 = fma(F32ReadBuf(a_row2).data[k_tail], bv, acc2);
+      acc3 = fma(F32ReadBuf(a_row3).data[k_tail], bv, acc3);
     }
-  } else if (fmt == 2u) {
-    // Q8_0: 4 blocks in parallel across Wave32, 2 rows reusing each vec4 Bv load!
+  } else if (SPEC_FMT == 2u) {
+    // Q8_0: 4 blocks in parallel across Wave32, 4 rows hoisting loads in one s_clause!
     const uint n_blk = pc.K >> 5u;
     const uint b_off = lane >> 3u;
     const uint w = lane & 7u;
+    const uint w2 = w << 1u;
     uint blk = 0u;
     for (; blk + 3u < n_blk; blk += 4u) {
       const uint b_idx = blk + b_off;
       const vec4 bv = Bv4.data[(b_idx << 3u) + w];
-      const uint64_t ba0 = a_row0 + uint64_t(b_idx) * 34ul;
-      const uint64_t ba1 = a_row1 + uint64_t(b_idx) * 34ul;
+      const uint64_t boff = uint64_t(b_idx) * 34ul;
+      const uint64_t ba0 = a_row0 + boff;
+      const uint64_t ba1 = a_row1 + boff;
+      const uint64_t ba2 = a_row2 + boff;
+      const uint64_t ba3 = a_row3 + boff;
       const float d0 = unpackHalf2x16(uint(U16ReadBuf(ba0).data[0])).x;
       const float d1 = unpackHalf2x16(uint(U16ReadBuf(ba1).data[0])).x;
-      U16ReadBuf Q0 = U16ReadBuf(ba0 + 2ul);
-      U16ReadBuf Q1 = U16ReadBuf(ba1 + 2ul);
-      const int q0a = int(Q0.data[w * 2u + 0u]);
-      const int q0b = int(Q0.data[w * 2u + 1u]);
-      const int q1a = int(Q1.data[w * 2u + 0u]);
-      const int q1b = int(Q1.data[w * 2u + 1u]);
-      const vec4 qv0 = vec4(float(bitfieldExtract(q0a, 0, 8)), float(bitfieldExtract(q0a, 8, 8)),
-                            float(bitfieldExtract(q0b, 0, 8)), float(bitfieldExtract(q0b, 8, 8)));
-      const vec4 qv1 = vec4(float(bitfieldExtract(q1a, 0, 8)), float(bitfieldExtract(q1a, 8, 8)),
-                            float(bitfieldExtract(q1b, 0, 8)), float(bitfieldExtract(q1b, 8, 8)));
-      acc0 = fma(d0, dot(qv0, bv), acc0);
-      acc1 = fma(d1, dot(qv1, bv), acc1);
+      const float d2 = unpackHalf2x16(uint(U16ReadBuf(ba2).data[0])).x;
+      const float d3 = unpackHalf2x16(uint(U16ReadBuf(ba3).data[0])).x;
+      const int q0a = int(U16ReadBuf(ba0 + 2ul).data[w2]);
+      const int q0b = int(U16ReadBuf(ba0 + 2ul).data[w2 + 1u]);
+      const int q1a = int(U16ReadBuf(ba1 + 2ul).data[w2]);
+      const int q1b = int(U16ReadBuf(ba1 + 2ul).data[w2 + 1u]);
+      const int q2a = int(U16ReadBuf(ba2 + 2ul).data[w2]);
+      const int q2b = int(U16ReadBuf(ba2 + 2ul).data[w2 + 1u]);
+      const int q3a = int(U16ReadBuf(ba3 + 2ul).data[w2]);
+      const int q3b = int(U16ReadBuf(ba3 + 2ul).data[w2 + 1u]);
+      acc0 = fma(d0, dot(vec4(float(bitfieldExtract(q0a, 0, 8)), float(bitfieldExtract(q0a, 8, 8)),
+                              float(bitfieldExtract(q0b, 0, 8)), float(bitfieldExtract(q0b, 8, 8))), bv), acc0);
+      acc1 = fma(d1, dot(vec4(float(bitfieldExtract(q1a, 0, 8)), float(bitfieldExtract(q1a, 8, 8)),
+                              float(bitfieldExtract(q1b, 0, 8)), float(bitfieldExtract(q1b, 8, 8))), bv), acc1);
+      acc2 = fma(d2, dot(vec4(float(bitfieldExtract(q2a, 0, 8)), float(bitfieldExtract(q2a, 8, 8)),
+                              float(bitfieldExtract(q2b, 0, 8)), float(bitfieldExtract(q2b, 8, 8))), bv), acc2);
+      acc3 = fma(d3, dot(vec4(float(bitfieldExtract(q3a, 0, 8)), float(bitfieldExtract(q3a, 8, 8)),
+                              float(bitfieldExtract(q3b, 0, 8)), float(bitfieldExtract(q3b, 8, 8))), bv), acc3);
     }
     for (; blk < n_blk; ++blk) {
       const float bv = Bv.data[(blk << 5u) + lane];
-      const uint64_t ba0 = a_row0 + uint64_t(blk) * 34ul;
-      const uint64_t ba1 = a_row1 + uint64_t(blk) * 34ul;
+      const uint64_t boff = uint64_t(blk) * 34ul;
+      const uint64_t ba0 = a_row0 + boff;
+      const uint64_t ba1 = a_row1 + boff;
+      const uint64_t ba2 = a_row2 + boff;
+      const uint64_t ba3 = a_row3 + boff;
       acc0 = fma(unpackHalf2x16(uint(U16ReadBuf(ba0).data[0])).x * float(I8ReadBuf(ba0 + 2ul).data[lane]), bv, acc0);
       acc1 = fma(unpackHalf2x16(uint(U16ReadBuf(ba1).data[0])).x * float(I8ReadBuf(ba1 + 2ul).data[lane]), bv, acc1);
+      acc2 = fma(unpackHalf2x16(uint(U16ReadBuf(ba2).data[0])).x * float(I8ReadBuf(ba2 + 2ul).data[lane]), bv, acc2);
+      acc3 = fma(unpackHalf2x16(uint(U16ReadBuf(ba3).data[0])).x * float(I8ReadBuf(ba3 + 2ul).data[lane]), bv, acc3);
     }
-  } else if (fmt == 3u) {
-    // Q4_0: 2 blocks in parallel across Wave32, 2 rows reusing each Bv load!
+  } else if (SPEC_FMT == 3u) {
+    // Q4_0: 8 blocks in parallel per Wave32 (4 lanes/block x 4B = 8 weights/lane) across 4 rows!
     const uint n_blk = pc.K >> 5u;
-    const uint b_off = lane >> 4u;
-    const uint t = lane & 15u;
+    const uint b_off8 = lane >> 2u;
+    const uint t4 = lane & 3u;
+    const uint t4x2 = t4 << 1u;
     uint blk = 0u;
-    for (; blk + 1u < n_blk; blk += 2u) {
-      const uint b_idx = blk + b_off;
-      const uint base_k = (b_idx << 5u) + t;
-      const float blo = Bv.data[base_k];
-      const float bhi = Bv.data[base_k + 16u];
-      const uint64_t ba0 = a_row0 + uint64_t(b_idx) * 18ul;
-      const uint64_t ba1 = a_row1 + uint64_t(b_idx) * 18ul;
+    for (; blk + 7u < n_blk; blk += 8u) {
+      const uint b_idx = blk + b_off8;
+      const uint b4_base = (b_idx << 3u) + t4;
+      const vec4 blo = Bv4.data[b4_base];
+      const vec4 bhi = Bv4.data[b4_base + 4u];
+      const uint64_t boff = uint64_t(b_idx) * 18ul;
+      const uint64_t ba0 = a_row0 + boff;
+      const uint64_t ba1 = a_row1 + boff;
+      const uint64_t ba2 = a_row2 + boff;
+      const uint64_t ba3 = a_row3 + boff;
       const float d0 = unpackHalf2x16(uint(U16ReadBuf(ba0).data[0])).x;
       const float d1 = unpackHalf2x16(uint(U16ReadBuf(ba1).data[0])).x;
-      const uint q0 = uint(U8ReadBuf(ba0 + 2ul).data[t]);
-      const uint q1 = uint(U8ReadBuf(ba1 + 2ul).data[t]);
-      acc0 = fma(d0, fma(float(int(q0 & 15u) - 8), blo, float(int(q0 >> 4u) - 8) * bhi), acc0);
-      acc1 = fma(d1, fma(float(int(q1 & 15u) - 8), blo, float(int(q1 >> 4u) - 8) * bhi), acc1);
+      const float d2 = unpackHalf2x16(uint(U16ReadBuf(ba2).data[0])).x;
+      const float d3 = unpackHalf2x16(uint(U16ReadBuf(ba3).data[0])).x;
+      const uint q0a = uint(U16ReadBuf(ba0 + 2ul).data[t4x2]);
+      const uint q0b = uint(U16ReadBuf(ba0 + 2ul).data[t4x2 + 1u]);
+      const uint q1a = uint(U16ReadBuf(ba1 + 2ul).data[t4x2]);
+      const uint q1b = uint(U16ReadBuf(ba1 + 2ul).data[t4x2 + 1u]);
+      const uint q2a = uint(U16ReadBuf(ba2 + 2ul).data[t4x2]);
+      const uint q2b = uint(U16ReadBuf(ba2 + 2ul).data[t4x2 + 1u]);
+      const uint q3a = uint(U16ReadBuf(ba3 + 2ul).data[t4x2]);
+      const uint q3b = uint(U16ReadBuf(ba3 + 2ul).data[t4x2 + 1u]);
+      acc0 = accum_q40_u16(d0, q0b, blo.zw, bhi.zw, accum_q40_u16(d0, q0a, blo.xy, bhi.xy, acc0));
+      acc1 = accum_q40_u16(d1, q1b, blo.zw, bhi.zw, accum_q40_u16(d1, q1a, blo.xy, bhi.xy, acc1));
+      acc2 = accum_q40_u16(d2, q2b, blo.zw, bhi.zw, accum_q40_u16(d2, q2a, blo.xy, bhi.xy, acc2));
+      acc3 = accum_q40_u16(d3, q3b, blo.zw, bhi.zw, accum_q40_u16(d3, q3a, blo.xy, bhi.xy, acc3));
     }
-    if (blk < n_blk) {
+    for (; blk < n_blk; ++blk) {
       const float bv = Bv.data[(blk << 5u) + lane];
-      const uint64_t ba0 = a_row0 + uint64_t(blk) * 18ul;
-      const uint64_t ba1 = a_row1 + uint64_t(blk) * 18ul;
-      const uint q0 = uint(U8ReadBuf(ba0 + 2ul).data[lane & 15u]);
-      const uint q1 = uint(U8ReadBuf(ba1 + 2ul).data[lane & 15u]);
+      const uint64_t boff = uint64_t(blk) * 18ul;
+      const uint64_t ba0 = a_row0 + boff;
+      const uint64_t ba1 = a_row1 + boff;
+      const uint64_t ba2 = a_row2 + boff;
+      const uint64_t ba3 = a_row3 + boff;
+      const uint l15 = lane & 15u;
+      const uint q0 = uint(U8ReadBuf(ba0 + 2ul).data[l15]);
+      const uint q1 = uint(U8ReadBuf(ba1 + 2ul).data[l15]);
+      const uint q2 = uint(U8ReadBuf(ba2 + 2ul).data[l15]);
+      const uint q3 = uint(U8ReadBuf(ba3 + 2ul).data[l15]);
       acc0 = fma(unpackHalf2x16(uint(U16ReadBuf(ba0).data[0])).x * float(int((lane < 16u) ? (q0 & 15u) : (q0 >> 4u)) - 8), bv, acc0);
       acc1 = fma(unpackHalf2x16(uint(U16ReadBuf(ba1).data[0])).x * float(int((lane < 16u) ? (q1 & 15u) : (q1 >> 4u)) - 8), bv, acc1);
+      acc2 = fma(unpackHalf2x16(uint(U16ReadBuf(ba2).data[0])).x * float(int((lane < 16u) ? (q2 & 15u) : (q2 >> 4u)) - 8), bv, acc2);
+      acc3 = fma(unpackHalf2x16(uint(U16ReadBuf(ba3).data[0])).x * float(int((lane < 16u) ? (q3 & 15u) : (q3 >> 4u)) - 8), bv, acc3);
     }
-  } else if (fmt == 4u) {
-    // Q4_K: 2 rows per Wave32 reusing b_lo/b_hi + sum_b_lo/sum_b_hi (2x weight MLP, -50% Bv reads!).
+  } else if (SPEC_FMT == 4u) {
+    // Q4_K: 2 blocks/Wave32 (16 lanes/block x 8B global_load_b64 = 256B/row, 2x fewer header
+    // unpacks & loop iterations!) across 4 rows, with single-block tail for odd K/256 (e.g. K=768).
     const uint n_blk = pc.K >> 8u;
-    const uint chunk = lane >> 3u;
-    const uint w = lane & 7u;
-    const uint sh = (chunk & 1u) * 16u;
-    const bool hi_half = (chunk >= 2u);
-    const uint b_lane_base = (chunk << 4u) + w;
-    for (uint blk = 0u; blk < n_blk; ++blk) {
-      const uint b_off = (blk << 6u) + b_lane_base;
+    const uint b_half = lane >> 4u;
+    const uint l16 = lane & 15u;
+    const uint chunk2 = l16 >> 2u;
+    const uint w2 = l16 & 3u;
+    const uint sh2 = (chunk2 & 1u) * 16u;
+    const bool hi_half2 = (chunk2 >= 2u);
+    const uint b_lane_base2 = (chunk2 << 4u) + (w2 << 1u);
+    uint blk = 0u;
+    for (; blk + 1u < n_blk; blk += 2u) {
+      const uint b_idx = blk + b_half;
+      const uint b_off = (b_idx << 6u) + b_lane_base2;
+      const vec4 blo0 = Bv4.data[b_off + 0u];
+      const vec4 blo1 = Bv4.data[b_off + 1u];
+      const vec4 bhi0 = Bv4.data[b_off + 8u];
+      const vec4 bhi1 = Bv4.data[b_off + 9u];
+      const float sum_b_lo = ((blo0.x + blo0.y) + (blo0.z + blo0.w)) +
+                             ((blo1.x + blo1.y) + (blo1.z + blo1.w));
+      const float sum_b_hi = ((bhi0.x + bhi0.y) + (bhi0.z + bhi0.w)) +
+                             ((bhi1.x + bhi1.y) + (bhi1.z + bhi1.w));
+      const uint64_t blk_off = uint64_t(b_idx) * 144ul;
+      const uint64_t ba0 = a_row0 + blk_off;
+      const uint64_t ba1 = a_row1 + blk_off;
+      const uint64_t ba2 = a_row2 + blk_off;
+      const uint64_t ba3 = a_row3 + blk_off;
+      const uvec4 h0 = Uvec4A4Buf(ba0).data[0];
+      const uvec4 h1 = Uvec4A4Buf(ba1).data[0];
+      const uvec4 h2 = Uvec4A4Buf(ba2).data[0];
+      const uvec4 h3 = Uvec4A4Buf(ba3).data[0];
+      const uvec2 q0 = Uvec2A4Buf(ba0 + 16ul).data[l16];
+      const uvec2 q1 = Uvec2A4Buf(ba1 + 16ul).data[l16];
+      const uvec2 q2 = Uvec2A4Buf(ba2 + 16ul).data[l16];
+      const uvec2 q3 = Uvec2A4Buf(ba3 + 16ul).data[l16];
+      acc0 = accum_q4k_uvec2(h0, q0, sh2, hi_half2, blo0, blo1, bhi0, bhi1, sum_b_lo, sum_b_hi, acc0);
+      acc1 = accum_q4k_uvec2(h1, q1, sh2, hi_half2, blo0, blo1, bhi0, bhi1, sum_b_lo, sum_b_hi, acc1);
+      acc2 = accum_q4k_uvec2(h2, q2, sh2, hi_half2, blo0, blo1, bhi0, bhi1, sum_b_lo, sum_b_hi, acc2);
+      acc3 = accum_q4k_uvec2(h3, q3, sh2, hi_half2, blo0, blo1, bhi0, bhi1, sum_b_lo, sum_b_hi, acc3);
+    }
+    if (blk < n_blk) {
+      const uint chunk = lane >> 3u;
+      const uint w = lane & 7u;
+      const uint sh = (chunk & 1u) * 16u;
+      const bool hi_half = (chunk >= 2u);
+      const uint b_off = (blk << 6u) + (chunk << 4u) + w;
       const vec4 b_lo = Bv4.data[b_off];
       const vec4 b_hi = Bv4.data[b_off + 8u];
       const float sum_b_lo = (b_lo.x + b_lo.y) + (b_lo.z + b_lo.w);
       const float sum_b_hi = (b_hi.x + b_hi.y) + (b_hi.z + b_hi.w);
       const uint64_t blk_off = uint64_t(blk) * 144ul;
-      acc0 = accum_q4k_row(a_row0 + blk_off, lane, sh, hi_half, b_lo, b_hi, sum_b_lo, sum_b_hi, acc0);
-      acc1 = accum_q4k_row(a_row1 + blk_off, lane, sh, hi_half, b_lo, b_hi, sum_b_lo, sum_b_hi, acc1);
+      const uint64_t ba0 = a_row0 + blk_off;
+      const uint64_t ba1 = a_row1 + blk_off;
+      const uint64_t ba2 = a_row2 + blk_off;
+      const uint64_t ba3 = a_row3 + blk_off;
+      const uvec4 h0 = Uvec4A4Buf(ba0).data[0];
+      const uvec4 h1 = Uvec4A4Buf(ba1).data[0];
+      const uvec4 h2 = Uvec4A4Buf(ba2).data[0];
+      const uvec4 h3 = Uvec4A4Buf(ba3).data[0];
+      const uint q0 = U32ReadBuf(ba0 + 16ul).data[lane];
+      const uint q1 = U32ReadBuf(ba1 + 16ul).data[lane];
+      const uint q2 = U32ReadBuf(ba2 + 16ul).data[lane];
+      const uint q3 = U32ReadBuf(ba3 + 16ul).data[lane];
+      acc0 = accum_q4k_u32(h0, q0, sh, hi_half, b_lo, b_hi, sum_b_lo, sum_b_hi, acc0);
+      acc1 = accum_q4k_u32(h1, q1, sh, hi_half, b_lo, b_hi, sum_b_lo, sum_b_hi, acc1);
+      acc2 = accum_q4k_u32(h2, q2, sh, hi_half, b_lo, b_hi, sum_b_lo, sum_b_hi, acc2);
+      acc3 = accum_q4k_u32(h3, q3, sh, hi_half, b_lo, b_hi, sum_b_lo, sum_b_hi, acc3);
     }
-  } else if (fmt == 5u) {
-    // Q6_K: 2 rows per Wave32 reusing 4x vec2 Bv loads!
+  } else if (SPEC_FMT == 5u) {
+    // Q6_K: 4 rows per Wave32 with cooperative lane-sharded scale+d loading via
+    // subgroupShuffle (slashing 16 VMEM loads/block -> 4!), hoisted in 2 pairs!
     const uint n_blk = pc.K >> 8u;
     const uint h = lane >> 4u;
     const uint t = lane & 15u;
-    const uint sc_base = (h << 3u) + (t >> 3u);
+    const uint h_base = h << 4u;
+    const uint64_t ql0_off = uint64_t(h) * 64ul;
+    const uint64_t ql1_off = ql0_off + 32ul;
+    const uint64_t qh_off  = 128ul + uint64_t(h) * 32ul;
+    // Lanes t=0..3 load scales[8*h + 2*t .. +1], lanes t>=4 load d at byte 208 (offset 16).
+    const uint64_t meta_off = 192ul + ((t < 4u) ? (uint64_t(h) * 8ul + uint64_t(t) * 2ul) : 16ul);
+    const int sc_sh = int(t & 8u);
     const uint b2_base = (h << 6u) + t;
     for (uint blk = 0u; blk < n_blk; ++blk) {
       const uint b2 = (blk << 7u) + b2_base;
@@ -295,17 +513,74 @@ void main() {
       const vec2 b2v = Bv2.data[b2 + 32u];
       const vec2 b3 = Bv2.data[b2 + 48u];
       const uint64_t blk_off = uint64_t(blk) * 210ul;
-      acc0 = accum_q6k_row(a_row0 + blk_off, h, t, sc_base, b0, b1, b2v, b3, acc0);
-      acc1 = accum_q6k_row(a_row1 + blk_off, h, t, sc_base, b0, b1, b2v, b3, acc1);
+      // Pair 0..1 hoisted
+      {
+        const uint64_t ba0 = a_row0 + blk_off;
+        const uint64_t ba1 = a_row1 + blk_off;
+        const uint m0 = uint(U16ReadBuf(ba0 + meta_off).data[0]);
+        const uint m1 = uint(U16ReadBuf(ba1 + meta_off).data[0]);
+        const uint ql0_0 = uint(U16ReadBuf(ba0 + ql0_off).data[t]);
+        const uint ql1_0 = uint(U16ReadBuf(ba0 + ql1_off).data[t]);
+        const uint qh_0  = uint(U16ReadBuf(ba0 + qh_off).data[t]);
+        const uint ql0_1 = uint(U16ReadBuf(ba1 + ql0_off).data[t]);
+        const uint ql1_1 = uint(U16ReadBuf(ba1 + ql1_off).data[t]);
+        const uint qh_1  = uint(U16ReadBuf(ba1 + qh_off).data[t]);
+        const float d0 = unpackHalf2x16(subgroupShuffle(m0, h_base | 4u)).x;
+        const float d1 = unpackHalf2x16(subgroupShuffle(m1, h_base | 4u)).x;
+        acc0 = accum_q6k_loaded(d0, ql0_0, ql1_0, qh_0,
+                                subgroupShuffle(m0, h_base | 0u),
+                                subgroupShuffle(m0, h_base | 1u),
+                                subgroupShuffle(m0, h_base | 2u),
+                                subgroupShuffle(m0, h_base | 3u),
+                                sc_sh, b0, b1, b2v, b3, acc0);
+        acc1 = accum_q6k_loaded(d1, ql0_1, ql1_1, qh_1,
+                                subgroupShuffle(m1, h_base | 0u),
+                                subgroupShuffle(m1, h_base | 1u),
+                                subgroupShuffle(m1, h_base | 2u),
+                                subgroupShuffle(m1, h_base | 3u),
+                                sc_sh, b0, b1, b2v, b3, acc1);
+      }
+      // Pair 2..3 hoisted
+      {
+        const uint64_t ba2 = a_row2 + blk_off;
+        const uint64_t ba3 = a_row3 + blk_off;
+        const uint m2 = uint(U16ReadBuf(ba2 + meta_off).data[0]);
+        const uint m3 = uint(U16ReadBuf(ba3 + meta_off).data[0]);
+        const uint ql0_2 = uint(U16ReadBuf(ba2 + ql0_off).data[t]);
+        const uint ql1_2 = uint(U16ReadBuf(ba2 + ql1_off).data[t]);
+        const uint qh_2  = uint(U16ReadBuf(ba2 + qh_off).data[t]);
+        const uint ql0_3 = uint(U16ReadBuf(ba3 + ql0_off).data[t]);
+        const uint ql1_3 = uint(U16ReadBuf(ba3 + ql1_off).data[t]);
+        const uint qh_3  = uint(U16ReadBuf(ba3 + qh_off).data[t]);
+        const float d2 = unpackHalf2x16(subgroupShuffle(m2, h_base | 4u)).x;
+        const float d3 = unpackHalf2x16(subgroupShuffle(m3, h_base | 4u)).x;
+        acc2 = accum_q6k_loaded(d2, ql0_2, ql1_2, qh_2,
+                                subgroupShuffle(m2, h_base | 0u),
+                                subgroupShuffle(m2, h_base | 1u),
+                                subgroupShuffle(m2, h_base | 2u),
+                                subgroupShuffle(m2, h_base | 3u),
+                                sc_sh, b0, b1, b2v, b3, acc2);
+        acc3 = accum_q6k_loaded(d3, ql0_3, ql1_3, qh_3,
+                                subgroupShuffle(m3, h_base | 0u),
+                                subgroupShuffle(m3, h_base | 1u),
+                                subgroupShuffle(m3, h_base | 2u),
+                                subgroupShuffle(m3, h_base | 3u),
+                                sc_sh, b0, b1, b2v, b3, acc3);
+      }
     }
   }
 
   const float sum0 = subgroupAdd(acc0);
   const float sum1 = subgroupAdd(acc1);
+  const float sum2 = subgroupAdd(acc2);
+  const float sum3 = subgroupAdd(acc3);
   if (lane == 0u) {
     const uint64_t out_addr =
         pc.dst_addr + uint64_t(tok) * pc.dst_nb2 + uint64_t(slot) * pc.dst_nb1;
-    F32WriteBuf(out_addr).data[row0] = sum0;
-    if (has_r1) F32WriteBuf(out_addr).data[row1] = sum1;
+    F32WriteBuf out_b = F32WriteBuf(out_addr);
+    out_b.data[row0] = sum0;
+    if (has_r1) out_b.data[row1] = sum1;
+    if (has_r2) out_b.data[row2] = sum2;
+    if (has_r3) out_b.data[row3] = sum3;
   }
 }
