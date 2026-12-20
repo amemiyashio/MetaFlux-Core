@@ -6622,7 +6622,7 @@ mf_backend_status_v1 dispatch_affine_gemm(mf_compute_context* ctx,
   // I6B (Q6_K, 6.56 bpw): 128-col 1x-qh deferred-ALU CoopMat16 saturates all 12 CUs via split-K on
   // small-N V_proj at M>=8 (-np 8/-np 16) and beats scalar ROWS16 on huge-N lm_head at M>=16.
   // U4 (Q4_K, 4.5 bpw): CoopMat16 + Fused FFN SwiGLU beats scalar gemv_affine_rows at M>=8 (-np 8).
-  const std::uint32_t coop_min_m = is_i6b ? ((n < 4096U) ? 8U : 16U) : 8U;
+  const std::uint32_t coop_min_m = 8U;
   const bool use_coop = affine_coop_cached != 0 && state().coopmat_fp16 &&
                         (m >= coop_min_m || bi_affine) && (n % 128U) == 0U && (is_u4 || is_i6b);
   if (a_is_f16 && !use_coop) {
