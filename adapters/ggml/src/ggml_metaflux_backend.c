@@ -1274,13 +1274,23 @@ vk_dispatch_retry:
                     metaflux_can_fuse_rope_kv(cgraph, i, n_nodes, &uses, &rope_view, &rope_kv, &rope_kv_idx)) {
                     if (rope_kv_idx == last_exec) mf_queue_set_graph_final(true);
                     const uint64_t rv = rope_enabled ? input_version(&positions, node->src[1]) : 0;
+                    const uint64_t rkv_src_ov =
+                        (deferred_qkv_redirect_rope == node && !deferred_qkv_redirect_f16)
+                            ? deferred_qkv_redirect_va
+                            : 0ULL;
                     const bool rope_kv_nb = prev_rope_dst != NULL && rope_kv_idx < last_exec &&
                         node->src[0] && node->src[0]->data && rope_kv->data &&
-                        metaflux_ranges_disjoint(prev_rope_dst, prev_rope_bytes,
-                                                 node->src[0]->data, ggml_nbytes(node->src[0])) &&
+                        (rkv_src_ov != 0ULL ||
+                         metaflux_ranges_disjoint(prev_rope_dst, prev_rope_bytes,
+                                                  node->src[0]->data, ggml_nbytes(node->src[0]))) &&
                         metaflux_ranges_disjoint(prev_rope_dst, prev_rope_bytes,
                                                  rope_kv->data, ggml_nbytes(rope_kv));
-                    if (mf_ops_dispatch_rope_kv(node, rope_kv, rv, rope_kv_nb)) {
+                    if (mf_ops_dispatch_rope_kv_override(node, rope_kv, rv, rope_kv_nb, rkv_src_ov)) {
+                        if (deferred_qkv_redirect_rope == node) {
+                            deferred_qkv_redirect_rope = NULL;
+                            deferred_qkv_redirect_va = 0ULL;
+                            deferred_qkv_redirect_f16 = false;
+                        }
                         conc_count = 0U;
                         prev_rope_dst = NULL;
                         prev_rope_bytes = 0;
@@ -1457,7 +1467,7 @@ vk_dispatch_retry:
                             }
                         }
                         if (qkv.redirect_proj >= 0 && qkv.redirect_proj < 3) {
-                            if (qkv_m >= 65 && f16_cast_enabled &&
+                            if (qkv_m >= 65 && f16_cast_enabled && !qkv.redirect_rope_is_kv &&
                                 qkv.redirect_rope != NULL && qkv.redirect_rope->ne[0] == 128 &&
                                 qkv.redirect_rope->ne[1] * qkv.redirect_rope->ne[2] >= 256) {
                                 qkv_f16_mask |= (1U << (uint32_t)qkv.redirect_proj);

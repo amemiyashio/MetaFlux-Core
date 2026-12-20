@@ -191,6 +191,7 @@ typedef struct {
     int end_idx[3];
     int redirect_proj;
     struct ggml_tensor * redirect_rope;
+    bool redirect_rope_is_kv;
 } mf_qkv_fusion_t;
 bool metaflux_can_fuse_qkv(const struct ggml_cgraph * cgraph, int index, int n_nodes,
                            int last_exec, const mf_use_table_t * uses, bool allow_bias,

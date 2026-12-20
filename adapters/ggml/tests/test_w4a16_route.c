@@ -134,7 +134,7 @@ static bool test_unsupported_inputs(ggml_backend_t backend, ggml_backend_buffer_
         *w = original_w; *a = original_a; *node = original_node;
         bool legal = ggml_backend_supports_op(backend, node);
         switch (i) {
-            case 0: w->ne[0] = 128; break;
+            case 0: w->ne[0] = 32; break;
             case 1: w->ne[1] = 64; break;
             case 2: a->ne[2] = node->ne[2] = 2; break;
             case 3: a->ne[3] = node->ne[3] = 2; break;

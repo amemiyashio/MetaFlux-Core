@@ -33,6 +33,8 @@ bool mf_ops_dispatch_small_f32_matmul_kv(struct ggml_tensor * mm_node,
                                          bool no_barrier);
 bool mf_ops_dispatch_rope_kv(struct ggml_tensor * rope_node, struct ggml_tensor * kv_node,
                              uint64_t version, bool no_barrier);
+bool mf_ops_dispatch_rope_kv_override(struct ggml_tensor * rope_node, struct ggml_tensor * kv_node,
+                                      uint64_t version, bool no_barrier, uint64_t src_va_override);
 bool mf_ops_dispatch_rope_small_f32_matmul(struct ggml_tensor * rope_node,
                                            struct ggml_tensor * mm_node,
                                            struct ggml_tensor * kv_node,

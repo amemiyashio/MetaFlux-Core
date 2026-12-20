@@ -230,9 +230,15 @@ static bool mf_weight_packable(const struct ggml_tensor * tensor) {
     if (tensor->ne[2] != 1 || tensor->ne[3] != 1 || k <= 0 || n <= 0) {
         return false;
     }
+#ifdef METAFLUX_GGML_BACKEND_VULKAN
+    if ((k % 64) != 0 || (n % MF_W_ROW_TILE) != 0 || n > 262144) {
+        return false;
+    }
+#else
     if ((k % 256) != 0 || (n % MF_W_ROW_TILE) != 0 || n > 262144) {
         return false;
     }
+#endif
     return mf_dequant_for((uint32_t) tensor->type) != NULL;
 }
 
@@ -369,7 +375,7 @@ const char * mf_mul_mat_rejection_reason(const struct ggml_tensor * node) {
         node->ne[2] != 1 || node->ne[3] != 1) {
         return "higher batch/head dimensions not supported";
     }
-    if ((k % 256) != 0 || (n % MF_W_ROW_TILE) != 0 || n > 262144) {
+    if ((k % 64) != 0 || (n % MF_W_ROW_TILE) != 0 || n > 262144) {
         return "the dimensions miss the kernel granularity";
     }
     /* Both the activation and the result are read and written by the kernels

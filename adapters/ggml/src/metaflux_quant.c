@@ -54,10 +54,13 @@ bool mf_affine_weight_selected(const struct ggml_tensor *w) {
     }
     if (policy_mode == 2) return false;
     if (policy_mode == 1) {
-        return w->type == GGML_TYPE_Q4_K || w->type == GGML_TYPE_Q6_K;
+        return (w->type == GGML_TYPE_Q4_K || w->type == GGML_TYPE_Q6_K) && (w->ne[0] % 256) == 0;
     }
     if (policy_mode == 3) {
         return mf_name_matches_policy_list(w->name, policy_str);
+    }
+    if ((w->type != GGML_TYPE_Q4_K && w->type != GGML_TYPE_Q6_K) || (w->ne[0] % 256) != 0) {
+        return false;
     }
     return !strcmp(w->name, "output.weight") || !strncmp(w->name, "blk.0.", 6);
 }

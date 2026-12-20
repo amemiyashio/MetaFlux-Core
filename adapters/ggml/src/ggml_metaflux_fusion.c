@@ -393,7 +393,7 @@ bool metaflux_sole_w4_matmul_consumers(const struct ggml_cgraph * cgraph, int ne
                                        const mf_use_table_t * uses, bool allow_m1) {
     if (!uses || !uses->valid || !out_tensor || !out_tensor->data || next_index > last_exec) return false;
     if (out_tensor->type != GGML_TYPE_F32 || out_tensor->ne[2] != 1 || out_tensor->ne[3] != 1 ||
-        out_tensor->ne[0] <= 0 || out_tensor->ne[1] <= 0 || (out_tensor->ne[0] % 256) != 0) {
+        out_tensor->ne[0] <= 0 || out_tensor->ne[1] <= 0 || (out_tensor->ne[0] % 64) != 0) {
         return false;
     }
     if (out_tensor->ne[1] == 1 && !allow_m1) return false;
@@ -691,7 +691,7 @@ static bool metaflux_qkv_proj_valid(struct ggml_tensor * mm, struct ggml_tensor 
     }
     const int64_t n = mm->src[0]->ne[1];
     const int64_t k = mm->src[0]->ne[0];
-    if (n <= 0 || (n % 128) != 0 || k <= 0 || (k % 256) != 0 ||
+    if (n <= 0 || (n % 128) != 0 || k <= 0 || (k % 64) != 0 ||
         dst->type != GGML_TYPE_F32 || dst->ne[0] != n || dst->ne[1] != cur->ne[1] ||
         dst->ne[2] != 1 || dst->ne[3] != 1 || (size_t)dst->nb[0] != sizeof(float) ||
         (size_t)dst->nb[1] != (size_t)n * sizeof(float) ||
@@ -790,14 +790,30 @@ bool metaflux_can_fuse_qkv(const struct ggml_cgraph * cgraph, int index, int n_n
                     if (is_claimed) continue;
                     struct ggml_tensor * rg_mm = NULL;
                     struct ggml_tensor * rg_kv = NULL;
+                    struct ggml_tensor * rg_view = NULL;
                     int rg_end = -1;
                     if (inter->op == GGML_OP_ROPE &&
                         metaflux_can_fuse_rope_small_f32_matmul(cgraph, k, n_nodes, last_exec, uses,
                                                                 &rg_mm, &rg_kv, &rg_end) &&
                         rg_end < j) {
                         const struct ggml_tensor * wr = rg_kv ? rg_kv : rg_mm;
+                        const bool src_redir = (inter == out->redirect_rope);
                         if ((wr->data && !metaflux_ranges_disjoint(wr->data, ggml_nbytes(wr), dst_p->data, dst_p_bytes)) ||
-                            (inter->src[0] && inter->src[0]->data &&
+                            (!src_redir && inter->src[0] && inter->src[0]->data &&
+                             !metaflux_ranges_disjoint(inter->src[0]->data, ggml_nbytes(inter->src[0]), dst_p->data, dst_p_bytes))) {
+                            ok = false;
+                            break;
+                        }
+                        k = rg_end;
+                        continue;
+                    }
+                    if (inter->op == GGML_OP_ROPE &&
+                        metaflux_can_fuse_rope_kv(cgraph, k, n_nodes, uses,
+                                                  &rg_view, &rg_kv, &rg_end) &&
+                        rg_end < j) {
+                        const bool src_redir = (inter == out->redirect_rope);
+                        if ((rg_kv->data && !metaflux_ranges_disjoint(rg_kv->data, ggml_nbytes(rg_kv), dst_p->data, dst_p_bytes)) ||
+                            (!src_redir && inter->src[0] && inter->src[0]->data &&
                              !metaflux_ranges_disjoint(inter->src[0]->data, ggml_nbytes(inter->src[0]), dst_p->data, dst_p_bytes))) {
                             ok = false;
                             break;
@@ -837,21 +853,31 @@ bool metaflux_can_fuse_qkv(const struct ggml_cgraph * cgraph, int index, int n_n
                  * GGML slot), redirect dst_p into an isolated GPU scratch buffer whenever its sole
                  * consumer is a fused ROPE+Hadamard(+KV) op immediately after end_p. */
                 struct ggml_tensor * redir_rope = NULL;
+                bool redir_is_kv = false;
                 if (!ok && out->redirect_proj < 0 && end_p + 2 < last_exec) {
                     struct ggml_tensor * r_node = ggml_graph_node((struct ggml_cgraph *) cgraph, end_p + 1);
                     struct ggml_tensor * rope_node = ggml_graph_node((struct ggml_cgraph *) cgraph, end_p + 2);
                     struct ggml_tensor * tmp_mm = NULL;
                     struct ggml_tensor * tmp_kv = NULL;
+                    struct ggml_tensor * tmp_view = NULL;
                     int tmp_end = -1;
+                    bool is_rg = false;
+                    bool is_rkv = false;
                     if (r_node && rope_node && !ggml_is_empty(r_node) && !ggml_is_empty(rope_node) &&
                         (r_node->op == GGML_OP_RESHAPE || r_node->op == GGML_OP_VIEW) &&
                         r_node->src[0] == dst_p && r_node->data == dst_p->data &&
                         ggml_nbytes(r_node) == dst_p_bytes &&
                         rope_node->op == GGML_OP_ROPE && rope_node->src[0] == r_node &&
                         mf_use_table_count(uses, dst_p) == metaflux_expected_ref_uses(r_node, dst_p) &&
-                        mf_use_table_count(uses, r_node) == metaflux_expected_ref_uses(rope_node, r_node) &&
-                        metaflux_can_fuse_rope_small_f32_matmul(cgraph, end_p + 2, n_nodes, last_exec,
-                                                                uses, &tmp_mm, &tmp_kv, &tmp_end)) {
+                        mf_use_table_count(uses, r_node) == metaflux_expected_ref_uses(rope_node, r_node)) {
+                        is_rg = metaflux_can_fuse_rope_small_f32_matmul(
+                            cgraph, end_p + 2, n_nodes, last_exec, uses, &tmp_mm, &tmp_kv, &tmp_end);
+                        if (!is_rg) {
+                            is_rkv = metaflux_can_fuse_rope_kv(
+                                cgraph, end_p + 2, n_nodes, uses, &tmp_view, &tmp_kv, &tmp_end);
+                        }
+                    }
+                    if (is_rg || is_rkv) {
                         /* Verify bias_p does not overlap any existing non-redirected output. */
                         bool bias_ok = true;
                         if (bias_p) {
@@ -866,6 +892,7 @@ bool metaflux_can_fuse_qkv(const struct ggml_cgraph * cgraph, int index, int n_n
                         if (bias_ok) {
                             ok = true;
                             redir_rope = rope_node;
+                            redir_is_kv = is_rkv;
                         }
                     }
                 }
@@ -879,6 +906,7 @@ bool metaflux_can_fuse_qkv(const struct ggml_cgraph * cgraph, int index, int n_n
                     if (redir_rope != NULL) {
                         out->redirect_proj = (int)idx;
                         out->redirect_rope = redir_rope;
+                        out->redirect_rope_is_kv = redir_is_kv;
                     }
                     j = end_p;
                     continue;
@@ -890,11 +918,19 @@ bool metaflux_can_fuse_qkv(const struct ggml_cgraph * cgraph, int index, int n_n
         if (cand->op == GGML_OP_ROPE) {
             struct ggml_tensor * rg_mm = NULL;
             struct ggml_tensor * rg_kv = NULL;
+            struct ggml_tensor * rg_view = NULL;
             int rg_end = -1;
             if (metaflux_can_fuse_rope_small_f32_matmul(cgraph, j, n_nodes, last_exec, uses,
                                                         &rg_mm, &rg_kv, &rg_end)) {
                 const struct ggml_tensor * wr = rg_kv ? rg_kv : rg_mm;
                 if (wr->data && !metaflux_ranges_disjoint(wr->data, ggml_nbytes(wr), cur->data, cur_bytes)) {
+                    break;
+                }
+                j = rg_end;
+                continue;
+            }
+            if (metaflux_can_fuse_rope_kv(cgraph, j, n_nodes, uses, &rg_view, &rg_kv, &rg_end)) {
+                if (rg_kv->data && !metaflux_ranges_disjoint(rg_kv->data, ggml_nbytes(rg_kv), cur->data, cur_bytes)) {
                     break;
                 }
                 j = rg_end;
@@ -1019,10 +1055,16 @@ bool metaflux_can_fuse_attn_f16(const struct ggml_cgraph * cgraph, int index, in
         (view->op != GGML_OP_RESHAPE && view->op != GGML_OP_VIEW)) {
         return false;
     }
-    if (attn->ne[0] != 128 || attn->ne[3] < 1 || attn->ne[3] > 32 ||
+#ifdef METAFLUX_GGML_BACKEND_VULKAN
+    const bool valid_dk = (attn->ne[0] == 128 || attn->ne[0] == 64);
+#else
+    const bool valid_dk = (attn->ne[0] == 128);
+#endif
+    const size_t dk_sz = (size_t) attn->ne[0];
+    if (!valid_dk || attn->ne[3] < 1 || attn->ne[3] > 32 ||
         (size_t)attn->nb[0] != sizeof(float) ||
-        (size_t)attn->nb[1] != 128U * sizeof(float) ||
-        (size_t)attn->nb[2] != (size_t)attn->ne[1] * 128U * sizeof(float) ||
+        (size_t)attn->nb[1] != dk_sz * sizeof(float) ||
+        (size_t)attn->nb[2] != (size_t)attn->ne[1] * dk_sz * sizeof(float) ||
         (attn->ne[3] > 1 && (size_t)attn->nb[3] != (size_t)attn->ne[2] * (size_t)attn->nb[2])) {
         return false;
     }

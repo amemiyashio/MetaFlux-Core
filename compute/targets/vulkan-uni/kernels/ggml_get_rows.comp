@@ -14,6 +14,7 @@
 //   src_fmt == 3: Q4_0 -> F32
 //   src_fmt == 4: Q4_K -> F32
 //   src_fmt == 5: Q6_K -> F32
+//   src_fmt == 6: Q5_0 -> F32
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32Buf {
@@ -117,6 +118,18 @@ void main() {
     const float sc = float(I8In(b + 192ul).data[idx >> 4u]);
     const float d = read_f16_unaligned(b + 208ul);
     val = d * sc * float(q);
+  } else if (pc.src_fmt == 6u) {
+    const uint blk = col >> 5u;
+    const uint idx = col & 31u;
+    const uint64_t b = srow + uint64_t(blk) * 22ul;
+    U8In p = U8In(b);
+    const uint qh = uint(p.data[2]) | (uint(p.data[3]) << 8u) |
+                    (uint(p.data[4]) << 16u) | (uint(p.data[5]) << 24u);
+    const uint byte_v = uint(p.data[6u + (idx & 15u)]);
+    const uint low4 = (idx < 16u) ? (byte_v & 15u) : (byte_v >> 4u);
+    const uint hi1 = ((qh >> idx) & 1u) << 4u;
+    const int q = int(low4 | hi1) - 16;
+    val = read_f16_unaligned(b) * float(q);
   }
   F32Out(drow).data[col] = val;
 }

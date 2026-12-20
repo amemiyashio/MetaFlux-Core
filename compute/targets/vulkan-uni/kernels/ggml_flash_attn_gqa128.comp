@@ -19,7 +19,18 @@
 //   - 2-stage ping-pong smemK[2] + smemV[2] (16.4 KiB total LDS -> 3 WGs/CU) with 100% overlapped DRAM
 //     K/V prefetch while QK^T + softmax + PV compute (ONLY ONE barrier() per 16 REAL active KV rows!).
 //   - 1-VGPR per-lane score + 1 parallel exp2 across lanes 0..15 (no scores[16] array!).
+layout(constant_id = 0) const uint SPEC_HEAD_DIM = 128u;
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Vec2In {
+  vec2 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer Vec2Out {
+  vec2 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer U32Out {
+  uint data[];
+};
 
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4In {
   vec4 data[];
@@ -273,7 +284,11 @@ void main() {
   if (active_wave) {
     const uint64_t q_row = pc.q_addr + (uint64_t(token) * uint64_t(pc.q_st_t) +
                                         uint64_t(head) * uint64_t(pc.q_st_h)) * 4ul;
-    qv = Vec4In(q_row).data[lane];
+    if (SPEC_HEAD_DIM == 64u) {
+      qv = vec4(Vec2In(q_row).data[lane], 0.0, 0.0);
+    } else {
+      qv = Vec4In(q_row).data[lane];
+    }
   }
 
   const bool has_mask = (pc.mask_pass & 1u) != 0u;
@@ -303,10 +318,14 @@ void main() {
     eff_n_kv = min(eff_n_kv, base_pos + token + 1u);
   }
 
-  const uint64_t k_unit = split_kv ? (k_q8 ? 136ul : (k_q4 ? 72ul : 256ul))
-                                   : (k_quant ? 1ul : 2ul);
-  const uint64_t v_unit = split_kv ? (v_q8 ? 136ul : (v_q4 ? 72ul : 256ul))
-                                   : (v_quant ? 1ul : 2ul);
+  const uint64_t k_unit = split_kv
+      ? ((SPEC_HEAD_DIM == 64u) ? (k_q8 ? 68ul : (k_q4 ? 36ul : 128ul))
+                                : (k_q8 ? 136ul : (k_q4 ? 72ul : 256ul)))
+      : (k_quant ? 1ul : 2ul);
+  const uint64_t v_unit = split_kv
+      ? ((SPEC_HEAD_DIM == 64u) ? (v_q8 ? 68ul : (v_q4 ? 36ul : 128ul))
+                                : (v_q8 ? 136ul : (v_q4 ? 72ul : 256ul)))
+      : (v_quant ? 1ul : 2ul);
   const uint64_t k_head_addr = pc.k_addr + uint64_t(kv_head) * uint64_t(pc.kv_st_g) * k_unit;
   const uint64_t v_head_addr = pc.v_addr + uint64_t(kv_head) * uint64_t(pc.kv_st_g) * v_unit;
   const uint64_t k_row_bytes = uint64_t(pc.kv_st_k) * k_unit;
@@ -342,14 +361,22 @@ void main() {
   uint cur_cnt = smemCnt[0u];
   if (cur_cnt > 0u) {
     // Load batch 0 K/V into stage 0 while wave 0 collects batch 1 into slot 1.
-    if (load_t < cur_cnt) {
+    if (load_t < cur_cnt && (SPEC_HEAD_DIM != 64u || load_d < 8u)) {
       const uint kv = smemKv[load_t];
       const uint64_t k_row = k_head_addr + uint64_t(kv) * k_row_bytes;
       const uint64_t v_row = v_head_addr + uint64_t(kv) * v_row_bytes;
       const uvec4 k4 = !k_quant ? Uvec4In(k_row).data[load_d] : load_kv_quant_8(k_row, load_d, k_q4);
       const uvec4 v4 = !v_quant ? Uvec4In(v_row).data[load_d] : load_kv_quant_8(v_row, load_d, v_q4);
-      smemK[load_u2 + 0u] = k4.xy; smemK[load_u2 + 1u] = k4.zw;
-      smemV[load_u2 + 0u] = v4.xy; smemV[load_u2 + 1u] = v4.zw;
+      if (SPEC_HEAD_DIM == 64u) {
+        const uint b64 = load_t * 32u + (load_d << 2u);
+        smemK[b64 + 0u] = uvec2(k4.x, 0u); smemK[b64 + 1u] = uvec2(k4.y, 0u);
+        smemK[b64 + 2u] = uvec2(k4.z, 0u); smemK[b64 + 3u] = uvec2(k4.w, 0u);
+        smemV[b64 + 0u] = uvec2(v4.x, 0u); smemV[b64 + 1u] = uvec2(v4.y, 0u);
+        smemV[b64 + 2u] = uvec2(v4.z, 0u); smemV[b64 + 3u] = uvec2(v4.w, 0u);
+      } else {
+        smemK[load_u2 + 0u] = k4.xy; smemK[load_u2 + 1u] = k4.zw;
+        smemV[load_u2 + 0u] = v4.xy; smemV[load_u2 + 1u] = v4.zw;
+      }
     }
     if (wave == 0u) {
       collect_batch16(1u, mask_row_addr, t_end, eff_n_kv, has_mask, lane, scan_t, rem_bits, rem_mv);
@@ -367,7 +394,7 @@ void main() {
       // Issue overlapped DRAM K/V prefetch for next batch into registers!
       uvec4 k_pref = uvec4(0u);
       uvec4 v_pref = uvec4(0u);
-      if (load_t < next_cnt) {
+      if (load_t < next_cnt && (SPEC_HEAD_DIM != 64u || load_d < 8u)) {
         const uint nkv = smemKv[pref_slot * 16u + load_t];
         const uint64_t k_row = k_head_addr + uint64_t(nkv) * k_row_bytes;
         const uint64_t v_row = v_head_addr + uint64_t(nkv) * v_row_bytes;
@@ -382,18 +409,26 @@ void main() {
           for (uint j = 0u; j < 16u; j += 2u) {
             const uvec2 p0 = smemK[sbase + (j + 0u) * 32u];
             const uvec2 p1 = smemK[sbase + (j + 1u) * 32u];
-            const vec4 k0 = vec4(unpackHalf2x16(p0.x), unpackHalf2x16(p0.y));
-            const vec4 k1 = vec4(unpackHalf2x16(p1.x), unpackHalf2x16(p1.y));
-            const float s0 = subgroupAdd(dot(qv, k0)) * pc.scale + subgroupBroadcast(cur_mv, j + 0u);
-            const float s1 = subgroupAdd(dot(qv, k1)) * pc.scale + subgroupBroadcast(cur_mv, j + 1u);
+            float d0, d1;
+            if (SPEC_HEAD_DIM == 64u) {
+              d0 = dot(qv.xy, unpackHalf2x16(p0.x));
+              d1 = dot(qv.xy, unpackHalf2x16(p1.x));
+            } else {
+              d0 = dot(qv, vec4(unpackHalf2x16(p0.x), unpackHalf2x16(p0.y)));
+              d1 = dot(qv, vec4(unpackHalf2x16(p1.x), unpackHalf2x16(p1.y)));
+            }
+            const float s0 = subgroupAdd(d0) * pc.scale + subgroupBroadcast(cur_mv, j + 0u);
+            const float s1 = subgroupAdd(d1) * pc.scale + subgroupBroadcast(cur_mv, j + 1u);
             if (lane == j + 0u) my_score = s0;
             if (lane == j + 1u) my_score = s1;
           }
         } else {
           for (uint j = 0u; j < cur_cnt; ++j) {
             const uvec2 pair = smemK[sbase + j * 32u];
-            const vec4 k4 = vec4(unpackHalf2x16(pair.x), unpackHalf2x16(pair.y));
-            const float s = subgroupAdd(dot(qv, k4)) * pc.scale + subgroupShuffle(cur_mv, j);
+            const float d0 = (SPEC_HEAD_DIM == 64u)
+                                 ? dot(qv.xy, unpackHalf2x16(pair.x))
+                                 : dot(qv, vec4(unpackHalf2x16(pair.x), unpackHalf2x16(pair.y)));
+            const float s = subgroupAdd(d0) * pc.scale + subgroupShuffle(cur_mv, j);
             if (lane == j) my_score = s;
           }
         }
@@ -423,17 +458,23 @@ void main() {
               const float w1 = subgroupBroadcast(my_p, j + 1u);
               const uvec2 p0 = smemV[sbase + (j + 0u) * 32u];
               const uvec2 p1 = smemV[sbase + (j + 1u) * 32u];
-              const vec4 v0 = vec4(unpackHalf2x16(p0.x), unpackHalf2x16(p0.y));
-              const vec4 v1 = vec4(unpackHalf2x16(p1.x), unpackHalf2x16(p1.y));
-              acc = fma(vec4(w0), v0, acc);
-              acc = fma(vec4(w1), v1, acc);
+              if (SPEC_HEAD_DIM == 64u) {
+                acc.xy = fma(vec2(w0), unpackHalf2x16(p0.x), acc.xy);
+                acc.xy = fma(vec2(w1), unpackHalf2x16(p1.x), acc.xy);
+              } else {
+                acc = fma(vec4(w0), vec4(unpackHalf2x16(p0.x), unpackHalf2x16(p0.y)), acc);
+                acc = fma(vec4(w1), vec4(unpackHalf2x16(p1.x), unpackHalf2x16(p1.y)), acc);
+              }
             }
           } else {
             for (uint j = 0u; j < cur_cnt; ++j) {
               const float w = subgroupShuffle(my_p, j);
               const uvec2 pair = smemV[sbase + j * 32u];
-              const vec4 v4 = vec4(unpackHalf2x16(pair.x), unpackHalf2x16(pair.y));
-              acc = fma(vec4(w), v4, acc);
+              if (SPEC_HEAD_DIM == 64u) {
+                acc.xy = fma(vec2(w), unpackHalf2x16(pair.x), acc.xy);
+              } else {
+                acc = fma(vec4(w), vec4(unpackHalf2x16(pair.x), unpackHalf2x16(pair.y)), acc);
+              }
             }
           }
         }
@@ -443,10 +484,18 @@ void main() {
         break;
       }
       const uint next_kv_stage = kv_stage ^ 1u;
-      if (load_t < next_cnt) {
-        const uint nb = next_kv_stage * KV_STAGE + load_u2;
-        smemK[nb + 0u] = k_pref.xy; smemK[nb + 1u] = k_pref.zw;
-        smemV[nb + 0u] = v_pref.xy; smemV[nb + 1u] = v_pref.zw;
+      if (load_t < next_cnt && (SPEC_HEAD_DIM != 64u || load_d < 8u)) {
+        if (SPEC_HEAD_DIM == 64u) {
+          const uint nb64 = next_kv_stage * KV_STAGE + load_t * 32u + (load_d << 2u);
+          smemK[nb64 + 0u] = uvec2(k_pref.x, 0u); smemK[nb64 + 1u] = uvec2(k_pref.y, 0u);
+          smemK[nb64 + 2u] = uvec2(k_pref.z, 0u); smemK[nb64 + 3u] = uvec2(k_pref.w, 0u);
+          smemV[nb64 + 0u] = uvec2(v_pref.x, 0u); smemV[nb64 + 1u] = uvec2(v_pref.y, 0u);
+          smemV[nb64 + 2u] = uvec2(v_pref.z, 0u); smemV[nb64 + 3u] = uvec2(v_pref.w, 0u);
+        } else {
+          const uint nb = next_kv_stage * KV_STAGE + load_u2;
+          smemK[nb + 0u] = k_pref.xy; smemK[nb + 1u] = k_pref.zw;
+          smemV[nb + 0u] = v_pref.xy; smemV[nb + 1u] = v_pref.zw;
+        }
       }
       if (wave == 0u) {
         collect_batch16(write_slot, mask_row_addr, t_end, eff_n_kv, has_mask, lane, scan_t,
@@ -499,11 +548,19 @@ void main() {
     if (out_f16) {
       const uint64_t o_row =
           pc.out_addr + (uint64_t(token) * uint64_t(pc.out_st_t) + uint64_t(head) * uint64_t(pc.out_st_h)) * 2ul;
-      Uvec2Out(o_row).data[lane] = uvec2(packHalf2x16(out_v.xy), packHalf2x16(out_v.zw));
+      if (SPEC_HEAD_DIM == 64u) {
+        U32Out(o_row).data[lane] = packHalf2x16(out_v.xy);
+      } else {
+        Uvec2Out(o_row).data[lane] = uvec2(packHalf2x16(out_v.xy), packHalf2x16(out_v.zw));
+      }
     } else {
       const uint64_t o_row =
           pc.out_addr + (uint64_t(token) * uint64_t(pc.out_st_t) + uint64_t(head) * uint64_t(pc.out_st_h)) * 4ul;
-      Vec4Out(o_row).data[lane] = out_v;
+      if (SPEC_HEAD_DIM == 64u) {
+        Vec2Out(o_row).data[lane] = out_v.xy;
+      } else {
+        Vec4Out(o_row).data[lane] = out_v;
+      }
     }
   }
 }

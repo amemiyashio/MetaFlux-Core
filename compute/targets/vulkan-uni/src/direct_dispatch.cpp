@@ -133,6 +133,7 @@ enum ShaderId : std::uint32_t {
   SH_GEMV_AFFINE_ROWS16_I6B,
   SH_ATTN_MASK_RANGES_F16,
   SH_FLASH_ATTN_GQA128,
+  SH_FLASH_ATTN_GQA64,
   SH_FLASH_ATTN_GQA128_COOPMAT,
   SH_FLASH_ATTN_GQA128_COOPMAT_Q8K_Q4V,
   SH_FLASH_ATTN_GQA128_COOPMAT_Q8K_Q4V_FWHT64,
@@ -400,7 +401,10 @@ constexpr std::array<ShaderSpec, SH_COUNT> kShaderSpecs = {{
     make_spec_shader("ggml_gemv_affine_rows16_i6b", "ggml_gemv_affine", 60U, 3U,
                      {{{0U, 3U}, {1U, 0U}, {2U, 16U}, {}}}),
     make_shader_spec("ggml_attn_mask_ranges_f16", 40U),
-    make_shader_spec("ggml_flash_attn_gqa128", 116U),
+    make_spec_shader("ggml_flash_attn_gqa128", "ggml_flash_attn_gqa128", 116U, 1U,
+                     {{{0U, 128U}, {}, {}, {}}}),
+    make_spec_shader("ggml_flash_attn_gqa64", "ggml_flash_attn_gqa128", 116U, 1U,
+                     {{{0U, 64U}, {}, {}, {}}}),
     make_spec_shader("ggml_flash_attn_gqa128_coopmat", "ggml_flash_attn_gqa128_coopmat", 116U, 1U,
                      {{{0U, 0U}, {}, {}, {}}}),
     make_spec_shader("ggml_flash_attn_gqa128_coopmat_q8k_q4v", "ggml_flash_attn_gqa128_coopmat", 116U, 1U,
@@ -2632,8 +2636,8 @@ bool dispatch_get_rows(const mf_compute_get_rows_request* r) noexcept {
     return false;
   }
   const std::uint32_t src_fmt = (r->flags >> 1U) & 7U;
-  if (src_fmt > 5U) return false;
-  if ((src_fmt == 2U || src_fmt == 3U) && (r->columns & 31U) != 0U) return false;
+  if (src_fmt > 6U) return false;
+  if ((src_fmt == 2U || src_fmt == 3U || src_fmt == 6U) && (r->columns & 31U) != 0U) return false;
   if ((src_fmt == 4U || src_fmt == 5U) && (r->columns & 255U) != 0U) return false;
   PcGetRows pc{};
   pc.dst_addr = r->dst;
@@ -4355,8 +4359,23 @@ bool dispatch_attention_impl(const mf_compute_attention_request* req,
       (split_kv ? (req->kv_st_k > 0U && req->kv_st_g > 0U)
                 : (kv_quant ? ((req->kv_st_k & 1U) == 0U && (req->kv_st_g & 1U) == 0U)
                             : ((req->kv_st_k & 7U) == 0U && (req->kv_st_g & 7U) == 0U)));
+  const bool gqa64_eligible =
+      req->dv == 64U && had_addr == 0U && (req->n_head % req->n_head_kv) == 0U &&
+      (req->q & 7ULL) == 0ULL &&
+      ((req->out & (out_f16 ? 3ULL : 7ULL)) == 0ULL) &&
+      ((req->k & (k_quant ? 1ULL : 15ULL)) == 0ULL) &&
+      ((req->v & (v_quant ? 1ULL : 15ULL)) == 0ULL) &&
+      (req->q_st_t & 1U) == 0U && (req->q_st_h & 1U) == 0U &&
+      (req->out_st_t & 1U) == 0U && (req->out_st_h & 1U) == 0U &&
+      (!out_f16 || (req->out_st_h == 64U && req->out_st_t == req->n_head * 64U)) &&
+      (split_kv ? (req->kv_st_k > 0U && req->kv_st_g > 0U)
+                : (kv_quant ? ((req->kv_st_k & 1U) == 0U && (req->kv_st_g & 1U) == 0U)
+                            : ((req->kv_st_k & 7U) == 0U && (req->kv_st_g & 7U) == 0U)));
   const bool q_is_f16 = (req->mask_pass & 32768U) != 0U;
-  if ((out_f16 || kv_quant || split_kv || q_is_f16) && !gqa_eligible) return false;
+  if ((out_f16 || kv_quant || split_kv || q_is_f16) && !gqa_eligible &&
+      !(gqa64_eligible && !q_is_f16)) {
+    return false;
+  }
 
   if (gqa_eligible) {
     std::uint64_t ranges_va = 0U;
@@ -4552,6 +4571,37 @@ bool dispatch_attention_impl(const mf_compute_attention_request* req,
       pc.mask_pass = eff_mask_pass | fwht_flags;
     }
     return submit_shader(SH_FLASH_ATTN_GQA128, &pc, sizeof(pc), req->n_head_kv * q_chunks, req->n_q,
+                         1U);
+  }
+
+  if (gqa64_eligible && !q_is_f16 && (eff_mask_pass & (16384U | 32768U)) == 0U) {
+    const std::uint32_t group = req->n_head / req->n_head_kv;
+    const std::uint32_t q_chunks = (group + 7U) >> 3U;
+    std::uint64_t ranges_va = 0U;
+    if (!attn_get_mask_ranges(req, step_params_va, &ranges_va)) return false;
+    PcFlashAttnGqa128 pc{};
+    pc.out_addr = req->out;
+    pc.q_addr = req->q;
+    pc.k_addr = req->k;
+    pc.v_addr = req->v;
+    pc.mask_addr = req->mask;
+    pc.ranges_addr = ranges_va;
+    pc.step_params_addr = step_params_va;
+    pc.sinks_addr = sinks_va;
+    pc.n_kv = req->n_kv;
+    pc.n_head = req->n_head;
+    pc.n_head_kv = req->n_head_kv;
+    pc.n_q = req->n_q;
+    pc.scale = req->scale;
+    pc.q_st_t = req->q_st_t;
+    pc.q_st_h = req->q_st_h;
+    pc.kv_st_k = req->kv_st_k;
+    pc.kv_st_g = req->kv_st_g;
+    pc.mask_st_t = req->mask_st_t;
+    pc.out_st_h = req->out_st_h;
+    pc.out_st_t = req->out_st_t;
+    pc.mask_pass = eff_mask_pass;
+    return submit_shader(SH_FLASH_ATTN_GQA64, &pc, sizeof(pc), req->n_head_kv * q_chunks, req->n_q,
                          1U);
   }
 
@@ -5684,7 +5734,7 @@ bool dispatch_matmul_fused(const mf_compute_matmul_request* req, mf_compute_matm
   const std::uint64_t gen = mf_vk_direct_generation();
   if (!gen || w->generation != gen) return false;
   const std::uint32_t k = w->k, n = w->n, m = req->m;
-  if (!k || (k % 256U) != 0U || !n || (n % 128U) != 0U || n > 262144U ||
+  if (!k || (k % 64U) != 0U || !n || (n % 128U) != 0U || n > 262144U ||
       m > (UINT32_MAX - 1023U) / k || !w->packed_va || !w->scales_va ||
       req->output_row_stride != static_cast<std::size_t>(n) * sizeof(float)) {
     return false;
@@ -5721,7 +5771,8 @@ bool dispatch_matmul_fused(const mf_compute_matmul_request* req, mf_compute_matm
   const std::uint32_t tile_n = coop_plan.tile_n;
   const bool use_m1_wg64_sk2 =
       (!use_coop && w->w4 && m == 1U && state().hw_desc.batch_invariant == 0U &&
-       (n % 256U) == 0U && n >= 2048U && n <= 4096U && (k / 32U) >= 2U);
+       (((n % 256U) == 0U && n >= 2048U && n <= 4096U && (k / 32U) >= 2U) ||
+        (n >= 512U && n < 2048U && (k / 32U) >= 4U)));
   // On M=2..4 W4 GEMV where N is an exact multiple of 512 (e.g. O_proj/down_proj N=3584 -> 7 exact
   // WGs, FFN N=18944 -> 37 exact WGs), 128-thread uvec4 WGs (512 cols/WG, 4 waves/WG) eliminate
   // half-empty 256-thread tail WGs and cut N<=4096 split-K partials from 8 -> 6 (42 WGs / 168 waves).
@@ -5729,7 +5780,9 @@ bool dispatch_matmul_fused(const mf_compute_matmul_request* req, mf_compute_matm
       (!use_coop && w->w4 && m >= 2U && m <= 4U && state().hw_desc.batch_invariant == 0U &&
        (n % 512U) == 0U && n >= 1024U);
   std::uint32_t split_k =
-      use_m1_wg64_sk2 ? 2U : (use_coop ? coop_plan.split_k : choose_split_k_gemv(n, k));
+      use_m1_wg64_sk2
+          ? ((n < 2048U) ? ((k >= 2048U) ? 4U : 3U) : 2U)
+          : (use_coop ? coop_plan.split_k : choose_split_k_gemv(n, k));
   if (use_rows_wg128 && n <= 4096U && split_k == 8U && (k / 32U) >= 6U) {
     split_k = 6U;
   }
@@ -5896,7 +5949,7 @@ bool dispatch_matmul_qkv(const mf_compute_matmul_qkv_request* req,
     }
     if (p == 0U) {
       k = w->k;
-      if (!k || (k % 256U) != 0U || m > (UINT32_MAX - 1023U) / k) return false;
+      if (!k || (k % 64U) != 0U || m > (UINT32_MAX - 1023U) / k) return false;
     } else if (w->k != k) {
       return false;
     }
@@ -6141,7 +6194,7 @@ bool dispatch_ffn_swiglu(const mf_compute_ffn_swiglu_request* req,
     return false;
   }
   const std::uint32_t m = req->m, n = wg->n, k = wg->k;
-  if (!k || (k % 256U) != 0U || !n || (n % 128U) != 0U || n > 262144U ||
+  if (!k || (k % 64U) != 0U || !n || (n % 128U) != 0U || n > 262144U ||
       m > (UINT32_MAX - 1023U) / k || !wg->packed_va || !wg->scales_va || !wu->packed_va ||
       !wu->scales_va) {
     return false;
@@ -6331,7 +6384,7 @@ bool dispatch_matmul_residual_norm(const mf_compute_matmul_residual_norm_request
   if (!gen || w->generation != gen || !w->w4) return false;
   const std::uint32_t k = w->k, n = w->n, m = req->request.m;
   const bool out_f16 = (req->output_f16 != 0U);
-  if (!k || (k % 256U) != 0U || !n || (n % 128U) != 0U || n > 4096U || (n & 3U) != 0U ||
+  if (!k || (k % 64U) != 0U || !n || (n % 128U) != 0U || n > 4096U || (n & 3U) != 0U ||
       m > 2048U || m > (UINT32_MAX - 1023U) / k || !w->packed_va || !w->scales_va ||
       (!out_f16 && !req->norm_out)) {
     return false;
@@ -6355,12 +6408,15 @@ bool dispatch_matmul_residual_norm(const mf_compute_matmul_residual_norm_request
   // half-empty 256-thread tail WGs and slash split_k partial traffic 4x (8 -> 2 partials)!
   const bool use_m1_wg64_sk2 =
       (!use_coop && m == 1U && state().hw_desc.batch_invariant == 0U &&
-       (n % 256U) == 0U && n >= 2048U && n <= 4096U && (k / 32U) >= 2U);
+       (((n % 256U) == 0U && n >= 2048U && n <= 4096U && (k / 32U) >= 2U) ||
+        (n >= 512U && n < 2048U && (k / 32U) >= 4U)));
   const bool use_rows_wg128 =
       (!use_coop && m >= 2U && m <= 4U && state().hw_desc.batch_invariant == 0U &&
        (n % 512U) == 0U && n >= 1024U);
   std::uint32_t split_k =
-      use_m1_wg64_sk2 ? 2U : (use_coop ? coop_plan.split_k : choose_split_k_gemv(n, k));
+      use_m1_wg64_sk2
+          ? ((n < 2048U) ? ((k >= 2048U) ? 4U : 3U) : 2U)
+          : (use_coop ? coop_plan.split_k : choose_split_k_gemv(n, k));
   if (use_rows_wg128 && n <= 4096U && split_k == 8U && (k / 32U) >= 6U) {
     split_k = 6U;
   }
@@ -8474,7 +8530,7 @@ static bool alloc_affine_coalesced(mf_compute_affine_weight* w, bool has_offsets
 
 bool mf_compute_vk_pack_weight(const void* source, size_t row_stride, uint32_t k, uint32_t n,
                                mf_compute_decode_row decode, mf_compute_weight* weight) {
-  if (!weight || !source || !decode || !k || (k % 256U) != 0U || !n || (n % 128U) != 0U ||
+  if (!weight || !source || !decode || !k || (k % 64U) != 0U || !n || (n % 128U) != 0U ||
       n > 262144U) {
     return false;
   }
@@ -8492,7 +8548,7 @@ bool mf_compute_vk_pack_weight(const void* source, size_t row_stride, uint32_t k
   }
 
   auto& pool = weight_pack_pool();
-  std::uint32_t n_threads = (n >= 512U && k >= 1024U) ? pool.max_threads() : 1U;
+  std::uint32_t n_threads = (n >= 512U && k >= 512U) ? pool.max_threads() : 1U;
   const std::uint32_t cols_per = ((n / n_threads) + 31U) & ~31U;
   if (cols_per == 0U) n_threads = 1U;
   std::array<PackWeightTask, PackThreadPool::kMaxThreads> tasks{};
