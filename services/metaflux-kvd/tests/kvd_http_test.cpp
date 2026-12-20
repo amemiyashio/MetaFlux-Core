@@ -90,20 +90,42 @@ struct MockUpstream {
   std::atomic<int> seen_slot0{0};
   std::atomic<int> seen_slot1{0};
   std::atomic<bool> slot_restored_in_ram{false};
+  std::mutex arrival_mu;
+  std::vector<int64_t> completion_arrivals_us;
   std::atomic<bool> stop{false};
   int lfd = -1;
   uint16_t port = 0;
   std::thread th;
 
   void handle_conn(int cfd) {
+    std::string req;
     char buf[8192];
-    ssize_t n = recv(cfd, buf, sizeof(buf) - 1U, 0);
-    if (n <= 0) {
+    size_t hdr_end = std::string::npos;
+    size_t content_len = 0U;
+    for (;;) {
+      ssize_t n = recv(cfd, buf, sizeof(buf), 0);
+      if (n <= 0) {
+        if (n < 0 && errno == EINTR) continue;
+        break;
+      }
+      req.append(buf, static_cast<size_t>(n));
+      if (hdr_end == std::string::npos) {
+        hdr_end = req.find("\r\n\r\n");
+        if (hdr_end != std::string::npos) {
+          auto cl = req.find("Content-Length:");
+          if (cl != std::string::npos && cl < hdr_end) {
+            content_len = static_cast<size_t>(std::strtoull(req.c_str() + cl + 15U, nullptr, 10));
+          }
+        }
+      }
+      if (hdr_end != std::string::npos && req.size() >= hdr_end + 4U + content_len) {
+        break;
+      }
+    }
+    if (req.empty()) {
       close(cfd);
       return;
     }
-    buf[n] = '\0';
-    std::string req(buf, static_cast<size_t>(n));
     std::string resp_body = "{}";
     if (req.find("GET /slots ") != std::string::npos) {
       slots_probe_calls++;
@@ -165,6 +187,13 @@ struct MockUpstream {
       resp_body = "{\"object\":\"list\",\"data\":[{\"id\":\"Qwen2.5-7B\"}]}";
     } else if (req.find("POST /completion") != std::string::npos ||
                req.find("POST /v1/chat/completions") != std::string::npos) {
+      {
+        auto now_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                          std::chrono::steady_clock::now().time_since_epoch())
+                          .count();
+        std::lock_guard<std::mutex> lk(arrival_mu);
+        completion_arrivals_us.push_back(now_us);
+      }
       int expected_unset = -1;
       (void)restores_done_at_first_completion.compare_exchange_strong(
           expected_unset, restore_completed.load());
@@ -707,12 +736,48 @@ int main() {
     assert(mp10.restores_done_at_first_completion.load() == kN);
     assert(mp10.max_inflight_completions.load() == kN);
 
+    /* Wave 2 on mp10: 10 simultaneous resident SSE requests (zero NVMe restores)
+     * must be coalesced by the 1-byte TCP burst trigger into tight lockstep arrival. */
+    {
+      int restores_before = mp10.restore_calls.load();
+      mp10.max_inflight_completions.store(0);
+      {
+        std::lock_guard<std::mutex> lk(mp10.arrival_mu);
+        mp10.completion_arrivals_us.clear();
+      }
+      for (int i = 0; i < kN; ++i) {
+        std::string key = (i % 2 == 0) ? "sys-4k" : "sse-cold-key";
+        std::string body = "{\"kv_prefix_key\":\"" + key +
+                           "\",\"stream\":true,\"prompt\":\"SLOW_PROBE_250MS\"}";
+        ths[i] = std::thread([&, i, body]() {
+          resps[i] = http_request(static_cast<uint16_t>(port), "POST",
+                                  "/completion", body, sts[i]);
+        });
+      }
+      for (int i = 0; i < kN; ++i) ths[i].join();
+      for (int i = 0; i < kN; ++i) {
+        assert(sts[i] == 200 && resps[i].find("warm-sse") != std::string::npos);
+      }
+      assert(mp10.restore_calls.load() == restores_before);
+      assert(mp10.max_inflight_completions.load() == kN);
+      std::lock_guard<std::mutex> lk(mp10.arrival_mu);
+      assert(mp10.completion_arrivals_us.size() == static_cast<size_t>(kN));
+      int64_t lo = mp10.completion_arrivals_us.front();
+      int64_t hi = lo;
+      for (int64_t t : mp10.completion_arrivals_us) {
+        if (t < lo) lo = t;
+        if (t > hi) hi = t;
+      }
+      assert((hi - lo) < 25000); /* < 25 ms full 10-way lockstep arrival spread */
+    }
+
     int sst = 0;
     std::string st_json = http_request(static_cast<uint16_t>(port), "GET",
                                        "/v1/nvme/status", "", sst);
     assert(sst == 200);
     assert(st_json.find("\"num_slots\":10") != std::string::npos);
     assert(st_json.find("\"max_concurrent_slots\":10") != std::string::npos);
+    assert(st_json.find("\"slot_resident_skips\":10") != std::string::npos);
 
     srv.stop();
     srv_th.join();

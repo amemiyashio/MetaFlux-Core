@@ -8,6 +8,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <vector>
 
 #include "kvd_engine.hpp"
 
@@ -70,6 +71,13 @@ class KvHttpServer {
     std::string resident_key;
   };
 
+  struct BurstWaiter {
+    int fd = -1;
+    char last_byte = '\0';
+    bool released = false;
+    bool send_ok = false;
+  };
+
   void persist_worker_loop();
   void enqueue_persist(std::string model, std::string prefix_key,
                        std::string slot_file_path, int memfd = -1);
@@ -100,7 +108,14 @@ class KvHttpServer {
                                        const std::string& prefix_key,
                                        uint64_t slot_id,
                                        const std::string& res_key,
-                                       uint32_t cur_slots);
+                                       uint32_t cur_slots,
+                                       bool* out_post_restore_token = nullptr);
+  static uint32_t burst_coalesce_ms() noexcept;
+  void release_ingress_parse_token();
+  void release_post_restore_token();
+  bool coalesce_and_send_last_byte(int ufd, char last_byte, uint32_t cur_slots,
+                                   bool* ingress_token,
+                                   bool* post_restore_token);
   bool save_slot_from_upstream(const std::string& model,
                                const std::string& prefix_key, uint64_t slot_id,
                                bool async_mode, double* out_upstream_ms,
@@ -111,15 +126,22 @@ class KvHttpServer {
 
   void handle_client(int client_fd);
   bool stream_proxy_upstream(int client_fd, const std::string& path,
-                             const std::string& body, bool* out_http_ok = nullptr);
+                             const std::string& body, bool* out_http_ok = nullptr,
+                             uint32_t coalesce_slots = 1U,
+                             bool* ingress_token = nullptr,
+                             bool* post_restore_token = nullptr);
   std::string handle_request(const std::string& method, const std::string& path,
                              const std::string& head, const std::string& body,
-                             int& out_status, std::string& out_content_type);
+                             int& out_status, std::string& out_content_type,
+                             bool* ingress_token = nullptr);
   bool http_post_upstream(const std::string& path, const std::string& body,
                           int& out_status, std::string& out_resp_body);
   bool http_post_upstream_isolated(const std::string& path,
                                    const std::string& body, int& out_status,
-                                   std::string& out_resp_body);
+                                   std::string& out_resp_body,
+                                   uint32_t coalesce_slots = 1U,
+                                   bool* ingress_token = nullptr,
+                                   bool* post_restore_token = nullptr);
   bool http_get_upstream(const std::string& path, int& out_status,
                          std::string& out_resp_body);
 
@@ -158,6 +180,14 @@ class KvHttpServer {
   std::condition_variable restore_gate_cv_;
   uint32_t active_restores_ = 0U;
   uint64_t restore_gate_epoch_ = 0U;
+  std::vector<bool*> restore_handoffs_;
+
+  std::mutex burst_mu_;
+  std::condition_variable burst_cv_;
+  uint32_t ingress_parsing_ = 0U;
+  uint32_t post_restore_pending_ = 0U;
+  uint64_t burst_activity_seq_ = 0U;
+  std::vector<BurstWaiter*> burst_waiters_;
 
   mutable std::mutex persist_mu_;
   std::condition_variable persist_cv_;

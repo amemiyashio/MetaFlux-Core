@@ -9,6 +9,7 @@
 #include <sys/uio.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
@@ -71,21 +72,21 @@ static bool send_all(int fd, const char* data, size_t len) {
 
 /* Zero-copy two-buffer socket send using sendmsg(MSG_NOSIGNAL) so large 60K+
  * JSON request/response bodies are never duplicated into a header string. */
-static bool send_all_pair(int fd, const std::string& head,
-                          const std::string& body) {
+static bool send_all_pair_len(int fd, const char* head, size_t head_len,
+                              const char* body, size_t body_len) {
   size_t h_off = 0U;
   size_t b_off = 0U;
-  while (h_off < head.size() || b_off < body.size()) {
+  while (h_off < head_len || b_off < body_len) {
     struct iovec iov[2];
     int iovcnt = 0;
-    if (h_off < head.size()) {
-      iov[iovcnt].iov_base = const_cast<char*>(head.data() + h_off);
-      iov[iovcnt].iov_len = head.size() - h_off;
+    if (h_off < head_len) {
+      iov[iovcnt].iov_base = const_cast<char*>(head + h_off);
+      iov[iovcnt].iov_len = head_len - h_off;
       iovcnt++;
     }
-    if (b_off < body.size()) {
-      iov[iovcnt].iov_base = const_cast<char*>(body.data() + b_off);
-      iov[iovcnt].iov_len = body.size() - b_off;
+    if (b_off < body_len) {
+      iov[iovcnt].iov_base = const_cast<char*>(body + b_off);
+      iov[iovcnt].iov_len = body_len - b_off;
       iovcnt++;
     }
     struct msghdr msg;
@@ -99,18 +100,24 @@ static bool send_all_pair(int fd, const std::string& head,
     }
     if (n == 0) return false;
     size_t sent = static_cast<size_t>(n);
-    if (h_off < head.size()) {
-      size_t take = head.size() - h_off;
+    if (h_off < head_len) {
+      size_t take = head_len - h_off;
       if (sent <= take) {
         h_off += sent;
         continue;
       }
-      h_off = head.size();
+      h_off = head_len;
       sent -= take;
     }
     b_off += sent;
   }
   return true;
+}
+
+static bool send_all_pair(int fd, const std::string& head,
+                          const std::string& body) {
+  return send_all_pair_len(fd, head.data(), head.size(), body.data(),
+                           body.size());
 }
 
 static bool read_http_message(int fd, std::string& out_head,
@@ -901,36 +908,197 @@ bool KvHttpServer::restore_slot_into_upstream(
  * for 2..16 slots) prevents indefinite stalling while eliminating >2 s upstream
  * restore starvation spikes at -np 16; zero wait when active_restores_ == 0 or
  * in single-slot mode. */
+uint32_t KvHttpServer::burst_coalesce_ms() noexcept {
+  static int cached = -1;
+  if (cached < 0) {
+    const char* env = std::getenv("METAFLUX_KVD_BURST_COALESCE_MS");
+    if (env != nullptr && env[0] != '\0') {
+      int v = std::atoi(env);
+      if (v < 0) v = 0;
+      if (v > 25) v = 25;
+      cached = v;
+    } else {
+      cached = 8;
+    }
+  }
+  return static_cast<uint32_t>(cached);
+}
+
+void KvHttpServer::release_ingress_parse_token() {
+  bool notify = false;
+  {
+    std::lock_guard<std::mutex> bk(burst_mu_);
+    if (ingress_parsing_ > 0U) {
+      ingress_parsing_--;
+      notify = (ingress_parsing_ == 0U && post_restore_pending_ == 0U &&
+                !burst_waiters_.empty());
+    }
+  }
+  if (notify) {
+    burst_cv_.notify_all();
+  }
+}
+
+void KvHttpServer::release_post_restore_token() {
+  bool notify = false;
+  {
+    std::lock_guard<std::mutex> bk(burst_mu_);
+    if (post_restore_pending_ > 0U) {
+      post_restore_pending_--;
+      notify = (ingress_parsing_ == 0U && post_restore_pending_ == 0U &&
+                !burst_waiters_.empty());
+    }
+  }
+  if (notify) {
+    burst_cv_.notify_all();
+  }
+}
+
+bool KvHttpServer::coalesce_and_send_last_byte(int ufd, char last_byte,
+                                               uint32_t cur_slots,
+                                               bool* ingress_token,
+                                               bool* post_restore_token) {
+  const uint32_t quiet_ms = burst_coalesce_ms();
+  if (quiet_ms == 0U || cur_slots <= 1U) {
+    if (ingress_token != nullptr && *ingress_token) {
+      *ingress_token = false;
+      release_ingress_parse_token();
+    }
+    if (post_restore_token != nullptr && *post_restore_token) {
+      *post_restore_token = false;
+      release_post_restore_token();
+    }
+    return send_all(ufd, &last_byte, 1U);
+  }
+
+  BurstWaiter waiter;
+  waiter.fd = ufd;
+  waiter.last_byte = last_byte;
+
+  const uint32_t hard_cap_ms =
+      (cur_slots * 4U > 40U) ? (cur_slots * 4U) : 40U;
+  const auto hard_deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(hard_cap_ms);
+  std::unique_lock<std::mutex> lk(burst_mu_);
+  if (ingress_token != nullptr && *ingress_token) {
+    *ingress_token = false;
+    if (ingress_parsing_ > 0U) ingress_parsing_--;
+  }
+  if (post_restore_token != nullptr && *post_restore_token) {
+    *post_restore_token = false;
+    if (post_restore_pending_ > 0U) post_restore_pending_--;
+  }
+  burst_waiters_.push_back(&waiter);
+  burst_activity_seq_++;
+  burst_cv_.notify_all();
+
+  auto flush_batch_locked = [&]() {
+    std::vector<BurstWaiter*> batch;
+    batch.swap(burst_waiters_);
+    lk.unlock();
+    for (BurstWaiter* w : batch) {
+      w->send_ok = send_all(w->fd, &w->last_byte, 1U);
+    }
+    lk.lock();
+    for (BurstWaiter* w : batch) {
+      w->released = true;
+    }
+    burst_cv_.notify_all();
+  };
+
+  for (;;) {
+    if (waiter.released) {
+      return waiter.send_ok;
+    }
+    if (!running_.load()) {
+      auto it = std::find(burst_waiters_.begin(), burst_waiters_.end(), &waiter);
+      if (it != burst_waiters_.end()) {
+        burst_waiters_.erase(it);
+        return false;
+      }
+      /* Already swapped into another thread's active <15us flush batch; wait until done. */
+      burst_cv_.wait(lk, [&]() { return waiter.released; });
+      return waiter.send_ok;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (burst_waiters_.size() >= cur_slots || now >= hard_deadline) {
+      flush_batch_locked();
+      return waiter.send_ok;
+    }
+    if (ingress_parsing_ > 0U || post_restore_pending_ > 0U) {
+      burst_cv_.wait_until(lk, hard_deadline, [&]() {
+        return waiter.released || !running_.load() ||
+               burst_waiters_.size() >= cur_slots ||
+               (ingress_parsing_ == 0U && post_restore_pending_ == 0U);
+      });
+    } else {
+      const uint64_t seq = burst_activity_seq_;
+      auto quiet_deadline = now + std::chrono::milliseconds(quiet_ms);
+      if (quiet_deadline > hard_deadline) quiet_deadline = hard_deadline;
+      const bool woke = burst_cv_.wait_until(lk, quiet_deadline, [&]() {
+        return waiter.released || !running_.load() ||
+               burst_waiters_.size() >= cur_slots ||
+               ingress_parsing_ > 0U || post_restore_pending_ > 0U ||
+               burst_activity_seq_ != seq;
+      });
+      if (!woke && !waiter.released && running_.load() &&
+          ingress_parsing_ == 0U && post_restore_pending_ == 0U &&
+          burst_activity_seq_ == seq) {
+        flush_batch_locked();
+        return waiter.send_ok;
+      }
+    }
+  }
+}
+
 bool KvHttpServer::restore_slot_parallel_coalesced(const std::string& model,
                                                    const std::string& prefix_key,
                                                    uint64_t slot_id,
                                                    const std::string& res_key,
-                                                   uint32_t cur_slots) {
+                                                   uint32_t cur_slots,
+                                                   bool* out_post_restore_token) {
+  if (out_post_restore_token != nullptr) *out_post_restore_token = false;
+  const bool want_burst = (burst_coalesce_ms() > 0U && cur_slots > 1U &&
+                           out_post_restore_token != nullptr);
   {
     std::lock_guard<std::mutex> rg(restore_gate_mu_);
     active_restores_++;
   }
-  bool ok = false;
-  {
-    struct ActiveRestoreGuard {
-      KvHttpServer* srv;
-      ~ActiveRestoreGuard() {
-        std::lock_guard<std::mutex> rg(srv->restore_gate_mu_);
-        if (srv->active_restores_ > 0U && --srv->active_restores_ == 0U) {
-          srv->restore_gate_cv_.notify_all();
-        }
-      }
-    } guard{this};
-    ok = restore_slot_into_upstream(model, prefix_key, slot_id, nullptr,
-                                    nullptr, nullptr, true);
-    if (ok) {
-      set_slot_resident_key(slot_id, res_key);
-    }
-  }
+  bool ok = restore_slot_into_upstream(model, prefix_key, slot_id, nullptr,
+                                       nullptr, nullptr, true);
   if (ok) {
+    set_slot_resident_key(slot_id, res_key);
+  }
+  bool my_handoff = false;
+  {
     std::unique_lock<std::mutex> rg(restore_gate_mu_);
     if (active_restores_ > 0U) {
+      active_restores_--;
+    }
+    if (active_restores_ == 0U) {
+      if (want_burst) {
+        const uint32_t self_add = ok ? 1U : 0U;
+        const uint32_t total =
+            static_cast<uint32_t>(restore_handoffs_.size()) + self_add;
+        if (total > 0U) {
+          std::lock_guard<std::mutex> bk(burst_mu_);
+          post_restore_pending_ += total;
+          burst_activity_seq_++;
+        }
+        for (bool* h : restore_handoffs_) {
+          *h = true;
+        }
+        restore_handoffs_.clear();
+        if (self_add > 0U) {
+          my_handoff = true;
+        }
+      }
+      restore_gate_cv_.notify_all();
+    } else if (ok) {
       const uint64_t my_epoch = restore_gate_epoch_;
+      if (want_burst) {
+        restore_handoffs_.push_back(&my_handoff);
+      }
       uint32_t cap_ms = cur_slots * 100U;
       if (cap_ms < 600U) cap_ms = 600U;
       if (cap_ms > 1600U) cap_ms = 1600U;
@@ -941,9 +1109,31 @@ bool KvHttpServer::restore_slot_parallel_coalesced(const std::string& model,
           });
       if (!drained && active_restores_ > 0U && restore_gate_epoch_ == my_epoch) {
         restore_gate_epoch_++;
+        if (want_burst && !restore_handoffs_.empty()) {
+          {
+            std::lock_guard<std::mutex> bk(burst_mu_);
+            post_restore_pending_ +=
+                static_cast<uint32_t>(restore_handoffs_.size());
+            burst_activity_seq_++;
+          }
+          for (bool* h : restore_handoffs_) {
+            *h = true;
+          }
+          restore_handoffs_.clear();
+        }
         restore_gate_cv_.notify_all();
       }
+      if (want_burst && !my_handoff) {
+        auto it = std::find(restore_handoffs_.begin(), restore_handoffs_.end(),
+                            &my_handoff);
+        if (it != restore_handoffs_.end()) {
+          restore_handoffs_.erase(it);
+        }
+      }
     }
+  }
+  if (out_post_restore_token != nullptr) {
+    *out_post_restore_token = my_handoff;
   }
   return ok;
 }
@@ -1086,6 +1276,7 @@ int KvHttpServer::start() {
 void KvHttpServer::stop() {
   running_.store(false);
   restore_gate_cv_.notify_all();
+  burst_cv_.notify_all();
   if (listen_fd_ >= 0) {
     shutdown(listen_fd_, SHUT_RDWR);
     close(listen_fd_);
@@ -1310,6 +1501,11 @@ void KvHttpServer::serve_forever() {
     }
     set_tcp_nodelay(cfd);
     {
+      std::lock_guard<std::mutex> bk(burst_mu_);
+      ingress_parsing_++;
+      burst_activity_seq_++;
+    }
+    {
       std::lock_guard<std::mutex> lk(clients_mu_);
       active_clients_++;
     }
@@ -1373,7 +1569,10 @@ bool KvHttpServer::http_post_upstream(const std::string& path,
 bool KvHttpServer::http_post_upstream_isolated(const std::string& path,
                                                const std::string& body,
                                                int& out_status,
-                                               std::string& out_resp_body) {
+                                               std::string& out_resp_body,
+                                               uint32_t coalesce_slots,
+                                               bool* ingress_token,
+                                               bool* post_restore_token) {
   out_status = 502;
   out_resp_body.clear();
   int fd = connect_upstream();
@@ -1385,7 +1584,17 @@ bool KvHttpServer::http_post_upstream_isolated(const std::string& path,
       << "Content-Length: " << body.size() << "\r\n"
       << "Connection: close\r\n\r\n";
   std::string hdr = req.str();
-  if (!send_all_pair(fd, hdr, body)) {
+  const bool use_coalesce =
+      (coalesce_slots > 1U && burst_coalesce_ms() > 0U && !body.empty());
+  if (use_coalesce) {
+    if (!send_all_pair_len(fd, hdr.data(), hdr.size(), body.data(),
+                           body.size() - 1U) ||
+        !coalesce_and_send_last_byte(fd, body.back(), coalesce_slots,
+                                     ingress_token, post_restore_token)) {
+      close(fd);
+      return false;
+    }
+  } else if (!send_all_pair(fd, hdr, body)) {
     close(fd);
     return false;
   }
@@ -1428,7 +1637,10 @@ bool KvHttpServer::http_get_upstream(const std::string& path, int& out_status,
 
 bool KvHttpServer::stream_proxy_upstream(int client_fd, const std::string& path,
                                          const std::string& body,
-                                         bool* out_http_ok) {
+                                         bool* out_http_ok,
+                                         uint32_t coalesce_slots,
+                                         bool* ingress_token,
+                                         bool* post_restore_token) {
   if (out_http_ok != nullptr) *out_http_ok = false;
   int fd = connect_upstream();
   if (fd < 0) return false;
@@ -1439,7 +1651,17 @@ bool KvHttpServer::stream_proxy_upstream(int client_fd, const std::string& path,
       << "Content-Length: " << body.size() << "\r\n"
       << "Connection: close\r\n\r\n";
   std::string hdr = req.str();
-  if (!send_all_pair(fd, hdr, body)) {
+  const bool use_coalesce =
+      (coalesce_slots > 1U && burst_coalesce_ms() > 0U && !body.empty());
+  if (use_coalesce) {
+    if (!send_all_pair_len(fd, hdr.data(), hdr.size(), body.data(),
+                           body.size() - 1U) ||
+        !coalesce_and_send_last_byte(fd, body.back(), coalesce_slots,
+                                     ingress_token, post_restore_token)) {
+      close(fd);
+      return false;
+    }
+  } else if (!send_all_pair(fd, hdr, body)) {
     close(fd);
     return false;
   }
@@ -1472,6 +1694,18 @@ bool KvHttpServer::stream_proxy_upstream(int client_fd, const std::string& path,
 }
 
 void KvHttpServer::handle_client(int client_fd) {
+  bool has_ingress = true;
+  struct IngressGuard {
+    KvHttpServer* srv;
+    bool* flag;
+    ~IngressGuard() {
+      if (*flag) {
+        *flag = false;
+        srv->release_ingress_parse_token();
+      }
+    }
+  } ingress_guard{this, &has_ingress};
+
   std::string head;
   std::string body;
   if (!read_http_message(client_fd, head, body, nullptr, true)) return;
@@ -1485,6 +1719,10 @@ void KvHttpServer::handle_client(int client_fd) {
   std::string route_path = strip_query_path(path);
 
   if (method == "OPTIONS") {
+    if (has_ingress) {
+      has_ingress = false;
+      release_ingress_parse_token();
+    }
     const char* cors =
         "HTTP/1.1 204 No Content\r\n"
         "Access-Control-Allow-Origin: *\r\n"
@@ -1524,18 +1762,39 @@ void KvHttpServer::handle_client(int client_fd) {
       cur_slots = num_slots_;
     }
     const bool par_slots = (cur_slots > 1U);
+    if (!par_slots && has_ingress) {
+      has_ingress = false;
+      release_ingress_parse_token();
+    }
 
     bool restored_from_nvme = false;
     bool resident_hit = false;
+    bool has_post_restore = false;
+    struct PostRestoreGuard {
+      KvHttpServer* srv;
+      bool* flag;
+      ~PostRestoreGuard() {
+        if (*flag) {
+          *flag = false;
+          srv->release_post_restore_token();
+        }
+      }
+    } post_restore_guard{this, &has_post_restore};
+
     if (has_key) {
       std::string cur_res = get_slot_resident_key(slot_id);
       if (!force_restore && !cur_res.empty() && cur_res == res_key) {
         resident_hit = true;
         slot_resident_skips_.fetch_add(1U);
       } else if (engine_.has_prefix_state(model, prefix_key)) {
+        if (has_ingress) {
+          has_ingress = false;
+          release_ingress_parse_token();
+        }
         if (par_slots) {
           restored_from_nvme = restore_slot_parallel_coalesced(
-              model, prefix_key, slot_id, res_key, cur_slots);
+              model, prefix_key, slot_id, res_key, cur_slots,
+              &has_post_restore);
         } else {
           std::lock_guard<std::mutex> up_lk(upstream_mu_);
           if (restore_slot_into_upstream(model, prefix_key, slot_id, nullptr,
@@ -1555,7 +1814,18 @@ void KvHttpServer::handle_client(int client_fd) {
         (cur_slots > 1U && !has_explicit_slot) ? inject_json_id_slot(body, slot_id) : body;
 
     bool http_ok = false;
-    bool streamed_ok = stream_proxy_upstream(client_fd, path, fwd_body, &http_ok);
+    bool streamed_ok = stream_proxy_upstream(
+        client_fd, path, fwd_body, &http_ok, cur_slots,
+        has_ingress ? &has_ingress : nullptr,
+        has_post_restore ? &has_post_restore : nullptr);
+    if (has_ingress) {
+      has_ingress = false;
+      release_ingress_parse_token();
+    }
+    if (has_post_restore) {
+      has_post_restore = false;
+      release_post_restore_token();
+    }
     if (!streamed_ok && !http_ok) {
       const char* err =
           "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 31\r\nConnection: "
@@ -1587,7 +1857,8 @@ void KvHttpServer::handle_client(int client_fd) {
   int status = 200;
   std::string ctype = "application/json";
   std::string resp_body =
-      handle_request(method, path, head, body, status, ctype);
+      handle_request(method, path, head, body, status, ctype,
+                     has_ingress ? &has_ingress : nullptr);
 
   std::ostringstream resp;
   resp << "HTTP/1.1 " << status << " " << status_text(status) << "\r\n"
@@ -1604,11 +1875,20 @@ std::string KvHttpServer::handle_request(const std::string& method,
                                          const std::string& head,
                                          const std::string& body,
                                          int& out_status,
-                                         std::string& out_content_type) {
+                                         std::string& out_content_type,
+                                         bool* ingress_token) {
   out_content_type = "application/json";
   std::string route_path = strip_query_path(path);
 
+  auto release_ing = [&]() {
+    if (ingress_token != nullptr && *ingress_token) {
+      *ingress_token = false;
+      release_ingress_parse_token();
+    }
+  };
+
   if (method == "GET" && route_path == "/health") {
+    release_ing();
     out_status = 200;
     return "{\"status\":\"ok\",\"service\":\"metaflux-kvd\"}";
   }
@@ -1617,6 +1897,7 @@ std::string KvHttpServer::handle_request(const std::string& method,
   if (method == "GET" &&
       (route_path == "/v1/models" || route_path == "/models" ||
        route_path == "/props" || route_path == "/slots")) {
+    release_ing();
     std::string up_resp;
     if (!http_get_upstream(path, out_status, up_resp)) {
       out_status = 502;
@@ -1626,6 +1907,7 @@ std::string KvHttpServer::handle_request(const std::string& method,
   }
 
   if (method == "GET" && route_path == "/v1/nvme/status") {
+    release_ing();
     out_status = 200;
     mf_kvstore_stats_t st = engine_.stats();
     uint32_t nslots = 1U;
@@ -1661,6 +1943,7 @@ std::string KvHttpServer::handle_request(const std::string& method,
   }
 
   if (method == "POST" && route_path == "/v1/kv/invalidate") {
+    release_ing();
     std::lock_guard<std::mutex> lk(slots_mu_);
     for (size_t i = 0U; i < kMaxSlots; ++i) {
       slot_states_[i].resident_key.clear();
@@ -1671,6 +1954,7 @@ std::string KvHttpServer::handle_request(const std::string& method,
 
   if (method == "POST" &&
       (route_path == "/v1/kv/save" || route_path == "/v1/kv/restore")) {
+    release_ing();
     std::string model = cfg_.default_model;
     std::string prefix_key;
     uint64_t slot_id = cfg_.default_slot_id;
@@ -1756,18 +2040,35 @@ std::string KvHttpServer::handle_request(const std::string& method,
       cur_slots = num_slots_;
     }
     const bool par_slots = (cur_slots > 1U);
+    if (!par_slots) {
+      release_ing();
+    }
 
     bool restored_from_nvme = false;
     bool resident_hit = false;
+    bool has_post_restore = false;
+    struct PostRestoreGuard {
+      KvHttpServer* srv;
+      bool* flag;
+      ~PostRestoreGuard() {
+        if (*flag) {
+          *flag = false;
+          srv->release_post_restore_token();
+        }
+      }
+    } post_restore_guard{this, &has_post_restore};
+
     if (has_key) {
       std::string cur_res = get_slot_resident_key(slot_id);
       if (!force_restore && !cur_res.empty() && cur_res == res_key) {
         resident_hit = true;
         slot_resident_skips_.fetch_add(1U);
       } else if (engine_.has_prefix_state(model, prefix_key)) {
+        release_ing();
         if (par_slots) {
           restored_from_nvme = restore_slot_parallel_coalesced(
-              model, prefix_key, slot_id, res_key, cur_slots);
+              model, prefix_key, slot_id, res_key, cur_slots,
+              &has_post_restore);
         } else {
           std::lock_guard<std::mutex> up_lk(upstream_mu_);
           if (restore_slot_into_upstream(model, prefix_key, slot_id, nullptr,
@@ -1790,10 +2091,17 @@ std::string KvHttpServer::handle_request(const std::string& method,
     std::string up_resp;
     bool posted = false;
     if (cur_slots > 1U) {
-      posted = http_post_upstream_isolated(path, fwd_body, up_st, up_resp);
+      posted = http_post_upstream_isolated(
+          path, fwd_body, up_st, up_resp, cur_slots, ingress_token,
+          has_post_restore ? &has_post_restore : nullptr);
     } else {
       std::lock_guard<std::mutex> up_lk(upstream_mu_);
       posted = http_post_upstream(path, fwd_body, up_st, up_resp);
+    }
+    release_ing();
+    if (has_post_restore) {
+      has_post_restore = false;
+      release_post_restore_token();
     }
     if (!posted) {
       out_status = 502;
