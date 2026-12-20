@@ -21,6 +21,7 @@
 //     inter-stage pipeline barriers, and global scores[] write/read round-trips!
 //   - Reuses PcKvSparseScoreF16 layout verbatim: scores_addr (or desc[6]) = dst_idx_addr,
 //     n_q = total_k (pages to select).
+layout(constant_id = 0) const uint SPEC_MAX_ACTIVE = 1024u;
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32In {
@@ -75,8 +76,8 @@ layout(push_constant, std430) uniform Push {
 } pc;
 
 shared float s_q[128];
-shared uint s_keys[1024];
-shared uint s_pids[1024];
+shared uint s_keys[SPEC_MAX_ACTIVE];
+shared uint s_pids[SPEC_MAX_ACTIVE];
 shared uint s_active_bits[128];
 shared uint s_partial_bits[128];
 shared uint s_hist[256];
@@ -174,7 +175,7 @@ void main() {
   const bool emit_page_az = unified_mask && ((pc.flags & 524288u) != 0u);
   const bool fast_fp = (pc.flags & 1048576u) != 0u;
   const uint n = pc.max_pages;
-  if (n == 0u || n > (unified_mask ? 4096u : 1024u) || pc.total_k == 0u) {
+  if (n == 0u || n > (unified_mask ? 4096u : SPEC_MAX_ACTIVE) || pc.total_k == 0u) {
     return;
   }
 
@@ -216,10 +217,10 @@ void main() {
   uint valid_tokens = eff_n_kv;
   uint scan_n = 0u;
   if (unified_mask) {
-    const uint64_t cached_pids_slot = cached_pids_base + uint64_t(gl_WorkGroupID.x) * 8192ul;
+    const uint64_t cached_pids_slot = cached_pids_base + uint64_t(gl_WorkGroupID.x) * 16384ul;
     if (cache_pids_read) {
       U32In Cp = U32In(cached_pids_slot);
-      const uint num_active = min(Cp.data[0], 1024u);
+      const uint num_active = min(Cp.data[0], SPEC_MAX_ACTIVE);
       if (num_active <= k_eff) {
         I32Out DstIdx = I32Out(dst_idx_addr);
         for (uint i = tid; i < k_eff; i += 128u) {
@@ -302,7 +303,7 @@ void main() {
       while (bits != 0u) {
         const uint b = findLSB(bits);
         bits &= bits - 1u;
-        if (dst < 1024u) {
+        if (dst < SPEC_MAX_ACTIVE) {
           const uint pid = (tid << 5u) + b;
           const uint pflag = ((w_part >> b) & 1u) << 31u;
           s_pids[dst] = pid | pflag;
@@ -313,7 +314,7 @@ void main() {
         s_num_active = sg_base + sg_inc;
       }
       barrier();
-      const uint num_active = min(s_num_active, 1024u);
+      const uint num_active = min(s_num_active, SPEC_MAX_ACTIVE);
       if (cache_pids_write) {
         U32Buf Cp = U32Buf(cached_pids_slot);
         if (tid == 0u) {

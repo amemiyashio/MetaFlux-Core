@@ -5398,6 +5398,219 @@ static void run_gpu_draft_q50_k896_gqa64_parity_test(void) {
   }
 }
 
+static void run_gpu_128k_yarn_and_topk2048_parity_test(void) {
+  mf_compute_context ctx = mf_vk_direct_context();
+
+  /* 1. 4x YaRN Cody-Waite Parity across full 128K range (pos = 0..131071) */
+  {
+    const uint32_t n_tokens = 6U;
+    const uint32_t n_head = 4U;
+    const uint32_t head_dim = 128U;
+    const uint32_t pairs = head_dim / 2U;
+    const uint32_t rows = n_tokens * n_head;
+    const int n_ctx_orig = 32768;
+    const float freq_base = 1000000.0f;
+    const float freq_scale = 0.25f; /* 4x YaRN: 32K -> 128K */
+    const float ext_factor = 1.0f;
+    const float beta_fast = 32.0f;
+    const float beta_slow = 1.0f;
+    const float mscale = 1.0f + 0.1f * logf(1.0f / freq_scale);
+    float corr_low = floorf(yarn_corr_dim_ref((int)head_dim, n_ctx_orig, beta_fast, freq_base));
+    float corr_high = ceilf(yarn_corr_dim_ref((int)head_dim, n_ctx_orig, beta_slow, freq_base));
+    if (corr_low < 0.0f) corr_low = 0.0f;
+    if (corr_high > (float)(head_dim - 1U)) corr_high = (float)(head_dim - 1U);
+
+    void *src_h = NULL, *dst_h = NULL, *pos_h = NULL;
+    uint64_t src_v = 0ULL, dst_v = 0ULL, pos_v = 0ULL;
+    const size_t x_b = (size_t)rows * head_dim * sizeof(float);
+    assert(mf_vk_direct_alloc_host_cached(x_b, &src_h, &src_v) == 0);
+    assert(mf_vk_direct_alloc_host_cached(x_b, &dst_h, &dst_v) == 0);
+    assert(mf_vk_direct_alloc_host_cached(4096U, &pos_h, &pos_v) == 0);
+
+    float* x = (float*)src_h;
+    float* y = (float*)dst_h;
+    int32_t* pos = (int32_t*)pos_h;
+    const int32_t test_pos[6] = {0, 32767, 65535, 98303, 114688, 131071};
+    for (uint32_t t = 0U; t < n_tokens; ++t) pos[t] = test_pos[t];
+    for (uint32_t i = 0U; i < rows * head_dim; ++i) {
+      x[i] = sinf((float)i * 0.113f) * 0.8f + cosf((float)i * 0.047f) * 0.25f;
+      y[i] = 0.0f;
+    }
+
+    mf_compute_rope_yarn_request yreq;
+    memset(&yreq, 0, sizeof(yreq));
+    yreq.base.dst = dst_v;
+    yreq.base.src = src_v;
+    yreq.base.rows = rows;
+    yreq.base.n_head = n_head;
+    yreq.base.head_dim = head_dim;
+    yreq.base.n_dims = head_dim;
+    yreq.base.n_tokens = n_tokens;
+    yreq.base.positions = pos;
+    yreq.base.positions_va = pos_v;
+    yreq.base.freq_base = freq_base;
+    yreq.base.freq_scale = freq_scale;
+    yreq.base.attn_factor = mscale;
+    yreq.ext_factor = ext_factor;
+    yreq.corr_low = corr_low;
+    yreq.corr_high = corr_high;
+    assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_ROPE, &yreq, sizeof(yreq), NULL, 0U) ==
+           MF_BACKEND_SUCCESS);
+    assert(mf_vk_queue_flush());
+
+    const float theta_scale = powf(freq_base, -2.0f / (float)head_dim);
+    double worst = 0.0;
+    for (uint32_t t = 0U; t < n_tokens; ++t) {
+      float theta = (float)pos[t];
+      for (uint32_t p = 0U; p < pairs; ++p) {
+        const double ti = (double)freq_scale * (double)theta;
+        const double yd = ((double)p - (double)corr_low) /
+                          fmax(0.001, (double)corr_high - (double)corr_low);
+        const double rm = (1.0 - fmin(1.0, fmax(0.0, yd))) * (double)ext_factor;
+        const double ang = ti * (1.0 - rm) + (double)theta * rm;
+        const double cs = cos(ang) * (double)mscale;
+        const double sn = sin(ang) * (double)mscale;
+        for (uint32_t h = 0U; h < n_head; ++h) {
+          const size_t base = ((size_t)t * n_head + h) * head_dim;
+          const double x0 = (double)x[base + p];
+          const double x1 = (double)x[base + p + pairs];
+          const double r0 = x0 * cs - x1 * sn;
+          const double r1 = x0 * sn + x1 * cs;
+          const double e0 = fabs((double)y[base + p] - r0);
+          const double e1 = fabs((double)y[base + p + pairs] - r1);
+          if (e0 > worst) worst = e0;
+          if (e1 > worst) worst = e1;
+        }
+        theta *= theta_scale;
+      }
+    }
+    printf("GPU-Native 128K 4x YaRN RoPE Parity (pos=0..131071): worst_err=%.3e (PASS)\n", worst);
+    fflush(stdout);
+    assert(worst < 1e-4);
+
+    (void)mf_vk_direct_free(pos_h, 4096U);
+    (void)mf_vk_direct_free(dst_h, x_b);
+    (void)mf_vk_direct_free(src_h, x_b);
+  }
+
+  /* 2. Full 128K (n_kv=131072, 2048 pages) SH_KV_SPARSE_SCORE_TOPK_2048 + Split Q8_0/Q4_0 WMMA
+   *    Planted needle at page 1537 (token 98368 > 65536) verified across cold + warm FAST_FP pass. */
+  {
+    const uint32_t dv = 128U;
+    const uint32_t n_head = 28U;
+    const uint32_t n_head_kv = 4U;
+    const uint32_t n_kv = 131072U;
+    const uint32_t needle_page = 1537U;
+    const uint32_t needle_tok0 = needle_page * 64U;
+    const size_t q_b = (size_t)n_head * dv * sizeof(float);
+    const size_t k_row_b = (size_t)n_head_kv * 136U;
+    const size_t v_row_b = (size_t)n_head_kv * 72U;
+    const size_t k_b = (size_t)n_kv * k_row_b;
+    const size_t v_b = (size_t)n_kv * v_row_b;
+
+    void *q_h = NULL, *k_h = NULL, *v_h = NULL, *o1_h = NULL, *o2_h = NULL;
+    uint64_t q_v = 0ULL, k_v = 0ULL, v_v = 0ULL, o1_v = 0ULL, o2_v = 0ULL;
+    assert(mf_vk_direct_alloc_host_cached(q_b, &q_h, &q_v) == 0);
+    assert(mf_vk_direct_alloc_host_cached(k_b, &k_h, &k_v) == 0);
+    assert(mf_vk_direct_alloc_host_cached(v_b, &v_h, &v_v) == 0);
+    assert(mf_vk_direct_alloc_host_cached(q_b, &o1_h, &o1_v) == 0);
+    assert(mf_vk_direct_alloc_host_cached(q_b, &o2_h, &o2_v) == 0);
+
+    memset(k_h, 0, k_b);
+    memset(v_h, 0, v_b);
+    float* qf = (float*)q_h;
+    for (uint32_t h = 0U; h < n_head; ++h) {
+      for (uint32_t d = 0U; d < dv; ++d) {
+        qf[(size_t)h * dv + d] = ((d & 3U) == 0U) ? 1.5f : 0.0f;
+      }
+    }
+    /* Plant sharp matching Q8_0 K and distinct Q4_0 V at needle_page (all 64 tokens). */
+    const uint16_t k_d16 = test_f32_to_f16(0.25f);
+    const uint16_t v_d16 = test_f32_to_f16(0.125f);
+    uint8_t* kq = (uint8_t*)k_h;
+    uint8_t* vq = (uint8_t*)v_h;
+    for (uint32_t t = 0U; t < 64U; ++t) {
+      const uint32_t tok = needle_tok0 + t;
+      for (uint32_t kh = 0U; kh < n_head_kv; ++kh) {
+        for (uint32_t b = 0U; b < 4U; ++b) {
+          uint8_t* kb = kq + (size_t)tok * k_row_b + (size_t)kh * 136U + (size_t)b * 34U;
+          kb[0] = (uint8_t)(k_d16 & 0xFFU);
+          kb[1] = (uint8_t)(k_d16 >> 8U);
+          for (uint32_t e = 0U; e < 32U; ++e) {
+            kb[2U + e] = (uint8_t)((e & 3U) == 0U ? (int8_t)64 : (int8_t)0);
+          }
+          uint8_t* vb = vq + (size_t)tok * v_row_b + (size_t)kh * 72U + (size_t)b * 18U;
+          vb[0] = (uint8_t)(v_d16 & 0xFFU);
+          vb[1] = (uint8_t)(v_d16 >> 8U);
+          /* lo nibble (elems 0..15): +7 -> +0.875; hi nibble (elems 16..31): -5 -> -0.625 */
+          for (uint32_t e = 0U; e < 16U; ++e) {
+            vb[2U + e] = (uint8_t)((15U) | (3U << 4U));
+          }
+        }
+      }
+    }
+
+    mf_compute_attention_request areq;
+    memset(&areq, 0, sizeof(areq));
+    areq.out = o1_v;
+    areq.q = q_v;
+    areq.k = k_v;
+    areq.v = v_v;
+    areq.dv = dv;
+    areq.n_kv = n_kv;
+    areq.n_head = n_head;
+    areq.n_head_kv = n_head_kv;
+    areq.n_q = 1U;
+    areq.scale = 1.0f / sqrtf((float)dv);
+    areq.q_st_t = n_head * dv;
+    areq.q_st_h = dv;
+    areq.kv_st_k = n_head_kv;
+    areq.kv_st_g = 1U;
+    areq.out_st_h = dv;
+    areq.out_st_t = n_head * dv;
+    areq.mask_pass = 16U | 4U | 256U | 512U; /* causal + K=Q8_0 + V=Q4_0 + split_kv */
+
+    /* Pass 1 (cold landmark build + SH_KV_SPARSE_SCORE_TOPK_2048) */
+    assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_ATTENTION, &areq, sizeof(areq), NULL, 0U) ==
+           MF_BACKEND_SUCCESS);
+    assert(mf_vk_queue_flush());
+
+    /* Pass 2 (warm FAST_FP + SH_KV_SPARSE_SCORE_TOPK_2048) */
+    areq.out = o2_v;
+    assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_ATTENTION, &areq, sizeof(areq), NULL, 0U) ==
+           MF_BACKEND_SUCCESS);
+    assert(mf_vk_queue_flush());
+
+    const float* g1 = (const float*)o1_h;
+    const float* g2 = (const float*)o2_h;
+    double w1 = 0.0, w2 = 0.0, wdiff = 0.0;
+    for (uint32_t h = 0U; h < n_head; ++h) {
+      for (uint32_t d = 0U; d < dv; ++d) {
+        const double want = ((d & 31U) < 16U) ? 0.875 : -0.625;
+        const size_t idx = (size_t)h * dv + d;
+        const double e1 = fabs((double)g1[idx] - want);
+        const double e2 = fabs((double)g2[idx] - want);
+        const double ed = fabs((double)g1[idx] - (double)g2[idx]);
+        if (e1 > w1) w1 = e1;
+        if (e2 > w2) w2 = e2;
+        if (ed > wdiff) wdiff = ed;
+      }
+    }
+    printf("128K SH_KV_SPARSE_SCORE_TOPK_2048 Needle Recovery (n_kv=131072, page=1537): cold=%.3e warm=%.3e diff=%.3e (PASS)\n",
+           w1, w2, wdiff);
+    fflush(stdout);
+    assert(w1 < 1e-3);
+    assert(w2 < 1e-3);
+    assert(wdiff < 1e-6);
+
+    (void)mf_vk_direct_free(o2_h, q_b);
+    (void)mf_vk_direct_free(o1_h, q_b);
+    (void)mf_vk_direct_free(v_h, v_b);
+    (void)mf_vk_direct_free(k_h, k_b);
+    (void)mf_vk_direct_free(q_h, q_b);
+  }
+}
+
 int main(void) {
   setenv("METAFLUX_NVME_SPARSE_EXEC", "1", 0);
   setenv("METAFLUX_NVME_SPARSE_MIN_CTX", "2048", 0);
@@ -5433,6 +5646,7 @@ int main(void) {
   run_gpu_w4_qkv_parity_test();
   run_gpu_w4_m1_wg64_parity_test();
   run_gpu_draft_q50_k896_gqa64_parity_test();
+  run_gpu_128k_yarn_and_topk2048_parity_test();
   run_gpu_w4_rows_wg128_parity_test();
   run_gpu_small_f32_tiled64_parity_test();
   run_gpu_small_f32_matmul_kv_parity_test();

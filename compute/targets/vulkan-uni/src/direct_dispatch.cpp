@@ -33,7 +33,7 @@ namespace {
 
 constexpr std::uint64_t kSyncTimeoutNs = UINT64_C(30000000000);
 constexpr std::size_t kHostCachedThresholdBytes = 512ULL * 1024ULL * 1024ULL;
-constexpr std::size_t kMaxSingleBufferBytes = 2ULL * 1024ULL * 1024ULL * 1024ULL;
+constexpr std::size_t kMaxSingleBufferBytes = 4ULL * 1024ULL * 1024ULL * 1024ULL;
 constexpr std::uint64_t kHostImportAlign = 4096ULL;
 
 enum ShaderId : std::uint32_t {
@@ -153,6 +153,7 @@ enum ShaderId : std::uint32_t {
   SH_FLASH_ATTN_GQA128_SPARSE_WMMA_F16_PAGED,
   SH_KV_SPARSE_SCORE_F16,
   SH_KV_SPARSE_SCORE_TOPK,
+  SH_KV_SPARSE_SCORE_TOPK_2048,
   SH_DEEP_SELECT_TOPK_F32,
   SH_FLASH_ATTN_GQA128_COMBINE,
   SH_FLASH_ATTN_GENERIC,
@@ -439,6 +440,8 @@ constexpr std::array<ShaderSpec, SH_COUNT> kShaderSpecs = {{
                      {{{0U, 5U}, {}, {}, {}}}),
     make_shader_spec("ggml_kv_sparse_score_f16", 104U),
     make_shader_spec("ggml_kv_sparse_score_topk", 104U),
+    make_spec_shader("ggml_kv_sparse_score_topk_2048", "ggml_kv_sparse_score_topk", 104U, 1U,
+                     {{{0U, 2048U}, {}, {}, {}}}),
     make_shader_spec("deep_select_topk_f32", 48U),
     make_shader_spec("ggml_flash_attn_gqa128_combine", 56U),
     make_shader_spec("ggml_flash_attn_generic", 112U),
@@ -3033,7 +3036,7 @@ bool ensure_gpu_sparse_scratch(std::uint32_t need_pages, std::uint32_t need_stre
     }
     if (sp.unified_pids_cpu == nullptr) {
       constexpr std::size_t kUnifiedPidsBytes =
-          static_cast<std::size_t>(GpuSparseState::kMaxBatchStreams) * 8192ULL;
+          static_cast<std::size_t>(GpuSparseState::kMaxBatchStreams) * 16384ULL;
       if (alloc_internal(kUnifiedPidsBytes, false, &sp.unified_pids_cpu, &sp.unified_pids_va) != 0) {
         return false;
       }
@@ -3399,8 +3402,8 @@ bool try_dispatch_gpu_sparse_attention(const mf_compute_attention_request* req,
   }
 
   // Stage 1+2: Fused single-pass Stream-Per-WG landmark scorer + in-LDS radix Top-K for n_q == 1
-  // (up to 65,536 tokens / 1024 pages): reads Q 1x, eliminates deep_select_topk_f32 + barrier!
-  if (req->n_q == 1U && launch_pages <= 1024U) {
+  // (up to 131,072 tokens / 2048 pages): reads Q 1x, eliminates deep_select_topk_f32 + barrier!
+  if (req->n_q == 1U && launch_pages <= 2048U) {
     PcKvSparseScoreF16 fpc{};
     fpc.q_addr = req->q;
     fpc.k_addr = req->k;
@@ -3422,7 +3425,9 @@ bool try_dispatch_gpu_sparse_attention(const mf_compute_attention_request* req,
         (eff_mask_pass & (1U | 4U | 8U | 512U)) | resolve_sparse_fast_fp_bit(layer);
     fpc.n_q = total_k;
     fpc.q_st_t = req->q_st_t;
-    if (!submit_shader(SH_KV_SPARSE_SCORE_TOPK, &fpc, sizeof(fpc), 1U, 1U, 1U, false, false)) {
+    const ShaderId topk_sh =
+        (launch_pages > 1024U) ? SH_KV_SPARSE_SCORE_TOPK_2048 : SH_KV_SPARSE_SCORE_TOPK;
+    if (!submit_shader(topk_sh, &fpc, sizeof(fpc), 1U, 1U, 1U, false, false)) {
       return false;
     }
     if (!g_tls_capturing) {
@@ -3761,7 +3766,9 @@ bool try_dispatch_gpu_sparse_attention_unified(
               page_az_bit | fast_fp_bit;
   fpc.n_q = total_k;
   fpc.q_st_t = req->mask_st_t;
-  if (!submit_shader(SH_KV_SPARSE_SCORE_TOPK, &fpc, sizeof(fpc), n_q, 1U, 1U, false, false)) {
+  const ShaderId disj_topk_sh =
+      (max_pages_cap > 1024U && n_q == 1U) ? SH_KV_SPARSE_SCORE_TOPK_2048 : SH_KV_SPARSE_SCORE_TOPK;
+  if (!submit_shader(disj_topk_sh, &fpc, sizeof(fpc), n_q, 1U, 1U, false, false)) {
     return false;
   }
 
@@ -4104,7 +4111,7 @@ bool try_dispatch_gpu_sparse_attention_unified_suffix(
   // in parallel (~290 us vs ~6,000 us on 1 WG!), then switch to single-dispatch SH_KV_SPARSE_SCORE_TOPK
   // (~55 us with pids_cache + fast_fp + Bit-30 PAGE_ALL_ZERO_MASK) on every subsequent warm turn!
   const bool cold_single_slot =
-      (num_segs == 1U) && !q_is_f16 && (launch_pages <= 1024U) && (launch_pages > total_k) &&
+      (num_segs == 1U) && !q_is_f16 && (launch_pages <= 2048U) && (launch_pages > total_k) &&
       (layer->warm_pages + 16U < launch_pages);
   if (cold_single_slot) {
     const std::uint32_t seg_nq = segs[0].q_len;
@@ -4221,8 +4228,10 @@ bool try_dispatch_gpu_sparse_attention_unified_suffix(
                 resolve_sparse_fast_fp_bit(layer);
     fpc.n_q = total_k;
     fpc.q_st_t = req->mask_st_t;
-    if (!submit_shader(SH_KV_SPARSE_SCORE_TOPK, &fpc, sizeof(fpc), num_segs, 1U, 1U, false,
-                       false)) {
+    const ShaderId suf_topk_sh =
+        (num_segs == 1U && max_pages_cap > 1024U) ? SH_KV_SPARSE_SCORE_TOPK_2048
+                                                  : SH_KV_SPARSE_SCORE_TOPK;
+    if (!submit_shader(suf_topk_sh, &fpc, sizeof(fpc), num_segs, 1U, 1U, false, false)) {
       return false;
     }
     layer->warm_pages = std::max(layer->warm_pages, launch_pages);
@@ -4783,7 +4792,7 @@ bool try_dispatch_gpu_sparse_attention_batch(
     }
   }
   const std::uint32_t batch_fast_fp_bit = all_streams_fast_fp ? 1048576U : 0U;
-  if (req->n_q == 1U && launch_pages <= 1024U && use_batched_desc) {
+  if (req->n_q == 1U && launch_pages <= 2048U && use_batched_desc) {
     std::uint64_t* d_cpu = nullptr;
     std::uint64_t d_va = 0U;
     if (alloc_gpu_sparse_desc_slot(&d_cpu, &d_va)) {
@@ -4812,13 +4821,14 @@ bool try_dispatch_gpu_sparse_attention_batch(
       fpc.flags = (eff_mask_pass & (1U | 4U | 8U | 512U)) | 8192U | batch_fast_fp_bit;
       fpc.n_q = total_k;
       fpc.q_st_t = req->q_st_t;
-      if (!submit_shader(SH_KV_SPARSE_SCORE_TOPK, &fpc, sizeof(fpc), n_streams, 1U, 1U, false,
-                         false)) {
+      const ShaderId btopk_sh =
+          (launch_pages > 1024U) ? SH_KV_SPARSE_SCORE_TOPK_2048 : SH_KV_SPARSE_SCORE_TOPK;
+      if (!submit_shader(btopk_sh, &fpc, sizeof(fpc), n_streams, 1U, 1U, false, false)) {
         return false;
       }
       fused_score_topk_done = true;
     }
-  } else if (req->n_q > 1U && launch_pages <= 1024U && use_batched_desc && !g_tls_capturing &&
+  } else if (req->n_q > 1U && launch_pages <= 2048U && use_batched_desc && !g_tls_capturing &&
              all_streams_warm && req->mask != 0U && (eff_mask_pass & 1U) != 0U &&
              (req->mask & 3ULL) == 0ULL && (req->mask_st_t & 1U) == 0U &&
              (breq->mask_stride_s & 3ULL) == 0ULL) {
@@ -4867,8 +4877,9 @@ bool try_dispatch_gpu_sparse_attention_batch(
                   (q_is_f16_b ? 32768U : 0U) | 65536U | 524288U | batch_fast_fp_bit;
       fpc.n_q = total_k;
       fpc.q_st_t = req->mask_st_t;
-      if (!submit_shader(SH_KV_SPARSE_SCORE_TOPK, &fpc, sizeof(fpc), n_streams, 1U, 1U, false,
-                         false)) {
+      const ShaderId btopk_sh2 =
+          (launch_pages > 1024U) ? SH_KV_SPARSE_SCORE_TOPK_2048 : SH_KV_SPARSE_SCORE_TOPK;
+      if (!submit_shader(btopk_sh2, &fpc, sizeof(fpc), n_streams, 1U, 1U, false, false)) {
         return false;
       }
       fused_score_topk_done = true;

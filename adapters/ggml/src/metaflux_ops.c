@@ -475,9 +475,11 @@ static bool mf_attn_shape(const struct ggml_tensor * node, uint32_t * d, uint32_
  * by splitting command submissions asynchronously (zero CPU wait / zero GPU drain!)
  * so every GPU CS stays well under ~1.0s even at 64K+ context. */
 static void mf_maybe_flush_heavy_quant_prefill(uint32_t n_q, uint32_t n_kv, bool kv_quant) {
-    if (n_q > 1U && kv_quant && (uint64_t) n_q * (uint64_t) n_kv >= 4000000ULL) {
+    const uint64_t work = (uint64_t) n_q * (uint64_t) n_kv;
+    if (n_q > 1U && kv_quant && work >= 4000000ULL) {
         static uint32_t heavy_cnt = 0U;
-        if ((++heavy_cnt & 7U) == 0U) {
+        const uint32_t mask = (work >= 64000000ULL) ? 3U : 7U;
+        if ((++heavy_cnt & mask) == 0U) {
             mf_queue_submit_async();
         }
     }
