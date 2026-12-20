@@ -1115,10 +1115,12 @@ static void run_gpu_unified_suffix_page_az_parity_test(void) {
   (void)mf_vk_direct_free(q_h, q_bytes);
 }
 
-/* Batch 72 regression: verify BR=128/BC=64 GQA head-packed (pack_heads in {8, 4, 2})
+/* Batch 72-73 regression: verify BR=128/BC=64 GQA head-packed (pack_heads in {8, 4, 2})
  * ggml_flash_attn_gqa128_coopmat128_sparse_q8k_q4v_fwht64 across 2 layers (cache_pids
- * write+read) with PAGE_ALL_ZERO_MASK and future causal distractors on tail pages! */
-static void run_gpu_unified_suffix_cm128_sparse_case(uint32_t num_segs, uint32_t seg_len) {
+ * write+read) with PAGE_ALL_ZERO_MASK, both F16 and F32 Q, cold-vs-warm single-slot suffix
+ * landmark transition, and future causal distractors on tail pages! */
+static void run_gpu_unified_suffix_cm128_sparse_case(uint32_t num_segs, uint32_t seg_len,
+                                                     bool q_is_f16) {
   const uint32_t n_head = 28U;
   const uint32_t n_head_kv = 4U;
   const uint32_t dv = 128U;
@@ -1127,7 +1129,7 @@ static void run_gpu_unified_suffix_cm128_sparse_case(uint32_t num_segs, uint32_t
   const uint32_t n_q = num_segs * seg_len;
   const float scale = 1.0f / sqrtf((float)dv);
 
-  const size_t q_bytes = (size_t)n_q * n_head * dv * sizeof(uint16_t);
+  const size_t q_bytes = (size_t)n_q * n_head * dv * (q_is_f16 ? sizeof(uint16_t) : sizeof(float));
   const size_t o_bytes = (size_t)n_q * n_head * dv * sizeof(uint16_t);
   const size_t k_row_b = 4U * 34U;
   const size_t v_row_b = 4U * 18U;
@@ -1158,9 +1160,14 @@ static void run_gpu_unified_suffix_cm128_sparse_case(uint32_t num_segs, uint32_t
     }
   }
 
-  uint16_t* q = (uint16_t*)q_h;
-  const uint16_t one_h = test_f32_to_f16(1.0f);
-  for (size_t i = 0U; i < (size_t)n_q * n_head * dv; ++i) q[i] = one_h;
+  if (q_is_f16) {
+    uint16_t* q = (uint16_t*)q_h;
+    const uint16_t one_h = test_f32_to_f16(1.0f);
+    for (size_t i = 0U; i < (size_t)n_q * n_head * dv; ++i) q[i] = one_h;
+  } else {
+    float* q = (float*)q_h;
+    for (size_t i = 0U; i < (size_t)n_q * n_head * dv; ++i) q[i] = 1.0f;
+  }
 
   uint16_t* m = (uint16_t*)m_h;
   for (uint32_t s = 0U; s < num_segs; ++s) {
@@ -1226,8 +1233,8 @@ static void run_gpu_unified_suffix_cm128_sparse_case(uint32_t num_segs, uint32_t
   areq.mask_st_t = n_kv;
   areq.out_st_h = dv;
   areq.out_st_t = n_head * dv;
-  /* has_mask (1) | out_f16 (2) | K=Q8_0 (4) | V=Q4_0 (256) | split_kv (512) | q_is_f16 (32768) */
-  areq.mask_pass = 1U | 2U | 4U | 256U | 512U | 32768U;
+  /* has_mask (1) | out_f16 (2) | K=Q8_0 (4) | V=Q4_0 (256) | split_kv (512) | optional q_is_f16 (32768) */
+  areq.mask_pass = 1U | 2U | 4U | 256U | 512U | (q_is_f16 ? 32768U : 0U);
 
   mf_compute_context ctx = mf_vk_direct_context();
   mf_compute_attention_hadamard_request hreq;
@@ -1237,49 +1244,57 @@ static void run_gpu_unified_suffix_cm128_sparse_case(uint32_t num_segs, uint32_t
   hreq.had_addr = h64_va;
   hreq.had_dim = 64U;
 
-  mf_vk_queue_begin_graph();
-  mf_vk_queue_set_graph_async(true);
-  hreq.batch.base.out = o0_va;
-  hreq.batch.base.k = k0_va;
-  hreq.batch.base.v = v0_va;
-  assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_ATTENTION, &hreq, sizeof(hreq), NULL, 0U) ==
-         MF_BACKEND_SUCCESS);
-  hreq.batch.base.out = o1_va;
-  hreq.batch.base.k = k1_va;
-  hreq.batch.base.v = v1_va;
-  assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_ATTENTION, &hreq, sizeof(hreq), NULL, 0U) ==
-         MF_BACKEND_SUCCESS);
-  mf_vk_queue_set_graph_async(false);
-  assert(mf_vk_queue_flush());
-
-  /* Under normalized 64-pt Sylvester FWHT: constant vector c maps to (8*c, 0, ..., 0)
-   * on BOTH 64-element halves (d=0 and d=64), 0 elsewhere! */
+  /* Run 2 passes for single-slot F32-Q so pass 0 verifies cold parallel landmark warmup +
+   * ranges_va exact-zero mask and pass 1 verifies warm single-dispatch SH_KV_SPARSE_SCORE_TOPK +
+   * pids_cache + Bit-30 PAGE_ALL_ZERO_MASK + CM128 F32-Q! */
+  const int n_passes = (num_segs == 1U && !q_is_f16) ? 2 : 1;
   double worst_first = 0.0, worst_last = 0.0;
-  for (int layer = 0; layer < 2; ++layer) {
-    const uint16_t* out = (const uint16_t*)(layer == 0 ? o0_h : o1_h);
-    for (uint32_t s = 0U; s < num_segs; ++s) {
-      const uint32_t r_first = s * seg_len;
-      const uint32_t r_last = s * seg_len + seg_len - 1U;
-      for (uint32_t h = 0U; h < n_head; ++h) {
-        const uint16_t* pf = out + ((size_t)r_first * n_head + h) * dv;
-        const uint16_t* pl = out + ((size_t)r_last * n_head + h) * dv;
-        for (uint32_t d = 0U; d < dv; ++d) {
-          const float vf = test_f16_to_f32(pf[d]);
-          const float vl = test_f16_to_f32(pl[d]);
-          assert(isfinite(vf) && isfinite(vl));
-          const double wf = ((d & 63U) == 0U) ? 16.0 : 0.0;
-          const double wl = ((d & 63U) == 0U) ? -64.0 : 0.0;
-          const double ef = fabs((double)vf - wf);
-          const double el = fabs((double)vl - wl);
-          if (ef > worst_first) worst_first = ef;
-          if (el > worst_last) worst_last = el;
+  for (int pass = 0; pass < n_passes; ++pass) {
+    memset(o0_h, 0, o_bytes);
+    memset(o1_h, 0, o_bytes);
+    mf_vk_queue_begin_graph();
+    mf_vk_queue_set_graph_async(true);
+    hreq.batch.base.out = o0_va;
+    hreq.batch.base.k = k0_va;
+    hreq.batch.base.v = v0_va;
+    assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_ATTENTION, &hreq, sizeof(hreq), NULL, 0U) ==
+           MF_BACKEND_SUCCESS);
+    hreq.batch.base.out = o1_va;
+    hreq.batch.base.k = k1_va;
+    hreq.batch.base.v = v1_va;
+    assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_ATTENTION, &hreq, sizeof(hreq), NULL, 0U) ==
+           MF_BACKEND_SUCCESS);
+    mf_vk_queue_set_graph_async(false);
+    assert(mf_vk_queue_flush());
+
+    /* Under normalized 64-pt Sylvester FWHT: constant vector c maps to (8*c, 0, ..., 0)
+     * on BOTH 64-element halves (d=0 and d=64), 0 elsewhere! */
+    for (int layer = 0; layer < 2; ++layer) {
+      const uint16_t* out = (const uint16_t*)(layer == 0 ? o0_h : o1_h);
+      for (uint32_t s = 0U; s < num_segs; ++s) {
+        const uint32_t r_first = s * seg_len;
+        const uint32_t r_last = s * seg_len + seg_len - 1U;
+        for (uint32_t h = 0U; h < n_head; ++h) {
+          const uint16_t* pf = out + ((size_t)r_first * n_head + h) * dv;
+          const uint16_t* pl = out + ((size_t)r_last * n_head + h) * dv;
+          for (uint32_t d = 0U; d < dv; ++d) {
+            const float vf = test_f16_to_f32(pf[d]);
+            const float vl = test_f16_to_f32(pl[d]);
+            assert(isfinite(vf) && isfinite(vl));
+            const double wf = ((d & 63U) == 0U) ? 16.0 : 0.0;
+            const double wl = ((d & 63U) == 0U) ? -64.0 : 0.0;
+            const double ef = fabs((double)vf - wf);
+            const double el = fabs((double)vl - wl);
+            if (ef > worst_first) worst_first = ef;
+            if (el > worst_last) worst_last = el;
+          }
         }
       }
     }
   }
-  printf("GPU-Sparse CoopMat128 Unified-Suffix FWHT64 Parity (segs=%u, seg_len=%u): "
+  printf("GPU-Sparse CoopMat128 Unified-Suffix FWHT64 Parity (segs=%u, seg_len=%u, q=%s): "
          "q_first_err=%.3e q_last_err=%.3e (PASS)\n",
-         num_segs, seg_len, worst_first, worst_last);
+         num_segs, seg_len, q_is_f16 ? "f16" : "f32", worst_first, worst_last);
   fflush(stdout);
   assert(worst_first < 5e-2);
   assert(worst_last < 5e-2);
@@ -1296,9 +1311,10 @@ static void run_gpu_unified_suffix_cm128_sparse_case(uint32_t num_segs, uint32_t
 }
 
 static void run_gpu_unified_suffix_cm128_sparse_parity_test(void) {
-  run_gpu_unified_suffix_cm128_sparse_case(4U, 10U); /* pack_heads=8 (all 7 GQA heads in 1 WG!) */
-  run_gpu_unified_suffix_cm128_sparse_case(2U, 22U); /* pack_heads=4 (Wave-1/Wave-2 production shape) */
-  run_gpu_unified_suffix_cm128_sparse_case(2U, 36U); /* pack_heads=2 (medium 33..64 follow-up) */
+  run_gpu_unified_suffix_cm128_sparse_case(4U, 10U, true);  /* pack_heads=8 (all 7 GQA heads in 1 WG!) */
+  run_gpu_unified_suffix_cm128_sparse_case(2U, 22U, true);  /* pack_heads=4 (Wave-1/Wave-2 production shape) */
+  run_gpu_unified_suffix_cm128_sparse_case(2U, 36U, true);  /* pack_heads=2 (medium 33..64 follow-up) */
+  run_gpu_unified_suffix_cm128_sparse_case(1U, 24U, false); /* single-slot F32-Q cold warmup + warm SCORE_TOPK + CM128 */
 }
 
 static void run_gpu_quant_nvme_paged_slab_parity_test(

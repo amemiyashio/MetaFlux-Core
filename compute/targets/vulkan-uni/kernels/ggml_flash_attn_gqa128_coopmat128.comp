@@ -482,7 +482,7 @@ void main() {
   const bool v_quant = v_q8 || v_q4;
   const bool is_causal = (pc.mask_pass & 16u) != 0u;
   const bool has_had_64 = (pc.mask_pass & 16384u) != 0u;
-  const bool q_is_f16 = (SPEC_FAST_Q8K_Q4V != 0u) ? true : ((pc.mask_pass & 32768u) != 0u);
+  const bool q_is_f16 = (SPEC_FAST_Q8K_Q4V == 1u || SPEC_FAST_Q8K_Q4V == 2u) ? true : ((pc.mask_pass & 32768u) != 0u);
   const uint64_t had_addr = has_had_64 ? pc.sinks_addr : 0ul;
   const bool has_sinks = (SPEC_FAST_Q8K_Q4V != 0u) ? false : (((pc.mask_pass & 32u) != 0u) && (pc.sinks_addr != 0ul) && !has_had_64);
 

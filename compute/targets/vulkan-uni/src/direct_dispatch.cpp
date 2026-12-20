@@ -2814,6 +2814,7 @@ struct GpuSparseLayerEntry {
   std::uint64_t fp_va = 0U;
   std::size_t fp_bytes = 0U;
   std::uint32_t max_pages = 0U;
+  std::uint32_t warm_pages = 0U;
   std::uint64_t fp_bound_capture_seq = 0U;
   bool tracked_k = false;
   bool fast_fp_disabled = false;
@@ -3144,6 +3145,7 @@ GpuSparseLayerEntry* ensure_gpu_sparse_layer(std::uint64_t k_va, std::uint32_t n
     slot->lm_bytes = lmb;
     slot->fp_bytes = fpb;
     slot->max_pages = alloc_pages;
+    slot->warm_pages = 0U;
     slot->fp_bound_capture_seq = 0U;
     sp.pages_allocated.fetch_add(alloc_pages, std::memory_order_relaxed);
     if (sp.first_lm_va.load(std::memory_order_relaxed) == 0U) {
@@ -3242,6 +3244,7 @@ std::uint64_t find_sparse_fp_va_for_k_scatter(std::uint64_t dst_va, std::uint32_
     const std::uint64_t ly_end = ly.k_va + std::max<std::uint64_t>(ly.k_span_bytes, 1ULL);
     if (ly.k_va < write_end && dst_va < ly_end) {
       ly.fast_fp_disabled = true;
+      ly.warm_pages = 0U;
     }
   }
   return 0U;
@@ -3260,6 +3263,7 @@ void disable_sparse_fast_fp_for_k_range(std::uint64_t dst_va, std::uint64_t byte
     const std::uint64_t ly_end = ly.k_va + std::max<std::uint64_t>(ly.k_span_bytes, 1ULL);
     if (ly.k_va < write_end && dst_va < ly_end) {
       ly.fast_fp_disabled = true;
+      ly.warm_pages = 0U;
     }
   }
 }
@@ -3401,6 +3405,9 @@ bool try_dispatch_gpu_sparse_attention(const mf_compute_attention_request* req,
     if (!submit_shader(SH_KV_SPARSE_SCORE_TOPK, &fpc, sizeof(fpc), 1U, 1U, 1U, false, false)) {
       return false;
     }
+    if (!g_tls_capturing) {
+      layer->warm_pages = std::max(layer->warm_pages, launch_pages);
+    }
   } else {
     // Stage 1: GPU-resident landmark cache update + GQA subspace-isolated page scoring.
     // For multi-query suffixes (n_q > 1), pre-project & L2-normalize all n_q queries ONCE into
@@ -3462,6 +3469,9 @@ bool try_dispatch_gpu_sparse_attention(const mf_compute_attention_request* req,
     tk_pc.flags = 1U;
     if (!submit_shader(SH_DEEP_SELECT_TOPK_F32, &tk_pc, sizeof(tk_pc), 1U, 1U, 1U, false, false)) {
       return false;
+    }
+    if (!g_tls_capturing) {
+      layer->warm_pages = std::max(layer->warm_pages, launch_pages);
     }
   }
 
@@ -4069,64 +4079,133 @@ bool try_dispatch_gpu_sparse_attention_unified_suffix(
       std::max(layer->k_span_bytes, sparse_k_span_bytes_for_req(req, eff_mask_pass));
   const std::uint32_t max_pages_cap = std::min<std::uint32_t>(layer->max_pages, 4096U);
 
-  // Stage 1+2: Single-dispatch per-segment mask compaction + dual-anchor (q_last + q_mid)
-  // DeepSelect Top-K across all homogeneous slot segments (zero cross-slot leakage!).
-  std::uint64_t* t_cpu = nullptr;
-  std::uint64_t t_va = 0U;
-  if (!alloc_gpu_sparse_desc_slot(&t_cpu, &t_va)) {
-    return false;
-  }
-  for (std::uint32_t s = 0U; s < num_segs; ++s) {
-    const std::uint32_t q_start = segs[s].q_start;
-    const std::uint32_t q_len = segs[s].q_len;
-    const std::uint32_t q_last = q_start + q_len - 1U;
-    const std::uint32_t q_mid = q_start + (q_len >> 1U);
-    std::uint64_t* e = t_cpu + static_cast<std::size_t>(s) * 8U;
-    e[0] = req->q + static_cast<std::uint64_t>(q_last) * q_stride_q;
-    e[1] = req->k;
-    e[2] = (ranges_va != 0U) ? (ranges_va + static_cast<std::uint64_t>(q_last) * 8ULL) : 0U;
-    e[3] = (q_len >= 4U) ? (req->q + static_cast<std::uint64_t>(q_mid) * q_stride_q) : 0U;
-    e[4] = layer->lm_va;
-    e[5] = layer->fp_va;
-    e[6] = g_gpu_sparse.sel_va + static_cast<std::uint64_t>(s) * g_gpu_sparse.sel_stride;
-    e[7] = req->mask + static_cast<std::uint64_t>(q_last) * mask_stride_q;
-  }
-  std::uint64_t pids_cache_va = 0U;
-  const std::uint32_t pids_cache_bit =
-      resolve_unified_pids_cache_flags(req, 2U, num_segs, &pids_cache_va);
-  std::uint64_t mask_first_table_va = 0U;
-  std::uint32_t emit_az_bit = 0U;
-  if ((pids_cache_bit & 262144U) == 0U) {
-    std::uint64_t* mf_cpu = nullptr;
-    if (alloc_gpu_sparse_desc_slot(&mf_cpu, &mask_first_table_va)) {
-      for (std::uint32_t s = 0U; s < num_segs; ++s) {
-        mf_cpu[s] = req->mask + static_cast<std::uint64_t>(segs[s].q_start) * mask_stride_q;
+  // Stage 1+2: When a single-slot suffix hits cold landmarks (e.g. first turn after slot restore),
+  // fan out across all launch_pages WGs via SH_KV_SPARSE_SCORE_F16 so all 12 CUs rebuild landmarks
+  // in parallel (~290 us vs ~6,000 us on 1 WG!), then switch to single-dispatch SH_KV_SPARSE_SCORE_TOPK
+  // (~55 us with pids_cache + fast_fp + Bit-30 PAGE_ALL_ZERO_MASK) on every subsequent warm turn!
+  const bool cold_single_slot =
+      (num_segs == 1U) && !q_is_f16 && (launch_pages <= 1024U) && (launch_pages > total_k) &&
+      (layer->warm_pages + 16U < launch_pages);
+  if (cold_single_slot) {
+    const std::uint32_t seg_nq = segs[0].q_len;
+    const bool use_qproj = (seg_nq > 1U && g_gpu_sparse.qproj_va != 0U);
+    if (use_qproj) {
+      PcKvSparseScoreF16 qp_pc{};
+      qp_pc.q_addr = req->q;
+      qp_pc.scores_addr = g_gpu_sparse.qproj_va;
+      qp_pc.n_kv = req->n_kv;
+      qp_pc.n_head = req->n_head;
+      qp_pc.n_head_kv = req->n_head_kv;
+      qp_pc.q_st_h = req->q_st_h;
+      qp_pc.max_pages = seg_nq;
+      qp_pc.flags = 2048U;
+      qp_pc.n_q = seg_nq;
+      qp_pc.q_st_t = req->q_st_t;
+      if (!submit_shader(SH_KV_SPARSE_SCORE_F16, &qp_pc, sizeof(qp_pc), seg_nq, 1U, 1U, false,
+                         false)) {
+        return false;
       }
+    }
+    PcKvSparseScoreF16 sc_pc{};
+    sc_pc.q_addr = use_qproj ? g_gpu_sparse.qproj_va : req->q;
+    sc_pc.k_addr = req->k;
+    sc_pc.ranges_addr = ranges_va;
+    sc_pc.step_params_addr = 0U;
+    sc_pc.landmarks_addr = layer->lm_va;
+    sc_pc.meta_fp_addr = layer->fp_va;
+    sc_pc.scores_addr = g_gpu_sparse.scores_va;
+    sc_pc.n_kv = req->n_kv;
+    sc_pc.n_head = req->n_head;
+    sc_pc.n_head_kv = req->n_head_kv;
+    sc_pc.q_st_h = req->q_st_h;
+    sc_pc.kv_st_k = req->kv_st_k;
+    sc_pc.kv_st_g = req->kv_st_g;
+    sc_pc.max_pages = launch_pages;
+    sc_pc.sink_pages = cfg.sink_pages;
+    sc_pc.recent_pages = cfg.recent_pages;
+    sc_pc.flags = (eff_mask_pass & (1U | 4U | 8U | 512U)) | (use_qproj ? 4096U : 0U);
+    sc_pc.n_q = seg_nq;
+    sc_pc.q_st_t = req->q_st_t;
+    if (!submit_shader(SH_KV_SPARSE_SCORE_F16, &sc_pc, sizeof(sc_pc), launch_pages, 1U, 1U, false,
+                       false)) {
+      return false;
+    }
+    PcDeepSelectTopkF32 tk_pc{};
+    tk_pc.src_addr = g_gpu_sparse.scores_va;
+    tk_pc.dst_idx_addr = g_gpu_sparse.sel_va;
+    tk_pc.dst_vals_addr = 0U;
+    tk_pc.rows = 1U;
+    tk_pc.cols = launch_pages;
+    tk_pc.k = total_k;
+    tk_pc.src_stride_elems = launch_pages;
+    tk_pc.dst_stride_elems = total_k;
+    tk_pc.flags = 1U;
+    if (!submit_shader(SH_DEEP_SELECT_TOPK_F32, &tk_pc, sizeof(tk_pc), 1U, 1U, 1U, false, false)) {
+      return false;
+    }
+    layer->warm_pages = std::max(layer->warm_pages, launch_pages);
+  } else {
+    // Stage 1+2: Single-dispatch per-segment mask compaction + dual-anchor (q_last + q_mid)
+    // DeepSelect Top-K across all homogeneous slot segments (zero cross-slot leakage!).
+    std::uint64_t* t_cpu = nullptr;
+    std::uint64_t t_va = 0U;
+    if (!alloc_gpu_sparse_desc_slot(&t_cpu, &t_va)) {
+      return false;
+    }
+    for (std::uint32_t s = 0U; s < num_segs; ++s) {
+      const std::uint32_t q_start = segs[s].q_start;
+      const std::uint32_t q_len = segs[s].q_len;
+      const std::uint32_t q_last = q_start + q_len - 1U;
+      const std::uint32_t q_mid = q_start + (q_len >> 1U);
+      std::uint64_t* e = t_cpu + static_cast<std::size_t>(s) * 8U;
+      e[0] = req->q + static_cast<std::uint64_t>(q_last) * q_stride_q;
+      e[1] = req->k;
+      e[2] = (ranges_va != 0U) ? (ranges_va + static_cast<std::uint64_t>(q_last) * 8ULL) : 0U;
+      e[3] = (q_len >= 4U) ? (req->q + static_cast<std::uint64_t>(q_mid) * q_stride_q) : 0U;
+      e[4] = layer->lm_va;
+      e[5] = layer->fp_va;
+      e[6] = g_gpu_sparse.sel_va + static_cast<std::uint64_t>(s) * g_gpu_sparse.sel_stride;
+      e[7] = req->mask + static_cast<std::uint64_t>(q_last) * mask_stride_q;
+    }
+    std::uint64_t pids_cache_va = 0U;
+    const std::uint32_t pids_cache_bit =
+        resolve_unified_pids_cache_flags(req, 2U, num_segs, &pids_cache_va);
+    std::uint64_t mask_first_table_va = 0U;
+    std::uint32_t emit_az_bit = 0U;
+    if ((pids_cache_bit & 262144U) == 0U) {
+      std::uint64_t* mf_cpu = nullptr;
+      if (alloc_gpu_sparse_desc_slot(&mf_cpu, &mask_first_table_va)) {
+        for (std::uint32_t s = 0U; s < num_segs; ++s) {
+          mf_cpu[s] = req->mask + static_cast<std::uint64_t>(segs[s].q_start) * mask_stride_q;
+        }
+        emit_az_bit = 524288U;
+      }
+    } else {
       emit_az_bit = 524288U;
     }
-  } else {
-    emit_az_bit = 524288U;
-  }
-  PcKvSparseScoreF16 fpc{};
-  fpc.q_addr = t_va;
-  fpc.k_addr = pids_cache_va;
-  fpc.step_params_addr = mask_first_table_va;
-  fpc.n_kv = req->n_kv;
-  fpc.n_head = req->n_head;
-  fpc.n_head_kv = req->n_head_kv;
-  fpc.q_st_h = req->q_st_h;
-  fpc.kv_st_k = req->kv_st_k;
-  fpc.kv_st_g = req->kv_st_g;
-  fpc.max_pages = max_pages_cap;
-  fpc.sink_pages = cfg.sink_pages;
-  fpc.recent_pages = cfg.recent_pages;
-  fpc.flags = (eff_mask_pass & (1U | 4U | 8U | 512U)) | 8192U | 16384U |
-              (q_is_f16 ? 32768U : 0U) | 65536U | emit_az_bit | pids_cache_bit |
-              resolve_sparse_fast_fp_bit(layer);
-  fpc.n_q = total_k;
-  fpc.q_st_t = req->mask_st_t;
-  if (!submit_shader(SH_KV_SPARSE_SCORE_TOPK, &fpc, sizeof(fpc), num_segs, 1U, 1U, false, false)) {
-    return false;
+    PcKvSparseScoreF16 fpc{};
+    fpc.q_addr = t_va;
+    fpc.k_addr = pids_cache_va;
+    fpc.step_params_addr = mask_first_table_va;
+    fpc.n_kv = req->n_kv;
+    fpc.n_head = req->n_head;
+    fpc.n_head_kv = req->n_head_kv;
+    fpc.q_st_h = req->q_st_h;
+    fpc.kv_st_k = req->kv_st_k;
+    fpc.kv_st_g = req->kv_st_g;
+    fpc.max_pages = max_pages_cap;
+    fpc.sink_pages = cfg.sink_pages;
+    fpc.recent_pages = cfg.recent_pages;
+    fpc.flags = (eff_mask_pass & (1U | 4U | 8U | 512U)) | 8192U | 16384U |
+                (q_is_f16 ? 32768U : 0U) | 65536U | emit_az_bit | pids_cache_bit |
+                resolve_sparse_fast_fp_bit(layer);
+    fpc.n_q = total_k;
+    fpc.q_st_t = req->mask_st_t;
+    if (!submit_shader(SH_KV_SPARSE_SCORE_TOPK, &fpc, sizeof(fpc), num_segs, 1U, 1U, false,
+                       false)) {
+      return false;
+    }
+    layer->warm_pages = std::max(layer->warm_pages, launch_pages);
   }
 
   // Stage 3: Single-dispatch GQA-packed Sparse WMMA CoopMat across all num_segs segments,
@@ -4145,7 +4224,7 @@ bool try_dispatch_gpu_sparse_attention_unified_suffix(
     e[2] = req->k;
     e[3] = req->v;
     e[4] = req->mask + static_cast<std::uint64_t>(q_start) * mask_stride_q;
-    e[5] = 0U; // sparse page table already filters active pages; avoid stale req->n_q ranges offset
+    e[5] = (num_segs == 1U) ? ranges_va : 0U; // exact-zero mask fast path for single-slot; avoid stale offset on multi-seg
     e[6] = (static_cast<std::uint64_t>(q_len) << 32ULL) | 1ULL;
     e[7] = g_gpu_sparse.sel_va + static_cast<std::uint64_t>(s) * g_gpu_sparse.sel_stride;
   }
@@ -4167,8 +4246,8 @@ bool try_dispatch_gpu_sparse_attention_unified_suffix(
       (pack128 > 1U) ? (req->n_head_kv * div_ceil(group, pack128)) : req->n_head;
   const std::uint32_t gx128 = div_ceil(max_seg_len, br128);
   const bool use_cm128 =
-      sparse_fast_q8k_q4v_fwht64 && q_is_f16 && (pack128 >= 2U) &&
-      (gx128 * gy128 * num_segs >= state().cu_count);
+      sparse_fast_q8k_q4v_fwht64 && (pack128 >= 2U) &&
+      (gx128 * gy128 * num_segs >= std::min<std::uint32_t>(state().cu_count, 8U));
 
   const std::uint32_t pack_heads = use_cm128 ? pack128 : select_coopmat_pack_heads(max_seg_len, group);
   const std::uint32_t br_eff = use_cm128 ? br128 : (64U / pack_heads);
@@ -4304,13 +4383,13 @@ bool dispatch_attention_impl(const mf_compute_attention_request* req,
     // GPU-resident 4-stage DeepSelect Sparse FlashDecoding (0 CPU flushes, 0 CPU gather,
     // 100% UniGraph replayable for n_q=1, plus multi-query 2..64 token suffix acceleration
     // over long restored KV contexts) — supports F16, Q8_0, Q4_0, and asymmetric K/V caches.
+    if (try_dispatch_gpu_sparse_attention_unified_suffix(req, sinks_va, ranges_va, eff_mask_pass,
+                                                         had_addr, had_flags)) {
+      return true;
+    }
     if (!disjoint_batch && !q_is_f16 &&
         try_dispatch_gpu_sparse_attention(req, sinks_va, ranges_va, step_params_va, eff_mask_pass,
                                           pc, q_chunks, had_addr, had_flags)) {
-      return true;
-    }
-    if (try_dispatch_gpu_sparse_attention_unified_suffix(req, sinks_va, ranges_va, eff_mask_pass,
-                                                         had_addr, had_flags)) {
       return true;
     }
     if (disjoint_batch && !q_is_f16 &&
@@ -4622,8 +4701,116 @@ bool try_dispatch_gpu_sparse_attention_batch(
     }
   }
 
+  // Stage 1+2 Fast Path (launch_pages <= 1024): single-dispatch fused Stream-Per-WG
+  // landmark scorer + exact in-LDS radix Top-K across all streams (1 WG/stream, 0 scores[] DRAM,
+  // 0 deep_select_topk_f32 dispatches). Covers both n_q == 1 decode AND warm multi-query masked
+  // suffixes (q_last + q_mid + Bit-30 PAGE_ALL_ZERO_MASK + fast_fp)!
+  bool fused_score_topk_done = false;
+  bool all_streams_warm = true;
+  bool all_streams_fast_fp = true;
+  for (std::uint32_t st = 0U; st < n_streams; ++st) {
+    if (layers[st]->warm_pages + 16U < launch_pages) {
+      all_streams_warm = false;
+    }
+    if (resolve_sparse_fast_fp_bit(layers[st]) == 0U) {
+      all_streams_fast_fp = false;
+    }
+  }
+  const std::uint32_t batch_fast_fp_bit = all_streams_fast_fp ? 1048576U : 0U;
+  if (req->n_q == 1U && launch_pages <= 1024U && use_batched_desc) {
+    std::uint64_t* d_cpu = nullptr;
+    std::uint64_t d_va = 0U;
+    if (alloc_gpu_sparse_desc_slot(&d_cpu, &d_va)) {
+      for (std::uint32_t st = 0U; st < n_streams; ++st) {
+        std::uint64_t* e = d_cpu + static_cast<std::size_t>(st) * 8U;
+        e[0] = req->q + static_cast<std::uint64_t>(st) * breq->q_stride_s;
+        e[1] = req->k + static_cast<std::uint64_t>(st) * breq->k_stride_s;
+        e[2] = ranges_va[st];
+        e[3] = step_params_va[st];
+        e[4] = layers[st]->lm_va;
+        e[5] = layers[st]->fp_va;
+        e[6] = g_gpu_sparse.sel_va + static_cast<std::uint64_t>(st) * g_gpu_sparse.sel_stride;
+        e[7] = 0U;
+      }
+      PcKvSparseScoreF16 fpc{};
+      fpc.q_addr = d_va;
+      fpc.n_kv = req->n_kv;
+      fpc.n_head = req->n_head;
+      fpc.n_head_kv = req->n_head_kv;
+      fpc.q_st_h = req->q_st_h;
+      fpc.kv_st_k = req->kv_st_k;
+      fpc.kv_st_g = req->kv_st_g;
+      fpc.max_pages = launch_pages;
+      fpc.sink_pages = cfg.sink_pages;
+      fpc.recent_pages = cfg.recent_pages;
+      fpc.flags = (eff_mask_pass & (1U | 4U | 8U | 512U)) | 8192U | batch_fast_fp_bit;
+      fpc.n_q = total_k;
+      fpc.q_st_t = req->q_st_t;
+      if (!submit_shader(SH_KV_SPARSE_SCORE_TOPK, &fpc, sizeof(fpc), n_streams, 1U, 1U, false,
+                         false)) {
+        return false;
+      }
+      fused_score_topk_done = true;
+    }
+  } else if (req->n_q > 1U && launch_pages <= 1024U && use_batched_desc && !g_tls_capturing &&
+             all_streams_warm && req->mask != 0U && (eff_mask_pass & 1U) != 0U &&
+             (req->mask & 3ULL) == 0ULL && (req->mask_st_t & 1U) == 0U &&
+             (breq->mask_stride_s & 3ULL) == 0ULL) {
+    const bool q_is_f16_b = (eff_mask_pass & 32768U) != 0U;
+    const std::uint64_t q_stride_q =
+        static_cast<std::uint64_t>(req->q_st_t) * (q_is_f16_b ? 2ULL : 4ULL);
+    const std::uint64_t mask_stride_q = static_cast<std::uint64_t>(req->mask_st_t) * 2ULL;
+    const std::uint32_t q_last = req->n_q - 1U;
+    const std::uint32_t q_mid = req->n_q >> 1U;
+    std::uint64_t* d_cpu = nullptr;
+    std::uint64_t d_va = 0U;
+    std::uint64_t* mf_cpu = nullptr;
+    std::uint64_t mf_va = 0U;
+    if ((q_stride_q & 15ULL) == 0ULL && (mask_stride_q & 3ULL) == 0ULL &&
+        alloc_gpu_sparse_desc_slot(&d_cpu, &d_va) &&
+        alloc_gpu_sparse_desc_slot(&mf_cpu, &mf_va)) {
+      for (std::uint32_t st = 0U; st < n_streams; ++st) {
+        const std::uint64_t q_st_base = req->q + static_cast<std::uint64_t>(st) * breq->q_stride_s;
+        const std::uint64_t m_st_base =
+            req->mask + static_cast<std::uint64_t>(st) * breq->mask_stride_s;
+        std::uint64_t* e = d_cpu + static_cast<std::size_t>(st) * 8U;
+        e[0] = q_st_base + static_cast<std::uint64_t>(q_last) * q_stride_q;
+        e[1] = req->k + static_cast<std::uint64_t>(st) * breq->k_stride_s;
+        e[2] = (ranges_va[st] != 0U) ? (ranges_va[st] + static_cast<std::uint64_t>(q_last) * 8ULL)
+                                     : 0U;
+        e[3] = (req->n_q >= 4U) ? (q_st_base + static_cast<std::uint64_t>(q_mid) * q_stride_q) : 0U;
+        e[4] = layers[st]->lm_va;
+        e[5] = layers[st]->fp_va;
+        e[6] = g_gpu_sparse.sel_va + static_cast<std::uint64_t>(st) * g_gpu_sparse.sel_stride;
+        e[7] = m_st_base + static_cast<std::uint64_t>(q_last) * mask_stride_q;
+        mf_cpu[st] = m_st_base;
+      }
+      PcKvSparseScoreF16 fpc{};
+      fpc.q_addr = d_va;
+      fpc.step_params_addr = mf_va;
+      fpc.n_kv = req->n_kv;
+      fpc.n_head = req->n_head;
+      fpc.n_head_kv = req->n_head_kv;
+      fpc.q_st_h = req->q_st_h;
+      fpc.kv_st_k = req->kv_st_k;
+      fpc.kv_st_g = req->kv_st_g;
+      fpc.max_pages = launch_pages;
+      fpc.sink_pages = cfg.sink_pages;
+      fpc.recent_pages = cfg.recent_pages;
+      fpc.flags = (eff_mask_pass & (1U | 4U | 8U | 512U)) | 8192U | 16384U |
+                  (q_is_f16_b ? 32768U : 0U) | 65536U | 524288U | batch_fast_fp_bit;
+      fpc.n_q = total_k;
+      fpc.q_st_t = req->mask_st_t;
+      if (!submit_shader(SH_KV_SPARSE_SCORE_TOPK, &fpc, sizeof(fpc), n_streams, 1U, 1U, false,
+                         false)) {
+        return false;
+      }
+      fused_score_topk_done = true;
+    }
+  }
+
   // Stage 1a (multi-query suffix n_q > 1): single-dispatch multi-stream qproj when outside capture.
-  const bool use_qproj = (req->n_q > 1U && g_gpu_sparse.qproj_va != 0U);
+  const bool use_qproj = (!fused_score_topk_done && req->n_q > 1U && g_gpu_sparse.qproj_va != 0U);
   if (use_qproj) {
     std::uint64_t* d_cpu = nullptr;
     std::uint64_t d_va = 0U;
@@ -4672,47 +4859,6 @@ bool try_dispatch_gpu_sparse_attention_batch(
           return false;
         }
       }
-    }
-  }
-
-  // Stage 1+2 Fast Path (n_q == 1, launch_pages <= 1024): single-dispatch fused Stream-Per-WG
-  // landmark scorer + exact in-LDS radix Top-K across all streams (1 WG/stream, 0 scores[] DRAM,
-  // 0 deep_select_topk_f32 dispatches, 144x fewer Q reads!).
-  bool fused_score_topk_done = false;
-  if (req->n_q == 1U && launch_pages <= 1024U && use_batched_desc) {
-    std::uint64_t* d_cpu = nullptr;
-    std::uint64_t d_va = 0U;
-    if (alloc_gpu_sparse_desc_slot(&d_cpu, &d_va)) {
-      for (std::uint32_t st = 0U; st < n_streams; ++st) {
-        std::uint64_t* e = d_cpu + static_cast<std::size_t>(st) * 8U;
-        e[0] = req->q + static_cast<std::uint64_t>(st) * breq->q_stride_s;
-        e[1] = req->k + static_cast<std::uint64_t>(st) * breq->k_stride_s;
-        e[2] = ranges_va[st];
-        e[3] = step_params_va[st];
-        e[4] = layers[st]->lm_va;
-        e[5] = layers[st]->fp_va;
-        e[6] = g_gpu_sparse.sel_va + static_cast<std::uint64_t>(st) * g_gpu_sparse.sel_stride;
-        e[7] = 0U;
-      }
-      PcKvSparseScoreF16 fpc{};
-      fpc.q_addr = d_va;
-      fpc.n_kv = req->n_kv;
-      fpc.n_head = req->n_head;
-      fpc.n_head_kv = req->n_head_kv;
-      fpc.q_st_h = req->q_st_h;
-      fpc.kv_st_k = req->kv_st_k;
-      fpc.kv_st_g = req->kv_st_g;
-      fpc.max_pages = launch_pages;
-      fpc.sink_pages = cfg.sink_pages;
-      fpc.recent_pages = cfg.recent_pages;
-      fpc.flags = (eff_mask_pass & (1U | 4U | 8U | 512U)) | 8192U;
-      fpc.n_q = total_k;
-      fpc.q_st_t = req->q_st_t;
-      if (!submit_shader(SH_KV_SPARSE_SCORE_TOPK, &fpc, sizeof(fpc), n_streams, 1U, 1U, false,
-                         false)) {
-        return false;
-      }
-      fused_score_topk_done = true;
     }
   }
 
@@ -4806,6 +4952,11 @@ bool try_dispatch_gpu_sparse_attention_batch(
       return false;
     }
   }
+  if (!g_tls_capturing) {
+    for (std::uint32_t st = 0U; st < n_streams; ++st) {
+      layers[st]->warm_pages = std::max(layers[st]->warm_pages, launch_pages);
+    }
+  }
 
   if (use_sparse_coopmat) {
     const std::uint32_t br_eff = 64U / pack_heads;
@@ -4854,15 +5005,14 @@ bool try_dispatch_gpu_sparse_attention_batch(
           (had_bit != 0U) && ((coopmat_had_sinks & 1ULL) != 0ULL) &&
           ((eff_mask_pass & (2U | 4U | 8U | 32U | 128U | 256U | 512U)) ==
            (2U | 4U | 256U | 512U));
-      const bool q_is_f16_b = (eff_mask_pass & 32768U) != 0U;
       const std::uint32_t pack128_b = select_coopmat128_pack_heads(req->n_q, group);
       const std::uint32_t br128_b = 128U / pack128_b;
       const std::uint32_t gy128_b =
           (pack128_b > 1U) ? (req->n_head_kv * div_ceil(group, pack128_b)) : req->n_head;
       const std::uint32_t gx128_b = div_ceil(req->n_q, br128_b);
       const bool use_cm128_b =
-          sparse_fast_q8k_q4v_fwht64 && q_is_f16_b && (pack128_b >= 2U) &&
-          (gx128_b * gy128_b * n_streams >= state().cu_count);
+          sparse_fast_q8k_q4v_fwht64 && (pack128_b >= 2U) &&
+          (gx128_b * gy128_b * n_streams >= std::min<std::uint32_t>(state().cu_count, 8U));
       const std::uint32_t eff_pack_b = use_cm128_b ? pack128_b : pack_heads;
       const std::uint32_t eff_br_b = use_cm128_b ? br128_b : br_eff;
       const std::uint32_t eff_pack_bit_b =
