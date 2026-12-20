@@ -7514,6 +7514,7 @@ void mf_vk_direct_invalidate_sparse_host_range(const void* host_ptr, size_t byte
     if (ly.k_va < va1 && va0 < ly_end) {
       std::memset(ly.fp_cpu, 0, ly.fp_bytes);
       ly.fast_fp_disabled = false;
+      ly.warm_pages = 0U;
     }
   }
 }

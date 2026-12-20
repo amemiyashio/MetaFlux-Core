@@ -908,20 +908,29 @@ bool KvHttpServer::restore_slot_into_upstream(
  * for 2..16 slots) prevents indefinite stalling while eliminating >2 s upstream
  * restore starvation spikes at -np 16; zero wait when active_restores_ == 0 or
  * in single-slot mode. */
-uint32_t KvHttpServer::burst_coalesce_ms() noexcept {
-  static int cached = -1;
-  if (cached < 0) {
+uint32_t KvHttpServer::burst_coalesce_ms(uint32_t cur_slots) noexcept {
+  static int env_override = -2;
+  if (env_override == -2) {
     const char* env = std::getenv("METAFLUX_KVD_BURST_COALESCE_MS");
     if (env != nullptr && env[0] != '\0') {
       int v = std::atoi(env);
       if (v < 0) v = 0;
-      if (v > 25) v = 25;
-      cached = v;
+      if (v > 40) v = 40;
+      env_override = v;
     } else {
-      cached = 8;
+      env_override = -1;
     }
   }
-  return static_cast<uint32_t>(cached);
+  if (env_override >= 0) {
+    return static_cast<uint32_t>(env_override);
+  }
+  /* Scale quiet window gently with slot concurrency: 8 ms for -np 2..4 (zero
+   * added tail on small bursts), 12 ms for -np 5..8, 16 ms for -np 9..16 so
+   * 16-thread waves never split an early straggler ahead of the batch; full
+   * cur_slots arrivals still flush immediately in <0.1 ms. */
+  if (cur_slots > 8U) return 16U;
+  if (cur_slots > 4U) return 12U;
+  return 8U;
 }
 
 void KvHttpServer::release_ingress_parse_token() {
@@ -930,8 +939,8 @@ void KvHttpServer::release_ingress_parse_token() {
     std::lock_guard<std::mutex> bk(burst_mu_);
     if (ingress_parsing_ > 0U) {
       ingress_parsing_--;
-      notify = (ingress_parsing_ == 0U && post_restore_pending_ == 0U &&
-                !burst_waiters_.empty());
+      notify = (ingress_parsing_ == 0U && burst_restores_in_flight_ == 0U &&
+                post_restore_pending_ == 0U && !burst_waiters_.empty());
     }
   }
   if (notify) {
@@ -945,8 +954,8 @@ void KvHttpServer::release_post_restore_token() {
     std::lock_guard<std::mutex> bk(burst_mu_);
     if (post_restore_pending_ > 0U) {
       post_restore_pending_--;
-      notify = (ingress_parsing_ == 0U && post_restore_pending_ == 0U &&
-                !burst_waiters_.empty());
+      notify = (ingress_parsing_ == 0U && burst_restores_in_flight_ == 0U &&
+                post_restore_pending_ == 0U && !burst_waiters_.empty());
     }
   }
   if (notify) {
@@ -958,7 +967,7 @@ bool KvHttpServer::coalesce_and_send_last_byte(int ufd, char last_byte,
                                                uint32_t cur_slots,
                                                bool* ingress_token,
                                                bool* post_restore_token) {
-  const uint32_t quiet_ms = burst_coalesce_ms();
+  const uint32_t quiet_ms = burst_coalesce_ms(cur_slots);
   if (quiet_ms == 0U || cur_slots <= 1U) {
     if (ingress_token != nullptr && *ingress_token) {
       *ingress_token = false;
@@ -977,8 +986,14 @@ bool KvHttpServer::coalesce_and_send_last_byte(int ufd, char last_byte,
 
   const uint32_t hard_cap_ms =
       (cur_slots * 4U > 40U) ? (cur_slots * 4U) : 40U;
-  const auto hard_deadline =
-      std::chrono::steady_clock::now() + std::chrono::milliseconds(hard_cap_ms);
+  uint32_t restore_cap_ms = cur_slots * 100U;
+  if (restore_cap_ms < 600U) restore_cap_ms = 600U;
+  if (restore_cap_ms > 1600U) restore_cap_ms = 1600U;
+  const bool wait_for_restores = (post_restore_token != nullptr);
+  const auto enter_tp = std::chrono::steady_clock::now();
+  const auto hard_deadline = enter_tp + std::chrono::milliseconds(hard_cap_ms);
+  const auto restore_deadline =
+      enter_tp + std::chrono::milliseconds(restore_cap_ms);
   std::unique_lock<std::mutex> lk(burst_mu_);
   if (ingress_token != nullptr && *ingress_token) {
     *ingress_token = false;
@@ -1021,27 +1036,35 @@ bool KvHttpServer::coalesce_and_send_last_byte(int ufd, char last_byte,
       return waiter.send_ok;
     }
     const auto now = std::chrono::steady_clock::now();
-    if (burst_waiters_.size() >= cur_slots || now >= hard_deadline) {
+    const bool restores_blocking =
+        wait_for_restores && (burst_restores_in_flight_ > 0U);
+    const auto eff_deadline =
+        restores_blocking ? restore_deadline : hard_deadline;
+    if (burst_waiters_.size() >= cur_slots || now >= eff_deadline) {
       flush_batch_locked();
       return waiter.send_ok;
     }
-    if (ingress_parsing_ > 0U || post_restore_pending_ > 0U) {
-      burst_cv_.wait_until(lk, hard_deadline, [&]() {
+    if (restores_blocking || ingress_parsing_ > 0U ||
+        post_restore_pending_ > 0U) {
+      burst_cv_.wait_until(lk, eff_deadline, [&]() {
+        const bool rb = wait_for_restores && (burst_restores_in_flight_ > 0U);
         return waiter.released || !running_.load() ||
                burst_waiters_.size() >= cur_slots ||
-               (ingress_parsing_ == 0U && post_restore_pending_ == 0U);
+               (!rb && ingress_parsing_ == 0U && post_restore_pending_ == 0U);
       });
     } else {
       const uint64_t seq = burst_activity_seq_;
       auto quiet_deadline = now + std::chrono::milliseconds(quiet_ms);
       if (quiet_deadline > hard_deadline) quiet_deadline = hard_deadline;
       const bool woke = burst_cv_.wait_until(lk, quiet_deadline, [&]() {
+        const bool rb = wait_for_restores && (burst_restores_in_flight_ > 0U);
         return waiter.released || !running_.load() ||
-               burst_waiters_.size() >= cur_slots ||
+               burst_waiters_.size() >= cur_slots || rb ||
                ingress_parsing_ > 0U || post_restore_pending_ > 0U ||
                burst_activity_seq_ != seq;
       });
       if (!woke && !waiter.released && running_.load() &&
+          !(wait_for_restores && burst_restores_in_flight_ > 0U) &&
           ingress_parsing_ == 0U && post_restore_pending_ == 0U &&
           burst_activity_seq_ == seq) {
         flush_batch_locked();
@@ -1056,13 +1079,27 @@ bool KvHttpServer::restore_slot_parallel_coalesced(const std::string& model,
                                                    uint64_t slot_id,
                                                    const std::string& res_key,
                                                    uint32_t cur_slots,
+                                                   bool* ingress_token,
                                                    bool* out_post_restore_token) {
   if (out_post_restore_token != nullptr) *out_post_restore_token = false;
-  const bool want_burst = (burst_coalesce_ms() > 0U && cur_slots > 1U &&
+  const bool want_burst = (burst_coalesce_ms(cur_slots) > 0U && cur_slots > 1U &&
                            out_post_restore_token != nullptr);
   {
     std::lock_guard<std::mutex> rg(restore_gate_mu_);
     active_restores_++;
+    if (want_burst) {
+      std::lock_guard<std::mutex> bk(burst_mu_);
+      burst_restores_in_flight_++;
+      if (ingress_token != nullptr && *ingress_token) {
+        *ingress_token = false;
+        if (ingress_parsing_ > 0U) ingress_parsing_--;
+      }
+      burst_activity_seq_++;
+    }
+  }
+  if (!want_burst && ingress_token != nullptr && *ingress_token) {
+    *ingress_token = false;
+    release_ingress_parse_token();
   }
   bool ok = restore_slot_into_upstream(model, prefix_key, slot_id, nullptr,
                                        nullptr, nullptr, true);
@@ -1080,10 +1117,14 @@ bool KvHttpServer::restore_slot_parallel_coalesced(const std::string& model,
         const uint32_t self_add = ok ? 1U : 0U;
         const uint32_t total =
             static_cast<uint32_t>(restore_handoffs_.size()) + self_add;
-        if (total > 0U) {
+        {
           std::lock_guard<std::mutex> bk(burst_mu_);
-          post_restore_pending_ += total;
+          if (burst_restores_in_flight_ > 0U) burst_restores_in_flight_--;
+          if (total > 0U) {
+            post_restore_pending_ += total;
+          }
           burst_activity_seq_++;
+          burst_cv_.notify_all();
         }
         for (bool* h : restore_handoffs_) {
           *h = true;
@@ -1095,6 +1136,12 @@ bool KvHttpServer::restore_slot_parallel_coalesced(const std::string& model,
       }
       restore_gate_cv_.notify_all();
     } else if (ok) {
+      if (want_burst) {
+        std::lock_guard<std::mutex> bk(burst_mu_);
+        if (burst_restores_in_flight_ > 0U) burst_restores_in_flight_--;
+        burst_activity_seq_++;
+        if (burst_restores_in_flight_ == 0U) burst_cv_.notify_all();
+      }
       const uint64_t my_epoch = restore_gate_epoch_;
       if (want_burst) {
         restore_handoffs_.push_back(&my_handoff);
@@ -1130,6 +1177,11 @@ bool KvHttpServer::restore_slot_parallel_coalesced(const std::string& model,
           restore_handoffs_.erase(it);
         }
       }
+    } else if (want_burst) {
+      std::lock_guard<std::mutex> bk(burst_mu_);
+      if (burst_restores_in_flight_ > 0U) burst_restores_in_flight_--;
+      burst_activity_seq_++;
+      if (burst_restores_in_flight_ == 0U) burst_cv_.notify_all();
     }
   }
   if (out_post_restore_token != nullptr) {
@@ -1585,7 +1637,8 @@ bool KvHttpServer::http_post_upstream_isolated(const std::string& path,
       << "Connection: close\r\n\r\n";
   std::string hdr = req.str();
   const bool use_coalesce =
-      (coalesce_slots > 1U && burst_coalesce_ms() > 0U && !body.empty());
+      (coalesce_slots > 1U && burst_coalesce_ms(coalesce_slots) > 0U &&
+       !body.empty());
   if (use_coalesce) {
     if (!send_all_pair_len(fd, hdr.data(), hdr.size(), body.data(),
                            body.size() - 1U) ||
@@ -1652,7 +1705,8 @@ bool KvHttpServer::stream_proxy_upstream(int client_fd, const std::string& path,
       << "Connection: close\r\n\r\n";
   std::string hdr = req.str();
   const bool use_coalesce =
-      (coalesce_slots > 1U && burst_coalesce_ms() > 0U && !body.empty());
+      (coalesce_slots > 1U && burst_coalesce_ms(coalesce_slots) > 0U &&
+       !body.empty());
   if (use_coalesce) {
     if (!send_all_pair_len(fd, hdr.data(), hdr.size(), body.data(),
                            body.size() - 1U) ||
@@ -1787,15 +1841,15 @@ void KvHttpServer::handle_client(int client_fd) {
         resident_hit = true;
         slot_resident_skips_.fetch_add(1U);
       } else if (engine_.has_prefix_state(model, prefix_key)) {
-        if (has_ingress) {
-          has_ingress = false;
-          release_ingress_parse_token();
-        }
         if (par_slots) {
           restored_from_nvme = restore_slot_parallel_coalesced(
               model, prefix_key, slot_id, res_key, cur_slots,
-              &has_post_restore);
+              has_ingress ? &has_ingress : nullptr, &has_post_restore);
         } else {
+          if (has_ingress) {
+            has_ingress = false;
+            release_ingress_parse_token();
+          }
           std::lock_guard<std::mutex> up_lk(upstream_mu_);
           if (restore_slot_into_upstream(model, prefix_key, slot_id, nullptr,
                                          nullptr, nullptr, false)) {
@@ -2064,12 +2118,12 @@ std::string KvHttpServer::handle_request(const std::string& method,
         resident_hit = true;
         slot_resident_skips_.fetch_add(1U);
       } else if (engine_.has_prefix_state(model, prefix_key)) {
-        release_ing();
         if (par_slots) {
           restored_from_nvme = restore_slot_parallel_coalesced(
-              model, prefix_key, slot_id, res_key, cur_slots,
+              model, prefix_key, slot_id, res_key, cur_slots, ingress_token,
               &has_post_restore);
         } else {
+          release_ing();
           std::lock_guard<std::mutex> up_lk(upstream_mu_);
           if (restore_slot_into_upstream(model, prefix_key, slot_id, nullptr,
                                          nullptr, nullptr, false)) {

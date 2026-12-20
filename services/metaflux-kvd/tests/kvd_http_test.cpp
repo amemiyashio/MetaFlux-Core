@@ -771,13 +771,48 @@ int main() {
       assert((hi - lo) < 25000); /* < 25 ms full 10-way lockstep arrival spread */
     }
 
+    /* Wave 3 on mp10: 10 resident SSE requests with a 10 ms client stagger
+     * between slot 0 and siblings (exceeds legacy 8 ms fixed window, covered
+     * by slot-scaled 16 ms window for cur_slots > 8) must still coalesce. */
+    {
+      mp10.max_inflight_completions.store(0);
+      {
+        std::lock_guard<std::mutex> lk(mp10.arrival_mu);
+        mp10.completion_arrivals_us.clear();
+      }
+      for (int i = 0; i < kN; ++i) {
+        std::string key = (i % 2 == 0) ? "sys-4k" : "sse-cold-key";
+        std::string body = "{\"kv_prefix_key\":\"" + key +
+                           "\",\"stream\":true,\"prompt\":\"SLOW_PROBE_250MS\"}";
+        ths[i] = std::thread([&, i, body]() {
+          if (i > 0) usleep(10000);
+          resps[i] = http_request(static_cast<uint16_t>(port), "POST",
+                                  "/completion", body, sts[i]);
+        });
+      }
+      for (int i = 0; i < kN; ++i) ths[i].join();
+      for (int i = 0; i < kN; ++i) {
+        assert(sts[i] == 200 && resps[i].find("warm-sse") != std::string::npos);
+      }
+      assert(mp10.max_inflight_completions.load() == kN);
+      std::lock_guard<std::mutex> lk(mp10.arrival_mu);
+      assert(mp10.completion_arrivals_us.size() == static_cast<size_t>(kN));
+      int64_t lo = mp10.completion_arrivals_us.front();
+      int64_t hi = lo;
+      for (int64_t t : mp10.completion_arrivals_us) {
+        if (t < lo) lo = t;
+        if (t > hi) hi = t;
+      }
+      assert((hi - lo) < 25000);
+    }
+
     int sst = 0;
     std::string st_json = http_request(static_cast<uint16_t>(port), "GET",
                                        "/v1/nvme/status", "", sst);
     assert(sst == 200);
     assert(st_json.find("\"num_slots\":10") != std::string::npos);
     assert(st_json.find("\"max_concurrent_slots\":10") != std::string::npos);
-    assert(st_json.find("\"slot_resident_skips\":10") != std::string::npos);
+    assert(st_json.find("\"slot_resident_skips\":20") != std::string::npos);
 
     srv.stop();
     srv_th.join();

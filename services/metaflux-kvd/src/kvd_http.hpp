@@ -109,8 +109,9 @@ class KvHttpServer {
                                        uint64_t slot_id,
                                        const std::string& res_key,
                                        uint32_t cur_slots,
+                                       bool* ingress_token = nullptr,
                                        bool* out_post_restore_token = nullptr);
-  static uint32_t burst_coalesce_ms() noexcept;
+  static uint32_t burst_coalesce_ms(uint32_t cur_slots = 2U) noexcept;
   void release_ingress_parse_token();
   void release_post_restore_token();
   bool coalesce_and_send_last_byte(int ufd, char last_byte, uint32_t cur_slots,
@@ -185,6 +186,7 @@ class KvHttpServer {
   std::mutex burst_mu_;
   std::condition_variable burst_cv_;
   uint32_t ingress_parsing_ = 0U;
+  uint32_t burst_restores_in_flight_ = 0U;
   uint32_t post_restore_pending_ = 0U;
   uint64_t burst_activity_seq_ = 0U;
   std::vector<BurstWaiter*> burst_waiters_;
