@@ -700,11 +700,13 @@ void main() {
   for (uint tile_iter = 0u; tile_iter < total_tiles; ++tile_iter) {
     uint kv_start = kv_begin;
     bool tile_active = true;
+    bool page_all_zero = false;
     if (is_sparse_pages) {
       const int pid = I32In(sinks_addr).data[tile_iter >> 1u];
       if (pid < 0) {
         break;
       } else {
+        page_all_zero = ((uint(pid) & 0x40000000u) != 0u);
         kv_start = (uint(pid) & 0x3FFFFFFFu) * 64u + ((tile_iter & 1u) * BC);
         if (kv_start >= kv_end || (wg_exact_zero_mask && (kv_start + BC) <= wg_exact_begin)) {
           tile_active = false;
@@ -714,8 +716,8 @@ void main() {
       kv_start = kv_begin + tile_iter * BC;
     }
     const uint tile_len = tile_active ? min(BC, kv_end - kv_start) : 0u;
-    bool my_mask_zero = false;
-    if (tile_active && has_mask && !wg_exact_zero_mask) {
+    bool my_mask_zero = page_all_zero;
+    if (tile_active && has_mask && !wg_exact_zero_mask && !page_all_zero) {
       // Fast empty-tile skip for sparse unified-KV masks (2 threads per query row, 16 halfs/thread).
       // Since ((tid >> 1) % br_eff) maps identically to (sg_id % sgs_per_head)*16 + row_local,
       // caching the 1-bit my_mask_zero flag works for BOTH pack_heads=1 and GQA-packed 2/4!

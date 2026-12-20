@@ -929,6 +929,192 @@ static void run_gpu_sparse_multiquery_parity_test(void) {
   run_gpu_sparse_multiquery_parity_case(6U, 2U);   /* pack_heads=4, lowered n_q>=4 threshold */
 }
 
+/* Batch 71 regression: verify unified-KV multi-segment sparse suffix PAGE_ALL_ZERO_MASK
+ * (bit 30) across BOTH Layer-0 (cache_pids_write) and Layer-1 (cache_pids_read).
+ * Specifically places a massive future distractor on the last token of each segment's
+ * final page so mask_last is 100% all-zero on that page while mask_first has -inf:
+ * proves (m32 | m32_first) == 0u never falsely marks a causal tail page all-zero,
+ * while historical prefix pages (both masks all-zero) take the fast bit-30 path! */
+static void run_gpu_unified_suffix_page_az_parity_test(void) {
+  const uint32_t n_head = 28U;
+  const uint32_t n_head_kv = 4U;
+  const uint32_t dv = 128U;
+  const uint32_t n_kv = 4096U;
+  const uint32_t seg0_len = 8U;
+  const uint32_t seg1_len = 10U;
+  const uint32_t n_q = seg0_len + seg1_len;
+  const float scale = 1.0f / sqrtf((float)dv);
+
+  const size_t q_bytes = (size_t)n_q * n_head * dv * sizeof(uint16_t);
+  const size_t o_bytes = (size_t)n_q * n_head * dv * sizeof(float);
+  const size_t k_row_b = 4U * 34U; /* Q8_0: 136 B */
+  const size_t v_row_b = 4U * 18U; /* Q4_0: 72 B */
+  const size_t k_bytes = (size_t)n_kv * n_head_kv * k_row_b;
+  const size_t v_bytes = (size_t)n_kv * n_head_kv * v_row_b;
+  const size_t mask_bytes = (size_t)n_q * n_kv * sizeof(uint16_t);
+
+  void *q_h = NULL, *o0_h = NULL, *o1_h = NULL, *k0_h = NULL, *v0_h = NULL,
+       *k1_h = NULL, *v1_h = NULL, *m_h = NULL;
+  uint64_t q_va = 0, o0_va = 0, o1_va = 0, k0_va = 0, v0_va = 0,
+           k1_va = 0, v1_va = 0, m_va = 0;
+  assert(mf_vk_direct_alloc_host_cached(q_bytes, &q_h, &q_va) == 0);
+  assert(mf_vk_direct_alloc_host_cached(o_bytes, &o0_h, &o0_va) == 0);
+  assert(mf_vk_direct_alloc_host_cached(o_bytes, &o1_h, &o1_va) == 0);
+  assert(mf_vk_direct_alloc_host_cached(k_bytes, &k0_h, &k0_va) == 0);
+  assert(mf_vk_direct_alloc_host_cached(v_bytes, &v0_h, &v0_va) == 0);
+  assert(mf_vk_direct_alloc_host_cached(k_bytes, &k1_h, &k1_va) == 0);
+  assert(mf_vk_direct_alloc_host_cached(v_bytes, &v1_h, &v1_va) == 0);
+  assert(mf_vk_direct_alloc_host_cached(mask_bytes, &m_h, &m_va) == 0);
+
+  uint16_t* q = (uint16_t*)q_h;
+  const uint16_t one_h = test_f32_to_f16(1.0f);
+  for (uint32_t t = 0U; t < n_q; ++t) {
+    for (uint32_t h = 0U; h < n_head; ++h) {
+      for (uint32_t d = 0U; d < dv; ++d) {
+        q[((size_t)t * n_head + h) * dv + d] = one_h;
+      }
+    }
+  }
+
+  /* Unified-KV causal mask: seg0 covers [0, 2048) with suffix at [2040..2047];
+   * seg1 covers [2048, 4096) with suffix at [4086..4095]. Note that on page 31
+   * ([1984..2047]) and page 63 ([4032..4095]), mask_last is 100% 0.0 while
+   * mask_first has -inf (0xFC00) on future suffix positions! */
+  uint16_t* m = (uint16_t*)m_h;
+  for (uint32_t r = 0U; r < n_q; ++r) {
+    uint16_t* row = m + (size_t)r * n_kv;
+    for (uint32_t c = 0U; c < n_kv; ++c) {
+      row[c] = 0xFC00U;
+    }
+    if (r < seg0_len) {
+      const uint32_t lim = 2048U - seg0_len + r + 1U;
+      for (uint32_t c = 0U; c < lim; ++c) row[c] = 0U;
+    } else {
+      const uint32_t sr = r - seg0_len;
+      const uint32_t lim = 4096U - seg1_len + sr + 1U;
+      for (uint32_t c = 2048U; c < lim; ++c) row[c] = 0U;
+    }
+  }
+
+  const uint16_t d_k_past = test_f32_to_f16(0.25f);
+  const uint16_t d_k_fut = test_f32_to_f16(0.50f);
+  const uint16_t d_v_half = test_f32_to_f16(0.50f);
+  const uint16_t d_v_fut = test_f32_to_f16(1.00f);
+  memset(k0_h, 0, k_bytes);
+  memset(v0_h, 0, v_bytes);
+  for (uint32_t t = 0U; t < n_kv; ++t) {
+    const bool is_past_needle = (t == 10U * 64U + 5U) || (t == 42U * 64U + 7U);
+    const bool is_fut_distractor = (t == 2047U) || (t == 4095U);
+    for (uint32_t g = 0U; g < n_head_kv; ++g) {
+      uint8_t* kp = (uint8_t*)k0_h + ((size_t)t * n_head_kv + g) * k_row_b;
+      uint8_t* vp = (uint8_t*)v0_h + ((size_t)t * n_head_kv + g) * v_row_b;
+      for (uint32_t b = 0U; b < 4U; ++b) {
+        uint8_t* kb = kp + b * 34U;
+        uint8_t* vb = vp + b * 18U;
+        if (is_fut_distractor) {
+          /* Massive K = +16.0, V = -8.0 at future-only suffix token (2047 / 4095). */
+          memcpy(kb, &d_k_fut, 2U);
+          memset(kb + 2U, 32, 32U);
+          memcpy(vb, &d_v_fut, 2U);
+          memset(vb + 2U, 0x00U, 16U); /* (0 - 8) * 1.0 = -8.0 */
+        } else if (is_past_needle) {
+          /* Strong past needle K = +4.0, V = (+3.5 / -2.0) in an all-zero prefix page. */
+          memcpy(kb, &d_k_past, 2U);
+          memset(kb + 2U, 16, 32U);
+          memcpy(vb, &d_v_half, 2U);
+          memset(vb + 2U, 0x4FU, 16U); /* lo=+3.5, hi=-2.0 */
+        } else {
+          memcpy(vb, &d_v_half, 2U);
+          memset(vb + 2U, 0x88U, 16U); /* V = 0.0 */
+        }
+      }
+    }
+  }
+  memcpy(k1_h, k0_h, k_bytes);
+  memcpy(v1_h, v0_h, v_bytes);
+
+  mf_vk_sparse_attn_stats_t st_before, st_after;
+  mf_vk_direct_sparse_attn_stats(&st_before);
+
+  mf_compute_attention_request areq;
+  memset(&areq, 0, sizeof(areq));
+  areq.q = q_va;
+  areq.mask = m_va;
+  areq.dv = dv;
+  areq.n_kv = n_kv;
+  areq.n_head = n_head;
+  areq.n_head_kv = n_head_kv;
+  areq.n_q = n_q;
+  areq.scale = scale;
+  areq.q_st_t = n_head * dv;
+  areq.q_st_h = dv;
+  areq.kv_st_k = n_head_kv;
+  areq.kv_st_g = 1U;
+  areq.mask_st_t = n_kv;
+  areq.out_st_h = dv;
+  areq.out_st_t = n_head * dv;
+  /* has_mask (bit0) | K=Q8_0 (bit2) | V=Q4_0 (bit8) | split_kv (bit9) | q_is_f16 (bit15) */
+  areq.mask_pass = 1U | 4U | 256U | 512U | 32768U;
+
+  /* Dispatch Layer 0 (cache_pids_write) and Layer 1 (cache_pids_read) inside one async graph! */
+  mf_compute_context ctx = mf_vk_direct_context();
+  mf_vk_queue_begin_graph();
+  mf_vk_queue_set_graph_async(true);
+  areq.out = o0_va;
+  areq.k = k0_va;
+  areq.v = v0_va;
+  assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_ATTENTION, &areq, sizeof(areq),
+                              NULL, 0U) == MF_BACKEND_SUCCESS);
+  areq.out = o1_va;
+  areq.k = k1_va;
+  areq.v = v1_va;
+  assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_ATTENTION, &areq, sizeof(areq),
+                              NULL, 0U) == MF_BACKEND_SUCCESS);
+  mf_vk_queue_set_graph_async(false);
+  assert(mf_vk_queue_flush());
+
+  mf_vk_direct_sparse_attn_stats(&st_after);
+  /* 2 layers x 2 segments = 4 sparse segment dispatches. */
+  assert(st_after.dispatches == st_before.dispatches + 4ULL);
+
+  for (int layer = 0; layer < 2; ++layer) {
+    const float* out = (const float*)(layer == 0 ? o0_h : o1_h);
+    double worst_first = 0.0;
+    double worst_last = 0.0;
+    const uint32_t first_rows[2] = {0U, seg0_len};
+    const uint32_t last_rows[2] = {seg0_len - 1U, n_q - 1U};
+    for (int s = 0; s < 2; ++s) {
+      for (uint32_t h = 0U; h < n_head; ++h) {
+        const float* r_first = out + ((size_t)first_rows[s] * n_head + h) * dv;
+        const float* r_last = out + ((size_t)last_rows[s] * n_head + h) * dv;
+        for (uint32_t d = 0U; d < dv; ++d) {
+          assert(isfinite(r_first[d]) && isfinite(r_last[d]));
+          const double want_first = ((d & 31U) < 16U) ? 3.5 : -2.0;
+          const double err_f = fabs((double)r_first[d] - want_first);
+          const double err_l = fabs((double)r_last[d] - (-8.0));
+          if (err_f > worst_first) worst_first = err_f;
+          if (err_l > worst_last) worst_last = err_l;
+        }
+      }
+    }
+    printf("GPU-Sparse Unified-Suffix PAGE_ALL_ZERO_MASK Parity (layer=%d, segs=2): "
+           "q_first_err=%.3e q_last_err=%.3e (PASS)\n",
+           layer, worst_first, worst_last);
+    fflush(stdout);
+    assert(worst_first < 5e-3);
+    assert(worst_last < 5e-3);
+  }
+
+  (void)mf_vk_direct_free(m_h, mask_bytes);
+  (void)mf_vk_direct_free(v1_h, v_bytes);
+  (void)mf_vk_direct_free(k1_h, k_bytes);
+  (void)mf_vk_direct_free(v0_h, v_bytes);
+  (void)mf_vk_direct_free(k0_h, k_bytes);
+  (void)mf_vk_direct_free(o1_h, o_bytes);
+  (void)mf_vk_direct_free(o0_h, o_bytes);
+  (void)mf_vk_direct_free(q_h, q_bytes);
+}
+
 static void run_gpu_quant_nvme_paged_slab_parity_test(
     const mf_nvme_optimal_config_v1* cfg) {
   char tmpl[512];
@@ -4646,6 +4832,7 @@ int main(void) {
   run_gpu_sylvester_fwht_parity_test();
   run_gpu_quant_coopmat_flash_attn_parity_test();
   run_gpu_sparse_multiquery_parity_test();
+  run_gpu_unified_suffix_page_az_parity_test();
   run_gpu_multistream_sparse_batch_parity_test();
   run_gpu_quant_nvme_paged_slab_parity_test(&cfg);
   run_p3_live_sparse_kv_gpu_test(&cfg);

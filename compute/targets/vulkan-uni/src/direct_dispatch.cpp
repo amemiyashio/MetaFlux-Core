@@ -4078,9 +4078,23 @@ bool try_dispatch_gpu_sparse_attention_unified_suffix(
   std::uint64_t pids_cache_va = 0U;
   const std::uint32_t pids_cache_bit =
       resolve_unified_pids_cache_flags(req, 2U, num_segs, &pids_cache_va);
+  std::uint64_t mask_first_table_va = 0U;
+  std::uint32_t emit_az_bit = 0U;
+  if ((pids_cache_bit & 262144U) == 0U) {
+    std::uint64_t* mf_cpu = nullptr;
+    if (alloc_gpu_sparse_desc_slot(&mf_cpu, &mask_first_table_va)) {
+      for (std::uint32_t s = 0U; s < num_segs; ++s) {
+        mf_cpu[s] = req->mask + static_cast<std::uint64_t>(segs[s].q_start) * mask_stride_q;
+      }
+      emit_az_bit = 524288U;
+    }
+  } else {
+    emit_az_bit = 524288U;
+  }
   PcKvSparseScoreF16 fpc{};
   fpc.q_addr = t_va;
   fpc.k_addr = pids_cache_va;
+  fpc.step_params_addr = mask_first_table_va;
   fpc.n_kv = req->n_kv;
   fpc.n_head = req->n_head;
   fpc.n_head_kv = req->n_head_kv;
@@ -4091,7 +4105,7 @@ bool try_dispatch_gpu_sparse_attention_unified_suffix(
   fpc.sink_pages = cfg.sink_pages;
   fpc.recent_pages = cfg.recent_pages;
   fpc.flags = (eff_mask_pass & (1U | 4U | 8U | 512U)) | 8192U | 16384U |
-              (q_is_f16 ? 32768U : 0U) | 65536U | pids_cache_bit |
+              (q_is_f16 ? 32768U : 0U) | 65536U | emit_az_bit | pids_cache_bit |
               resolve_sparse_fast_fp_bit(layer);
   fpc.n_q = total_k;
   fpc.q_st_t = req->mask_st_t;

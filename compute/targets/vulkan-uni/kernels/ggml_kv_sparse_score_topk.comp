@@ -171,7 +171,7 @@ void main() {
   const bool seg_direct_mask = (pc.flags & 65536u) != 0u;
   const bool cache_pids_write = unified_mask && batched_streams && ((pc.flags & 131072u) != 0u);
   const bool cache_pids_read = unified_mask && batched_streams && ((pc.flags & 262144u) != 0u);
-  const bool emit_page_az = unified_mask && !seg_direct_mask && ((pc.flags & 524288u) != 0u);
+  const bool emit_page_az = unified_mask && ((pc.flags & 524288u) != 0u);
   const bool fast_fp = (pc.flags & 1048576u) != 0u;
   const uint n = pc.max_pages;
   if (n == 0u || n > (unified_mask ? 4096u : 1024u) || pc.total_k == 0u) {
@@ -243,6 +243,10 @@ void main() {
           seg_direct_mask
               ? mask_base_addr
               : (mask_base_addr + uint64_t(gl_WorkGroupID.x) * uint64_t(eff_mask_st_t) * 2ul);
+      const uint64_t mask_first_row =
+          (seg_direct_mask && emit_page_az && pc.step_params_addr != 0ul)
+              ? U64In(pc.step_params_addr).data[gl_WorkGroupID.x]
+              : 0ul;
       uint p_start = 0u;
       uint p_end = min(n, (eff_n_kv + 63u) >> 6u);
       if (ranges_addr != 0ul) {
@@ -262,7 +266,16 @@ void main() {
           m32 = uint(U16In(mask_row + uint64_t(kv2) * 2ul).data[0]) | 0xFC000000u;
         }
         if (subgroupAny(m32 != 0xFC00FC00u)) {
-          const bool all_zero = (((p << 6u) + 64u) <= eff_n_kv) && subgroupAll(m32 == 0u);
+          uint m32_first = m32;
+          if (mask_first_row != 0ul) {
+            if (kv2 + 1u < eff_n_kv) {
+              m32_first = U32In(mask_first_row + uint64_t(kv2) * 2ul).data[0];
+            } else if (kv2 < eff_n_kv) {
+              m32_first = uint(U16In(mask_first_row + uint64_t(kv2) * 2ul).data[0]) | 0xFC000000u;
+            }
+          }
+          const bool all_zero = (((p << 6u) + 64u) <= eff_n_kv) &&
+                                subgroupAll((m32 | m32_first) == 0u);
           if (lane == 0u) {
             atomicOr(s_active_bits[p >> 5u], 1u << (p & 31u));
             if (!all_zero) {
