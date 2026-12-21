@@ -2378,6 +2378,7 @@ enum class GeneralStructuredKind {
   cast_f32_to_16b,
   cast_16b_to_f32,
   mixed_bcast_bin,
+  lpnorm_f32,
 };
 
 GeneralStructuredKind classify_general_structured_kernel(const compiler::Kernel& kernel) {
@@ -2679,6 +2680,15 @@ GeneralStructuredKind classify_general_structured_kernel(const compiler::Kernel&
     }
     return GeneralStructuredKind::mixed_bcast_bin;
   }
+  if (kernel.name == "metaflux_general_lpnorm_f32" && kernel.parameters.size() == 6U &&
+      kernel.parameters[0].kind == ParameterKind::BufferU32 &&
+      kernel.parameters[1].kind == ParameterKind::BufferU32 &&
+      kernel.parameters[2].kind == ParameterKind::ScalarU32 &&
+      kernel.parameters[3].kind == ParameterKind::ScalarU32 &&
+      kernel.parameters[4].kind == ParameterKind::ScalarU32 &&
+      kernel.parameters[5].kind == ParameterKind::ScalarU32) {
+    return GeneralStructuredKind::lpnorm_f32;
+  }
   return GeneralStructuredKind::none;
 }
 
@@ -2728,7 +2738,8 @@ std::string build_general_structured_mlir(const compiler::Kernel& kernel,
       kind == GeneralStructuredKind::nll_loss_f32 || kind == GeneralStructuredKind::nll_loss_bf16 ||
       kind == GeneralStructuredKind::norm_bwd_f32 || kind == GeneralStructuredKind::norm_bwd_bf16 ||
       kind == GeneralStructuredKind::embedding_bwd_f32 ||
-      kind == GeneralStructuredKind::embedding_bwd_bf16;
+      kind == GeneralStructuredKind::embedding_bwd_bf16 ||
+      kind == GeneralStructuredKind::lpnorm_f32;
   const char* const fbuf_ty =
       is_bf16 ? "memref<?xi16, #spirv.storage_class<StorageBuffer>>"
               : (is_f16 ? "memref<?xf16, #spirv.storage_class<StorageBuffer>>"
@@ -3595,15 +3606,27 @@ std::string build_general_structured_mlir(const compiler::Kernel& kernel,
     // Args: 0=dst, 1=a, 2=b, 3=c, 4=count, 5=mode, 6=scalar_bits
     // mode: 0=add_alpha(a+s*b), 1=add_scalar(a+s), 2=lerp(a+s*(b-a)),
     //       3=addcmul(a+s*b*c), 4=addcdiv(a+s*b/c), 5=silu_bwd(a=dy,b=x),
-    //       6=gelu_bwd_exact(a=dy,b=x), 7=mse_fwd((a-b)^2), 8=mul_scalar(a*s)
+    //       6=gelu_bwd_exact(a=dy,b=x), 7=mse_fwd((a-b)^2), 8=mul_scalar(a*s),
+    //       9=fill(s), 10=sqrt(a), 11=mul_0d_tensor(a*b[0]*s), 12=max(a,b),
+    //       13=clamp_max(min(a,s)), 14=clamp_min(max(a,s)), 15=div_scalar(a/s),
+    //       16=reciprocal(1/a), 17=scalar_div(s/a)
     out << "      %in_bounds = arith.cmpi ult, %gid, %arg4 : i32\n"
         << "      scf.if %in_bounds {\n"
+        << "        %c0_idx = arith.constant 0 : index\n"
         << "        %idx = arith.index_cast %gid : i32 to index\n";
     emit_load_f32("%av", "%arg1", "%idx", "        ");
+    out << "        %sv = arith.bitcast %arg6 : i32 to f32\n"
+        << "        %c11 = arith.constant 11 : i32\n"
+        << "        %is_m11 = arith.cmpi eq, %arg5, %c11 : i32\n"
+        << "        %out_v = scf.if %is_m11 -> (f32) {\n";
+    emit_load_f32("%b0v", "%arg2", "%c0_idx", "          ");
+    out << "          %b0s = arith.mulf %b0v, %sv : f32\n"
+        << "          %v11 = arith.mulf %av, %b0s : f32\n"
+        << "          scf.yield %v11 : f32\n"
+        << "        } else {\n";
     emit_load_f32("%bv", "%arg2", "%idx", "        ");
     emit_load_f32("%cv", "%arg3", "%idx", "        ");
-    out << "        %sv = arith.bitcast %arg6 : i32 to f32\n"
-        << "        %c0 = arith.constant 0 : i32\n"
+    out << "        %c0 = arith.constant 0 : i32\n"
         << "        %c1 = arith.constant 1 : i32\n"
         << "        %c2 = arith.constant 2 : i32\n"
         << "        %c3 = arith.constant 3 : i32\n"
@@ -3612,8 +3635,15 @@ std::string build_general_structured_mlir(const compiler::Kernel& kernel,
         << "        %c6 = arith.constant 6 : i32\n"
         << "        %c7 = arith.constant 7 : i32\n"
         << "        %c8 = arith.constant 8 : i32\n"
+        << "        %c9 = arith.constant 9 : i32\n"
+        << "        %c10 = arith.constant 10 : i32\n"
+        << "        %c12 = arith.constant 12 : i32\n"
+        << "        %c13 = arith.constant 13 : i32\n"
+        << "        %c14 = arith.constant 14 : i32\n"
+        << "        %c15 = arith.constant 15 : i32\n"
+        << "        %c16 = arith.constant 16 : i32\n"
         << "        %m0 = arith.cmpi eq, %arg5, %c0 : i32\n"
-        << "        %out_v = scf.if %m0 -> (f32) {\n"
+        << "        %out_rest = scf.if %m0 -> (f32) {\n"
         << "          %r0 = math.fma %sv, %bv, %av : f32\n"
         << "          scf.yield %r0 : f32\n"
         << "        } else {\n"
@@ -3725,7 +3755,60 @@ std::string build_general_structured_mlir(const compiler::Kernel& kernel,
         << "                          %v8 = arith.mulf %av, %sv : f32\n"
         << "                          scf.yield %v8 : f32\n"
         << "                        } else {\n"
-        << "                          scf.yield %sv : f32\n"
+        << "                          %m9 = arith.cmpi eq, %arg5, %c9 : i32\n"
+        << "                          %r9 = scf.if %m9 -> (f32) {\n"
+        << "                            scf.yield %sv : f32\n"
+        << "                          } else {\n"
+        << "                            %m10 = arith.cmpi eq, %arg5, %c10 : i32\n"
+        << "                            %r10 = scf.if %m10 -> (f32) {\n"
+        << "                              %v10 = math.sqrt %av : f32\n"
+        << "                              scf.yield %v10 : f32\n"
+        << "                            } else {\n"
+        << "                              %m12 = arith.cmpi eq, %arg5, %c12 : i32\n"
+        << "                              %r12 = scf.if %m12 -> (f32) {\n"
+        << "                                %gt12 = arith.cmpf ogt, %av, %bv : f32\n"
+        << "                                %v12 = arith.select %gt12, %av, %bv : f32\n"
+        << "                                scf.yield %v12 : f32\n"
+        << "                              } else {\n"
+        << "                                %m13 = arith.cmpi eq, %arg5, %c13 : i32\n"
+        << "                                %r13 = scf.if %m13 -> (f32) {\n"
+        << "                                  %lt13 = arith.cmpf olt, %av, %sv : f32\n"
+        << "                                  %v13 = arith.select %lt13, %av, %sv : f32\n"
+        << "                                  scf.yield %v13 : f32\n"
+        << "                                } else {\n"
+        << "                                  %m14 = arith.cmpi eq, %arg5, %c14 : i32\n"
+        << "                                  %r14 = scf.if %m14 -> (f32) {\n"
+        << "                                    %gt14 = arith.cmpf ogt, %av, %sv : f32\n"
+        << "                                    %v14 = arith.select %gt14, %av, %sv : f32\n"
+        << "                                    scf.yield %v14 : f32\n"
+        << "                                  } else {\n"
+        << "                                    %m15 = arith.cmpi eq, %arg5, %c15 : i32\n"
+        << "                                    %r15 = scf.if %m15 -> (f32) {\n"
+        << "                                      %v15 = arith.divf %av, %sv : f32\n"
+        << "                                      scf.yield %v15 : f32\n"
+        << "                                    } else {\n"
+        << "                                      %m16 = arith.cmpi eq, %arg5, %c16 : i32\n"
+        << "                                      %r16 = scf.if %m16 -> (f32) {\n"
+        << "                                        %one32 = arith.constant 1.000000e+00 : f32\n"
+        << "                                        %v16 = arith.divf %one32, %av : f32\n"
+        << "                                        scf.yield %v16 : f32\n"
+        << "                                      } else {\n"
+        << "                                        %v17 = arith.divf %sv, %av : f32\n"
+        << "                                        scf.yield %v17 : f32\n"
+        << "                                      }\n"
+        << "                                      scf.yield %r16 : f32\n"
+        << "                                    }\n"
+        << "                                    scf.yield %r15 : f32\n"
+        << "                                  }\n"
+        << "                                  scf.yield %r14 : f32\n"
+        << "                                }\n"
+        << "                                scf.yield %r13 : f32\n"
+        << "                              }\n"
+        << "                              scf.yield %r12 : f32\n"
+        << "                            }\n"
+        << "                            scf.yield %r10 : f32\n"
+        << "                          }\n"
+        << "                          scf.yield %r9 : f32\n"
         << "                        }\n"
         << "                        scf.yield %r8 : f32\n"
         << "                      }\n"
@@ -3742,6 +3825,8 @@ std::string build_general_structured_mlir(const compiler::Kernel& kernel,
         << "            scf.yield %r2 : f32\n"
         << "          }\n"
         << "          scf.yield %r1 : f32\n"
+        << "        }\n"
+        << "        scf.yield %out_rest : f32\n"
         << "        }\n";
     emit_store_f32("%out_v", "%arg0", "%idx", "        ");
     out << "      }\n"
@@ -4317,6 +4402,65 @@ std::string build_general_structured_mlir(const compiler::Kernel& kernel,
         << "          %dix = arith.index_cast %gid : i32 to index\n"
         << "          memref.store %out16, %arg0[%dix] : " << i16b << "\n"
         << "        }\n"
+        << "      }\n"
+        << "      gpu.return\n"
+        << "    }\n"
+        << "  }\n"
+        << "}\n";
+    return out.str();
+  }
+
+  if (kind == GeneralStructuredKind::lpnorm_f32) {
+    // Args: 0=dst(f32*), 1=src(f32*), 2=count, 3=dst_offset,
+    //       4=mode(0=L2_sq, 1=L2, 2=L1, 3=Linf, 4=L2_cleanup_sqrt_sum), 5=aux
+    out << "      %c0 = arith.constant 0 : i32\n"
+        << "      %is_t0 = arith.cmpi eq, %gid, %c0 : i32\n"
+        << "      scf.if %is_t0 {\n"
+        << "        %c1 = arith.constant 1 : i32\n"
+        << "        %c2 = arith.constant 2 : i32\n"
+        << "        %c3 = arith.constant 3 : i32\n"
+        << "        %c4 = arith.constant 4 : i32\n"
+        << "        %c0_idx = arith.constant 0 : index\n"
+        << "        %c1_idx = arith.constant 1 : index\n"
+        << "        %zero64 = arith.constant 0.000000e+00 : f64\n"
+        << "        %cnt_idx = arith.index_cast %arg2 : i32 to index\n"
+        << "        %is_l2 = arith.cmpi ule, %arg4, %c1 : i32\n"
+        << "        %is_l1 = arith.cmpi eq, %arg4, %c2 : i32\n"
+        << "        %is_linf = arith.cmpi eq, %arg4, %c3 : i32\n"
+        << "        %is_sqrt_out = arith.cmpi eq, %arg4, %c1 : i32\n"
+        << "        %is_cleanup = arith.cmpi eq, %arg4, %c4 : i32\n"
+        << "        %acc = scf.for %i = %c0_idx to %cnt_idx step %c1_idx iter_args(%s = %zero64) -> (f64) {\n"
+        << "          %xv = memref.load %arg1[%i] : memref<?xf32, #spirv.storage_class<StorageBuffer>>\n"
+        << "          %x64 = arith.extf %xv : f32 to f64\n"
+        << "          %ax = math.absf %x64 : f64\n"
+        << "          %ns = scf.if %is_l2 -> (f64) {\n"
+        << "            %sq = arith.mulf %x64, %x64 : f64\n"
+        << "            %s2 = arith.addf %s, %sq : f64\n"
+        << "            scf.yield %s2 : f64\n"
+        << "          } else {\n"
+        << "            %r_nonl2 = scf.if %is_linf -> (f64) {\n"
+        << "              %gt = arith.cmpf ogt, %ax, %s : f64\n"
+        << "              %mx = arith.select %gt, %ax, %s : f64\n"
+        << "              scf.yield %mx : f64\n"
+        << "            } else {\n"
+        << "              %v_add = arith.select %is_l1, %ax, %x64 : f64\n"
+        << "              %s3 = arith.addf %s, %v_add : f64\n"
+        << "              scf.yield %s3 : f64\n"
+        << "            }\n"
+        << "            scf.yield %r_nonl2 : f64\n"
+        << "          }\n"
+        << "          scf.yield %ns : f64\n"
+        << "        }\n"
+        << "        %need_sqrt = arith.ori %is_sqrt_out, %is_cleanup : i1\n"
+        << "        %final64 = scf.if %need_sqrt -> (f64) {\n"
+        << "          %rt = math.sqrt %acc : f64\n"
+        << "          scf.yield %rt : f64\n"
+        << "        } else {\n"
+        << "          scf.yield %acc : f64\n"
+        << "        }\n"
+        << "        %final32 = arith.truncf %final64 : f64 to f32\n"
+        << "        %d_idx = arith.index_cast %arg3 : i32 to index\n"
+        << "        memref.store %final32, %arg0[%d_idx] : memref<?xf32, #spirv.storage_class<StorageBuffer>>\n"
         << "      }\n"
         << "      gpu.return\n"
         << "    }\n"

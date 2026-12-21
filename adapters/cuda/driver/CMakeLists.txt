@@ -178,6 +178,7 @@ metaflux_embed_pytorch_cpu_kernel(mf_pytorch_baseline_general_norm_bwd_bf16_ptx 
 metaflux_embed_pytorch_cpu_kernel(mf_pytorch_baseline_general_nll_loss_bf16_ptx general-nll-loss-bf16.ptx)
 metaflux_embed_pytorch_cpu_kernel(mf_pytorch_baseline_general_embedding_bwd_bf16_ptx general-embedding-bwd-bf16.ptx)
 metaflux_embed_pytorch_cpu_kernel(mf_pytorch_baseline_general_mixed_bcast_bin_ptx general-mixed-bcast-bin.ptx)
+metaflux_embed_pytorch_cpu_kernel(mf_pytorch_baseline_general_lpnorm_f32_ptx general-lpnorm-f32.ptx)
 string(APPEND cuda_pytorch_cpu_kernels_content "#if defined(__clang__)\n")
 string(APPEND cuda_pytorch_cpu_kernels_content "#pragma clang diagnostic pop\n")
 string(APPEND cuda_pytorch_cpu_kernels_content "#elif defined(__GNUC__)\n")
