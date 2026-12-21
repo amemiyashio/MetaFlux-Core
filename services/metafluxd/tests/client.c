@@ -97,6 +97,78 @@ static const char add_ptx[] = ".version 9.0\n"
                               "  ret;\n"
                               "}\n";
 
+static const char mul_f32_ptx[] = ".version 9.0\n"
+                                  ".target sm_70\n"
+                                  ".address_size 64\n"
+                                  ".visible .entry mul_f32(\n"
+                                  "  .param .u64 destination,\n"
+                                  "  .param .u64 left,\n"
+                                  "  .param .u64 right,\n"
+                                  "  .param .u32 count\n"
+                                  ")\n"
+                                  "{\n"
+                                  "  .reg .pred %p;\n"
+                                  "  .reg .b32 %r<10>;\n"
+                                  "  .reg .f32 %f<10>;\n"
+                                  "  .reg .b64 %rd<10>;\n"
+                                  "  ld.param.u64 %rd0, [destination];\n"
+                                  "  ld.param.u64 %rd1, [left];\n"
+                                  "  ld.param.u64 %rd2, [right];\n"
+                                  "  ld.param.u32 %r0, [count];\n"
+                                  "  mov.u32 %r1, %tid.x;\n"
+                                  "  mov.u32 %r2, %ctaid.x;\n"
+                                  "  mov.u32 %r3, %ntid.x;\n"
+                                  "  mad.lo.u32 %r4, %r2, %r3, %r1;\n"
+                                  "  setp.ge.u32 %p, %r4, %r0;\n"
+                                  "  @%p bra done;\n"
+                                  "  mul.wide.u32 %rd3, %r4, 4;\n"
+                                  "  add.u64 %rd4, %rd0, %rd3;\n"
+                                  "  add.u64 %rd5, %rd1, %rd3;\n"
+                                  "  add.u64 %rd6, %rd2, %rd3;\n"
+                                  "  ld.global.f32 %f1, [%rd5];\n"
+                                  "  ld.global.f32 %f2, [%rd6];\n"
+                                  "  mul.rn.f32 %f3, %f1, %f2;\n"
+                                  "  st.global.f32 [%rd4], %f3;\n"
+                                  "done:\n"
+                                  "  ret;\n"
+                                  "}\n";
+
+static const char div_f32_ptx[] = ".version 9.0\n"
+                                  ".target sm_70\n"
+                                  ".address_size 64\n"
+                                  ".visible .entry div_f32(\n"
+                                  "  .param .u64 destination,\n"
+                                  "  .param .u64 left,\n"
+                                  "  .param .u64 right,\n"
+                                  "  .param .u32 count\n"
+                                  ")\n"
+                                  "{\n"
+                                  "  .reg .pred %p;\n"
+                                  "  .reg .b32 %r<10>;\n"
+                                  "  .reg .f32 %f<10>;\n"
+                                  "  .reg .b64 %rd<10>;\n"
+                                  "  ld.param.u64 %rd0, [destination];\n"
+                                  "  ld.param.u64 %rd1, [left];\n"
+                                  "  ld.param.u64 %rd2, [right];\n"
+                                  "  ld.param.u32 %r0, [count];\n"
+                                  "  mov.u32 %r1, %tid.x;\n"
+                                  "  mov.u32 %r2, %ctaid.x;\n"
+                                  "  mov.u32 %r3, %ntid.x;\n"
+                                  "  mad.lo.u32 %r4, %r2, %r3, %r1;\n"
+                                  "  setp.ge.u32 %p, %r4, %r0;\n"
+                                  "  @%p bra done;\n"
+                                  "  mul.wide.u32 %rd3, %r4, 4;\n"
+                                  "  add.u64 %rd4, %rd0, %rd3;\n"
+                                  "  add.u64 %rd5, %rd1, %rd3;\n"
+                                  "  add.u64 %rd6, %rd2, %rd3;\n"
+                                  "  ld.global.f32 %f1, [%rd5];\n"
+                                  "  ld.global.f32 %f2, [%rd6];\n"
+                                  "  div.rn.f32 %f3, %f1, %f2;\n"
+                                  "  st.global.f32 [%rd4], %f3;\n"
+                                  "done:\n"
+                                  "  ret;\n"
+                                  "}\n";
+
 static void short_pause(void) {
   const struct timespec duration = {.tv_sec = 0, .tv_nsec = 10000000};
   (void)nanosleep(&duration, (struct timespec*)0);
@@ -1121,13 +1193,390 @@ cleanup:
   return result;
 }
 
+static float abs_f32_local(float value) {
+  return value < 0.0f ? -value : value;
+}
+
+static pid_t spawn_standalone_vulkan_traced(const char* daemon_path, const char* socket_path,
+                                            int stderr_write_fd) {
+  const pid_t child = fork();
+  if (child == 0) {
+    if (stderr_write_fd >= 0) {
+      if (dup2(stderr_write_fd, STDERR_FILENO) < 0) {
+        _exit(125);
+      }
+      if (stderr_write_fd != STDERR_FILENO) {
+        (void)close(stderr_write_fd);
+      }
+    }
+    if (setenv("METAFLUX_AMDGPU_NATIVE_EXECUTION", "0", 1) != 0 ||
+        setenv("METAFLUX_VULKAN_EXECUTION", "1", 1) != 0 ||
+        setenv("METAFLUX_TRACE_EXECUTION", "1", 1) != 0) {
+      _exit(126);
+    }
+    execl(daemon_path, daemon_path, "--socket", socket_path, (char*)0);
+    _exit(127);
+  }
+  return child;
+}
+
+static int run_vulkan_ptx_kernel(mf_client_session_v1* session, uint64_t* next_request_id,
+                                 uint32_t operation, const char* ptx_source,
+                                 const uint32_t* left_words, const uint32_t* right_words,
+                                 const uint32_t* init_out_words, uint32_t total_words,
+                                 uint32_t active_count, uint32_t* result_out_words) {
+  const size_t ptx_len = strlen(ptx_source);
+  const size_t req_len = MF_CLIENT_KERNEL_REQUEST_HEADER_SIZE_V1 + ptx_len;
+  const size_t buf_bytes = (size_t)total_words * sizeof(uint32_t);
+  uint8_t* req_bytes = (uint8_t*)malloc(req_len);
+  mf_client_payload_v1 host_left = {.owned_fd = -1};
+  mf_client_payload_v1 host_right = {.owned_fd = -1};
+  mf_client_payload_v1 host_out = {.owned_fd = -1};
+  mf_client_payload_v1 artifact_payload = {.owned_fd = -1};
+  mf_client_payload_v1 arg_payload = {.owned_fd = -1};
+  object_ref left_h = {0, 0}, right_h = {0, 0}, out_h = {0, 0};
+  object_ref left_d = {0, 0}, right_d = {0, 0}, out_d = {0, 0};
+  object_ref artifact = {0, 0}, module = {0, 0}, arg_block = {0, 0}, ignored = {0, 0};
+  add_argument_block args;
+  mf_client_completion_v1 completion;
+  int rc = 0;
+
+  if (req_bytes == (uint8_t*)0) {
+    return 1;
+  }
+  if (mf_client_payload_create_v1((const uint8_t*)left_words, buf_bytes, 0U, &host_left) !=
+          MF_SHARED_SUCCESS ||
+      mf_client_payload_create_v1((const uint8_t*)right_words, buf_bytes, 0U, &host_right) !=
+          MF_SHARED_SUCCESS ||
+      mf_client_payload_create_v1((const uint8_t*)init_out_words, buf_bytes,
+                                  MF_CLIENT_PAYLOAD_WRITABLE_V1, &host_out) != MF_SHARED_SUCCESS) {
+    rc = 2;
+    goto cleanup;
+  }
+  if (!control_object(session, MF_CLIENT_CONTROL_HOST_MEMORY_REGISTER_V1,
+                      MF_CLIENT_CONTROL_FLAG_PAYLOAD_FD | MF_CLIENT_CONTROL_FLAG_READ,
+                      MF_CLIENT_RUNTIME_CONTEXT_ID_V1, buf_bytes, host_left.owned_fd,
+                      MF_CLIENT_CONTROL_OK, &left_h, (int32_t*)0) ||
+      !control_object(session, MF_CLIENT_CONTROL_HOST_MEMORY_REGISTER_V1,
+                      MF_CLIENT_CONTROL_FLAG_PAYLOAD_FD | MF_CLIENT_CONTROL_FLAG_READ,
+                      MF_CLIENT_RUNTIME_CONTEXT_ID_V1, buf_bytes, host_right.owned_fd,
+                      MF_CLIENT_CONTROL_OK, &right_h, (int32_t*)0) ||
+      !control_object(session, MF_CLIENT_CONTROL_HOST_MEMORY_REGISTER_V1,
+                      MF_CLIENT_CONTROL_FLAG_PAYLOAD_FD | MF_CLIENT_CONTROL_FLAG_READ |
+                          MF_CLIENT_CONTROL_FLAG_WRITE,
+                      MF_CLIENT_RUNTIME_CONTEXT_ID_V1, buf_bytes, host_out.owned_fd,
+                      MF_CLIENT_CONTROL_OK, &out_h, (int32_t*)0) ||
+      !control_object(session, MF_CLIENT_CONTROL_DEVICE_MEMORY_ALLOC_V1, 0U,
+                      MF_CLIENT_RUNTIME_CONTEXT_ID_V1, buf_bytes, -1, MF_CLIENT_CONTROL_OK,
+                      &left_d, (int32_t*)0) ||
+      !control_object(session, MF_CLIENT_CONTROL_DEVICE_MEMORY_ALLOC_V1, 0U,
+                      MF_CLIENT_RUNTIME_CONTEXT_ID_V1, buf_bytes, -1, MF_CLIENT_CONTROL_OK,
+                      &right_d, (int32_t*)0) ||
+      !control_object(session, MF_CLIENT_CONTROL_DEVICE_MEMORY_ALLOC_V1, 0U,
+                      MF_CLIENT_RUNTIME_CONTEXT_ID_V1, buf_bytes, -1, MF_CLIENT_CONTROL_OK,
+                      &out_d, (int32_t*)0)) {
+    rc = 3;
+    goto cleanup;
+  }
+  if (mf_client_submit_copy_v1(&session->submission, *next_request_id, left_d.id, left_d.generation,
+                               left_h.id, left_h.generation, buf_bytes, 0U) != MF_SHARED_SUCCESS ||
+      !wait_completion(session, (*next_request_id)++, MF_SHARED_SUCCESS, &completion) ||
+      mf_client_submit_copy_v1(&session->submission, *next_request_id, right_d.id,
+                               right_d.generation, right_h.id, right_h.generation, buf_bytes,
+                               0U) != MF_SHARED_SUCCESS ||
+      !wait_completion(session, (*next_request_id)++, MF_SHARED_SUCCESS, &completion) ||
+      mf_client_submit_copy_v1(&session->submission, *next_request_id, out_d.id, out_d.generation,
+                               out_h.id, out_h.generation, buf_bytes, 0U) != MF_SHARED_SUCCESS ||
+      !wait_completion(session, (*next_request_id)++, MF_SHARED_SUCCESS, &completion)) {
+    rc = 4;
+    goto cleanup;
+  }
+  mf_client_kernel_request_init_v1((mf_client_kernel_request_v1*)req_bytes,
+                                   MF_CLIENT_KERNEL_REQUEST_PROFILE_BASELINE_V1, operation,
+                                   MF_CLIENT_KERNEL_REQUEST_KERNEL_IR_SCHEMA_VERSION_V1, req_len);
+  (void)memcpy(req_bytes + MF_CLIENT_KERNEL_REQUEST_HEADER_SIZE_V1, ptx_source, ptx_len);
+  if (mf_client_kernel_request_validate_v1(req_bytes, req_len) != MF_CLIENT_CONTROL_OK ||
+      mf_client_payload_create_v1(req_bytes, req_len, 0U, &artifact_payload) != MF_SHARED_SUCCESS ||
+      !control_object(session, MF_CLIENT_CONTROL_KERNEL_REQUEST_REGISTER_V1,
+                      MF_CLIENT_CONTROL_FLAG_PAYLOAD_FD, MF_CLIENT_RUNTIME_CONTEXT_ID_V1, req_len,
+                      artifact_payload.owned_fd, MF_CLIENT_CONTROL_OK, &artifact, (int32_t*)0) ||
+      mf_client_submit_module_load_v1(&session->submission, *next_request_id, artifact.id,
+                                      artifact.generation, 0U) != MF_SHARED_SUCCESS ||
+      !wait_completion(session, (*next_request_id)++, MF_SHARED_SUCCESS, &completion)) {
+    rc = 5;
+    goto cleanup;
+  }
+  module.id = completion.result_id;
+  module.generation = completion.result_generation;
+  (void)control_object(session, MF_CLIENT_CONTROL_ARTIFACT_RELEASE_V1, 0U, artifact.id,
+                       artifact.generation, -1, MF_CLIENT_CONTROL_OK, &ignored, (int32_t*)0);
+
+  (void)memset(&args, 0, sizeof(args));
+  args.header.magic = MF_SHARED_ARGUMENT_BLOCK_MAGIC;
+  args.header.abi_version = MF_SHARED_DEVICE_ABI_VERSION_1;
+  args.header.header_size = (uint32_t)sizeof(args.header);
+  args.header.entry_size = (uint32_t)sizeof(args.entries[0]);
+  args.header.entry_count = UINT32_C(4);
+  args.header.total_size = sizeof(args);
+  args.entries[0].kind = MF_ARGUMENT_KIND_BUFFER;
+  args.entries[0].flags = MF_ARGUMENT_BUFFER_WRITE;
+  args.entries[0].object_id = out_d.id;
+  args.entries[0].object_generation = out_d.generation;
+  args.entries[0].value = UINT64_C(0);
+  args.entries[1].kind = MF_ARGUMENT_KIND_BUFFER;
+  args.entries[1].flags = MF_ARGUMENT_BUFFER_READ;
+  args.entries[1].object_id = left_d.id;
+  args.entries[1].object_generation = left_d.generation;
+  args.entries[1].value = UINT64_C(0);
+  args.entries[2].kind = MF_ARGUMENT_KIND_BUFFER;
+  args.entries[2].flags = MF_ARGUMENT_BUFFER_READ;
+  args.entries[2].object_id = right_d.id;
+  args.entries[2].object_generation = right_d.generation;
+  args.entries[2].value = UINT64_C(0);
+  args.entries[3].kind = MF_ARGUMENT_KIND_U32;
+  args.entries[3].value = (uint64_t)active_count;
+  if (mf_client_argument_block_validate_v1((const uint8_t*)&args, sizeof(args)) !=
+          MF_SHARED_SUCCESS ||
+      mf_client_payload_create_v1((const uint8_t*)&args, sizeof(args), 0U, &arg_payload) !=
+          MF_SHARED_SUCCESS ||
+      !control_object(session, MF_CLIENT_CONTROL_ARGUMENT_BLOCK_REGISTER_V1,
+                      MF_CLIENT_CONTROL_FLAG_PAYLOAD_FD, MF_CLIENT_RUNTIME_CONTEXT_ID_V1,
+                      sizeof(args), arg_payload.owned_fd, MF_CLIENT_CONTROL_OK, &arg_block,
+                      (int32_t*)0) ||
+      mf_client_submit_launch_v1(&session->submission, *next_request_id, module.id,
+                                 module.generation, MF_KERNEL_PRIMARY_ENTRY_ID, arg_block.id,
+                                 arg_block.generation, 0U) != MF_SHARED_SUCCESS ||
+      !wait_completion(session, (*next_request_id)++, MF_SHARED_SUCCESS, &completion) ||
+      mf_client_submit_copy_v1(&session->submission, *next_request_id, out_h.id, out_h.generation,
+                               out_d.id, out_d.generation, buf_bytes, 0U) != MF_SHARED_SUCCESS ||
+      !wait_completion(session, (*next_request_id)++, MF_SHARED_SUCCESS, &completion)) {
+    rc = 6;
+    goto cleanup;
+  }
+  (void)memcpy(result_out_words, host_out.mapping, buf_bytes);
+  (void)control_object(session, MF_CLIENT_CONTROL_ARGUMENT_BLOCK_RELEASE_V1, 0U, arg_block.id,
+                       arg_block.generation, -1, MF_CLIENT_CONTROL_OK, &ignored, (int32_t*)0);
+  if (mf_client_submit_module_unload_v1(&session->submission, *next_request_id, module.id,
+                                        module.generation) != MF_SHARED_SUCCESS ||
+      !wait_completion(session, (*next_request_id)++, MF_SHARED_SUCCESS, &completion)) {
+    rc = 7;
+    goto cleanup;
+  }
+
+cleanup:
+  if (rc != 0) {
+    fprintf(stderr, "run_vulkan_ptx_kernel(op=%u) failed at step rc=%d\n", operation, rc);
+  }
+  if (out_d.id != 0U) {
+    (void)control_object(session, MF_CLIENT_CONTROL_DEVICE_MEMORY_FREE_V1, 0U, out_d.id,
+                         out_d.generation, -1, MF_CLIENT_CONTROL_OK, &ignored, (int32_t*)0);
+  }
+  if (right_d.id != 0U) {
+    (void)control_object(session, MF_CLIENT_CONTROL_DEVICE_MEMORY_FREE_V1, 0U, right_d.id,
+                         right_d.generation, -1, MF_CLIENT_CONTROL_OK, &ignored, (int32_t*)0);
+  }
+  if (left_d.id != 0U) {
+    (void)control_object(session, MF_CLIENT_CONTROL_DEVICE_MEMORY_FREE_V1, 0U, left_d.id,
+                         left_d.generation, -1, MF_CLIENT_CONTROL_OK, &ignored, (int32_t*)0);
+  }
+  mf_client_payload_close_v1(&arg_payload);
+  mf_client_payload_close_v1(&artifact_payload);
+  mf_client_payload_close_v1(&host_out);
+  mf_client_payload_close_v1(&host_right);
+  mf_client_payload_close_v1(&host_left);
+  free(req_bytes);
+  return rc;
+}
+
+static int run_standalone_vulkan(const char* daemon_path, const char* socket_path) {
+  enum { kTotal = 64U, kActive = 63U };
+  int trace_pipe[2] = {-1, -1};
+  pid_t child = -1;
+  mf_client_session_v1 session;
+  int connected = 0;
+  uint64_t request_id = UINT64_C(500);
+  uint32_t lhs_u[kTotal], rhs_u[kTotal], init_u[kTotal], out_u[kTotal];
+  uint32_t i = 0U;
+  int rc = 0;
+
+  if (pipe(trace_pipe) != 0) {
+    return 1;
+  }
+  child = spawn_standalone_vulkan_traced(daemon_path, socket_path, trace_pipe[1]);
+  (void)close(trace_pipe[1]);
+  trace_pipe[1] = -1;
+  if (child <= 0 || !connect_default_with_retry(socket_path, &session)) {
+    rc = 2;
+    goto cleanup;
+  }
+  connected = 1;
+
+  /* 1. add_u32 (integer template MLIR-to-SPIR-V) */
+  for (i = 0U; i < kTotal; ++i) {
+    lhs_u[i] = 100U + i * 3U;
+    rhs_u[i] = 50U + i * 7U;
+    init_u[i] = UINT32_C(0xDEADBEEF);
+    out_u[i] = 0U;
+  }
+  if (run_vulkan_ptx_kernel(&session, &request_id,
+                            MF_CLIENT_KERNEL_REQUEST_OPERATION_ELEMENTWISE_ADD_I32_V1, add_ptx,
+                            lhs_u, rhs_u, init_u, kTotal, kActive, out_u) != 0) {
+    rc = 10;
+    goto cleanup;
+  }
+  for (i = 0U; i < kActive; ++i) {
+    if (out_u[i] != lhs_u[i] + rhs_u[i]) {
+      rc = 11;
+      goto cleanup;
+    }
+  }
+  if (out_u[kActive] != UINT32_C(0xDEADBEEF)) {
+    rc = 12;
+    goto cleanup;
+  }
+
+  /* 2. mul_f32 (float template MLIR-to-SPIR-V) */
+  for (i = 0U; i < kTotal; ++i) {
+    const float a = 0.25f * (float)(i + 1U);
+    const float b = -0.125f * (float)(i % 11U) + 1.5f;
+    const float sentinel = -999.25f;
+    (void)memcpy(&lhs_u[i], &a, sizeof(float));
+    (void)memcpy(&rhs_u[i], &b, sizeof(float));
+    (void)memcpy(&init_u[i], &sentinel, sizeof(float));
+    out_u[i] = 0U;
+  }
+  if (run_vulkan_ptx_kernel(&session, &request_id,
+                            MF_CLIENT_KERNEL_REQUEST_OPERATION_ELEMENTWISE_MUL_F32_V1, mul_f32_ptx,
+                            lhs_u, rhs_u, init_u, kTotal, kActive, out_u) != 0) {
+    rc = 20;
+    goto cleanup;
+  }
+  for (i = 0U; i < kActive; ++i) {
+    float a = 0.0f, b = 0.0f, got = 0.0f;
+    (void)memcpy(&a, &lhs_u[i], sizeof(float));
+    (void)memcpy(&b, &rhs_u[i], sizeof(float));
+    (void)memcpy(&got, &out_u[i], sizeof(float));
+    if (abs_f32_local(got - (a * b)) > 1e-5f) {
+      rc = 21;
+      goto cleanup;
+    }
+  }
+  {
+    float tail = 0.0f;
+    (void)memcpy(&tail, &out_u[kActive], sizeof(float));
+    if (tail != -999.25f) {
+      rc = 22;
+      goto cleanup;
+    }
+  }
+
+  /* 3. div_f32 (GeneralEmitter Float64 IEEE-754 div.rn.f32 -> SPIR-V) */
+  for (i = 0U; i < kTotal; ++i) {
+    const float a = 1.5f * (float)(i + 1U);
+    const float b = 1.0f + 0.75f * (float)(i + 1U);
+    const float sentinel = -777.5f;
+    (void)memcpy(&lhs_u[i], &a, sizeof(float));
+    (void)memcpy(&rhs_u[i], &b, sizeof(float));
+    (void)memcpy(&init_u[i], &sentinel, sizeof(float));
+    out_u[i] = 0U;
+  }
+  if (run_vulkan_ptx_kernel(&session, &request_id,
+                            MF_CLIENT_KERNEL_REQUEST_OPERATION_ELEMENTWISE_DIV_F32_V1, div_f32_ptx,
+                            lhs_u, rhs_u, init_u, kTotal, kActive, out_u) != 0) {
+    rc = 30;
+    goto cleanup;
+  }
+  for (i = 0U; i < kActive; ++i) {
+    float a = 0.0f, b = 0.0f, got = 0.0f;
+    (void)memcpy(&a, &lhs_u[i], sizeof(float));
+    (void)memcpy(&b, &rhs_u[i], sizeof(float));
+    (void)memcpy(&got, &out_u[i], sizeof(float));
+    const float want = a / b;
+    if (abs_f32_local(got - want) > 1e-6f * (1.0f + abs_f32_local(want))) {
+      rc = 31;
+      goto cleanup;
+    }
+  }
+  {
+    float tail = 0.0f;
+    (void)memcpy(&tail, &out_u[kActive], sizeof(float));
+    if (tail != -777.5f) {
+      rc = 32;
+      goto cleanup;
+    }
+  }
+
+  mf_client_session_close_v1(&session);
+  connected = 0;
+  if (kill(child, SIGTERM) != 0 || !wait_for_child(child)) {
+    rc = 40;
+    goto cleanup;
+  }
+  child = -1;
+
+  {
+    char trace_buf[16384];
+    size_t used = 0U;
+    for (;;) {
+      ssize_t got = read(trace_pipe[0], trace_buf + used, sizeof(trace_buf) - 1U - used);
+      if (got <= 0) {
+        break;
+      }
+      used += (size_t)got;
+      if (used + 1U >= sizeof(trace_buf)) {
+        break;
+      }
+    }
+    trace_buf[used] = '\0';
+    if (strstr(trace_buf, "MF_CPU_EXECUTION") != (char*)0) {
+      fprintf(stderr, "daemon-cross-process-vulkan: unexpected CPU fallback:\n%s\n", trace_buf);
+      rc = 41;
+      goto cleanup;
+    }
+    uint32_t vk_hits = 0U;
+    const char* cursor = trace_buf;
+    while ((cursor = strstr(cursor, "MF_VULKAN_EXECUTION")) != (const char*)0) {
+      vk_hits++;
+      cursor += 19;
+    }
+    if (vk_hits < 3U) {
+      fprintf(stderr, "daemon-cross-process-vulkan: expected >=3 MF_VULKAN_EXECUTION, got %u:\n%s\n",
+              vk_hits, trace_buf);
+      rc = 42;
+      goto cleanup;
+    }
+    printf("Cross-process metafluxd Vulkan GPU qualification passed "
+           "(add_u32 + mul_f32 + div_f32, MF_VULKAN_EXECUTION=%u, 0 CPU fallbacks)\n",
+           vk_hits);
+  }
+
+cleanup:
+  if (connected) {
+    mf_client_session_close_v1(&session);
+  }
+  if (trace_pipe[0] >= 0) {
+    (void)close(trace_pipe[0]);
+  }
+  if (trace_pipe[1] >= 0) {
+    (void)close(trace_pipe[1]);
+  }
+  if (child > 0) {
+    (void)kill(child, SIGKILL);
+    (void)waitpid(child, (int*)0, 0);
+  }
+  return rc;
+}
+
 int main(int argc, char** argv) {
   char directory_template[] = "/tmp/metafluxd-e2e-XXXXXX";
   char standalone_path[PATH_MAX];
   char activation_path[PATH_MAX];
   char* directory = (char*)0;
   int result = 0;
-  if (argc != 2) {
+  int verify_vulkan = 0;
+  if (argc == 3 && strcmp(argv[2], "--verify-vulkan") == 0) {
+    verify_vulkan = 1;
+  } else if (argc != 2) {
     return 64;
   }
   directory = mkdtemp(directory_template);
@@ -1136,11 +1585,15 @@ int main(int argc, char** argv) {
       snprintf(activation_path, sizeof(activation_path), "%s/activated.sock", directory) <= 0) {
     return 1;
   }
-  result = run_standalone(argv[1], standalone_path);
-  if (result == 0) {
-    result = run_activation(argv[1], activation_path);
-    if (result != 0) {
-      result += 100;
+  if (verify_vulkan) {
+    result = run_standalone_vulkan(argv[1], standalone_path);
+  } else {
+    result = run_standalone(argv[1], standalone_path);
+    if (result == 0) {
+      result = run_activation(argv[1], activation_path);
+      if (result != 0) {
+        result += 100;
+      }
     }
   }
   (void)unlink(standalone_path);

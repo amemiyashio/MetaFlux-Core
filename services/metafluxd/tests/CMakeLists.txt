@@ -11,6 +11,17 @@ set_tests_properties(
   PROPERTIES LABELS "integration;runtime;daemon" TIMEOUT 60
 )
 
+if(METAFLUX_DAEMON_VULKAN_EXECUTION)
+  add_test(
+    NAME metaflux.integration.daemon-cross-process-vulkan
+    COMMAND metafluxd_cross_process_test $<TARGET_FILE:metafluxd> --verify-vulkan
+  )
+  set_tests_properties(
+    metaflux.integration.daemon-cross-process-vulkan
+    PROPERTIES LABELS "integration;runtime;daemon;vulkan" TIMEOUT 60
+  )
+endif()
+
 add_executable(metafluxd_noop_stress_test noop_stress.c)
 target_link_libraries(metafluxd_noop_stress_test PRIVATE MetaFlux::ClientFastpath)
 metaflux_configure_target(metafluxd_noop_stress_test C)
