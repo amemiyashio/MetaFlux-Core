@@ -26,7 +26,32 @@ namespace {
 constexpr std::uint32_t kWorkgroupSizeX = 128U;
 constexpr std::size_t kPackedArgRecordSize = 48U;
 constexpr char kSpv1Magic[8] = {'M', 'F', 'S', 'P', 'V', '\0', '\0', '\0'};
+constexpr char kSpv2Magic[8] = {'M', 'F', 'S', 'P', 'V', '2', '\0', '\0'};
+constexpr std::uint32_t kSpv2ModeSsboPushDesc = 1U;
+constexpr std::uint32_t kSpirvOpCapability = 17U;
+constexpr std::uint32_t kSpirvOpFunction = 54U;
+constexpr std::uint32_t kSpirvCapCooperativeMatrixKhr = 6022U;
 std::atomic<std::uint64_t> next_generation{1U};
+
+bool spirv_uses_coopmat_khr(const std::vector<std::uint32_t>& words) noexcept {
+  if (words.size() < 5U) {
+    return false;
+  }
+  std::size_t idx = 5U;
+  while (idx < words.size()) {
+    const std::uint32_t word = words[idx];
+    const std::uint32_t wc = word >> 16U;
+    const std::uint32_t op = word & 0xFFFFU;
+    if (wc == 0U || idx + wc > words.size() || op == kSpirvOpFunction) {
+      break;
+    }
+    if (op == kSpirvOpCapability && wc >= 2U && words[idx + 1U] == kSpirvCapCooperativeMatrixKhr) {
+      return true;
+    }
+    idx += wc;
+  }
+  return false;
+}
 
 void pack_buffer_arg(std::uint8_t* rec, std::uint32_t access_hint, mf_backend_memory_v1 handle) {
   const std::uint32_t kind = 1U;
@@ -329,19 +354,51 @@ std::unique_ptr<VulkanKernelModule> VulkanExecutionRoute::prepare(const VulkanPr
     return nullptr;
   }
 
-  // Wrap lowered SPIR-V + entry_point in MFSPV1 envelope for platform/vulkan-uni.
+  // Wrap lowered SPIR-V + entry_point in MFSPV2 (Wave32 required subgroup size for
+  // CooperativeMatrixKHR modules) or MFSPV1 envelope for platform/vulkan-uni.
   const auto name_len = static_cast<std::uint32_t>(state.lowered.entry_point.size());
   const std::size_t spv_bytes = state.lowered.spirv_binary.size() * sizeof(std::uint32_t);
+  const bool needs_wave32 = spirv_uses_coopmat_khr(state.lowered.spirv_binary) &&
+                            state_->profile.subgroup_size_min <= 32U &&
+                            state_->profile.subgroup_size_max >= 32U;
   std::vector<std::uint8_t> envelope;
-  envelope.reserve(12U + name_len + spv_bytes);
-  envelope.insert(envelope.end(), reinterpret_cast<const std::uint8_t*>(kSpv1Magic),
-                  reinterpret_cast<const std::uint8_t*>(kSpv1Magic) + 8U);
-  const auto* len_ptr = reinterpret_cast<const std::uint8_t*>(&name_len);
-  envelope.insert(envelope.end(), len_ptr, len_ptr + sizeof(name_len));
-  envelope.insert(envelope.end(),
-                  reinterpret_cast<const std::uint8_t*>(state.lowered.entry_point.data()),
-                  reinterpret_cast<const std::uint8_t*>(state.lowered.entry_point.data()) +
-                      name_len);
+  if (needs_wave32) {
+    struct Spv2Header {
+      std::uint8_t magic[8];
+      std::uint32_t mode;
+      std::uint32_t required_subgroup_size;
+      std::uint32_t push_constant_bytes;
+      std::uint32_t ssbo_binding_count;
+      std::uint32_t entry_name_len;
+      std::uint32_t spec_const_count;
+    } hdr{};
+    std::memcpy(hdr.magic, kSpv2Magic, sizeof(hdr.magic));
+    hdr.mode = kSpv2ModeSsboPushDesc;
+    hdr.required_subgroup_size = 32U;
+    hdr.push_constant_bytes = 0U;
+    hdr.ssbo_binding_count = state.argument_count;
+    hdr.entry_name_len = name_len;
+    hdr.spec_const_count = 0U;
+    const std::size_t padded_name = (static_cast<std::size_t>(name_len) + 3U) & ~std::size_t{3U};
+    envelope.reserve(sizeof(hdr) + padded_name + spv_bytes);
+    const auto* hdr_ptr = reinterpret_cast<const std::uint8_t*>(&hdr);
+    envelope.insert(envelope.end(), hdr_ptr, hdr_ptr + sizeof(hdr));
+    envelope.insert(envelope.end(),
+                    reinterpret_cast<const std::uint8_t*>(state.lowered.entry_point.data()),
+                    reinterpret_cast<const std::uint8_t*>(state.lowered.entry_point.data()) +
+                        name_len);
+    envelope.insert(envelope.end(), padded_name - name_len, static_cast<std::uint8_t>(0U));
+  } else {
+    envelope.reserve(12U + name_len + spv_bytes);
+    envelope.insert(envelope.end(), reinterpret_cast<const std::uint8_t*>(kSpv1Magic),
+                    reinterpret_cast<const std::uint8_t*>(kSpv1Magic) + 8U);
+    const auto* len_ptr = reinterpret_cast<const std::uint8_t*>(&name_len);
+    envelope.insert(envelope.end(), len_ptr, len_ptr + sizeof(name_len));
+    envelope.insert(envelope.end(),
+                    reinterpret_cast<const std::uint8_t*>(state.lowered.entry_point.data()),
+                    reinterpret_cast<const std::uint8_t*>(state.lowered.entry_point.data()) +
+                        name_len);
+  }
   const auto* spv_ptr = reinterpret_cast<const std::uint8_t*>(state.lowered.spirv_binary.data());
   envelope.insert(envelope.end(), spv_ptr, spv_ptr + spv_bytes);
 
