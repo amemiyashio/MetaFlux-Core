@@ -206,16 +206,61 @@ Kernel arithmetic_f32_kernel(Opcode opcode, const char* name) {
 }
 
 Kernel unsupported_semantics_kernel() {
-  // f64 exp has no verified template form and no general-form lowering, so the
-  // kernel must be classified before any emission.
-  Kernel kernel = arithmetic_kernel(Opcode::ExpF64, "unsupported_exp_f64");
+  // GridDimX has no general-form lowering, so the kernel must be classified
+  // unsupported before any MLIR/SPIR-V emission.
+  Kernel kernel = arithmetic_kernel(Opcode::AddU32, "unsupported_grid_dim_x");
+  kernel.operations[6] = op(Opcode::MoveSpecialU32, 6U, {},
+                            static_cast<std::uint32_t>(SpecialRegister::GridDimX));
+  return kernel;
+}
+
+Kernel general_exp_f64_kernel() {
+  Kernel kernel = arithmetic_kernel(Opcode::ExpF64, "general_exp_f64");
   kernel.registers[13].kind = ValueKind::F64;
   kernel.registers[14].kind = ValueKind::F64;
   kernel.registers[15].kind = ValueKind::F64;
+  kernel.operations[10].attribute = 8U;
   kernel.operations[14] = op(Opcode::LoadGlobalF64, 13U, {11U});
   kernel.operations[15] = op(Opcode::LoadGlobalF64, 14U, {12U});
   kernel.operations[16] = op(Opcode::ExpF64, 15U, {13U});
   kernel.operations[17] = op(Opcode::StoreGlobalF64, metaflux::compiler::kNoValue, {10U, 15U});
+  return kernel;
+}
+
+Kernel general_f64_norm_kernel() {
+  // Exercises ScalarF64, LoadParameterF64, LoadGlobalF64, StoreGlobalF64,
+  // Add/Sub/Mul/Div/SqrtRnF64, ConvertRnF64U32, and SelectF64 under spirv-val.
+  Kernel kernel = arithmetic_kernel(Opcode::AddRnF64, "general_f64_norm");
+  kernel.parameters.push_back(Parameter{.kind = ParameterKind::ScalarF64});
+  kernel.registers[13].kind = ValueKind::F64;
+  kernel.registers[14].kind = ValueKind::F64;
+  kernel.registers[15].kind = ValueKind::F64;
+  kernel.registers.push_back({ValueKind::F64, {}});       // 16: eps
+  kernel.registers.push_back({ValueKind::F64, {}});       // 17: cvt f64.u32
+  kernel.registers.push_back({ValueKind::F64, {}});       // 18: sub
+  kernel.registers.push_back({ValueKind::F64, {}});       // 19: mul
+  kernel.registers.push_back({ValueKind::F64, {}});       // 20: add eps
+  kernel.registers.push_back({ValueKind::F64, {}});       // 21: sqrt
+  kernel.registers.push_back({ValueKind::F64, {}});       // 22: div
+  kernel.registers.push_back({ValueKind::Predicate, {}}); // 23: eq
+  kernel.registers.push_back({ValueKind::F64, {}});       // 24: select
+  kernel.operations[10].attribute = 8U;
+  kernel.operations.resize(14U);
+  kernel.operations.push_back(op(Opcode::LoadParameterF64, 16U, {}, 4U));
+  kernel.operations.push_back(op(Opcode::LoadGlobalF64, 13U, {11U}));
+  kernel.operations.push_back(op(Opcode::LoadGlobalF64, 14U, {12U}));
+  kernel.operations.push_back(op(Opcode::ConvertRnF64U32, 17U, {3U}));
+  kernel.operations.push_back(op(Opcode::SubRnF64, 18U, {13U, 14U}));
+  kernel.operations.push_back(op(Opcode::MultiplyRnF64, 19U, {18U, 18U}));
+  kernel.operations.push_back(op(Opcode::AddRnF64, 20U, {19U, 16U}));
+  kernel.operations.push_back(op(Opcode::SqrtRnF64, 21U, {20U}));
+  kernel.operations.push_back(op(Opcode::DivRnF64, 22U, {17U, 21U}));
+  kernel.operations.push_back(op(Opcode::SetPredicateEqU32, 23U, {3U, 3U}));
+  kernel.operations.push_back(op(Opcode::SelectF64, 24U, {22U, 13U, 23U}));
+  kernel.operations.push_back(
+      op(Opcode::StoreGlobalF64, metaflux::compiler::kNoValue, {10U, 24U}));
+  kernel.operations.push_back(op(Opcode::Return, metaflux::compiler::kNoValue, {}));
+  kernel.operations[9].attribute = static_cast<std::uint32_t>(kernel.operations.size() - 1U);
   return kernel;
 }
 
@@ -1041,6 +1086,8 @@ bool independently_validates_spirv() {
          validate(conversion_kernel(Opcode::ConvertRnF32U32, "convert_f32_u32")) &&
          validate(conversion_kernel(Opcode::ConvertRziU32F32, "convert_u32_f32")) &&
          validate(general_exp_f32_kernel()) &&
+         validate(general_exp_f64_kernel()) &&
+         validate(general_f64_norm_kernel()) &&
          validate(general_extended_ops_kernel()) &&
          validate(general_store_u8_kernel()) &&
          validate(predicate_f32_kernel()) && validate(predicate_ge_u32_kernel()) &&

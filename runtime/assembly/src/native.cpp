@@ -90,18 +90,20 @@ class VulkanCall final : public PreparedCall {
   std::unique_ptr<backend::vulkan::VulkanKernelModule> module_;
   bool elementwise_count_bound_ = false;
   bool uses_y_axis_ = false;
+  bool accepts_f64_scalars_ = false;
 
 public:
   VulkanCall(std::shared_ptr<backend::vulkan::VulkanExecutionRoute> route,
              std::unique_ptr<backend::vulkan::VulkanKernelModule> module,
-             bool elementwise_count_bound, bool uses_y_axis)
+             bool elementwise_count_bound, bool uses_y_axis, bool accepts_f64_scalars)
       : route_(std::move(route)),
         module_(std::move(module)),
         elementwise_count_bound_(elementwise_count_bound),
-        uses_y_axis_(uses_y_axis) {}
+        uses_y_axis_(uses_y_axis),
+        accepts_f64_scalars_(accepts_f64_scalars) {}
   BackendKind backend() const noexcept override { return BackendKind::Vulkan; }
   bool supports(const LaunchRequest& request) const noexcept override {
-    if (request.has_device_buffers || !request.native_compatible) {
+    if (request.has_device_buffers || (!request.native_compatible && !accepts_f64_scalars_)) {
       return false;
     }
     const auto d = request.dimensions;
@@ -178,6 +180,13 @@ public:
         }
       }
     }
+    bool accepts_f64_scalars = false;
+    for (const auto& param : request.program.parameters) {
+      if (param.kind == compiler::ParameterKind::ScalarF64) {
+        accepts_f64_scalars = true;
+        break;
+      }
+    }
     backend::vulkan::VulkanProgram program{std::move(lowered.entry_point), lowered.requirements,
                                            std::move(lowered.reflection),
                                            std::move(lowered.spirv_binary)};
@@ -186,7 +195,7 @@ public:
     if (!module)
       return {};
     return std::make_unique<VulkanCall>(route_, std::move(module), elementwise_count_bound,
-                                        uses_y_axis);
+                                        uses_y_axis, accepts_f64_scalars);
   }
 };
 #endif

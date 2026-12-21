@@ -827,7 +827,7 @@ void apply_binding_roles(SpirvLoweredModule& module) {
 // ---------------------------------------------------------------------------
 
 struct GeneralBufferElement {
-  enum class Kind : std::uint32_t { unaccessed, u8, u32, f32, u16 } kind = Kind::unaccessed;
+  enum class Kind : std::uint32_t { unaccessed, u8, u32, f32, u16, f64 } kind = Kind::unaccessed;
   bool written = false;
 };
 
@@ -847,6 +847,7 @@ bool general_opcode_supported(compiler::Opcode opcode) noexcept {
   case LoadParameterAddress:
   case LoadParameterU32:
   case LoadParameterF32:
+  case LoadParameterF64:
   case MoveSpecialU32:
   case MoveImmediateU32:
   case AddU32:
@@ -865,8 +866,14 @@ bool general_opcode_supported(compiler::Opcode opcode) noexcept {
   case FmaRnF32:
   case DivRnF32:
   case SqrtRnF32:
+  case AddRnF64:
+  case SubRnF64:
+  case MultiplyRnF64:
+  case DivRnF64:
+  case SqrtRnF64:
   case ConvertRnF32U32:
   case ConvertRnF32S32:
+  case ConvertRnF64U32:
   case LoopBegin:
   case LoopEnd:
   case LoadGlobalF32Indexed:
@@ -877,11 +884,14 @@ bool general_opcode_supported(compiler::Opcode opcode) noexcept {
   case SetPredicateGtS32:
   case SelectU32:
   case SelectF32:
+  case SelectF64:
   case BranchIf:
   case LoadGlobalU32:
   case StoreGlobalU32:
   case LoadGlobalF32:
   case StoreGlobalF32:
+  case LoadGlobalF64:
+  case StoreGlobalF64:
   case LoadGlobalU16:
   case StoreGlobalU16:
   case StoreGlobalU8:
@@ -890,6 +900,7 @@ bool general_opcode_supported(compiler::Opcode opcode) noexcept {
   case ConvertRnF32Bf16:
   case ConvertRnBf16F32:
   case ExpF32:
+  case ExpF64:
   case Return:
     return true;
   default:
@@ -918,8 +929,11 @@ GeneralKernelInfo analyze_general_kernel(const compiler::Kernel& kernel) {
     case compiler::ParameterKind::ScalarU32:
     case compiler::ParameterKind::ScalarF32:
       break;
+    case compiler::ParameterKind::ScalarF64:
+      info.uses_f64 = true;
+      break;
     default:
-      info.diagnostic = "general lowering: only u32 buffers and u32/f32 scalars are supported";
+      info.diagnostic = "general lowering: only u32 buffers and u32/f32/f64 scalars are supported";
       return info;
     }
   }
@@ -937,6 +951,7 @@ GeneralKernelInfo analyze_general_kernel(const compiler::Kernel& kernel) {
     if (operation.predicate != compiler::kNoValue) {
       const bool pred_store = operation.opcode == StoreGlobalU32 ||
                               operation.opcode == StoreGlobalF32 ||
+                              operation.opcode == StoreGlobalF64 ||
                               operation.opcode == StoreGlobalU16 ||
                               operation.opcode == StoreGlobalU8;
       if (!pred_store) {
@@ -959,6 +974,7 @@ GeneralKernelInfo analyze_general_kernel(const compiler::Kernel& kernel) {
     } else if (operation.opcode == LoadGlobalF32 || operation.opcode == StoreGlobalF32 ||
                operation.opcode == LoadGlobalF32Indexed ||
                operation.opcode == StoreGlobalF32Indexed ||
+               operation.opcode == LoadGlobalF64 || operation.opcode == StoreGlobalF64 ||
                operation.opcode == LoadGlobalU16 || operation.opcode == StoreGlobalU16 ||
                operation.opcode == StoreGlobalU8 ||
                operation.opcode == LoadGlobalU32 || operation.opcode == StoreGlobalU32) {
@@ -967,8 +983,10 @@ GeneralKernelInfo analyze_general_kernel(const compiler::Kernel& kernel) {
       const bool is_f32 = operation.opcode == LoadGlobalF32 || operation.opcode == StoreGlobalF32 ||
                           operation.opcode == LoadGlobalF32Indexed ||
                           operation.opcode == StoreGlobalF32Indexed;
+      const bool is_f64 = operation.opcode == LoadGlobalF64 || operation.opcode == StoreGlobalF64;
       const bool is_store = operation.opcode == StoreGlobalF32 ||
                             operation.opcode == StoreGlobalF32Indexed ||
+                            operation.opcode == StoreGlobalF64 ||
                             operation.opcode == StoreGlobalU16 ||
                             operation.opcode == StoreGlobalU8 ||
                             operation.opcode == StoreGlobalU32;
@@ -976,6 +994,7 @@ GeneralKernelInfo analyze_general_kernel(const compiler::Kernel& kernel) {
       auto& element = info.buffer_elements[parameter];
       const auto needed = is_u8  ? GeneralBufferElement::Kind::u8
                           : is_u16 ? GeneralBufferElement::Kind::u16
+                          : is_f64 ? GeneralBufferElement::Kind::f64
                           : is_f32 ? GeneralBufferElement::Kind::f32
                                    : GeneralBufferElement::Kind::u32;
       if (element.kind != GeneralBufferElement::Kind::unaccessed && element.kind != needed) {
@@ -1000,14 +1019,20 @@ GeneralKernelInfo analyze_general_kernel(const compiler::Kernel& kernel) {
       }
       info.uses_u8 = info.uses_u8 || is_u8;
       info.uses_f16 = info.uses_f16 || is_u16;
+      info.uses_f64 = info.uses_f64 || is_f64;
     } else if (operation.opcode == ExpF32) {
       info.uses_exp = true;
     } else if (operation.opcode == LoopBegin || operation.opcode == LoopEnd) {
       // Loop structure: bounds-checked and emitted as a real scf.for region.
-    } else if (operation.opcode == DivRnF32 || operation.opcode == SqrtRnF32) {
+    } else if (operation.opcode == DivRnF32 || operation.opcode == SqrtRnF32 ||
+               operation.opcode == LoadParameterF64 || operation.opcode == AddRnF64 ||
+               operation.opcode == SubRnF64 || operation.opcode == MultiplyRnF64 ||
+               operation.opcode == DivRnF64 || operation.opcode == SqrtRnF64 ||
+               operation.opcode == ConvertRnF64U32 || operation.opcode == SelectF64 ||
+               operation.opcode == ExpF64) {
       // Vulkan only bounds f32 divide/sqrt accuracy; the CPU oracle is IEEE
-      // correctly rounded. Both lower through the f64 double path, so the
-      // target needs the Float64 capability.
+      // correctly rounded. Both lower through the f64 double path, and native
+      // f64 kernels require the Float64 capability directly.
       info.uses_f64 = true;
     }
   }
@@ -1034,6 +1059,20 @@ constexpr std::uint64_t kExp2fTable[1U << kExp2fTableBits] = {
     0x3fef5818dcfba487ULL, 0x3fef7c97337b9b5fULL, 0x3fefa4afa2a490daULL, 0x3fefd0765b6e4540ULL,
 };
 
+// 16-entry double-double table of 2^(j/16) for IEEE-754 exp(double).
+constexpr std::uint64_t kExpF64TableHi[16] = {
+    0x3ff0000000000000ULL, 0x3ff0b5586cf9890fULL, 0x3ff172b83c7d517bULL, 0x3ff2387a6e756238ULL,
+    0x3ff306fe0a31b715ULL, 0x3ff3dea64c123422ULL, 0x3ff4bfdad5362a27ULL, 0x3ff5ab07dd485429ULL,
+    0x3ff6a09e667f3bcdULL, 0x3ff7a11473eb0187ULL, 0x3ff8ace5422aa0dbULL, 0x3ff9c49182a3f090ULL,
+    0x3ffae89f995ad3adULL, 0x3ffc199bdd85529cULL, 0x3ffd5818dcfba487ULL, 0x3ffea4afa2a490daULL,
+};
+constexpr std::uint64_t kExpF64TableLo[16] = {
+    0x0000000000000000ULL, 0x3c98a62e4adc610bULL, 0xbc819041b9d78a76ULL, 0x3c99b07eb6c70573ULL,
+    0x3c86f46ad23182e4ULL, 0x3c8ada0911f09ebcULL, 0x3c7d4397afec42e2ULL, 0x3c96324c054647adULL,
+    0xbc9bdd3413b26456ULL, 0xbc841577ee04992fULL, 0x3c96e9f156864b27ULL, 0x3c7c7c46b071f2beULL,
+    0x3c97a1cd345dcc81ULL, 0x3c811065895048ddULL, 0x3c82ed02d75b3707ULL, 0xbc9e9c23179c2893ULL,
+};
+
 class GeneralEmitter {
  public:
   GeneralEmitter(const compiler::Kernel& kernel, const GeneralKernelInfo& info,
@@ -1052,7 +1091,9 @@ class GeneralEmitter {
              << ", #spirv.storage_class<StorageBuffer>>";
         parameter_types_.push_back(text.str());
       } else {
-        parameter_types_.push_back(kind == compiler::ParameterKind::ScalarF32 ? "f32" : "i32");
+        parameter_types_.push_back(kind == compiler::ParameterKind::ScalarF64   ? "f64"
+                                   : kind == compiler::ParameterKind::ScalarF32 ? "f32"
+                                                                                : "i32");
       }
     }
     // The module header; capabilities match exactly what the kernel uses.
@@ -1110,6 +1151,8 @@ class GeneralEmitter {
       return "i8";
     case GeneralBufferElement::Kind::f32:
       return "f32";
+    case GeneralBufferElement::Kind::f64:
+      return "f64";
     case GeneralBufferElement::Kind::u16:
       return "i16";
     case GeneralBufferElement::Kind::u32:
@@ -1258,6 +1301,8 @@ class GeneralEmitter {
       return "i64";
     case compiler::ValueKind::F32:
       return "f32";
+    case compiler::ValueKind::F64:
+      return "f64";
     case compiler::ValueKind::Predicate:
       return "i1";
     default:
@@ -1269,7 +1314,9 @@ class GeneralEmitter {
                                        std::string& index_name) {
     std::string offset = value_names_[address];
     if (kind != GeneralBufferElement::Kind::u8) {
-      const auto shift = kind == GeneralBufferElement::Kind::u16 ? 1U : 2U;
+      const auto shift = kind == GeneralBufferElement::Kind::u16   ? 1U
+                         : kind == GeneralBufferElement::Kind::f64 ? 3U
+                                                                   : 2U;
       const auto shifted = fresh("g");
       indent_line(shifted + " = arith.shrui " + offset + ", " + i64_constant(shift) + " : i64");
       offset = shifted;
@@ -1294,6 +1341,7 @@ class GeneralEmitter {
       return;
     case LoadParameterU32:
     case LoadParameterF32:
+    case LoadParameterF64:
       value_names_[result] = argument_names_[operation.attribute];
       return;
     case MoveSpecialU32: {
@@ -1473,13 +1521,120 @@ class GeneralEmitter {
            << value_names_[inputs[1]] << " : i32";
       indent_line(line.str());
       return;
-    case SelectU32:
-    case SelectF32:
-      line << value_names_[result] << " = arith.select " << value_names_[inputs[2]] << ", "
-           << value_names_[inputs[0]] << ", " << value_names_[inputs[1]] << " : "
-           << (operation.opcode == SelectF32 ? "f32" : "i32");
+    case AddRnF64:
+    case SubRnF64:
+    case MultiplyRnF64: {
+      const char* mnemonic = operation.opcode == AddRnF64   ? "arith.addf"
+                             : operation.opcode == SubRnF64 ? "arith.subf"
+                                                            : "arith.mulf";
+      line << value_names_[result] << " = " << mnemonic << " " << value_names_[inputs[0]] << ", "
+           << value_names_[inputs[1]] << " : f64";
       indent_line(line.str());
       return;
+    }
+    case DivRnF64: {
+      // Exact-residual Newton refinement guarantees 0-ULP IEEE-754 rounding even
+      // when Mesa RADV lowers 1.0/y or 1.0/sqrt(x) via approximate rcp/rsq.
+      const auto a = value_names_[inputs[0]];
+      const auto b = value_names_[inputs[1]];
+      const auto q0 = fresh("g");
+      const auto neg_q0 = fresh("g");
+      const auto rem = fresh("g");
+      const auto corr = fresh("g");
+      const auto q1 = fresh("g");
+      const auto zero_f64 = f64_from_bits(0x0000000000000000ULL);
+      const auto q0_sub = fresh("g");
+      const auto finite = fresh("g");
+      indent_line(q0 + " = arith.divf " + a + ", " + b + " : f64");
+      indent_line(neg_q0 + " = arith.negf " + q0 + " : f64");
+      indent_line(rem + " = math.fma " + neg_q0 + ", " + b + ", " + a + " : f64");
+      indent_line(corr + " = arith.divf " + rem + ", " + b + " : f64");
+      indent_line(q1 + " = arith.addf " + q0 + ", " + corr + " : f64");
+      // Guard non-finite q0 (0/0, inf, NaN) where q0 - q0 is unordered/NaN.
+      indent_line(q0_sub + " = arith.subf " + q0 + ", " + q0 + " : f64");
+      indent_line(finite + " = arith.cmpf oeq, " + q0_sub + ", " + zero_f64 + " : f64");
+      line << value_names_[result] << " = arith.select " << finite << ", " << q1 << ", " << q0
+           << " : f64";
+      indent_line(line.str());
+      return;
+    }
+    case SqrtRnF64: {
+      // Exact-residual refinement on math.sqrt : f64 restores 0-ULP rounding.
+      const auto x = value_names_[inputs[0]];
+      const auto s0 = fresh("g");
+      const auto neg_s0 = fresh("g");
+      const auto rem = fresh("g");
+      const auto two_s0 = fresh("g");
+      const auto corr = fresh("g");
+      const auto s1 = fresh("g");
+      const auto zero_f64 = f64_from_bits(0x0000000000000000ULL);
+      const auto s0_sub = fresh("g");
+      const auto pos = fresh("g");
+      const auto finite = fresh("g");
+      const auto refine = fresh("g");
+      indent_line(s0 + " = math.sqrt " + x + " : f64");
+      indent_line(neg_s0 + " = arith.negf " + s0 + " : f64");
+      indent_line(rem + " = math.fma " + neg_s0 + ", " + s0 + ", " + x + " : f64");
+      indent_line(two_s0 + " = arith.addf " + s0 + ", " + s0 + " : f64");
+      indent_line(corr + " = arith.divf " + rem + ", " + two_s0 + " : f64");
+      indent_line(s1 + " = arith.addf " + s0 + ", " + corr + " : f64");
+      indent_line(s0_sub + " = arith.subf " + s0 + ", " + s0 + " : f64");
+      indent_line(finite + " = arith.cmpf oeq, " + s0_sub + ", " + zero_f64 + " : f64");
+      indent_line(pos + " = arith.cmpf ogt, " + s0 + ", " + zero_f64 + " : f64");
+      indent_line(refine + " = arith.andi " + finite + ", " + pos + " : i1");
+      line << value_names_[result] << " = arith.select " << refine << ", " << s1 << ", " << s0
+           << " : f64";
+      indent_line(line.str());
+      return;
+    }
+    case ConvertRnF64U32:
+      line << value_names_[result] << " = arith.uitofp " << value_names_[inputs[0]]
+           << " : i32 to f64";
+      indent_line(line.str());
+      return;
+    case SelectU32:
+    case SelectF32:
+    case SelectF64:
+      line << value_names_[result] << " = arith.select " << value_names_[inputs[2]] << ", "
+           << value_names_[inputs[0]] << ", " << value_names_[inputs[1]] << " : "
+           << (operation.opcode == SelectF64   ? "f64"
+               : operation.opcode == SelectF32 ? "f32"
+                                               : "i32");
+      indent_line(line.str());
+      return;
+    case LoadGlobalF64: {
+      const auto& element = info_.buffer_elements[addresses_[inputs[0]]];
+      std::string index_name;
+      const auto buffer = element_index_expression(inputs[0], element.kind, index_name);
+      line << value_names_[result] << " = memref.load " << buffer << "[" << index_name
+           << "] : memref<?xf64, #spirv.storage_class<StorageBuffer>>";
+      indent_line(line.str());
+      return;
+    }
+    case StoreGlobalF64: {
+      const auto& element = info_.buffer_elements[addresses_[inputs[0]]];
+      std::string index_name;
+      const auto buffer = element_index_expression(inputs[0], element.kind, index_name);
+      const bool has_guard = operation.predicate != compiler::kNoValue;
+      if (has_guard) {
+        std::string cond = value_names_[operation.predicate];
+        if (operation.predicate_negated) {
+          const auto negated = fresh("g");
+          indent_line(negated + " = arith.xori " + cond + ", " + i1_constant() + " : i1");
+          cond = negated;
+        }
+        indent_line("scf.if " + cond + " {");
+        indent_ += "  ";
+      }
+      line << "memref.store " << value_names_[inputs[1]] << ", " << buffer << "[" << index_name
+           << "] : memref<?xf64, #spirv.storage_class<StorageBuffer>>";
+      indent_line(line.str());
+      if (has_guard) {
+        indent_ = indent_.substr(0U, indent_.size() - 2U);
+        indent_line("}");
+      }
+      return;
+    }
     case LoadGlobalF32:
     case LoadGlobalU32:
     case LoadGlobalU16: {
@@ -1677,6 +1832,9 @@ class GeneralEmitter {
     case ExpF32:
       emit_exp(operation);
       return;
+    case ExpF64:
+      emit_exp_f64(operation);
+      return;
     case Return:
     case BranchIf:
       return;  // handled structurally
@@ -1865,6 +2023,173 @@ class GeneralEmitter {
     value_names_[operation.result] = result;
   }
 
+  void emit_exp_f64(const compiler::Operation& operation) {
+    // IEEE-754 double-precision exp(x) using a 16-entry double-double 2^(j/16)
+    // table and degree-7 Taylor polynomial on |r| <= ln(2)/32 (zero f64 division,
+    // zero fma, <= 1 ULP over the entire finite & subnormal domain).
+    const auto input = value_names_[operation.inputs[0]];
+    const auto f64_bits = [](double value) {
+      std::uint64_t raw = 0;
+      std::memcpy(&raw, &value, sizeof(raw));
+      return raw;
+    };
+    const auto clamp_lo = f64_from_bits(f64_bits(-746.0));
+    const auto clamp_hi = f64_from_bits(f64_bits(710.0));
+    const auto lt_clamp = fresh("g");
+    indent_line(lt_clamp + " = arith.cmpf olt, " + input + ", " + clamp_lo + " : f64");
+    const auto c_lo = fresh("g");
+    indent_line(c_lo + " = arith.select " + lt_clamp + ", " + clamp_lo + ", " + input + " : f64");
+    const auto gt_clamp = fresh("g");
+    indent_line(gt_clamp + " = arith.cmpf ogt, " + c_lo + ", " + clamp_hi + " : f64");
+    const auto xc = fresh("g");
+    indent_line(xc + " = arith.select " + gt_clamp + ", " + clamp_hi + ", " + c_lo + " : f64");
+
+    const auto inv_ln2_n = f64_from_bits(0x40371547652b82feULL);
+    const auto ln2_n_hi = f64_from_bits(0x3fa62e42fee00000ULL);
+    const auto ln2_n_lo = f64_from_bits(0x3daa39ef35793c76ULL);
+    const auto shift = f64_from_bits(f64_bits(0x1.8p+52));
+
+    const auto z = fresh("g");
+    indent_line(z + " = arith.mulf " + xc + ", " + inv_ln2_n + " : f64");
+    const auto shifted = fresh("g");
+    indent_line(shifted + " = arith.addf " + z + ", " + shift + " : f64");
+    const auto sh_i64 = fresh("g");
+    indent_line(sh_i64 + " = arith.bitcast " + shifted + " : f64 to i64");
+    const auto ki = fresh("g");
+    indent_line(ki + " = arith.trunci " + sh_i64 + " : i64 to i32");
+    const auto kd = fresh("g");
+    indent_line(kd + " = arith.sitofp " + ki + " : i32 to f64");
+
+    const auto kd_hi = fresh("g");
+    indent_line(kd_hi + " = arith.mulf " + kd + ", " + ln2_n_hi + " : f64");
+    const auto hi = fresh("g");
+    indent_line(hi + " = arith.subf " + xc + ", " + kd_hi + " : f64");
+    const auto lo = fresh("g");
+    indent_line(lo + " = arith.mulf " + kd + ", " + ln2_n_lo + " : f64");
+    const auto r = fresh("g");
+    indent_line(r + " = arith.subf " + hi + ", " + lo + " : f64");
+
+    const auto idx = fresh("g");
+    indent_line(idx + " = arith.andi " + ki + ", " + i32_constant(15U) + " : i32");
+    const auto k = fresh("g");
+    indent_line(k + " = arith.shrsi " + ki + ", " + i32_constant(4U) + " : i32");
+
+    // Horner degree-7 polynomial: p = r^2 * (1/2 + r*(1/6 + r*(1/24 + r*(1/120 + r*(1/720 + r/5040)))))
+    const auto c2 = f64_from_bits(f64_bits(0.5));
+    const auto c3 = f64_from_bits(f64_bits(1.0 / 6.0));
+    const auto c4 = f64_from_bits(f64_bits(1.0 / 24.0));
+    const auto c5 = f64_from_bits(f64_bits(1.0 / 120.0));
+    const auto c6 = f64_from_bits(f64_bits(1.0 / 720.0));
+    const auto c7 = f64_from_bits(f64_bits(1.0 / 5040.0));
+    const auto p7 = fresh("g");
+    indent_line(p7 + " = arith.mulf " + r + ", " + c7 + " : f64");
+    const auto s6 = fresh("g");
+    indent_line(s6 + " = arith.addf " + c6 + ", " + p7 + " : f64");
+    const auto p6 = fresh("g");
+    indent_line(p6 + " = arith.mulf " + r + ", " + s6 + " : f64");
+    const auto s5 = fresh("g");
+    indent_line(s5 + " = arith.addf " + c5 + ", " + p6 + " : f64");
+    const auto p5 = fresh("g");
+    indent_line(p5 + " = arith.mulf " + r + ", " + s5 + " : f64");
+    const auto s4 = fresh("g");
+    indent_line(s4 + " = arith.addf " + c4 + ", " + p5 + " : f64");
+    const auto p4 = fresh("g");
+    indent_line(p4 + " = arith.mulf " + r + ", " + s4 + " : f64");
+    const auto s3 = fresh("g");
+    indent_line(s3 + " = arith.addf " + c3 + ", " + p4 + " : f64");
+    const auto p3 = fresh("g");
+    indent_line(p3 + " = arith.mulf " + r + ", " + s3 + " : f64");
+    const auto s2 = fresh("g");
+    indent_line(s2 + " = arith.addf " + c2 + ", " + p3 + " : f64");
+    const auto r2 = fresh("g");
+    indent_line(r2 + " = arith.mulf " + r + ", " + r + " : f64");
+    const auto poly = fresh("g");
+    indent_line(poly + " = arith.mulf " + r2 + ", " + s2 + " : f64");
+    const auto poly_lo = fresh("g");
+    indent_line(poly_lo + " = arith.subf " + poly + ", " + lo + " : f64");
+    const auto q = fresh("g");
+    indent_line(q + " = arith.addf " + hi + ", " + poly_lo + " : f64");
+
+    auto th = f64_from_bits(kExpF64TableHi[0]);
+    auto tl = f64_from_bits(kExpF64TableLo[0]);
+    for (std::uint32_t entry = 1U; entry < 16U; ++entry) {
+      const auto eq = fresh("g");
+      indent_line(eq + " = arith.cmpi eq, " + idx + ", " + i32_constant(entry) + " : i32");
+      const auto next_th = fresh("g");
+      indent_line(next_th + " = arith.select " + eq + ", " + f64_from_bits(kExpF64TableHi[entry]) +
+                  ", " + th + " : f64");
+      const auto next_tl = fresh("g");
+      indent_line(next_tl + " = arith.select " + eq + ", " + f64_from_bits(kExpF64TableLo[entry]) +
+                  ", " + tl + " : f64");
+      th = next_th;
+      tl = next_tl;
+    }
+
+    const auto th_q = fresh("g");
+    indent_line(th_q + " = arith.mulf " + th + ", " + q + " : f64");
+    const auto th_q_tl = fresh("g");
+    indent_line(th_q_tl + " = arith.addf " + th_q + ", " + tl + " : f64");
+    const auto y = fresh("g");
+    indent_line(y + " = arith.addf " + th + ", " + th_q_tl + " : f64");
+
+    // Exact power-of-2 scaling via 32-bit high-word addition, with subnormal path for k < -1021.
+    const auto y_i64 = fresh("g");
+    indent_line(y_i64 + " = arith.bitcast " + y + " : f64 to i64");
+    const auto y_lo = fresh("g");
+    indent_line(y_lo + " = arith.trunci " + y_i64 + " : i64 to i32");
+    const auto y_hi64 = fresh("g");
+    indent_line(y_hi64 + " = arith.shrui " + y_i64 + ", " + i64_constant(32U) + " : i64");
+    const auto y_hi = fresh("g");
+    indent_line(y_hi + " = arith.trunci " + y_hi64 + " : i64 to i32");
+
+    const auto is_sub = fresh("g");
+    indent_line(is_sub + " = arith.cmpi slt, " + k + ", " +
+                i32_constant(static_cast<std::uint32_t>(-1021)) + " : i32");
+    const auto k_sub = fresh("g");
+    indent_line(k_sub + " = arith.addi " + k + ", " + i32_constant(1000U) + " : i32");
+    const auto k_eff = fresh("g");
+    indent_line(k_eff + " = arith.select " + is_sub + ", " + k_sub + ", " + k + " : i32");
+    const auto k_shift = fresh("g");
+    indent_line(k_shift + " = arith.shli " + k_eff + ", " + i32_constant(20U) + " : i32");
+    const auto scaled_hi = fresh("g");
+    indent_line(scaled_hi + " = arith.addi " + y_hi + ", " + k_shift + " : i32");
+    const auto scaled_words = fresh("g");
+    indent_line(scaled_words + " = spirv.CompositeConstruct " + y_lo + ", " + scaled_hi +
+                " : (i32, i32) -> vector<2xi32>");
+    const auto scaled_i64 = fresh("g");
+    indent_line(scaled_i64 + " = spirv.Bitcast " + scaled_words + " : vector<2xi32> to i64");
+    const auto scaled_f64 = fresh("g");
+    indent_line(scaled_f64 + " = arith.bitcast " + scaled_i64 + " : i64 to f64");
+    const auto twom1000 = f64_from_bits(0x0170000000000000ULL);
+    const auto sub_val = fresh("g");
+    indent_line(sub_val + " = arith.mulf " + scaled_f64 + ", " + twom1000 + " : f64");
+    const auto normal = fresh("g");
+    indent_line(normal + " = arith.select " + is_sub + ", " + sub_val + ", " + scaled_f64 +
+                " : f64");
+
+    // Special cases: underflow -> +0.0, overflow -> +inf, NaN -> x + x.
+    const auto o_thr = f64_from_bits(0x40862e42fefa39efULL);
+    const auto u_thr = f64_from_bits(0xc0874910d52d3051ULL);
+    const auto zero_f64 = f64_from_bits(0x0000000000000000ULL);
+    const auto pos_inf = f64_from_bits(0x7ff0000000000000ULL);
+    const auto is_under = fresh("g");
+    indent_line(is_under + " = arith.cmpf olt, " + input + ", " + u_thr + " : f64");
+    const auto is_over = fresh("g");
+    indent_line(is_over + " = arith.cmpf ogt, " + input + ", " + o_thr + " : f64");
+    const auto is_nan = fresh("g");
+    indent_line(is_nan + " = arith.cmpf uno, " + input + ", " + input + " : f64");
+    const auto nan_val = fresh("g");
+    indent_line(nan_val + " = arith.addf " + input + ", " + input + " : f64");
+    const auto s_under = fresh("g");
+    indent_line(s_under + " = arith.select " + is_under + ", " + zero_f64 + ", " + normal +
+                " : f64");
+    const auto s_over = fresh("g");
+    indent_line(s_over + " = arith.select " + is_over + ", " + pos_inf + ", " + s_under + " : f64");
+    const auto final_val = fresh("g");
+    indent_line(final_val + " = arith.select " + is_nan + ", " + nan_val + ", " + s_over + " : f64");
+    value_names_[operation.result] = final_val;
+  }
+
   const compiler::Kernel& kernel_;
   const GeneralKernelInfo& info_;
   std::array<std::uint32_t, 3> workgroup_size_;
@@ -1966,11 +2291,14 @@ LoweringResult emit_general_spirv(const compiler::Kernel& kernel,
               .diagnostic = "general SPIR-V serialization target environment is missing"};
     }
     spirv_module.setVceTripleAttr(target_environment.getTripleAttr());
-    // Preserve exact IEEE-754 f64->f32 rounding boundaries in DivRnF32/SqrtRnF32
-    // so downstream GPU compilers (e.g. Mesa RADV NIR) do not cancel f2f64(f2f32(x)).
+    // Preserve exact IEEE-754 rounding boundaries (preventing Mesa RADV NIR from
+    // cancelling f2f64(f2f32(x)), rewriting a/b into a*(1/b), or contracting mul+add).
     const auto no_contraction_attr = mlir::UnitAttr::get(&context);
-    spirv_module.walk([&](mlir::spirv::FConvertOp convert_op) {
-      convert_op->setAttr("no_contraction", no_contraction_attr);
+    spirv_module.walk([&](mlir::Operation* op) {
+      if (llvm::isa<mlir::spirv::FConvertOp, mlir::spirv::FAddOp, mlir::spirv::FSubOp,
+                    mlir::spirv::FMulOp, mlir::spirv::FDivOp>(op)) {
+        op->setAttr("no_contraction", no_contraction_attr);
+      }
     });
 
     llvm::SmallVector<std::uint32_t, 0> binary;
@@ -2125,11 +2453,14 @@ LoweringResult emit_actual_spirv(const compiler::Kernel& kernel,
     // requires that property to be explicit, so restore the exact parsed
     // target triple before emitting the binary.
     spirv_module.setVceTripleAttr(target_environment.getTripleAttr());
-    // Preserve exact IEEE-754 f64->f32 rounding boundaries in DivRnF32/SqrtRnF32
-    // so downstream GPU compilers (e.g. Mesa RADV NIR) do not cancel f2f64(f2f32(x)).
+    // Preserve exact IEEE-754 rounding boundaries (preventing Mesa RADV NIR from
+    // cancelling f2f64(f2f32(x)), rewriting a/b into a*(1/b), or contracting mul+add).
     const auto no_contraction_attr = mlir::UnitAttr::get(&context);
-    spirv_module.walk([&](mlir::spirv::FConvertOp convert_op) {
-      convert_op->setAttr("no_contraction", no_contraction_attr);
+    spirv_module.walk([&](mlir::Operation* op) {
+      if (llvm::isa<mlir::spirv::FConvertOp, mlir::spirv::FAddOp, mlir::spirv::FSubOp,
+                    mlir::spirv::FMulOp, mlir::spirv::FDivOp>(op)) {
+        op->setAttr("no_contraction", no_contraction_attr);
+      }
     });
 
     llvm::SmallVector<std::uint32_t, 0> binary;
