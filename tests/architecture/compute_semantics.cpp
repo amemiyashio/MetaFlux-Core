@@ -277,6 +277,12 @@ int main(int argc,char** argv) {
       float tail_ds=0.0f;
       std::memcpy(&tail_ds,&do_u[63],sizeof(float));
       assert(tail_ds==-777.5f);
+
+      // Verify launch-dimension clipping safety: 1 thread < count(63) on elementwise
+      // add_u32 must NOT execute on fixed-128-lane Vulkan workgroup (falls back safely to CPU).
+      out.fill(0U);
+      const auto clipped=session.launch(*module,arguments,{1,1,1,1},{});
+      assert(clipped.ok() && clipped.backend==rt::BackendKind::Cpu && cpu_calls==1U);
     }
     std::cout<<"Runtime session normalized arguments, backend output, cancellation and foreign owner rejection verified\n";
   }

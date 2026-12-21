@@ -231,6 +231,40 @@ Kernel general_exp_f32_kernel() {
   return kernel;
 }
 
+Kernel general_extended_ops_kernel() {
+  // Exercises AbsS32, ConvertRnF32S32, AbsF32, SqrtRnF32 -> DivRnF32 (with
+  // NoContraction on FConvert), mixed f32/u32 32-bit buffer access, and
+  // per-operation predicated StoreGlobalU32 under Khronos spirv-val.
+  Kernel kernel = arithmetic_kernel(Opcode::AbsS32, "general_extended_ops");
+  kernel.registers.push_back({ValueKind::F32, {}});        // 16: cvt f32.s32
+  kernel.registers.push_back({ValueKind::F32, {}});        // 17: abs.f32
+  kernel.registers.push_back({ValueKind::F32, {}});        // 18: sqrt.rn.f32
+  kernel.registers.push_back({ValueKind::F32, {}});        // 19: div.rn.f32
+  kernel.registers.push_back({ValueKind::F32, {}});        // 20: ld.global.f32 (mixed view)
+  kernel.registers.push_back({ValueKind::Predicate, {}});  // 21: setp.lt.f32
+  kernel.operations.resize(14U);
+  kernel.operations.push_back(op(Opcode::LoadGlobalU32, 13U, {11U}));
+  kernel.operations.push_back(op(Opcode::LoadGlobalF32, 20U, {11U}));
+  kernel.operations.push_back(op(Opcode::AbsS32, 14U, {13U}));
+  kernel.operations.push_back(op(Opcode::ConvertRnF32S32, 16U, {14U}));
+  kernel.operations.push_back(op(Opcode::AbsF32, 17U, {16U}));
+  kernel.operations.push_back(op(Opcode::SqrtRnF32, 18U, {17U}));
+  kernel.operations.push_back(op(Opcode::DivRnF32, 19U, {20U, 18U}));
+  kernel.operations.push_back(op(Opcode::SetPredicateLtF32, 21U, {20U, 19U}));
+  kernel.operations.push_back(op(Opcode::StoreGlobalF32, metaflux::compiler::kNoValue, {10U, 19U}));
+  Operation pred_store = op(Opcode::StoreGlobalU32, metaflux::compiler::kNoValue, {10U, 13U});
+  pred_store.predicate = 21U;
+  pred_store.predicate_negated = true;
+  kernel.operations.push_back(pred_store);
+  kernel.operations.push_back(op(Opcode::Return, metaflux::compiler::kNoValue, {}));
+  for (auto& operation : kernel.operations) {
+    if (operation.opcode == Opcode::BranchIf) {
+      operation.attribute = static_cast<std::uint32_t>(kernel.operations.size() - 1U);
+    }
+  }
+  return kernel;
+}
+
 Kernel conversion_kernel(Opcode opcode, const char* name) {
   Kernel kernel = add_kernel();
   kernel.name = name;
@@ -983,6 +1017,7 @@ bool independently_validates_spirv() {
          validate(conversion_kernel(Opcode::ConvertRnF32U32, "convert_f32_u32")) &&
          validate(conversion_kernel(Opcode::ConvertRziU32F32, "convert_u32_f32")) &&
          validate(general_exp_f32_kernel()) &&
+         validate(general_extended_ops_kernel()) &&
          validate(predicate_f32_kernel()) && validate(predicate_ge_u32_kernel()) &&
          validate(predicate_eq_u32_kernel());
 #else
@@ -1019,6 +1054,22 @@ bool valid_general_exp_lowering() {
   }
   if (std::getenv("MF_DUMP_EXP_MLIR") != nullptr && !module.mlir_text.empty()) {
     std::cout << module.mlir_text << '\n';
+  }
+  return valid;
+}
+
+bool valid_general_extended_ops_lowering() {
+  SpirvLoweredModule module{};
+  const auto result = metaflux::backend::vulkan::lower_kernel(
+      general_extended_ops_kernel(), target(), {8U, 1U, 1U}, &module);
+  const bool valid =
+      result.status == LoweringStatus::success &&
+      module.mlir_text.find("no_contraction") != std::string::npos &&
+      module.spirv_binary.size() > 5U && module.spirv_binary[0] == 0x07230203U;
+  if (!valid) {
+    std::cerr << "Vulkan general extended ops lowering failure: status="
+              << metaflux::backend::vulkan::lowering_status_string(result.status)
+              << " diagnostic=" << result.diagnostic << '\n';
   }
   return valid;
 }
@@ -1144,8 +1195,12 @@ int main() {
   if (!kernel_builder_validates_at_construction()) {
     return 1;
   }
-    if (!valid_general_exp_lowering()) {
+  if (!valid_general_exp_lowering()) {
     std::cerr << "Vulkan lowering stage failed: general-exp\n";
+    return 1;
+  }
+  if (!valid_general_extended_ops_lowering()) {
+    std::cerr << "Vulkan lowering stage failed: general-extended-ops\n";
     return 1;
   }
   if (!independently_validates_spirv()) {

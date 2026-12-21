@@ -185,7 +185,7 @@ def main() -> int:
     parser.add_argument("--provider-dir", required=True, type=Path)
     parser.add_argument(
         "--execution-mode",
-        choices=("interpreter", "cold-jit", "warm-jit", "aot"),
+        choices=("interpreter", "cold-jit", "warm-jit", "aot", "vulkan"),
         default="interpreter",
     )
     parser.add_argument("--ptx", type=Path)
@@ -204,7 +204,28 @@ def main() -> int:
         if previous_library_path:
             environment["LD_LIBRARY_PATH"] += os.pathsep + previous_library_path
 
-        if args.execution_mode == "interpreter":
+        if args.execution_mode == "vulkan":
+            vk_env = environment.copy()
+            vk_env["METAFLUX_AMDGPU_NATIVE_EXECUTION"] = "0"
+            vk_env["METAFLUX_VULKAN_EXECUTION"] = "1"
+            vk_env["METAFLUX_TRACE_EXECUTION"] = "1"
+            result = run_application(
+                args.daemon,
+                args.application,
+                root,
+                vk_env,
+                "interpreter",
+                "vulkan",
+                True,
+            )
+            vk_hits = len(re.findall(r"^MF_VULKAN_EXECUTION ", result.daemon_stderr, re.M))
+            if vk_hits < 1:
+                raise RuntimeError(
+                    f"CUDA Vulkan acceptance expected >=1 MF_VULKAN_EXECUTION, observed {vk_hits}\n"
+                    f"stderr:\n{result.daemon_stderr}"
+                )
+            assert_direct_host_copy(result)
+        elif args.execution_mode == "interpreter":
             result = run_application(
                 args.daemon,
                 args.application,

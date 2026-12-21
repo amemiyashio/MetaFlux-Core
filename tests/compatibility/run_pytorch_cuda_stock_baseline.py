@@ -25,10 +25,8 @@ REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CLIENT_MANIFEST = REPOSITORY_ROOT / "toolchains" / "pytorch-cuda-clients-1.json"
 DEFAULT_BASELINE_PTX = (
     REPOSITORY_ROOT
-    / "plugins"
-    / "compat"
-    / "cuda"
     / "compiler"
+    / "frontends"
     / "ptx"
     / "corpus"
     / "fixtures"

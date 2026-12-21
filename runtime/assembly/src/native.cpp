@@ -88,21 +88,48 @@ public:
 class VulkanCall final : public PreparedCall {
   std::shared_ptr<backend::vulkan::VulkanExecutionRoute> route_;
   std::unique_ptr<backend::vulkan::VulkanKernelModule> module_;
+  bool elementwise_count_bound_ = false;
+  bool uses_y_axis_ = false;
 
 public:
   VulkanCall(std::shared_ptr<backend::vulkan::VulkanExecutionRoute> route,
-             std::unique_ptr<backend::vulkan::VulkanKernelModule> module)
-      : route_(std::move(route)), module_(std::move(module)) {}
+             std::unique_ptr<backend::vulkan::VulkanKernelModule> module,
+             bool elementwise_count_bound, bool uses_y_axis)
+      : route_(std::move(route)),
+        module_(std::move(module)),
+        elementwise_count_bound_(elementwise_count_bound),
+        uses_y_axis_(uses_y_axis) {}
   BackendKind backend() const noexcept override { return BackendKind::Vulkan; }
   bool supports(const LaunchRequest& request) const noexcept override {
-    return !request.has_device_buffers && request.native_compatible;
+    if (request.has_device_buffers || !request.native_compatible) {
+      return false;
+    }
+    const auto d = request.dimensions;
+    if (d.grid_x == 0U || d.block_x == 0U || d.grid_y == 0U || d.block_y == 0U) {
+      return false;
+    }
+    if (uses_y_axis_ && (d.grid_y != 1U || d.block_y != 1U)) {
+      return false;
+    }
+    const std::uint64_t threads = static_cast<std::uint64_t>(d.grid_x) * d.block_x;
+    if (threads > UINT32_MAX) {
+      return false;
+    }
+    if (elementwise_count_bound_ && request.element_count > 0U && threads < request.element_count) {
+      return false;
+    }
+    return true;
   }
   LaunchResult launch(const LaunchRequest& request) override {
     LaunchResult result;
     result.backend = backend();
     result.executor_name = "vulkan-native";
+    const auto d = request.dimensions;
+    const std::uint64_t threads = static_cast<std::uint64_t>(d.grid_x) * d.block_x;
+    const std::uint32_t dispatch_threads =
+        threads > 0U ? static_cast<std::uint32_t>(threads) : request.element_count;
     auto frame =
-        route_->prepare_launch(*module_, request.buffers, request.element_count, result.diagnostic);
+        route_->prepare_launch(*module_, request.buffers, dispatch_threads, result.diagnostic);
     mf_runtime_execution execution{};
     const auto binding = frame ? frame->binding() : mf_backend_binding_v1{};
     const auto launch = frame ? frame->request() : mf_backend_launch_v1{};
@@ -133,6 +160,24 @@ public:
         backend::vulkan::lower_kernel(request.program, route_->profile(), {128, 1, 1}, &lowered);
     if (status.status != backend::vulkan::LoweringStatus::success)
       return {};
+    const bool elementwise_count_bound =
+        lowered.reflection.argument_count == 4U &&
+        lowered.reflection.argument_roles[2] == backend::vulkan::kBindingRoleWrite &&
+        lowered.reflection.argument_roles[3] == backend::vulkan::kBindingRoleScalar &&
+        lowered.reflection.argument_sources[3] == 3U;
+    bool uses_y_axis = false;
+    for (const auto& op : request.program.operations) {
+      if (op.opcode == compiler::Opcode::MoveSpecialU32) {
+        const auto sp = static_cast<compiler::SpecialRegister>(op.attribute);
+        if (sp == compiler::SpecialRegister::ThreadIdY ||
+            sp == compiler::SpecialRegister::BlockIdY ||
+            sp == compiler::SpecialRegister::BlockDimY ||
+            sp == compiler::SpecialRegister::GridDimY) {
+          uses_y_axis = true;
+          break;
+        }
+      }
+    }
     backend::vulkan::VulkanProgram program{std::move(lowered.entry_point), lowered.requirements,
                                            std::move(lowered.reflection),
                                            std::move(lowered.spirv_binary)};
@@ -140,7 +185,8 @@ public:
     auto module = route_->prepare(program, diagnostic);
     if (!module)
       return {};
-    return std::make_unique<VulkanCall>(route_, std::move(module));
+    return std::make_unique<VulkanCall>(route_, std::move(module), elementwise_count_bound,
+                                        uses_y_axis);
   }
 };
 #endif

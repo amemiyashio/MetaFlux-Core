@@ -854,6 +854,8 @@ bool general_opcode_supported(compiler::Opcode opcode) noexcept {
   case MadLoU32:
   case MultiplyWideU32:
   case AddGlobalAddress:
+  case AbsS32:
+  case AbsF32:
   case AddRnF32:
   case SubRnF32:
   case MultiplyRnF32:
@@ -862,6 +864,7 @@ bool general_opcode_supported(compiler::Opcode opcode) noexcept {
   case DivRnF32:
   case SqrtRnF32:
   case ConvertRnF32U32:
+  case ConvertRnF32S32:
   case LoopBegin:
   case LoopEnd:
   case LoadGlobalF32Indexed:
@@ -929,8 +932,13 @@ GeneralKernelInfo analyze_general_kernel(const compiler::Kernel& kernel) {
       return info;
     }
     if (operation.predicate != compiler::kNoValue) {
-      info.diagnostic = "general lowering: per-operation guards are unsupported";
-      return info;
+      const bool pred_store = operation.opcode == StoreGlobalU32 ||
+                              operation.opcode == StoreGlobalF32 ||
+                              operation.opcode == StoreGlobalU16;
+      if (!pred_store) {
+        info.diagnostic = "general lowering: per-operation guards are unsupported";
+        return info;
+      }
     }
     if (operation.opcode == LoadParameterAddress) {
       address_parameter[operation.result] = static_cast<std::size_t>(operation.attribute);
@@ -963,10 +971,18 @@ GeneralKernelInfo analyze_general_kernel(const compiler::Kernel& kernel) {
                           : is_f32 ? GeneralBufferElement::Kind::f32
                                    : GeneralBufferElement::Kind::u32;
       if (element.kind != GeneralBufferElement::Kind::unaccessed && element.kind != needed) {
-        info.diagnostic = "general lowering: buffer parameters need one uniform element type";
-        return info;
+        const bool both_32bit =
+            (element.kind == GeneralBufferElement::Kind::u32 ||
+             element.kind == GeneralBufferElement::Kind::f32) &&
+            (needed == GeneralBufferElement::Kind::u32 ||
+             needed == GeneralBufferElement::Kind::f32);
+        if (!both_32bit) {
+          info.diagnostic = "general lowering: buffer parameters need one uniform element type";
+          return info;
+        }
+      } else {
+        element.kind = needed;
       }
-      element.kind = needed;
       if (is_store) {
         element.written = true;
         if (parameter != 0U) {
@@ -1375,8 +1391,34 @@ class GeneralEmitter {
       indent_line(line.str());
       return;
     }
+    case AbsS32: {
+      const auto neg = fresh("g");
+      const auto is_neg = fresh("g");
+      indent_line(neg + " = arith.subi " + i32_constant(0U) + ", " + value_names_[inputs[0]] +
+                  " : i32");
+      indent_line(is_neg + " = arith.cmpi slt, " + value_names_[inputs[0]] + ", " +
+                  i32_constant(0U) + " : i32");
+      line << value_names_[result] << " = arith.select " << is_neg << ", " << neg << ", "
+           << value_names_[inputs[0]] << " : i32";
+      indent_line(line.str());
+      return;
+    }
+    case AbsF32: {
+      const auto bits = fresh("g");
+      const auto cleared = fresh("g");
+      indent_line(bits + " = arith.bitcast " + value_names_[inputs[0]] + " : f32 to i32");
+      indent_line(cleared + " = arith.andi " + bits + ", " + i32_constant(0x7fffffffU) + " : i32");
+      line << value_names_[result] << " = arith.bitcast " << cleared << " : i32 to f32";
+      indent_line(line.str());
+      return;
+    }
     case ConvertRnF32U32:
       line << value_names_[result] << " = arith.uitofp " << value_names_[inputs[0]]
+           << " : i32 to f32";
+      indent_line(line.str());
+      return;
+    case ConvertRnF32S32:
+      line << value_names_[result] << " = arith.sitofp " << value_names_[inputs[0]]
            << " : i32 to f32";
       indent_line(line.str());
       return;
@@ -1420,9 +1462,19 @@ class GeneralEmitter {
                     "] : memref<?xi16, #spirv.storage_class<StorageBuffer>>");
         line << value_names_[result] << " = arith.extui " << loaded << " : i16 to i32";
       } else {
-        line << value_names_[result] << " = memref.load " << buffer << "[" << index_name
-             << "] : memref<?x" << element_type(element.kind)
-             << ", #spirv.storage_class<StorageBuffer>>";
+        const bool op_f32 = operation.opcode == LoadGlobalF32;
+        const bool buf_f32 = element.kind == GeneralBufferElement::Kind::f32;
+        if (op_f32 == buf_f32) {
+          line << value_names_[result] << " = memref.load " << buffer << "[" << index_name
+               << "] : memref<?x" << element_type(element.kind)
+               << ", #spirv.storage_class<StorageBuffer>>";
+        } else {
+          const auto loaded = fresh("g");
+          indent_line(loaded + " = memref.load " + buffer + "[" + index_name + "] : memref<?x" +
+                      element_type(element.kind) + ", #spirv.storage_class<StorageBuffer>>");
+          line << value_names_[result] << " = arith.bitcast " << loaded << " : "
+               << (buf_f32 ? "f32 to i32" : "i32 to f32");
+        }
       }
       indent_line(line.str());
       return;
@@ -1433,17 +1485,41 @@ class GeneralEmitter {
       const auto& element = info_.buffer_elements[addresses_[inputs[0]]];
       std::string index_name;
       const auto buffer = element_index_expression(inputs[0], element.kind, index_name);
+      const bool has_guard = operation.predicate != compiler::kNoValue;
+      if (has_guard) {
+        std::string cond = value_names_[operation.predicate];
+        if (operation.predicate_negated) {
+          const auto negated = fresh("g");
+          indent_line(negated + " = arith.xori " + cond + ", " + i1_constant() + " : i1");
+          cond = negated;
+        }
+        indent_line("scf.if " + cond + " {");
+        indent_ += "  ";
+      }
       if (operation.opcode == StoreGlobalU16) {
         const auto narrowed = fresh("g");
         indent_line(narrowed + " = arith.trunci " + value_names_[inputs[1]] + " : i32 to i16");
         line << "memref.store " << narrowed << ", " << buffer << "[" << index_name
              << "] : memref<?xi16, #spirv.storage_class<StorageBuffer>>";
       } else {
-        line << "memref.store " << value_names_[inputs[1]] << ", " << buffer << "[" << index_name
+        const bool op_f32 = operation.opcode == StoreGlobalF32;
+        const bool buf_f32 = element.kind == GeneralBufferElement::Kind::f32;
+        std::string val = value_names_[inputs[1]];
+        if (op_f32 != buf_f32) {
+          const auto cast_val = fresh("g");
+          indent_line(cast_val + " = arith.bitcast " + val + " : " +
+                      (op_f32 ? "f32 to i32" : "i32 to f32"));
+          val = cast_val;
+        }
+        line << "memref.store " << val << ", " << buffer << "[" << index_name
              << "] : memref<?x" << element_type(element.kind)
              << ", #spirv.storage_class<StorageBuffer>>";
       }
       indent_line(line.str());
+      if (has_guard) {
+        indent_ = indent_.substr(0U, indent_.size() - 2U);
+        indent_line("}");
+      }
       return;
     }
     case LoadGlobalF32Indexed: {
@@ -1853,6 +1929,12 @@ LoweringResult emit_general_spirv(const compiler::Kernel& kernel,
               .diagnostic = "general SPIR-V serialization target environment is missing"};
     }
     spirv_module.setVceTripleAttr(target_environment.getTripleAttr());
+    // Preserve exact IEEE-754 f64->f32 rounding boundaries in DivRnF32/SqrtRnF32
+    // so downstream GPU compilers (e.g. Mesa RADV NIR) do not cancel f2f64(f2f32(x)).
+    const auto no_contraction_attr = mlir::UnitAttr::get(&context);
+    spirv_module.walk([&](mlir::spirv::FConvertOp convert_op) {
+      convert_op->setAttr("no_contraction", no_contraction_attr);
+    });
 
     llvm::SmallVector<std::uint32_t, 0> binary;
     if (mlir::failed(mlir::spirv::serialize(spirv_module, binary))) {
@@ -2006,6 +2088,12 @@ LoweringResult emit_actual_spirv(const compiler::Kernel& kernel,
     // requires that property to be explicit, so restore the exact parsed
     // target triple before emitting the binary.
     spirv_module.setVceTripleAttr(target_environment.getTripleAttr());
+    // Preserve exact IEEE-754 f64->f32 rounding boundaries in DivRnF32/SqrtRnF32
+    // so downstream GPU compilers (e.g. Mesa RADV NIR) do not cancel f2f64(f2f32(x)).
+    const auto no_contraction_attr = mlir::UnitAttr::get(&context);
+    spirv_module.walk([&](mlir::spirv::FConvertOp convert_op) {
+      convert_op->setAttr("no_contraction", no_contraction_attr);
+    });
 
     llvm::SmallVector<std::uint32_t, 0> binary;
     if (mlir::failed(mlir::spirv::serialize(spirv_module, binary))) {

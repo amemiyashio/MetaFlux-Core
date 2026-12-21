@@ -265,6 +265,24 @@ if(
     PROPERTIES LABELS "compatibility;integration;cuda" TIMEOUT 60
   )
 
+  if(METAFLUX_DAEMON_VULKAN_EXECUTION)
+    add_test(
+      NAME metaflux.integration.cuda-add-copy-vulkan
+      COMMAND
+        "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/compatibility/run_cuda_acceptance.py"
+        --daemon $<TARGET_FILE:metafluxd>
+        --application $<TARGET_FILE:metaflux_cuda_add_copy_acceptance>
+        --provider-dir $<TARGET_FILE_DIR:metaflux_adapter_cuda_driver>
+        --execution-mode vulkan
+        --ptx
+        "${CMAKE_CURRENT_SOURCE_DIR}/../compiler/frontends/ptx/corpus/fixtures/positive-add-copy.ptx"
+    )
+    set_tests_properties(
+      metaflux.integration.cuda-add-copy-vulkan
+      PROPERTIES LABELS "compatibility;integration;cuda;vulkan" TIMEOUT 60
+    )
+  endif()
+
   foreach(metaflux_execution_mode IN ITEMS cold-jit warm-jit aot)
     add_test(
       NAME "metaflux.integration.cuda-add-copy-managed.${metaflux_execution_mode}"
