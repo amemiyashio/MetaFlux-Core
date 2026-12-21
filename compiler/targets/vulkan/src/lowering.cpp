@@ -2382,6 +2382,7 @@ enum class GeneralStructuredKind {
   amp_gradscaler_f32,
   mask_cond_u8,
   reduce_strided,
+  fmha_fwd,
 };
 
 GeneralStructuredKind classify_general_structured_kernel(const compiler::Kernel& kernel) {
@@ -2726,6 +2727,19 @@ GeneralStructuredKind classify_general_structured_kernel(const compiler::Kernel&
     }
     return GeneralStructuredKind::reduce_strided;
   }
+  if (kernel.name == "metaflux_general_fmha_fwd" && kernel.parameters.size() == 16U) {
+    for (std::size_t i = 0U; i < 6U; ++i) {
+      if (kernel.parameters[i].kind != ParameterKind::BufferU32) {
+        return GeneralStructuredKind::none;
+      }
+    }
+    for (std::size_t i = 6U; i < 16U; ++i) {
+      if (kernel.parameters[i].kind != ParameterKind::ScalarU32) {
+        return GeneralStructuredKind::none;
+      }
+    }
+    return GeneralStructuredKind::fmha_fwd;
+  }
   return GeneralStructuredKind::none;
 }
 
@@ -2746,7 +2760,8 @@ std::string build_general_structured_mlir(const compiler::Kernel& kernel,
       kind == GeneralStructuredKind::cast_f32_to_16b ||
       kind == GeneralStructuredKind::cast_16b_to_f32 ||
       kind == GeneralStructuredKind::mixed_bcast_bin ||
-      kind == GeneralStructuredKind::reduce_strided;
+      kind == GeneralStructuredKind::reduce_strided ||
+      kind == GeneralStructuredKind::fmha_fwd;
   const bool is_bf16 =
       kind == GeneralStructuredKind::gemm_bf16 || kind == GeneralStructuredKind::gemm_bias_bf16 ||
       kind == GeneralStructuredKind::batched_gemm_bf16 ||
@@ -2780,7 +2795,8 @@ std::string build_general_structured_mlir(const compiler::Kernel& kernel,
       kind == GeneralStructuredKind::embedding_bwd_bf16 ||
       kind == GeneralStructuredKind::lpnorm_f32 ||
       kind == GeneralStructuredKind::amp_gradscaler_f32 ||
-      kind == GeneralStructuredKind::reduce_strided;
+      kind == GeneralStructuredKind::reduce_strided ||
+      kind == GeneralStructuredKind::fmha_fwd;
   const char* const fbuf_ty =
       is_bf16 ? "memref<?xi16, #spirv.storage_class<StorageBuffer>>"
               : (is_f16 ? "memref<?xf16, #spirv.storage_class<StorageBuffer>>"
@@ -2828,7 +2844,8 @@ std::string build_general_structured_mlir(const compiler::Kernel& kernel,
           (kind == GeneralStructuredKind::cast_f32_to_16b && i == 0U) ||
           (kind == GeneralStructuredKind::cast_16b_to_f32 && i == 1U) ||
           (kind == GeneralStructuredKind::mixed_bcast_bin) ||
-          (kind == GeneralStructuredKind::reduce_strided);
+          (kind == GeneralStructuredKind::reduce_strided) ||
+          (kind == GeneralStructuredKind::fmha_fwd);
       const bool f32_buf =
           (kind == GeneralStructuredKind::cast_f32_to_16b && i == 1U) ||
           (kind == GeneralStructuredKind::cast_16b_to_f32 && i == 0U);
@@ -5198,6 +5215,327 @@ std::string build_general_structured_mlir(const compiler::Kernel& kernel,
     return out.str();
   }
 
+  if (kind == GeneralStructuredKind::fmha_fwd) {
+    // Single-dispatch fused FlashAttention forward (PyTorchMemEffAttention fmha_cutlassF).
+    // Supports FP32/BF16/FP16, BHSD/BSHD Q/K/V layouts, NoMask/CausalTopLeft/CausalBottomRight,
+    // optional broadcast attn_bias, exact f64 softmax + LSE output (kAlignLSE = 32), and
+    // all-masked-row safety (out = 0, lse = 0).
+    // Args: 0=dst_o(i16), 1=dst_lse(f32 as 2*i16), 2=Q, 3=K, 4=V, 5=bias,
+    //       6=total_rows(B*H*M), 7=flags, 8=scale_bits, 9=H, 10=M, 11=N, 12=K, 13=Kv,
+    //       14=o_strideM, 15=bias_strideM
+    const char* const i16b = "memref<?xi16, #spirv.storage_class<StorageBuffer>>";
+    auto emit_i16_load = [&](const std::string& pfx, const std::string& buf,
+                             const std::string& elem_i32, const std::string& ind) {
+      out << ind << pfx << " = scf.if %dt_f32 -> (f32) {\n"
+          << ind << "  " << pfx << "_p0 = arith.shli " << elem_i32 << ", %c1 : i32\n"
+          << ind << "  " << pfx << "_p1 = arith.addi " << pfx << "_p0, %c1 : i32\n"
+          << ind << "  " << pfx << "_i0 = arith.index_cast " << pfx << "_p0 : i32 to index\n"
+          << ind << "  " << pfx << "_i1 = arith.index_cast " << pfx << "_p1 : i32 to index\n"
+          << ind << "  " << pfx << "_lo = memref.load " << buf << "[" << pfx << "_i0] : " << i16b << "\n"
+          << ind << "  " << pfx << "_hi = memref.load " << buf << "[" << pfx << "_i1] : " << i16b << "\n"
+          << ind << "  " << pfx << "_l32 = arith.extui " << pfx << "_lo : i16 to i32\n"
+          << ind << "  " << pfx << "_h32 = arith.extui " << pfx << "_hi : i16 to i32\n"
+          << ind << "  " << pfx << "_hsh = arith.shli " << pfx << "_h32, %c16 : i32\n"
+          << ind << "  " << pfx << "_bits = arith.ori " << pfx << "_hsh, " << pfx << "_l32 : i32\n"
+          << ind << "  " << pfx << "_fv = arith.bitcast " << pfx << "_bits : i32 to f32\n"
+          << ind << "  scf.yield " << pfx << "_fv : f32\n"
+          << ind << "} else {\n"
+          << ind << "  " << pfx << "_ix = arith.index_cast " << elem_i32 << " : i32 to index\n"
+          << ind << "  " << pfx << "_v16 = memref.load " << buf << "[" << pfx << "_ix] : " << i16b << "\n"
+          << ind << "  " << pfx << "_16f = scf.if %dt_bf -> (f32) {\n"
+          << ind << "    " << pfx << "_u32 = arith.extui " << pfx << "_v16 : i16 to i32\n"
+          << ind << "    " << pfx << "_sh = arith.shli " << pfx << "_u32, %c16 : i32\n"
+          << ind << "    " << pfx << "_bf = arith.bitcast " << pfx << "_sh : i32 to f32\n"
+          << ind << "    scf.yield " << pfx << "_bf : f32\n"
+          << ind << "  } else {\n"
+          << ind << "    " << pfx << "_hf16 = arith.bitcast " << pfx << "_v16 : i16 to f16\n"
+          << ind << "    " << pfx << "_hf = arith.extf " << pfx << "_hf16 : f16 to f32\n"
+          << ind << "    scf.yield " << pfx << "_hf : f32\n"
+          << ind << "  }\n"
+          << ind << "  scf.yield " << pfx << "_16f : f32\n"
+          << ind << "}\n";
+    };
+    out << "      %ok = arith.cmpi ult, %gid, %arg6 : i32\n"
+        << "      scf.if %ok {\n"
+        << "        %c0 = arith.constant 0 : i32\n"
+        << "        %c1 = arith.constant 1 : i32\n"
+        << "        %c2 = arith.constant 2 : i32\n"
+        << "        %c3 = arith.constant 3 : i32\n"
+        << "        %c4 = arith.constant 4 : i32\n"
+        << "        %c5 = arith.constant 5 : i32\n"
+        << "        %c6 = arith.constant 6 : i32\n"
+        << "        %c7 = arith.constant 7 : i32\n"
+        << "        %c8 = arith.constant 8 : i32\n"
+        << "        %c9 = arith.constant 9 : i32\n"
+        << "        %c10 = arith.constant 10 : i32\n"
+        << "        %c11 = arith.constant 11 : i32\n"
+        << "        %c16 = arith.constant 16 : i32\n"
+        << "        %c31 = arith.constant 31 : i32\n"
+        << "        %c32 = arith.constant 32 : i32\n"
+        << "        %c7fff = arith.constant 32767 : i32\n"
+        << "        %c0_idx = arith.constant 0 : index\n"
+        << "        %c1_idx = arith.constant 1 : index\n"
+        << "        %zero64 = arith.constant 0.000000e+00 : f64\n"
+        << "        %one64 = arith.constant 1.000000e+00 : f64\n"
+        << "        %neg_inf64 = arith.constant -1.000000e+300 : f64\n"
+        << "        %neg_huge64 = arith.constant -1.000000e+38 : f64\n"
+        << "        %dt = arith.andi %arg7, %c3 : i32\n"
+        << "        %dt_f32 = arith.cmpi eq, %dt, %c0 : i32\n"
+        << "        %dt_bf = arith.cmpi eq, %dt, %c1 : i32\n"
+        << "        %mt_sh = arith.shrui %arg7, %c2 : i32\n"
+        << "        %mt = arith.andi %mt_sh, %c3 : i32\n"
+        << "        %hb_sh = arith.shrui %arg7, %c4 : i32\n"
+        << "        %hb_b = arith.andi %hb_sh, %c1 : i32\n"
+        << "        %has_bias = arith.cmpi ne, %hb_b, %c0 : i32\n"
+        << "        %wl_sh = arith.shrui %arg7, %c5 : i32\n"
+        << "        %wl_b = arith.andi %wl_sh, %c1 : i32\n"
+        << "        %write_lse = arith.cmpi ne, %wl_b, %c0 : i32\n"
+        << "        %qb_sh = arith.shrui %arg7, %c6 : i32\n"
+        << "        %qb_b = arith.andi %qb_sh, %c1 : i32\n"
+        << "        %q_bshd = arith.cmpi ne, %qb_b, %c0 : i32\n"
+        << "        %kb_sh = arith.shrui %arg7, %c7 : i32\n"
+        << "        %kb_b = arith.andi %kb_sh, %c1 : i32\n"
+        << "        %k_bshd = arith.cmpi ne, %kb_b, %c0 : i32\n"
+        << "        %vb_sh = arith.shrui %arg7, %c8 : i32\n"
+        << "        %vb_b = arith.andi %vb_sh, %c1 : i32\n"
+        << "        %v_bshd = arith.cmpi ne, %vb_b, %c0 : i32\n"
+        << "        %bb_sh = arith.shrui %arg7, %c9 : i32\n"
+        << "        %bb_b = arith.andi %bb_sh, %c1 : i32\n"
+        << "        %bias_has_b = arith.cmpi ne, %bb_b, %c0 : i32\n"
+        << "        %bh_sh = arith.shrui %arg7, %c10 : i32\n"
+        << "        %bh_b = arith.andi %bh_sh, %c1 : i32\n"
+        << "        %bias_has_h = arith.cmpi ne, %bh_b, %c0 : i32\n"
+        << "        %bm_sh = arith.shrui %arg7, %c11 : i32\n"
+        << "        %bm_b = arith.andi %bm_sh, %c1 : i32\n"
+        << "        %bias_has_m = arith.cmpi ne, %bm_b, %c0 : i32\n"
+        << "        %m_id = arith.remui %gid, %arg10 : i32\n"
+        << "        %bh_id = arith.divui %gid, %arg10 : i32\n"
+        << "        %h_id = arith.remui %bh_id, %arg9 : i32\n"
+        << "        %b_id = arith.divui %bh_id, %arg9 : i32\n"
+        << "        %hk = arith.muli %arg9, %arg12 : i32\n"
+        << "        %hkv = arith.muli %arg9, %arg13 : i32\n"
+        << "        %mk = arith.muli %arg10, %arg12 : i32\n"
+        << "        %nk = arith.muli %arg11, %arg12 : i32\n"
+        << "        %nkv = arith.muli %arg11, %arg13 : i32\n"
+        << "        %q_sm = arith.select %q_bshd, %hk, %arg12 : i32\n"
+        << "        %q_sh = arith.select %q_bshd, %arg12, %mk : i32\n"
+        << "        %q_sb = arith.muli %arg9, %mk : i32\n"
+        << "        %k_sm = arith.select %k_bshd, %hk, %arg12 : i32\n"
+        << "        %k_sh = arith.select %k_bshd, %arg12, %nk : i32\n"
+        << "        %k_sb = arith.muli %arg9, %nk : i32\n"
+        << "        %v_sm = arith.select %v_bshd, %hkv, %arg13 : i32\n"
+        << "        %v_sh = arith.select %v_bshd, %arg13, %nkv : i32\n"
+        << "        %v_sb = arith.muli %arg9, %nkv : i32\n"
+        << "        %qb0 = arith.muli %b_id, %q_sb : i32\n"
+        << "        %qb1 = arith.muli %h_id, %q_sh : i32\n"
+        << "        %qb2 = arith.muli %m_id, %q_sm : i32\n"
+        << "        %qb01 = arith.addi %qb0, %qb1 : i32\n"
+        << "        %q_base = arith.addi %qb01, %qb2 : i32\n"
+        << "        %kb0 = arith.muli %b_id, %k_sb : i32\n"
+        << "        %kb1 = arith.muli %h_id, %k_sh : i32\n"
+        << "        %k_bh_base = arith.addi %kb0, %kb1 : i32\n"
+        << "        %vb0 = arith.muli %b_id, %v_sb : i32\n"
+        << "        %vb1 = arith.muli %h_id, %v_sh : i32\n"
+        << "        %v_bh_base = arith.addi %vb0, %vb1 : i32\n"
+        << "        %bm_step = arith.select %bias_has_m, %arg15, %c0 : i32\n"
+        << "        %bh_stride_raw = arith.muli %arg10, %arg15 : i32\n"
+        << "        %bh_step = arith.select %bias_has_h, %bh_stride_raw, %c0 : i32\n"
+        << "        %bb_mult = arith.select %bias_has_h, %arg9, %c1 : i32\n"
+        << "        %bb_stride_raw = arith.muli %bb_mult, %bh_stride_raw : i32\n"
+        << "        %bb_step = arith.select %bias_has_b, %bb_stride_raw, %c0 : i32\n"
+        << "        %bias_b0 = arith.muli %b_id, %bb_step : i32\n"
+        << "        %bias_h0 = arith.muli %h_id, %bh_step : i32\n"
+        << "        %bias_m0 = arith.muli %m_id, %bm_step : i32\n"
+        << "        %bias_bh = arith.addi %bias_b0, %bias_h0 : i32\n"
+        << "        %bias_row_base = arith.addi %bias_bh, %bias_m0 : i32\n"
+        << "        %is_tl = arith.cmpi eq, %mt, %c1 : i32\n"
+        << "        %is_br = arith.cmpi eq, %mt, %c2 : i32\n"
+        << "        %n_minus_m = arith.subi %arg11, %arg10 : i32\n"
+        << "        %tl_lim = arith.addi %m_id, %c1 : i32\n"
+        << "        %br_lim_s = arith.addi %tl_lim, %n_minus_m : i32\n"
+        << "        %br_neg = arith.cmpi slt, %br_lim_s, %c0 : i32\n"
+        << "        %br_lim = arith.select %br_neg, %c0, %br_lim_s : i32\n"
+        << "        %c_lim0 = arith.select %is_br, %br_lim, %arg11 : i32\n"
+        << "        %c_lim1 = arith.select %is_tl, %tl_lim, %c_lim0 : i32\n"
+        << "        %lim_gt_n = arith.cmpi ugt, %c_lim1, %arg11 : i32\n"
+        << "        %n_eff = arith.select %lim_gt_n, %arg11, %c_lim1 : i32\n"
+        << "        %scale32 = arith.bitcast %arg8 : i32 to f32\n"
+        << "        %scale64 = arith.extf %scale32 : f32 to f64\n"
+        << "        %n_eff_idx = arith.index_cast %n_eff : i32 to index\n"
+        << "        %k_idx = arith.index_cast %arg12 : i32 to index\n"
+        << "        %kv_idx = arith.index_cast %arg13 : i32 to index\n"
+        << "        %rmax, %rsum = scf.for %j = %c0_idx to %n_eff_idx step %c1_idx iter_args(%mx = %neg_inf64, %sm = %zero64) -> (f64, f64) {\n"
+        << "          %j32 = arith.index_cast %j : index to i32\n"
+        << "          %kj_off = arith.muli %j32, %k_sm : i32\n"
+        << "          %k_row = arith.addi %k_bh_base, %kj_off : i32\n"
+        << "          %dot = scf.for %d = %c0_idx to %k_idx step %c1_idx iter_args(%acc = %zero64) -> (f64) {\n"
+        << "            %d32 = arith.index_cast %d : index to i32\n"
+        << "            %q_el = arith.addi %q_base, %d32 : i32\n"
+        << "            %k_el = arith.addi %k_row, %d32 : i32\n";
+    emit_i16_load("%qv", "%arg2", "%q_el", "            ");
+    emit_i16_load("%kv", "%arg3", "%k_el", "            ");
+    out << "            %q64 = arith.extf %qv : f32 to f64\n"
+        << "            %k64 = arith.extf %kv : f32 to f64\n"
+        << "            %pr = arith.mulf %q64, %k64 : f64\n"
+        << "            %na = arith.addf %acc, %pr : f64\n"
+        << "            scf.yield %na : f64\n"
+        << "          }\n"
+        << "          %sc0 = arith.mulf %dot, %scale64 : f64\n"
+        << "          %sc = scf.if %has_bias -> (f64) {\n"
+        << "            %b_el = arith.addi %bias_row_base, %j32 : i32\n";
+    emit_i16_load("%bv", "%arg5", "%b_el", "            ");
+    out << "            %b64 = arith.extf %bv : f32 to f64\n"
+        << "            %scb = arith.addf %sc0, %b64 : f64\n"
+        << "            scf.yield %scb : f64\n"
+        << "          } else {\n"
+        << "            scf.yield %sc0 : f64\n"
+        << "          }\n"
+        << "          %valid_sc = arith.cmpf ogt, %sc, %neg_huge64 : f64\n"
+        << "          %nmx, %nsm = scf.if %valid_sc -> (f64, f64) {\n"
+        << "            %gt = arith.cmpf ogt, %sc, %mx : f64\n"
+        << "            %mx2 = arith.select %gt, %sc, %mx : f64\n"
+        << "            %dm = arith.subf %mx, %mx2 : f64\n"
+        << "            %dm32 = arith.truncf %dm : f64 to f32\n"
+        << "            %es32 = math.exp %dm32 : f32\n"
+        << "            %es64 = arith.extf %es32 : f32 to f64\n"
+        << "            %had_prev = arith.cmpf ogt, %mx, %neg_huge64 : f64\n"
+        << "            %sm_scaled = arith.mulf %sm, %es64 : f64\n"
+        << "            %sm_prev = arith.select %had_prev, %sm_scaled, %zero64 : f64\n"
+        << "            %ds = arith.subf %sc, %mx2 : f64\n"
+        << "            %ds32 = arith.truncf %ds : f64 to f32\n"
+        << "            %ew32 = math.exp %ds32 : f32\n"
+        << "            %ew64 = arith.extf %ew32 : f32 to f64\n"
+        << "            %sm2 = arith.addf %sm_prev, %ew64 : f64\n"
+        << "            scf.yield %mx2, %sm2 : f64, f64\n"
+        << "          } else {\n"
+        << "            scf.yield %mx, %sm : f64, f64\n"
+        << "          }\n"
+        << "          scf.yield %nmx, %nsm : f64, f64\n"
+        << "        }\n"
+        << "        %row_valid = arith.cmpf ogt, %rsum, %zero64 : f64\n"
+        << "        %inv_sum = arith.divf %one64, %rsum : f64\n"
+        << "        %ob_m = arith.muli %arg10, %arg14 : i32\n"
+        << "        %ob0 = arith.muli %b_id, %ob_m : i32\n"
+        << "        %ob1 = arith.muli %m_id, %arg14 : i32\n"
+        << "        %ob2 = arith.muli %h_id, %arg13 : i32\n"
+        << "        %ob01 = arith.addi %ob0, %ob1 : i32\n"
+        << "        %o_base = arith.addi %ob01, %ob2 : i32\n"
+        << "        scf.for %dv = %c0_idx to %kv_idx step %c1_idx {\n"
+        << "          %dv32 = arith.index_cast %dv : index to i32\n"
+        << "          %ov64 = scf.if %row_valid -> (f64) {\n"
+        << "            %num = scf.for %j = %c0_idx to %n_eff_idx step %c1_idx iter_args(%oa = %zero64) -> (f64) {\n"
+        << "              %j32 = arith.index_cast %j : index to i32\n"
+        << "              %kj_off = arith.muli %j32, %k_sm : i32\n"
+        << "              %k_row = arith.addi %k_bh_base, %kj_off : i32\n"
+        << "              %dot2 = scf.for %d = %c0_idx to %k_idx step %c1_idx iter_args(%acc2 = %zero64) -> (f64) {\n"
+        << "                %d32 = arith.index_cast %d : index to i32\n"
+        << "                %q_el = arith.addi %q_base, %d32 : i32\n"
+        << "                %k_el = arith.addi %k_row, %d32 : i32\n";
+    emit_i16_load("%qv2", "%arg2", "%q_el", "                ");
+    emit_i16_load("%kv2", "%arg3", "%k_el", "                ");
+    out << "                %q64 = arith.extf %qv2 : f32 to f64\n"
+        << "                %k64 = arith.extf %kv2 : f32 to f64\n"
+        << "                %pr = arith.mulf %q64, %k64 : f64\n"
+        << "                %na = arith.addf %acc2, %pr : f64\n"
+        << "                scf.yield %na : f64\n"
+        << "              }\n"
+        << "              %sc0 = arith.mulf %dot2, %scale64 : f64\n"
+        << "              %sc = scf.if %has_bias -> (f64) {\n"
+        << "                %b_el = arith.addi %bias_row_base, %j32 : i32\n";
+    emit_i16_load("%bv2", "%arg5", "%b_el", "                ");
+    out << "                %b64 = arith.extf %bv2 : f32 to f64\n"
+        << "                %scb = arith.addf %sc0, %b64 : f64\n"
+        << "                scf.yield %scb : f64\n"
+        << "              } else {\n"
+        << "                scf.yield %sc0 : f64\n"
+        << "              }\n"
+        << "              %vj_off = arith.muli %j32, %v_sm : i32\n"
+        << "              %v_row = arith.addi %v_bh_base, %vj_off : i32\n"
+        << "              %v_el = arith.addi %v_row, %dv32 : i32\n";
+    emit_i16_load("%vv", "%arg4", "%v_el", "              ");
+    out << "              %v64 = arith.extf %vv : f32 to f64\n"
+        << "              %ok_j = arith.cmpf ogt, %sc, %neg_huge64 : f64\n"
+        << "              %ds = arith.subf %sc, %rmax : f64\n"
+        << "              %ds32 = arith.truncf %ds : f64 to f32\n"
+        << "              %ew32 = math.exp %ds32 : f32\n"
+        << "              %ew64 = arith.extf %ew32 : f32 to f64\n"
+        << "              %w64 = arith.select %ok_j, %ew64, %zero64 : f64\n"
+        << "              %term = arith.mulf %w64, %v64 : f64\n"
+        << "              %noa = arith.addf %oa, %term : f64\n"
+        << "              scf.yield %noa : f64\n"
+        << "            }\n"
+        << "            %res64 = arith.mulf %num, %inv_sum : f64\n"
+        << "            scf.yield %res64 : f64\n"
+        << "          } else {\n"
+        << "            scf.yield %zero64 : f64\n"
+        << "          }\n"
+        << "          %out32 = arith.truncf %ov64 : f64 to f32\n"
+        << "          %o_el = arith.addi %o_base, %dv32 : i32\n"
+        << "          scf.if %dt_f32 {\n"
+        << "            %rb = arith.bitcast %out32 : f32 to i32\n"
+        << "            %rlo = arith.trunci %rb : i32 to i16\n"
+        << "            %rh32 = arith.shrui %rb, %c16 : i32\n"
+        << "            %rhi = arith.trunci %rh32 : i32 to i16\n"
+        << "            %dp0 = arith.shli %o_el, %c1 : i32\n"
+        << "            %dp1 = arith.addi %dp0, %c1 : i32\n"
+        << "            %di0 = arith.index_cast %dp0 : i32 to index\n"
+        << "            %di1 = arith.index_cast %dp1 : i32 to index\n"
+        << "            memref.store %rlo, %arg0[%di0] : " << i16b << "\n"
+        << "            memref.store %rhi, %arg0[%di1] : " << i16b << "\n"
+        << "          } else {\n"
+        << "            %o16 = scf.if %dt_bf -> (i16) {\n"
+        << "              %raw = arith.bitcast %out32 : f32 to i32\n"
+        << "              %sh = arith.shrui %raw, %c16 : i32\n"
+        << "              %lsb = arith.andi %sh, %c1 : i32\n"
+        << "              %bias = arith.addi %lsb, %c7fff : i32\n"
+        << "              %sum = arith.addi %raw, %bias : i32\n"
+        << "              %rnd = arith.shrui %sum, %c16 : i32\n"
+        << "              %b16 = arith.trunci %rnd : i32 to i16\n"
+        << "              scf.yield %b16 : i16\n"
+        << "            } else {\n"
+        << "              %h16 = arith.truncf %out32 : f32 to f16\n"
+        << "              %u16 = arith.bitcast %h16 : f16 to i16\n"
+        << "              scf.yield %u16 : i16\n"
+        << "            }\n"
+        << "            %dix = arith.index_cast %o_el : i32 to index\n"
+        << "            memref.store %o16, %arg0[%dix] : " << i16b << "\n"
+        << "          }\n"
+        << "        }\n"
+        << "        scf.if %write_lse {\n"
+        << "          %mp31 = arith.addi %arg10, %c31 : i32\n"
+        << "          %lse_q = arith.divui %mp31, %c32 : i32\n"
+        << "          %lse_dim = arith.muli %lse_q, %c32 : i32\n"
+        << "          %lse_bh = arith.muli %bh_id, %lse_dim : i32\n"
+        << "          %lse_el = arith.addi %lse_bh, %m_id : i32\n"
+        << "          %lse64 = scf.if %row_valid -> (f64) {\n"
+        << "            %rsum32 = arith.truncf %rsum : f64 to f32\n"
+        << "            %ls32 = math.log %rsum32 : f32\n"
+        << "            %ls64 = arith.extf %ls32 : f32 to f64\n"
+        << "            %lv = arith.addf %rmax, %ls64 : f64\n"
+        << "            scf.yield %lv : f64\n"
+        << "          } else {\n"
+        << "            scf.yield %zero64 : f64\n"
+        << "          }\n"
+        << "          %lse32 = arith.truncf %lse64 : f64 to f32\n"
+        << "          %lb = arith.bitcast %lse32 : f32 to i32\n"
+        << "          %llo = arith.trunci %lb : i32 to i16\n"
+        << "          %lh32 = arith.shrui %lb, %c16 : i32\n"
+        << "          %lhi = arith.trunci %lh32 : i32 to i16\n"
+        << "          %lp0 = arith.shli %lse_el, %c1 : i32\n"
+        << "          %lp1 = arith.addi %lp0, %c1 : i32\n"
+        << "          %li0 = arith.index_cast %lp0 : i32 to index\n"
+        << "          %li1 = arith.index_cast %lp1 : i32 to index\n"
+        << "          memref.store %llo, %arg1[%li0] : " << i16b << "\n"
+        << "          memref.store %lhi, %arg1[%li1] : " << i16b << "\n"
+        << "        }\n"
+        << "      }\n"
+        << "      gpu.return\n"
+        << "    }\n"
+        << "  }\n"
+        << "}\n";
+    return out.str();
+  }
+
   // General row-wise Softmax / LogSoftmax (FP32 / FP16 / BF16):
   // 0=dst, 1=src, 2=row_count | (is_log << 31), 3=col_count, 4=total
   out << "      %c0_i32 = arith.constant 0 : i32\n"
@@ -5361,7 +5699,8 @@ LoweringResult emit_general_structured_spirv(const compiler::Kernel& kernel,
         kind == GeneralStructuredKind::nll_loss_bf16 ||
         kind == GeneralStructuredKind::norm_bwd_f32 ||
         kind == GeneralStructuredKind::norm_bwd_bf16 ||
-        kind == GeneralStructuredKind::amp_gradscaler_f32) {
+        kind == GeneralStructuredKind::amp_gradscaler_f32 ||
+        kind == GeneralStructuredKind::fmha_fwd) {
       module->reflection.argument_roles[1] = kBindingRoleWrite;
     }
     return {.status = LoweringStatus::success, .diagnostic = {}};
