@@ -2332,30 +2332,41 @@ enum class GeneralStructuredKind {
   gemm_bias_f32,
   gemm_f16,
   gemm_bias_f16,
+  gemm_bf16,
+  gemm_bias_bf16,
   batched_gemm_f32,
   batched_gemm_f16,
+  batched_gemm_bf16,
   layernorm_f32,
   rmsnorm_f32,
   layernorm_f16,
   rmsnorm_f16,
+  layernorm_bf16,
+  rmsnorm_bf16,
   softmax_f32,
   softmax_f16,
+  softmax_bf16,
   strided_copy_u32,
   strided_copy_u16,
   broadcast_add_f32,
   broadcast_add_f16,
+  broadcast_add_bf16,
   embedding_f32,
   embedding_f16,
   gelu_f32,
   act_f16,
+  act_bf16,
   elem_f16,
+  elem_bf16,
   argmax_f32,
   argmax_f16,
+  argmax_bf16,
 };
 
 GeneralStructuredKind classify_general_structured_kernel(const compiler::Kernel& kernel) {
   using compiler::ParameterKind;
-  if ((kernel.name == "metaflux_general_gemm_f32" || kernel.name == "metaflux_general_gemm_f16") &&
+  if ((kernel.name == "metaflux_general_gemm_f32" || kernel.name == "metaflux_general_gemm_f16" ||
+       kernel.name == "metaflux_general_gemm_bf16") &&
       kernel.parameters.size() == 14U &&
       kernel.parameters[0].kind == ParameterKind::BufferU32 &&
       kernel.parameters[1].kind == ParameterKind::BufferU32 &&
@@ -2365,11 +2376,15 @@ GeneralStructuredKind classify_general_structured_kernel(const compiler::Kernel&
         return GeneralStructuredKind::none;
       }
     }
+    if (kernel.name == "metaflux_general_gemm_bf16") {
+      return GeneralStructuredKind::gemm_bf16;
+    }
     return kernel.name == "metaflux_general_gemm_f16" ? GeneralStructuredKind::gemm_f16
                                                       : GeneralStructuredKind::gemm_f32;
   }
   if ((kernel.name == "metaflux_general_gemm_bias_f32" ||
-       kernel.name == "metaflux_general_gemm_bias_f16") &&
+       kernel.name == "metaflux_general_gemm_bias_f16" ||
+       kernel.name == "metaflux_general_gemm_bias_bf16") &&
       kernel.parameters.size() == 16U &&
       kernel.parameters[0].kind == ParameterKind::BufferU32 &&
       kernel.parameters[1].kind == ParameterKind::BufferU32 &&
@@ -2380,11 +2395,15 @@ GeneralStructuredKind classify_general_structured_kernel(const compiler::Kernel&
         return GeneralStructuredKind::none;
       }
     }
+    if (kernel.name == "metaflux_general_gemm_bias_bf16") {
+      return GeneralStructuredKind::gemm_bias_bf16;
+    }
     return kernel.name == "metaflux_general_gemm_bias_f16" ? GeneralStructuredKind::gemm_bias_f16
                                                            : GeneralStructuredKind::gemm_bias_f32;
   }
   if ((kernel.name == "metaflux_general_batched_gemm_f32" ||
-       kernel.name == "metaflux_general_batched_gemm_f16") &&
+       kernel.name == "metaflux_general_batched_gemm_f16" ||
+       kernel.name == "metaflux_general_batched_gemm_bf16") &&
       kernel.parameters.size() == 16U &&
       kernel.parameters[0].kind == ParameterKind::BufferU32 &&
       kernel.parameters[1].kind == ParameterKind::BufferU32 &&
@@ -2394,6 +2413,9 @@ GeneralStructuredKind classify_general_structured_kernel(const compiler::Kernel&
         return GeneralStructuredKind::none;
       }
     }
+    if (kernel.name == "metaflux_general_batched_gemm_bf16") {
+      return GeneralStructuredKind::batched_gemm_bf16;
+    }
     return kernel.name == "metaflux_general_batched_gemm_f16"
                ? GeneralStructuredKind::batched_gemm_f16
                : GeneralStructuredKind::batched_gemm_f32;
@@ -2401,7 +2423,9 @@ GeneralStructuredKind classify_general_structured_kernel(const compiler::Kernel&
   if ((kernel.name == "metaflux_general_layernorm_f32" ||
        kernel.name == "metaflux_general_rmsnorm_f32" ||
        kernel.name == "metaflux_general_layernorm_f16" ||
-       kernel.name == "metaflux_general_rmsnorm_f16") &&
+       kernel.name == "metaflux_general_rmsnorm_f16" ||
+       kernel.name == "metaflux_general_layernorm_bf16" ||
+       kernel.name == "metaflux_general_rmsnorm_bf16") &&
       kernel.parameters.size() == 9U &&
       kernel.parameters[0].kind == ParameterKind::BufferU32 &&
       kernel.parameters[1].kind == ParameterKind::BufferU32 &&
@@ -2412,6 +2436,12 @@ GeneralStructuredKind classify_general_structured_kernel(const compiler::Kernel&
       kernel.parameters[6].kind == ParameterKind::ScalarU32 &&
       kernel.parameters[7].kind == ParameterKind::ScalarU32 &&
       kernel.parameters[8].kind == ParameterKind::ScalarU32) {
+    if (kernel.name == "metaflux_general_rmsnorm_bf16") {
+      return GeneralStructuredKind::rmsnorm_bf16;
+    }
+    if (kernel.name == "metaflux_general_layernorm_bf16") {
+      return GeneralStructuredKind::layernorm_bf16;
+    }
     if (kernel.name == "metaflux_general_rmsnorm_f16") {
       return GeneralStructuredKind::rmsnorm_f16;
     }
@@ -2422,13 +2452,17 @@ GeneralStructuredKind classify_general_structured_kernel(const compiler::Kernel&
                                                          : GeneralStructuredKind::layernorm_f32;
   }
   if ((kernel.name == "metaflux_general_softmax_f32" ||
-       kernel.name == "metaflux_general_softmax_f16") &&
+       kernel.name == "metaflux_general_softmax_f16" ||
+       kernel.name == "metaflux_general_softmax_bf16") &&
       kernel.parameters.size() == 5U &&
       kernel.parameters[0].kind == ParameterKind::BufferU32 &&
       kernel.parameters[1].kind == ParameterKind::BufferU32 &&
       kernel.parameters[2].kind == ParameterKind::ScalarU32 &&
       kernel.parameters[3].kind == ParameterKind::ScalarU32 &&
       kernel.parameters[4].kind == ParameterKind::ScalarU32) {
+    if (kernel.name == "metaflux_general_softmax_bf16") {
+      return GeneralStructuredKind::softmax_bf16;
+    }
     return kernel.name == "metaflux_general_softmax_f16" ? GeneralStructuredKind::softmax_f16
                                                          : GeneralStructuredKind::softmax_f32;
   }
@@ -2447,7 +2481,8 @@ GeneralStructuredKind classify_general_structured_kernel(const compiler::Kernel&
                : GeneralStructuredKind::strided_copy_u32;
   }
   if ((kernel.name == "metaflux_general_broadcast_add_f32" ||
-       kernel.name == "metaflux_general_broadcast_add_f16") &&
+       kernel.name == "metaflux_general_broadcast_add_f16" ||
+       kernel.name == "metaflux_general_broadcast_add_bf16") &&
       kernel.parameters.size() == 16U &&
       kernel.parameters[0].kind == ParameterKind::BufferU32 &&
       kernel.parameters[1].kind == ParameterKind::BufferU32 &&
@@ -2456,6 +2491,9 @@ GeneralStructuredKind classify_general_structured_kernel(const compiler::Kernel&
       if (kernel.parameters[i].kind != ParameterKind::ScalarU32) {
         return GeneralStructuredKind::none;
       }
+    }
+    if (kernel.name == "metaflux_general_broadcast_add_bf16") {
+      return GeneralStructuredKind::broadcast_add_bf16;
     }
     return kernel.name == "metaflux_general_broadcast_add_f16"
                ? GeneralStructuredKind::broadcast_add_f16
@@ -2473,31 +2511,41 @@ GeneralStructuredKind classify_general_structured_kernel(const compiler::Kernel&
     return kernel.name == "metaflux_general_embedding_f16" ? GeneralStructuredKind::embedding_f16
                                                            : GeneralStructuredKind::embedding_f32;
   }
-  if ((kernel.name == "metaflux_general_gelu_f32" || kernel.name == "metaflux_general_act_f16") &&
+  if ((kernel.name == "metaflux_general_gelu_f32" || kernel.name == "metaflux_general_act_f16" ||
+       kernel.name == "metaflux_general_act_bf16") &&
       kernel.parameters.size() == 4U &&
       kernel.parameters[0].kind == ParameterKind::BufferU32 &&
       kernel.parameters[1].kind == ParameterKind::BufferU32 &&
       kernel.parameters[2].kind == ParameterKind::ScalarU32 &&
       kernel.parameters[3].kind == ParameterKind::ScalarU32) {
+    if (kernel.name == "metaflux_general_act_bf16") {
+      return GeneralStructuredKind::act_bf16;
+    }
     return kernel.name == "metaflux_general_act_f16" ? GeneralStructuredKind::act_f16
                                                      : GeneralStructuredKind::gelu_f32;
   }
-  if (kernel.name == "metaflux_general_elem_f16" && kernel.parameters.size() == 6U &&
+  if ((kernel.name == "metaflux_general_elem_f16" || kernel.name == "metaflux_general_elem_bf16") &&
+      kernel.parameters.size() == 6U &&
       kernel.parameters[0].kind == ParameterKind::BufferU32 &&
       kernel.parameters[1].kind == ParameterKind::BufferU32 &&
       kernel.parameters[2].kind == ParameterKind::BufferU32 &&
       kernel.parameters[3].kind == ParameterKind::ScalarU32 &&
       kernel.parameters[4].kind == ParameterKind::ScalarU32 &&
       kernel.parameters[5].kind == ParameterKind::ScalarU32) {
-    return GeneralStructuredKind::elem_f16;
+    return kernel.name == "metaflux_general_elem_bf16" ? GeneralStructuredKind::elem_bf16
+                                                       : GeneralStructuredKind::elem_f16;
   }
   if ((kernel.name == "metaflux_general_argmax_f32" ||
-       kernel.name == "metaflux_general_argmax_f16") &&
+       kernel.name == "metaflux_general_argmax_f16" ||
+       kernel.name == "metaflux_general_argmax_bf16") &&
       kernel.parameters.size() == 4U &&
       kernel.parameters[0].kind == ParameterKind::BufferU32 &&
       kernel.parameters[1].kind == ParameterKind::BufferU32 &&
       kernel.parameters[2].kind == ParameterKind::ScalarU32 &&
       kernel.parameters[3].kind == ParameterKind::ScalarU32) {
+    if (kernel.name == "metaflux_general_argmax_bf16") {
+      return GeneralStructuredKind::argmax_bf16;
+    }
     return kernel.name == "metaflux_general_argmax_f16" ? GeneralStructuredKind::argmax_f16
                                                         : GeneralStructuredKind::argmax_f32;
   }
@@ -2516,22 +2564,36 @@ std::string build_general_structured_mlir(const compiler::Kernel& kernel,
       kind == GeneralStructuredKind::broadcast_add_f16 ||
       kind == GeneralStructuredKind::embedding_f16 || kind == GeneralStructuredKind::act_f16 ||
       kind == GeneralStructuredKind::elem_f16 || kind == GeneralStructuredKind::argmax_f16;
+  const bool is_bf16 =
+      kind == GeneralStructuredKind::gemm_bf16 || kind == GeneralStructuredKind::gemm_bias_bf16 ||
+      kind == GeneralStructuredKind::batched_gemm_bf16 ||
+      kind == GeneralStructuredKind::layernorm_bf16 ||
+      kind == GeneralStructuredKind::rmsnorm_bf16 || kind == GeneralStructuredKind::softmax_bf16 ||
+      kind == GeneralStructuredKind::broadcast_add_bf16 ||
+      kind == GeneralStructuredKind::act_bf16 || kind == GeneralStructuredKind::elem_bf16 ||
+      kind == GeneralStructuredKind::argmax_bf16;
+  const bool is_16bit = is_f16 || is_bf16;
   const bool needs_f64 =
       kind == GeneralStructuredKind::layernorm_f32 || kind == GeneralStructuredKind::rmsnorm_f32 ||
       kind == GeneralStructuredKind::layernorm_f16 || kind == GeneralStructuredKind::rmsnorm_f16 ||
-      kind == GeneralStructuredKind::softmax_f32 || kind == GeneralStructuredKind::softmax_f16 ||
-      kind == GeneralStructuredKind::gelu_f32 || kind == GeneralStructuredKind::act_f16;
+      kind == GeneralStructuredKind::layernorm_bf16 ||
+      kind == GeneralStructuredKind::rmsnorm_bf16 || kind == GeneralStructuredKind::softmax_f32 ||
+      kind == GeneralStructuredKind::softmax_f16 || kind == GeneralStructuredKind::softmax_bf16 ||
+      kind == GeneralStructuredKind::gelu_f32 || kind == GeneralStructuredKind::act_f16 ||
+      kind == GeneralStructuredKind::act_bf16;
   const char* const fbuf_ty =
-      is_f16 ? "memref<?xf16, #spirv.storage_class<StorageBuffer>>"
-             : "memref<?xf32, #spirv.storage_class<StorageBuffer>>";
+      is_bf16 ? "memref<?xi16, #spirv.storage_class<StorageBuffer>>"
+              : (is_f16 ? "memref<?xf16, #spirv.storage_class<StorageBuffer>>"
+                        : "memref<?xf32, #spirv.storage_class<StorageBuffer>>");
   std::ostringstream out;
   out << "module attributes {\n"
       << "  gpu.container_module,\n"
       << "  spirv.target_env = #spirv.target_env<#spirv.vce<v1.0, [Shader, Int64"
-      << (is_f16 ? ", Float16, Int16, StorageBuffer16BitAccess" : "")
+      << (is_f16 ? ", Float16" : "")
+      << (is_16bit ? ", Int16, StorageBuffer16BitAccess" : "")
       << (needs_f64 ? ", Float64" : "")
       << "], [SPV_KHR_storage_buffer_storage_class"
-      << (is_f16 ? ", SPV_KHR_16bit_storage" : "")
+      << (is_16bit ? ", SPV_KHR_16bit_storage" : "")
       << "]>, #spirv.resource_limits<>>\n"
       << "} {\n"
       << "  gpu.module @kernels {\n"
@@ -2548,7 +2610,8 @@ std::string build_general_structured_mlir(const compiler::Kernel& kernel,
             kind == GeneralStructuredKind::embedding_f16) &&
            i == 2U) ||
           ((kind == GeneralStructuredKind::argmax_f32 ||
-            kind == GeneralStructuredKind::argmax_f16) &&
+            kind == GeneralStructuredKind::argmax_f16 ||
+            kind == GeneralStructuredKind::argmax_bf16) &&
            i == 0U);
       const bool i16_buf =
           (kind == GeneralStructuredKind::strided_copy_u16) ||
@@ -2579,7 +2642,13 @@ std::string build_general_structured_mlir(const compiler::Kernel& kernel,
 
   auto emit_load_f32 = [&](const std::string& dst, const std::string& buf, const std::string& idx,
                            const std::string& ind) {
-    if (is_f16) {
+    if (is_bf16) {
+      out << ind << dst << "_b16 = memref.load " << buf << "[" << idx << "] : " << fbuf_ty << "\n"
+          << ind << dst << "_u32 = arith.extui " << dst << "_b16 : i16 to i32\n"
+          << ind << dst << "_c16 = arith.constant 16 : i32\n"
+          << ind << dst << "_sh = arith.shli " << dst << "_u32, " << dst << "_c16 : i32\n"
+          << ind << dst << " = arith.bitcast " << dst << "_sh : i32 to f32\n";
+    } else if (is_f16) {
       out << ind << dst << "_h = memref.load " << buf << "[" << idx << "] : " << fbuf_ty << "\n"
           << ind << dst << " = arith.extf " << dst << "_h : f16 to f32\n";
     } else {
@@ -2588,7 +2657,20 @@ std::string build_general_structured_mlir(const compiler::Kernel& kernel,
   };
   auto emit_store_f32 = [&](const std::string& val, const std::string& buf, const std::string& idx,
                             const std::string& ind) {
-    if (is_f16) {
+    if (is_bf16) {
+      out << ind << val << "_raw = arith.bitcast " << val << " : f32 to i32\n"
+          << ind << val << "_c16 = arith.constant 16 : i32\n"
+          << ind << val << "_c1 = arith.constant 1 : i32\n"
+          << ind << val << "_c7fff = arith.constant 32767 : i32\n"
+          << ind << val << "_sh = arith.shrui " << val << "_raw, " << val << "_c16 : i32\n"
+          << ind << val << "_lsb = arith.andi " << val << "_sh, " << val << "_c1 : i32\n"
+          << ind << val << "_bias = arith.addi " << val << "_lsb, " << val << "_c7fff : i32\n"
+          << ind << val << "_sum = arith.addi " << val << "_raw, " << val << "_bias : i32\n"
+          << ind << val << "_rnd = arith.shrui " << val << "_sum, " << val << "_c16 : i32\n"
+          << ind << val << "_b16 = arith.trunci " << val << "_rnd : i32 to i16\n"
+          << ind << "memref.store " << val << "_b16, " << buf << "[" << idx << "] : " << fbuf_ty
+          << "\n";
+    } else if (is_f16) {
       out << ind << val << "_h = arith.truncf " << val << " : f32 to f16\n"
           << ind << "memref.store " << val << "_h, " << buf << "[" << idx << "] : " << fbuf_ty
           << "\n";
@@ -2599,9 +2681,11 @@ std::string build_general_structured_mlir(const compiler::Kernel& kernel,
   };
 
   if (kind == GeneralStructuredKind::gemm_f32 || kind == GeneralStructuredKind::gemm_bias_f32 ||
-      kind == GeneralStructuredKind::gemm_f16 || kind == GeneralStructuredKind::gemm_bias_f16) {
-    const bool with_bias =
-        kind == GeneralStructuredKind::gemm_bias_f32 || kind == GeneralStructuredKind::gemm_bias_f16;
+      kind == GeneralStructuredKind::gemm_f16 || kind == GeneralStructuredKind::gemm_bias_f16 ||
+      kind == GeneralStructuredKind::gemm_bf16 || kind == GeneralStructuredKind::gemm_bias_bf16) {
+    const bool with_bias = kind == GeneralStructuredKind::gemm_bias_f32 ||
+                           kind == GeneralStructuredKind::gemm_bias_f16 ||
+                           kind == GeneralStructuredKind::gemm_bias_bf16;
     const std::size_t b = with_bias ? 4U : 3U;
     // Scalar args: b+0=elem_count, b+1=trans_a, b+2=trans_b, b+3=m, b+4=n, b+5=k,
     // b+6=lda, b+7=ldb, b+8=ldc, b+9=alpha_bits(f32), b+10=beta_bits(f32)
@@ -2667,7 +2751,8 @@ std::string build_general_structured_mlir(const compiler::Kernel& kernel,
   }
 
   if (kind == GeneralStructuredKind::batched_gemm_f32 ||
-      kind == GeneralStructuredKind::batched_gemm_f16) {
+      kind == GeneralStructuredKind::batched_gemm_f16 ||
+      kind == GeneralStructuredKind::batched_gemm_bf16) {
     // Args: 0=dst, 1=a, 2=b, 3=total(batch*m*n), 4=trans_a, 5=trans_b, 6=m, 7=n, 8=k,
     // 9=lda, 10=ldb, 11=ldc, 12=stride_a, 13=stride_b, 14=stride_c, 15=alpha_bits(f32)
     out << "      %in_bounds = arith.cmpi ult, %gid, %arg3 : i32\n"
@@ -2724,9 +2809,12 @@ std::string build_general_structured_mlir(const compiler::Kernel& kernel,
   }
 
   if (kind == GeneralStructuredKind::layernorm_f32 || kind == GeneralStructuredKind::rmsnorm_f32 ||
-      kind == GeneralStructuredKind::layernorm_f16 || kind == GeneralStructuredKind::rmsnorm_f16) {
-    const bool rms_only =
-        kind == GeneralStructuredKind::rmsnorm_f32 || kind == GeneralStructuredKind::rmsnorm_f16;
+      kind == GeneralStructuredKind::layernorm_f16 || kind == GeneralStructuredKind::rmsnorm_f16 ||
+      kind == GeneralStructuredKind::layernorm_bf16 ||
+      kind == GeneralStructuredKind::rmsnorm_bf16) {
+    const bool rms_only = kind == GeneralStructuredKind::rmsnorm_f32 ||
+                          kind == GeneralStructuredKind::rmsnorm_f16 ||
+                          kind == GeneralStructuredKind::rmsnorm_bf16;
     // Args: 0=dst, 1=input, 2=gamma, 3=beta, 4=N, 5=eps(f32), 6=has_gamma, 7=has_beta, 8=M
     out << "      %in_bounds = arith.cmpi ult, %gid, %arg8 : i32\n"
         << "      scf.if %in_bounds {\n"
@@ -2869,7 +2957,8 @@ std::string build_general_structured_mlir(const compiler::Kernel& kernel,
   }
 
   if (kind == GeneralStructuredKind::broadcast_add_f32 ||
-      kind == GeneralStructuredKind::broadcast_add_f16) {
+      kind == GeneralStructuredKind::broadcast_add_f16 ||
+      kind == GeneralStructuredKind::broadcast_add_bf16) {
     // Args: 0=dst, 1=a, 2=b, 3=count, 4=alpha_bits(f32), 5..7=s0..2, 8..11=a0..3, 12..15=b0..3
     out << "      %in_bounds = arith.cmpi ult, %gid, %arg3 : i32\n"
         << "      scf.if %in_bounds {\n"
@@ -2947,7 +3036,7 @@ std::string build_general_structured_mlir(const compiler::Kernel& kernel,
     return out.str();
   }
 
-  if (kind == GeneralStructuredKind::elem_f16) {
+  if (kind == GeneralStructuredKind::elem_f16 || kind == GeneralStructuredKind::elem_bf16) {
     // Args: 0=dst(f16), 1=a(f16), 2=b(f16), 3=count, 4=op(0=add,1=mul,2=scmul), 5=scalar_f32_bits
     out << "      %in_bounds = arith.cmpi ult, %gid, %arg3 : i32\n"
         << "      scf.if %in_bounds {\n"
@@ -2982,7 +3071,8 @@ std::string build_general_structured_mlir(const compiler::Kernel& kernel,
     return out.str();
   }
 
-  if (kind == GeneralStructuredKind::gelu_f32 || kind == GeneralStructuredKind::act_f16) {
+  if (kind == GeneralStructuredKind::gelu_f32 || kind == GeneralStructuredKind::act_f16 ||
+      kind == GeneralStructuredKind::act_bf16) {
     // Args: 0=dst, 1=src, 2=count, 3=mode (0=gelu_exact, 1=gelu_tanh, 2=silu)
     out << "      %in_bounds = arith.cmpi ult, %gid, %arg2 : i32\n"
         << "      scf.if %in_bounds {\n"
@@ -3090,7 +3180,8 @@ std::string build_general_structured_mlir(const compiler::Kernel& kernel,
     return out.str();
   }
 
-  if (kind == GeneralStructuredKind::argmax_f32 || kind == GeneralStructuredKind::argmax_f16) {
+  if (kind == GeneralStructuredKind::argmax_f32 || kind == GeneralStructuredKind::argmax_f16 ||
+      kind == GeneralStructuredKind::argmax_bf16) {
     // Args: 0=dst(i32 pairs for i64), 1=src(f32/f16), 2=row_count, 3=col_count
     out << "      %in_bounds = arith.cmpi ult, %gid, %arg2 : i32\n"
         << "      scf.if %in_bounds {\n"

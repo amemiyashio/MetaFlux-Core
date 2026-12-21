@@ -1324,25 +1324,35 @@ bool valid_general_structured_lowering() {
          validate_one(make_stub("metaflux_general_gemm_bias_f32", gemm_bias_params)) &&
          validate_one(make_stub("metaflux_general_gemm_f16", gemm_params)) &&
          validate_one(make_stub("metaflux_general_gemm_bias_f16", gemm_bias_params)) &&
+         validate_one(make_stub("metaflux_general_gemm_bf16", gemm_params)) &&
+         validate_one(make_stub("metaflux_general_gemm_bias_bf16", gemm_bias_params)) &&
          validate_one(make_stub("metaflux_general_batched_gemm_f32", broadcast_add_params)) &&
          validate_one(make_stub("metaflux_general_batched_gemm_f16", broadcast_add_params)) &&
+         validate_one(make_stub("metaflux_general_batched_gemm_bf16", broadcast_add_params)) &&
          validate_one(make_stub("metaflux_general_layernorm_f32", norm_params)) &&
          validate_one(make_stub("metaflux_general_rmsnorm_f32", norm_params)) &&
          validate_one(make_stub("metaflux_general_layernorm_f16", norm_params)) &&
          validate_one(make_stub("metaflux_general_rmsnorm_f16", norm_params)) &&
+         validate_one(make_stub("metaflux_general_layernorm_bf16", norm_params)) &&
+         validate_one(make_stub("metaflux_general_rmsnorm_bf16", norm_params)) &&
          validate_one(make_stub("metaflux_general_softmax_f32", softmax_params)) &&
          validate_one(make_stub("metaflux_general_softmax_f16", softmax_params)) &&
+         validate_one(make_stub("metaflux_general_softmax_bf16", softmax_params)) &&
          validate_one(make_stub("metaflux_general_strided_copy_u32", strided_copy_params)) &&
          validate_one(make_stub("metaflux_general_strided_copy_u16", strided_copy_params)) &&
          validate_one(make_stub("metaflux_general_broadcast_add_f32", broadcast_add_params)) &&
          validate_one(make_stub("metaflux_general_broadcast_add_f16", broadcast_add_params)) &&
+         validate_one(make_stub("metaflux_general_broadcast_add_bf16", broadcast_add_params)) &&
          validate_one(make_stub("metaflux_general_embedding_f32", embedding_params)) &&
          validate_one(make_stub("metaflux_general_embedding_f16", embedding_params)) &&
          validate_one(make_stub("metaflux_general_gelu_f32", gelu_params)) &&
          validate_one(make_stub("metaflux_general_act_f16", gelu_params)) &&
+         validate_one(make_stub("metaflux_general_act_bf16", gelu_params)) &&
          validate_one(make_stub("metaflux_general_elem_f16", embedding_params)) &&
+         validate_one(make_stub("metaflux_general_elem_bf16", embedding_params)) &&
          validate_one(make_stub("metaflux_general_argmax_f32", argmax_params)) &&
-         validate_one(make_stub("metaflux_general_argmax_f16", argmax_params));
+         validate_one(make_stub("metaflux_general_argmax_f16", argmax_params)) &&
+         validate_one(make_stub("metaflux_general_argmax_bf16", argmax_params));
 }
 
 int main() {
