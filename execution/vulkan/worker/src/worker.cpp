@@ -17,8 +17,10 @@ extern "C" const mf_backend_api_v1* mf_execution_vulkan_get_api_v1(void);
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <string>
+#include <unordered_map>
 
 namespace metaflux::backend::vulkan {
 namespace {
@@ -53,7 +55,8 @@ bool spirv_uses_coopmat_khr(const std::vector<std::uint32_t>& words) noexcept {
   return false;
 }
 
-void pack_buffer_arg(std::uint8_t* rec, std::uint32_t access_hint, mf_backend_memory_v1 handle) {
+void pack_buffer_arg(std::uint8_t* rec, std::uint32_t access_hint, mf_backend_memory_v1 handle,
+                     std::uint64_t byte_offset = 0U) {
   const std::uint32_t kind = 1U;
   const std::uint32_t sz = 8U;
   std::memset(rec, 0, kPackedArgRecordSize);
@@ -61,6 +64,7 @@ void pack_buffer_arg(std::uint8_t* rec, std::uint32_t access_hint, mf_backend_me
   std::memcpy(rec + 4U, &access_hint, sizeof(access_hint));
   std::memcpy(rec + 8U, &sz, sizeof(sz));
   std::memcpy(rec + 24U, &handle, sizeof(handle));
+  std::memcpy(rec + 32U, &byte_offset, sizeof(byte_offset));
 }
 
 bool bytes_all_zero(const std::uint8_t* p, std::size_t n) noexcept {
@@ -110,13 +114,50 @@ struct SharedBackendOwner final {
 } // namespace
 
 struct VulkanExecutionRoute::State final {
+  struct MappedBuffer final {
+    mf_backend_memory_v1 handle = 0U;
+    std::uintptr_t base_addr = 0U;
+    std::uint64_t byte_count = 0U;
+  };
+
   std::shared_ptr<SharedBackendOwner> backend = std::make_shared<SharedBackendOwner>();
   mf_vulkan_capability_profile_v1 profile{};
   std::uint64_t generation = next_generation.fetch_add(1U, std::memory_order_relaxed);
+  std::uint64_t ssbo_offset_align = 256U;
   std::mutex launch_mutex;
+  std::mutex buffer_map_mutex;
+  std::map<std::uintptr_t, MappedBuffer> buffers_by_addr;
+  std::unordered_map<std::uint64_t, std::uintptr_t> addr_by_handle;
   std::atomic<std::uint64_t> timeline_value{1U};
 
   [[nodiscard]] bool is_ready() const noexcept { return backend && backend->is_ready(); }
+
+  [[nodiscard]] bool find_direct_buffer_locked(std::uintptr_t addr, std::size_t bytes,
+                                               mf_backend_memory_v1& out_handle,
+                                               std::uint64_t& out_offset) const noexcept {
+    if (buffers_by_addr.empty() || bytes == 0U) {
+      return false;
+    }
+    auto it = buffers_by_addr.upper_bound(addr);
+    if (it == buffers_by_addr.begin()) {
+      return false;
+    }
+    --it;
+    const auto& reg = it->second;
+    if (addr < reg.base_addr) {
+      return false;
+    }
+    const std::uint64_t off = static_cast<std::uint64_t>(addr - reg.base_addr);
+    if (off >= reg.byte_count || bytes > reg.byte_count - off) {
+      return false;
+    }
+    if ((off % ssbo_offset_align) != 0U) {
+      return false;
+    }
+    out_handle = reg.handle;
+    out_offset = off;
+    return true;
+  }
 };
 
 struct VulkanKernelModule::State final {
@@ -153,6 +194,7 @@ struct VulkanLaunch::State final {
   std::vector<VulkanLaunchBuffer> buffers;
   std::vector<std::uint8_t> packed_args;
   std::vector<std::uint8_t> skip_writeback;
+  std::vector<std::uint8_t> direct_binding;
   mf_backend_event_v1 event_handle = 0U;
   std::uint64_t timeline = 0U;
   std::uint32_t groups = 0U;
@@ -282,27 +324,37 @@ bool VulkanLaunch::complete(std::string& diagnostic) {
     std::uint32_t binding;
     std::uintptr_t addr;
     std::uint64_t bytes;
+    bool direct;
   };
   std::vector<WritebackEntry> writes;
   writes.reserve(module.argument_count);
   for (std::uint32_t binding = 0U; binding < module.argument_count; ++binding) {
-    if (module.lowered.reflection.argument_roles[binding] != kBindingRoleWrite ||
+    if (module.lowered.reflection.argument_roles[binding] != kBindingRoleWrite) {
+      continue;
+    }
+    const bool is_direct =
+        binding < state_->direct_binding.size() && state_->direct_binding[binding] != 0U;
+    if (!is_direct &&
         (binding < state_->skip_writeback.size() && state_->skip_writeback[binding] != 0U)) {
       continue;
     }
     const auto source = module.lowered.reflection.argument_sources[binding];
     const auto& view = state_->buffers[source];
     writes.push_back(WritebackEntry{binding, reinterpret_cast<std::uintptr_t>(view.bytes),
-                                    static_cast<std::uint64_t>(view.size_bytes)});
+                                    static_cast<std::uint64_t>(view.size_bytes), is_direct});
   }
   // Sort distinct writeback views by ascending host address so sub-allocations
   // inside the same caching-allocator slab never overwrite a higher-offset
   // output binding with stale pre-launch bytes; clamp shared-tail slabs to the
-  // non-overlapping prefix before the next write binding.
+  // non-overlapping prefix before the next write binding. Direct-mapped GPU
+  // bindings stay in the sorted list as clamp boundaries but require 0 D2H copy.
   std::sort(writes.begin(), writes.end(), [](const WritebackEntry& lhs, const WritebackEntry& rhs) {
     return lhs.addr < rhs.addr;
   });
   for (std::size_t idx = 0U; idx < writes.size(); ++idx) {
+    if (writes[idx].direct) {
+      continue;
+    }
     std::uint64_t copy_bytes = writes[idx].bytes;
     if (idx + 1U < writes.size() && writes[idx + 1U].addr > writes[idx].addr) {
       const std::uint64_t gap = static_cast<std::uint64_t>(writes[idx + 1U].addr - writes[idx].addr);
@@ -418,6 +470,64 @@ std::unique_ptr<VulkanKernelModule> VulkanExecutionRoute::prepare(const VulkanPr
   return module;
 }
 
+bool VulkanExecutionRoute::allocate_device_buffer(std::uint64_t byte_count, std::uint64_t alignment,
+                                                  std::uint64_t& out_handle, void*& out_mapped_ptr,
+                                                  std::uint64_t& out_device_address) {
+  out_handle = 0U;
+  out_mapped_ptr = nullptr;
+  out_device_address = 0U;
+  if (byte_count == 0U || !state_ || !state_->is_ready()) {
+    return false;
+  }
+  auto& b = *state_->backend;
+  if (b.fp == nullptr || b.fp->allocate_memory_ex == nullptr || b.fp->get_memory_info == nullptr) {
+    return false;
+  }
+  const std::uint64_t effective_align = std::max<std::uint64_t>(alignment, 256U);
+  mf_backend_memory_v1 mem = 0U;
+  if (b.fp->allocate_memory_ex(b.instance, b.context, byte_count, effective_align,
+                               MF_BACKEND_MEM_HOST_CACHED, &mem) != MF_BACKEND_SUCCESS ||
+      mem == 0U) {
+    return false;
+  }
+  void* mapped = nullptr;
+  std::uint64_t bda = 0U;
+  if (b.fp->get_memory_info(b.instance, mem, &mapped, &bda) != MF_BACKEND_SUCCESS ||
+      mapped == nullptr) {
+    b.api->free_memory(b.instance, mem);
+    return false;
+  }
+  std::memset(mapped, 0, static_cast<std::size_t>(byte_count));
+  const auto base_addr = reinterpret_cast<std::uintptr_t>(mapped);
+  {
+    std::lock_guard<std::mutex> map_lock(state_->buffer_map_mutex);
+    state_->buffers_by_addr[base_addr] =
+        VulkanExecutionRoute::State::MappedBuffer{mem, base_addr, byte_count};
+    state_->addr_by_handle[mem] = base_addr;
+  }
+  out_handle = mem;
+  out_mapped_ptr = mapped;
+  out_device_address = bda;
+  return true;
+}
+
+void VulkanExecutionRoute::free_device_buffer(std::uint64_t handle) noexcept {
+  if (handle == 0U || !state_ || !state_->is_ready()) {
+    return;
+  }
+  std::lock_guard<std::mutex> launch_lock(state_->launch_mutex);
+  {
+    std::lock_guard<std::mutex> map_lock(state_->buffer_map_mutex);
+    const auto it = state_->addr_by_handle.find(handle);
+    if (it != state_->addr_by_handle.end()) {
+      state_->buffers_by_addr.erase(it->second);
+      state_->addr_by_handle.erase(it);
+    }
+  }
+  auto& b = *state_->backend;
+  b.api->free_memory(b.instance, static_cast<mf_backend_memory_v1>(handle));
+}
+
 std::unique_ptr<VulkanLaunch> VulkanExecutionRoute::prepare_launch(
     VulkanKernelModule& module, std::span<const VulkanLaunchBuffer> buffers,
     std::uint32_t element_count, std::string& diagnostic) {
@@ -437,7 +547,9 @@ std::unique_ptr<VulkanLaunch> VulkanExecutionRoute::prepare_launch(
   const auto& roles = state.lowered.reflection.argument_roles;
   frame->packed_args.resize(static_cast<std::size_t>(state.argument_count) * kPackedArgRecordSize);
   frame->skip_writeback.assign(state.argument_count, 0U);
+  frame->direct_binding.assign(state.argument_count, 0U);
 
+  std::lock_guard<std::mutex> map_lock(state_->buffer_map_mutex);
   for (std::uint32_t binding = 0U; binding < state.argument_count; ++binding) {
     const std::uint8_t source = sources[binding];
     if (source >= buffers.size()) {
@@ -450,10 +562,23 @@ std::unique_ptr<VulkanLaunch> VulkanExecutionRoute::prepare_launch(
       diagnostic = "vulkan launch: invalid buffer view";
       return nullptr;
     }
+    mf_backend_memory_v1 direct_handle = 0U;
+    std::uint64_t direct_offset = 0U;
+    if (state_->find_direct_buffer_locked(reinterpret_cast<std::uintptr_t>(buffers[source].bytes),
+                                          bytes, direct_handle, direct_offset)) {
+      frame->direct_binding[binding] = 1U;
+      frame->skip_writeback[binding] = 1U;
+      const std::uint32_t access = (roles[binding] == kBindingRoleWrite)
+                                       ? MF_BACKEND_ARG_BUFFER_ACCESS_RW
+                                       : MF_BACKEND_ARG_BUFFER_ACCESS_RO;
+      pack_buffer_arg(frame->packed_args.data() + binding * kPackedArgRecordSize, access,
+                      direct_handle, direct_offset);
+      continue;
+    }
     if (roles[binding] == kBindingRoleWrite) {
       std::uint32_t aliased_write = state.argument_count;
       for (std::uint32_t prev = 0U; prev < binding; ++prev) {
-        if (roles[prev] == kBindingRoleWrite &&
+        if (roles[prev] == kBindingRoleWrite && frame->direct_binding[prev] == 0U &&
             buffers[sources[prev]].bytes == buffers[source].bytes &&
             buffers[sources[prev]].size_bytes >= bytes && state.device_buffers[prev] != 0U) {
           aliased_write = prev;
@@ -582,6 +707,14 @@ std::shared_ptr<VulkanExecutionRoute> create_vulkan_execution_route() {
       b.reusable_event == 0U) {
     return nullptr;
   }
+  if (fp != nullptr && fp->query_fastpath_caps != nullptr) {
+    mf_backend_fastpath_caps_v1 fp_caps{};
+    fp_caps.struct_size = static_cast<std::uint32_t>(sizeof(fp_caps));
+    if (fp->query_fastpath_caps(b.instance, 0U, &fp_caps) == MF_BACKEND_SUCCESS &&
+        fp_caps.min_buffer_alignment >= 16U) {
+      st.ssbo_offset_align = fp_caps.min_buffer_alignment;
+    }
+  }
 
   // Populate mf_vulkan_capability_profile_v1 for compiler/targets/vulkan target preflight.
   auto& p = st.profile;
@@ -671,6 +804,11 @@ std::unique_ptr<VulkanKernelModule> VulkanExecutionRoute::prepare(const VulkanPr
   diagnostic = "vulkan execution route is not built into this daemon";
   return nullptr;
 }
+bool VulkanExecutionRoute::allocate_device_buffer(std::uint64_t, std::uint64_t, std::uint64_t&,
+                                                  void*&, std::uint64_t&) {
+  return false;
+}
+void VulkanExecutionRoute::free_device_buffer(std::uint64_t) noexcept {}
 std::unique_ptr<VulkanLaunch> VulkanExecutionRoute::prepare_launch(
     VulkanKernelModule& module, std::span<const VulkanLaunchBuffer> buffers,
     std::uint32_t element_count, std::string& diagnostic) {

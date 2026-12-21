@@ -21,6 +21,7 @@ constexpr std::size_t kPackedArgRecordSize = 48U;
 constexpr std::size_t kPackedArgSubkindOffset = 4U;
 constexpr std::size_t kPackedArgSizeOffset = 8U;
 constexpr std::size_t kPackedArgValueOffset = 24U;
+constexpr std::size_t kPackedArgByteOffsetOffset = 32U;
 constexpr std::uint32_t kPackedArgKindBuffer = 1U;
 constexpr std::uint64_t kDefaultTimeoutNs = UINT64_C(10000000000);
 constexpr std::uint32_t kFallbackMaxSetsPerSlot = 128U;
@@ -966,6 +967,19 @@ mf_backend_status_v1 UniQueue::record_dispatch(const UniPipeline& pipeline,
       if (!resolve_fn(resolve_ctx, val, alloc)) {
         return MF_BACKEND_INVALID_ARGUMENT;
       }
+      std::uint64_t arg_offset = 0U;
+      std::memcpy(&arg_offset, rec + kPackedArgByteOffsetOffset, sizeof(arg_offset));
+      if (arg_offset != 0U) {
+        if (arg_offset >= alloc.requested_size) {
+          return MF_BACKEND_INVALID_ARGUMENT;
+        }
+        if (!is_bda) {
+          const VkDeviceSize align = device_.info().min_storage_buffer_offset_alignment;
+          if (((alloc.offset + arg_offset) % align) != 0U) {
+            return MF_BACKEND_INVALID_ARGUMENT;
+          }
+        }
+      }
 
       const bool is_ro = (subkind == MF_BACKEND_ARG_BUFFER_ACCESS_RO);
       const bool is_wo = (subkind == MF_BACKEND_ARG_BUFFER_ACCESS_WO);
@@ -989,14 +1003,15 @@ mf_backend_status_v1 UniQueue::record_dispatch(const UniPipeline& pipeline,
         if (push_cursor + sizeof(std::uint64_t) > pc_limit) {
           return MF_BACKEND_INVALID_ARGUMENT;
         }
-        std::memcpy(push_buf.data() + push_cursor, &alloc.bda, sizeof(alloc.bda));
-        push_cursor += sizeof(alloc.bda);
+        const std::uint64_t effective_bda = alloc.bda + arg_offset;
+        std::memcpy(push_buf.data() + push_cursor, &effective_bda, sizeof(effective_bda));
+        push_cursor += sizeof(effective_bda);
       } else {
         if (ssbo_count >= kMaxSsboBindings) {
           return MF_BACKEND_INVALID_ARGUMENT;
         }
-        ssbo_infos[ssbo_count] =
-            VkDescriptorBufferInfo{alloc.buffer, alloc.offset, alloc.requested_size};
+        ssbo_infos[ssbo_count] = VkDescriptorBufferInfo{alloc.buffer, alloc.offset + arg_offset,
+                                                        alloc.requested_size - arg_offset};
         VkWriteDescriptorSet w{};
         w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         w.dstBinding = ssbo_count;

@@ -152,6 +152,37 @@ public:
   ProviderDescriptor descriptor() const override {
     return {"vulkan", provider_interface_version, Program | MathematicalOperation};
   }
+  mf_shared_status_v1 allocate_device_buffer(std::uint64_t byte_count, std::uint64_t alignment,
+                                             std::uint32_t memory_flags,
+                                             backend::DeviceBufferInfo& out_info) override {
+    (void)memory_flags;
+    out_info = {};
+    if (byte_count == 0U) {
+      return MF_SHARED_INVALID_ARGUMENT;
+    }
+    if (!route_) {
+      route_ = backend::vulkan::create_vulkan_execution_route();
+    }
+    if (!route_ || !route_->ready()) {
+      return MF_SHARED_NOT_SUPPORTED;
+    }
+    std::uint64_t handle = 0U;
+    void* mapped_ptr = nullptr;
+    std::uint64_t device_addr = 0U;
+    if (!route_->allocate_device_buffer(byte_count, alignment, handle, mapped_ptr, device_addr)) {
+      return MF_SHARED_NOT_SUPPORTED;
+    }
+    out_info.handle = handle;
+    out_info.byte_count = byte_count;
+    out_info.mapped_ptr = mapped_ptr;
+    out_info.device_address = device_addr;
+    return MF_SHARED_SUCCESS;
+  }
+  void free_device_buffer(std::uint64_t handle) noexcept override {
+    if (route_) {
+      route_->free_device_buffer(handle);
+    }
+  }
   std::unique_ptr<PreparedCall> prepare(const PrepareRequest& request) override {
     if (!route_)
       route_ = backend::vulkan::create_vulkan_execution_route();

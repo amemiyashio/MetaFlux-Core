@@ -78,6 +78,14 @@ public:
   [[nodiscard]] std::unique_ptr<VulkanKernelModule> prepare(const VulkanProgram& program,
                                                             std::string& diagnostic);
 
+  // Allocates a persistently CPU-mapped coherent GPU buffer owned by this route.
+  // Launches whose host views fall inside an allocated region bind directly with
+  // zero H2D/D2H bounce copies.
+  [[nodiscard]] bool allocate_device_buffer(std::uint64_t byte_count, std::uint64_t alignment,
+                                            std::uint64_t& out_handle, void*& out_mapped_ptr,
+                                            std::uint64_t& out_device_address);
+  void free_device_buffer(std::uint64_t handle) noexcept;
+
   // Uploads buffers and records work; submission and waiting belong to runtime.
   [[nodiscard]] std::unique_ptr<VulkanLaunch> prepare_launch(VulkanKernelModule& module,
                             std::span<const VulkanLaunchBuffer> buffers,
