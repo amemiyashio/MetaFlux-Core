@@ -112,40 +112,49 @@ def run_application() -> int:
         if merr > tol:
             raise AssertionError(f"mean(dim=2, {dt}) err={merr:.3e} > {tol}")
 
-    # 2. All 13 F.scaled_dot_product_attention forward + backward cases across FP32/FP16/BF16,
-    #    including default auto-dispatch (zero sdpa_kernel wrapper!) for BF16, 4:1 GQA, and bool masks,
-    #    plus _safe_softmax all-masked-row edge case (0.0 instead of NaN).
+    # 2. All 20 F.scaled_dot_product_attention forward + backward cases across FP32/FP16/BF16:
+    #    18 zero-wrapper default auto-dispatch cases (hitting fused fmha_cutlassF/B on FP32/FP16
+    #    for basic/causal/rectangular/float-mask/bool-mask/all-masked-row, plus 4:1 GQA and BF16),
+    #    plus 2 explicit SDPBackend.MATH parity checks so both fused and Math paths remain gated.
     sdpa_cases = [
-        ("fp32_basic_math", torch.float32, False, None, False, True, 1e-5),
-        ("fp32_causal_math", torch.float32, True, None, False, True, 1e-5),
-        ("fp32_fmask_math", torch.float32, False, "float", False, True, 1e-5),
-        ("fp32_bmask_math", torch.float32, False, "bool", False, True, 1e-5),
-        ("fp32_gqa_causal_default", torch.float32, True, None, True, False, 1e-5),
-        ("fp32_allmasked_row_math", torch.float32, False, "allmasked", False, True, 1e-5),
-        ("fp16_basic_math", torch.float16, False, None, False, True, 2e-2),
-        ("fp16_causal_math", torch.float16, True, None, False, True, 2e-2),
-        ("fp16_gqa_causal_default", torch.float16, True, None, True, False, 2e-2),
-        ("fp16_bmask_math", torch.float16, False, "bool", False, True, 2e-2),
-        ("bf16_basic_default", torch.bfloat16, False, None, False, False, 8e-2),
-        ("bf16_causal_default", torch.bfloat16, True, None, False, False, 8e-2),
-        ("bf16_gqa_causal_default", torch.bfloat16, True, None, True, False, 1e-1),
-        ("bf16_bmask_default", torch.bfloat16, False, "bool", False, False, 8e-2),
+        ("fp32_basic_default", torch.float32, False, None, False, False, False, 1e-5),
+        ("fp32_causal_default", torch.float32, True, None, False, False, False, 1e-5),
+        ("fp32_rect_default", torch.float32, False, None, False, True, False, 1e-5),
+        ("fp32_fmask_default", torch.float32, False, "float", False, False, False, 1e-5),
+        ("fp32_bmask_default", torch.float32, False, "bool", False, False, False, 1e-5),
+        ("fp32_allmasked_row_default", torch.float32, False, "allmasked", False, False, False, 1e-5),
+        ("fp32_gqa_causal_default", torch.float32, True, None, True, False, False, 1e-5),
+        ("fp16_basic_default", torch.float16, False, None, False, False, False, 2e-2),
+        ("fp16_causal_default", torch.float16, True, None, False, False, False, 2e-2),
+        ("fp16_rect_default", torch.float16, False, None, False, True, False, 2e-2),
+        ("fp16_fmask_default", torch.float16, False, "float", False, False, False, 2e-2),
+        ("fp16_bmask_default", torch.float16, False, "bool", False, False, False, 2e-2),
+        ("fp16_allmasked_row_default", torch.float16, False, "allmasked", False, False, False, 2e-2),
+        ("fp16_gqa_causal_default", torch.float16, True, None, True, False, False, 2e-2),
+        ("bf16_basic_default", torch.bfloat16, False, None, False, False, False, 8e-2),
+        ("bf16_causal_default", torch.bfloat16, True, None, False, False, False, 8e-2),
+        ("bf16_gqa_causal_default", torch.bfloat16, True, None, True, False, False, 1e-1),
+        ("bf16_bmask_default", torch.bfloat16, False, "bool", False, False, False, 8e-2),
+        ("fp32_causal_math", torch.float32, True, None, False, False, True, 1e-5),
+        ("fp16_causal_math", torch.float16, True, None, False, False, True, 2e-2),
     ]
     sdpa_results: dict[str, dict[str, float]] = {}
-    for name, dt, is_causal, mask_kind, gqa, use_math_ctx, tol in sdpa_cases:
+    for name, dt, is_causal, mask_kind, gqa, rect, use_math_ctx, tol in sdpa_cases:
         torch.manual_seed(7)
         hq, hkv = (8, 2) if gqa else (4, 4)
+        n_k = 18 if rect else 12
+        d_v = 24 if rect else 16
         qc = torch.randn(2, hq, 12, 16, dtype=dt, requires_grad=True)
-        kc = torch.randn(2, hkv, 12, 16, dtype=dt, requires_grad=True)
-        vc = torch.randn(2, hkv, 12, 16, dtype=dt, requires_grad=True)
+        kc = torch.randn(2, hkv, n_k, 16, dtype=dt, requires_grad=True)
+        vc = torch.randn(2, hkv, n_k, d_v, dtype=dt, requires_grad=True)
         mc = None
         if mask_kind == "float":
-            mc = torch.triu(torch.full((1, 1, 12, 12), -1e4, dtype=dt), diagonal=1)
+            mc = torch.triu(torch.full((1, 1, 12, n_k), -1e4, dtype=dt), diagonal=1)
         elif mask_kind == "bool":
-            mc = torch.tril(torch.ones(12, 12, dtype=torch.bool))
+            mc = torch.tril(torch.ones(12, n_k, dtype=torch.bool))
         elif mask_kind == "allmasked":
-            mc = torch.tril(torch.ones(12, 12, dtype=torch.bool))
-            mc[0, :] = False  # entire query row 0 masked -> _safe_softmax must yield 0.0, not NaN!
+            mc = torch.tril(torch.ones(12, n_k, dtype=torch.bool))
+            mc[0, :] = False  # entire query row 0 masked -> must yield 0.0, not NaN!
 
         oc = F.scaled_dot_product_attention(qc, kc, vc, attn_mask=mc, is_causal=is_causal, enable_gqa=gqa)
         oc.sum().backward()
@@ -342,9 +351,35 @@ def run_application() -> int:
         if graph_err > 5e-2:
             raise AssertionError(f"Llama3 GQA SDPA CUDAGraph BF16 err={graph_err:.3e} > 5e-2")
 
+    # 3d. torch.cuda.CUDAGraph() replay with zero-wrapper default FP16 fused FlashAttention (fmha_cutlassF_f16)
+    with torch.no_grad():
+        torch.manual_seed(101)
+        fq_c = torch.randn(2, 4, 16, 32, dtype=torch.float16)
+        fk_c = torch.randn(2, 4, 16, 32, dtype=torch.float16)
+        fv_c = torch.randn(2, 4, 16, 32, dtype=torch.float16)
+        fref = F.scaled_dot_product_attention(fq_c.float(), fk_c.float(), fv_c.float(), is_causal=True)
+        fq_g, fk_g, fv_g = fq_c.cuda(), fk_c.cuda(), fv_c.cuda()
+        _ = F.scaled_dot_product_attention(fq_g, fk_g, fv_g, is_causal=True)
+        torch.cuda.synchronize()
+        fg_graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(fg_graph):
+            fout_g = F.scaled_dot_product_attention(fq_g, fk_g, fv_g, is_causal=True)
+        torch.cuda.synchronize()
+        frss_before = rss_kib()
+        t3 = time.perf_counter()
+        for _ in range(5):
+            fg_graph.replay()
+        torch.cuda.synchronize()
+        fgraph_ms = (time.perf_counter() - t3) * 1000.0
+        frss_after = rss_kib()
+        fgraph_err = (fout_g.cpu().float() - fref).abs().max().item()
+        if fgraph_err > 2e-3:
+            raise AssertionError(f"FP16 fused FlashAttention CUDAGraph err={fgraph_err:.3e} > 2e-3")
+
     summary = {
         "fp32_strided_reduce_max_err": red_max_err,
         "sdpa_case_count": len(sdpa_results),
+        "sdpa_zero_wrapper_default_count": sum(1 for k in sdpa_results if k.endswith("_default")),
         "sdpa_fp32_max_err": max(
             max(v.values()) for k, v in sdpa_results.items() if k.startswith("fp32_")
         ),
@@ -371,6 +406,11 @@ def run_application() -> int:
             "logits_max_err": graph_err,
             "replay3_ms": round(graph_ms, 2),
             "rss_delta_kib": rss_after - rss_before,
+        },
+        "fp16_fused_fmha_cudagraph": {
+            "out_max_err": fgraph_err,
+            "replay5_ms": round(fgraph_ms, 2),
+            "rss_delta_kib": frss_after - frss_before,
         },
     }
     print(json.dumps(summary))
