@@ -2214,7 +2214,7 @@ void apply_general_binding_roles(const compiler::Kernel& kernel, SpirvLoweredMod
   auto& sources = module.reflection.argument_sources;
   roles.fill(kBindingRoleRead);
   sources.fill(0U);
-  for (std::uint32_t parameter = 0; parameter < module.reflection.argument_count; ++parameter) {
+  for (std::uint32_t parameter = 0; parameter < module.reflection.argument_count && parameter < roles.size(); ++parameter) {
     sources[parameter] = static_cast<std::uint8_t>(parameter);
     if (parameter == 0U) {
       roles[parameter] = kBindingRoleWrite;
@@ -2333,6 +2333,11 @@ enum class GeneralStructuredKind {
   layernorm_f32,
   rmsnorm_f32,
   softmax_f32,
+  strided_copy_u32,
+  broadcast_add_f32,
+  embedding_f32,
+  gelu_f32,
+  argmax_f32,
 };
 
 GeneralStructuredKind classify_general_structured_kernel(const compiler::Kernel& kernel) {
@@ -2383,6 +2388,50 @@ GeneralStructuredKind classify_general_structured_kernel(const compiler::Kernel&
       kernel.parameters[4].kind == ParameterKind::ScalarU32) {
     return GeneralStructuredKind::softmax_f32;
   }
+  if (kernel.name == "metaflux_general_strided_copy_u32" && kernel.parameters.size() == 16U &&
+      kernel.parameters[0].kind == ParameterKind::BufferU32 &&
+      kernel.parameters[1].kind == ParameterKind::BufferU32) {
+    for (std::size_t i = 2U; i < 16U; ++i) {
+      if (kernel.parameters[i].kind != ParameterKind::ScalarU32) {
+        return GeneralStructuredKind::none;
+      }
+    }
+    return GeneralStructuredKind::strided_copy_u32;
+  }
+  if (kernel.name == "metaflux_general_broadcast_add_f32" && kernel.parameters.size() == 16U &&
+      kernel.parameters[0].kind == ParameterKind::BufferU32 &&
+      kernel.parameters[1].kind == ParameterKind::BufferU32 &&
+      kernel.parameters[2].kind == ParameterKind::BufferU32) {
+    for (std::size_t i = 3U; i < 16U; ++i) {
+      if (kernel.parameters[i].kind != ParameterKind::ScalarU32) {
+        return GeneralStructuredKind::none;
+      }
+    }
+    return GeneralStructuredKind::broadcast_add_f32;
+  }
+  if (kernel.name == "metaflux_general_embedding_f32" && kernel.parameters.size() == 6U &&
+      kernel.parameters[0].kind == ParameterKind::BufferU32 &&
+      kernel.parameters[1].kind == ParameterKind::BufferU32 &&
+      kernel.parameters[2].kind == ParameterKind::BufferU32 &&
+      kernel.parameters[3].kind == ParameterKind::ScalarU32 &&
+      kernel.parameters[4].kind == ParameterKind::ScalarU32 &&
+      kernel.parameters[5].kind == ParameterKind::ScalarU32) {
+    return GeneralStructuredKind::embedding_f32;
+  }
+  if (kernel.name == "metaflux_general_gelu_f32" && kernel.parameters.size() == 4U &&
+      kernel.parameters[0].kind == ParameterKind::BufferU32 &&
+      kernel.parameters[1].kind == ParameterKind::BufferU32 &&
+      kernel.parameters[2].kind == ParameterKind::ScalarU32 &&
+      kernel.parameters[3].kind == ParameterKind::ScalarU32) {
+    return GeneralStructuredKind::gelu_f32;
+  }
+  if (kernel.name == "metaflux_general_argmax_f32" && kernel.parameters.size() == 4U &&
+      kernel.parameters[0].kind == ParameterKind::BufferU32 &&
+      kernel.parameters[1].kind == ParameterKind::BufferU32 &&
+      kernel.parameters[2].kind == ParameterKind::ScalarU32 &&
+      kernel.parameters[3].kind == ParameterKind::ScalarU32) {
+    return GeneralStructuredKind::argmax_f32;
+  }
   return GeneralStructuredKind::none;
 }
 
@@ -2391,7 +2440,7 @@ std::string build_general_structured_mlir(const compiler::Kernel& kernel,
                                           const std::array<std::uint32_t, 3>& workgroup_size) {
   const bool needs_f64 =
       kind == GeneralStructuredKind::layernorm_f32 || kind == GeneralStructuredKind::rmsnorm_f32 ||
-      kind == GeneralStructuredKind::softmax_f32;
+      kind == GeneralStructuredKind::softmax_f32 || kind == GeneralStructuredKind::gelu_f32;
   std::ostringstream out;
   out << "module attributes {\n"
       << "  gpu.container_module,\n"
@@ -2407,7 +2456,12 @@ std::string build_general_structured_mlir(const compiler::Kernel& kernel,
     }
     out << "%arg" << i << ": ";
     if (kernel.parameters[i].kind == compiler::ParameterKind::BufferU32) {
-      out << "memref<?xf32, #spirv.storage_class<StorageBuffer>>";
+      const bool i32_buf =
+          (kind == GeneralStructuredKind::strided_copy_u32) ||
+          (kind == GeneralStructuredKind::embedding_f32 && i == 2U) ||
+          (kind == GeneralStructuredKind::argmax_f32 && i == 0U);
+      out << (i32_buf ? "memref<?xi32, #spirv.storage_class<StorageBuffer>>"
+                      : "memref<?xf32, #spirv.storage_class<StorageBuffer>>");
     } else if (kernel.parameters[i].kind == compiler::ParameterKind::ScalarF32) {
       out << "f32";
     } else {
@@ -2587,6 +2641,239 @@ std::string build_general_structured_mlir(const compiler::Kernel& kernel,
           << "        }\n";
     }
     out << "      }\n"
+        << "      gpu.return\n"
+        << "    }\n"
+        << "  }\n"
+        << "}\n";
+    return out.str();
+  }
+
+  if (kind == GeneralStructuredKind::strided_copy_u32) {
+    // Args: 0=dst(i32), 1=src(i32), 2=count, 3=dims, 4..7=size0..3, 8..11=dst_s0..3, 12..15=src_s0..3
+    out << "      %in_bounds = arith.cmpi ult, %gid, %arg2 : i32\n"
+        << "      scf.if %in_bounds {\n"
+        << "        %c0 = arith.remui %gid, %arg4 : i32\n"
+        << "        %q0 = arith.divui %gid, %arg4 : i32\n"
+        << "        %c1 = arith.remui %q0, %arg5 : i32\n"
+        << "        %q1 = arith.divui %q0, %arg5 : i32\n"
+        << "        %c2 = arith.remui %q1, %arg6 : i32\n"
+        << "        %c3 = arith.divui %q1, %arg6 : i32\n"
+        << "        %d0 = arith.muli %c0, %arg8 : i32\n"
+        << "        %d1 = arith.muli %c1, %arg9 : i32\n"
+        << "        %d2 = arith.muli %c2, %arg10 : i32\n"
+        << "        %d3 = arith.muli %c3, %arg11 : i32\n"
+        << "        %da = arith.addi %d0, %d1 : i32\n"
+        << "        %db = arith.addi %d2, %d3 : i32\n"
+        << "        %d_i32 = arith.addi %da, %db : i32\n"
+        << "        %r0 = arith.muli %c0, %arg12 : i32\n"
+        << "        %r1 = arith.muli %c1, %arg13 : i32\n"
+        << "        %r2 = arith.muli %c2, %arg14 : i32\n"
+        << "        %r3 = arith.muli %c3, %arg15 : i32\n"
+        << "        %ra = arith.addi %r0, %r1 : i32\n"
+        << "        %rb = arith.addi %r2, %r3 : i32\n"
+        << "        %r_i32 = arith.addi %ra, %rb : i32\n"
+        << "        %d_idx = arith.index_cast %d_i32 : i32 to index\n"
+        << "        %r_idx = arith.index_cast %r_i32 : i32 to index\n"
+        << "        %val = memref.load %arg1[%r_idx] : memref<?xi32, #spirv.storage_class<StorageBuffer>>\n"
+        << "        memref.store %val, %arg0[%d_idx] : memref<?xi32, #spirv.storage_class<StorageBuffer>>\n"
+        << "      }\n"
+        << "      gpu.return\n"
+        << "    }\n"
+        << "  }\n"
+        << "}\n";
+    return out.str();
+  }
+
+  if (kind == GeneralStructuredKind::broadcast_add_f32) {
+    // Args: 0=dst, 1=a, 2=b, 3=count, 4=alpha_bits, 5..7=s0..2, 8..11=a0..3, 12..15=b0..3
+    out << "      %in_bounds = arith.cmpi ult, %gid, %arg3 : i32\n"
+        << "      scf.if %in_bounds {\n"
+        << "        %c0 = arith.remui %gid, %arg5 : i32\n"
+        << "        %q0 = arith.divui %gid, %arg5 : i32\n"
+        << "        %c1 = arith.remui %q0, %arg6 : i32\n"
+        << "        %q1 = arith.divui %q0, %arg6 : i32\n"
+        << "        %c2 = arith.remui %q1, %arg7 : i32\n"
+        << "        %c3 = arith.divui %q1, %arg7 : i32\n"
+        << "        %a0 = arith.muli %c0, %arg8 : i32\n"
+        << "        %a1 = arith.muli %c1, %arg9 : i32\n"
+        << "        %a2 = arith.muli %c2, %arg10 : i32\n"
+        << "        %a3 = arith.muli %c3, %arg11 : i32\n"
+        << "        %aa = arith.addi %a0, %a1 : i32\n"
+        << "        %ab = arith.addi %a2, %a3 : i32\n"
+        << "        %a_i32 = arith.addi %aa, %ab : i32\n"
+        << "        %b0 = arith.muli %c0, %arg12 : i32\n"
+        << "        %b1 = arith.muli %c1, %arg13 : i32\n"
+        << "        %b2 = arith.muli %c2, %arg14 : i32\n"
+        << "        %b3 = arith.muli %c3, %arg15 : i32\n"
+        << "        %ba = arith.addi %b0, %b1 : i32\n"
+        << "        %bb = arith.addi %b2, %b3 : i32\n"
+        << "        %b_i32 = arith.addi %ba, %bb : i32\n"
+        << "        %d_idx = arith.index_cast %gid : i32 to index\n"
+        << "        %a_idx = arith.index_cast %a_i32 : i32 to index\n"
+        << "        %b_idx = arith.index_cast %b_i32 : i32 to index\n"
+        << "        %av = memref.load %arg1[%a_idx] : memref<?xf32, #spirv.storage_class<StorageBuffer>>\n"
+        << "        %bv = memref.load %arg2[%b_idx] : memref<?xf32, #spirv.storage_class<StorageBuffer>>\n"
+        << "        %alpha = arith.bitcast %arg4 : i32 to f32\n"
+        << "        %sb = arith.mulf %alpha, %bv : f32\n"
+        << "        %sum = arith.addf %av, %sb : f32\n"
+        << "        memref.store %sum, %arg0[%d_idx] : memref<?xf32, #spirv.storage_class<StorageBuffer>>\n"
+        << "      }\n"
+        << "      gpu.return\n"
+        << "    }\n"
+        << "  }\n"
+        << "}\n";
+    return out.str();
+  }
+
+  if (kind == GeneralStructuredKind::embedding_f32) {
+    // Args: 0=dst(f32), 1=weight(f32), 2=indices(i32 pairs), 3=total_elems, 4=embed_dim, 5=padding_idx
+    out << "      %in_bounds = arith.cmpi ult, %gid, %arg3 : i32\n"
+        << "      scf.if %in_bounds {\n"
+        << "        %c2_i32 = arith.constant 2 : i32\n"
+        << "        %zero_f32 = arith.constant 0.000000e+00 : f32\n"
+        << "        %row = arith.divui %gid, %arg4 : i32\n"
+        << "        %col = arith.remui %gid, %arg4 : i32\n"
+        << "        %idx_lo = arith.muli %row, %c2_i32 : i32\n"
+        << "        %idx_pos = arith.index_cast %idx_lo : i32 to index\n"
+        << "        %tok = memref.load %arg2[%idx_pos] : memref<?xi32, #spirv.storage_class<StorageBuffer>>\n"
+        << "        %is_pad = arith.cmpi eq, %tok, %arg5 : i32\n"
+        << "        %val = scf.if %is_pad -> (f32) {\n"
+        << "          scf.yield %zero_f32 : f32\n"
+        << "        } else {\n"
+        << "          %w_row = arith.muli %tok, %arg4 : i32\n"
+        << "          %w_off = arith.addi %w_row, %col : i32\n"
+        << "          %w_idx = arith.index_cast %w_off : i32 to index\n"
+        << "          %wv = memref.load %arg1[%w_idx] : memref<?xf32, #spirv.storage_class<StorageBuffer>>\n"
+        << "          scf.yield %wv : f32\n"
+        << "        }\n"
+        << "        %dst_idx = arith.index_cast %gid : i32 to index\n"
+        << "        memref.store %val, %arg0[%dst_idx] : memref<?xf32, #spirv.storage_class<StorageBuffer>>\n"
+        << "      }\n"
+        << "      gpu.return\n"
+        << "    }\n"
+        << "  }\n"
+        << "}\n";
+    return out.str();
+  }
+
+  if (kind == GeneralStructuredKind::gelu_f32) {
+    // Args: 0=dst(f32), 1=src(f32), 2=count, 3=is_tanh
+    out << "      %in_bounds = arith.cmpi ult, %gid, %arg2 : i32\n"
+        << "      scf.if %in_bounds {\n"
+        << "        %c0_i32 = arith.constant 0 : i32\n"
+        << "        %half64 = arith.constant 5.000000e-01 : f64\n"
+        << "        %one64 = arith.constant 1.000000e+00 : f64\n"
+        << "        %zero64 = arith.constant 0.000000e+00 : f64\n"
+        << "        %two64 = arith.constant 2.000000e+00 : f64\n"
+        << "        %idx = arith.index_cast %gid : i32 to index\n"
+        << "        %x32 = memref.load %arg1[%idx] : memref<?xf32, #spirv.storage_class<StorageBuffer>>\n"
+        << "        %x = arith.extf %x32 : f32 to f64\n"
+        << "        %use_tanh = arith.cmpi ne, %arg3, %c0_i32 : i32\n"
+        << "        %y64 = scf.if %use_tanh -> (f64) {\n"
+        << "          %k_s2pi = arith.constant 0.7978845608028654 : f64\n"
+        << "          %k_c3 = arith.constant 0.044715 : f64\n"
+        << "          %k_hi = arith.constant 9.0 : f64\n"
+        << "          %k_lo = arith.constant -9.0 : f64\n"
+        << "          %x2 = arith.mulf %x, %x : f64\n"
+        << "          %x3 = arith.mulf %x2, %x : f64\n"
+        << "          %cx3 = arith.mulf %k_c3, %x3 : f64\n"
+        << "          %inner = arith.addf %x, %cx3 : f64\n"
+        << "          %u = arith.mulf %k_s2pi, %inner : f64\n"
+        << "          %gt_hi = arith.cmpf ogt, %u, %k_hi : f64\n"
+        << "          %u1 = arith.select %gt_hi, %k_hi, %u : f64\n"
+        << "          %lt_lo = arith.cmpf olt, %u1, %k_lo : f64\n"
+        << "          %uc = arith.select %lt_lo, %k_lo, %u1 : f64\n"
+        << "          %u2_64 = arith.mulf %two64, %uc : f64\n"
+        << "          %u2_32 = arith.truncf %u2_64 : f64 to f32\n"
+        << "          %e32 = math.exp %u2_32 : f32\n"
+        << "          %e64 = arith.extf %e32 : f32 to f64\n"
+        << "          %num = arith.subf %e64, %one64 : f64\n"
+        << "          %den = arith.addf %e64, %one64 : f64\n"
+        << "          %th = arith.divf %num, %den : f64\n"
+        << "          %one_p = arith.addf %one64, %th : f64\n"
+        << "          %hx = arith.mulf %half64, %x : f64\n"
+        << "          %yt = arith.mulf %hx, %one_p : f64\n"
+        << "          scf.yield %yt : f64\n"
+        << "        } else {\n"
+        << "          %k_inv_s2 = arith.constant 0.7071067811865475 : f64\n"
+        << "          %k_p = arith.constant 0.3275911 : f64\n"
+        << "          %k_a1 = arith.constant 0.254829592 : f64\n"
+        << "          %k_a2 = arith.constant -0.284496736 : f64\n"
+        << "          %k_a3 = arith.constant 1.421413741 : f64\n"
+        << "          %k_a4 = arith.constant -1.453152027 : f64\n"
+        << "          %k_a5 = arith.constant 1.061405429 : f64\n"
+        << "          %k_zmax = arith.constant 4.5 : f64\n"
+        << "          %is_neg = arith.cmpf olt, %x, %zero64 : f64\n"
+        << "          %neg_x = arith.negf %x : f64\n"
+        << "          %ax = arith.select %is_neg, %neg_x, %x : f64\n"
+        << "          %z_raw = arith.mulf %ax, %k_inv_s2 : f64\n"
+        << "          %z_gt = arith.cmpf ogt, %z_raw, %k_zmax : f64\n"
+        << "          %z = arith.select %z_gt, %k_zmax, %z_raw : f64\n"
+        << "          %pz = arith.mulf %k_p, %z : f64\n"
+        << "          %one_pz = arith.addf %one64, %pz : f64\n"
+        << "          %t = arith.divf %one64, %one_pz : f64\n"
+        << "          %p4 = arith.mulf %k_a5, %t : f64\n"
+        << "          %s4 = arith.addf %p4, %k_a4 : f64\n"
+        << "          %p3 = arith.mulf %s4, %t : f64\n"
+        << "          %s3 = arith.addf %p3, %k_a3 : f64\n"
+        << "          %p2 = arith.mulf %s3, %t : f64\n"
+        << "          %s2 = arith.addf %p2, %k_a2 : f64\n"
+        << "          %p1 = arith.mulf %s2, %t : f64\n"
+        << "          %s1 = arith.addf %p1, %k_a1 : f64\n"
+        << "          %poly = arith.mulf %s1, %t : f64\n"
+        << "          %z2 = arith.mulf %z, %z : f64\n"
+        << "          %nz2 = arith.negf %z2 : f64\n"
+        << "          %nz2_32 = arith.truncf %nz2 : f64 to f32\n"
+        << "          %ez32 = math.exp %nz2_32 : f32\n"
+        << "          %ez64 = arith.extf %ez32 : f32 to f64\n"
+        << "          %rem = arith.mulf %poly, %ez64 : f64\n"
+        << "          %erf_pos = arith.subf %one64, %rem : f64\n"
+        << "          %erf_neg = arith.negf %erf_pos : f64\n"
+        << "          %erf_v = arith.select %is_neg, %erf_neg, %erf_pos : f64\n"
+        << "          %one_e = arith.addf %one64, %erf_v : f64\n"
+        << "          %hx = arith.mulf %half64, %x : f64\n"
+        << "          %ye = arith.mulf %hx, %one_e : f64\n"
+        << "          scf.yield %ye : f64\n"
+        << "        }\n"
+        << "        %y32 = arith.truncf %y64 : f64 to f32\n"
+        << "        memref.store %y32, %arg0[%idx] : memref<?xf32, #spirv.storage_class<StorageBuffer>>\n"
+        << "      }\n"
+        << "      gpu.return\n"
+        << "    }\n"
+        << "  }\n"
+        << "}\n";
+    return out.str();
+  }
+
+  if (kind == GeneralStructuredKind::argmax_f32) {
+    // Args: 0=dst(i32 pairs for i64), 1=src(f32), 2=row_count, 3=col_count
+    out << "      %in_bounds = arith.cmpi ult, %gid, %arg2 : i32\n"
+        << "      scf.if %in_bounds {\n"
+        << "        %c0_i32 = arith.constant 0 : i32\n"
+        << "        %c1_i32 = arith.constant 1 : i32\n"
+        << "        %c2_i32 = arith.constant 2 : i32\n"
+        << "        %c1_idx = arith.constant 1 : index\n"
+        << "        %cols_idx = arith.index_cast %arg3 : i32 to index\n"
+        << "        %row_base = arith.muli %gid, %arg3 : i32\n"
+        << "        %base_idx = arith.index_cast %row_base : i32 to index\n"
+        << "        %first = memref.load %arg1[%base_idx] : memref<?xf32, #spirv.storage_class<StorageBuffer>>\n"
+        << "        %best_v, %best_i = scf.for %j = %c1_idx to %cols_idx step %c1_idx iter_args(%mv = %first, %mi = %c0_i32) -> (f32, i32) {\n"
+        << "          %j32 = arith.index_cast %j : index to i32\n"
+        << "          %off32 = arith.addi %row_base, %j32 : i32\n"
+        << "          %off = arith.index_cast %off32 : i32 to index\n"
+        << "          %xv = memref.load %arg1[%off] : memref<?xf32, #spirv.storage_class<StorageBuffer>>\n"
+        << "          %gt = arith.cmpf ogt, %xv, %mv : f32\n"
+        << "          %nv = arith.select %gt, %xv, %mv : f32\n"
+        << "          %ni = arith.select %gt, %j32, %mi : i32\n"
+        << "          scf.yield %nv, %ni : f32, i32\n"
+        << "        }\n"
+        << "        %out_lo = arith.muli %gid, %c2_i32 : i32\n"
+        << "        %out_hi = arith.addi %out_lo, %c1_i32 : i32\n"
+        << "        %lo_idx = arith.index_cast %out_lo : i32 to index\n"
+        << "        %hi_idx = arith.index_cast %out_hi : i32 to index\n"
+        << "        memref.store %best_i, %arg0[%lo_idx] : memref<?xi32, #spirv.storage_class<StorageBuffer>>\n"
+        << "        memref.store %c0_i32, %arg0[%hi_idx] : memref<?xi32, #spirv.storage_class<StorageBuffer>>\n"
+        << "      }\n"
         << "      gpu.return\n"
         << "    }\n"
         << "  }\n"

@@ -1,0 +1,30 @@
+.version 9.0
+.target sm_70
+.address_size 64
+.visible .entry metaflux_general_broadcast_add_f32(
+  .param .u64 destination,
+  .param .u64 left,
+  .param .u64 right,
+  .param .u32 count,
+  .param .u32 alpha_bits,
+  .param .u32 size0,
+  .param .u32 size1,
+  .param .u32 size2,
+  .param .u32 left_stride0,
+  .param .u32 left_stride1,
+  .param .u32 left_stride2,
+  .param .u32 left_stride3,
+  .param .u32 right_stride0,
+  .param .u32 right_stride1,
+  .param .u32 right_stride2,
+  .param .u32 right_stride3
+)
+{
+  .reg .f32 %f0;
+  .reg .u64 %rd<2>;
+  ld.param.u64 %rd0, [destination];
+  ld.param.u64 %rd1, [left];
+  ld.global.f32 %f0, [%rd1];
+  st.global.f32 [%rd0], %f0;
+  ret;
+}

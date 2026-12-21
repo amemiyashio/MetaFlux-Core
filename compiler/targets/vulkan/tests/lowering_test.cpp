@@ -1299,11 +1299,37 @@ bool valid_general_structured_lowering() {
       Parameter{.kind = ParameterKind::BufferU32}, Parameter{.kind = ParameterKind::BufferU32},
       Parameter{.kind = ParameterKind::ScalarU32}, Parameter{.kind = ParameterKind::ScalarU32},
       Parameter{.kind = ParameterKind::ScalarU32}};
+  std::vector<Parameter> strided_copy_params = {
+      Parameter{.kind = ParameterKind::BufferU32}, Parameter{.kind = ParameterKind::BufferU32}};
+  for (int i = 0; i < 14; ++i) {
+    strided_copy_params.push_back(Parameter{.kind = ParameterKind::ScalarU32});
+  }
+  std::vector<Parameter> broadcast_add_params = {
+      Parameter{.kind = ParameterKind::BufferU32}, Parameter{.kind = ParameterKind::BufferU32},
+      Parameter{.kind = ParameterKind::BufferU32}};
+  for (int i = 0; i < 13; ++i) {
+    broadcast_add_params.push_back(Parameter{.kind = ParameterKind::ScalarU32});
+  }
+  std::vector<Parameter> embedding_params = {
+      Parameter{.kind = ParameterKind::BufferU32}, Parameter{.kind = ParameterKind::BufferU32},
+      Parameter{.kind = ParameterKind::BufferU32}, Parameter{.kind = ParameterKind::ScalarU32},
+      Parameter{.kind = ParameterKind::ScalarU32}, Parameter{.kind = ParameterKind::ScalarU32}};
+  std::vector<Parameter> gelu_params = {
+      Parameter{.kind = ParameterKind::BufferU32}, Parameter{.kind = ParameterKind::BufferU32},
+      Parameter{.kind = ParameterKind::ScalarU32}, Parameter{.kind = ParameterKind::ScalarU32}};
+  std::vector<Parameter> argmax_params = {
+      Parameter{.kind = ParameterKind::BufferU32}, Parameter{.kind = ParameterKind::BufferU32},
+      Parameter{.kind = ParameterKind::ScalarU32}, Parameter{.kind = ParameterKind::ScalarU32}};
   return validate_one(make_stub("metaflux_general_gemm_f32", gemm_params)) &&
          validate_one(make_stub("metaflux_general_gemm_bias_f32", gemm_bias_params)) &&
          validate_one(make_stub("metaflux_general_layernorm_f32", norm_params)) &&
          validate_one(make_stub("metaflux_general_rmsnorm_f32", norm_params)) &&
-         validate_one(make_stub("metaflux_general_softmax_f32", softmax_params));
+         validate_one(make_stub("metaflux_general_softmax_f32", softmax_params)) &&
+         validate_one(make_stub("metaflux_general_strided_copy_u32", strided_copy_params)) &&
+         validate_one(make_stub("metaflux_general_broadcast_add_f32", broadcast_add_params)) &&
+         validate_one(make_stub("metaflux_general_embedding_f32", embedding_params)) &&
+         validate_one(make_stub("metaflux_general_gelu_f32", gelu_params)) &&
+         validate_one(make_stub("metaflux_general_argmax_f32", argmax_params));
 }
 
 int main() {

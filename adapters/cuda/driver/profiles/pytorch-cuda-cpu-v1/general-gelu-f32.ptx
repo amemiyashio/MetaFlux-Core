@@ -1,0 +1,18 @@
+.version 9.0
+.target sm_70
+.address_size 64
+.visible .entry metaflux_general_gelu_f32(
+  .param .u64 destination,
+  .param .u64 source,
+  .param .u32 count,
+  .param .u32 is_tanh
+)
+{
+  .reg .f32 %f0;
+  .reg .u64 %rd<2>;
+  ld.param.u64 %rd0, [destination];
+  ld.param.u64 %rd1, [source];
+  ld.global.f32 %f0, [%rd1];
+  st.global.f32 [%rd0], %f0;
+  ret;
+}

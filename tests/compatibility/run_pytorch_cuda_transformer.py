@@ -30,27 +30,29 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def wait_for_socket(daemon: subprocess.Popen[str], socket_path: Path, timeout_s: float = 15.0) -> None:
+def wait_for_socket(
+    daemon: subprocess.Popen[str], socket_path: Path, log_path: Path, timeout_s: float = 15.0
+) -> None:
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         if socket_path.exists():
             return
         if daemon.poll() is not None:
-            output = daemon.stdout.read() if daemon.stdout is not None else ""
+            output = log_path.read_text(encoding="utf-8", errors="replace") if log_path.exists() else ""
             raise RuntimeError(f"metafluxd exited early ({daemon.returncode}):\n{output}")
         time.sleep(0.02)
     raise RuntimeError(f"timed out waiting for metafluxd socket {socket_path}")
 
 
-def stop_daemon(daemon: subprocess.Popen[str]) -> str:
+def stop_daemon(daemon: subprocess.Popen[str], log_path: Path) -> str:
     if daemon.poll() is None:
         daemon.send_signal(signal.SIGTERM)
     try:
-        stdout, _ = daemon.communicate(timeout=15)
+        daemon.wait(timeout=15)
     except subprocess.TimeoutExpired:
         daemon.kill()
-        stdout, _ = daemon.communicate(timeout=5)
-    return stdout
+        daemon.wait(timeout=5)
+    return log_path.read_text(encoding="utf-8", errors="replace") if log_path.exists() else ""
 
 
 def run_application() -> int:
@@ -217,42 +219,44 @@ def run_harness(args: argparse.Namespace) -> int:
     with tempfile.TemporaryDirectory(prefix="metaflux-pytorch-tf-", dir="/tmp") as temporary:
         root = Path(temporary)
         socket_path = root / "metafluxd.sock"
+        log_path = root / "metafluxd.log"
 
         daemon_env = os.environ.copy()
         daemon_env["METAFLUX_VULKAN_EXECUTION"] = "1"
         daemon_env["METAFLUX_AMDGPU_NATIVE_EXECUTION"] = "0"
         daemon_env["METAFLUX_TRACE_EXECUTION"] = "1"
 
-        daemon = subprocess.Popen(
-            [str(args.daemon), "--socket", str(socket_path)],
-            env=daemon_env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-        )
-        daemon_output = ""
-        try:
-            wait_for_socket(daemon, socket_path)
-            app_env = daemon_env.copy()
-            app_env["METAFLUX_MODE"] = "managed"
-            app_env["METAFLUX_SOCKET"] = str(socket_path)
-            existing_ld = app_env.get("LD_LIBRARY_PATH", "")
-            lib_dirs = [str(args.provider_dir), str(args.cublas_provider.parent)]
-            if existing_ld:
-                lib_dirs.append(existing_ld)
-            app_env["LD_LIBRARY_PATH"] = os.pathsep.join(lib_dirs)
-            app_env["LD_PRELOAD"] = str(args.cublas_provider)
-
-            result = subprocess.run(
-                [sys.executable, "-B", str(Path(__file__).resolve()), "--application"],
-                env=app_env,
-                capture_output=True,
+        with log_path.open("w", encoding="utf-8") as log_file:
+            daemon = subprocess.Popen(
+                [str(args.daemon), "--socket", str(socket_path)],
+                env=daemon_env,
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
                 text=True,
-                timeout=180,
-                check=False,
             )
-        finally:
-            daemon_output = stop_daemon(daemon)
+            daemon_output = ""
+            try:
+                wait_for_socket(daemon, socket_path, log_path)
+                app_env = daemon_env.copy()
+                app_env["METAFLUX_MODE"] = "managed"
+                app_env["METAFLUX_SOCKET"] = str(socket_path)
+                existing_ld = app_env.get("LD_LIBRARY_PATH", "")
+                lib_dirs = [str(args.provider_dir), str(args.cublas_provider.parent)]
+                if existing_ld:
+                    lib_dirs.append(existing_ld)
+                app_env["LD_LIBRARY_PATH"] = os.pathsep.join(lib_dirs)
+                app_env["LD_PRELOAD"] = str(args.cublas_provider)
+
+                result = subprocess.run(
+                    [sys.executable, "-B", str(Path(__file__).resolve()), "--application"],
+                    env=app_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=180,
+                    check=False,
+                )
+            finally:
+                daemon_output = stop_daemon(daemon, log_path)
 
         if daemon.returncode != 0:
             raise RuntimeError(f"metafluxd exited with {daemon.returncode}:\n{daemon_output}")

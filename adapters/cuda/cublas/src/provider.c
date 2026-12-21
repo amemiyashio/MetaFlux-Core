@@ -1167,6 +1167,11 @@ static int mf_cublas_lt_configuration_locked(
       output_columns > UINT32_MAX || left_inner > UINT32_MAX) {
     return 0;
   }
+  if ((a->type == CUDA_R_16F || b->type == CUDA_R_16F ||
+       c->type == CUDA_R_16F || d->type == CUDA_R_16F) &&
+      (output_rows > UINT64_C(3) || output_columns > UINT64_C(3) || left_inner > UINT64_C(3))) {
+    return 0;
+  }
   *rows = (uint32_t)output_rows;
   *columns = (uint32_t)output_columns;
   *inner = (uint32_t)left_inner;
@@ -1494,7 +1499,9 @@ cublasStatus_t cublasHgemm_v2(cublasHandle_t handle, cublasOperation_t transa,
   result = current->driver.launch_kernel(current->hgemm_function, grid_x, grid_y, 1U, block_x, block_y,
                                          1U, 0U, current->stream, parameters, NULL);
   status = mf_cublas_map_driver_status(result);
-  fprintf(stderr, "cublasHgemm_v2: launch result=%d status=%d\n", (int)result, (int)status);
+  if (mf_cublas_trace_enabled() != 0) {
+    fprintf(stderr, "cublasHgemm_v2: launch result=%d status=%d\n", (int)result, (int)status);
+  }
 
 done:
   (void)pthread_mutex_unlock(&mf_cublas_mutex);
@@ -1528,8 +1535,10 @@ cublasStatus_t cublasGemmEx(
   (void)algo;
   (void)b_type;
   (void)c_type;
-  fprintf(stderr, "MF_GEMMEX transa=%d transb=%d m=%d n=%d k=%d a_type=%d c_type=%d lda=%d ldb=%d ldc=%d\n",
-          (int)transa, (int)transb, m, n, k, (int)a_type, (int)c_type, lda, ldb, ldc);
+  if (mf_cublas_trace_enabled() != 0) {
+    fprintf(stderr, "MF_GEMMEX transa=%d transb=%d m=%d n=%d k=%d a_type=%d c_type=%d lda=%d ldb=%d ldc=%d\n",
+            (int)transa, (int)transb, m, n, k, (int)a_type, (int)c_type, lda, ldb, ldc);
+  }
   if (a_type == CUDA_R_16F) {
     return cublasHgemm_v2(handle, transa, transb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc);
   }
