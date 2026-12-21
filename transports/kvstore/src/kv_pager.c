@@ -197,6 +197,8 @@ struct mf_kv_pager {
   uint64_t l2_gpu_va;
   uint64_t l2_zero_copy_hits;
   uint8_t l2_gpu_va_registered;
+  mf_kv_gpu_unregister_fn gpu_unregister;
+  void* gpu_register_ctx;
 };
 
 static uint64_t align_up_u64(uint64_t v, uint64_t a) {
@@ -652,6 +654,8 @@ int mf_kv_pager_open(const mf_kv_pager_opts_t* opts,
 #endif
   memset(slab, 0, p->slab_bytes);
   p->slab_base = (uint8_t*)slab;
+  p->gpu_unregister = opts->gpu_unregister;
+  p->gpu_register_ctx = opts->gpu_register_ctx;
 
   if (opts->gpu_register != NULL) {
     uint64_t gpu_va = 0ULL;
@@ -780,6 +784,16 @@ void mf_kv_pager_close(mf_kv_pager_t* pager) {
   if (pager->cold_io != NULL) {
     mf_blockio_close(pager->cold_io);
     pager->cold_io = NULL;
+  }
+  if (pager->gpu_unregister != NULL) {
+    if (pager->l2_gpu_va_registered && pager->l2_base != NULL && pager->l2_bytes > 0U) {
+      pager->gpu_unregister(pager->gpu_register_ctx, pager->l2_base, pager->l2_bytes);
+      pager->l2_gpu_va_registered = 0U;
+    }
+    if (pager->gpu_va_registered && pager->slab_base != NULL && pager->slab_bytes > 0U) {
+      pager->gpu_unregister(pager->gpu_register_ctx, pager->slab_base, pager->slab_bytes);
+      pager->gpu_va_registered = 0U;
+    }
   }
   free(pager->pages);
   free(pager->cold_slot_used);

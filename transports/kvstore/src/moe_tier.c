@@ -81,6 +81,8 @@ struct mf_moe_tier {
   uint64_t l2_hits;
   uint64_t l2_zero_copy_hits;
   uint8_t l2_gpu_va_registered;
+  mf_kv_gpu_unregister_fn gpu_unregister;
+  void* gpu_register_ctx;
 
   uint32_t resident_experts;
   uint32_t pinned_experts;
@@ -414,6 +416,8 @@ int mf_moe_tier_open(const mf_moe_tier_opts_t* opts, mf_moe_tier_t** out_tier) {
 #endif
   memset(slab, 0, t->slab_bytes);
   t->slab_base = (uint8_t*)slab;
+  t->gpu_unregister = opts->gpu_unregister;
+  t->gpu_register_ctx = opts->gpu_register_ctx;
 
   if (opts->gpu_register != NULL) {
     uint64_t va = 0ULL;
@@ -543,6 +547,16 @@ void mf_moe_tier_close(mf_moe_tier_t* tier) {
   if (tier->cold_io != NULL) {
     mf_blockio_close(tier->cold_io);
     tier->cold_io = NULL;
+  }
+  if (tier->gpu_unregister != NULL) {
+    if (tier->l2_gpu_va_registered && tier->l2_base != NULL && tier->l2_bytes > 0U) {
+      tier->gpu_unregister(tier->gpu_register_ctx, tier->l2_base, tier->l2_bytes);
+      tier->l2_gpu_va_registered = 0U;
+    }
+    if (tier->gpu_va_registered && tier->slab_base != NULL && tier->slab_bytes > 0U) {
+      tier->gpu_unregister(tier->gpu_register_ctx, tier->slab_base, tier->slab_bytes);
+      tier->gpu_va_registered = 0U;
+    }
   }
   free(tier->l2_pin);
   free(tier->l2_ref);

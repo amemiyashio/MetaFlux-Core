@@ -44,6 +44,7 @@ typedef struct mf_moe_tier_opts_s {
   uint8_t skip_calibration;
   uint8_t l2_gpu_direct;            /* 1 => register l2_base via gpu_register for 0B L2 hits */
   uint64_t l2_cache_bytes;          /* 0 => disabled; >0 => 2MiB-THP Host-DRAM L2 cache */
+  mf_kv_gpu_unregister_fn gpu_unregister;
 } mf_moe_tier_opts_t;
 
 typedef struct mf_moe_expert_view_s {

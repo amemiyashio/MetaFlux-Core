@@ -41,6 +41,7 @@ int mf_vk_direct_alloc_device(size_t bytes, void **out_host, uint64_t *out_va);
 int mf_vk_direct_alloc_host_cached(size_t bytes, void **out_host, uint64_t *out_va);
 int mf_vk_direct_free(void *host, size_t bytes);
 int mf_vk_direct_register_host_range(const void *ptr, size_t bytes, uint64_t *out_va);
+int mf_vk_direct_unregister_host_range(const void *ptr, size_t bytes);
 int mf_vk_direct_resolve_host(uint64_t generation, uint64_t va, size_t bytes, void **out_host);
 bool mf_vk_direct_is_host_cached(const void *ptr);
 bool mf_vk_direct_copy_d2h(void *dst_host, const void *src_mapped, size_t bytes);

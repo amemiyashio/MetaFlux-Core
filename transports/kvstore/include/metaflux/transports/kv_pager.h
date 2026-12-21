@@ -37,6 +37,10 @@ typedef struct mf_kv_pager mf_kv_pager_t;
  * Returns 0 on success with *out_base_gpu_va set. */
 typedef int (*mf_kv_gpu_register_fn)(void* user_ctx, const void* host_ptr,
                                      size_t bytes, uint64_t* out_base_gpu_va);
+/* Optional GPU unregistration hook called before freeing registered slabs
+ * (prevents dangling VK_EXT_external_memory_host / HMM userptr BOs on close). */
+typedef void (*mf_kv_gpu_unregister_fn)(void* user_ctx, const void* host_ptr,
+                                        size_t bytes);
 
 typedef struct mf_vkv_page_id_s {
   uint64_t seq_id;
@@ -74,6 +78,7 @@ typedef struct mf_kv_pager_opts_s {
    * GPU BDA space (l2_gpu_va) so L2 hits and cold NVMe->L2 DMAs execute with
    * zero L2<->L1 CPU memcpy and zero L1 hot-slab evictions. */
   uint8_t l2_gpu_direct;
+  mf_kv_gpu_unregister_fn gpu_unregister;
 } mf_kv_pager_opts_t;
 
 typedef struct mf_kv_pager_stats_s {

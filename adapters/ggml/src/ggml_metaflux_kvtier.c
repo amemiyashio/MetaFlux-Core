@@ -561,6 +561,18 @@ static int kvtier_gpu_register_host(void * ctx, const void * host_ptr,
     return mf_kfd_bridge_register_host_range((void *) (uintptr_t) host_ptr, bytes, out_va);
 }
 
+static void kvtier_gpu_unregister_host(void * ctx, const void * host_ptr, size_t bytes) {
+    (void) ctx;
+#ifdef METAFLUX_GGML_BACKEND_VULKAN
+    if (host_ptr != NULL && bytes > 0U && metaflux_bridge_up()) {
+        (void) mf_vk_direct_unregister_host_range(host_ptr, bytes);
+    }
+#else
+    (void) host_ptr;
+    (void) bytes;
+#endif
+}
+
 static const char * kvtier_resolve_dir(void) {
     const char * dir = getenv("METAFLUX_NVME_DIR");
     return (dir != NULL && dir[0] != '\0') ? dir : ".";
@@ -730,6 +742,7 @@ mf_moe_tier_t * metaflux_ggml_moe_tier(uint32_t num_layers,
                                   num_layers, num_experts, expert_bytes);
     mopts.explicit_config = cfg;
     mopts.gpu_register = kvtier_gpu_register_host;
+    mopts.gpu_unregister = kvtier_gpu_unregister_host;
     mopts.hot_expert_slots = hot_slots;
     {
         unsigned long moe_l2_mb = 128UL;
@@ -1588,6 +1601,7 @@ static bool kvtier_ensure_paged_engine(uint32_t n_head_kv, enum ggml_type k_type
     mf_kv_pager_opts_init_default(&popts, kvtier_resolve_dir());
     popts.explicit_config = cfg;
     popts.gpu_register = kvtier_gpu_register_host;
+    popts.gpu_unregister = kvtier_gpu_unregister_host;
     popts.override_page_bytes = page_bytes;
     popts.override_hot_pool_bytes = (uint64_t)hot_slots * (uint64_t)page_bytes;
     uint64_t cold_cap_bytes = 8ULL * 1024ULL * 1024ULL * 1024ULL;

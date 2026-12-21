@@ -7400,6 +7400,37 @@ int mf_vk_direct_register_host_range(const void* ptr, size_t bytes, uint64_t* ou
   return 0;
 }
 
+int mf_vk_direct_unregister_host_range(const void* ptr, size_t bytes) {
+  if (ptr == nullptr || bytes == 0U || !ensure_initialized()) {
+    return -1;
+  }
+  (void)mf_vk_queue_flush();
+  auto& s = state();
+  const auto addr = reinterpret_cast<std::uintptr_t>(ptr);
+  const std::uintptr_t aligned_begin = addr & ~static_cast<std::uintptr_t>(kHostImportAlign - 1U);
+  const std::uintptr_t aligned_end =
+      ((addr + bytes) + static_cast<std::uintptr_t>(kHostImportAlign - 1U)) &
+      ~static_cast<std::uintptr_t>(kHostImportAlign - 1U);
+
+  mf_backend_memory_v1 mem = 0U;
+  {
+    std::unique_lock lock(s.alloc_mu);
+    for (auto it = s.imported.begin(); it != s.imported.end(); ++it) {
+      if (it->host_begin == aligned_begin && it->host_end == aligned_end) {
+        mem = it->mem;
+        s.imported.erase(it);
+        s.map_epoch.fetch_add(1U, std::memory_order_acq_rel);
+        break;
+      }
+    }
+  }
+  if (mem == 0U) {
+    return -1;
+  }
+  s.api->free_memory(s.instance, mem);
+  return 0;
+}
+
 int mf_vk_direct_resolve_host(uint64_t generation, uint64_t va, size_t bytes, void** out_host) {
   if (!generation || generation != mf_vk_direct_generation() || !va || !bytes || !out_host) {
     return -1;
