@@ -121,6 +121,8 @@ static CUresult mf_cuda_materialize_pytorch_baseline_locked(mf_cuda_object* modu
     materialized_variant = UINT32_C(17);
   } else if (strcmp(operation_name, "general-reduce-strided") == 0) {
     materialized_variant = UINT32_C(18);
+  } else if (strcmp(operation_name, "general-fmha-fwd") == 0) {
+    materialized_variant = UINT32_C(19);
   }
   if (module_record->remote_id != UINT64_C(0) && module_record->remote_generation != UINT64_C(0) &&
       mf_module_materialized_operation[module_index] == operation &&
@@ -4706,6 +4708,178 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
           mf_pytorch_baseline_general_mixed_bcast_bin_ptx,
           sizeof(mf_pytorch_baseline_general_mixed_bcast_bin_ptx) - 1U,
           "general-mixed-bcast-bin");
+      if (result != CUDA_SUCCESS) {
+        mf_cuda_queue_unlock();
+        return result;
+      }
+      kernel_parameters = normalized_parameters;
+      goto daemon_launch;
+    }
+
+    if (kernel_name[0] != '\0' && strstr(kernel_name, "fmha_cutlassF_") != (char*)0 &&
+        kernel_parameters[0] != (void*)0) {
+      /* Single-dispatch fused FlashAttention forward (PyTorchMemEffAttention::AttentionKernel::Params)
+         -> general-fmha-fwd (FP32 / FP16 / BF16, BHSD / BSHD, causal & broadcast attn_bias + LSE). */
+      typedef struct mf_fmha_fwd_params {
+        uint64_t query_ptr;
+        uint64_t key_ptr;
+        uint64_t value_ptr;
+        uint64_t attn_bias_ptr;
+        uint64_t seqstart_q_ptr;
+        uint64_t seqstart_k_ptr;
+        uint64_t seqlen_k_ptr;
+        uint32_t causal_diagonal_offset;
+        uint32_t _pad0;
+        uint64_t output_ptr;
+        uint64_t output_accum_ptr;
+        uint64_t logsumexp_ptr;
+        int32_t window_size;
+        float scale;
+        int32_t head_dim;
+        int32_t head_dim_value;
+        int32_t num_queries;
+        int32_t num_keys;
+        int32_t num_keys_absolute;
+        uint8_t custom_mask_type;
+        uint8_t _pad1[3];
+        int32_t q_strideM;
+        int32_t k_strideM;
+        int32_t v_strideM;
+        int32_t bias_strideM;
+        int32_t o_strideM;
+        int32_t q_strideH;
+        int32_t k_strideH;
+        int32_t v_strideH;
+        int64_t bias_strideH;
+        int64_t q_strideB;
+        int64_t k_strideB;
+        int64_t v_strideB;
+        int64_t bias_strideB;
+        int32_t num_batches;
+        int32_t num_heads;
+        uint8_t use_dropout;
+      } mf_fmha_fwd_params;
+      mf_fmha_fwd_params fp;
+      (void)memcpy(&fp, kernel_parameters[0], sizeof(fp));
+      const int is_bf16_fmha = (strstr(kernel_name, "fmha_cutlassF_bf16") != (char*)0 ||
+                                strstr(kernel_name, "bfloat16_t") != (char*)0);
+      const int is_f16_fmha = (!is_bf16_fmha && (strstr(kernel_name, "fmha_cutlassF_f16") != (char*)0 ||
+                                                 strstr(kernel_name, "half_t") != (char*)0));
+      const uint32_t fmha_dt = is_bf16_fmha ? UINT32_C(1) : (is_f16_fmha ? UINT32_C(2) : UINT32_C(0));
+      const uint32_t words_per_el = (fmha_dt == UINT32_C(0)) ? UINT32_C(2) : UINT32_C(1);
+      if (fp.query_ptr == 0 || fp.key_ptr == 0 || fp.value_ptr == 0 || fp.output_ptr == 0 ||
+          fp.seqstart_q_ptr != 0 || fp.seqstart_k_ptr != 0 || fp.seqlen_k_ptr != 0 ||
+          fp.window_size != 0 || fp.use_dropout != 0 ||
+          fp.num_batches <= 0 || fp.num_heads <= 0 || fp.num_queries <= 0 || fp.num_keys <= 0 ||
+          fp.head_dim <= 0 || fp.head_dim_value <= 0 || fp.o_strideM <= 0 ||
+          fp.custom_mask_type > UINT8_C(2)) {
+        mf_cuda_queue_unlock();
+        return CUDA_ERROR_NOT_SUPPORTED;
+      }
+      const uint32_t B = (uint32_t)fp.num_batches;
+      const uint32_t H = (uint32_t)fp.num_heads;
+      const uint32_t M = (uint32_t)fp.num_queries;
+      const uint32_t N = (uint32_t)fp.num_keys;
+      const uint32_t K = (uint32_t)fp.head_dim;
+      const uint32_t Kv = (uint32_t)fp.head_dim_value;
+      const uint32_t q_bshd = (H > 1U && fp.q_strideH == (int32_t)K &&
+                               (M == 1U || fp.q_strideM == (int32_t)(H * K))) ? 1U : 0U;
+      const uint32_t k_bshd = (H > 1U && fp.k_strideH == (int32_t)K &&
+                               (N == 1U || fp.k_strideM == (int32_t)(H * K))) ? 1U : 0U;
+      const uint32_t v_bshd = (H > 1U && fp.v_strideH == (int32_t)Kv &&
+                               (N == 1U || fp.v_strideM == (int32_t)(H * Kv))) ? 1U : 0U;
+      if ((M > 1U && fp.q_strideM != (int32_t)(q_bshd != 0U ? H * K : K)) ||
+          (H > 1U && fp.q_strideH != (int32_t)(q_bshd != 0U ? K : M * K)) ||
+          (N > 1U && fp.k_strideM != (int32_t)(k_bshd != 0U ? H * K : K)) ||
+          (H > 1U && fp.k_strideH != (int32_t)(k_bshd != 0U ? K : N * K)) ||
+          (N > 1U && fp.v_strideM != (int32_t)(v_bshd != 0U ? H * Kv : Kv)) ||
+          (H > 1U && fp.v_strideH != (int32_t)(v_bshd != 0U ? Kv : N * Kv))) {
+        mf_cuda_queue_unlock();
+        return CUDA_ERROR_NOT_SUPPORTED;
+      }
+      const uint32_t has_bias = (fp.attn_bias_ptr != 0) ? 1U : 0U;
+      const uint32_t write_lse = (fp.logsumexp_ptr != 0) ? 1U : 0U;
+      const uint32_t bias_has_m = (has_bias != 0U && fp.bias_strideM > 0) ? 1U : 0U;
+      const uint32_t bias_has_h = (has_bias != 0U && fp.bias_strideH > 0) ? 1U : 0U;
+      const uint32_t bias_has_b = (has_bias != 0U && fp.bias_strideB > 0) ? 1U : 0U;
+      const uint32_t bias_sm =
+          (has_bias != 0U && fp.bias_strideM > 0) ? (uint32_t)fp.bias_strideM : N;
+      if (has_bias != 0U) {
+        if (fp.bias_strideM < 0 || fp.bias_strideH < 0 || fp.bias_strideB < 0 ||
+            (bias_has_h != 0U && fp.bias_strideH != (int64_t)M * (int64_t)bias_sm) ||
+            (bias_has_b != 0U &&
+             fp.bias_strideB !=
+                 (int64_t)(bias_has_h != 0U ? H : 1U) * (int64_t)M * (int64_t)bias_sm)) {
+          mf_cuda_queue_unlock();
+          return CUDA_ERROR_NOT_SUPPORTED;
+        }
+      }
+      const uint32_t total_rows = B * H * M;
+      const uint32_t lse_dim = ((M + UINT32_C(31)) / UINT32_C(32)) * UINT32_C(32);
+      const uint64_t o_elems =
+          (uint64_t)(B - 1U) * (uint64_t)M * (uint64_t)fp.o_strideM +
+          (uint64_t)(M - 1U) * (uint64_t)fp.o_strideM +
+          (uint64_t)(H - 1U) * (uint64_t)Kv + (uint64_t)Kv;
+      const uint64_t q_elems = (uint64_t)B * (uint64_t)H * (uint64_t)M * (uint64_t)K;
+      const uint64_t k_elems = (uint64_t)B * (uint64_t)H * (uint64_t)N * (uint64_t)K;
+      const uint64_t v_elems = (uint64_t)B * (uint64_t)H * (uint64_t)N * (uint64_t)Kv;
+      uint64_t b_elems = q_elems;
+      if (has_bias != 0U) {
+        b_elems = (uint64_t)(B - 1U) * (uint64_t)fp.bias_strideB +
+                  (uint64_t)(H - 1U) * (uint64_t)fp.bias_strideH +
+                  (uint64_t)(M - 1U) * (uint64_t)fp.bias_strideM + (uint64_t)N;
+      }
+      normalized_pointers[0] = (CUdeviceptr)fp.output_ptr;
+      normalized_pointers[1] =
+          write_lse != 0U ? (CUdeviceptr)fp.logsumexp_ptr : (CUdeviceptr)fp.output_ptr;
+      normalized_pointers[2] = (CUdeviceptr)fp.query_ptr;
+      normalized_pointers[3] = (CUdeviceptr)fp.key_ptr;
+      normalized_pointers[4] = (CUdeviceptr)fp.value_ptr;
+      normalized_pointers[5] =
+          has_bias != 0U ? (CUdeviceptr)fp.attn_bias_ptr : (CUdeviceptr)fp.query_ptr;
+      for (uint32_t bi = UINT32_C(0); bi < UINT32_C(6); ++bi) {
+        normalized_parameters[bi] = &normalized_pointers[bi];
+      }
+      normalized_buffer_count = UINT32_C(6);
+      normalized_write_mask = UINT32_C(3);
+      normalized_output_element_size = UINT32_C(2);
+      normalized_input_element_size = UINT32_C(2);
+      normalized_buffer_element_counts[0] = (uint32_t)o_elems * words_per_el;
+      normalized_buffer_element_counts[1] =
+          write_lse != 0U ? (B * H * lse_dim * UINT32_C(2))
+                          : normalized_buffer_element_counts[0];
+      normalized_buffer_element_counts[2] = (uint32_t)q_elems * words_per_el;
+      normalized_buffer_element_counts[3] = (uint32_t)k_elems * words_per_el;
+      normalized_buffer_element_counts[4] = (uint32_t)v_elems * words_per_el;
+      normalized_buffer_element_counts[5] = (uint32_t)b_elems * words_per_el;
+      uint32_t scale_bits = UINT32_C(0);
+      (void)memcpy(&scale_bits, &fp.scale, sizeof(scale_bits));
+      const uint32_t flags = fmha_dt | ((uint32_t)fp.custom_mask_type << 2) | (has_bias << 4) |
+                             (write_lse << 5) | (q_bshd << 6) | (k_bshd << 7) | (v_bshd << 8) |
+                             (bias_has_b << 9) | (bias_has_h << 10) | (bias_has_m << 11);
+      const uint32_t fvals[10] = {
+          total_rows, flags, scale_bits, H, M, N, K, Kv, (uint32_t)fp.o_strideM, bias_sm,
+      };
+      for (uint32_t si = UINT32_C(0); si < UINT32_C(10); ++si) {
+        normalized_kinds[UINT32_C(6) + si] = MF_CUDA_NORMALIZED_KIND_U32;
+        normalized_scalars[UINT32_C(6) + si] = (uint64_t)fvals[si];
+        normalized_parameters[UINT32_C(6) + si] = &normalized_scalars[UINT32_C(6) + si];
+      }
+      normalized_element_count = total_rows;
+      normalized_element_count_index = UINT32_C(6);
+      normalized_entry_total = UINT32_C(16);
+      block_x = UINT32_C(128);
+      block_y = UINT32_C(1);
+      block_z = UINT32_C(1);
+      grid_x = (total_rows + UINT32_C(127)) / UINT32_C(128);
+      grid_y = UINT32_C(1);
+      grid_z = UINT32_C(1);
+      shared_memory_bytes = UINT32_C(0);
+      module_record = &mf_cuda_global.modules[function_record->aux];
+      result = mf_cuda_materialize_pytorch_baseline_locked(
+          module_record, MF_CLIENT_KERNEL_REQUEST_OPERATION_ELEMENTWISE_ADD_F32_V1,
+          mf_pytorch_baseline_general_fmha_fwd_ptx,
+          sizeof(mf_pytorch_baseline_general_fmha_fwd_ptx) - 1U, "general-fmha-fwd");
       if (result != CUDA_SUCCESS) {
         mf_cuda_queue_unlock();
         return result;
