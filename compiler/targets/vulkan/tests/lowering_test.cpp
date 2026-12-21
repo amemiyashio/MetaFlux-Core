@@ -206,13 +206,16 @@ Kernel arithmetic_f32_kernel(Opcode opcode, const char* name) {
 }
 
 Kernel unsupported_semantics_kernel() {
-  // u32 high-multiply has no verified template form and no general-form
-  // lowering, so the kernel must be classified before any emission.
-  Kernel kernel = arithmetic_kernel(Opcode::MultiplyHiU32, "unsupported_high_multiply_u32");
-  kernel.operations[14] = op(Opcode::LoadGlobalU32, 13U, {11U});
-  kernel.operations[15] = op(Opcode::LoadGlobalU32, 14U, {12U});
-  kernel.operations[16] = op(Opcode::MultiplyHiU32, 15U, {13U, 14U});
-  kernel.operations[17] = op(Opcode::StoreGlobalU32, metaflux::compiler::kNoValue, {10U, 15U});
+  // f64 exp has no verified template form and no general-form lowering, so the
+  // kernel must be classified before any emission.
+  Kernel kernel = arithmetic_kernel(Opcode::ExpF64, "unsupported_exp_f64");
+  kernel.registers[13].kind = ValueKind::F64;
+  kernel.registers[14].kind = ValueKind::F64;
+  kernel.registers[15].kind = ValueKind::F64;
+  kernel.operations[14] = op(Opcode::LoadGlobalF64, 13U, {11U});
+  kernel.operations[15] = op(Opcode::LoadGlobalF64, 14U, {12U});
+  kernel.operations[16] = op(Opcode::ExpF64, 15U, {13U});
+  kernel.operations[17] = op(Opcode::StoreGlobalF64, metaflux::compiler::kNoValue, {10U, 15U});
   return kernel;
 }
 
@@ -245,7 +248,8 @@ Kernel general_extended_ops_kernel() {
   kernel.operations.resize(14U);
   kernel.operations.push_back(op(Opcode::LoadGlobalU32, 13U, {11U}));
   kernel.operations.push_back(op(Opcode::LoadGlobalF32, 20U, {11U}));
-  kernel.operations.push_back(op(Opcode::AbsS32, 14U, {13U}));
+  kernel.operations.push_back(op(Opcode::MultiplyHiU32, 15U, {13U, 13U}));
+  kernel.operations.push_back(op(Opcode::AbsS32, 14U, {15U}));
   kernel.operations.push_back(op(Opcode::ConvertRnF32S32, 16U, {14U}));
   kernel.operations.push_back(op(Opcode::AbsF32, 17U, {16U}));
   kernel.operations.push_back(op(Opcode::SqrtRnF32, 18U, {17U}));
@@ -256,6 +260,26 @@ Kernel general_extended_ops_kernel() {
   pred_store.predicate = 21U;
   pred_store.predicate_negated = true;
   kernel.operations.push_back(pred_store);
+  kernel.operations.push_back(op(Opcode::Return, metaflux::compiler::kNoValue, {}));
+  for (auto& operation : kernel.operations) {
+    if (operation.opcode == Opcode::BranchIf) {
+      operation.attribute = static_cast<std::uint32_t>(kernel.operations.size() - 1U);
+    }
+  }
+  return kernel;
+}
+
+Kernel general_store_u8_kernel() {
+  // Exercises StoreGlobalU8 (eq-i32 / gt-i32 / lt-f32 boolean storage) under
+  // SPV_KHR_8bit_storage + Khronos spirv-val.
+  Kernel kernel = arithmetic_kernel(Opcode::AddU32, "general_store_u8");
+  kernel.registers.push_back({ValueKind::Predicate, {}});  // 16
+  kernel.operations.resize(14U);
+  kernel.operations.push_back(op(Opcode::LoadGlobalU32, 13U, {11U}));
+  kernel.operations.push_back(op(Opcode::LoadGlobalU32, 14U, {12U}));
+  kernel.operations.push_back(op(Opcode::SetPredicateEqU32, 16U, {13U, 14U}));
+  kernel.operations.push_back(op(Opcode::SelectU32, 15U, {13U, 14U, 16U}));
+  kernel.operations.push_back(op(Opcode::StoreGlobalU8, metaflux::compiler::kNoValue, {10U, 15U}));
   kernel.operations.push_back(op(Opcode::Return, metaflux::compiler::kNoValue, {}));
   for (auto& operation : kernel.operations) {
     if (operation.opcode == Opcode::BranchIf) {
@@ -1018,6 +1042,7 @@ bool independently_validates_spirv() {
          validate(conversion_kernel(Opcode::ConvertRziU32F32, "convert_u32_f32")) &&
          validate(general_exp_f32_kernel()) &&
          validate(general_extended_ops_kernel()) &&
+         validate(general_store_u8_kernel()) &&
          validate(predicate_f32_kernel()) && validate(predicate_ge_u32_kernel()) &&
          validate(predicate_eq_u32_kernel());
 #else

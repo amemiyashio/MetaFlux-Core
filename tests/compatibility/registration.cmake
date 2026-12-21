@@ -77,6 +77,30 @@ if(BUILD_TESTING AND METAFLUX_BUILD_TESTS)
         TIMEOUT 120
         WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
     )
+    if(METAFLUX_DAEMON_VULKAN_EXECUTION)
+      add_test(
+        NAME metaflux.compatibility.pytorch-cuda-stock-baseline.vulkan
+        COMMAND
+          "${METAFLUX_NIX_EXECUTABLE}" develop ".#vulkan-runtime"
+          --ignore-environment --keep HOME --keep USER --keep TMPDIR --keep TMP --keep TEMP --keep XDG_CACHE_HOME
+          --command "${METAFLUX_NIX_EXECUTABLE}" develop ".#pytorch-baseline"
+          --ignore-environment --keep HOME --keep USER --keep TMPDIR --keep TMP --keep TEMP --keep XDG_CACHE_HOME
+          --keep VK_LAYER_PATH --keep XDG_DATA_DIRS --keep VULKAN_RUNTIME --keep VULKAN_SDK
+          --command bash -c
+          "export LD_LIBRARY_PATH=\"$VULKAN_RUNTIME/lib:$VULKAN_SDK/lib:$LD_LIBRARY_PATH\"; exec python3 -B \"$1\" --daemon \"$2\" --provider-dir \"$3\" --execution-mode vulkan"
+          _
+          "${CMAKE_CURRENT_SOURCE_DIR}/compatibility/run_pytorch_cuda_stock_baseline.py"
+          $<TARGET_FILE:metafluxd>
+          $<TARGET_FILE_DIR:metaflux_adapter_cuda_driver>
+      )
+      set_tests_properties(
+        metaflux.compatibility.pytorch-cuda-stock-baseline.vulkan
+        PROPERTIES
+          LABELS "compatibility;integration;cuda;pytorch;vulkan"
+          TIMEOUT 120
+          WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+      )
+    endif()
     add_test(
       NAME metaflux.compatibility.pytorch-cuda-concat
       COMMAND

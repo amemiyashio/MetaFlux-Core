@@ -827,7 +827,7 @@ void apply_binding_roles(SpirvLoweredModule& module) {
 // ---------------------------------------------------------------------------
 
 struct GeneralBufferElement {
-  enum class Kind : std::uint32_t { unaccessed, u32, f32, u16 } kind = Kind::unaccessed;
+  enum class Kind : std::uint32_t { unaccessed, u8, u32, f32, u16 } kind = Kind::unaccessed;
   bool written = false;
 };
 
@@ -835,6 +835,7 @@ struct GeneralKernelInfo {
   bool supported = false;
   std::string diagnostic;
   std::vector<GeneralBufferElement> buffer_elements;  // one entry per BufferU32 parameter
+  bool uses_u8 = false;
   bool uses_f16 = false;
   bool uses_f64 = false;
   bool uses_exp = false;
@@ -851,6 +852,7 @@ bool general_opcode_supported(compiler::Opcode opcode) noexcept {
   case AddU32:
   case SubU32:
   case MultiplyLoU32:
+  case MultiplyHiU32:
   case MadLoU32:
   case MultiplyWideU32:
   case AddGlobalAddress:
@@ -882,6 +884,7 @@ bool general_opcode_supported(compiler::Opcode opcode) noexcept {
   case StoreGlobalF32:
   case LoadGlobalU16:
   case StoreGlobalU16:
+  case StoreGlobalU8:
   case ConvertRnF32U16:
   case ConvertRnU16F32:
   case ConvertRnF32Bf16:
@@ -934,7 +937,8 @@ GeneralKernelInfo analyze_general_kernel(const compiler::Kernel& kernel) {
     if (operation.predicate != compiler::kNoValue) {
       const bool pred_store = operation.opcode == StoreGlobalU32 ||
                               operation.opcode == StoreGlobalF32 ||
-                              operation.opcode == StoreGlobalU16;
+                              operation.opcode == StoreGlobalU16 ||
+                              operation.opcode == StoreGlobalU8;
       if (!pred_store) {
         info.diagnostic = "general lowering: per-operation guards are unsupported";
         return info;
@@ -956,7 +960,9 @@ GeneralKernelInfo analyze_general_kernel(const compiler::Kernel& kernel) {
                operation.opcode == LoadGlobalF32Indexed ||
                operation.opcode == StoreGlobalF32Indexed ||
                operation.opcode == LoadGlobalU16 || operation.opcode == StoreGlobalU16 ||
+               operation.opcode == StoreGlobalU8 ||
                operation.opcode == LoadGlobalU32 || operation.opcode == StoreGlobalU32) {
+      const bool is_u8 = operation.opcode == StoreGlobalU8;
       const bool is_u16 = operation.opcode == LoadGlobalU16 || operation.opcode == StoreGlobalU16;
       const bool is_f32 = operation.opcode == LoadGlobalF32 || operation.opcode == StoreGlobalF32 ||
                           operation.opcode == LoadGlobalF32Indexed ||
@@ -964,10 +970,12 @@ GeneralKernelInfo analyze_general_kernel(const compiler::Kernel& kernel) {
       const bool is_store = operation.opcode == StoreGlobalF32 ||
                             operation.opcode == StoreGlobalF32Indexed ||
                             operation.opcode == StoreGlobalU16 ||
+                            operation.opcode == StoreGlobalU8 ||
                             operation.opcode == StoreGlobalU32;
       const auto parameter = address_parameter[operation.inputs[0]];
       auto& element = info.buffer_elements[parameter];
-      const auto needed = is_u16 ? GeneralBufferElement::Kind::u16
+      const auto needed = is_u8  ? GeneralBufferElement::Kind::u8
+                          : is_u16 ? GeneralBufferElement::Kind::u16
                           : is_f32 ? GeneralBufferElement::Kind::f32
                                    : GeneralBufferElement::Kind::u32;
       if (element.kind != GeneralBufferElement::Kind::unaccessed && element.kind != needed) {
@@ -990,6 +998,7 @@ GeneralKernelInfo analyze_general_kernel(const compiler::Kernel& kernel) {
           return info;
         }
       }
+      info.uses_u8 = info.uses_u8 || is_u8;
       info.uses_f16 = info.uses_f16 || is_u16;
     } else if (operation.opcode == ExpF32) {
       info.uses_exp = true;
@@ -1050,6 +1059,10 @@ class GeneralEmitter {
     // i64 arithmetic is always present because global byte offsets are 64-bit.
     std::string capabilities = "[Shader, Int64";
     std::string extensions = "[SPV_KHR_storage_buffer_storage_class";
+    if (info_.uses_u8) {
+      capabilities += ", Int8, StorageBuffer8BitAccess";
+      extensions += ", SPV_KHR_8bit_storage";
+    }
     if (info_.uses_f16) {
       capabilities += ", Float16, Int16, StorageBuffer16BitAccess";
       extensions += ", SPV_KHR_16bit_storage";
@@ -1093,6 +1106,8 @@ class GeneralEmitter {
  private:
   const char* element_type(GeneralBufferElement::Kind kind) const noexcept {
     switch (kind) {
+    case GeneralBufferElement::Kind::u8:
+      return "i8";
     case GeneralBufferElement::Kind::f32:
       return "f32";
     case GeneralBufferElement::Kind::u16:
@@ -1252,12 +1267,15 @@ class GeneralEmitter {
 
   std::string element_index_expression(std::uint32_t address, GeneralBufferElement::Kind kind,
                                        std::string& index_name) {
-    const auto shift = kind == GeneralBufferElement::Kind::u16 ? 1U : 2U;
-    const auto shifted = fresh("g");
-    indent_line(shifted + " = arith.shrui " + value_names_[address] + ", " +
-                i64_constant(shift) + " : i64");
+    std::string offset = value_names_[address];
+    if (kind != GeneralBufferElement::Kind::u8) {
+      const auto shift = kind == GeneralBufferElement::Kind::u16 ? 1U : 2U;
+      const auto shifted = fresh("g");
+      indent_line(shifted + " = arith.shrui " + offset + ", " + i64_constant(shift) + " : i64");
+      offset = shifted;
+    }
     index_name = fresh("g");
-    indent_line(index_name + " = arith.index_cast " + shifted + " : i64 to index");
+    indent_line(index_name + " = arith.index_cast " + offset + " : i64 to index");
     return argument_names_[addresses_[address]];
   }
 
@@ -1337,6 +1355,19 @@ class GeneralEmitter {
                                                             : "arith.mulf";
       line << value_names_[result] << " = " << mnemonic << " " << value_names_[inputs[0]] << ", "
            << value_names_[inputs[1]] << " : " << (is_f32 ? "f32" : "i32");
+      indent_line(line.str());
+      return;
+    }
+    case MultiplyHiU32: {
+      const auto lhs64 = fresh("g");
+      const auto rhs64 = fresh("g");
+      const auto prod64 = fresh("g");
+      const auto hi64 = fresh("g");
+      indent_line(lhs64 + " = arith.extui " + value_names_[inputs[0]] + " : i32 to i64");
+      indent_line(rhs64 + " = arith.extui " + value_names_[inputs[1]] + " : i32 to i64");
+      indent_line(prod64 + " = arith.muli " + lhs64 + ", " + rhs64 + " : i64");
+      indent_line(hi64 + " = arith.shrui " + prod64 + ", " + i64_constant(32U) + " : i64");
+      line << value_names_[result] << " = arith.trunci " << hi64 << " : i64 to i32";
       indent_line(line.str());
       return;
     }
@@ -1481,7 +1512,8 @@ class GeneralEmitter {
     }
     case StoreGlobalF32:
     case StoreGlobalU32:
-    case StoreGlobalU16: {
+    case StoreGlobalU16:
+    case StoreGlobalU8: {
       const auto& element = info_.buffer_elements[addresses_[inputs[0]]];
       std::string index_name;
       const auto buffer = element_index_expression(inputs[0], element.kind, index_name);
@@ -1496,7 +1528,12 @@ class GeneralEmitter {
         indent_line("scf.if " + cond + " {");
         indent_ += "  ";
       }
-      if (operation.opcode == StoreGlobalU16) {
+      if (operation.opcode == StoreGlobalU8) {
+        const auto narrowed = fresh("g");
+        indent_line(narrowed + " = arith.trunci " + value_names_[inputs[1]] + " : i32 to i8");
+        line << "memref.store " << narrowed << ", " << buffer << "[" << index_name
+             << "] : memref<?xi8, #spirv.storage_class<StorageBuffer>>";
+      } else if (operation.opcode == StoreGlobalU16) {
         const auto narrowed = fresh("g");
         indent_line(narrowed + " = arith.trunci " + value_names_[inputs[1]] + " : i32 to i16");
         line << "memref.store " << narrowed << ", " << buffer << "[" << index_name

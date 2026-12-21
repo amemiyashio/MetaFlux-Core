@@ -110,7 +110,7 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--client-manifest", type=Path, default=DEFAULT_CLIENT_MANIFEST)
     parser.add_argument(
         "--execution-mode",
-        choices=("interpreter", "cold-jit", "warm-jit", "aot"),
+        choices=("interpreter", "cold-jit", "warm-jit", "aot", "vulkan"),
         default="interpreter",
     )
     parser.add_argument("--ptx", type=Path, default=DEFAULT_BASELINE_PTX)
@@ -491,7 +491,9 @@ def run_pinned_baseline(
         if existing_library_path:
             environment["LD_LIBRARY_PATH"] += os.pathsep + existing_library_path
 
-        def run_once(mode: str, label: str, expect_success: bool) -> dict[str, Any]:
+        def run_once(
+            mode: str, label: str, expect_success: bool, *, require_vulkan: bool = False
+        ) -> dict[str, Any]:
             socket_path = root / f"metafluxd-{label}.sock"
             run_environment = environment.copy()
             run_environment.update(
@@ -501,6 +503,9 @@ def run_pinned_baseline(
                     "METAFLUX_AMDGPU_NATIVE_EXECUTION": "0",
                 }
             )
+            if require_vulkan:
+                run_environment["METAFLUX_VULKAN_EXECUTION"] = "1"
+                run_environment["METAFLUX_TRACE_EXECUTION"] = "1"
             daemon = subprocess.Popen(
                 [str(daemon_path), "--socket", str(socket_path)],
                 env=run_environment,
@@ -567,6 +572,14 @@ def run_pinned_baseline(
             if surface["local_semantic_execution_events"] != 0:
                 raise RuntimeError("provider trace recorded forbidden local semantic execution")
             require_baseline_execution_surface(surface)
+            if require_vulkan:
+                vk_hits = len(re.findall(r"^MF_VULKAN_EXECUTION ", daemon_output, re.M))
+                cpu_hits = len(re.findall(r"^MF_CPU_EXECUTION ", daemon_output, re.M))
+                if vk_hits < 2 or cpu_hits != 0:
+                    raise RuntimeError(
+                        f"stock PyTorch vulkan baseline expected >=2 MF_VULKAN_EXECUTION and 0 "
+                        f"MF_CPU_EXECUTION, observed vk={vk_hits} cpu={cpu_hits}:\n{daemon_output}"
+                    )
             return {
                 "application": payload,
                 "provider_surface": surface,
@@ -576,10 +589,14 @@ def run_pinned_baseline(
         seed_evidence: dict[str, Any] | None = None
         miss_evidence: dict[str, Any] | None = None
         prewarm_evidence: dict[str, Any] | None = None
-        if execution_mode == "interpreter":
-            final_run = run_once("interpreter", "interpreter", True)
+        if execution_mode == "vulkan":
+            final_run = run_once("interpreter", "vulkan", True, require_vulkan=True)
             require_execution_statistics(final_run["statistics"], "interpreter", 0, 0, 0, 1)
             compiled_cache_identity: str | None = None
+        elif execution_mode == "interpreter":
+            final_run = run_once("interpreter", "interpreter", True)
+            require_execution_statistics(final_run["statistics"], "interpreter", 0, 0, 0, 1)
+            compiled_cache_identity = None
         elif execution_mode == "cold-jit":
             final_run = run_once("cold-jit", "cold-jit", True)
             require_execution_statistics(final_run["statistics"], "cold-jit", 1, 0, 1, 1)
@@ -630,9 +647,10 @@ def run_pinned_baseline(
         application_report = final_run["application"]
         provider_surface = final_run["provider_surface"]
         daemon_statistics = final_run["statistics"]
+        daemon_cpu_mode = "interpreter" if execution_mode == "vulkan" else execution_mode
         require_execution_statistics(
             daemon_statistics,
-            execution_mode,
+            daemon_cpu_mode,
             int(daemon_statistics["compiler_requests"]),
             int(daemon_statistics["cache_hits"]),
             int(daemon_statistics["cache_misses"]),
@@ -645,20 +663,20 @@ def run_pinned_baseline(
             "runner": {"cpu_affinity": affinity, "execution_mode": execution_mode},
             "source": source_provenance(),
             "daemon": {
-                "cpu_execution_mode": execution_mode,
+                "cpu_execution_mode": daemon_cpu_mode,
                 "socket": "private",
                 "execution_statistics": daemon_statistics,
                 "compiler": {
                     "input_identity": (
                         "not-applicable-in-interpreter-mode"
-                        if execution_mode == "interpreter"
+                        if daemon_cpu_mode == "interpreter"
                         else "canonical-kernel-ir-v2"
                     ),
                     "runtime_requests": daemon_statistics["compiler_requests"],
                     "prewarm": prewarm_evidence,
                 },
                 "compiled_artifact_cache": {
-                    "used": execution_mode != "interpreter",
+                    "used": daemon_cpu_mode != "interpreter",
                     "identity": (
                         "not-applicable-in-interpreter-mode"
                         if compiled_cache_identity is None
