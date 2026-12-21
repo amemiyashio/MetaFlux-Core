@@ -7692,8 +7692,9 @@ bool mf_vk_direct_nvme_paged_flash_attn_l2(uint64_t out_va, uint64_t q_va,
     return false;
   }
   const std::uint32_t q_chunks = (group + 7U) >> 3U;
-  /* Match exact 2-WGs/CU for n_q=1 (24 WGs) and 3-WGs/CU wave balance for multi-query n_q>1. */
-  const std::uint32_t target_wgs = state().cu_count * ((n_q > 1U) ? 3U : 2U);
+  /* Match 3-WGs/CU occupancy of the 20.875 KiB LDS Wave32 WMMA kernel (32 WGs = 8 balanced
+   * splits x 4 KV heads for 32 selected pages -> exact 4 pages/WG vs unbalanced 6/6/6/6/6/2!). */
+  const std::uint32_t target_wgs = state().cu_count * 3U;
   const std::uint32_t max_splits =
       use_wmma ? std::clamp<std::uint32_t>(target_wgs / (n_head_kv * n_q), 1U, 8U) : 8U;
   const std::uint32_t num_splits = std::min<std::uint32_t>(max_splits, num_selected_slots);

@@ -61,6 +61,11 @@ static int vk_gpu_reg(void* ctx, const void* ptr, size_t bytes,
   return mf_vk_direct_register_host_range(ptr, bytes, out_va);
 }
 
+static void vk_gpu_unreg(void* ctx, const void* ptr, size_t bytes) {
+  (void)ctx;
+  (void)mf_vk_direct_unregister_host_range(ptr, bytes);
+}
+
 static char* make_temp_dir(char* buf, size_t cap, const char* tag) {
   const char* base = getenv("TMPDIR");
   if (base == NULL || base[0] == '\0') base = "/tmp";
@@ -317,6 +322,7 @@ int main(void) {
   mf_kv_pager_opts_init_default(&popts, pager_dir);
   popts.explicit_config = &cfg;
   popts.gpu_register = vk_gpu_reg;
+  popts.gpu_unregister = vk_gpu_unreg;
   popts.override_page_bytes = PAGE_BYTES; /* 128 KiB */
   popts.override_hot_pool_bytes = (uint64_t)HOT_SLOTS * (uint64_t)PAGE_BYTES; /* 16 MiB */
   popts.override_cold_cap_bytes = 512ULL * 1024ULL * 1024ULL;
@@ -707,8 +713,6 @@ int main(void) {
            (double)worst_mq_err);
   }
 
-  printf("metaflux.vulkan-uni.kv-64k-nvme-paged-attn: ALL PASSED\n");
-
   free(cpu_ref);
   free(gpu_outs);
   for (int b = 0; b < 2; ++b) {
@@ -723,5 +727,340 @@ int main(void) {
   snprintf(seg, sizeof(seg), "%s/vkv_cold.seg", pager_dir);
   unlink(seg);
   rmdir(pager_dir);
+
+  /* ============================================================================
+   * Phase 2: EXTREME OVERCOMMIT 256K-Context (262,144 tokens x 28 layers =
+   * 14.00 GiB F16-equiv / 5.69 GiB K=Q8_0, V=Q4_0) streaming through a strictly
+   * bounded 4.0 MiB (76-slot) GPU L1 slab (3,715x F16-equiv / 1,509x physical
+   * virtual overcommit) + 128 MiB Zero-Copy GPU-Direct Host-DRAM L2 BDA!
+   * ============================================================================ */
+  {
+    enum {
+      V256_VIRTUAL_PAGES = 4096U, /* 262,144 tokens = 256K */
+      V256_HOT_SLOTS = 76U,       /* 76 x 52 KiB = 3.86 MiB (< 4.0 MiB GPU L1 slab) */
+      V256_K_ROW_BYTES = 136U,    /* 4 x 34 B Q8_0 blocks */
+      V256_V_ROW_BYTES = 72U,     /* 4 x 18 B Q4_0 blocks */
+      V256_K_PAGE_BYTES = N_HEAD_KV * PAGE_TOKENS * V256_K_ROW_BYTES, /* 34,816 B */
+      V256_V_PAGE_BYTES = N_HEAD_KV * PAGE_TOKENS * V256_V_ROW_BYTES, /* 18,432 B */
+      V256_PAGE_BYTES = V256_K_PAGE_BYTES + V256_V_PAGE_BYTES         /* 53,248 B = 52 KiB */
+    };
+
+    char p256_tmpl[512];
+    char* p256_dir = make_temp_dir(p256_tmpl, sizeof(p256_tmpl), "256k_l2zc");
+    assert(p256_dir != NULL);
+
+    mf_kv_pager_opts_t popts2;
+    mf_kv_pager_opts_init_default(&popts2, p256_dir);
+    popts2.explicit_config = &cfg;
+    popts2.gpu_register = vk_gpu_reg;
+    popts2.gpu_unregister = vk_gpu_unreg;
+    popts2.override_page_bytes = V256_PAGE_BYTES;
+    popts2.override_hot_pool_bytes = (uint64_t)V256_HOT_SLOTS * (uint64_t)V256_PAGE_BYTES;
+    popts2.override_cold_cap_bytes = 256ULL * 1024ULL * 1024ULL;
+    popts2.max_virtual_pages = 131072U;
+    popts2.l2_cache_bytes = 128ULL * 1024ULL * 1024ULL;
+    popts2.l2_gpu_direct = 1U;
+
+    mf_kv_pager_t* pager2 = NULL;
+    assert(mf_kv_pager_open(&popts2, &pager2) == MF_KV_OK && pager2 != NULL);
+    mf_kv_pager_stats_t ps2_0;
+    mf_kv_pager_get_stats(pager2, &ps2_0);
+    assert(ps2_0.gpu_va_registered == 1U && ps2_0.base_gpu_va != 0ULL);
+    assert(ps2_0.l2_gpu_va_registered == 1U && ps2_0.l2_gpu_va != 0ULL);
+    assert(ps2_0.hot_slot_count == V256_HOT_SLOTS);
+
+    mf_kv_sparse_router_opts_t ropts2;
+    mf_kv_sparse_router_opts_init_default(&ropts2, HEAD_DIM, PAGE_TOKENS);
+    ropts2.sink_pages = SINK_PAGES;
+    ropts2.recent_pages = RECENT_PAGES;
+    ropts2.min_sparse_ctx_tokens = 8192U;
+    ropts2.max_indexed_pages = 131072U;
+    mf_kv_sparse_router_t* router2 = NULL;
+    assert(mf_kv_sparse_router_create(&ropts2, pager2, &router2) == MF_KV_OK && router2 != NULL);
+    mf_kv_sparse_router_set_approx_scores(router2, 1);
+
+    /* Quantize deterministic 256K KV page into native 52 KiB (K=Q8_0, V=Q4_0) layout. */
+    const uint64_t seq2 = 262144ULL;
+    uint8_t* stage2 = NULL;
+    assert(posix_memalign((void**)&stage2, 4096U, (size_t)POPULATED_PER_LAYER * V256_PAGE_BYTES) == 0);
+    uint8_t* is_pop2 = (uint8_t*)calloc(V256_VIRTUAL_PAGES, 1U);
+    assert(is_pop2 != NULL);
+
+    uint64_t t_setup2 = now_us();
+    uint32_t total_pop2 = 0U;
+    for (uint32_t l = 0U; l < N_LAYERS; ++l) {
+      memset(is_pop2, 0, V256_VIRTUAL_PAGES);
+      for (uint32_t c = 0U; c < SINK_PAGES; ++c) is_pop2[c] = 1U;
+      for (uint32_t c = V256_VIRTUAL_PAGES - RECENT_PAGES; c < V256_VIRTUAL_PAGES; ++c) is_pop2[c] = 1U;
+      const uint32_t needle2 = 256U + 120U * l; /* tokens 16,384 .. 223,744 across 256K */
+      is_pop2[needle2] = 1U;
+      uint32_t h_added = 0U;
+      for (uint32_t h = 0U; h < 256U && h_added < HAYSTACK_POPULATED; ++h) {
+        uint32_t c = 16U + h * 72U + (l % 7U);
+        if (c < V256_VIRTUAL_PAGES - RECENT_PAGES && !is_pop2[c]) {
+          is_pop2[c] = 1U;
+          h_added++;
+        }
+      }
+      assert(h_added == HAYSTACK_POPULATED);
+
+      float q_dir2[HEAD_DIM];
+      make_layer_query_vec(l, q_dir2);
+      const uint32_t q_base2 = (l * 4U) % HEAD_DIM;
+      mf_vkv_page_id_t batch_pids[POPULATED_PER_LAYER];
+      void* batch_ptrs[POPULATED_PER_LAYER];
+      uint32_t bn = 0U;
+
+      for (uint32_t c = 0U; c < V256_VIRTUAL_PAGES; ++c) {
+        mf_vkv_page_id_t pid = {seq2, l, c};
+        float lm2[HEAD_DIM];
+        if (is_pop2[c]) {
+          uint8_t* pbuf = stage2 + (size_t)bn * V256_PAGE_BYTES;
+          uint8_t* kb = pbuf;
+          uint8_t* vb = pbuf + V256_K_PAGE_BYTES;
+          for (uint32_t g = 0U; g < N_HEAD_KV; ++g) {
+            for (uint32_t t = 0U; t < PAGE_TOKENS; ++t) {
+              uint8_t* kr = kb + (size_t)(g * PAGE_TOKENS + t) * V256_K_ROW_BYTES;
+              uint8_t* vr = vb + (size_t)(g * PAGE_TOKENS + t) * V256_V_ROW_BYTES;
+              const int is_n = (c == needle2 && t == layer_needle_tok(l));
+              uint32_t seed = (l + 3U) * 2654435761U ^ (c + 31U) * 2246822519U ^
+                              (g * 64U + t) * 3266489917U;
+              for (uint32_t blk = 0U; blk < 4U; ++blk) {
+                float kf[32], vf[32];
+                float kmax = 0.0f, vmax = 0.0f;
+                for (uint32_t j = 0U; j < 32U; ++j) {
+                  const uint32_t d = blk * 32U + j;
+                  float kv = 0.0f, vv = 0.0f;
+                  if (is_n) {
+                    kv = q_dir2[d] * 3.0f;
+                    vv = needle_value_f32(l, g, d);
+                  } else {
+                    if (d < q_base2 || d >= q_base2 + 4U) {
+                      seed = seed * 1664525U + 1013904223U;
+                      kv = (float)((int32_t)((seed >> 24U) & 0xFFU) - 128) * (1.0f / 512.0f);
+                    }
+                    vv = -0.75f + (float)((t + d + g + c) & 31U) * 0.02f;
+                  }
+                  kf[j] = kv;
+                  vf[j] = vv;
+                  if (fabsf(kv) > kmax) kmax = fabsf(kv);
+                  if (fabsf(vv) > vmax) vmax = fabsf(vv);
+                }
+                /* Pack Q8_0 K block (34 B) */
+                const float kd = (kmax > 0.0f) ? (kmax / 127.0f) : 0.0f;
+                const uint16_t kdh = f32_to_f16(kd);
+                const float kd_act = f16_to_f32(kdh);
+                const float kinv = (kd_act > 0.0f) ? (1.0f / kd_act) : 0.0f;
+                uint8_t* kblk = kr + blk * 34U;
+                kblk[0] = (uint8_t)(kdh & 0xFFU);
+                kblk[1] = (uint8_t)(kdh >> 8U);
+                for (uint32_t j = 0U; j < 32U; ++j) {
+                  int qv = (int)lrintf(kf[j] * kinv);
+                  if (qv > 127) qv = 127;
+                  if (qv < -127) qv = -127;
+                  kblk[2U + j] = (uint8_t)(int8_t)qv;
+                }
+                /* Pack Q4_0 V block (18 B) */
+                const float vd = (vmax > 0.0f) ? (vmax / 7.0f) : 0.0f;
+                const uint16_t vdh = f32_to_f16(vd);
+                const float vd_act = f16_to_f32(vdh);
+                const float vinv = (vd_act > 0.0f) ? (1.0f / vd_act) : 0.0f;
+                uint8_t* vblk = vr + blk * 18U;
+                vblk[0] = (uint8_t)(vdh & 0xFFU);
+                vblk[1] = (uint8_t)(vdh >> 8U);
+                for (uint32_t j = 0U; j < 16U; ++j) {
+                  int lo = (int)lrintf(vf[j] * vinv) + 8;
+                  int hi = (int)lrintf(vf[j + 16U] * vinv) + 8;
+                  if (lo < 0) lo = 0;
+                  if (lo > 15) lo = 15;
+                  if (hi < 0) hi = 0;
+                  if (hi > 15) hi = 15;
+                  vblk[2U + j] = (uint8_t)((lo & 0x0F) | ((hi & 0x0F) << 4));
+                }
+              }
+            }
+          }
+          batch_pids[bn] = pid;
+          batch_ptrs[bn] = pbuf;
+          bn++;
+          const float scale_lm = (c == needle2) ? 16.0f : (0.1f + (float)(c & 31U) * 0.01f);
+          for (uint32_t d = 0U; d < HEAD_DIM; ++d) lm2[d] = q_dir2[d] * scale_lm;
+        } else {
+          for (uint32_t d = 0U; d < HEAD_DIM; ++d) lm2[d] = -0.25f * q_dir2[d];
+        }
+        assert(mf_kv_sparse_router_register_page(router2, pid, lm2, PAGE_TOKENS) == MF_KV_OK);
+      }
+      assert(bn == POPULATED_PER_LAYER);
+      assert(mf_kv_pager_store_cold_batch(pager2, batch_pids, batch_ptrs, bn) == MF_KV_OK);
+      total_pop2 += bn;
+    }
+    const uint64_t setup2_us = now_us() - t_setup2;
+    free(is_pop2);
+    free(stage2);
+
+    void* q2_host = NULL;
+    uint64_t q2_va = 0ULL;
+    assert(mf_vk_direct_alloc((size_t)N_LAYERS * q_layer_bytes, &q2_host, &q2_va) == 0);
+    float q2_router[N_LAYERS][HEAD_DIM];
+    for (uint32_t l = 0U; l < N_LAYERS; ++l) {
+      make_layer_query_vec(l, q2_router[l]);
+      float* ql = (float*)q2_host + (size_t)l * N_HEAD * HEAD_DIM;
+      for (uint32_t h = 0U; h < N_HEAD; ++h) {
+        const float hg = 1.0f + (float)(h % GQA_GROUP) * 0.03f;
+        for (uint32_t d = 0U; d < HEAD_DIM; ++d) ql[h * HEAD_DIM + d] = q2_router[l][d] * hg;
+      }
+    }
+    void* o2_host = NULL;
+    uint64_t o2_va = 0ULL;
+    assert(mf_vk_direct_alloc((size_t)N_LAYERS * q_layer_bytes, &o2_host, &o2_va) == 0);
+    void* ids2_host = NULL;
+    uint64_t ids2_va = 0ULL;
+    const size_t ids2_stride = MF_SPARSE_MAX_SELECTED * sizeof(int32_t);
+    assert(mf_vk_direct_alloc((size_t)N_LAYERS * ids2_stride, &ids2_host, &ids2_va) == 0);
+    const uint32_t kv_flags_q8k_q4v = 512U | 4U | 256U;
+
+    /* Pre-compile the Q8K/Q4V paged Wave32 WMMA PSO on a single zeroed L1 slot
+     * (0 NVMe reads, 0 L2 touches) so Pass 0 measures pure Cold NVMe->L2 DMA + GPU! */
+    {
+      ((int32_t*)ids2_host)[0] = (int32_t)0x40000000U;
+      assert(mf_vk_direct_nvme_paged_flash_attn_l2(
+          o2_va, q2_va, ps2_0.base_gpu_va, ps2_0.l2_gpu_va, ids2_va,
+          0ULL, 0ULL, 0ULL, 0U, 1U, V256_HOT_SLOTS, N_HEAD, N_HEAD_KV, 1U,
+          N_HEAD * HEAD_DIM, HEAD_DIM, HEAD_DIM, N_HEAD * HEAD_DIM, 0U,
+          attn_scale, kv_flags_q8k_q4v, V256_PAGE_BYTES));
+      assert(mf_vk_queue_flush());
+    }
+
+    /* Run 3 full 28-layer 256K passes (async overlapped GPU + NVMe, single end-of-step flush!):
+     *   Pass 0: 100% Cold NVMe -> Zero-Copy GPU-Direct L2 Direct DMA (896 faults = 45.5 MiB / 112 MiB F16-eq)
+     *   Pass 1: Warmup Zero-Copy GPU-Direct Host-DRAM L2 Hit (0 B CPU copy, 0 B NVMe DMA)
+     *   Pass 2: Steady Zero-Copy GPU-Direct Host-DRAM L2 Hit (0 B CPU copy, 0 B NVMe DMA) */
+    double p2_ms[3] = {0.0, 0.0, 0.0};
+    uint64_t p2_dma[3] = {0ULL, 0ULL, 0ULL};
+    uint64_t p2_l2zc[3] = {0ULL, 0ULL, 0ULL};
+    uint64_t p2_faults[3] = {0ULL, 0ULL, 0ULL};
+    mf_kv_sparse_selection_t sels2[N_LAYERS];
+
+    for (int pass = 0; pass < 3; ++pass) {
+      mf_kv_pager_stats_t sb;
+      mf_kv_pager_get_stats(pager2, &sb);
+      const uint64_t t0 = now_us();
+      mf_kv_sparse_pipeline_t pipe2;
+      mf_kv_sparse_pipeline_init(&pipe2, pager2, router2);
+      assert(mf_kv_sparse_pipeline_prime(&pipe2, seq2, 0U, q2_router[0], TOP_K_COLD, 0ULL) == MF_KV_OK);
+
+      for (uint32_t l = 0U; l < N_LAYERS; ++l) {
+        mf_vkv_slot_view_t slots2[MF_SPARSE_MAX_SELECTED];
+        uint32_t cnt2 = 0U;
+        mf_kv_sparse_selection_t sel2;
+        const int has_next = (l + 1U < N_LAYERS) ? 1 : 0;
+        assert(mf_kv_sparse_pipeline_step(&pipe2, seq2, has_next, l + 1U,
+                                           has_next ? q2_router[l + 1U] : NULL,
+                                           TOP_K_COLD, 0ULL, slots2, &cnt2, &sel2) == MF_KV_OK);
+        assert(cnt2 == SELECTED_PER_LAYER);
+        assert(sel2.total_ctx_tokens == V256_VIRTUAL_PAGES * PAGE_TOKENS);
+
+        int32_t* ids = (int32_t*)((uint8_t*)ids2_host + (size_t)l * ids2_stride);
+        int found_n = 0;
+        const uint32_t want_n = 256U + 120U * l;
+        for (uint32_t i = 0U; i < cnt2; ++i) {
+          assert((slots2[i].hot_slot_id & MF_VKV_SLOT_L2_BIT) != 0U);
+          ids[i] = (int32_t)(slots2[i].hot_slot_id | 0x40000000U);
+          if (sel2.pages[i].chunk_idx == want_n) found_n = 1;
+        }
+        assert(found_n == 1);
+
+        const uint64_t q_va_l = q2_va + (uint64_t)l * (uint64_t)q_layer_bytes;
+        const uint64_t o_va_l = o2_va + (uint64_t)l * (uint64_t)q_layer_bytes;
+        const uint64_t ids_va_l = ids2_va + (uint64_t)l * (uint64_t)ids2_stride;
+        assert(mf_vk_direct_nvme_paged_flash_attn_l2(
+            o_va_l, q_va_l, ps2_0.base_gpu_va, ps2_0.l2_gpu_va, ids_va_l,
+            0ULL, 0ULL, 0ULL, 0U, cnt2, V256_HOT_SLOTS, N_HEAD, N_HEAD_KV, 1U,
+            N_HEAD * HEAD_DIM, HEAD_DIM, HEAD_DIM, N_HEAD * HEAD_DIM, 0U,
+            attn_scale, kv_flags_q8k_q4v, V256_PAGE_BYTES));
+        if (pass == 0) {
+          /* Kick Radeon GPU async so Layer L WMMA overlaps Layer L+1 NVMe DMA! */
+          mf_vk_queue_submit_async();
+        }
+        sels2[l] = sel2;
+      }
+      assert(mf_vk_queue_flush());
+      for (uint32_t l = 0U; l < N_LAYERS; ++l) {
+        assert(mf_kv_sparse_pipeline_release(&pipe2, &sels2[l]) == MF_KV_OK);
+      }
+      const uint64_t dt_us = now_us() - t0;
+      mf_kv_pager_stats_t sa;
+      mf_kv_pager_get_stats(pager2, &sa);
+      assert(sa.pinned_pages == 0U);
+      assert(sa.resident_pages == 0U);
+      assert(sa.evictions == 0ULL);
+      p2_ms[pass] = (double)dt_us / 1000.0;
+      p2_dma[pass] = sa.bytes_dma_read - sb.bytes_dma_read;
+      p2_l2zc[pass] = sa.l2_zero_copy_hits - sb.l2_zero_copy_hits;
+      p2_faults[pass] = sa.cold_faults - sb.cold_faults;
+    }
+
+    assert(p2_faults[0] == (uint64_t)N_LAYERS * SELECTED_PER_LAYER);
+    assert(p2_dma[0] == (uint64_t)N_LAYERS * SELECTED_PER_LAYER * V256_PAGE_BYTES);
+    assert(p2_dma[1] == 0ULL && p2_l2zc[1] == (uint64_t)N_LAYERS * SELECTED_PER_LAYER);
+    assert(p2_dma[2] == 0ULL && p2_l2zc[2] == (uint64_t)N_LAYERS * SELECTED_PER_LAYER);
+
+    /* Verify 28/28 planted 256K needle recall across all 100,352 output floats! */
+    float worst_256k_needle = 0.0f;
+    for (uint32_t l = 0U; l < N_LAYERS; ++l) {
+      const float* gl = (const float*)o2_host + (size_t)l * N_HEAD * HEAD_DIM;
+      for (uint32_t h = 0U; h < N_HEAD; ++h) {
+        const uint32_t g = h / GQA_GROUP;
+        for (uint32_t d = 0U; d < HEAD_DIM; ++d) {
+          const float en = fabsf(gl[h * HEAD_DIM + d] - needle_value_f32(l, g, d));
+          if (en > worst_256k_needle) worst_256k_needle = en;
+        }
+      }
+    }
+    /* Q4_0 V quantization step on ~2.5 value range is ~0.18 -> exact needle recall < 0.25! */
+    assert(isfinite(worst_256k_needle) && worst_256k_needle < 0.25f);
+
+    const double v256_f16_gib =
+        ((double)N_LAYERS * V256_VIRTUAL_PAGES * PAGE_BYTES) / (1024.0 * 1024.0 * 1024.0);
+    const double v256_phys_gib =
+        ((double)N_LAYERS * V256_VIRTUAL_PAGES * V256_PAGE_BYTES) / (1024.0 * 1024.0 * 1024.0);
+    const double l1_mib =
+        ((double)V256_HOT_SLOTS * V256_PAGE_BYTES) / (1024.0 * 1024.0);
+    const double dma2_gib = (double)p2_dma[0] / (1024.0 * 1024.0 * 1024.0);
+    const double f16eq_gib =
+        ((double)N_LAYERS * SELECTED_PER_LAYER * PAGE_BYTES) / (1024.0 * 1024.0 * 1024.0);
+
+    printf("\n=== LIVE 256K-Context EXTREME OVERCOMMIT 3-Tier (NVMe <-> GPU-Direct L2 <-> 4 MiB Slab) ===\n");
+    printf("  Shape:      Qwen2.5-7B GQA-128 (%u layers, K=Q8_0/V=Q4_0 = %u KiB/page, 2.46x compact)\n",
+           N_LAYERS, V256_PAGE_BYTES / 1024U);
+    printf("  Overcommit: 262,144 tok x 28L = %.2f GiB F16-eq (%.2f GiB Q8K/Q4V) over %.2f MiB GPU L1 slab\n"
+           "              -> %.0fx F16-equiv / %.0fx physical virtual overcommit! (L2 GPU-Direct=128 MiB @ 0x%llx)\n",
+           v256_f16_gib, v256_phys_gib, l1_mib,
+           (v256_f16_gib * 1024.0) / l1_mib, (v256_phys_gib * 1024.0) / l1_mib,
+           (unsigned long long)ps2_0.l2_gpu_va);
+    printf("  Cold NVMe:  %u pages = %.1f MiB (setup=%.1f ms, 0 B Slab->L2 copy)\n",
+           total_pop2, ((double)total_pop2 * V256_PAGE_BYTES) / (1024.0 * 1024.0),
+           (double)setup2_us / 1000.0);
+    printf("  Pass 0 (Cold NVMe->L2 Direct DMA): %.2f ms | DMA=%.1f MiB (%.1f MiB F16-eq) | phys=%.2f GB/s | F16-eq=%.2f GB/s\n",
+           p2_ms[0], (double)p2_dma[0] / (1024.0 * 1024.0), f16eq_gib * 1024.0,
+           dma2_gib / (p2_ms[0] / 1000.0), f16eq_gib / (p2_ms[0] / 1000.0));
+    printf("  Pass 2 (Zero-Copy GPU-Direct L2):  %.2f ms | 0 B CPU copy, 0 B NVMe DMA (%llu zc_hits) | phys=%.2f GB/s | F16-eq=%.2f GB/s\n",
+           p2_ms[2], (unsigned long long)p2_l2zc[2],
+           dma2_gib / (p2_ms[2] / 1000.0), f16eq_gib / (p2_ms[2] / 1000.0));
+    printf("  Accuracy:   28/28 layers 256K needle recall PASS | worst_q4v_needle_err=%.3e\n",
+           (double)worst_256k_needle);
+
+    mf_vk_direct_free(ids2_host, (size_t)N_LAYERS * ids2_stride);
+    mf_vk_direct_free(o2_host, (size_t)N_LAYERS * q_layer_bytes);
+    mf_vk_direct_free(q2_host, (size_t)N_LAYERS * q_layer_bytes);
+    mf_kv_sparse_router_destroy(router2);
+    mf_kv_pager_close(pager2);
+    char seg2[512];
+    snprintf(seg2, sizeof(seg2), "%s/vkv_cold.seg", p256_dir);
+    unlink(seg2);
+    rmdir(p256_dir);
+  }
+
+  printf("metaflux.vulkan-uni.kv-64k-nvme-paged-attn: ALL PASSED\n");
   return 0;
 }
