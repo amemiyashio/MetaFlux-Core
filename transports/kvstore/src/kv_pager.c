@@ -331,23 +331,30 @@ static void l2_invalidate_locked(mf_kv_pager_t* p, uint32_t cold_slot) {
 }
 
 /* Reserve and pin a victim L2 slot under pager->mu so the heavy page memcpy
- * can run lock-free outside pager->mu (overlapping with spec_io NVMe submits). */
-static int l2_reserve_locked(mf_kv_pager_t* p, uint32_t cold_slot,
-                             uint32_t* out_victim) {
+ * can run lock-free outside pager->mu (overlapping with spec_io NVMe submits).
+ * When prefer_slot is valid and unpinned/clean, reuses it to keep contiguous
+ * cold NVMe runs adjacent in l2_base for 512 KiB - 2 MiB mega-SQE coalescing. */
+static int l2_reserve_prefer_locked(mf_kv_pager_t* p, uint32_t cold_slot,
+                                    uint32_t prefer_slot, uint32_t* out_victim) {
   if (p->l2_base == NULL || cold_slot >= p->cold_slot_count) return 0;
   if (p->l2_of_cold[cold_slot] != UINT32_MAX) {
     p->l2_ref[p->l2_of_cold[cold_slot]] = 1U;
     return 0; /* identical content already cached (cold copy is immutable until invalidated) */
   }
   uint32_t victim = UINT32_MAX;
-  for (uint32_t n = 0U; n < p->l2_slots * 2U; ++n) {
-    const uint32_t s = p->l2_hand;
-    p->l2_hand = (p->l2_hand + 1U) % p->l2_slots;
-    if (p->l2_pin[s] != 0U) continue;
-    if (p->l2_owner[s] == UINT32_MAX) { victim = s; break; }
-    if (p->l2_ref[s]) { p->l2_ref[s] = 0U; continue; }
-    victim = s;
-    break;
+  if (prefer_slot < p->l2_slots && p->l2_pin[prefer_slot] == 0U &&
+      (p->l2_owner[prefer_slot] == UINT32_MAX || p->l2_ref[prefer_slot] == 0U)) {
+    victim = prefer_slot;
+  } else {
+    for (uint32_t n = 0U; n < p->l2_slots * 2U; ++n) {
+      const uint32_t s = p->l2_hand;
+      p->l2_hand = (p->l2_hand + 1U) % p->l2_slots;
+      if (p->l2_pin[s] != 0U) continue;
+      if (p->l2_owner[s] == UINT32_MAX) { victim = s; break; }
+      if (p->l2_ref[s]) { p->l2_ref[s] = 0U; continue; }
+      victim = s;
+      break;
+    }
   }
   if (victim == UINT32_MAX) return 0;
   if (p->l2_owner[victim] != UINT32_MAX) {
@@ -356,8 +363,14 @@ static int l2_reserve_locked(mf_kv_pager_t* p, uint32_t cold_slot,
   }
   p->l2_ref[victim] = 0U;
   p->l2_pin[victim]++;
+  p->l2_hand = (victim + 1U) % p->l2_slots;
   *out_victim = victim;
   return 1;
+}
+
+static int l2_reserve_locked(mf_kv_pager_t* p, uint32_t cold_slot,
+                             uint32_t* out_victim) {
+  return l2_reserve_prefer_locked(p, cold_slot, UINT32_MAX, out_victim);
 }
 
 static void l2_release_pins_locked(mf_kv_pager_t* p, const uint32_t* l2_slot, uint32_t n) {
@@ -412,9 +425,92 @@ static int evict_entry_to_cold_locked(mf_kv_pager_t* p, uint32_t entry_idx) {
   return MF_KV_OK;
 }
 
-static int acquire_free_hot_slot_locked(mf_kv_pager_t* p, uint32_t* out_slot) {
+static int hot_slot_is_free_or_clean_locked(const mf_kv_pager_t* p, uint32_t s) {
+  if (s >= p->hot_slot_count) return 0;
+  const mf_hot_slot_meta_t* m = &p->hot_meta[s];
+  if (m->pin_count != 0U) return 0;
+  if (m->owner == UINT32_MAX) return 1;
+  if (m->state != MF_VKV_RESIDENT) return 0;
+  const mf_vkv_page_entry_t* e = &p->pages[m->owner];
+  return (!e->dirty && e->has_cold_copy) ? 1 : 0;
+}
+
+static int evict_hot_slot_if_occupied_locked(mf_kv_pager_t* p, uint32_t s) {
+  if (p->hot_meta[s].owner == UINT32_MAX) return MF_KV_OK;
+  return evict_entry_to_cold_locked(p, p->hot_meta[s].owner);
+}
+
+static int acquire_free_hot_slot_prefer_locked(mf_kv_pager_t* p,
+                                               uint32_t prefer_slot,
+                                               uint32_t run_len,
+                                               uint32_t* out_slot) {
   const uint32_t n = p->hot_slot_count;
   const mf_hot_slot_meta_t* hm = p->hot_meta;
+
+  /* 1. Continue an active contiguous mega-SQE run at prev_slot + 1 if free/clean-unpinned. */
+  if (prefer_slot < n && hot_slot_is_free_or_clean_locked(p, prefer_slot)) {
+    int erc = evict_hot_slot_if_occupied_locked(p, prefer_slot);
+    if (erc == MF_KV_OK) {
+      *out_slot = prefer_slot;
+      return MF_KV_OK;
+    }
+  }
+
+  /* 2. Start a new contiguous run of run_len >= 2 cold pages: pick the oldest LRU
+   *    all-free-or-clean window (preferring fixed-buffer zone for IORING_OP_READ_FIXED). */
+  if (run_len >= 2U && run_len <= n) {
+    const uint32_t fixed_slots =
+        (p->fixed_buffers_registered && p->page_bytes > 0U)
+            ? (uint32_t)(p->fixed_reg_bytes / (size_t)p->page_bytes)
+            : 0U;
+    int best_fixed = -1;
+    uint64_t best_fixed_tick = UINT64_MAX;
+    int best_any = -1;
+    uint64_t best_any_tick = UINT64_MAX;
+    uint32_t s = 0U;
+    while (s + run_len <= n) {
+      int ok = 1;
+      uint64_t win_max_tick = 0ULL;
+      uint32_t fail_at = s;
+      for (uint32_t k = 0U; k < run_len; ++k) {
+        const uint32_t cur = s + k;
+        if (!hot_slot_is_free_or_clean_locked(p, cur)) {
+          ok = 0;
+          fail_at = cur;
+          break;
+        }
+        const uint64_t t = (hm[cur].owner == UINT32_MAX) ? 0ULL : hm[cur].last_touch;
+        if (t > win_max_tick) win_max_tick = t;
+      }
+      if (!ok) {
+        s = fail_at + 1U;
+        continue;
+      }
+      if (fixed_slots >= run_len && s + run_len <= fixed_slots) {
+        if (win_max_tick < best_fixed_tick) {
+          best_fixed_tick = win_max_tick;
+          best_fixed = (int)s;
+          if (win_max_tick == 0ULL) break; /* completely free fixed window */
+        }
+      } else if (fixed_slots == 0U || s >= fixed_slots) {
+        if (win_max_tick < best_any_tick) {
+          best_any_tick = win_max_tick;
+          best_any = (int)s;
+        }
+      }
+      s++;
+    }
+    const int chosen = (best_fixed >= 0) ? best_fixed : best_any;
+    if (chosen >= 0) {
+      int erc = evict_hot_slot_if_occupied_locked(p, (uint32_t)chosen);
+      if (erc == MF_KV_OK) {
+        *out_slot = (uint32_t)chosen;
+        return MF_KV_OK;
+      }
+    }
+  }
+
+  /* 3. Fallback: classic single-slot free / oldest-LRU selection. */
   int best_slot = -1;
   uint64_t best_tick = UINT64_MAX;
   for (uint32_t s = 0U; s < n; ++s) {
@@ -436,6 +532,10 @@ static int acquire_free_hot_slot_locked(mf_kv_pager_t* p, uint32_t* out_slot) {
   if (erc != MF_KV_OK) return erc;
   *out_slot = (uint32_t)best_slot;
   return MF_KV_OK;
+}
+
+static int acquire_free_hot_slot_locked(mf_kv_pager_t* p, uint32_t* out_slot) {
+  return acquire_free_hot_slot_prefer_locked(p, UINT32_MAX, 1U, out_slot);
 }
 
 void mf_kv_pager_opts_init_default(mf_kv_pager_opts_t* out_opts,
@@ -1045,8 +1145,10 @@ uint32_t mf_kv_pager_seed_l2_batch(mf_kv_pager_t* pager,
 
 static void rollback_prefetch_entries_locked(mf_kv_pager_t* pager,
                                              const mf_kv_prefetch_handle_t* h,
-                                             uint32_t done_count) {
-  for (uint32_t j = 0U; j < done_count; ++j) {
+                                             const uint8_t* pinned_mask,
+                                             uint32_t count) {
+  for (uint32_t j = 0U; j < count; ++j) {
+    if (!pinned_mask[j]) continue;
     mf_vkv_page_entry_t* prev = &pager->pages[h->req_entry_idx[j]];
     const uint32_t rslot = h->req_slot_id[j];
     const int is_l2 = (rslot & MF_VKV_SLOT_L2_BIT) != 0U;
@@ -1097,6 +1199,13 @@ int mf_kv_pager_begin_prefetch(mf_kv_pager_t* pager,
   uint32_t l2_hslot[MF_VKV_MAX_PREFETCH_BATCH];
   uint32_t l2n = 0U;
   uint32_t io_pages = 0U;
+  uint8_t pinned_mask[MF_VKV_MAX_PREFETCH_BATCH];
+  uint32_t miss_req[MF_VKV_MAX_PREFETCH_BATCH];
+  uint32_t miss_cold[MF_VKV_MAX_PREFETCH_BATCH];
+  uint32_t miss_n = 0U;
+  if (count > 0U) {
+    memset(pinned_mask, 0, count);
+  }
 
   /* Precompute hash indices and pipeline 4-ahead prefetches into the 10.5 MiB
    * pager->pages[] table so 32-48 batch lookups overlap in LFBs instead of stalling. */
@@ -1113,6 +1222,8 @@ int mf_kv_pager_begin_prefetch(mf_kv_pager_t* pager,
   }
 #endif
 
+  /* Pass 1: Lookup all pages and immediately pin all L1/in-flight/GPU-Direct-L2 hits
+   * so Pass 2's contiguous victim selection can never evict a page requested in this batch. */
   for (uint32_t i = 0; i < count; ++i) {
 #if defined(__GNUC__) || defined(__clang__)
     if (i + 4U < count) {
@@ -1132,7 +1243,7 @@ int mf_kv_pager_begin_prefetch(mf_kv_pager_t* pager,
     }
     if (eidx < 0) {
       l2_release_pins_locked(pager, l2_slot, l2n);
-      rollback_prefetch_entries_locked(pager, out_handle, i);
+      rollback_prefetch_entries_locked(pager, out_handle, pinned_mask, count);
       pthread_mutex_unlock(&pager->mu);
       return MF_KV_ERR_NOT_FOUND;
     }
@@ -1154,12 +1265,10 @@ int mf_kv_pager_begin_prefetch(mf_kv_pager_t* pager,
       out_handle->req_slot_id[i] = e->hot_slot;
       out_handle->req_was_hit[i] = (e->state == MF_VKV_RESIDENT) ? 1U : 0U;
       if (e->state == MF_VKV_RESIDENT) pager->hot_hits++;
+      pinned_mask[i] = 1U;
       continue;
     }
 
-    /* Zero-Copy GPU-Direct Host-DRAM L2 Fast Path:
-     *   - L2 hit: pin l2_slot directly (0 B CPU memcpy, 0 L1 evictions, GPU reads l2_gpu_va!)
-     *   - Cold miss: DMA directly from NVMe into l2_base[vslot] (0 Slab->L2 copy!) */
     if (pager->l2_gpu_va_registered && pager->l2_base != NULL &&
         e->has_cold_copy && e->cold_slot < pager->cold_slot_count) {
       const uint32_t l2s_hit = pager->l2_of_cold[e->cold_slot];
@@ -1173,10 +1282,70 @@ int mf_kv_pager_begin_prefetch(mf_kv_pager_t* pager,
         pager->l2_zero_copy_hits++;
         out_handle->req_slot_id[i] = l2s_hit | MF_VKV_SLOT_L2_BIT;
         out_handle->req_was_hit[i] = 1U;
+        pinned_mask[i] = 1U;
         continue;
       }
+    }
+
+    miss_req[miss_n] = i;
+    miss_cold[miss_n] = e->cold_slot;
+    miss_n++;
+  }
+
+  /* Sort cold misses by ascending NVMe cold_slot so adjacent cold pages get contiguous
+   * destination slots and coalesce into 512 KiB - 2 MiB sequential NVMe mega-SQEs. */
+  for (uint32_t a = 1U; a < miss_n; ++a) {
+    const uint32_t kr = miss_req[a];
+    const uint32_t kc = miss_cold[a];
+    uint32_t b = a;
+    while (b > 0U && miss_cold[b - 1U] > kc) {
+      miss_req[b] = miss_req[b - 1U];
+      miss_cold[b] = miss_cold[b - 1U];
+      b--;
+    }
+    miss_req[b] = kr;
+    miss_cold[b] = kc;
+  }
+
+  /* Pass 2: Allocate contiguous L2/L1 slots and coalesce adjacent NVMe reads up to 2 MiB. */
+  const uint32_t max_coalesce = 2U * 1024U * 1024U;
+  const uint32_t max_run = (pager->page_bytes > 0U) ? (max_coalesce / pager->page_bytes) : 1U;
+  uint32_t prev_l2_cold = UINT32_MAX;
+  uint32_t prev_l2_slot = UINT32_MAX;
+  uint32_t prev_l1_cold = UINT32_MAX;
+  uint32_t prev_l1_slot = UINT32_MAX;
+
+  for (uint32_t m = 0U; m < miss_n; ++m) {
+    const uint32_t i = miss_req[m];
+    const uint32_t eidx = out_handle->req_entry_idx[i];
+    mf_vkv_page_entry_t* e = &pager->pages[eidx];
+
+    /* Guard duplicate cold page ID within the same batch. */
+    if (e->state == MF_VKV_RESIDENT || e->state == MF_VKV_PREFETCHING) {
+      if (e->pin_count == 0U) pager->pinned_pages++;
+      e->pin_count++;
+      e->last_touch = ++pager->clock_tick;
+      if ((e->hot_slot & MF_VKV_SLOT_L2_BIT) != 0U) {
+        const uint32_t l2s = e->hot_slot & ~MF_VKV_SLOT_L2_BIT;
+        if (l2s < pager->l2_slots) pager->l2_pin[l2s]++;
+      } else {
+        hot_slot_sync_locked(pager, e->hot_slot, eidx, e);
+      }
+      out_handle->req_slot_id[i] = e->hot_slot;
+      out_handle->req_was_hit[i] = (e->state == MF_VKV_RESIDENT) ? 1U : 0U;
+      pinned_mask[i] = 1U;
+      continue;
+    }
+
+    if (pager->l2_gpu_va_registered && pager->l2_base != NULL &&
+        e->has_cold_copy && e->cold_slot < pager->cold_slot_count) {
+      const uint32_t prefer_l2 =
+          (prev_l2_cold != UINT32_MAX && e->cold_slot == prev_l2_cold + 1U &&
+           prev_l2_slot + 1U < pager->l2_slots)
+              ? (prev_l2_slot + 1U)
+              : UINT32_MAX;
       uint32_t vslot = UINT32_MAX;
-      if (l2_reserve_locked(pager, e->cold_slot, &vslot)) {
+      if (l2_reserve_prefer_locked(pager, e->cold_slot, prefer_l2, &vslot)) {
         e->hot_slot = vslot | MF_VKV_SLOT_L2_BIT;
         e->state = MF_VKV_PREFETCHING;
         if (e->pin_count == 0U) pager->pinned_pages++;
@@ -1187,12 +1356,12 @@ int mf_kv_pager_begin_prefetch(mf_kv_pager_t* pager,
 
         out_handle->req_slot_id[i] = vslot | MF_VKV_SLOT_L2_BIT;
         out_handle->req_was_hit[i] = 0U;
-        out_handle->io_entry_idx[io_pages] = (uint32_t)eidx;
+        pinned_mask[i] = 1U;
+        out_handle->io_entry_idx[io_pages] = eidx;
         out_handle->io_l2_slot[io_pages] = vslot;
 
         const uint64_t foff = (uint64_t)e->cold_slot * (uint64_t)pager->page_bytes;
         void* buf = (void*)(pager->l2_base + (size_t)vslot * (size_t)pager->page_bytes);
-        const uint32_t max_coalesce = 2U * 1024U * 1024U;
         uint32_t req_idx = out_handle->io_count;
         int coalesced = 0;
         if (req_idx > 0U) {
@@ -1214,16 +1383,43 @@ int mf_kv_pager_begin_prefetch(mf_kv_pager_t* pager,
           out_handle->io_count = req_idx + 1U;
         }
         io_pages++;
+        prev_l2_cold = e->cold_slot;
+        prev_l2_slot = vslot;
         continue;
       }
     }
 
-    /* Cold page on NVMe (L1 hot-slab path): allocate hot slot (evicting LRU unpinned victim). */
+    const int is_legacy_l2_hit =
+        (pager->l2_base != NULL && e->has_cold_copy &&
+         e->cold_slot < pager->cold_slot_count &&
+         pager->l2_of_cold[e->cold_slot] != UINT32_MAX);
+    uint32_t prefer_hslot = UINT32_MAX;
+    uint32_t run_len = 1U;
+    if (!is_legacy_l2_hit && e->cold_slot != UINT32_MAX) {
+      if (prev_l1_cold != UINT32_MAX && e->cold_slot == prev_l1_cold + 1U &&
+          prev_l1_slot + 1U < pager->hot_slot_count) {
+        prefer_hslot = prev_l1_slot + 1U;
+      } else {
+        while (m + run_len < miss_n && run_len < max_run) {
+          const uint32_t neidx = out_handle->req_entry_idx[miss_req[m + run_len]];
+          const mf_vkv_page_entry_t* ne = &pager->pages[neidx];
+          if (ne->cold_slot != e->cold_slot + run_len) break;
+          if (pager->l2_base != NULL && ne->has_cold_copy &&
+              ne->cold_slot < pager->cold_slot_count &&
+              pager->l2_of_cold[ne->cold_slot] != UINT32_MAX) {
+            break;
+          }
+          run_len++;
+        }
+      }
+    }
+
+    /* Cold page on NVMe (L1 hot-slab path): allocate contiguous/LRU unpinned hot slot. */
     uint32_t hslot = UINT32_MAX;
-    int arc = acquire_free_hot_slot_locked(pager, &hslot);
+    int arc = acquire_free_hot_slot_prefer_locked(pager, prefer_hslot, run_len, &hslot);
     if (arc != MF_KV_OK || e->cold_slot == UINT32_MAX) {
       l2_release_pins_locked(pager, l2_slot, l2n);
-      rollback_prefetch_entries_locked(pager, out_handle, i);
+      rollback_prefetch_entries_locked(pager, out_handle, pinned_mask, count);
       pthread_mutex_unlock(&pager->mu);
       return (arc != MF_KV_OK) ? arc : MF_KV_ERR_CORRUPT;
     }
@@ -1233,31 +1429,30 @@ int mf_kv_pager_begin_prefetch(mf_kv_pager_t* pager,
     if (e->pin_count == 0U) pager->pinned_pages++;
     e->pin_count++;
     e->last_touch = ++pager->clock_tick;
-    hot_slot_sync_locked(pager, hslot, (uint32_t)eidx, e);
+    hot_slot_sync_locked(pager, hslot, eidx, e);
     if (pager->cold_pages > 0U) pager->cold_pages--;
     pager->cold_faults++;
 
     out_handle->req_slot_id[i] = hslot;
     out_handle->req_was_hit[i] = 0U;
+    pinned_mask[i] = 1U;
 
-    if (pager->l2_base != NULL && e->has_cold_copy &&
-        pager->l2_of_cold[e->cold_slot] != UINT32_MAX) {
+    if (is_legacy_l2_hit) {
       /* Served from the host-DRAM L2 cache: copy happens outside the lock below. */
       const uint32_t s = pager->l2_of_cold[e->cold_slot];
       pager->l2_pin[s]++;
       pager->l2_ref[s] = 1U;
       l2_slot[l2n] = s;
-      l2_eidx[l2n] = (uint32_t)eidx;
+      l2_eidx[l2n] = eidx;
       l2_hslot[l2n] = hslot;
       l2n++;
       continue;
     }
 
-    out_handle->io_entry_idx[io_pages] = (uint32_t)eidx;
+    out_handle->io_entry_idx[io_pages] = eidx;
     out_handle->io_l2_slot[io_pages] = UINT32_MAX;
     const uint64_t foff = (uint64_t)e->cold_slot * (uint64_t)pager->page_bytes;
     void* buf = hot_slot_host_ptr(pager, hslot);
-    const uint32_t max_coalesce = 2U * 1024U * 1024U;
     uint32_t req_idx = out_handle->io_count;
     int coalesced = 0;
     if (req_idx > 0U) {
@@ -1287,6 +1482,8 @@ int mf_kv_pager_begin_prefetch(mf_kv_pager_t* pager,
       out_handle->io_count = req_idx + 1U;
     }
     io_pages++;
+    prev_l1_cold = e->cold_slot;
+    prev_l1_slot = hslot;
   }
 
   out_handle->req_count = count;
@@ -1306,7 +1503,7 @@ int mf_kv_pager_begin_prefetch(mf_kv_pager_t* pager,
     int src = mf_blockio_submit(pager->cold_io, &out_handle->batch);
     if (src != 0) {
       l2_release_pins_locked(pager, l2_slot, l2n);
-      rollback_prefetch_entries_locked(pager, out_handle, count);
+      rollback_prefetch_entries_locked(pager, out_handle, pinned_mask, count);
       out_handle->active = 0U;
       pthread_mutex_unlock(&pager->mu);
       return MF_KV_ERR_IO;

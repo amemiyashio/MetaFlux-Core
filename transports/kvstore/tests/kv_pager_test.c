@@ -711,10 +711,99 @@ static void test_gpu_direct_zero_copy_l2(void) {
   printf("kv_pager GPU-Direct Zero-Copy L2: direct DMA + 0B hit + CLOCK + write-invalidate PASS\n");
 }
 
+static void test_contiguous_slot_mega_sqe_coalescing(void) {
+  char dir[256];
+  assert(make_temp_dir(dir, sizeof(dir), "megasqe") != NULL);
+
+  /* Test L1 hot-slab scrambled cold pages coalescing into a single 512 KiB mega-SQE
+   * even after the hot slab is completely full of fragmented clean pages! */
+  mf_kv_pager_opts_t opts;
+  mf_kv_pager_opts_init_default(&opts, dir);
+  opts.override_page_bytes = 65536U;
+  opts.override_hot_pool_bytes = 16U * 65536U; /* 16-slot hot slab */
+  opts.override_cold_cap_bytes = 16ULL * 1024ULL * 1024ULL;
+  opts.max_virtual_pages = 256U;
+  opts.l2_cache_bytes = 0ULL;
+
+  mf_kv_pager_t* pager = NULL;
+  assert(mf_kv_pager_open(&opts, &pager) == MF_KV_OK && pager != NULL);
+
+  const uint64_t seq = 5151ULL;
+  uint8_t* stage = NULL;
+  assert(posix_memalign((void**)&stage, 4096U, 32U * 65536U) == 0 && stage != NULL);
+  mf_vkv_page_id_t pids[32];
+  void* ptrs[32];
+  for (uint32_t i = 0U; i < 32U; ++i) {
+    pids[i] = (mf_vkv_page_id_t){seq, 0U, i};
+    ptrs[i] = stage + (size_t)i * 65536U;
+    fill_page_pattern(ptrs[i], 65536U, 3U, i);
+  }
+  assert(mf_kv_pager_store_cold_batch(pager, pids, ptrs, 32U) == MF_KV_OK);
+
+  /* Fill all 16 hot slots with pages 0..15 so L1 is completely full (steady-state eviction). */
+  mf_kv_prefetch_handle_t hfill;
+  mf_vkv_slot_view_t sfill[16];
+  assert(mf_kv_pager_begin_prefetch(pager, &pids[0], 16U, 0ULL, &hfill) == MF_KV_OK);
+  assert(hfill.io_count == 1U); /* 16 x 64 KiB = 1 MiB single mega-SQE! */
+  assert(mf_kv_pager_finish_prefetch(pager, &hfill, sfill) == MF_KV_OK);
+  assert(mf_kv_pager_release_handle_ephemeral(pager, &hfill, UINT32_MAX) == MF_KV_OK);
+
+  /* Request 8 contiguous cold pages (16..23) in completely SCRAMBLED order + 1 resident hit (0):
+   * pager MUST sort cold misses, allocate an 8-slot contiguous L1 window, coalesce into
+   * 1 single 512 KiB mega-SQE, and return out_slots[] in the exact caller order! */
+  const uint32_t order[9] = {23U, 19U, 0U, 21U, 17U, 22U, 16U, 20U, 18U};
+  mf_vkv_page_id_t req[9];
+  for (uint32_t i = 0U; i < 9U; ++i) req[i] = pids[order[i]];
+  mf_kv_prefetch_handle_t hmix;
+  mf_vkv_slot_view_t smix[9];
+  assert(mf_kv_pager_begin_prefetch(pager, req, 9U, 0ULL, &hmix) == MF_KV_OK);
+  assert(hmix.io_count == 1U);
+  assert(hmix.io_reqs[0].byte_len == 8U * 65536U);
+  assert(mf_kv_pager_finish_prefetch(pager, &hmix, smix) == MF_KV_OK);
+  assert(smix[2].was_hot_hit == 1U);
+  for (uint32_t i = 0U; i < 9U; ++i) {
+    verify_page_pattern(smix[i].host_ptr, smix[i].byte_len, 3U, order[i]);
+  }
+  assert(mf_kv_pager_release_handle_ephemeral(pager, &hmix, UINT32_MAX) == MF_KV_OK);
+  assert(mf_kv_pager_free_sequence(pager, seq) == 32U);
+  mf_kv_pager_close(pager);
+
+  /* Also verify scrambled mega-SQE coalescing in GPU-Direct L2 mode (8 -> 1 SQE = 512 KiB). */
+  uint64_t mock_va = 0x40000000ULL;
+  opts.l2_cache_bytes = 16ULL * 65536ULL;
+  opts.l2_gpu_direct = 1U;
+  opts.gpu_register = mock_gpu_register_seq;
+  opts.gpu_register_ctx = &mock_va;
+  assert(mf_kv_pager_open(&opts, &pager) == MF_KV_OK && pager != NULL);
+  assert(mf_kv_pager_store_cold_batch(pager, pids, ptrs, 16U) == MF_KV_OK);
+
+  const uint32_t l2_ord[8] = {7U, 3U, 5U, 1U, 6U, 2U, 4U, 0U};
+  mf_vkv_page_id_t l2_req[8];
+  for (uint32_t i = 0U; i < 8U; ++i) l2_req[i] = pids[l2_ord[i]];
+  mf_kv_prefetch_handle_t hl2;
+  mf_vkv_slot_view_t sl2[8];
+  assert(mf_kv_pager_begin_prefetch(pager, l2_req, 8U, 0ULL, &hl2) == MF_KV_OK);
+  assert(hl2.io_count == 1U);
+  assert(hl2.io_reqs[0].byte_len == 8U * 65536U);
+  assert(mf_kv_pager_finish_prefetch(pager, &hl2, sl2) == MF_KV_OK);
+  for (uint32_t i = 0U; i < 8U; ++i) {
+    assert((sl2[i].hot_slot_id & MF_VKV_SLOT_L2_BIT) != 0U);
+    verify_page_pattern(sl2[i].host_ptr, sl2[i].byte_len, 3U, l2_ord[i]);
+  }
+  assert(mf_kv_pager_release_handle_ephemeral(pager, &hl2, UINT32_MAX) == MF_KV_OK);
+  assert(mf_kv_pager_free_sequence(pager, seq) == 16U);
+
+  free(stage);
+  mf_kv_pager_close(pager);
+  cleanup_dir(dir);
+  printf("kv_pager Contiguous-Slot Mega-SQE Coalescing (L1 + GPU-Direct L2: 8x -> 1x 512KiB SQE) PASS\n");
+}
+
 int main(void) {
   test_virtual_kv_expansion_and_overlapped_topk_prefetch();
   test_dram_l2_cache_hits_and_invalidation();
   test_gpu_direct_zero_copy_l2();
+  test_contiguous_slot_mega_sqe_coalescing();
   printf("metaflux.transport.kv-pager.unit: ALL PASSED\n");
   return 0;
 }
