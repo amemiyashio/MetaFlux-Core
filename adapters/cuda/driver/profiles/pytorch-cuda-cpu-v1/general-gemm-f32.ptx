@@ -1,0 +1,30 @@
+.version 9.0
+.target sm_70
+.address_size 64
+.visible .entry metaflux_general_gemm_f32(
+  .param .u64 destination,
+  .param .u64 left,
+  .param .u64 right,
+  .param .u32 element_count,
+  .param .u32 transpose_left,
+  .param .u32 transpose_right,
+  .param .u32 rows,
+  .param .u32 columns,
+  .param .u32 inner,
+  .param .u32 leading_left,
+  .param .u32 leading_right,
+  .param .u32 leading_destination,
+  .param .u32 alpha_bits,
+  .param .u32 beta_bits
+)
+{
+  .reg .b64 %rd<3>;
+  .reg .f32 %f<2>;
+  ld.param.u64 %rd0, [destination];
+  ld.param.u64 %rd1, [left];
+  ld.param.u64 %rd2, [right];
+  ld.global.f32 %f0, [%rd1];
+  ld.global.f32 %f1, [%rd2];
+  st.global.f32 [%rd0], %f0;
+  ret;
+}

@@ -1141,7 +1141,8 @@ static int mf_cublas_lt_configuration_locked(
       rows == NULL || columns == NULL || inner == NULL ||
       (operation->compute_type != CUBLAS_COMPUTE_32F && operation->compute_type != CUBLAS_COMPUTE_16F) ||
       (operation->scale_type != CUDA_R_32F && operation->scale_type != CUDA_R_16F) ||
-      operation->transa != CUBLAS_OP_T || operation->transb != CUBLAS_OP_N ||
+      !mf_cublas_operation_supported(operation->transa) ||
+      !mf_cublas_operation_supported(operation->transb) ||
       operation->epilogue != CUBLASLT_EPILOGUE_BIAS ||
       operation->bias == NULL ||
       (a->type != CUDA_R_32F && a->type != CUDA_R_16F) ||
@@ -1156,10 +1157,10 @@ static int mf_cublas_lt_configuration_locked(
       c->batch_stride != INT64_C(0) || d->batch_stride != INT64_C(0)) {
     return 0;
   }
-  output_rows = a->columns;
-  left_inner = a->rows;
-  right_inner = b->rows;
-  output_columns = b->columns;
+  output_rows = operation->transa == CUBLAS_OP_T ? a->columns : a->rows;
+  left_inner = operation->transa == CUBLAS_OP_T ? a->rows : a->columns;
+  right_inner = operation->transb == CUBLAS_OP_T ? b->columns : b->rows;
+  output_columns = operation->transb == CUBLAS_OP_T ? b->rows : b->columns;
   if (left_inner != right_inner || c->rows != output_rows ||
       c->columns != output_columns || d->rows != output_rows ||
       d->columns != output_columns || output_rows > UINT32_MAX ||
@@ -1331,8 +1332,8 @@ cublasStatus_t cublasLtMatmul(
   pointers[2] = (mf_cu_device_pointer)(uintptr_t)b_pointer;
   pointers[3] = (mf_cu_device_pointer)(uintptr_t)operation->bias;
   values[0] = rows * columns;
-  values[1] = UINT32_C(1);
-  values[2] = UINT32_C(0);
+  values[1] = operation->transa == CUBLAS_OP_T ? UINT32_C(1) : UINT32_C(0);
+  values[2] = operation->transb == CUBLAS_OP_T ? UINT32_C(1) : UINT32_C(0);
   values[3] = rows;
   values[4] = columns;
   values[5] = inner;

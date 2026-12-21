@@ -1212,6 +1212,100 @@ bool valid_dual_driver_lowering() {
   return true;
 }
 
+bool valid_general_structured_lowering() {
+  const auto validate_one = [&](const Kernel& kernel) -> bool {
+    SpirvLoweredModule module{};
+    const auto result = metaflux::backend::vulkan::lower_kernel(
+        kernel, target(), {128U, 1U, 1U}, &module);
+    if (result.status != LoweringStatus::success || module.spirv_binary.size() <= 5U ||
+        module.spirv_binary[0] != 0x07230203U) {
+      std::cerr << "General structured lowering failed for " << kernel.name
+                << ": " << result.diagnostic << '\n';
+      return false;
+    }
+#ifdef METAFLUX_VULKAN_SPIRV_VAL
+    char path[] = "/tmp/metaflux-vulkan-general-XXXXXX";
+    const int fd = ::mkstemp(path);
+    if (fd < 0) {
+      std::cerr << "SPIR-V validation temporary file creation failed for " << kernel.name << '\n';
+      return false;
+    }
+    const auto* bytes = reinterpret_cast<const std::uint8_t*>(module.spirv_binary.data());
+    std::size_t remaining = module.spirv_binary.size() * sizeof(std::uint32_t);
+    while (remaining != 0U) {
+      const ssize_t written = ::write(fd, bytes, remaining);
+      if (written <= 0) {
+        (void)::close(fd);
+        (void)::unlink(path);
+        return false;
+      }
+      bytes += written;
+      remaining -= static_cast<std::size_t>(written);
+    }
+    (void)::close(fd);
+    const pid_t child = ::fork();
+    if (child == 0) {
+      ::execl(METAFLUX_VULKAN_SPIRV_VAL, "spirv-val", "--target-env", "vulkan1.3", path,
+              static_cast<char*>(nullptr));
+      _exit(127);
+    }
+    if (child < 0) {
+      (void)::unlink(path);
+      return false;
+    }
+    int status = 0;
+    const bool waited = ::waitpid(child, &status, 0) == child;
+    (void)::unlink(path);
+    if (!waited || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+      std::cerr << "spirv-val failed for " << kernel.name << "; converted MLIR:\n"
+                << module.mlir_text << "exit-status=" << status << '\n';
+      return false;
+    }
+#endif
+    return true;
+  };
+  auto make_stub = [](std::string name, std::vector<Parameter> params) {
+    Kernel k{};
+    k.name = std::move(name);
+    k.parameters = std::move(params);
+    k.registers = {Register{.kind = ValueKind::GlobalAddress},
+                   Register{.kind = ValueKind::GlobalAddress},
+                   Register{.kind = ValueKind::F32}};
+    k.operations = {
+        op(Opcode::LoadParameterAddress, 0U, {}, 0U),
+        op(Opcode::LoadParameterAddress, 1U, {}, 1U),
+        op(Opcode::LoadGlobalF32, 2U, {1U}),
+        op(Opcode::StoreGlobalF32, metaflux::compiler::kNoValue, {0U, 2U}),
+        op(Opcode::Return, metaflux::compiler::kNoValue, {}),
+    };
+    return k;
+  };
+  std::vector<Parameter> gemm_params(14U, Parameter{.kind = ParameterKind::ScalarU32});
+  gemm_params[0].kind = ParameterKind::BufferU32;
+  gemm_params[1].kind = ParameterKind::BufferU32;
+  gemm_params[2].kind = ParameterKind::BufferU32;
+  std::vector<Parameter> gemm_bias_params(16U, Parameter{.kind = ParameterKind::ScalarU32});
+  gemm_bias_params[0].kind = ParameterKind::BufferU32;
+  gemm_bias_params[1].kind = ParameterKind::BufferU32;
+  gemm_bias_params[2].kind = ParameterKind::BufferU32;
+  gemm_bias_params[3].kind = ParameterKind::BufferU32;
+  std::vector<Parameter> norm_params = {
+      Parameter{.kind = ParameterKind::BufferU32}, Parameter{.kind = ParameterKind::BufferU32},
+      Parameter{.kind = ParameterKind::BufferU32}, Parameter{.kind = ParameterKind::BufferU32},
+      Parameter{.kind = ParameterKind::ScalarU32}, Parameter{.kind = ParameterKind::ScalarF32},
+      Parameter{.kind = ParameterKind::ScalarU32}, Parameter{.kind = ParameterKind::ScalarU32},
+      Parameter{.kind = ParameterKind::ScalarU32}};
+  std::vector<Parameter> softmax_params = {
+      Parameter{.kind = ParameterKind::BufferU32}, Parameter{.kind = ParameterKind::BufferU32},
+      Parameter{.kind = ParameterKind::ScalarU32}, Parameter{.kind = ParameterKind::ScalarU32},
+      Parameter{.kind = ParameterKind::ScalarU32}};
+  return validate_one(make_stub("metaflux_general_gemm_f32", gemm_params)) &&
+         validate_one(make_stub("metaflux_general_gemm_bias_f32", gemm_bias_params)) &&
+         validate_one(make_stub("metaflux_general_layernorm_f32", norm_params)) &&
+         validate_one(make_stub("metaflux_general_rmsnorm_f32", norm_params)) &&
+         validate_one(make_stub("metaflux_general_softmax_f32", softmax_params));
+}
+
 int main() {
   if (!valid_add_lowering()) {
     std::cerr << "Vulkan lowering stage failed: add\n";
@@ -1273,6 +1367,10 @@ int main() {
   }
   if (!valid_general_extended_ops_lowering()) {
     std::cerr << "Vulkan lowering stage failed: general-extended-ops\n";
+    return 1;
+  }
+  if (!valid_general_structured_lowering()) {
+    std::cerr << "Vulkan lowering stage failed: general-structured-ops\n";
     return 1;
   }
   if (!independently_validates_spirv()) {

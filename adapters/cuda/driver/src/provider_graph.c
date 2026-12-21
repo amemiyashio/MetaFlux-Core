@@ -1114,6 +1114,23 @@ static CUresult mf_cuda_graph_replay_launch_nodes(const mf_cuda_graph_node_t* no
     pending.argument_generation = argument_generation;
     pending.argument_cached = argument_cached;
     result = mf_cuda_enqueue_locked(&command, &pending, &request_id);
+    if (result == CUDA_ERROR_OUT_OF_MEMORY && request_id == UINT64_C(0) &&
+        mf_atomic_load_u32_acquire(&mf_cuda_global.pending_count) != UINT32_C(0)) {
+      /* Pace pipelined graph replays when all in-flight pending slots are busy. */
+      const CUresult drain_result =
+          stream_last_request != UINT64_C(0)
+              ? mf_cuda_drain_through_locked(stream_last_request)
+              : mf_cuda_drain_reference_locked(MF_CUDA_REFERENCE_CONTEXT, context_index,
+                                               context->generation);
+      if (drain_result == CUDA_SUCCESS) {
+        result = mf_cuda_enqueue_locked(&command, &pending, &request_id);
+      } else {
+        result = drain_result;
+      }
+    }
+    if (result == CUDA_SUCCESS && request_id != UINT64_C(0)) {
+      stream_last_request = request_id;
+    }
     if (result != CUDA_SUCCESS && request_id == UINT64_C(0) && argument_id != UINT64_C(0) &&
         argument_cached == UINT32_C(0)) {
       (void)mf_cuda_control_locked(MF_CLIENT_CONTROL_ARGUMENT_BLOCK_RELEASE_V1, UINT16_C(0),
@@ -1121,7 +1138,6 @@ static CUresult mf_cuda_graph_replay_launch_nodes(const mf_cuda_graph_node_t* no
                                    (uint64_t*)0, (uint64_t*)0);
     }
   }
-  (void)stream_last_request;
   mf_cuda_queue_unlock();
   return result;
 }
