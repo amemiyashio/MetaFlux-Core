@@ -56,6 +56,42 @@ static CUresult mf_cuda_materialize_pytorch_baseline_locked(mf_cuda_object* modu
     }
     return CUDA_SUCCESS;
   }
+  /* Per-context baseline module cache: keep materialized daemon modules live
+     across op switches on shared PyTorch fatbins so neither eager multi-op
+     streams nor captured CUDA Graphs stall or unload active modules. */
+  if (materialized_variant == UINT32_C(0)) {
+    uint32_t owner_ctx = module_record->owner_context;
+    mf_cuda_object* owner_ctx_rec = (mf_cuda_object*)0;
+    if (owner_ctx == MF_CUDA_INDEX_NONE) {
+      (void)mf_cuda_current_locked(&owner_ctx, &owner_ctx_rec);
+    } else if (owner_ctx < MF_CUDA_OBJECT_CAPACITY &&
+               mf_cuda_global.contexts[owner_ctx].active != UINT32_C(0)) {
+      owner_ctx_rec = &mf_cuda_global.contexts[owner_ctx];
+    }
+    if (owner_ctx_rec != (mf_cuda_object*)0) {
+      const uint32_t owner_gen = owner_ctx_rec->generation;
+      uint32_t cache_idx = UINT32_C(0);
+      for (cache_idx = UINT32_C(0); cache_idx < MF_CUDA_BASELINE_CACHE_CAPACITY; ++cache_idx) {
+        const mf_cuda_baseline_cache_entry* entry = &mf_cuda_baseline_cache[cache_idx];
+        if (entry->active != UINT32_C(0) && entry->context_index == owner_ctx &&
+            entry->context_generation == owner_gen && entry->operation == operation &&
+            entry->variant == materialized_variant) {
+          mf_module_materialized_operation[module_record->aux] = operation;
+          mf_module_materialized_variant[module_record->aux] = materialized_variant;
+          mf_module_uses_baseline_cache[module_record->aux] = UINT8_C(1);
+          module_record->remote_id = entry->remote_id;
+          module_record->remote_generation = entry->remote_generation;
+          module_record->materialized_id = entry->artifact_id;
+          module_record->materialized_generation = entry->artifact_generation;
+          if (mf_cuda_entry_trace_enabled() != 0) {
+            fprintf(stderr, "MF_PYTORCH_BASELINE_WARM_HIT operation=%s variant=%u\n", operation_name,
+                    (unsigned)materialized_variant);
+          }
+          return CUDA_SUCCESS;
+        }
+      }
+    }
+  }
   /* An operation switch keeps the prior materialization live until the new
      artifact and daemon module have both completed successfully. */
   if ((mf_cuda_global.transport.negotiated_capabilities & MF_CLIENT_CAP_KERNEL_REQUEST_V1) ==
@@ -102,8 +138,41 @@ static CUresult mf_cuda_materialize_pytorch_baseline_locked(mf_cuda_object* modu
     result = CUDA_ERROR_UNKNOWN;
   }
   if (result == CUDA_SUCCESS) {
+    const uint8_t previous_cached = mf_module_uses_baseline_cache[module_record->aux];
+    uint8_t inserted_into_cache = UINT8_C(0);
+    if (materialized_variant == UINT32_C(0)) {
+      uint32_t owner_ctx = module_record->owner_context;
+      mf_cuda_object* owner_ctx_rec = (mf_cuda_object*)0;
+      if (owner_ctx == MF_CUDA_INDEX_NONE) {
+        (void)mf_cuda_current_locked(&owner_ctx, &owner_ctx_rec);
+      } else if (owner_ctx < MF_CUDA_OBJECT_CAPACITY &&
+                 mf_cuda_global.contexts[owner_ctx].active != UINT32_C(0)) {
+        owner_ctx_rec = &mf_cuda_global.contexts[owner_ctx];
+      }
+      if (owner_ctx_rec != (mf_cuda_object*)0) {
+        const uint32_t owner_gen = owner_ctx_rec->generation;
+        uint32_t cache_idx = UINT32_C(0);
+        for (cache_idx = UINT32_C(0); cache_idx < MF_CUDA_BASELINE_CACHE_CAPACITY; ++cache_idx) {
+          if (mf_cuda_baseline_cache[cache_idx].active == UINT32_C(0)) {
+            mf_cuda_baseline_cache_entry* entry = &mf_cuda_baseline_cache[cache_idx];
+            entry->remote_id = completion.result_id;
+            entry->remote_generation = completion.result_generation;
+            entry->artifact_id = artifact_id;
+            entry->artifact_generation = artifact_generation;
+            entry->context_index = owner_ctx;
+            entry->context_generation = owner_gen;
+            entry->operation = operation;
+            entry->variant = materialized_variant;
+            entry->active = UINT32_C(1);
+            inserted_into_cache = UINT8_C(1);
+            break;
+          }
+        }
+      }
+    }
     mf_module_materialized_operation[module_record->aux] = operation;
     mf_module_materialized_variant[module_record->aux] = materialized_variant;
+    mf_module_uses_baseline_cache[module_record->aux] = inserted_into_cache;
     module_record->remote_id = completion.result_id;
     module_record->remote_generation = completion.result_generation;
     module_record->materialized_id = artifact_id;
@@ -114,7 +183,7 @@ static CUresult mf_cuda_materialize_pytorch_baseline_locked(mf_cuda_object* modu
               (unsigned long long)completion.result_id,
               (unsigned long long)completion.result_generation);
     }
-    {
+    if (previous_cached == UINT8_C(0)) {
       const uint64_t retired_remote_id =
           previous_remote_id == completion.result_id &&
                   previous_remote_generation == completion.result_generation
@@ -2861,6 +2930,26 @@ daemon_launch:
     command.arguments[1] = function_record->remote_id;
     command.arguments[2] = argument_id;
     command.arguments[3] = argument_generation;
+    if (stream_record != (mf_cuda_object*)0) {
+      const uint32_t stream_index = (uint32_t)(stream_record - mf_cuda_global.streams);
+      uint32_t captured = UINT32_C(0);
+      result = mf_cuda_graph_try_record_launch(
+          stream_index, stream_record->generation, &command, &arguments, context_index,
+          context->generation, function_record->aux, module_record->generation,
+          normalized_buffer_count, memory_indices, memory_generations, &captured);
+      if (captured != UINT32_C(0)) {
+        if (argument_id != UINT64_C(0) && argument_cached == UINT32_C(0)) {
+          (void)mf_cuda_control_locked(MF_CLIENT_CONTROL_ARGUMENT_BLOCK_RELEASE_V1, UINT16_C(0),
+                                       argument_id, argument_generation, (const void*)0,
+                                       UINT64_C(0), (uint64_t*)0, (uint64_t*)0);
+        }
+        (void)stream_last_request;
+        mf_cuda_queue_unlock();
+        return result;
+      }
+    }
+  }
+  if (result == CUDA_SUCCESS) {
     pending.kind = (uint32_t)MF_CUDA_PENDING_LAUNCH;
     pending.defer_error = UINT32_C(1);
     pending.context_index = context_index;

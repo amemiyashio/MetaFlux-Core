@@ -12,6 +12,10 @@
 #include <stdlib.h>
 #include <stdio.h>
 
+extern CUresult mf_cuda_stream_create_with_priority(CUstream* stream, unsigned int flags,
+                                                    int priority);
+extern CUresult mf_cuda_stream_get_priority(CUstream stream, int* priority);
+
 static CUresult mf_gap_hit(const char* name) {
   if (getenv("METAFLUX_TRACE_STUBS") != NULL) {
     fprintf(stderr, "MF_GAP_CALL %s\n", name);
@@ -698,9 +702,15 @@ static const struct {
 };
 
 void* mf_cuda_gap_lookup(const char* symbol) {
+  if (strcmp(symbol, "cuStreamCreateWithPriority") == 0) {
+    return __extension__((void*)(mf_cuda_stream_create_with_priority));
+  }
+  if (strcmp(symbol, "cuStreamGetPriority") == 0) {
+    return __extension__((void*)(mf_cuda_stream_get_priority));
+  }
   for (size_t i = 0; i < sizeof(mf_cuda_gap_table) / sizeof(mf_cuda_gap_table[0]); ++i) {
     if (strcmp(symbol, mf_cuda_gap_table[i].name) == 0) {
-      return (void*)mf_cuda_gap_table[i].fn;
+      return __extension__((void*)(mf_cuda_gap_table[i].fn));
     }
   }
   return (void*)0;

@@ -737,32 +737,16 @@ CUresult cuGraphAddNode(CUgraphNode* graph_node, CUgraph graph, const CUgraphNod
 }
 
 CUresult cuGraphExecGetFlags(CUgraphExec graph_exec, unsigned long long* flags) {
-  (void)graph_exec;
-  if (flags == (unsigned long long*)0) {
-    return CUDA_ERROR_INVALID_VALUE;
-  }
-  *flags = UINT64_C(0);
-  return CUDA_SUCCESS;
+  return mf_cuda_graph_exec_get_flags(graph_exec, flags);
 }
 
 CUresult cuGraphInstantiateWithParams(CUgraphExec* graph_exec, CUgraph graph,
                                       CUDA_GRAPH_INSTANTIATE_PARAMS* instantiate_params) {
-  (void)graph;
-  if (graph_exec == (CUgraphExec*)0) {
-    return CUDA_ERROR_INVALID_VALUE;
-  }
-  *graph_exec = (CUgraphExec)(uintptr_t)UINT64_C(0x4D464345);
-  if (instantiate_params != (CUDA_GRAPH_INSTANTIATE_PARAMS*)0) {
-    instantiate_params->result_out = CUDA_GRAPH_INSTANTIATE_SUCCESS;
-    instantiate_params->hErrNode_out = (CUgraphNode)0;
-  }
-  return CUDA_SUCCESS;
+  return mf_cuda_graph_instantiate_with_params(graph_exec, graph, instantiate_params);
 }
 
 CUresult cuGraphUpload(CUgraphExec graph_exec, CUstream stream) {
-  (void)graph_exec;
-  (void)stream;
-  return CUDA_SUCCESS;
+  return mf_cuda_graph_upload(graph_exec, stream);
 }
 
 CUresult cuGraphNodeSetEnabled(CUgraphNode node, int enabled) {
@@ -780,65 +764,30 @@ CUresult cuGraphNodeGetEnabled(CUgraphNode node, int* enabled) {
   return CUDA_SUCCESS;
 }
 
-/* User objects mint detached tokens and refcounts are bookkeeping only: the
-   destroy callback never fires in the managed backend. MetaFlux-strengthened
-   behavior that keeps framework initialization probing alive. */
 CUresult cuUserObjectCreate(CUuserObject* object_out, void* ptr, CUhostFn destroy,
                             unsigned int initial_refcount, unsigned int flags) {
-  (void)ptr;
-  (void)destroy;
-  (void)initial_refcount;
-  (void)flags;
-  if (object_out == (CUuserObject*)0) {
-    return CUDA_ERROR_INVALID_VALUE;
-  }
-  *object_out = (CUuserObject)(uintptr_t)UINT64_C(0x4D464355);
-  return CUDA_SUCCESS;
+  return mf_cuda_user_object_create(object_out, ptr, destroy, initial_refcount, flags);
 }
 
 CUresult cuUserObjectRetain(CUuserObject object, unsigned int count) {
-  (void)object;
-  (void)count;
-  return CUDA_SUCCESS;
+  return mf_cuda_user_object_retain(object, count);
 }
 
 CUresult cuUserObjectRelease(CUuserObject object, unsigned int count) {
-  (void)object;
-  (void)count;
-  return CUDA_SUCCESS;
+  return mf_cuda_user_object_release(object, count);
 }
 
 CUresult cuGraphRetainUserObject(CUgraph graph, CUuserObject object, unsigned int count,
                                  unsigned int flags) {
-  (void)graph;
-  (void)object;
-  (void)count;
-  (void)flags;
-  return CUDA_SUCCESS;
+  return mf_cuda_graph_retain_user_object(graph, object, count, flags);
 }
 
 CUresult cuGraphReleaseUserObject(CUgraph graph, CUuserObject object, unsigned int count) {
-  (void)graph;
-  (void)object;
-  (void)count;
-  return CUDA_SUCCESS;
+  return mf_cuda_graph_release_user_object(graph, object, count);
 }
 
-/* Debug dumps describe the inert graph stack: an empty dot document. */
 CUresult cuGraphDebugDotPrint(CUgraph graph, const char* path, unsigned int flags) {
-  FILE* dot = (FILE*)0;
-  (void)graph;
-  (void)flags;
-  if (path == (const char*)0 || path[0] == '\0') {
-    return CUDA_ERROR_INVALID_VALUE;
-  }
-  dot = fopen(path, "w");
-  if (dot == (FILE*)0) {
-    return CUDA_ERROR_NOT_FOUND;
-  }
-  (void)fprintf(dot, "digraph {}\n");
-  (void)fclose(dot);
-  return CUDA_SUCCESS;
+  return mf_cuda_graph_debug_dot_print(graph, path, flags);
 }
 
 CUresult cuGraphKernelNodeSetAttribute(CUgraphNode node, CUfunction_attribute attrib,
@@ -868,15 +817,7 @@ CUresult cuGraphKernelNodeCopyAttributes(CUgraphNode destination, CUgraphNode so
 
 CUresult cuGraphExecUpdate(CUgraphExec graph_exec, CUgraph graph,
                            CUgraphExecUpdateResultInfo* result_info) {
-  (void)graph_exec;
-  (void)graph;
-  if (result_info == (CUgraphExecUpdateResultInfo*)0) {
-    return CUDA_ERROR_INVALID_VALUE;
-  }
-  result_info->result = CU_GRAPH_EXEC_UPDATE_SUCCESS;
-  result_info->errorNode = (CUgraphNode)0;
-  result_info->errorFromNode = (CUgraphNode)0;
-  return CUDA_SUCCESS;
+  return mf_cuda_graph_exec_update(graph_exec, graph, result_info);
 }
 
 /* Capture bookkeeping is thread-local and real: stream capture itself is
@@ -1018,22 +959,11 @@ CUresult cuStreamUpdateCaptureDependencies(CUstream stream, CUuserObject* depend
 
 CUresult cuStreamGetCaptureInfo(CUstream stream, CUstreamCaptureStatus* capture_status,
                                 cuuint64_t* pid) {
-  (void)stream;
-  if (capture_status == (CUstreamCaptureStatus*)0 || pid == (cuuint64_t*)0) {
-    return CUDA_ERROR_INVALID_VALUE;
-  }
-  *capture_status = CU_STREAM_CAPTURE_STATUS_NONE;
-  *pid = UINT64_C(0);
-  return CUDA_SUCCESS;
+  return mf_cuda_stream_get_capture_info_v1(stream, capture_status, pid);
 }
 
 CUresult cuStreamIsCapturing(CUstream stream, CUstreamCaptureStatus* capture_status) {
-  (void)stream;
-  if (capture_status == (CUstreamCaptureStatus*)0) {
-    return CUDA_ERROR_INVALID_VALUE;
-  }
-  *capture_status = CU_STREAM_CAPTURE_STATUS_NONE;
-  return CUDA_SUCCESS;
+  return mf_cuda_stream_is_capturing(stream, capture_status);
 }
 
 CUresult cuDeviceGetUuid(CUuuid* uuid, CUdevice device) {

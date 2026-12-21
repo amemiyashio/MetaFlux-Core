@@ -1,6 +1,8 @@
 #include "provider_internal.h"
 
 uint8_t mf_module_deferred[MF_CUDA_MODULE_CAPACITY];
+uint8_t mf_module_uses_baseline_cache[MF_CUDA_MODULE_CAPACITY];
+mf_cuda_baseline_cache_entry mf_cuda_baseline_cache[MF_CUDA_BASELINE_CACHE_CAPACITY];
 uint32_t mf_module_kernel_operation[MF_CUDA_MODULE_CAPACITY];
 uint32_t mf_module_materialized_operation[MF_CUDA_MODULE_CAPACITY];
 uint32_t mf_module_materialized_variant[MF_CUDA_MODULE_CAPACITY];
@@ -22,6 +24,8 @@ static size_t mf_kernel_arena_used;
 #if defined(METAFLUX_PROVIDER_TESTING)
 void mf_cuda_module_reset_test_state_locked(void) {
   (void)memset(mf_module_deferred, 0, sizeof(mf_module_deferred));
+  (void)memset(mf_module_uses_baseline_cache, 0, sizeof(mf_module_uses_baseline_cache));
+  (void)memset(mf_cuda_baseline_cache, 0, sizeof(mf_cuda_baseline_cache));
   (void)memset(mf_module_kernel_operation, 0, sizeof(mf_module_kernel_operation));
   (void)memset(mf_module_materialized_operation, 0, sizeof(mf_module_materialized_operation));
   (void)memset(mf_module_materialized_variant, 0, sizeof(mf_module_materialized_variant));

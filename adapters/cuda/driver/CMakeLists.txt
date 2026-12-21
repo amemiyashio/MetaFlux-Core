@@ -144,6 +144,7 @@ set(
   "${CMAKE_CURRENT_SOURCE_DIR}/src/provider_context.c"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/provider_module.c"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/provider_memory_stream.c"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/provider_graph.c"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/provider_launch.c"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/provider_stubs.c"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/provider_gap_stubs.c"

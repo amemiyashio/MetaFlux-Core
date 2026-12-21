@@ -62,6 +62,7 @@ int mf_cuda_entry_trace_enabled(void);
 #define MF_CUDA_PENDING_CAPACITY UINT32_C(128)
 #define MF_CUDA_ARGUMENT_CACHE_CAPACITY UINT32_C(64)
 #define MF_CUDA_COPY_CACHE_CAPACITY UINT32_C(64)
+#define MF_CUDA_BASELINE_CACHE_CAPACITY UINT32_C(64)
 #define MF_CUDA_LAUNCH_ARGUMENT_CAPACITY UINT32_C(64)
 #define MF_CUDA_LAUNCH_BUFFER_CAPACITY UINT32_C(32)
 #define MF_CUDA_NORMALIZED_KIND_U32 UINT32_C(1)
@@ -381,8 +382,23 @@ extern mf_cuda_state mf_cuda_global;
 extern mf_cuda_direct_registration_override mf_cuda_test_direct_registration;
 #endif
 
+typedef struct mf_cuda_baseline_cache_entry {
+  uint64_t remote_id;
+  uint64_t remote_generation;
+  uint64_t artifact_id;
+  uint64_t artifact_generation;
+  uint32_t context_index;
+  uint32_t context_generation;
+  uint32_t operation;
+  uint32_t variant;
+  uint32_t active;
+  uint32_t reserved;
+} mf_cuda_baseline_cache_entry;
+
 /* Shared module/function metadata tables (defined in provider_module.c). */
 extern uint8_t mf_module_deferred[MF_CUDA_MODULE_CAPACITY];
+extern uint8_t mf_module_uses_baseline_cache[MF_CUDA_MODULE_CAPACITY];
+extern mf_cuda_baseline_cache_entry mf_cuda_baseline_cache[MF_CUDA_BASELINE_CACHE_CAPACITY];
 extern uint32_t mf_module_kernel_operation[MF_CUDA_MODULE_CAPACITY];
 extern uint32_t mf_module_materialized_operation[MF_CUDA_MODULE_CAPACITY];
 extern uint32_t mf_module_materialized_variant[MF_CUDA_MODULE_CAPACITY];
@@ -485,12 +501,72 @@ size_t mf_cuda_string_length(const char* text, size_t limit);
 
 /* Context resource release helpers (provider_context.c). */
 CUresult mf_cuda_release_module_locked(uint32_t module_index, mf_cuda_object* record);
+CUresult mf_cuda_release_baseline_cache_locked(uint32_t context_index, uint32_t context_generation);
 CUresult mf_cuda_retire_materialized_variant_locked(uint32_t module_index,
                                                     uint32_t module_generation, uint64_t remote_id,
                                                     uint64_t remote_generation,
                                                     uint64_t artifact_id,
                                                     uint64_t artifact_generation);
 CUresult mf_cuda_release_memory_locked(uint32_t memory_index, mf_cuda_object* record);
+
+/* Stream priority, copy replay, and event helpers (provider_memory_stream.c). */
+CUresult mf_cuda_stream_create_with_priority(CUstream* stream, unsigned int flags, int priority);
+CUresult mf_cuda_stream_get_priority(CUstream stream, int* priority);
+CUresult mf_cuda_copy_replay(uint32_t direction, CUdeviceptr destination_device,
+                             void* destination_host, CUdeviceptr source_device,
+                             const void* source_host, size_t bytes, CUstream stream,
+                             uint32_t per_thread_default);
+CUresult mf_cuda_event_record_with_flags(CUevent event, CUstream stream, unsigned int flags);
+CUresult mf_cuda_event_record_with_flags_ptsz(CUevent event, CUstream stream, unsigned int flags);
+
+/* CUDA Graph capture, instantiation, replay, and user object helpers (provider_graph.c). */
+void mf_cuda_graph_reset_capture_state(void);
+void mf_cuda_graph_clear_stream_capture(uint32_t stream_index, uint32_t stream_generation);
+int mf_cuda_graph_stream_is_capturing(uint32_t stream_index, uint32_t stream_generation);
+CUresult mf_cuda_graph_try_record_launch(
+    uint32_t stream_index, uint32_t stream_generation, const mf_cuda_command* command,
+    const mf_cuda_add_argument_block* arguments, uint32_t context_index,
+    uint32_t context_generation, uint32_t module_index, uint32_t module_generation,
+    uint32_t buffer_count, const uint32_t memory_indices[MF_CUDA_LAUNCH_BUFFER_CAPACITY],
+    const uint32_t memory_generations[MF_CUDA_LAUNCH_BUFFER_CAPACITY], uint32_t* out_captured);
+CUresult mf_cuda_graph_try_record_copy(uint32_t stream_index, uint32_t stream_generation,
+                                       uint32_t direction, CUdeviceptr destination_device,
+                                       void* destination_host, CUdeviceptr source_device,
+                                       const void* source_host, size_t bytes,
+                                       uint32_t* out_captured);
+CUresult mf_cuda_graph_try_record_event_record(uint32_t stream_index, uint32_t stream_generation,
+                                               CUevent event, uint32_t* out_captured);
+CUresult mf_cuda_graph_try_record_event_wait(uint32_t stream_index, uint32_t stream_generation,
+                                             CUevent event, unsigned int flags,
+                                             uint32_t* out_captured);
+CUresult mf_cuda_stream_begin_capture(CUstream stream, CUstreamCaptureMode mode);
+CUresult mf_cuda_stream_end_capture(CUstream stream, CUgraph* out_graph);
+CUresult mf_cuda_stream_is_capturing(CUstream stream, CUstreamCaptureStatus* capture_status);
+CUresult mf_cuda_stream_get_capture_info_v1(CUstream stream, CUstreamCaptureStatus* capture_status,
+                                            cuuint64_t* pid);
+CUresult mf_cuda_graph_create(CUgraph* out_graph, unsigned int flags);
+CUresult mf_cuda_graph_destroy(CUgraph graph_handle);
+CUresult mf_cuda_graph_instantiate_with_flags(CUgraphExec* out_exec, CUgraph graph_handle,
+                                              unsigned long long flags);
+CUresult mf_cuda_graph_instantiate_with_params(CUgraphExec* out_exec, CUgraph graph_handle,
+                                               CUDA_GRAPH_INSTANTIATE_PARAMS* params);
+CUresult mf_cuda_graph_exec_destroy(CUgraphExec exec_handle);
+CUresult mf_cuda_graph_exec_get_flags(CUgraphExec exec_handle, unsigned long long* flags);
+CUresult mf_cuda_graph_upload(CUgraphExec exec_handle, CUstream stream);
+CUresult mf_cuda_graph_exec_update(CUgraphExec exec_handle, CUgraph graph_handle,
+                                   CUgraphExecUpdateResultInfo* result_info);
+CUresult mf_cuda_graph_launch(CUgraphExec exec_handle, CUstream stream);
+CUresult mf_cuda_graph_launch_ptsz(CUgraphExec exec_handle, CUstream stream);
+CUresult mf_cuda_user_object_create(CUuserObject* object_out, void* ptr, CUhostFn destroy,
+                                    unsigned int initial_refcount, unsigned int flags);
+CUresult mf_cuda_user_object_retain(CUuserObject object, unsigned int count);
+CUresult mf_cuda_user_object_release(CUuserObject object, unsigned int count);
+CUresult mf_cuda_graph_retain_user_object(CUgraph graph_handle, CUuserObject object,
+                                          unsigned int count, unsigned int flags);
+CUresult mf_cuda_graph_release_user_object(CUgraph graph_handle, CUuserObject object,
+                                           unsigned int count);
+CUresult mf_cuda_graph_debug_dot_print(CUgraph graph_handle, const char* path, unsigned int flags);
+void* mf_cuda_graph_proc_lookup(const char* symbol, int cuda_version, cuuint64_t flags);
 
 /* Module/fatbin test reset helper (provider_module.c). */
 #if defined(METAFLUX_PROVIDER_TESTING)

@@ -1022,6 +1022,7 @@ CUresult mf_cuda_visible_ordinal_locked(uint32_t registry_index, CUdevice* out_d
 
 void mf_cuda_close_locked(void) {
   mf_cuda_global.closing = UINT32_C(1);
+  mf_cuda_graph_reset_capture_state();
   while (atomic_load_explicit(&mf_cuda_global.active_waiters, memory_order_acquire) !=
          UINT32_C(0)) {
     mf_cuda_unlock();

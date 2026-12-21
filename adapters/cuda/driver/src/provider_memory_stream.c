@@ -188,6 +188,19 @@ static CUresult mf_cuda_copy(uint32_t direction, CUdeviceptr destination_device,
        (source_memory != (mf_cuda_object*)0 && source_memory->owner_context != context_index))) {
     result = CUDA_ERROR_INVALID_CONTEXT;
   }
+  if (result == CUDA_SUCCESS && stream_record != (mf_cuda_object*)0) {
+    const uint32_t cap_stream_index = (uint32_t)(stream_record - mf_cuda_global.streams);
+    uint32_t captured = UINT32_C(0);
+    result = mf_cuda_graph_try_record_copy(cap_stream_index, stream_record->generation, direction,
+                                           destination_device, destination_host, source_device,
+                                           source_host, bytes, &captured);
+    if (captured != UINT32_C(0)) {
+      mf_client_payload_close_v1(&host_payload);
+      (void)stream_last_request;
+      mf_cuda_queue_unlock();
+      return result;
+    }
+  }
   if (result == CUDA_SUCCESS && mf_cuda_global.cdev_active == UINT32_C(0) &&
       direction != MF_CUDA_COPY_D2D &&
       mf_cuda_global.direct_host_copy_ready != UINT32_C(0) &&
@@ -450,6 +463,14 @@ CUresult cuMemcpyDtoDAsync_v2_ptsz(CUdeviceptr destination, CUdeviceptr source, 
                       stream, UINT32_C(1), UINT32_C(1));
 }
 
+CUresult mf_cuda_copy_replay(uint32_t direction, CUdeviceptr destination_device,
+                             void* destination_host, CUdeviceptr source_device,
+                             const void* source_host, size_t bytes, CUstream stream,
+                             uint32_t per_thread_default) {
+  return mf_cuda_copy(direction, destination_device, destination_host, source_device, source_host,
+                      bytes, stream, UINT32_C(1), per_thread_default);
+}
+
 CUresult cuStreamCreate(CUstream* stream, unsigned int flags) {
   uint32_t context_index = 0;
   uint32_t stream_index = 0;
@@ -478,6 +499,34 @@ CUresult cuStreamCreate(CUstream* stream, unsigned int flags) {
     record->flags = flags;
     *stream =
         (CUstream)(uintptr_t)mf_cuda_token(MF_CUDA_TAG_STREAM, stream_index, record->generation);
+  }
+  mf_cuda_unlock();
+  return result;
+}
+
+CUresult mf_cuda_stream_create_with_priority(CUstream* stream, unsigned int flags, int priority) {
+  (void)priority;
+  return cuStreamCreate(stream, flags);
+}
+
+CUresult mf_cuda_stream_get_priority(CUstream stream, int* priority) {
+  uint32_t context_index = 0;
+  mf_cuda_object* context = (mf_cuda_object*)0;
+  mf_cuda_object* stream_record = (mf_cuda_object*)0;
+  CUresult result = CUDA_SUCCESS;
+  if (priority == (int*)0) {
+    return CUDA_ERROR_INVALID_VALUE;
+  }
+  mf_cuda_lock();
+  result = mf_cuda_require_locked();
+  if (result == CUDA_SUCCESS) {
+    result = mf_cuda_current_locked(&context_index, &context);
+  }
+  if (result == CUDA_SUCCESS) {
+    result = mf_cuda_stream_locked(stream, context_index, &stream_record);
+  }
+  if (result == CUDA_SUCCESS) {
+    *priority = 0;
   }
   mf_cuda_unlock();
   return result;
@@ -544,6 +593,13 @@ static CUresult mf_cuda_stream_synchronize(CUstream stream, uint32_t per_thread_
                                          &stream_index, &stream_generation, &target_request);
   }
   if (result == CUDA_SUCCESS) {
+    if (stream_record != (mf_cuda_object*)0 &&
+        mf_cuda_graph_stream_is_capturing((uint32_t)(stream_record - mf_cuda_global.streams),
+                                          stream_record->generation) != 0) {
+      result = CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED;
+    }
+  }
+  if (result == CUDA_SUCCESS) {
     result = mf_cuda_drain_through_locked(target_request);
     if (result == CUDA_SUCCESS) {
       result = mf_cuda_take_async_error_locked(context_index, context->generation, UINT32_C(1),
@@ -580,6 +636,7 @@ CUresult cuStreamDestroy_v2(CUstream stream) {
   }
   if (result == CUDA_SUCCESS) {
     const uint32_t stream_index = (uint32_t)(stream_record - mf_cuda_global.streams);
+    mf_cuda_graph_clear_stream_capture(stream_index, stream_record->generation);
     result = mf_cuda_clear_async_errors_locked(context_index, context->generation, UINT32_C(1),
                                                stream_index, stream_record->generation,
                                                stream_record->last_request);
@@ -661,6 +718,17 @@ static CUresult mf_cuda_event_record(CUevent event, CUstream stream, uint32_t pe
                                          &pending.stream_index, &pending.stream_generation,
                                          &stream_last_request);
   }
+  if (result == CUDA_SUCCESS && stream_record != (mf_cuda_object*)0) {
+    const uint32_t cap_stream_index = (uint32_t)(stream_record - mf_cuda_global.streams);
+    uint32_t captured = UINT32_C(0);
+    result = mf_cuda_graph_try_record_event_record(cap_stream_index, stream_record->generation,
+                                                   event, &captured);
+    if (captured != UINT32_C(0)) {
+      (void)stream_last_request;
+      mf_cuda_queue_unlock();
+      return result;
+    }
+  }
   if (result == CUDA_SUCCESS) {
     result = mf_cuda_next_timeline_locked(&timeline);
   }
@@ -697,6 +765,20 @@ CUresult cuEventRecord_ptsz(CUevent event, CUstream stream) {
   return mf_cuda_event_record(event, stream, UINT32_C(1));
 }
 
+CUresult mf_cuda_event_record_with_flags(CUevent event, CUstream stream, unsigned int flags) {
+  if ((flags & ~1U) != 0U) {
+    return CUDA_ERROR_INVALID_VALUE;
+  }
+  return mf_cuda_event_record(event, stream, UINT32_C(0));
+}
+
+CUresult mf_cuda_event_record_with_flags_ptsz(CUevent event, CUstream stream, unsigned int flags) {
+  if ((flags & ~1U) != 0U) {
+    return CUDA_ERROR_INVALID_VALUE;
+  }
+  return mf_cuda_event_record(event, stream, UINT32_C(1));
+}
+
 static CUresult mf_cuda_stream_wait_event(CUstream stream, CUevent event, unsigned int flags,
                                           uint32_t per_thread_default) {
   uint32_t context_index = 0;
@@ -730,6 +812,17 @@ static CUresult mf_cuda_stream_wait_event(CUstream stream, CUevent event, unsign
     result = mf_cuda_stream_scope_locked(context_index, context, stream_record, per_thread_default,
                                          &pending.stream_index, &pending.stream_generation,
                                          &stream_last_request);
+  }
+  if (result == CUDA_SUCCESS && stream_record != (mf_cuda_object*)0) {
+    const uint32_t cap_stream_index = (uint32_t)(stream_record - mf_cuda_global.streams);
+    uint32_t captured = UINT32_C(0);
+    result = mf_cuda_graph_try_record_event_wait(cap_stream_index, stream_record->generation, event,
+                                                 flags, &captured);
+    if (captured != UINT32_C(0)) {
+      (void)stream_last_request;
+      mf_cuda_queue_unlock();
+      return result;
+    }
   }
   if (result == CUDA_SUCCESS && event_record->aux != UINT32_C(0)) {
     command.target = event_record->remote_id;

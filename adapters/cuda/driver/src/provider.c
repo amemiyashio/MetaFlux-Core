@@ -24,6 +24,24 @@ static const mf_cuda_error_entry mf_cuda_errors[] = {
     {CUDA_ERROR_CONTEXT_IS_DESTROYED, "CUDA_ERROR_CONTEXT_IS_DESTROYED", "context is destroyed"},
     {CUDA_ERROR_NOT_SUPPORTED, "CUDA_ERROR_NOT_SUPPORTED", "operation not supported"},
     {CUDA_ERROR_SYSTEM_NOT_READY, "CUDA_ERROR_SYSTEM_NOT_READY", "runtime transport not ready"},
+    {CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED, "CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED",
+     "operation not permitted when stream is capturing"},
+    {CUDA_ERROR_STREAM_CAPTURE_INVALIDATED, "CUDA_ERROR_STREAM_CAPTURE_INVALIDATED",
+     "stream capture invalidated by a previous error"},
+    {CUDA_ERROR_STREAM_CAPTURE_MERGE, "CUDA_ERROR_STREAM_CAPTURE_MERGE",
+     "stream capture merge error"},
+    {CUDA_ERROR_STREAM_CAPTURE_UNMATCHED, "CUDA_ERROR_STREAM_CAPTURE_UNMATCHED",
+     "stream capture unmatched"},
+    {CUDA_ERROR_STREAM_CAPTURE_UNJOINED, "CUDA_ERROR_STREAM_CAPTURE_UNJOINED",
+     "stream capture unjoined"},
+    {CUDA_ERROR_STREAM_CAPTURE_ISOLATION, "CUDA_ERROR_STREAM_CAPTURE_ISOLATION",
+     "stream capture isolation error"},
+    {CUDA_ERROR_STREAM_CAPTURE_IMPLICIT, "CUDA_ERROR_STREAM_CAPTURE_IMPLICIT",
+     "operation not permitted on implicit stream capture"},
+    {CUDA_ERROR_CAPTURED_EVENT, "CUDA_ERROR_CAPTURED_EVENT",
+     "operation not permitted on an event last recorded in a capturing stream"},
+    {CUDA_ERROR_STREAM_CAPTURE_WRONG_THREAD, "CUDA_ERROR_STREAM_CAPTURE_WRONG_THREAD",
+     "stream capture ended on a different thread than it started"},
     {CUDA_ERROR_UNKNOWN, "CUDA_ERROR_UNKNOWN", "unknown error"}};
 
 CUresult cuGetErrorName(CUresult error, const char** name) {
@@ -186,6 +204,17 @@ CUresult cuGetProcAddress_v2(const char* symbol, void** function, int cuda_versi
     return CUDA_ERROR_INVALID_VALUE;
   }
   *function = (void*)0;
+  {
+    void* graph_fn = mf_cuda_graph_proc_lookup(symbol, cuda_version, flags);
+    if (graph_fn != (void*)0) {
+      *function = graph_fn;
+      query_result = CU_GET_PROC_ADDRESS_SUCCESS;
+      if (symbol_status != (CUdriverProcAddressQueryResult*)0) {
+        *symbol_status = query_result;
+      }
+      return CUDA_SUCCESS;
+    }
+  }
   selected_symbol = mf_cuda_versioned_symbol(symbol, cuda_version);
   entry = mf_cuda_find_symbol(selected_symbol);
   if (entry == (const mf_cuda_symbol_entry*)0) {

@@ -1319,6 +1319,13 @@ static int mf_cuda_run_direct_registration_tests(mf_cuda_provider_test_transport
   return result;
 }
 
+static void mf_test_user_object_destroy(void* user_data) {
+  uint32_t* counter = (uint32_t*)user_data;
+  if (counter != (uint32_t*)0) {
+    *counter += UINT32_C(1);
+  }
+}
+
 int main(void) {
   static const char ptx[] = ".version 9.0\n.target sm_70\n.visible .entry add_u32() { ret; }\n";
   const uint32_t left_values[] = {1, 2, 3, 4, 5, 6, 7, 8};
@@ -2606,6 +2613,231 @@ int main(void) {
   device_left = (CUdeviceptr)0;
   device_right = (CUdeviceptr)0;
   device_output = (CUdeviceptr)0;
+
+  /* Stream priority and CUDA Graph capture, instantiation, replay, and
+     reference-counted user object lifecycle via cuGetProcAddress_v2. */
+  {
+    typedef CUresult (*mf_stream_create_prio_fn)(CUstream*, unsigned int, int);
+    typedef CUresult (*mf_stream_get_prio_fn)(CUstream, int*);
+    typedef CUresult (*mf_stream_begin_capture_fn)(CUstream, CUstreamCaptureMode);
+    typedef CUresult (*mf_stream_end_capture_fn)(CUstream, CUgraph*);
+    typedef CUresult (*mf_stream_get_capture_info_v2_fn)(CUstream, CUstreamCaptureStatus*,
+                                                         cuuint64_t*, CUgraph*, const CUgraphNode**,
+                                                         size_t*);
+    typedef CUresult (*mf_stream_get_capture_info_v3_fn)(CUstream, CUstreamCaptureStatus*,
+                                                         cuuint64_t*, CUgraph*, const CUgraphNode**,
+                                                         const CUgraphEdgeData**, size_t*);
+    typedef CUresult (*mf_graph_get_nodes_fn)(CUgraph, CUgraphNode*, size_t*);
+    typedef CUresult (*mf_graph_launch_fn)(CUgraphExec, CUstream);
+    typedef CUresult (*mf_graph_destroy_fn)(CUgraph);
+    typedef CUresult (*mf_graph_exec_destroy_fn)(CUgraphExec);
+
+    void* fn_ptr = (void*)0;
+    CUdriverProcAddressQueryResult qres = CU_GET_PROC_ADDRESS_SYMBOL_NOT_FOUND;
+    mf_stream_create_prio_fn fn_stream_create_prio = (mf_stream_create_prio_fn)0;
+    mf_stream_get_prio_fn fn_stream_get_prio = (mf_stream_get_prio_fn)0;
+    mf_stream_begin_capture_fn fn_begin_capture = (mf_stream_begin_capture_fn)0;
+    mf_stream_end_capture_fn fn_end_capture = (mf_stream_end_capture_fn)0;
+    mf_stream_get_capture_info_v2_fn fn_capture_info_v2 = (mf_stream_get_capture_info_v2_fn)0;
+    mf_stream_get_capture_info_v3_fn fn_capture_info_v3 = (mf_stream_get_capture_info_v3_fn)0;
+    mf_graph_get_nodes_fn fn_graph_get_nodes = (mf_graph_get_nodes_fn)0;
+    mf_graph_launch_fn fn_graph_launch = (mf_graph_launch_fn)0;
+    mf_graph_destroy_fn fn_graph_destroy = (mf_graph_destroy_fn)0;
+    mf_graph_exec_destroy_fn fn_graph_exec_destroy = (mf_graph_exec_destroy_fn)0;
+    CUstream cap_stream = (CUstream)0;
+    int prio = -1;
+    CUstreamCaptureStatus cap_status = CU_STREAM_CAPTURE_STATUS_NONE;
+    cuuint64_t cap_id = UINT64_C(0);
+    CUgraph cap_graph_peek = (CUgraph)0;
+    CUgraph captured_graph = (CUgraph)0;
+    CUgraphExec graph_exec = (CUgraphExec)0;
+    CUDA_GRAPH_INSTANTIATE_PARAMS inst_params;
+    CUuserObject user_obj = (CUuserObject)0;
+    uint32_t user_obj_destroyed = UINT32_C(0);
+    size_t node_count = (size_t)0;
+    uint32_t graph_left[4] = {10U, 20U, 30U, 40U};
+    uint32_t graph_right[4] = {1U, 2U, 3U, 4U};
+    uint32_t graph_out[4] = {0U, 0U, 0U, 0U};
+    uint32_t graph_copy[4] = {0U, 0U, 0U, 0U};
+    unsigned int graph_count = UINT32_C(4);
+    void* graph_parameters[4] = {&device_output, &device_left, &device_right, &graph_count};
+
+    mf_cuda_provider_test_reset_v1();
+    MF_TEST_REQUIRE(mf_cuda_provider_test_install_transport_v1(&transport) == 0 &&
+                        cuInit(UINT32_C(0)) == CUDA_SUCCESS &&
+                        cuDeviceGet(&device, 0) == CUDA_SUCCESS &&
+                        cuCtxCreate_v2(&context, UINT32_C(0), device) == CUDA_SUCCESS &&
+                        cuMemAlloc_v2(&device_left, sizeof(graph_left)) == CUDA_SUCCESS &&
+                        cuMemAlloc_v2(&device_right, sizeof(graph_right)) == CUDA_SUCCESS &&
+                        cuMemAlloc_v2(&device_output, sizeof(graph_out)) == CUDA_SUCCESS &&
+                        cuMemAlloc_v2(&device_copy, sizeof(graph_copy)) == CUDA_SUCCESS &&
+                        cuModuleLoadData(&module, ptx) == CUDA_SUCCESS &&
+                        cuModuleGetFunction(&function, module, "add_u32") == CUDA_SUCCESS,
+                    140);
+
+    MF_TEST_REQUIRE(cuGetProcAddress_v2("cuStreamCreateWithPriority", &fn_ptr, 12000, UINT64_C(0),
+                                        &qres) == CUDA_SUCCESS &&
+                        qres == CU_GET_PROC_ADDRESS_SUCCESS && fn_ptr != (void*)0,
+                    141);
+    fn_stream_create_prio = __extension__((mf_stream_create_prio_fn)fn_ptr);
+    MF_TEST_REQUIRE(cuGetProcAddress_v2("cuStreamGetPriority", &fn_ptr, 12000, UINT64_C(0),
+                                        &qres) == CUDA_SUCCESS &&
+                        qres == CU_GET_PROC_ADDRESS_SUCCESS && fn_ptr != (void*)0,
+                    142);
+    fn_stream_get_prio = __extension__((mf_stream_get_prio_fn)fn_ptr);
+    MF_TEST_REQUIRE(cuGetProcAddress_v2("cuStreamBeginCapture", &fn_ptr, 12000, UINT64_C(0),
+                                        &qres) == CUDA_SUCCESS &&
+                        qres == CU_GET_PROC_ADDRESS_SUCCESS && fn_ptr != (void*)0,
+                    143);
+    fn_begin_capture = __extension__((mf_stream_begin_capture_fn)fn_ptr);
+    MF_TEST_REQUIRE(cuGetProcAddress_v2("cuStreamEndCapture", &fn_ptr, 12000, UINT64_C(0),
+                                        &qres) == CUDA_SUCCESS &&
+                        qres == CU_GET_PROC_ADDRESS_SUCCESS && fn_ptr != (void*)0,
+                    144);
+    fn_end_capture = __extension__((mf_stream_end_capture_fn)fn_ptr);
+    MF_TEST_REQUIRE(cuGetProcAddress_v2("cuStreamGetCaptureInfo", &fn_ptr, 11030, UINT64_C(0),
+                                        &qres) == CUDA_SUCCESS &&
+                        qres == CU_GET_PROC_ADDRESS_SUCCESS && fn_ptr != (void*)0,
+                    145);
+    fn_capture_info_v2 = __extension__((mf_stream_get_capture_info_v2_fn)fn_ptr);
+    MF_TEST_REQUIRE(cuGetProcAddress_v2("cuStreamGetCaptureInfo", &fn_ptr, 12030, UINT64_C(0),
+                                        &qres) == CUDA_SUCCESS &&
+                        qres == CU_GET_PROC_ADDRESS_SUCCESS && fn_ptr != (void*)0,
+                    146);
+    fn_capture_info_v3 = __extension__((mf_stream_get_capture_info_v3_fn)fn_ptr);
+    MF_TEST_REQUIRE(cuGetProcAddress_v2("cuGraphGetNodes", &fn_ptr, 12000, UINT64_C(0), &qres) ==
+                            CUDA_SUCCESS &&
+                        qres == CU_GET_PROC_ADDRESS_SUCCESS && fn_ptr != (void*)0,
+                    147);
+    fn_graph_get_nodes = __extension__((mf_graph_get_nodes_fn)fn_ptr);
+    MF_TEST_REQUIRE(cuGetProcAddress_v2("cuGraphLaunch", &fn_ptr, 12000, UINT64_C(0), &qres) ==
+                            CUDA_SUCCESS &&
+                        qres == CU_GET_PROC_ADDRESS_SUCCESS && fn_ptr != (void*)0,
+                    148);
+    fn_graph_launch = __extension__((mf_graph_launch_fn)fn_ptr);
+    MF_TEST_REQUIRE(cuGetProcAddress_v2("cuGraphDestroy", &fn_ptr, 12000, UINT64_C(0), &qres) ==
+                            CUDA_SUCCESS &&
+                        qres == CU_GET_PROC_ADDRESS_SUCCESS && fn_ptr != (void*)0,
+                    149);
+    fn_graph_destroy = __extension__((mf_graph_destroy_fn)fn_ptr);
+    MF_TEST_REQUIRE(cuGetProcAddress_v2("cuGraphExecDestroy", &fn_ptr, 12000, UINT64_C(0), &qres) ==
+                            CUDA_SUCCESS &&
+                        qres == CU_GET_PROC_ADDRESS_SUCCESS && fn_ptr != (void*)0,
+                    150);
+    fn_graph_exec_destroy = __extension__((mf_graph_exec_destroy_fn)fn_ptr);
+
+    MF_TEST_REQUIRE(fn_stream_create_prio(&cap_stream, CU_STREAM_NON_BLOCKING, 0) == CUDA_SUCCESS &&
+                        cap_stream != (CUstream)0 &&
+                        fn_stream_get_prio(cap_stream, &prio) == CUDA_SUCCESS && prio == 0,
+                    151);
+    MF_TEST_REQUIRE(fn_begin_capture((CUstream)0, CU_STREAM_CAPTURE_MODE_GLOBAL) ==
+                        CUDA_ERROR_STREAM_CAPTURE_IMPLICIT,
+                    152);
+    MF_TEST_REQUIRE(cuMemcpyHtoD_v2(device_left, graph_left, sizeof(graph_left)) == CUDA_SUCCESS &&
+                        cuMemcpyHtoD_v2(device_right, graph_right, sizeof(graph_right)) ==
+                            CUDA_SUCCESS &&
+                        cuMemcpyHtoD_v2(device_output, graph_out, sizeof(graph_out)) ==
+                            CUDA_SUCCESS &&
+                        cuMemcpyHtoD_v2(device_copy, graph_copy, sizeof(graph_copy)) ==
+                            CUDA_SUCCESS,
+                    153);
+
+    MF_TEST_REQUIRE(fn_begin_capture(cap_stream, CU_STREAM_CAPTURE_MODE_GLOBAL) == CUDA_SUCCESS &&
+                        cuStreamIsCapturing(cap_stream, &cap_status) == CUDA_SUCCESS &&
+                        cap_status == CU_STREAM_CAPTURE_STATUS_ACTIVE &&
+                        fn_capture_info_v2(cap_stream, &cap_status, &cap_id, &cap_graph_peek,
+                                           (const CUgraphNode**)0, (size_t*)0) == CUDA_SUCCESS &&
+                        cap_status == CU_STREAM_CAPTURE_STATUS_ACTIVE && cap_id != UINT64_C(0) &&
+                        cap_graph_peek != (CUgraph)0 &&
+                        fn_capture_info_v3(cap_stream, &cap_status, &cap_id, &cap_graph_peek,
+                                           (const CUgraphNode**)0, (const CUgraphEdgeData**)0,
+                                           (size_t*)0) == CUDA_SUCCESS &&
+                        cap_status == CU_STREAM_CAPTURE_STATUS_ACTIVE &&
+                        cuStreamSynchronize(cap_stream) == CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED,
+                    154);
+
+    MF_TEST_REQUIRE(cuUserObjectCreate(&user_obj, &user_obj_destroyed, mf_test_user_object_destroy,
+                                       1U, 0U) == CUDA_SUCCESS &&
+                        cuGraphRetainUserObject(cap_graph_peek, user_obj, 1U, 1U) == CUDA_SUCCESS &&
+                        user_obj_destroyed == UINT32_C(0),
+                    155);
+
+    MF_TEST_REQUIRE(cuLaunchKernel(function, UINT32_C(1), UINT32_C(1), UINT32_C(1), graph_count,
+                                   UINT32_C(1), UINT32_C(1), UINT32_C(0), cap_stream,
+                                   graph_parameters, (void**)0) == CUDA_SUCCESS &&
+                        cuMemcpyDtoDAsync_v2(device_copy, device_output, sizeof(graph_out),
+                                             cap_stream) == CUDA_SUCCESS &&
+                        fn_end_capture(cap_stream, &captured_graph) == CUDA_SUCCESS &&
+                        captured_graph != (CUgraph)0 &&
+                        cuStreamIsCapturing(cap_stream, &cap_status) == CUDA_SUCCESS &&
+                        cap_status == CU_STREAM_CAPTURE_STATUS_NONE &&
+                        fn_graph_get_nodes(captured_graph, (CUgraphNode*)0, &node_count) ==
+                            CUDA_SUCCESS &&
+                        node_count == (size_t)2,
+                    156);
+
+    /* Capture must NOT have executed the kernel yet. */
+    MF_TEST_REQUIRE(cuMemcpyDtoH_v2(graph_copy, device_copy, sizeof(graph_copy)) == CUDA_SUCCESS &&
+                        graph_copy[0] == 0U && graph_copy[3] == 0U,
+                    157);
+
+    (void)memset(&inst_params, 0, sizeof(inst_params));
+    MF_TEST_REQUIRE(cuGraphInstantiateWithParams(&graph_exec, captured_graph, &inst_params) ==
+                            CUDA_SUCCESS &&
+                        inst_params.result_out == CUDA_GRAPH_INSTANTIATE_SUCCESS &&
+                        graph_exec != (CUgraphExec)0 &&
+                        fn_graph_destroy(captured_graph) == CUDA_SUCCESS &&
+                        user_obj_destroyed == UINT32_C(0),
+                    158);
+
+    /* Replay #1 with [10,20,30,40] + [1,2,3,4] -> [11,22,33,44]. */
+    MF_TEST_REQUIRE(fn_graph_launch(graph_exec, cap_stream) == CUDA_SUCCESS &&
+                        cuStreamSynchronize(cap_stream) == CUDA_SUCCESS &&
+                        cuMemcpyDtoH_v2(graph_copy, device_copy, sizeof(graph_copy)) ==
+                            CUDA_SUCCESS &&
+                        graph_copy[0] == 11U && graph_copy[1] == 22U && graph_copy[2] == 33U &&
+                        graph_copy[3] == 44U,
+                    159);
+
+    /* Mutate inputs in-place and replay #2: [100,200,300,400] + [5,6,7,8] -> [105,206,307,408]. */
+    graph_left[0] = 100U;
+    graph_left[1] = 200U;
+    graph_left[2] = 300U;
+    graph_left[3] = 400U;
+    graph_right[0] = 5U;
+    graph_right[1] = 6U;
+    graph_right[2] = 7U;
+    graph_right[3] = 8U;
+    MF_TEST_REQUIRE(cuMemcpyHtoD_v2(device_left, graph_left, sizeof(graph_left)) == CUDA_SUCCESS &&
+                        cuMemcpyHtoD_v2(device_right, graph_right, sizeof(graph_right)) ==
+                            CUDA_SUCCESS &&
+                        fn_graph_launch(graph_exec, cap_stream) == CUDA_SUCCESS &&
+                        cuStreamSynchronize(cap_stream) == CUDA_SUCCESS &&
+                        cuMemcpyDtoH_v2(graph_copy, device_copy, sizeof(graph_copy)) ==
+                            CUDA_SUCCESS &&
+                        graph_copy[0] == 105U && graph_copy[1] == 206U && graph_copy[2] == 307U &&
+                        graph_copy[3] == 408U,
+                    160);
+
+    /* Destroying graph_exec releases the last user-object reference and fires destroy callback. */
+    MF_TEST_REQUIRE(fn_graph_exec_destroy(graph_exec) == CUDA_SUCCESS &&
+                        user_obj_destroyed == UINT32_C(1) &&
+                        cuStreamDestroy_v2(cap_stream) == CUDA_SUCCESS &&
+                        cuModuleUnload(module) == CUDA_SUCCESS &&
+                        cuMemFree_v2(device_copy) == CUDA_SUCCESS &&
+                        cuMemFree_v2(device_output) == CUDA_SUCCESS &&
+                        cuMemFree_v2(device_right) == CUDA_SUCCESS &&
+                        cuMemFree_v2(device_left) == CUDA_SUCCESS &&
+                        cuCtxDestroy_v2(context) == CUDA_SUCCESS,
+                    161);
+    context = (CUcontext)0;
+    module = (CUmodule)0;
+    function = (CUfunction)0;
+    device_left = (CUdeviceptr)0;
+    device_right = (CUdeviceptr)0;
+    device_output = (CUdeviceptr)0;
+    device_copy = (CUdeviceptr)0;
+  }
 
   mf_cuda_provider_test_reset_v1();
   MF_TEST_REQUIRE(setenv("CUDA_VISIBLE_DEVICES", "", 1) == 0 &&

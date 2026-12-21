@@ -175,6 +175,7 @@ static void mf_cuda_invalidate_module_functions_locked(uint32_t module_index) {
 
 static void mf_cuda_clear_deferred_module_locked(uint32_t module_index) {
   mf_module_deferred[module_index] = UINT8_C(0);
+  mf_module_uses_baseline_cache[module_index] = UINT8_C(0);
   mf_module_kernel_operation[module_index] = UINT32_C(0);
   mf_module_materialized_operation[module_index] = UINT32_C(0);
   mf_module_materialized_variant[module_index] = UINT32_C(0);
@@ -195,6 +196,12 @@ CUresult mf_cuda_release_module_locked(uint32_t module_index, mf_cuda_object* re
                                                  record->generation);
   if (result != CUDA_SUCCESS) {
     return result;
+  }
+  if (mf_module_uses_baseline_cache[module_index] != UINT8_C(0)) {
+    record->active = UINT32_C(0);
+    mf_cuda_invalidate_module_functions_locked(module_index);
+    mf_cuda_clear_deferred_module_locked(module_index);
+    return CUDA_SUCCESS;
   }
   if (record->remote_id == UINT64_C(0)) {
     /* Deferred library intake never materialized; release the artifact only. */
@@ -219,6 +226,39 @@ CUresult mf_cuda_release_module_locked(uint32_t module_index, mf_cuda_object* re
     result = release_result;
   }
   return result;
+}
+
+CUresult mf_cuda_release_baseline_cache_locked(uint32_t context_index,
+                                               uint32_t context_generation) {
+  uint32_t index = UINT32_C(0);
+  CUresult first_error = CUDA_SUCCESS;
+  for (index = UINT32_C(0); index < MF_CUDA_BASELINE_CACHE_CAPACITY; ++index) {
+    mf_cuda_baseline_cache_entry* entry = &mf_cuda_baseline_cache[index];
+    if (entry->active == UINT32_C(0) || entry->context_index != context_index ||
+        entry->context_generation != context_generation) {
+      continue;
+    }
+    if (entry->remote_id != UINT64_C(0) && entry->remote_generation != UINT64_C(0)) {
+      mf_client_completion_v1 completion = {0};
+      const mf_cuda_command command = {MF_CUDA_COMMAND_MODULE_UNLOAD,
+                                       entry->remote_id,
+                                       {entry->remote_generation, 0, 0, 0}, UINT32_C(0)};
+      const CUresult rc = mf_cuda_submit_locked(&command, &completion);
+      if (first_error == CUDA_SUCCESS && rc != CUDA_SUCCESS) {
+        first_error = rc;
+      }
+    }
+    if (entry->artifact_id != UINT64_C(0) && entry->artifact_generation != UINT64_C(0)) {
+      const CUresult rc = mf_cuda_control_locked(
+          MF_CLIENT_CONTROL_ARTIFACT_RELEASE_V1, UINT16_C(0), entry->artifact_id,
+          entry->artifact_generation, (const void*)0, UINT64_C(0), (uint64_t*)0, (uint64_t*)0);
+      if (first_error == CUDA_SUCCESS && rc != CUDA_SUCCESS) {
+        first_error = rc;
+      }
+    }
+    (void)memset(entry, 0, sizeof(*entry));
+  }
+  return first_error;
 }
 
 /* Retire one superseded profile materialization without touching the live
@@ -312,6 +352,10 @@ static CUresult mf_cuda_reset_context_state_locked(uint32_t context_index, mf_cu
         return result;
       }
     }
+  }
+  result = mf_cuda_release_baseline_cache_locked(context_index, record->generation);
+  if (result != CUDA_SUCCESS) {
+    return result;
   }
   for (child_index = UINT32_C(0); child_index < MF_CUDA_OBJECT_CAPACITY; ++child_index) {
     if (mf_cuda_global.memories[child_index].active != UINT32_C(0) &&
