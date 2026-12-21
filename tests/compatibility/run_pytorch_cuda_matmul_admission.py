@@ -200,7 +200,16 @@ def qualify(
         executions = execution_case["daemon_executions"]
     else:
         executions = []
-    if len(re.findall(r"^MF_CPU_EXECUTION ", daemon_output, re.MULTILINE)) != successful_calls:
+    is_vulkan = os.environ.get("METAFLUX_VULKAN_EXECUTION") == "1"
+    cpu_completions = len(re.findall(r"^MF_CPU_EXECUTION ", daemon_output, re.MULTILINE))
+    vk_completions = len(re.findall(r"^MF_VULKAN_EXECUTION ", daemon_output, re.MULTILINE))
+    if is_vulkan:
+        if vk_completions != successful_calls or cpu_completions != 0:
+            raise RuntimeError(
+                f"{sequence}: expected {successful_calls} Vulkan completions and 0 CPU completions, "
+                f"observed vk={vk_completions} cpu={cpu_completions}"
+            )
+    elif cpu_completions != successful_calls:
         raise RuntimeError(f"{sequence}: rejected call produced an extra CPU completion")
     statistics = frontier.parse_daemon_statistics(daemon_output)
     compiler_requests = loaded_modules if mode == "cold-jit" else 0

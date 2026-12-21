@@ -501,22 +501,8 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
       }
     }
     if (compiled_matmul == 0) {
-      compiled_matmul = 1;
-      compiled_matmul_ptx = (target_op == MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F16_V1)
-                                ? mf_pytorch_baseline_matmulf16_ptx
-                                : ((target_op == MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_BF16_V1)
-                                       ? mf_pytorch_baseline_reduce_stub_ptx
-                                       : mf_pytorch_baseline_matmulf32_ptx);
-      compiled_matmul_ptx_size = (target_op == MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F16_V1)
-                                     ? sizeof(mf_pytorch_baseline_matmulf16_ptx) - 1U
-                                     : ((target_op == MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_BF16_V1)
-                                            ? sizeof(mf_pytorch_baseline_reduce_stub_ptx) - 1U
-                                            : sizeof(mf_pytorch_baseline_matmulf32_ptx) - 1U);
-      compiled_matmul_name = (target_op == MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F16_V1)
-                                 ? "matmul-f16"
-                                 : ((target_op == MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_BF16_V1)
-                                        ? "matmul-bf16"
-                                        : "matmul-f32");
+      mf_cuda_queue_unlock();
+      return CUDA_ERROR_NOT_SUPPORTED;
     }
     normalized_buffer_count = buffer_count;
     normalized_element_count_index = buffer_count;

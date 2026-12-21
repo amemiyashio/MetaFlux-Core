@@ -210,17 +210,21 @@ def run_case(case: str, daemon_path: Path, provider_dir: Path, profile_path: Pat
     # nix-develop TMPDIR nesting depth.
     with tempfile.TemporaryDirectory(prefix=f"metaflux-pytorch-cat-{case}-", dir="/tmp") as temporary:
         socket_path = Path(temporary) / "metafluxd.sock"
+        is_vulkan = os.environ.get("METAFLUX_VULKAN_EXECUTION") == "1"
         environment = os.environ.copy()
         environment.update(
             {
                 "METAFLUX_MODE": "managed",
                 "METAFLUX_SOCKET": str(socket_path),
                 "METAFLUX_CPU_EXECUTION_MODE": "interpreter",
+                "METAFLUX_AMDGPU_NATIVE_EXECUTION": "0",
                 "METAFLUX_TRACE_STUBS": "1",
                 "LD_LIBRARY_PATH": str(provider_dir)
                 + (os.pathsep + environment["LD_LIBRARY_PATH"] if environment.get("LD_LIBRARY_PATH") else ""),
             }
         )
+        if is_vulkan:
+            environment["METAFLUX_TRACE_EXECUTION"] = "1"
         daemon = subprocess.Popen(
             [str(daemon_path), "--socket", str(socket_path)],
             env=environment,
@@ -273,11 +277,26 @@ def run_case(case: str, daemon_path: Path, provider_dir: Path, profile_path: Pat
                 raise RuntimeError(f"positive concat evidence drifted: {payload!r}, {provider!r}")
             if statistics["loaded_modules"] != 1 or statistics["destination_operations"] < 4:
                 raise RuntimeError(f"daemon did not complete all concat launches: {statistics!r}")
+            if is_vulkan:
+                vk_hits = len(re.findall(r"^MF_VULKAN_EXECUTION ", daemon_output, re.MULTILINE))
+                cpu_hits = len(re.findall(r"^MF_CPU_EXECUTION ", daemon_output, re.MULTILINE))
+                if vk_hits < 4 or cpu_hits != 0:
+                    raise RuntimeError(
+                        f"positive concat vulkan expected >=4 MF_VULKAN_EXECUTION and 0 "
+                        f"MF_CPU_EXECUTION, observed vk={vk_hits} cpu={cpu_hits}"
+                    )
         else:
             if payload.get("result") != "expected-gap" or provider["requests"]:
                 raise RuntimeError(f"negative concat evidence drifted: {payload!r}, {provider!r}")
             if statistics["loaded_modules"] != 0 or statistics["destination_operations"] != 0:
                 raise RuntimeError(f"rejected concat reached daemon execution: {statistics!r}")
+            if is_vulkan:
+                vk_hits = len(re.findall(r"^MF_VULKAN_EXECUTION ", daemon_output, re.MULTILINE))
+                cpu_hits = len(re.findall(r"^MF_CPU_EXECUTION ", daemon_output, re.MULTILINE))
+                if vk_hits != 0 or cpu_hits != 0:
+                    raise RuntimeError(
+                        f"rejected concat reached daemon execution: vk={vk_hits} cpu={cpu_hits}"
+                    )
         return {"application": payload, "provider": provider, "daemon": statistics}
 
 
