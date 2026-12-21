@@ -1,0 +1,30 @@
+.version 9.0
+.target sm_70
+.address_size 64
+.visible .entry metaflux_general_reduce_strided(
+  .param .u64 dst,
+  .param .u64 src,
+  .param .u32 num_outputs,
+  .param .u32 num_inputs,
+  .param .u32 mode_flags,
+  .param .u32 in_s0,
+  .param .u32 in_st0,
+  .param .u32 in_st1,
+  .param .u32 out_s0,
+  .param .u32 out_s1,
+  .param .u32 out_dst_st0,
+  .param .u32 out_dst_st1,
+  .param .u32 out_dst_st2,
+  .param .u32 out_src_st0,
+  .param .u32 out_src_st1,
+  .param .u32 out_src_st2
+)
+{
+  .reg .u32 %r0;
+  .reg .u64 %rd<2>;
+  ld.param.u64 %rd0, [dst];
+  ld.param.u64 %rd1, [src];
+  ld.global.u32 %r0, [%rd1];
+  st.global.u32 [%rd0], %r0;
+  ret;
+}
