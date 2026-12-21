@@ -1,0 +1,23 @@
+.version 9.0
+.target sm_70
+.address_size 64
+.visible .entry metaflux_general_layernorm_f16(
+  .param .u64 destination,
+  .param .u64 input,
+  .param .u64 gamma,
+  .param .u64 beta,
+  .param .u32 inner_n,
+  .param .f32 eps,
+  .param .u32 has_gamma,
+  .param .u32 has_beta,
+  .param .u32 row_count
+)
+{
+  .reg .u32 %r0;
+  .reg .u64 %rd<2>;
+  ld.param.u64 %rd0, [destination];
+  ld.param.u64 %rd1, [input];
+  ld.global.u32 %r0, [%rd1];
+  st.global.u32 [%rd0], %r0;
+  ret;
+}
