@@ -341,9 +341,8 @@ if(METAFLUX_BUILD_LLAMA_VULKAN_BACKEND)
     PREFIX "" OUTPUT_NAME "libggml-metaflux-vulkan"
     LINKER_LANGUAGE CXX
   )
-  metaflux_register_component_graph_entry(
-    metaflux_adapter_ggml_vulkan adapters.ggml.vulkan application-host C
-  )
+  # Optional CXX-linked llama.cpp MODULE backend (dlopen'd by llama-server);
+  # intentionally outside the pure-C17 adapters.* application-host closure.
   install(TARGETS metaflux_adapter_ggml_vulkan LIBRARY DESTINATION lib)
 
   if(BUILD_TESTING AND METAFLUX_BUILD_TESTS)

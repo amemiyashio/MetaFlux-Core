@@ -104,8 +104,14 @@ GUEST:KMEMLEAK_END
 """
 
 
+def temp_cache_dir() -> tempfile.TemporaryDirectory[str]:
+    build_root = REPOSITORY / "tmp" / "build"
+    build_root.mkdir(parents=True, exist_ok=True)
+    return tempfile.TemporaryDirectory(prefix="mf-debug-kernel-selftest-", dir=str(build_root))
+
+
 def test_missing_bzimage_skips_77() -> None:
-    with tempfile.TemporaryDirectory() as temp:
+    with temp_cache_dir() as temp:
         code, stdout, stderr = run_runner(Path(temp))
         assert code == 77, f"expected 77, got {code}: {stderr}"
         assert "SKIP" in stderr, f"expected SKIP message, got: {stderr}"
@@ -146,7 +152,7 @@ def test_read_kernel_config_parses_fixture() -> None:
 
 
 def test_kernel_phase_fail_missing_modules() -> None:
-    with tempfile.TemporaryDirectory() as temp:
+    with temp_cache_dir() as temp:
         config = dict(FULL_CONFIG)
         del config["CONFIG_MODULES"]
         make_fake_cache(Path(temp), config)
@@ -159,7 +165,7 @@ def test_kernel_phase_fail_missing_modules() -> None:
 
 
 def test_kernel_phase_fail_no_sanitizer() -> None:
-    with tempfile.TemporaryDirectory() as temp:
+    with temp_cache_dir() as temp:
         config = dict(FULL_CONFIG)
         config["CONFIG_KASAN"] = "n"
         config["CONFIG_KCSAN"] = "n"
@@ -171,7 +177,7 @@ def test_kernel_phase_fail_no_sanitizer() -> None:
 
 
 def test_kernel_phase_pass_json_shape() -> None:
-    with tempfile.TemporaryDirectory() as temp:
+    with temp_cache_dir() as temp:
         make_fake_cache(Path(temp), FULL_CONFIG)
         code, stdout, stderr = run_runner(Path(temp), BUILD_ONLY_FLAGS)
         assert code == 0, f"expected 0, got {code}: {stderr}"

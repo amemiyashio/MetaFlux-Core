@@ -73,8 +73,6 @@ if(METAFLUX_BUILD_VULKAN_UNI_PLATFORM)
     metaflux_compute_vulkan_uni_direct
     PUBLIC
       MetaFlux::ComputeVulkanUni
-      MetaFlux::ComputeDispatch
-      MetaFlux::OperatorContract
       MetaFlux::PlatformVulkanUni
     PRIVATE
       Threads::Threads
@@ -84,7 +82,7 @@ if(METAFLUX_BUILD_VULKAN_UNI_PLATFORM)
   metaflux_register_component_graph_entry(
     metaflux_compute_vulkan_uni_direct
     compute.targets.vulkan-uni.direct
-    operator-target
+    backend-runtime
     CXX
   )
 endif()
