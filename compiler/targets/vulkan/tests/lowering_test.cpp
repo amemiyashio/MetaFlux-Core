@@ -1320,6 +1320,11 @@ bool valid_general_structured_lowering() {
   std::vector<Parameter> argmax_params = {
       Parameter{.kind = ParameterKind::BufferU32}, Parameter{.kind = ParameterKind::BufferU32},
       Parameter{.kind = ParameterKind::ScalarU32}, Parameter{.kind = ParameterKind::ScalarU32}};
+  std::vector<Parameter> cat2_params = {
+      Parameter{.kind = ParameterKind::BufferU32}, Parameter{.kind = ParameterKind::BufferU32},
+      Parameter{.kind = ParameterKind::BufferU32}, Parameter{.kind = ParameterKind::ScalarU32},
+      Parameter{.kind = ParameterKind::ScalarU32}, Parameter{.kind = ParameterKind::ScalarU32},
+      Parameter{.kind = ParameterKind::ScalarU32}};
   return validate_one(make_stub("metaflux_general_gemm_f32", gemm_params)) &&
          validate_one(make_stub("metaflux_general_gemm_bias_f32", gemm_bias_params)) &&
          validate_one(make_stub("metaflux_general_gemm_f16", gemm_params)) &&
@@ -1352,7 +1357,9 @@ bool valid_general_structured_lowering() {
          validate_one(make_stub("metaflux_general_elem_bf16", embedding_params)) &&
          validate_one(make_stub("metaflux_general_argmax_f32", argmax_params)) &&
          validate_one(make_stub("metaflux_general_argmax_f16", argmax_params)) &&
-         validate_one(make_stub("metaflux_general_argmax_bf16", argmax_params));
+         validate_one(make_stub("metaflux_general_argmax_bf16", argmax_params)) &&
+         validate_one(make_stub("metaflux_general_cat2_u32", cat2_params)) &&
+         validate_one(make_stub("metaflux_general_cat2_u16", cat2_params));
 }
 
 int main() {

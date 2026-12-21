@@ -161,6 +161,8 @@ metaflux_embed_pytorch_cpu_kernel(mf_pytorch_baseline_general_broadcast_add_bf16
 metaflux_embed_pytorch_cpu_kernel(mf_pytorch_baseline_general_act_bf16_ptx general-act-bf16.ptx)
 metaflux_embed_pytorch_cpu_kernel(mf_pytorch_baseline_general_elem_bf16_ptx general-elem-bf16.ptx)
 metaflux_embed_pytorch_cpu_kernel(mf_pytorch_baseline_general_argmax_bf16_ptx general-argmax-bf16.ptx)
+metaflux_embed_pytorch_cpu_kernel(mf_pytorch_baseline_general_cat2_u32_ptx general-cat2-u32.ptx)
+metaflux_embed_pytorch_cpu_kernel(mf_pytorch_baseline_general_cat2_u16_ptx general-cat2-u16.ptx)
 string(APPEND cuda_pytorch_cpu_kernels_content "#if defined(__clang__)\n")
 string(APPEND cuda_pytorch_cpu_kernels_content "#pragma clang diagnostic pop\n")
 string(APPEND cuda_pytorch_cpu_kernels_content "#elif defined(__GNUC__)\n")
