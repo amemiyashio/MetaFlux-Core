@@ -280,4 +280,11 @@ typedef struct mf_compute_mul_mat_id_request {
   uint64_t as_nb1, as_nb2, b_nb1, b_nb2, ids_nb1, dst_nb1, dst_nb2;
   uint32_t k, n, n_experts, n_used, b_ne1, n_tokens, flags, pad;
 } mf_compute_mul_mat_id_request;
+/* Dual-slab (L1 hot slab + Zero-Copy GPU-Direct Host-DRAM L2 slab) MUL_MAT_ID:
+ * expert IDs with bit 30 (0x40000000) index as_l2[id & 0x3FFFFFFF] (< n_l2_experts). */
+typedef struct mf_compute_mul_mat_id_l2_request {
+  mf_compute_mul_mat_id_request base;
+  uint64_t as_l2;
+  uint32_t n_l2_experts, l2_pad;
+} mf_compute_mul_mat_id_l2_request;
 #endif

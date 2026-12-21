@@ -485,17 +485,17 @@ constexpr std::array<ShaderSpec, SH_COUNT> kShaderSpecs = {{
                      {{{0U, 64U}, {1U, 1U}, {}, {}}}),
     make_spec_shader("ggml_fwht128_kv", "ggml_fwht_kv", 64U, 2U,
                      {{{0U, 128U}, {1U, 1U}, {}, {}}}),
-    make_spec_shader("ggml_mul_mat_id_f16", "ggml_mul_mat_id_f16", 116U, 1U,
+    make_spec_shader("ggml_mul_mat_id_f16", "ggml_mul_mat_id_f16", 128U, 1U,
                      {{{0U, 0U}, {}, {}, {}}}),
-    make_spec_shader("ggml_mul_mat_id_f32", "ggml_mul_mat_id_f16", 116U, 1U,
+    make_spec_shader("ggml_mul_mat_id_f32", "ggml_mul_mat_id_f16", 128U, 1U,
                      {{{0U, 1U}, {}, {}, {}}}),
-    make_spec_shader("ggml_mul_mat_id_q8_0", "ggml_mul_mat_id_f16", 116U, 1U,
+    make_spec_shader("ggml_mul_mat_id_q8_0", "ggml_mul_mat_id_f16", 128U, 1U,
                      {{{0U, 2U}, {}, {}, {}}}),
-    make_spec_shader("ggml_mul_mat_id_q4_0", "ggml_mul_mat_id_f16", 116U, 1U,
+    make_spec_shader("ggml_mul_mat_id_q4_0", "ggml_mul_mat_id_f16", 128U, 1U,
                      {{{0U, 3U}, {}, {}, {}}}),
-    make_spec_shader("ggml_mul_mat_id_q4_k", "ggml_mul_mat_id_f16", 116U, 1U,
+    make_spec_shader("ggml_mul_mat_id_q4_k", "ggml_mul_mat_id_f16", 128U, 1U,
                      {{{0U, 4U}, {}, {}, {}}}),
-    make_spec_shader("ggml_mul_mat_id_q6_k", "ggml_mul_mat_id_f16", 116U, 1U,
+    make_spec_shader("ggml_mul_mat_id_q6_k", "ggml_mul_mat_id_f16", 128U, 1U,
                      {{{0U, 5U}, {}, {}, {}}}),
     make_shader_spec("ggml_sample_fixed_f32", 64U),
     make_shader_spec("ggml_rejection_sample_f32", 72U),
@@ -6821,12 +6821,24 @@ bool dispatch_dense_f32_matmul_kv(const mf_compute_dense_f32_matmul_kv_request* 
 struct alignas(8) PcMulMatIdF16 {
   std::uint64_t dst_addr, as_addr, b_addr, ids_addr;
   std::uint64_t as_nb1, as_nb2, b_nb1, b_nb2, ids_nb1, dst_nb1, dst_nb2;
-  std::uint32_t K, N, n_experts, n_used, b_ne1, n_tokens, flags;
+  std::uint32_t K, N, n_experts, n_used, b_ne1, n_tokens, flags, n_l2_experts;
+  std::uint64_t as_l2_addr;
 };
+static_assert(sizeof(PcMulMatIdF16) == 128U, "PcMulMatIdF16 must be 128 bytes");
+static_assert(sizeof(mf_compute_mul_mat_id_l2_request) != sizeof(mf_compute_mul_mat_id_request),
+              "mf_compute_mul_mat_id_l2_request size collision on MF_COMPUTE_GEMM");
+static_assert(sizeof(mf_compute_mul_mat_id_l2_request) !=
+                  sizeof(mf_compute_dense_f32_matmul_request),
+              "mf_compute_mul_mat_id_l2_request size collision with dense_f32_matmul");
+static_assert(sizeof(mf_compute_mul_mat_id_l2_request) !=
+                  sizeof(mf_compute_dense_f32_matmul_kv_request),
+              "mf_compute_mul_mat_id_l2_request size collision with dense_f32_matmul_kv");
 
-bool dispatch_mul_mat_id(const mf_compute_mul_mat_id_request* r) noexcept {
-  if (!r || !r->dst || !r->as || !r->b || !r->ids || !r->k || !r->n || !r->n_experts ||
-      !r->n_used || !r->b_ne1 || !r->n_tokens || (r->n_used % r->b_ne1) != 0U) {
+bool dispatch_mul_mat_id_l2(const mf_compute_mul_mat_id_request* r, std::uint64_t as_l2,
+                            std::uint32_t n_l2_experts) noexcept {
+  if (!r || !r->dst || (!r->as && !as_l2) || !r->b || !r->ids || !r->k || !r->n ||
+      (!r->n_experts && !n_l2_experts) || !r->n_used || !r->b_ne1 || !r->n_tokens ||
+      (r->n_used % r->b_ne1) != 0U) {
     return false;
   }
   const std::uint32_t fmt = r->flags & 7U;
@@ -6838,11 +6850,17 @@ bool dispatch_mul_mat_id(const mf_compute_mul_mat_id_request* r) noexcept {
       SH_MUL_MAT_ID_Q4_0, SH_MUL_MAT_ID_Q4_K, SH_MUL_MAT_ID_Q6_K,
   };
   const bool async_kick = (r->flags & 16U) != 0U;
-  PcMulMatIdF16 pc{r->dst,     r->as,      r->b,       r->ids,     r->as_nb1, r->as_nb2,
-                   r->b_nb1,   r->b_nb2,   r->ids_nb1, r->dst_nb1, r->dst_nb2, r->k,
-                   r->n,       r->n_experts, r->n_used, r->b_ne1,  r->n_tokens, r->flags};
-  return submit_shader(kFmtShaders[fmt], &pc, 116U, div_ceil(r->n, 16U), r->n_used, r->n_tokens,
-                       false, true, async_kick);
+  PcMulMatIdF16 pc{r->dst,       r->as,      r->b,         r->ids,     r->as_nb1,
+                   r->as_nb2,    r->b_nb1,   r->b_nb2,     r->ids_nb1, r->dst_nb1,
+                   r->dst_nb2,   r->k,       r->n,         r->n_experts,
+                   r->n_used,    r->b_ne1,   r->n_tokens,  r->flags,   n_l2_experts,
+                   as_l2};
+  return submit_shader(kFmtShaders[fmt], &pc, sizeof(pc), div_ceil(r->n, 16U), r->n_used,
+                       r->n_tokens, false, true, async_kick);
+}
+
+bool dispatch_mul_mat_id(const mf_compute_mul_mat_id_request* r) noexcept {
+  return dispatch_mul_mat_id_l2(r, 0ULL, 0U);
 }
 
 bool dispatch_argmax(const mf_compute_argmax_request* r) noexcept {
@@ -9008,6 +9026,12 @@ mf_backend_status_v1 mf_compute_vk_execute(mf_compute_context* context,
           call->result_size == 0U) {
         ok = dispatch_mul_mat_id(
             static_cast<const mf_compute_mul_mat_id_request*>(call->arguments));
+        break;
+      }
+      if (call->argument_size == sizeof(mf_compute_mul_mat_id_l2_request) &&
+          call->result_size == 0U) {
+        const auto* a = static_cast<const mf_compute_mul_mat_id_l2_request*>(call->arguments);
+        ok = dispatch_mul_mat_id_l2(&a->base, a->as_l2, a->n_l2_experts);
         break;
       }
       if (call->result_size != sizeof(mf_compute_matmul_result)) {

@@ -144,8 +144,167 @@ static void test_moe_zipfian_tiering_and_overlap(void) {
   cleanup_dir(dir);
 }
 
+static int mock_gpu_reg_seq(void* ctx, const void* ptr, size_t bytes,
+                            uint64_t* out_va) {
+  assert(((uintptr_t)ptr & 4095U) == 0U);
+  assert((bytes & 4095U) == 0U);
+  uint64_t* cursor = (uint64_t*)ctx;
+  *out_va = *cursor;
+  *cursor += 0x10000000ULL;
+  return 0;
+}
+
+static void test_moe_gpu_direct_l2_and_mega_sqe(void) {
+  char tmpl[512];
+  char* dir = make_temp_dir(tmpl, sizeof(tmpl), "l2zc");
+  assert(dir != NULL);
+
+  mf_nvme_optimal_config_v1 cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.struct_size = (uint32_t)sizeof(cfg);
+  cfg.schema_version = MF_KVTIER_SCHEMA_VERSION;
+  cfg.health_state = MF_NVME_HEALTH_HEALTHY;
+  cfg.effective_tier_mode = MF_NVME_TIER_FULL_TIERED;
+  cfg.io_engine = MF_NVME_ENGINE_IO_URING;
+  cfg.dma_mode = MF_NVME_DMA_IMPORTED_HOST;
+  cfg.chunk_bytes = 65536U;
+  cfg.read_qd = 32U;
+  cfg.write_qd = 8U;
+  cfg.use_o_direct = 1U;
+
+  const uint32_t n_layers = 2U;
+  const uint32_t n_experts = 16U;
+  const uint32_t expert_bytes = 128U * 1024U;
+  uint64_t mock_va = 0x50000000ULL;
+
+  mf_moe_tier_opts_t opts;
+  mf_moe_tier_opts_init_default(&opts, dir, n_layers, n_experts, expert_bytes);
+  opts.explicit_config = &cfg;
+  opts.gpu_register = mock_gpu_reg_seq;
+  opts.gpu_register_ctx = &mock_va;
+  opts.hot_expert_slots = 4U; /* tiny L1 slab */
+  opts.l2_cache_bytes = 12ULL * (uint64_t)expert_bytes; /* 12-slot GPU-Direct L2 */
+  opts.l2_gpu_direct = 1U;
+  opts.verify_crc32_on_load = 1U;
+
+  mf_moe_tier_t* tier = NULL;
+  assert(mf_moe_tier_open(&opts, &tier) == MF_KV_OK && tier != NULL);
+
+  mf_moe_tier_stats_t st0;
+  mf_moe_tier_get_stats(tier, &st0);
+  assert(st0.gpu_va_registered == 1U && st0.base_gpu_va == 0x50000000ULL);
+  assert(st0.l2_gpu_va_registered == 1U && st0.l2_gpu_va == 0x60000000ULL);
+  assert(st0.l2_expert_slots == 12U);
+
+  uint32_t* wbuf = (uint32_t*)malloc((size_t)n_experts * (size_t)expert_bytes);
+  assert(wbuf != NULL);
+  for (uint32_t l = 0U; l < n_layers; ++l) {
+    for (uint32_t e = 0U; e < n_experts; ++e) {
+      uint32_t* ew = wbuf + (size_t)e * (expert_bytes / 4U);
+      uint32_t tag = 0x7C000000U | (l << 12) | e;
+      for (uint32_t i = 0U; i < expert_bytes / 4U; ++i) {
+        ew[i] = tag ^ (i * 2654435761U);
+      }
+    }
+    assert(mf_moe_tier_store_experts_batch(tier, l, 0U, n_experts, wbuf,
+                                           expert_bytes, expert_bytes) == MF_KV_OK);
+  }
+
+  /* Request 8 contiguous cold experts in SCRAMBLED order -> must sort & coalesce into
+   * a SINGLE 1 MiB mega-SQE (io_count == 1) directly into GPU-Direct L2! */
+  const uint32_t scrambled[8] = {7U, 3U, 5U, 1U, 6U, 2U, 4U, 0U};
+  mf_moe_prefetch_handle_t h1;
+  mf_moe_expert_view_t v1[8];
+  assert(mf_moe_tier_begin_prefetch(tier, 0U, scrambled, 8U, 0ULL, &h1) == MF_KV_OK);
+  assert(h1.io_count == 1U);
+  assert(h1.io_reqs[0].byte_len == 8U * expert_bytes);
+  assert(mf_moe_tier_finish_prefetch(tier, &h1, v1) == MF_KV_OK);
+  for (uint32_t i = 0U; i < 8U; ++i) {
+    assert(v1[i].expert_id == scrambled[i]);
+    assert((v1[i].hot_slot_id & MF_MOE_SLOT_L2_BIT) != 0U);
+    const uint32_t l2s = v1[i].hot_slot_id & ~MF_MOE_SLOT_L2_BIT;
+    assert(v1[i].gpu_va == st0.l2_gpu_va + (uint64_t)l2s * (uint64_t)expert_bytes);
+    const uint32_t* got = (const uint32_t*)v1[i].host_ptr;
+    const uint32_t tag = 0x7C000000U | scrambled[i];
+    assert(got[0] == tag && got[512] == (tag ^ (512U * 2654435761U)));
+  }
+  assert(mf_moe_tier_unpin_experts(tier, 0U, scrambled, 8U) == MF_KV_OK);
+
+  mf_moe_tier_stats_t st1;
+  mf_moe_tier_get_stats(tier, &st1);
+  assert(st1.cold_loads == 8ULL);
+  assert(st1.resident_experts == 0U);
+  assert(st1.l2_resident_experts == 8U);
+  assert(st1.pinned_experts == 0U);
+
+  /* Second prefetch hits GPU-Direct L2 with 0 B CPU copy and 0 NVMe DMA! */
+  mf_moe_prefetch_handle_t h2;
+  mf_moe_expert_view_t v2[8];
+  assert(mf_moe_tier_begin_prefetch(tier, 0U, scrambled, 8U, 0ULL, &h2) == MF_KV_OK);
+  assert(h2.io_count == 0U);
+  assert(mf_moe_tier_finish_prefetch(tier, &h2, v2) == MF_KV_OK);
+  for (uint32_t i = 0U; i < 8U; ++i) {
+    assert(v2[i].was_hot_hit == 1U);
+    assert(v2[i].hot_slot_id == v1[i].hot_slot_id);
+    assert(v2[i].gpu_va == v1[i].gpu_va);
+  }
+  assert(mf_moe_tier_unpin_experts(tier, 0U, scrambled, 8U) == MF_KV_OK);
+
+  mf_moe_tier_stats_t st2;
+  mf_moe_tier_get_stats(tier, &st2);
+  assert(st2.l2_zero_copy_hits == 8ULL);
+  assert(st2.bytes_dma_read == st1.bytes_dma_read);
+  assert(st2.pinned_experts == 0U);
+
+  /* Overflow the 12-slot L2 across Layer 1's 16 experts -> CLOCK recycles cleanly. */
+  const uint32_t l1_a[8] = {0U, 1U, 2U, 3U, 4U, 5U, 6U, 7U};
+  const uint32_t l1_b[8] = {8U, 9U, 10U, 11U, 12U, 13U, 14U, 15U};
+  mf_moe_prefetch_handle_t ha, hb;
+  mf_moe_expert_view_t va[8], vb[8];
+  assert(mf_moe_tier_begin_prefetch(tier, 1U, l1_a, 8U, 0ULL, &ha) == MF_KV_OK);
+  /* L2 has 12 slots with hand at 8: slots 8..11 + wrap 0..3 coalesce into 2x 512 KiB SQEs. */
+  assert(ha.io_count == 2U);
+  assert(ha.io_reqs[0].byte_len == 4U * expert_bytes);
+  assert(ha.io_reqs[1].byte_len == 4U * expert_bytes);
+  assert(mf_moe_tier_finish_prefetch(tier, &ha, va) == MF_KV_OK);
+  assert(mf_moe_tier_unpin_experts(tier, 1U, l1_a, 8U) == MF_KV_OK);
+
+  assert(mf_moe_tier_begin_prefetch(tier, 1U, l1_b, 8U, 0ULL, &hb) == MF_KV_OK);
+  assert(mf_moe_tier_finish_prefetch(tier, &hb, vb) == MF_KV_OK);
+  for (uint32_t i = 0U; i < 8U; ++i) {
+    const uint32_t* got = (const uint32_t*)vb[i].host_ptr;
+    const uint32_t tag = 0x7C000000U | (1U << 12) | l1_b[i];
+    assert(got[0] == tag);
+  }
+  assert(mf_moe_tier_unpin_experts(tier, 1U, l1_b, 8U) == MF_KV_OK);
+
+  /* Overwriting expert 15 invalidates stale L2 copy and reloads updated payload cleanly. */
+  uint32_t* ew15 = wbuf;
+  for (uint32_t i = 0U; i < expert_bytes / 4U; ++i) ew15[i] = 0xDEAD0000U ^ i;
+  assert(mf_moe_tier_store_expert(tier, 1U, 15U, ew15, expert_bytes) == MF_KV_OK);
+  uint32_t e15 = 15U;
+  mf_moe_prefetch_handle_t h15;
+  mf_moe_expert_view_t v15;
+  assert(mf_moe_tier_begin_prefetch(tier, 1U, &e15, 1U, 0ULL, &h15) == MF_KV_OK);
+  assert(h15.io_count == 1U);
+  assert(mf_moe_tier_finish_prefetch(tier, &h15, &v15) == MF_KV_OK);
+  assert(((const uint32_t*)v15.host_ptr)[0] == 0xDEAD0000U);
+  assert(mf_moe_tier_unpin_experts(tier, 1U, &e15, 1U) == MF_KV_OK);
+
+  mf_moe_tier_stats_t st3;
+  mf_moe_tier_get_stats(tier, &st3);
+  assert(st3.pinned_experts == 0U);
+  assert(st3.evictions > 0ULL);
+
+  free(wbuf);
+  mf_moe_tier_close(tier);
+  cleanup_dir(dir);
+  printf("moe_tier 3-Tier GPU-Direct Zero-Copy L2 + 8x->1x 1MiB Mega-SQE Coalescing PASS\n");
+}
+
 int main(void) {
   test_moe_zipfian_tiering_and_overlap();
+  test_moe_gpu_direct_l2_and_mega_sqe();
   printf("metaflux.transport.moe-tier.unit: ALL PASSED\n");
   return 0;
 }

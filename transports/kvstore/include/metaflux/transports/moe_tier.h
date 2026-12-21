@@ -23,6 +23,9 @@ extern "C" {
 #endif
 
 #define MF_MOE_MAX_TOPK 32U
+/* Bit 30 of hot_slot_id indicates the expert resides directly in the Zero-Copy
+ * GPU-Direct Host-DRAM L2 slab (l2_gpu_va + (slot & 0x3FFFFFFF) * expert_bytes_aligned). */
+#define MF_MOE_SLOT_L2_BIT 0x40000000U
 
 typedef struct mf_moe_tier mf_moe_tier_t;
 
@@ -39,6 +42,8 @@ typedef struct mf_moe_tier_opts_s {
   uint8_t verify_crc32_on_load;     /* 1 => validate CRC32 after NVMe DMA */
   uint8_t quick_calibrate;
   uint8_t skip_calibration;
+  uint8_t l2_gpu_direct;            /* 1 => register l2_base via gpu_register for 0B L2 hits */
+  uint64_t l2_cache_bytes;          /* 0 => disabled; >0 => 2MiB-THP Host-DRAM L2 cache */
 } mf_moe_tier_opts_t;
 
 typedef struct mf_moe_expert_view_s {
@@ -71,7 +76,13 @@ typedef struct mf_moe_tier_stats_s {
   uint8_t gpu_va_registered;
   uint8_t using_io_uring;
   uint8_t using_o_direct;
-  uint8_t reserved;
+  uint8_t l2_gpu_va_registered;
+  uint32_t l2_expert_slots;
+  uint32_t l2_resident_experts;
+  uint64_t l2_cache_bytes;
+  uint64_t l2_gpu_va;
+  uint64_t l2_hits;
+  uint64_t l2_zero_copy_hits;
 } mf_moe_tier_stats_t;
 
 typedef struct mf_moe_prefetch_handle_s {
@@ -85,6 +96,7 @@ typedef struct mf_moe_prefetch_handle_s {
   uint32_t req_slot_id[MF_MOE_MAX_TOPK];
   uint8_t req_was_hit[MF_MOE_MAX_TOPK];
   uint32_t io_global_idx[MF_MOE_MAX_TOPK];
+  uint32_t io_l2_slot[MF_MOE_MAX_TOPK];
   mf_kv_chunk_req_v1 io_reqs[MF_MOE_MAX_TOPK];
   mf_kv_status_v1 io_statuses[MF_MOE_MAX_TOPK];
   mf_kv_batch_v1 batch;

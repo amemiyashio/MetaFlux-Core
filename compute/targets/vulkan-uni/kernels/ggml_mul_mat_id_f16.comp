@@ -83,6 +83,8 @@ layout(push_constant, std430) uniform Push {
   uint b_ne1;
   uint n_tokens;
   uint flags;
+  uint n_l2_experts;
+  uint64_t as_l2_addr;
 } pc;
 
 float accum_q4k_u32(uvec4 hdr, uint q4, uint sh, bool hi_half,
@@ -209,8 +211,13 @@ void main() {
   const bool has_r3 = (row3 < pc.N);
 
   const uint64_t ids_row_addr = pc.ids_addr + uint64_t(tok) * pc.ids_nb1;
-  const int expert_id = I32ReadBuf(ids_row_addr).data[slot];
-  if (expert_id < 0 || uint(expert_id) >= pc.n_experts) {
+  const int raw_expert_id = I32ReadBuf(ids_row_addr).data[slot];
+  const bool is_l2_expert =
+      (raw_expert_id >= 0) && ((uint(raw_expert_id) & 0x40000000u) != 0u) && (pc.as_l2_addr != 0ul);
+  const uint expert_idx =
+      (raw_expert_id >= 0) ? (uint(raw_expert_id) & 0x3FFFFFFFu) : 0xFFFFFFFFu;
+  const uint max_exp = is_l2_expert ? pc.n_l2_experts : pc.n_experts;
+  if (raw_expert_id < 0 || expert_idx >= max_exp) {
     if (lane == 0u) {
       const uint64_t out_addr =
           pc.dst_addr + uint64_t(tok) * pc.dst_nb2 + uint64_t(slot) * pc.dst_nb1;
@@ -226,8 +233,9 @@ void main() {
   const uint b_slot = slot % pc.b_ne1;
   const uint64_t b_vec_addr =
       pc.b_addr + uint64_t(tok) * pc.b_nb2 + uint64_t(b_slot) * pc.b_nb1;
+  const uint64_t a_base = is_l2_expert ? pc.as_l2_addr : pc.as_addr;
   const uint64_t a_row0 =
-      pc.as_addr + uint64_t(uint(expert_id)) * pc.as_nb2 + uint64_t(row0) * pc.as_nb1;
+      a_base + uint64_t(expert_idx) * pc.as_nb2 + uint64_t(row0) * pc.as_nb1;
   const uint64_t a_row1 = has_r1 ? (a_row0 + pc.as_nb1) : a_row0;
   const uint64_t a_row2 = has_r2 ? (a_row0 + pc.as_nb1 * 2ul) : a_row0;
   const uint64_t a_row3 = has_r3 ? (a_row0 + pc.as_nb1 * 3ul) : a_row0;
