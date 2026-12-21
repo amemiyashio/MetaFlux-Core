@@ -530,11 +530,9 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
     }
     block_x = UINT32_C(128);
     block_y = UINT32_C(1);
-    grid_x = is_f16
-                 ? ((uint32_t)batch_count *
-                    ((desc[3] + UINT32_C(63)) / UINT32_C(64)) *
-                    ((desc[4] + UINT32_C(63)) / UINT32_C(64)))
-                 : ((desc[0] + UINT32_C(127)) / UINT32_C(128));
+    grid_x = (uint32_t)batch_count *
+             ((desc[3] + UINT32_C(63)) / UINT32_C(64)) *
+             ((desc[4] + UINT32_C(63)) / UINT32_C(64));
     grid_y = UINT32_C(1);
     shared_memory_bytes = UINT32_C(0);
     module_record = &mf_cuda_global.modules[function_record->aux];

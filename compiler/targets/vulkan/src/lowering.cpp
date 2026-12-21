@@ -6990,8 +6990,8 @@ std::string build_general_gemm_f16_coopmat_spirv_mlir(const compiler::Kernel& ke
 }
 
 std::string build_general_gemm_f32_bf16_spirv_mlir(const compiler::Kernel& kernel, bool is_bf16,
-                                                   bool with_bias) {
-  // 64x64x16 2-Stage Ping-Pong 128-bit vec4/uvec4 4x8 Register-Tiled FP32/BF16 GEMM:
+                                                   bool with_bias, bool batched = false) {
+  // 64x64x16 2-Stage Ping-Pong 128-bit vec4/uvec4 4x8 Register-Tiled FP32/BF16 GEMM (single & batched):
   //   C[row, col] = alpha * (op(A) * op(B))[row, col] + (beta != 0 ? beta * C : 0) (+ bias[row])
   // Column-major cuBLAS layout (C[r,c]=arg0[r+c*ldc], A: ta=0 r+k*lda / ta=1 k+r*lda,
   // B: tb=0 k+c*ldb / tb=1 c+k*ldb, bias: arg3[r]).
@@ -7002,7 +7002,7 @@ std::string build_general_gemm_f32_bf16_spirv_mlir(const compiler::Kernel& kerne
   // Peeled zero-branch K-loops for all 4 (ta,tb) layouts overlap 128-bit global prefetches
   // behind 512 FMAs with 1 workgroup barrier per K=16 step + 4-column L2 tile swizzle.
   const std::size_t b = with_bias ? 4U : 3U;
-  const std::size_t total_args = b + 11U;
+  const std::size_t total_args = batched ? 16U : (b + 11U);
   const std::string fn_sym = mlir_symbol(kernel.name);
   const char* const sbElem =
       is_bf16 ? "!spirv.ptr<!spirv.struct<(!spirv.rtarray<i16, stride=2> [0])>, StorageBuffer>"
@@ -7108,8 +7108,16 @@ std::string build_general_gemm_f32_bf16_spirv_mlir(const compiler::Kernel& kerne
   emit_load_scalar("lda", b + 6U);
   emit_load_scalar("ldb", b + 7U);
   emit_load_scalar("ldc", b + 8U);
-  emit_load_scalar("alpha_u", b + 9U);
-  emit_load_scalar("beta_u", b + 10U);
+  if (batched) {
+    emit_load_scalar("stride_a", b + 9U);
+    emit_load_scalar("stride_b", b + 10U);
+    emit_load_scalar("stride_c", b + 11U);
+    emit_load_scalar("alpha_u", b + 12U);
+    out << "    %beta_u = spirv.IAdd %c0, %c0 : i32\n";
+  } else {
+    emit_load_scalar("alpha_u", b + 9U);
+    emit_load_scalar("beta_u", b + 10U);
+  }
   const char* const in_sh = is_bf16 ? "%c3" : "%c2";
   const char* const in_mask = is_bf16 ? "%c7" : "%c3";
   out << "    %ta = spirv.INotEqual %ta_u, %c0 : i32\n"
@@ -7121,12 +7129,24 @@ std::string build_general_gemm_f32_bf16_spirv_mlir(const compiler::Kernel& kerne
       << "    %m_p63 = spirv.IAdd %M, %c63 : i32\n"
       << "    %m_tiles = spirv.ShiftRightLogical %m_p63, %c6 : i32, i32\n"
       << "    %n_p63 = spirv.IAdd %N, %c63 : i32\n"
-      << "    %n_tiles = spirv.ShiftRightLogical %n_p63, %c6 : i32, i32\n"
-      // 4-column L2 swizzle (1-to-1 bijection over [0, m_tiles * n_tiles)):
+      << "    %n_tiles = spirv.ShiftRightLogical %n_p63, %c6 : i32, i32\n";
+  if (batched) {
+    out << "    %tiles_pb = spirv.IMul %m_tiles, %n_tiles : i32\n"
+        << "    %batch_idx = spirv.UDiv %bid, %tiles_pb : i32\n"
+        << "    %bid_swz = spirv.UMod %bid, %tiles_pb : i32\n"
+        << "    %a_base = spirv.IMul %batch_idx, %stride_a : i32\n"
+        << "    %b_base = spirv.IMul %batch_idx, %stride_b : i32\n"
+        << "    %c_base = spirv.IMul %batch_idx, %stride_c : i32\n"
+        << "    %a_base_iv = spirv.ShiftRightLogical %a_base, " << in_sh << " : i32, i32\n"
+        << "    %b_base_iv = spirv.ShiftRightLogical %b_base, " << in_sh << " : i32, i32\n"
+        << "    %c_base_v4 = spirv.ShiftRightLogical %c_base, %c2 : i32, i32\n";
+  }
+  const char* const bid_swz = batched ? "%bid_swz" : "%bid";
+  out // 4-column L2 swizzle (1-to-1 bijection over [0, m_tiles * n_tiles)):
       << "    %wgs_band = spirv.IMul %m_tiles, %c4 : i32\n"
-      << "    %band = spirv.UDiv %bid, %wgs_band : i32\n"
+      << "    %band = spirv.UDiv " << bid_swz << ", %wgs_band : i32\n"
       << "    %band_base = spirv.IMul %band, %wgs_band : i32\n"
-      << "    %band_rem = spirv.ISub %bid, %band_base : i32\n"
+      << "    %band_rem = spirv.ISub " << bid_swz << ", %band_base : i32\n"
       << "    %band_c0 = spirv.IMul %band, %c4 : i32\n"
       << "    %cols_left = spirv.ISub %n_tiles, %band_c0 : i32\n"
       << "    %cols_lt4 = spirv.ULessThan %cols_left, %c4 : i32\n"
@@ -7158,8 +7178,18 @@ std::string build_general_gemm_f32_bf16_spirv_mlir(const compiler::Kernel& kerne
       << "    %int0 = spirv.LogicalAnd %full_m, %full_n : i1\n"
       << "    %int1 = spirv.LogicalAnd %k_ge16, %k_a16 : i1\n"
       << "    %int2 = spirv.LogicalAnd %lda_ok, %ldb_ok : i1\n"
-      << "    %int01 = spirv.LogicalAnd %int0, %int1 : i1\n"
-      << "    %interior = spirv.LogicalAnd %int01, %int2 : i1\n";
+      << "    %int01 = spirv.LogicalAnd %int0, %int1 : i1\n";
+  if (batched) {
+    out << "    %sa_m = spirv.BitwiseAnd %stride_a, " << in_mask << " : i32\n"
+        << "    %sa_ok = spirv.IEqual %sa_m, %c0 : i32\n"
+        << "    %sb_m = spirv.BitwiseAnd %stride_b, " << in_mask << " : i32\n"
+        << "    %sb_ok = spirv.IEqual %sb_m, %c0 : i32\n"
+        << "    %sab_ok = spirv.LogicalAnd %sa_ok, %sb_ok : i1\n"
+        << "    %int_b = spirv.LogicalAnd %int01, %int2 : i1\n"
+        << "    %interior = spirv.LogicalAnd %int_b, %sab_ok : i1\n";
+  } else {
+    out << "    %interior = spirv.LogicalAnd %int01, %int2 : i1\n";
+  }
 
   // 4x-unrolled K=0..15 4x8 outer-product micro-kernel (3 ds_load_b128 + 32 FMAs per k-step,
   // compact L0 I-cache footprint <= 12 KiB, Wave32 VOPD v_dual_fmac_f32 ready!)
@@ -7426,18 +7456,30 @@ std::string build_general_gemm_f32_bf16_spirv_mlir(const compiler::Kernel& kerne
             << "        %" << lp << "_gbstep = spirv.IMul %c16, %ldb_iv : i32\n";
       }
     }
-    // Prologue: load tile 0 into Stage 0
-    out << "        spirv.Store \"Function\" %v_ga0, %" << lp << "_ga0 : i32\n"
-        << "        spirv.Store \"Function\" %v_gb0, %" << lp << "_gb0 : i32\n"
-        << "        %" << lp << "_p0_ap0 = spirv.AccessChain %pA_v[%c0, %" << lp << "_ga0] : " << sbInV4 << ", i32, i32 -> !spirv.ptr<" << inV4Ty << ", StorageBuffer>\n"
-        << "        %" << lp << "_p0_bp0 = spirv.AccessChain %pB_v[%c0, %" << lp << "_gb0] : " << sbInV4 << ", i32, i32 -> !spirv.ptr<" << inV4Ty << ", StorageBuffer>\n"
+    // Prologue: load tile 0 into Stage 0 (with batch offset when batched)
+    const std::string ga0_f = batched ? ("%" + lp + "_ga0_b") : ("%" + lp + "_ga0");
+    const std::string gb0_f = batched ? ("%" + lp + "_gb0_b") : ("%" + lp + "_gb0");
+    const std::string ga1_f = batched ? ("%" + lp + "_ga1_b") : ("%" + lp + "_ga1");
+    const std::string gb1_f = batched ? ("%" + lp + "_gb1_b") : ("%" + lp + "_gb1");
+    if (batched) {
+      out << "        " << ga0_f << " = spirv.IAdd %a_base_iv, %" << lp << "_ga0 : i32\n"
+          << "        " << gb0_f << " = spirv.IAdd %b_base_iv, %" << lp << "_gb0 : i32\n";
+      if (!is_bf16) {
+        out << "        " << ga1_f << " = spirv.IAdd %a_base_iv, %" << lp << "_ga1 : i32\n"
+            << "        " << gb1_f << " = spirv.IAdd %b_base_iv, %" << lp << "_gb1 : i32\n";
+      }
+    }
+    out << "        spirv.Store \"Function\" %v_ga0, " << ga0_f << " : i32\n"
+        << "        spirv.Store \"Function\" %v_gb0, " << gb0_f << " : i32\n"
+        << "        %" << lp << "_p0_ap0 = spirv.AccessChain %pA_v[%c0, " << ga0_f << "] : " << sbInV4 << ", i32, i32 -> !spirv.ptr<" << inV4Ty << ", StorageBuffer>\n"
+        << "        %" << lp << "_p0_bp0 = spirv.AccessChain %pB_v[%c0, " << gb0_f << "] : " << sbInV4 << ", i32, i32 -> !spirv.ptr<" << inV4Ty << ", StorageBuffer>\n"
         << "        %" << lp << "_p0_av0 = spirv.Load \"StorageBuffer\" %" << lp << "_p0_ap0 : " << inV4Ty << "\n"
         << "        %" << lp << "_p0_bv0 = spirv.Load \"StorageBuffer\" %" << lp << "_p0_bp0 : " << inV4Ty << "\n";
     if (!is_bf16) {
-      out << "        spirv.Store \"Function\" %v_ga1, %" << lp << "_ga1 : i32\n"
-          << "        spirv.Store \"Function\" %v_gb1, %" << lp << "_gb1 : i32\n"
-          << "        %" << lp << "_p0_ap1 = spirv.AccessChain %pA_v[%c0, %" << lp << "_ga1] : " << sbInV4 << ", i32, i32 -> !spirv.ptr<" << inV4Ty << ", StorageBuffer>\n"
-          << "        %" << lp << "_p0_bp1 = spirv.AccessChain %pB_v[%c0, %" << lp << "_gb1] : " << sbInV4 << ", i32, i32 -> !spirv.ptr<" << inV4Ty << ", StorageBuffer>\n"
+      out << "        spirv.Store \"Function\" %v_ga1, " << ga1_f << " : i32\n"
+          << "        spirv.Store \"Function\" %v_gb1, " << gb1_f << " : i32\n"
+          << "        %" << lp << "_p0_ap1 = spirv.AccessChain %pA_v[%c0, " << ga1_f << "] : " << sbInV4 << ", i32, i32 -> !spirv.ptr<" << inV4Ty << ", StorageBuffer>\n"
+          << "        %" << lp << "_p0_bp1 = spirv.AccessChain %pB_v[%c0, " << gb1_f << "] : " << sbInV4 << ", i32, i32 -> !spirv.ptr<" << inV4Ty << ", StorageBuffer>\n"
           << "        %" << lp << "_p0_av1 = spirv.Load \"StorageBuffer\" %" << lp << "_p0_ap1 : " << inV4Ty << "\n"
           << "        %" << lp << "_p0_bv1 = spirv.Load \"StorageBuffer\" %" << lp << "_p0_bp1 : " << inV4Ty << "\n";
     }
@@ -7581,7 +7623,8 @@ std::string build_general_gemm_f32_bf16_spirv_mlir(const compiler::Kernel& kerne
 
   auto emit_edge_load_v4 = [&](const char* pfx, const char* buf, const char* rc_base,
                                const char* rc_lim, const char* gk, const char* ld,
-                               const char* k_contig_flag, bool invert_flag, const char* sh_ptr) {
+                               const char* k_contig_flag, bool invert_flag, const char* sh_ptr,
+                               const char* batch_base) {
     out << "        %kok_" << pfx << " = spirv.ULessThan " << gk << ", %K : i32\n"
         << "        %gkld_" << pfx << " = spirv.IMul " << gk << ", " << ld << " : i32\n";
     for (int e = 0; e < 4; ++e) {
@@ -7601,7 +7644,12 @@ std::string build_general_gemm_f32_bf16_spirv_mlir(const compiler::Kernel& kerne
           << "          %ga_" << et << " = spirv.Select " << k_contig_flag << ", "
           << (invert_flag ? ("%aks_" + et + ", %akc_" + et) : ("%akc_" + et + ", %aks_" + et))
           << " : i1, i32\n";
-      emit_load_elem_f32("%ev_" + et, buf, "%ga_" + et);
+      std::string ga_final = "%ga_" + et;
+      if (batch_base != nullptr) {
+        out << "          %gab_" << et << " = spirv.IAdd " << batch_base << ", %ga_" << et << " : i32\n";
+        ga_final = "%gab_" + et;
+      }
+      emit_load_elem_f32("%ev_" + et, buf, ga_final);
       out << "          spirv.Store \"Function\" %v_tmp, %ev_" << et << " : f32\n"
           << "          spirv.Branch ^esk_" << et << "\n"
           << "        ^esk_" << et << ":\n"
@@ -7615,10 +7663,14 @@ std::string build_general_gemm_f32_bf16_spirv_mlir(const compiler::Kernel& kerne
         << "        spirv.Store \"Workgroup\" " << sh_ptr << ", %ev4_" << pfx << " : vector<4xf32>\n";
   };
 
-  emit_edge_load_v4("ea0", "%pA_buf", "%row0", "%M", "%egk0", "%lda", "%ta", false, "%esa0");
-  emit_edge_load_v4("ea1", "%pA_buf", "%row0", "%M", "%egk1", "%lda", "%ta", false, "%esa1");
-  emit_edge_load_v4("eb0", "%pB_buf", "%col0", "%N", "%egk0", "%ldb", "%tb", true, "%esb0");
-  emit_edge_load_v4("eb1", "%pB_buf", "%col0", "%N", "%egk1", "%ldb", "%tb", true, "%esb1");
+  emit_edge_load_v4("ea0", "%pA_buf", "%row0", "%M", "%egk0", "%lda", "%ta", false, "%esa0",
+                    batched ? "%a_base" : nullptr);
+  emit_edge_load_v4("ea1", "%pA_buf", "%row0", "%M", "%egk1", "%lda", "%ta", false, "%esa1",
+                    batched ? "%a_base" : nullptr);
+  emit_edge_load_v4("eb0", "%pB_buf", "%col0", "%N", "%egk0", "%ldb", "%tb", true, "%esb0",
+                    batched ? "%b_base" : nullptr);
+  emit_edge_load_v4("eb1", "%pB_buf", "%col0", "%N", "%egk1", "%ldb", "%tb", true, "%esb1",
+                    batched ? "%b_base" : nullptr);
   out << "        spirv.ControlBarrier <Workgroup>, <Workgroup>, <AcquireRelease|WorkgroupMemory>\n";
   emit_compute_16("edge", "%c0");
   out << "        spirv.ControlBarrier <Workgroup>, <Workgroup>, <AcquireRelease|WorkgroupMemory>\n"
@@ -7642,10 +7694,17 @@ std::string build_general_gemm_f32_bf16_spirv_mlir(const compiler::Kernel& kerne
       << "    %gc_b0 = spirv.IAdd %col0, %ty4 : i32\n"
       << "    %gc_b1 = spirv.IAdd %gc_b0, %c32 : i32\n"
       << "    %ldc_m3 = spirv.BitwiseAnd %ldc, %c3 : i32\n"
-      << "    %ldc_a4 = spirv.IEqual %ldc_m3, %c0 : i32\n"
-      << "    %no_beta = spirv.IEqual %beta_u, %c0 : i32\n"
-      << "    %ep_f0 = spirv.LogicalAnd %int0, %ldc_a4 : i1\n"
-      << "    %ep_fast = spirv.LogicalAnd %ep_f0, %no_beta : i1\n";
+        << "    %ldc_a4 = spirv.IEqual %ldc_m3, %c0 : i32\n"
+        << "    %no_beta = spirv.IEqual %beta_u, %c0 : i32\n"
+        << "    %ep_f0 = spirv.LogicalAnd %int0, %ldc_a4 : i1\n";
+  if (batched) {
+    out << "    %sc_m3 = spirv.BitwiseAnd %stride_c, %c3 : i32\n"
+        << "    %sc_a4 = spirv.IEqual %sc_m3, %c0 : i32\n"
+        << "    %ep_f1 = spirv.LogicalAnd %ep_f0, %no_beta : i1\n"
+        << "    %ep_fast = spirv.LogicalAnd %ep_f1, %sc_a4 : i1\n";
+  } else {
+    out << "    %ep_fast = spirv.LogicalAnd %ep_f0, %no_beta : i1\n";
+  }
 
   for (int j = 0; j < 8; ++j) {
     const std::string js = std::to_string(j);
@@ -7658,9 +7717,14 @@ std::string build_general_gemm_f32_bf16_spirv_mlir(const compiler::Kernel& kerne
           << "      spirv.BranchConditional %ep_fast, ^ef_" << js << ", ^eg_" << js << "\n"
           << "    ^ef_" << js << ":\n"
           << "      %scv_" << js << " = spirv.FMul %acc_" << js << ", %alpha_v4 : vector<4xf32>\n"
-          << "      %gcv_" << js << " = spirv.IMul %gc_" << js << ", %ldc_v4 : i32\n"
-          << "      %gv_" << js << " = spirv.IAdd %gcv_" << js << ", %gr_v4 : i32\n"
-          << "      %gvp_" << js << " = spirv.AccessChain %pC_v[%c0, %gv_" << js << "] : " << sbOutVec
+          << "      %gcv_" << js << " = spirv.IMul %gc_" << js << ", %ldc_v4 : i32\n";
+      if (batched) {
+        out << "      %gvl_" << js << " = spirv.IAdd %gcv_" << js << ", %gr_v4 : i32\n"
+            << "      %gv_" << js << " = spirv.IAdd %c_base_v4, %gvl_" << js << " : i32\n";
+      } else {
+        out << "      %gv_" << js << " = spirv.IAdd %gcv_" << js << ", %gr_v4 : i32\n";
+      }
+      out << "      %gvp_" << js << " = spirv.AccessChain %pC_v[%c0, %gv_" << js << "] : " << sbOutVec
           << ", i32, i32 -> !spirv.ptr<" << outVecTy << ", StorageBuffer>\n";
       if (!is_bf16) {
         out << "      spirv.Store \"StorageBuffer\" %gvp_" << js << ", %scv_" << js << " : vector<4xf32>\n";
@@ -7682,8 +7746,13 @@ std::string build_general_gemm_f32_bf16_spirv_mlir(const compiler::Kernel& kerne
     out << "      %cok_" << js << " = spirv.ULessThan %gc_" << js << ", %N : i32\n"
         << "      spirv.mlir.selection {\n"
         << "        spirv.BranchConditional %cok_" << js << ", ^ecok_" << js << ", ^ecsk_" << js << "\n"
-        << "      ^ecok_" << js << ":\n"
-        << "        %cldc_" << js << " = spirv.IMul %gc_" << js << ", %ldc : i32\n";
+        << "      ^ecok_" << js << ":\n";
+    if (batched) {
+      out << "        %cldc0_" << js << " = spirv.IMul %gc_" << js << ", %ldc : i32\n"
+          << "        %cldc_" << js << " = spirv.IAdd %c_base, %cldc0_" << js << " : i32\n";
+    } else {
+      out << "        %cldc_" << js << " = spirv.IMul %gc_" << js << ", %ldc : i32\n";
+    }
     for (int e = 0; e < 4; ++e) {
       const std::string ts = js + "_" + std::to_string(e);
       out << "        %ec_" << ts << " = spirv.Constant " << e << " : i32\n"
@@ -8443,7 +8512,9 @@ LoweringResult emit_general_structured_spirv(const compiler::Kernel& kernel,
     const bool direct_f32_bf16_gemm =
         (kind == GeneralStructuredKind::gemm_f32 || kind == GeneralStructuredKind::gemm_bias_f32 ||
          kind == GeneralStructuredKind::gemm_bf16 ||
-         kind == GeneralStructuredKind::gemm_bias_bf16) &&
+         kind == GeneralStructuredKind::gemm_bias_bf16 ||
+         kind == GeneralStructuredKind::batched_gemm_f32 ||
+         kind == GeneralStructuredKind::batched_gemm_bf16) &&
         workgroup_size[0] == 128U && workgroup_size[1] == 1U && workgroup_size[2] == 1U;
     if (direct_coopmat || direct_batched_coopmat || direct_f32_bf16_gemm) {
       const auto source =
@@ -8455,9 +8526,12 @@ LoweringResult emit_general_structured_spirv(const compiler::Kernel& kernel,
                      : build_general_gemm_f32_bf16_spirv_mlir(
                            kernel,
                            kind == GeneralStructuredKind::gemm_bf16 ||
-                               kind == GeneralStructuredKind::gemm_bias_bf16,
+                               kind == GeneralStructuredKind::gemm_bias_bf16 ||
+                               kind == GeneralStructuredKind::batched_gemm_bf16,
                            kind == GeneralStructuredKind::gemm_bias_f32 ||
-                               kind == GeneralStructuredKind::gemm_bias_bf16));
+                               kind == GeneralStructuredKind::gemm_bias_bf16,
+                           kind == GeneralStructuredKind::batched_gemm_f32 ||
+                               kind == GeneralStructuredKind::batched_gemm_bf16));
       mlir::DialectRegistry registry;
       registry.insert<mlir::spirv::SPIRVDialect>();
       mlir::MLIRContext context(registry);
@@ -8803,7 +8877,10 @@ LoweringResult lower_kernel(const compiler::Kernel& kernel,
       structured_kind == GeneralStructuredKind::gemm_f16 ||
       structured_kind == GeneralStructuredKind::gemm_bias_f16 ||
       structured_kind == GeneralStructuredKind::gemm_bf16 ||
-      structured_kind == GeneralStructuredKind::gemm_bias_bf16;
+      structured_kind == GeneralStructuredKind::gemm_bias_bf16 ||
+      structured_kind == GeneralStructuredKind::batched_gemm_f32 ||
+      structured_kind == GeneralStructuredKind::batched_gemm_f16 ||
+      structured_kind == GeneralStructuredKind::batched_gemm_bf16;
   if (!kernel.shared_allocations.empty() || structured_uses_workgroup) {
     requirements.address_space_flags |= kAddressWorkgroup;
   }
