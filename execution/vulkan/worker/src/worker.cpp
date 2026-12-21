@@ -407,10 +407,13 @@ std::unique_ptr<VulkanKernelModule> VulkanExecutionRoute::prepare(const VulkanPr
   }
 
   // Wrap lowered SPIR-V + entry_point in MFSPV2 (Wave32 required subgroup size for
-  // CooperativeMatrixKHR modules) or MFSPV1 envelope for platform/vulkan-uni.
+  // CooperativeMatrixKHR and direct SPIR-V 1.6 compute kernels, unlocking RDNA3 Wave32
+  // WMMA and VOPD dual-issue FP32) or MFSPV1 envelope for platform/vulkan-uni.
   const auto name_len = static_cast<std::uint32_t>(state.lowered.entry_point.size());
   const std::size_t spv_bytes = state.lowered.spirv_binary.size() * sizeof(std::uint32_t);
-  const bool needs_wave32 = spirv_uses_coopmat_khr(state.lowered.spirv_binary) &&
+  const bool is_spv_16 =
+      state.lowered.spirv_binary.size() >= 2U && state.lowered.spirv_binary[1U] >= 0x00010600U;
+  const bool needs_wave32 = (is_spv_16 || spirv_uses_coopmat_khr(state.lowered.spirv_binary)) &&
                             state_->profile.subgroup_size_min <= 32U &&
                             state_->profile.subgroup_size_max >= 32U;
   std::vector<std::uint8_t> envelope;
