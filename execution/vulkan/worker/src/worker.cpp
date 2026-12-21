@@ -253,6 +253,13 @@ bool VulkanLaunch::complete(std::string& diagnostic) {
   }
   auto& module = *state_->module;
   auto& b = *state_->owner->backend;
+  struct WritebackEntry {
+    std::uint32_t binding;
+    std::uintptr_t addr;
+    std::uint64_t bytes;
+  };
+  std::vector<WritebackEntry> writes;
+  writes.reserve(module.argument_count);
   for (std::uint32_t binding = 0U; binding < module.argument_count; ++binding) {
     if (module.lowered.reflection.argument_roles[binding] != kBindingRoleWrite ||
         (binding < state_->skip_writeback.size() && state_->skip_writeback[binding] != 0U)) {
@@ -260,12 +267,31 @@ bool VulkanLaunch::complete(std::string& diagnostic) {
     }
     const auto source = module.lowered.reflection.argument_sources[binding];
     const auto& view = state_->buffers[source];
+    writes.push_back(WritebackEntry{binding, reinterpret_cast<std::uintptr_t>(view.bytes),
+                                    static_cast<std::uint64_t>(view.size_bytes)});
+  }
+  // Sort distinct writeback views by ascending host address so sub-allocations
+  // inside the same caching-allocator slab never overwrite a higher-offset
+  // output binding with stale pre-launch bytes; clamp shared-tail slabs to the
+  // non-overlapping prefix before the next write binding.
+  std::sort(writes.begin(), writes.end(), [](const WritebackEntry& lhs, const WritebackEntry& rhs) {
+    return lhs.addr < rhs.addr;
+  });
+  for (std::size_t idx = 0U; idx < writes.size(); ++idx) {
+    std::uint64_t copy_bytes = writes[idx].bytes;
+    if (idx + 1U < writes.size() && writes[idx + 1U].addr > writes[idx].addr) {
+      const std::uint64_t gap = static_cast<std::uint64_t>(writes[idx + 1U].addr - writes[idx].addr);
+      if (gap < copy_bytes &&
+          writes[idx].addr + writes[idx].bytes == writes[idx + 1U].addr + writes[idx + 1U].bytes) {
+        copy_bytes = gap;
+      }
+    }
     mf_backend_copy_v1 d2h{};
     d2h.struct_size = static_cast<std::uint32_t>(sizeof(d2h));
     d2h.flags = MF_BACKEND_COPY_FLAG_HOST_DESTINATION;
-    d2h.source = module.device_buffers[binding];
-    d2h.destination = reinterpret_cast<std::uintptr_t>(view.bytes);
-    d2h.byte_count = static_cast<std::uint64_t>(view.size_bytes);
+    d2h.source = module.device_buffers[writes[idx].binding];
+    d2h.destination = writes[idx].addr;
+    d2h.byte_count = copy_bytes;
     if (b.api->copy(b.instance, b.queue, &d2h, 0U) != MF_BACKEND_SUCCESS) {
       diagnostic = "vulkan launch: readback copy failed";
       return false;

@@ -1,0 +1,18 @@
+.version 9.0
+.target sm_70
+.address_size 64
+.visible .entry metaflux_general_cast_f32_to_16b(
+  .param .u64 dst_ptr,
+  .param .u64 src_ptr,
+  .param .u32 count,
+  .param .u32 is_bf16
+)
+{
+  .reg .u32 %r0;
+  .reg .u64 %rd<2>;
+  ld.param.u64 %rd0, [dst_ptr];
+  ld.param.u64 %rd1, [src_ptr];
+  ld.global.u32 %r0, [%rd1];
+  st.global.u32 [%rd0], %r0;
+  ret;
+}

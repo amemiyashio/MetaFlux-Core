@@ -1382,10 +1382,20 @@ bool valid_general_structured_lowering() {
          validate_one(make_stub("metaflux_general_cat2_u32", cat2_params)) &&
          validate_one(make_stub("metaflux_general_cat2_u16", cat2_params)) &&
          validate_one(make_stub("metaflux_general_bwd_elem_f32", bwd_elem_params)) &&
+         validate_one(make_stub("metaflux_general_bwd_elem_f16", bwd_elem_params)) &&
+         validate_one(make_stub("metaflux_general_bwd_elem_bf16", bwd_elem_params)) &&
          validate_one(make_stub("metaflux_general_softmax_bwd_f32", softmax_bwd_params)) &&
+         validate_one(make_stub("metaflux_general_softmax_bwd_f16", softmax_bwd_params)) &&
+         validate_one(make_stub("metaflux_general_softmax_bwd_bf16", softmax_bwd_params)) &&
          validate_one(make_stub("metaflux_general_nll_loss_f32", nll_loss_params)) &&
+         validate_one(make_stub("metaflux_general_nll_loss_bf16", nll_loss_params)) &&
          validate_one(make_stub("metaflux_general_norm_bwd_f32", norm_bwd_params)) &&
-         validate_one(make_stub("metaflux_general_embedding_bwd_f32", cat2_params));
+         validate_one(make_stub("metaflux_general_norm_bwd_bf16", norm_bwd_params)) &&
+         validate_one(make_stub("metaflux_general_embedding_bwd_f32", cat2_params)) &&
+         validate_one(make_stub("metaflux_general_embedding_bwd_bf16", cat2_params)) &&
+         validate_one(make_stub("metaflux_general_cast_f32_to_16b", gelu_params)) &&
+         validate_one(make_stub("metaflux_general_cast_16b_to_f32", gelu_params)) &&
+         validate_one(make_stub("metaflux_general_mixed_bcast_bin", broadcast_add_params));
 }
 
 int main() {
