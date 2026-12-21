@@ -7613,20 +7613,21 @@ void mf_vk_direct_invalidate_sparse_host_range(const void* host_ptr, size_t byte
   }
 }
 
-bool mf_vk_direct_nvme_paged_flash_attn_quant_had_nq(uint64_t out_va, uint64_t q_va,
-                                                     uint64_t pager_slab_va,
-                                                     uint64_t hot_slot_ids_va,
-                                                     uint64_t slab_mask_va,
-                                                     uint64_t sinks_va,
-                                                     uint64_t had_va, uint32_t had_dim,
-                                                     uint32_t num_selected_slots,
-                                                     uint32_t total_hot_slots,
-                                                     uint32_t n_head, uint32_t n_head_kv,
-                                                     uint32_t n_q,
-                                                     uint32_t q_st_t, uint32_t q_st_h,
-                                                     uint32_t out_st_h, uint32_t out_st_t,
-                                                     uint32_t out_is_f16, float scale,
-                                                     uint32_t kv_flags, uint32_t page_bytes) {
+bool mf_vk_direct_nvme_paged_flash_attn_l2(uint64_t out_va, uint64_t q_va,
+                                           uint64_t pager_slab_va,
+                                           uint64_t l2_slab_va,
+                                           uint64_t hot_slot_ids_va,
+                                           uint64_t slab_mask_va,
+                                           uint64_t sinks_va,
+                                           uint64_t had_va, uint32_t had_dim,
+                                           uint32_t num_selected_slots,
+                                           uint32_t total_hot_slots,
+                                           uint32_t n_head, uint32_t n_head_kv,
+                                           uint32_t n_q,
+                                           uint32_t q_st_t, uint32_t q_st_h,
+                                           uint32_t out_st_h, uint32_t out_st_t,
+                                           uint32_t out_is_f16, float scale,
+                                           uint32_t kv_flags, uint32_t page_bytes) {
   if (!ensure_initialized() || out_va == 0U || q_va == 0U || pager_slab_va == 0U ||
       hot_slot_ids_va == 0U || num_selected_slots == 0U || num_selected_slots > 1024U ||
       total_hot_slots == 0U || n_head == 0U || n_head_kv == 0U || n_q == 0U || n_q > 16U ||
@@ -7638,6 +7639,9 @@ bool mf_vk_direct_nvme_paged_flash_attn_quant_had_nq(uint64_t out_va, uint64_t q
   }
   const std::uint32_t group = n_head / n_head_kv;
   const bool use_wmma = (state().coopmat_fp16 && group >= 2U && group <= 16U);
+  if (l2_slab_va != 0ULL && !use_wmma) {
+    return false;
+  }
   const std::uint32_t q_chunks = (group + 7U) >> 3U;
   /* Match exact 2-WGs/CU for n_q=1 (24 WGs) and 3-WGs/CU wave balance for multi-query n_q>1. */
   const std::uint32_t target_wgs = state().cu_count * ((n_q > 1U) ? 3U : 2U);
@@ -7674,9 +7678,9 @@ bool mf_vk_direct_nvme_paged_flash_attn_quant_had_nq(uint64_t out_va, uint64_t q
   spc.k_addr = pager_slab_va;
   spc.v_addr = pager_slab_va + k_page_bytes;
   spc.mask_addr = slab_mask_va;
-  spc.ranges_addr = 0U;
-  spc.step_params_addr = 0U;
-  spc.sinks_addr = hot_slot_ids_va; // selected hot_slot_id[0..num_selected_slots-1]
+  spc.ranges_addr = l2_slab_va;
+  spc.step_params_addr = (l2_slab_va != 0ULL) ? (l2_slab_va + k_page_bytes) : 0ULL;
+  spc.sinks_addr = hot_slot_ids_va; // selected hot_slot_id[0..num_selected_slots-1] (bit29=L2, bit30=zeroMask)
   spc.n_kv = total_hot_slots * 64U;
   spc.n_head = n_head;
   spc.n_head_kv = n_head_kv;
@@ -7686,7 +7690,9 @@ bool mf_vk_direct_nvme_paged_flash_attn_quant_had_nq(uint64_t out_va, uint64_t q
   spc.q_st_h = q_st_h;
   spc.kv_st_k = use_quant_layout ? 1U : 128U;
   spc.kv_st_g = use_quant_layout ? 64U : (64U * 128U);
-  spc.mask_st_t = (slab_mask_va != 0U) ? (total_hot_slots * 64U) : 0U;
+  spc.mask_st_t = (slab_mask_va != 0U)
+                      ? ((l2_slab_va != 0ULL ? (total_hot_slots + 64U) : total_hot_slots) * 64U)
+                      : 0U;
   spc.out_st_h = out_st_h;
   spc.out_st_t = use_quant_layout ? eff_slot_bytes : out_st_t;
   const std::uint32_t qbits =
@@ -7732,6 +7738,26 @@ bool mf_vk_direct_nvme_paged_flash_attn_quant_had_nq(uint64_t out_va, uint64_t q
    * & -84 us/layer flush on 60.5K / 6.5 MiB NVMe-Paged). */
   return submit_shader(SH_FLASH_ATTN_GQA128_COMBINE, &cpc, sizeof(cpc), n_head, n_q, 1U, false,
                        true, true);
+}
+
+bool mf_vk_direct_nvme_paged_flash_attn_quant_had_nq(uint64_t out_va, uint64_t q_va,
+                                                     uint64_t pager_slab_va,
+                                                     uint64_t hot_slot_ids_va,
+                                                     uint64_t slab_mask_va,
+                                                     uint64_t sinks_va,
+                                                     uint64_t had_va, uint32_t had_dim,
+                                                     uint32_t num_selected_slots,
+                                                     uint32_t total_hot_slots,
+                                                     uint32_t n_head, uint32_t n_head_kv,
+                                                     uint32_t n_q,
+                                                     uint32_t q_st_t, uint32_t q_st_h,
+                                                     uint32_t out_st_h, uint32_t out_st_t,
+                                                     uint32_t out_is_f16, float scale,
+                                                     uint32_t kv_flags, uint32_t page_bytes) {
+  return mf_vk_direct_nvme_paged_flash_attn_l2(
+      out_va, q_va, pager_slab_va, 0ULL, hot_slot_ids_va, slab_mask_va, sinks_va, had_va, had_dim,
+      num_selected_slots, total_hot_slots, n_head, n_head_kv, n_q, q_st_t, q_st_h, out_st_h,
+      out_st_t, out_is_f16, scale, kv_flags, page_bytes);
 }
 
 bool mf_vk_direct_nvme_paged_flash_attn_quant_had(uint64_t out_va, uint64_t q_va,

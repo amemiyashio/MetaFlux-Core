@@ -26,6 +26,9 @@ extern "C" {
 #endif
 
 #define MF_VKV_MAX_PREFETCH_BATCH 96U
+/* Bit 29 of hot_slot_id marks a zero-copy GPU-Direct Host-DRAM L2 slot
+ * (index = hot_slot_id & ~MF_VKV_SLOT_L2_BIT, base VA = stats.l2_gpu_va). */
+#define MF_VKV_SLOT_L2_BIT UINT32_C(0x20000000)
 
 typedef struct mf_kv_pager mf_kv_pager_t;
 
@@ -67,6 +70,10 @@ typedef struct mf_kv_pager_opts_s {
   uint64_t l2_cache_bytes;
   uint8_t quick_calibrate;
   uint8_t skip_calibration;
+  /* When non-zero and gpu_register != NULL, register the host-DRAM L2 slab into
+   * GPU BDA space (l2_gpu_va) so L2 hits and cold NVMe->L2 DMAs execute with
+   * zero L2<->L1 CPU memcpy and zero L1 hot-slab evictions. */
+  uint8_t l2_gpu_direct;
 } mf_kv_pager_opts_t;
 
 typedef struct mf_kv_pager_stats_s {
@@ -96,6 +103,9 @@ typedef struct mf_kv_pager_stats_s {
   uint8_t fixed_buffers_registered;
   uint8_t using_io_uring;
   uint8_t using_o_direct;
+  uint64_t l2_gpu_va;             /* GPU BDA of l2_base when l2_gpu_direct active */
+  uint64_t l2_zero_copy_hits;     /* L2 hits served directly via l2_gpu_va (0 B copy) */
+  uint8_t l2_gpu_va_registered;
 } mf_kv_pager_stats_t;
 
 /* Caller-allocated opaque-sized handle for a two-stage overlapped Top-K prefetch wave. */
@@ -109,6 +119,7 @@ typedef struct mf_kv_prefetch_handle_s {
   uint32_t req_slot_id[MF_VKV_MAX_PREFETCH_BATCH];
   uint8_t req_was_hit[MF_VKV_MAX_PREFETCH_BATCH];
   uint32_t io_entry_idx[MF_VKV_MAX_PREFETCH_BATCH];
+  uint32_t io_l2_slot[MF_VKV_MAX_PREFETCH_BATCH]; /* UINT32_MAX => L1 slab, else direct L2 slot */
   mf_kv_chunk_req_v1 io_reqs[MF_VKV_MAX_PREFETCH_BATCH];
   mf_kv_status_v1 io_statuses[MF_VKV_MAX_PREFETCH_BATCH];
   mf_kv_batch_v1 batch;

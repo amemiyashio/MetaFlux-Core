@@ -192,24 +192,37 @@ void load_kv_quant_block32(uint64_t row_addr, uint blk, bool is_q4, uint dst_row
 }
 
 uint next_valid_page(uint64_t sel_addr, uint start_p, uint end_p, uint kv_end,
-                     out uint out_page_kv, out uint out_page_len, out bool out_all_zero) {
+                     bool is_paged_slab,
+                     out uint out_page_kv, out uint out_page_len,
+                     out bool out_all_zero, out bool out_is_l2) {
   for (uint p = start_p; p < end_p; ++p) {
     const int raw_pid = I32In(sel_addr).data[p];
     if (raw_pid < 0) {
       break;
     }
-    const uint pid = uint(raw_pid) & 0x3FFFFFFFu;
+    const uint u_raw = uint(raw_pid);
+    const bool is_l2 = is_paged_slab && ((u_raw & 0x20000000u) != 0u);
+    const uint pid = u_raw & (is_paged_slab ? 0x1FFFFFFFu : 0x3FFFFFFFu);
+    if (is_l2) {
+      out_page_kv = pid << 6u;
+      out_page_len = 64u;
+      out_all_zero = (u_raw & 0x40000000u) != 0u;
+      out_is_l2 = true;
+      return p;
+    }
     const uint pkv = pid << 6u;
     if (pkv < kv_end) {
       out_page_kv = pkv;
       out_page_len = min(64u, kv_end - pkv);
-      out_all_zero = ((uint(raw_pid) & 0x40000000u) != 0u) && (out_page_len == 64u);
+      out_all_zero = ((u_raw & 0x40000000u) != 0u) && (out_page_len == 64u);
+      out_is_l2 = false;
       return p;
     }
   }
   out_page_kv = 0u;
   out_page_len = 0u;
   out_all_zero = false;
+  out_is_l2 = false;
   return end_p;
 }
 
@@ -315,14 +328,14 @@ void main() {
 
   uint eff_n_kv = pc.n_kv;
   uint eff_mask_st_t = pc.mask_st_t;
-  if (!is_paged_spec && step_params_addr != 0ul) {
+  if (!is_paged_slab && step_params_addr != 0ul) {
     StepParamsIn sp = StepParamsIn(step_params_addr);
     eff_n_kv = sp.n_kv;
     eff_mask_st_t = sp.mask_st_t;
   }
   if (is_paged_slab && has_mask && pc.n_q > 1u && mask_addr != 0ul) {
     mask_addr += uint64_t(token) * uint64_t(eff_mask_st_t) * 2ul;
-  } else if (!is_paged_spec && batched_streams && has_mask && pc.n_q > 1u && mask_addr != 0ul) {
+  } else if (!is_paged_slab && batched_streams && has_mask && pc.n_q > 1u && mask_addr != 0ul) {
     mask_addr += uint64_t(st) * uint64_t(eff_mask_st_t) * 2ul;
   }
   if (!has_mask && is_causal) {
@@ -333,7 +346,7 @@ void main() {
   bool exact_zero = false;
   uint exact_begin = 0u;
   uint exact_end = 0u;
-  if (!is_paged_spec && has_mask && ranges_addr != 0ul) {
+  if (!is_paged_slab && has_mask && ranges_addr != 0ul) {
     Uvec2In R = Uvec2In(ranges_addr);
     const uvec2 rng = R.data[0];
     kv_end = min(kv_end, rng.y << 4u);
@@ -350,8 +363,14 @@ void main() {
                                    : (k_quant ? 1ul : 2ul);
   const uint64_t v_unit = split_kv ? (v_q8 ? 136ul : (v_q4 ? 72ul : 256ul))
                                    : (v_quant ? 1ul : 2ul);
-  const uint64_t k_head_addr = k_addr + uint64_t(kv_head) * uint64_t(pc.kv_st_g) * k_unit;
-  const uint64_t v_head_addr = v_addr + uint64_t(kv_head) * uint64_t(pc.kv_st_g) * v_unit;
+  const uint64_t k_head_off = uint64_t(kv_head) * uint64_t(pc.kv_st_g) * k_unit;
+  const uint64_t v_head_off = uint64_t(kv_head) * uint64_t(pc.kv_st_g) * v_unit;
+  const uint64_t k_head_addr = k_addr + k_head_off;
+  const uint64_t v_head_addr = v_addr + v_head_off;
+  const uint64_t l2_k_head_addr =
+      (is_paged_slab && ranges_addr != 0ul) ? (ranges_addr + k_head_off) : k_head_addr;
+  const uint64_t l2_v_head_addr =
+      (is_paged_slab && step_params_addr != 0ul) ? (step_params_addr + v_head_off) : v_head_addr;
   const uint64_t k_row_bytes = uint64_t(pc.kv_st_k) * k_unit;
   const uint64_t v_row_bytes = uint64_t(pc.kv_st_k) * v_unit;
   const uint64_t paged_slot_bytes =
@@ -383,8 +402,9 @@ void main() {
   uint page_kv = 0u;
   uint page_len = 0u;
   bool page_all_zero = false;
-  uint cur_p = next_valid_page(selected_pages_addr, my_p_start, my_p_end, kv_end, page_kv,
-                               page_len, page_all_zero);
+  bool page_is_l2 = false;
+  uint cur_p = next_valid_page(selected_pages_addr, my_p_start, my_p_end, kv_end, is_paged_slab,
+                               page_kv, page_len, page_all_zero, page_is_l2);
 
   uint16_t kq0_ex = uint16_t(0u), kq1_ex = uint16_t(0u);
   uvec4 kq0_v0 = uvec4(0u), kq0_v1 = uvec4(0u);
@@ -392,11 +412,13 @@ void main() {
   uint16_t pre_mask = uint16_t(0xFC00u);
   if (cur_p < my_p_end && k_q8) {
     if (has_mask && !exact_zero && !page_all_zero && tid < 64u) {
-      pre_mask = (tid < page_len) ? U16In(mask_addr).data[page_kv + tid] : uint16_t(0xFC00u);
+      const uint m_base = page_is_l2 ? (kv_end + (cur_p << 6u)) : page_kv;
+      pre_mask = (tid < page_len) ? U16In(mask_addr).data[m_base + tid] : uint16_t(0xFC00u);
     }
+    const uint64_t k_p0_hdr = page_is_l2 ? l2_k_head_addr : k_head_addr;
     const uint64_t k_p0_base =
-        k_head_addr + (is_paged_slab ? (uint64_t(page_kv >> 6u) * paged_slot_bytes)
-                                     : (uint64_t(page_kv) * k_row_bytes));
+        k_p0_hdr + (is_paged_slab ? (uint64_t(page_kv >> 6u) * paged_slot_bytes)
+                                  : (uint64_t(page_kv) * k_row_bytes));
     const uint64_t k_p1_base = k_p0_base + k_half_page_b;
     if (load_j0 < page_len) {
       Uvec4A4 KQ0 = Uvec4A4(k_p0_base + uint64_t(k_a4_off_b));
@@ -464,11 +486,13 @@ void main() {
       }
     } else {
       if (has_mask && !exact_zero && !page_all_zero && tid < 64u) {
-        smemMask[tid] = (tid < page_len) ? U16In(mask_addr).data[page_kv + tid] : uint16_t(0xFC00u);
+        const uint m_base = page_is_l2 ? (kv_end + (cur_p << 6u)) : page_kv;
+        smemMask[tid] = (tid < page_len) ? U16In(mask_addr).data[m_base + tid] : uint16_t(0xFC00u);
       }
+      const uint64_t k_p0_hdr = page_is_l2 ? l2_k_head_addr : k_head_addr;
       const uint64_t k_p0_base =
-          k_head_addr + (is_paged_slab ? (uint64_t(page_kv >> 6u) * paged_slot_bytes)
-                                       : (uint64_t(page_kv) * k_row_bytes));
+          k_p0_hdr + (is_paged_slab ? (uint64_t(page_kv >> 6u) * paged_slot_bytes)
+                                    : (uint64_t(page_kv) * k_row_bytes));
       if (!k_quant) {
         for (uint idx = tid; idx < 64u * 16u; idx += 128u) {
           const uint j = idx >> 4u;
@@ -503,9 +527,10 @@ void main() {
     uint16_t vq0_ex = uint16_t(0u), vq1_ex = uint16_t(0u);
     uvec4 vq0_v0 = uvec4(0u), vq1_v0 = uvec4(0u);
     if (v_q4) {
+      const uint64_t v_p0_hdr = page_is_l2 ? l2_v_head_addr : v_head_addr;
       const uint64_t v_p0_base =
-          v_head_addr + (is_paged_slab ? (uint64_t(page_kv >> 6u) * paged_slot_bytes)
-                                       : (uint64_t(page_kv) * v_row_bytes));
+          v_p0_hdr + (is_paged_slab ? (uint64_t(page_kv >> 6u) * paged_slot_bytes)
+                                    : (uint64_t(page_kv) * v_row_bytes));
       const uint64_t v_p1_base = v_p0_base + v_half_page_b;
       if (load_j0 < page_len) {
         vq0_v0 = Uvec4A4(v_p0_base + uint64_t(v_a4_off_b)).data[0];
@@ -674,9 +699,10 @@ void main() {
         for (uint g = 0u; g < 8u; ++g) smemKV[vb1 + g] = uvec2(0u);
       }
     } else if (!v_quant) {
+      const uint64_t v_p0_hdr = page_is_l2 ? l2_v_head_addr : v_head_addr;
       const uint64_t v_p0_base =
-          v_head_addr + (is_paged_slab ? (uint64_t(page_kv >> 6u) * paged_slot_bytes)
-                                       : (uint64_t(page_kv) * v_row_bytes));
+          v_p0_hdr + (is_paged_slab ? (uint64_t(page_kv >> 6u) * paged_slot_bytes)
+                                    : (uint64_t(page_kv) * v_row_bytes));
       for (uint idx = tid; idx < 64u * 16u; idx += 128u) {
         const uint j = idx >> 4u;
         const uint dv = idx & 15u;
@@ -687,9 +713,10 @@ void main() {
         smemKV[j * KV_STRIDE + dv * 2u + 1u] = v.zw;
       }
     } else {
+      const uint64_t v_p0_hdr = page_is_l2 ? l2_v_head_addr : v_head_addr;
       const uint64_t v_p0_base =
-          v_head_addr + (is_paged_slab ? (uint64_t(page_kv >> 6u) * paged_slot_bytes)
-                                       : (uint64_t(page_kv) * v_row_bytes));
+          v_p0_hdr + (is_paged_slab ? (uint64_t(page_kv >> 6u) * paged_slot_bytes)
+                                    : (uint64_t(page_kv) * v_row_bytes));
       if (load_j0 < page_len) {
         load_kv_quant_block32(v_p0_base + uint64_t(load_j0) * v_row_bytes,
                               load_blk, v_q4, load_j0 * KV_STRIDE);
@@ -712,15 +739,18 @@ void main() {
     uint nxt_pkv = 0u;
     uint nxt_plen = 0u;
     bool nxt_all_zero = false;
+    bool nxt_is_l2 = false;
     const uint nxt_p = next_valid_page(selected_pages_addr, cur_p + 1u, my_p_end, kv_end,
-                                       nxt_pkv, nxt_plen, nxt_all_zero);
+                                       is_paged_slab, nxt_pkv, nxt_plen, nxt_all_zero, nxt_is_l2);
     if (nxt_p < my_p_end && k_q8) {
       if (has_mask && !exact_zero && !nxt_all_zero && tid < 64u) {
-        pre_mask = (tid < nxt_plen) ? U16In(mask_addr).data[nxt_pkv + tid] : uint16_t(0xFC00u);
+        const uint m_base = nxt_is_l2 ? (kv_end + (nxt_p << 6u)) : nxt_pkv;
+        pre_mask = (tid < nxt_plen) ? U16In(mask_addr).data[m_base + tid] : uint16_t(0xFC00u);
       }
+      const uint64_t k_n0_hdr = nxt_is_l2 ? l2_k_head_addr : k_head_addr;
       const uint64_t k_n0_base =
-          k_head_addr + (is_paged_slab ? (uint64_t(nxt_pkv >> 6u) * paged_slot_bytes)
-                                       : (uint64_t(nxt_pkv) * k_row_bytes));
+          k_n0_hdr + (is_paged_slab ? (uint64_t(nxt_pkv >> 6u) * paged_slot_bytes)
+                                    : (uint64_t(nxt_pkv) * k_row_bytes));
       const uint64_t k_n1_base = k_n0_base + k_half_page_b;
       if (load_j0 < nxt_plen) {
         Uvec4A4 KQ0 = Uvec4A4(k_n0_base + uint64_t(k_a4_off_b));
@@ -764,6 +794,7 @@ void main() {
     page_kv = nxt_pkv;
     page_len = nxt_plen;
     page_all_zero = nxt_all_zero;
+    page_is_l2 = nxt_is_l2;
     if (cur_p < my_p_end) {
       barrier();
     }

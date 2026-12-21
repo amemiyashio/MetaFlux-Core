@@ -157,6 +157,21 @@ bool mf_vk_direct_nvme_paged_flash_attn_quant_had_nq(uint64_t out_va, uint64_t q
                                                      uint32_t out_st_h, uint32_t out_st_t,
                                                      uint32_t out_is_f16, float scale,
                                                      uint32_t kv_flags, uint32_t page_bytes);
+bool mf_vk_direct_nvme_paged_flash_attn_l2(uint64_t out_va, uint64_t q_va,
+                                           uint64_t pager_slab_va,
+                                           uint64_t l2_slab_va,
+                                           uint64_t hot_slot_ids_va,
+                                           uint64_t slab_mask_va,
+                                           uint64_t sinks_va,
+                                           uint64_t had_va, uint32_t had_dim,
+                                           uint32_t num_selected_slots,
+                                           uint32_t total_hot_slots,
+                                           uint32_t n_head, uint32_t n_head_kv,
+                                           uint32_t n_q,
+                                           uint32_t q_st_t, uint32_t q_st_h,
+                                           uint32_t out_st_h, uint32_t out_st_t,
+                                           uint32_t out_is_f16, float scale,
+                                           uint32_t kv_flags, uint32_t page_bytes);
 
 /* Batch-invariant uint32 fixed-point Philox4x32-10 sampling & exact int64 rejection sampling. */
 bool mf_vk_sample_fixed_f32(uint64_t out_tokens_va, uint64_t out_logprobs_va, uint64_t probs_va,

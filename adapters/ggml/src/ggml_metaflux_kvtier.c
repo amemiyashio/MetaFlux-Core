@@ -406,6 +406,7 @@ static uint64_t g_sparse_threshold_hits = 0;
 static uint64_t g_moe_nodes_observed = 0;
 static uint32_t g_max_n_kv_seen = 0;
 static uint64_t g_pager_gpu_va = 0;
+static uint64_t g_pager_l2_gpu_va = 0;
 static uint64_t g_moe_gpu_va = 0;
 
 static uint64_t g_sparse_pages_indexed = 0;
@@ -1553,6 +1554,8 @@ static bool kvtier_ensure_paged_engine(uint32_t n_head_kv, enum ggml_type k_type
         mf_kv_pager_close(g_kv_pager);
         g_kv_pager = NULL;
     }
+    g_pager_gpu_va = 0ULL;
+    g_pager_l2_gpu_va = 0ULL;
 
     const uint32_t hot_slots = g_paged_hot_slots_req;
     mf_kv_pager_opts_t popts;
@@ -1602,6 +1605,11 @@ static bool kvtier_ensure_paged_engine(uint32_t n_head_kv, enum ggml_type k_type
             if (l2_mb > 4096UL) l2_mb = 4096UL;
         }
         popts.l2_cache_bytes = (uint64_t)l2_mb * 1024ULL * 1024ULL;
+        popts.l2_gpu_direct = 1U;
+        const char * l2_gd_env = getenv("METAFLUX_NVME_L2_GPU_DIRECT");
+        if (l2_gd_env != NULL && l2_gd_env[0] == '0') {
+            popts.l2_gpu_direct = 0U;
+        }
     }
 
     if (mf_kv_pager_open(&popts, &g_kv_pager) != MF_KV_OK || g_kv_pager == NULL) {
@@ -1616,6 +1624,7 @@ static bool kvtier_ensure_paged_engine(uint32_t n_head_kv, enum ggml_type k_type
         return false;
     }
     g_pager_gpu_va = pst.base_gpu_va;
+    g_pager_l2_gpu_va = pst.l2_gpu_va_registered ? pst.l2_gpu_va : 0ULL;
     g_paged_hot_slot_count = pst.hot_slot_count;
     g_paged_hot_pool_bytes = pst.hot_pool_bytes;
     g_paged_l2_slot_count =
@@ -1652,7 +1661,9 @@ static bool kvtier_ensure_paged_engine(uint32_t n_head_kv, enum ggml_type k_type
         }
     }
 
-    const size_t mask_need = (size_t)MF_KVTIER_PAGED_MAX_NQ * (size_t)pst.hot_slot_count *
+    const size_t mask_slots =
+        (size_t)pst.hot_slot_count + (g_pager_l2_gpu_va != 0ULL ? 64U : 0U);
+    const size_t mask_need = (size_t)MF_KVTIER_PAGED_MAX_NQ * mask_slots *
                              MF_KVTIER_PAGE_TOKENS * sizeof(uint16_t);
     const size_t mask_aligned = (mask_need + 4095U) & ~((size_t)4095U);
     if (g_paged_slab_mask == NULL || g_paged_slab_mask_bytes < mask_aligned) {
@@ -3237,6 +3248,8 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node,
     if (n_q == 1U) {
         for (uint32_t i = 0U; i < n_sel; ++i) {
             const uint32_t hslot = slots[i].hot_slot_id;
+            const bool is_l2 = (hslot & MF_VKV_SLOT_L2_BIT) != 0U;
+            const uint32_t mask_slot = is_l2 ? (hot_slot_count + i) : hslot;
             const uint32_t t0 = chunks[i] * MF_KVTIER_PAGE_TOKENS;
             const uint32_t cnt = (t0 + MF_KVTIER_PAGE_TOKENS <= n_valid)
                                      ? MF_KVTIER_PAGE_TOKENS
@@ -3259,14 +3272,14 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node,
                     tmp_ids[i] = (int32_t)(hslot | 0x40000000U);
                 } else {
                     tmp_ids[i] = (int32_t)hslot;
-                    uint16_t * m_dst = g_paged_slab_mask + (size_t)hslot * MF_KVTIER_PAGE_TOKENS;
+                    uint16_t * m_dst = g_paged_slab_mask + (size_t)mask_slot * MF_KVTIER_PAGE_TOKENS;
                     kvtier_nt_memcpy(m_dst, m_src + t0,
                                      (size_t)MF_KVTIER_PAGE_TOKENS * sizeof(uint16_t), nt_gpu);
-                    if (zmask != NULL && hslot < zslots) zmask[hslot] = 0U;
+                    if (!is_l2 && zmask != NULL && hslot < zslots) zmask[hslot] = 0U;
                 }
             } else {
                 tmp_ids[i] = (int32_t)hslot;
-                uint16_t * m_dst = g_paged_slab_mask + (size_t)hslot * MF_KVTIER_PAGE_TOKENS;
+                uint16_t * m_dst = g_paged_slab_mask + (size_t)mask_slot * MF_KVTIER_PAGE_TOKENS;
                 uint16_t tmp_m[MF_KVTIER_PAGE_TOKENS];
                 if (m_src != NULL) {
                     memcpy(tmp_m, m_src + t0, (size_t)cnt * sizeof(uint16_t));
@@ -3277,11 +3290,13 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node,
                     tmp_m[t] = 0xFC00U; /* IEEE-754 f16 -inf */
                 }
                 kvtier_nt_memcpy(m_dst, tmp_m, (size_t)MF_KVTIER_PAGE_TOKENS * sizeof(uint16_t), nt_gpu);
-                if (zmask != NULL && hslot < zslots) zmask[hslot] = 0U;
+                if (!is_l2 && zmask != NULL && hslot < zslots) zmask[hslot] = 0U;
             }
         }
     } else {
-        const size_t row_slots_elems = (size_t)hot_slot_count * MF_KVTIER_PAGE_TOKENS;
+        const size_t row_slots_elems =
+            (size_t)(hot_slot_count + (g_pager_l2_gpu_va != 0ULL ? 64U : 0U)) *
+            MF_KVTIER_PAGE_TOKENS;
         const uint32_t safe_zero_tok =
             ((n_valid > n_q ? (n_valid - n_q) : 0U) / MF_KVTIER_PAGE_TOKENS) * MF_KVTIER_PAGE_TOKENS;
         uint8_t page_is_zero[MF_SPARSE_MAX_SELECTED];
@@ -3301,7 +3316,9 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node,
             for (uint32_t i = 0U; i < n_sel; ++i) {
                 if (page_is_zero[i]) continue;
                 const uint32_t hslot = slots[i].hot_slot_id;
-                uint16_t * m_dst = m_row_base + (size_t)hslot * MF_KVTIER_PAGE_TOKENS;
+                const bool is_l2 = (hslot & MF_VKV_SLOT_L2_BIT) != 0U;
+                const uint32_t mask_slot = is_l2 ? (hot_slot_count + i) : hslot;
+                uint16_t * m_dst = m_row_base + (size_t)mask_slot * MF_KVTIER_PAGE_TOKENS;
                 const uint32_t t0 = chunks[i] * MF_KVTIER_PAGE_TOKENS;
                 const uint32_t cnt = (t0 + MF_KVTIER_PAGE_TOKENS <= n_valid)
                                          ? MF_KVTIER_PAGE_TOKENS
@@ -3325,7 +3342,7 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node,
                     }
                     kvtier_nt_memcpy(m_dst, tmp_m, (size_t)MF_KVTIER_PAGE_TOKENS * sizeof(uint16_t), nt_gpu);
                 }
-                if (qi == 0U && zmask != NULL && hslot < zslots) {
+                if (!is_l2 && qi == 0U && zmask != NULL && hslot < zslots) {
                     zmask[hslot] = 0U;
                 }
             }
@@ -3354,10 +3371,10 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node,
     const uint32_t out_st_t = (uint32_t)(node->nb[2] / sizeof(float));
 
     const uint32_t kv_flags = kvtier_kv_type_flags(k->type, v->type);
-    const bool ok = mf_vk_direct_nvme_paged_flash_attn_quant_had_nq(
-        out_va, q_va, g_pager_gpu_va, g_paged_hot_ids_va[bidx], g_paged_slab_mask_va,
-        sinks_va, had_va, had_dim, n_sel, hot_slot_count, n_head, n_head_kv, n_q,
-        q_st_t, q_st_h, out_st_h, out_st_t, dst_is_f16 ? 1U : 0U, scale,
+    const bool ok = mf_vk_direct_nvme_paged_flash_attn_l2(
+        out_va, q_va, g_pager_gpu_va, g_pager_l2_gpu_va, g_paged_hot_ids_va[bidx],
+        g_paged_slab_mask_va, sinks_va, had_va, had_dim, n_sel, hot_slot_count, n_head,
+        n_head_kv, n_q, q_st_t, q_st_h, out_st_h, out_st_t, dst_is_f16 ? 1U : 0U, scale,
         kv_flags, g_paged_page_bytes);
     if (!ok) {
         if (l2_ins.count > 0U) {
@@ -3375,6 +3392,8 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node,
         memcpy(g_paged_prev_ph.req_pages, ph.req_pages,
                (size_t)n_prefetch * sizeof(mf_vkv_page_id_t));
         memcpy(g_paged_prev_ph.req_entry_idx, ph.req_entry_idx,
+               (size_t)n_prefetch * sizeof(uint32_t));
+        memcpy(g_paged_prev_ph.req_slot_id, ph.req_slot_id,
                (size_t)n_prefetch * sizeof(uint32_t));
     }
     g_paged_prev_n = n_prefetch;
@@ -3457,10 +3476,11 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node,
         fprintf(stderr,
                 "MetaFlux NVMe KV: LIVE paged FlashAttention active "
                 "(n_valid=%u -> selected=%u tok/%u pages, %.1fx reduction, "
-                "hot_slab=%.1f MiB/%u slots @ 0x%llx, page=%u KiB)\n",
+                "hot_slab=%.1f MiB/%u slots @ 0x%llx, l2_gpu_va=0x%llx, page=%u KiB)\n",
                 n_valid, sel_tokens, n_sel, (double)n_valid / (double)sel_tokens,
                 (double)g_paged_hot_pool_bytes / (1024.0 * 1024.0),
                 hot_slot_count, (unsigned long long)g_pager_gpu_va,
+                (unsigned long long)g_pager_l2_gpu_va,
                 g_paged_page_bytes / 1024U);
         fflush(stderr);
     }
@@ -4317,7 +4337,7 @@ static void metaflux_kvtier_shutdown(void) {
                 "hot_slots=%u page=%uKiB hot_hits=%llu cold_faults=%llu "
                 "clean_evicts=%llu writebacks=%llu dma_read=%.1fMiB dma_written=%.1fMiB "
                 "spec_overlap=%llu(hit=%.1f%%) tenants=%u(hits=%llu,evicts=%llu) "
-                "l2_hits=%llu(l2=%.0fMiB)\n"
+                "l2_hits=%llu(zc=%llu,l2=%.0fMiB,va=0x%llx)\n"
                 "MetaFlux NVMe Paged KV profile (us/layer avg): flush=%.0f spec_reap=%.0f "
                 "pack=%.0f route=%.0f delta_io=%.0f dispatch+spec_launch=%.0f\n",
                 (unsigned long long)g_paged_exec_dispatches,
@@ -4336,7 +4356,9 @@ static void metaflux_kvtier_shutdown(void) {
                 (unsigned long long)g_paged_tenant_hits,
                 (unsigned long long)g_paged_tenant_evicts,
                 (unsigned long long)pst.l2_hits,
+                (unsigned long long)pst.l2_zero_copy_hits,
                 (double)pst.l2_cache_bytes / (1024.0 * 1024.0),
+                (unsigned long long)pst.l2_gpu_va,
                 (double)g_paged_us_flush / (double)g_paged_exec_dispatches,
                 (double)g_paged_us_spec_reap / (double)g_paged_exec_dispatches,
                 (double)g_paged_us_pack / (double)g_paged_exec_dispatches,
@@ -4408,6 +4430,8 @@ static void metaflux_kvtier_shutdown(void) {
         mf_kv_pager_close(g_kv_pager);
         g_kv_pager = NULL;
     }
+    g_pager_gpu_va = 0ULL;
+    g_pager_l2_gpu_va = 0ULL;
     for (uint32_t b = 0U; b < g_moe_num_buckets; ++b) {
         if (g_moe_buckets[b].tier != NULL) {
             mf_moe_tier_close(g_moe_buckets[b].tier);
