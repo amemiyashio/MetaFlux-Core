@@ -54,14 +54,20 @@ struct SharedBackendOwner final {
   mf_backend_instance_v1 instance = 0U;
   mf_backend_context_v1 context = 0U;
   mf_backend_queue_v1 queue = 0U;
+  mf_backend_event_v1 reusable_event = 0U;
 
   [[nodiscard]] bool is_ready() const noexcept {
-    return api != nullptr && instance != 0U && context != 0U && queue != 0U;
+    return api != nullptr && instance != 0U && context != 0U && queue != 0U &&
+           reusable_event != 0U;
   }
 
   ~SharedBackendOwner() {
     if (api == nullptr || instance == 0U) {
       return;
+    }
+    if (reusable_event != 0U) {
+      api->destroy_event(instance, reusable_event);
+      reusable_event = 0U;
     }
     if (queue != 0U) {
       api->destroy_queue(instance, queue);
@@ -141,7 +147,6 @@ struct VulkanLaunch::State final {
       if (submitted && !completed) {
         (void)b.api->wait_event(b.instance, event_handle, UINT64_C(5000000000));
       }
-      b.api->destroy_event(b.instance, event_handle);
       event_handle = 0U;
     }
   }
@@ -395,11 +400,9 @@ std::unique_ptr<VulkanLaunch> VulkanExecutionRoute::prepare_launch(
                     state.device_buffers[binding]);
   }
 
-  if (b.api->create_event(b.instance, b.context, &frame->event_handle) != MF_BACKEND_SUCCESS ||
-      frame->event_handle == 0U) {
-    diagnostic = "vulkan launch: event creation failed";
-    return nullptr;
-  }
+  // Reuse the route's persistent backend event (serialized by owner->launch_mutex)
+  // to avoid per-dispatch SlotTable lock + heap allocation/free overhead.
+  frame->event_handle = b.reusable_event;
   frame->timeline = state_->timeline_value.fetch_add(1U, std::memory_order_relaxed);
   const std::uint32_t groups =
       element_count / kWorkgroupSizeX + (element_count % kWorkgroupSizeX != 0U ? 1U : 0U);
@@ -470,6 +473,10 @@ std::shared_ptr<VulkanExecutionRoute> create_vulkan_execution_route() {
     return nullptr;
   }
   if (api->create_queue(b.instance, b.context, &b.queue) != MF_BACKEND_SUCCESS || b.queue == 0U) {
+    return nullptr;
+  }
+  if (api->create_event(b.instance, b.context, &b.reusable_event) != MF_BACKEND_SUCCESS ||
+      b.reusable_event == 0U) {
     return nullptr;
   }
 

@@ -1387,7 +1387,11 @@ int main(void) {
   CUresult (*c693_slot0)(uintptr_t, void*, void*, void*) =
       (CUresult (*)(uintptr_t, void*, void*, void*))0;
   void (*c693_slot1)(void*, void*) = (void (*)(void*, void*))0;
+  CUresult (*c693_slot2)(void*, void*, void*) = (CUresult (*)(void*, void*, void*))0;
   CUresult (*c693_unknown_slot)(void) = (CUresult (*)(void))0;
+  int c693_key_token = 0;
+  int c693_val_token = 0;
+  void* c693_lookup_out = (void*)0;
   CUresult (*table_unknown_slot)(void) = (CUresult (*)(void))0;
   CUdriverProcAddressQueryResult query_status = CU_GET_PROC_ADDRESS_SYMBOL_NOT_FOUND;
   static const CUuuid a094_uuid = {{
@@ -1523,13 +1527,22 @@ int main(void) {
                   163);
   (void)memcpy(&c693_slot0, &((const void* const*)c693_table)[0], sizeof(c693_slot0));
   (void)memcpy(&c693_slot1, &((const void* const*)c693_table)[1], sizeof(c693_slot1));
+  (void)memcpy(&c693_slot2, &((const void* const*)c693_table)[2], sizeof(c693_slot2));
   (void)memcpy(&c693_unknown_slot, &((const void* const*)c693_table)[3],
                sizeof(c693_unknown_slot));
   MF_TEST_REQUIRE(c693_slot0 != (CUresult (*)(uintptr_t, void*, void*, void*))0 &&
                       c693_slot1 != (void (*)(void*, void*))0 &&
+                      c693_slot2 != (CUresult (*)(void*, void*, void*))0 &&
                       c693_unknown_slot != (CUresult (*)(void))0 &&
                       c693_slot0((uintptr_t)0, (void*)0, (void*)0, (void*)0) == CUDA_SUCCESS &&
                       (c693_slot1((void*)0, (void*)0), 1) &&
+                      c693_slot2(&c693_lookup_out, (void*)0, &c693_key_token) != CUDA_SUCCESS &&
+                      c693_slot0((uintptr_t)0, &c693_key_token, &c693_val_token, (void*)0) ==
+                          CUDA_SUCCESS &&
+                      c693_slot2(&c693_lookup_out, (void*)0, &c693_key_token) == CUDA_SUCCESS &&
+                      c693_lookup_out == &c693_val_token &&
+                      (c693_slot1((void*)0, &c693_key_token), 1) &&
+                      c693_slot2(&c693_lookup_out, (void*)0, &c693_key_token) != CUDA_SUCCESS &&
                       c693_unknown_slot() == CUDA_ERROR_NOT_SUPPORTED,
                   164);
   MF_TEST_REQUIRE(cuGetExportTable(&table_42d8, &table_42d8_uuid) == CUDA_SUCCESS &&

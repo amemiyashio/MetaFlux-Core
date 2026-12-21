@@ -2794,6 +2794,17 @@ daemon_launch:
     arguments.header.flags = MF_ARGUMENT_BLOCK_FLAG_LAUNCH_DIMENSIONS_XY_V1;
     arguments.header.total_size = (uint64_t)(sizeof(arguments.header) +
                                              normalized_entry_total * sizeof(arguments.entries[0]));
+    if (kernel_parameters == normalized_parameters &&
+        mf_function_names[function_index][0] != '\0' &&
+        (strstr(mf_function_names[function_index], "vectorized_elementwise_kernel") != (char*)0 ||
+         strstr(mf_function_names[function_index], "unrolled_elementwise_kernel") != (char*)0) &&
+        element_count > UINT32_C(0) && block_x > UINT32_C(0)) {
+      const uint64_t required_grid =
+          ((uint64_t)element_count + (uint64_t)block_x - UINT64_C(1)) / (uint64_t)block_x;
+      if (required_grid > (uint64_t)grid_x && required_grid <= UINT32_MAX) {
+        grid_x = (unsigned int)required_grid;
+      }
+    }
     arguments.header.reserved[MF_ARGUMENT_BLOCK_LAUNCH_GRID_X_INDEX_V1] = (uint64_t)grid_x;
     arguments.header.reserved[MF_ARGUMENT_BLOCK_LAUNCH_GRID_Y_INDEX_V1] = (uint64_t)grid_y;
     arguments.header.reserved[MF_ARGUMENT_BLOCK_LAUNCH_BLOCK_X_INDEX_V1] = (uint64_t)block_x;

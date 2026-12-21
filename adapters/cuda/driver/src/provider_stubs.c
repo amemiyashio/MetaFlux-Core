@@ -276,20 +276,77 @@ static CUresult mf_d408_unclassified_not_supported(void) {
    observes neither caller-owned output nor a callback invocation on these
    paths. The narrow no-op handling below is MetaFlux-strengthened behavior for
    that pinned profile, not a general CUDA compatibility claim. */
-static CUresult mf_c693_slot0_profile_observed(uintptr_t flags, void* table_object,
+typedef struct mf_c693_storage_entry {
+  uint8_t active;
+  uintptr_t ctx;
+  void* key;
+  void* value;
+} mf_c693_storage_entry;
+
+#define MF_C693_STORAGE_CAPACITY 64U
+static mf_c693_storage_entry mf_c693_storage[MF_C693_STORAGE_CAPACITY];
+static pthread_mutex_t mf_c693_storage_lock = PTHREAD_MUTEX_INITIALIZER;
+
+extern CUresult cuCtxGetCurrent(CUcontext* pctx);
+
+static uintptr_t mf_c693_resolve_ctx(uintptr_t raw_ctx) {
+  if (raw_ctx != (uintptr_t)0) {
+    return raw_ctx;
+  }
+  CUcontext cur = (CUcontext)0;
+  if (cuCtxGetCurrent(&cur) == CUDA_SUCCESS) {
+    return (uintptr_t)cur;
+  }
+  return (uintptr_t)0;
+}
+
+static CUresult mf_c693_slot0_profile_observed(uintptr_t hctx, void* table_object,
                                                 void* temporary_record, void* callback) {
-  (void)flags;
-  (void)table_object;
-  (void)temporary_record;
+  const uintptr_t ctx = mf_c693_resolve_ctx(hctx);
+  uint32_t i = 0U;
+  uint32_t free_slot = MF_C693_STORAGE_CAPACITY;
   (void)callback;
   mf_table_slot_trace("c693", UINT32_C(0), "profile-observed-status-success");
+  if (table_object != (void*)0) {
+    (void)pthread_mutex_lock(&mf_c693_storage_lock);
+    for (i = 0U; i < MF_C693_STORAGE_CAPACITY; ++i) {
+      if (mf_c693_storage[i].active != 0U) {
+        if (mf_c693_storage[i].ctx == ctx && mf_c693_storage[i].key == table_object) {
+          mf_c693_storage[i].value = temporary_record;
+          (void)pthread_mutex_unlock(&mf_c693_storage_lock);
+          return CUDA_SUCCESS;
+        }
+      } else if (free_slot == MF_C693_STORAGE_CAPACITY) {
+        free_slot = i;
+      }
+    }
+    if (free_slot < MF_C693_STORAGE_CAPACITY) {
+      mf_c693_storage[free_slot].active = 1U;
+      mf_c693_storage[free_slot].ctx = ctx;
+      mf_c693_storage[free_slot].key = table_object;
+      mf_c693_storage[free_slot].value = temporary_record;
+    }
+    (void)pthread_mutex_unlock(&mf_c693_storage_lock);
+  }
   return CUDA_SUCCESS;
 }
 
 static void mf_c693_slot1_profile_observed(void* target, void* table_object) {
-  (void)target;
-  (void)table_object;
+  const uintptr_t ctx = mf_c693_resolve_ctx((uintptr_t)target);
+  uint32_t i = 0U;
   mf_table_slot_trace("c693", UINT32_C(1), "profile-observed-void-noop");
+  (void)pthread_mutex_lock(&mf_c693_storage_lock);
+  for (i = 0U; i < MF_C693_STORAGE_CAPACITY; ++i) {
+    if (mf_c693_storage[i].active != 0U && mf_c693_storage[i].ctx == ctx &&
+        mf_c693_storage[i].key == table_object) {
+      mf_c693_storage[i].active = 0U;
+      mf_c693_storage[i].ctx = (uintptr_t)0;
+      mf_c693_storage[i].key = (void*)0;
+      mf_c693_storage[i].value = (void*)0;
+      break;
+    }
+  }
+  (void)pthread_mutex_unlock(&mf_c693_storage_lock);
 }
 
 /* The a094 table is a pinned libcudart observation, not a general Driver API.
@@ -482,15 +539,25 @@ static uintptr_t mf_d408_cudart_base(void) {
    every later lookup — the virtual device has one deterministic state. */
 
 static CUresult mf_c693_lookup_miss(void* out, void* tag, void* container) {
-  /* The container vtable slot must always report "not found": libcudart's
-     create path (41a10/41d10) allocates the launch instance, walks the
-     state's registration lists, and binds every registered kernel into the
-     instance tables itself. Serving a provider-owned object here would
-     bypass that binding and every launch would fall through to the
-     invalid-device-function error. */
-  (void)out;
-  (void)tag;
-  (void)container;
+  /* Context-local storage lookup (c693 slot +0x10): returns CUDA_SUCCESS and
+     writes the exact libcudart-owned instance previously registered via slot 0
+     for (ctx, key). On the first lookup (miss) returns 1 so libcudart runs its
+     real create-and-bind path once and caches the bound object via slot 0. */
+  const uintptr_t ctx = mf_c693_resolve_ctx((uintptr_t)tag);
+  uint32_t i = 0U;
+  if (out == (void*)0 || container == (void*)0) {
+    return (CUresult)1;
+  }
+  (void)pthread_mutex_lock(&mf_c693_storage_lock);
+  for (i = 0U; i < MF_C693_STORAGE_CAPACITY; ++i) {
+    if (mf_c693_storage[i].active != 0U && mf_c693_storage[i].ctx == ctx &&
+        mf_c693_storage[i].key == container) {
+      *(void**)out = mf_c693_storage[i].value;
+      (void)pthread_mutex_unlock(&mf_c693_storage_lock);
+      return CUDA_SUCCESS;
+    }
+  }
+  (void)pthread_mutex_unlock(&mf_c693_storage_lock);
   return (CUresult)1;
 }
 

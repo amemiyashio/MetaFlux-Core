@@ -76,9 +76,10 @@ BASELINE_DIRECT_PROVIDER_ENTRYPOINTS = frozenset(
         "mf_cuda_managed_cuCtxGetCurrent",
     }
 )
+# Real c693 ContextLocalStorageInterface_v0301 storage avoids libcudart's
+# miss/re-attach fallback (which previously invoked cuCtxGetApiVersion).
 BASELINE_TYPED_STUB_ENTRYPOINTS = frozenset(
     {
-        "mf_cuda_managed_cuCtxGetApiVersion",
         "mf_cuda_managed_cuCtxGetStreamPriorityRange",
         "mf_cuda_managed_cuGetExportTable",
     }
@@ -418,7 +419,28 @@ def application(profile: dict[str, str]) -> dict[str, Any]:
     observed_result = [int(value) for value in eager_result.to("cpu").tolist()]
     if observed_result != expected:
         raise RuntimeError(f"eager add mismatch: expected {expected!r}, observed {observed_result!r}")
-    stages.append(result("eager-add", operation="stock torch.add int32", result=observed_result))
+    # Verify vectorized_elementwise_kernel launches with N > 128 (exceeding one
+    # 128-thread block) expand grid_x across all elements without tail truncation.
+    large_n = 1024
+    large_left = device_tensor(torch, list(range(large_n)), device)
+    large_right = device_tensor(torch, [i * 2 - 500 for i in range(large_n)], device)
+    large_result = torch.add(large_left, large_right)
+    torch.cuda.synchronize(device)
+    large_expected = [3 * i - 500 for i in range(large_n)]
+    large_observed = [int(value) for value in large_result.to("cpu").tolist()]
+    if large_observed != large_expected:
+        raise RuntimeError(
+            f"vectorized eager add (N={large_n}) mismatch: "
+            f"first={large_observed[:4]!r} tail={large_observed[-4:]!r}"
+        )
+    stages.append(
+        result(
+            "eager-add",
+            operation="stock torch.add int32",
+            result=observed_result,
+            vectorized_elements=large_n,
+        )
+    )
     return {"profile": profile, "stages": stages}
 
 
@@ -575,9 +597,9 @@ def run_pinned_baseline(
             if require_vulkan:
                 vk_hits = len(re.findall(r"^MF_VULKAN_EXECUTION ", daemon_output, re.M))
                 cpu_hits = len(re.findall(r"^MF_CPU_EXECUTION ", daemon_output, re.M))
-                if vk_hits < 2 or cpu_hits != 0:
+                if vk_hits < 3 or cpu_hits != 0:
                     raise RuntimeError(
-                        f"stock PyTorch vulkan baseline expected >=2 MF_VULKAN_EXECUTION and 0 "
+                        f"stock PyTorch vulkan baseline expected >=3 MF_VULKAN_EXECUTION and 0 "
                         f"MF_CPU_EXECUTION, observed vk={vk_hits} cpu={cpu_hits}:\n{daemon_output}"
                     )
             return {
