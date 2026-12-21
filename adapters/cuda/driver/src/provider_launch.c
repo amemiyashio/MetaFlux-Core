@@ -682,7 +682,8 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
         }
         block_x = UINT32_C(128);
         block_y = UINT32_C(1);
-        grid_x = (descriptor[0] + UINT32_C(127)) / UINT32_C(128);
+        grid_x = ((descriptor[3] + UINT32_C(31)) / UINT32_C(32)) *
+                 ((descriptor[4] + UINT32_C(31)) / UINT32_C(32));
         grid_y = UINT32_C(1);
       }
     } else {
@@ -752,7 +753,8 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
             with_bias != UINT32_C(0) ? "general-gemm-bias-f32" : "general-gemm-f32";
         block_x = UINT32_C(128);
         block_y = UINT32_C(1);
-        grid_x = (descriptor[0] + UINT32_C(127)) / UINT32_C(128);
+        grid_x = ((descriptor[3] + UINT32_C(31)) / UINT32_C(32)) *
+                 ((descriptor[4] + UINT32_C(31)) / UINT32_C(32));
         grid_y = UINT32_C(1);
       }
     }

@@ -77,7 +77,7 @@ def run_application() -> int:
         k_rot = (k * cos) + (rotate_half(k) * sin)
         return q_rot, k_rot
 
-    # 1. Mixed-precision verification of all 21 RoPE & KV-Cache primitives across FP32, FP16, BF16.
+    # 1. Mixed-precision verification of all 30 RoPE, GQA, tiled-GEMM edge & KV-Cache primitives across FP32, FP16, BF16.
     prim_errs: dict[str, float] = {}
     with torch.no_grad():
         for tag, dt, tol in [
@@ -91,6 +91,11 @@ def run_application() -> int:
             k2 = torch.randn(1, 4, 1, 16, dtype=dt)
             freqs = torch.randn(1, 1, 8, 16, dtype=dt)
             fg = freqs.cuda()
+            gqa_k = torch.randn(1, 2, 8, 16, dtype=dt)
+            gqa_kg = gqa_k.cuda()
+            a_edge = torch.randn(37, 53, dtype=dt)
+            w_edge = torch.randn(41, 53, dtype=dt)
+            b_edge = torch.randn(41, dtype=dt)
 
             checks = [
                 (f"neg_{tag}", torch.neg(x), torch.neg(xg)),
@@ -102,6 +107,21 @@ def run_application() -> int:
                     torch.cat([k1.cuda(), k2.cuda()], dim=2),
                 ),
                 (f"rotate_half_{tag}", rotate_half(x), rotate_half(xg)),
+                (
+                    f"gqa_expand_{tag}",
+                    gqa_k[:, :, None, :, :].expand(1, 2, 4, 8, 16).reshape(1, 8, 8, 16),
+                    gqa_kg[:, :, None, :, :].expand(1, 2, 4, 8, 16).reshape(1, 8, 8, 16),
+                ),
+                (
+                    f"gqa_repeat_interleave_{tag}",
+                    gqa_k.repeat_interleave(4, dim=1),
+                    gqa_kg.repeat_interleave(4, dim=1),
+                ),
+                (
+                    f"tiled_gemm_edge_bias_{tag}",
+                    F.linear(a_edge, w_edge, b_edge),
+                    F.linear(a_edge.cuda(), w_edge.cuda(), b_edge.cuda()),
+                ),
             ]
             cache_c = torch.zeros(1, 4, 16, 16, dtype=dt)
             cache_g = torch.zeros(1, 4, 16, 16, dtype=dt, device="cuda")
@@ -125,15 +145,23 @@ def run_application() -> int:
                 prim_errs[cname] = err
                 assert err <= tol, f"{cname} max_err={err:.3e} > {tol:.3e}"
 
+    def repeat_kv(x: torch.Tensor, n_rep: int) -> torch.Tensor:
+        if n_rep == 1:
+            return x
+        bsz, n_kv, slen, hdim = x.shape
+        return x[:, :, None, :, :].expand(bsz, n_kv, n_rep, slen, hdim).reshape(bsz, n_kv * n_rep, slen, hdim)
+
     class LlamaBlock(nn.Module):
-        def __init__(self, d_model: int, n_heads: int, d_ff: int) -> None:
+        def __init__(self, d_model: int, n_heads: int, n_kv_heads: int, d_ff: int) -> None:
             super().__init__()
             self.n_heads = n_heads
+            self.n_kv_heads = n_kv_heads
+            self.n_rep = n_heads // n_kv_heads
             self.head_dim = d_model // n_heads
             self.norm1 = nn.RMSNorm(d_model)
-            self.q_proj = nn.Linear(d_model, d_model, bias=False)
-            self.k_proj = nn.Linear(d_model, d_model, bias=False)
-            self.v_proj = nn.Linear(d_model, d_model, bias=False)
+            self.q_proj = nn.Linear(d_model, n_heads * self.head_dim, bias=False)
+            self.k_proj = nn.Linear(d_model, n_kv_heads * self.head_dim, bias=False)
+            self.v_proj = nn.Linear(d_model, n_kv_heads * self.head_dim, bias=False)
             self.o_proj = nn.Linear(d_model, d_model, bias=False)
             self.norm2 = nn.RMSNorm(d_model)
             self.w_gate = nn.Linear(d_model, d_ff, bias=False)
@@ -151,17 +179,19 @@ def run_application() -> int:
             bsz, seq, d_model = x.shape
             h = self.norm1(x)
             q = self.q_proj(h).view(bsz, seq, self.n_heads, self.head_dim).transpose(1, 2).contiguous()
-            k = self.k_proj(h).view(bsz, seq, self.n_heads, self.head_dim).transpose(1, 2).contiguous()
-            v = self.v_proj(h).view(bsz, seq, self.n_heads, self.head_dim).transpose(1, 2).contiguous()
+            k = self.k_proj(h).view(bsz, seq, self.n_kv_heads, self.head_dim).transpose(1, 2).contiguous()
+            v = self.v_proj(h).view(bsz, seq, self.n_kv_heads, self.head_dim).transpose(1, 2).contiguous()
             q, k = apply_rope(q, k, cos, sin)
             if past_kv is not None:
                 k = torch.cat([past_kv[0], k], dim=2)
                 v = torch.cat([past_kv[1], v], dim=2)
-            scores = torch.matmul(q, k.transpose(-2, -1)) * (1.0 / math.sqrt(self.head_dim))
+            k_full = repeat_kv(k, self.n_rep)
+            v_full = repeat_kv(v, self.n_rep)
+            scores = torch.matmul(q, k_full.transpose(-2, -1)) * (1.0 / math.sqrt(self.head_dim))
             if mask is not None:
                 scores = scores + mask
             attn = F.softmax(scores, dim=-1)
-            out = torch.matmul(attn, v).transpose(1, 2).contiguous().view(bsz, seq, d_model)
+            out = torch.matmul(attn, v_full).transpose(1, 2).contiguous().view(bsz, seq, d_model)
             x = x + self.o_proj(out)
             h2 = self.norm2(x)
             x = x + self.w_down(F.silu(self.w_gate(h2)) * self.w_up(h2))
@@ -179,13 +209,13 @@ def run_application() -> int:
             bsz, seq, d_model = x.shape
             h = self.norm1(x)
             q = self.q_proj(h).view(bsz, seq, self.n_heads, self.head_dim).transpose(1, 2).contiguous()
-            k = self.k_proj(h).view(bsz, seq, self.n_heads, self.head_dim).transpose(1, 2).contiguous()
-            v = self.v_proj(h).view(bsz, seq, self.n_heads, self.head_dim).transpose(1, 2).contiguous()
+            k = self.k_proj(h).view(bsz, seq, self.n_kv_heads, self.head_dim).transpose(1, 2).contiguous()
+            v = self.v_proj(h).view(bsz, seq, self.n_kv_heads, self.head_dim).transpose(1, 2).contiguous()
             q, k = apply_rope(q, k, cos, sin)
             k_cache[:, :, pos : pos + seq, :].copy_(k)
             v_cache[:, :, pos : pos + seq, :].copy_(v)
-            k_active = k_cache[:, :, : pos + seq, :].contiguous()
-            v_active = v_cache[:, :, : pos + seq, :].contiguous()
+            k_active = repeat_kv(k_cache[:, :, : pos + seq, :].contiguous(), self.n_rep)
+            v_active = repeat_kv(v_cache[:, :, : pos + seq, :].contiguous(), self.n_rep)
             scores = torch.matmul(q, k_active.transpose(-2, -1)) * (1.0 / math.sqrt(self.head_dim))
             attn = F.softmax(scores, dim=-1)
             out = torch.matmul(attn, v_active).transpose(1, 2).contiguous().view(bsz, seq, d_model)
@@ -196,13 +226,22 @@ def run_application() -> int:
 
     class LlamaRoPEKVModel(nn.Module):
         def __init__(
-            self, vocab: int = 256, d_model: int = 64, n_heads: int = 4, d_ff: int = 128, n_layers: int = 2
+            self,
+            vocab: int = 256,
+            d_model: int = 128,
+            n_heads: int = 8,
+            n_kv_heads: int = 2,
+            d_ff: int = 192,
+            n_layers: int = 2,
         ) -> None:
             super().__init__()
             self.n_heads = n_heads
+            self.n_kv_heads = n_kv_heads
             self.head_dim = d_model // n_heads
             self.tok = nn.Embedding(vocab, d_model)
-            self.layers = nn.ModuleList([LlamaBlock(d_model, n_heads, d_ff) for _ in range(n_layers)])
+            self.layers = nn.ModuleList(
+                [LlamaBlock(d_model, n_heads, n_kv_heads, d_ff) for _ in range(n_layers)]
+            )
             self.norm_f = nn.RMSNorm(d_model)
             self.lm_head = nn.Linear(d_model, vocab, bias=False)
 
@@ -332,11 +371,23 @@ def run_application() -> int:
             kv_vs_full_err = (full_logits_g[0, -1].cpu().float() - lg[0, -1].cpu().float()).abs().max().item()
             assert kv_vs_full_err <= tol, f"{tag} KV vs full recompute err={kv_vs_full_err:.3e} > {tol:.3e}"
 
-            # B. Static pre-allocated KV-cache single-token decode captured in torch.cuda.CUDAGraph()!
-            k_caches_g = [torch.zeros(1, 4, max_seq, 16, dtype=dtype, device="cuda") for _ in range(2)]
-            v_caches_g = [torch.zeros(1, 4, max_seq, 16, dtype=dtype, device="cuda") for _ in range(2)]
-            k_caches_c = [torch.zeros(1, 4, max_seq, 16, dtype=dtype) for _ in range(2)]
-            v_caches_c = [torch.zeros(1, 4, max_seq, 16, dtype=dtype) for _ in range(2)]
+            # B. Static pre-allocated GQA KV-cache (2 KV-heads -> 4x compression) captured in CUDAGraph()!
+            k_caches_g = [
+                torch.zeros(1, model_gpu.n_kv_heads, max_seq, model_gpu.head_dim, dtype=dtype, device="cuda")
+                for _ in range(2)
+            ]
+            v_caches_g = [
+                torch.zeros(1, model_gpu.n_kv_heads, max_seq, model_gpu.head_dim, dtype=dtype, device="cuda")
+                for _ in range(2)
+            ]
+            k_caches_c = [
+                torch.zeros(1, model_cpu.n_kv_heads, max_seq, model_cpu.head_dim, dtype=dtype)
+                for _ in range(2)
+            ]
+            v_caches_c = [
+                torch.zeros(1, model_cpu.n_kv_heads, max_seq, model_cpu.head_dim, dtype=dtype)
+                for _ in range(2)
+            ]
             # Seed caches with prefill KV from dynamic pass (positions 0..prefill_len-1)
             for li in range(2):
                 k_caches_c[li][:, :, :prefill_len, :].copy_(kvs_c[li][0][:, :, :prefill_len, :])
@@ -385,9 +436,11 @@ def run_application() -> int:
             graph_ms = (time.perf_counter() - t0) * 1000.0 / 5.0
             rss_delta = max(0, rss_kib() - rss_before)
             assert rss_delta <= 512, f"{tag} RSS grew by {rss_delta} KiB across replays"
+            assert graph_ms <= 75.0, f"{tag} CUDAGraph decode latency regressed: {graph_ms:.2f} ms > 75 ms"
 
         return {
             "dtype": str(dtype),
+            "gqa_heads": f"{model_cpu.n_heads}Q/{model_cpu.n_kv_heads}KV",
             "prefill_logits_max_err": prefill_err,
             "dynamic_kv_step_max_err": max_step_err,
             "kv_vs_full_recompute_err": kv_vs_full_err,

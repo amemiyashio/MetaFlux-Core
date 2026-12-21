@@ -701,6 +701,52 @@ CUresult mf_cuda_argument_cache_acquire_locked(
   if (free_index == MF_CUDA_ARGUMENT_CACHE_CAPACITY && bound < MF_CUDA_ARGUMENT_CACHE_CAPACITY) {
     free_index = bound;
   }
+  if (free_index == MF_CUDA_ARGUMENT_CACHE_CAPACITY) {
+    /* Clock eviction: reclaim one idle (not referenced by any pending launch)
+       argument_cache slot so long-running serving & CUDAGraph replays keep
+       hitting cache instead of thrashing REGISTER_V1/RELEASE_V1 IPC. */
+    const uint32_t pbound =
+        atomic_load_explicit(&mf_cuda_global.pending_bound, memory_order_acquire);
+    uint32_t probe = UINT32_C(0);
+    uint32_t clock_pos = mf_cuda_global.argument_cache_clock % MF_CUDA_ARGUMENT_CACHE_CAPACITY;
+    for (probe = UINT32_C(0); probe < MF_CUDA_ARGUMENT_CACHE_CAPACITY; ++probe) {
+      const uint32_t cand = (clock_pos + probe) % MF_CUDA_ARGUMENT_CACHE_CAPACITY;
+      mf_cuda_argument_cache_entry* victim = &mf_cuda_global.argument_cache[cand];
+      uint32_t expected = MF_CUDA_CACHE_READY;
+      int in_flight = 0;
+      uint32_t pi = UINT32_C(0);
+      if (mf_atomic_load_u32_acquire(&victim->active) != MF_CUDA_CACHE_READY) {
+        continue;
+      }
+      for (pi = UINT32_C(0); pi < pbound; ++pi) {
+        const uint32_t pstate = (uint32_t)(
+            mf_atomic_load_u64_acquire(&mf_cuda_global.pending[pi].tagged_state) & UINT64_C(0xff));
+        if (pstate != MF_CUDA_PENDING_STATE_FREE &&
+            mf_cuda_global.pending[pi].pending.argument_id == victim->id &&
+            mf_cuda_global.pending[pi].pending.argument_generation == victim->generation) {
+          in_flight = 1;
+          break;
+        }
+      }
+      if (in_flight != 0) {
+        continue;
+      }
+      if (!mf_atomic_compare_exchange_u32_seq_cst(&victim->active, &expected,
+                                                  MF_CUDA_CACHE_WRITING)) {
+        continue;
+      }
+      if (mf_cuda_control_locked(MF_CLIENT_CONTROL_ARGUMENT_BLOCK_RELEASE_V1, UINT16_C(0),
+                                 victim->id, victim->generation, (const void*)0, UINT64_C(0),
+                                 (uint64_t*)0, (uint64_t*)0) == CUDA_SUCCESS) {
+        (void)memset(victim, 0, offsetof(mf_cuda_argument_cache_entry, active));
+        mf_atomic_store_u32_release(&victim->active, MF_CUDA_CACHE_FREE);
+        mf_cuda_global.argument_cache_clock = (cand + UINT32_C(1)) % MF_CUDA_ARGUMENT_CACHE_CAPACITY;
+        free_index = cand;
+        break;
+      }
+      mf_atomic_store_u32_release(&victim->active, MF_CUDA_CACHE_READY);
+    }
+  }
   result = mf_cuda_control_locked(
       MF_CLIENT_CONTROL_ARGUMENT_BLOCK_REGISTER_V1, MF_CLIENT_CONTROL_FLAG_PAYLOAD_FD,
       mf_cuda_global.transport.runtime_context_id, block->header.total_size, block,

@@ -292,6 +292,7 @@ typedef struct mf_cuda_state {
   uint64_t next_timeline;
   uint32_t next_ptds_stream_generation;
   uint32_t pending_count;
+  uint32_t argument_cache_clock;
   _Atomic(uint32_t) pending_bound;
   _Atomic(uint32_t) argument_cache_bound;
   _Atomic(uint32_t) copy_cache_bound;

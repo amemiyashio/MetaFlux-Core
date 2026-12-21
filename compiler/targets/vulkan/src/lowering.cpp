@@ -2704,63 +2704,190 @@ std::string build_general_structured_mlir(const compiler::Kernel& kernel,
                            kind == GeneralStructuredKind::gemm_bias_f16 ||
                            kind == GeneralStructuredKind::gemm_bias_bf16;
     const std::size_t b = with_bias ? 4U : 3U;
+    // 32x32x16 Workgroup shared-memory register-tiled GEMM (128 threads/WG, 2x4 outputs/thread,
+    // hoisted zero-bank-conflict cooperative loads, 4x unrolled inner K-loop).
     // Scalar args: b+0=elem_count, b+1=trans_a, b+2=trans_b, b+3=m, b+4=n, b+5=k,
     // b+6=lda, b+7=ldb, b+8=ldc, b+9=alpha_bits(f32), b+10=beta_bits(f32)
-    out << "      %in_bounds = arith.cmpi ult, %gid, %arg" << (b + 0U) << " : i32\n"
-        << "      scf.if %in_bounds {\n"
-        << "        %c0_i32 = arith.constant 0 : i32\n"
-        << "        %c0_idx = arith.constant 0 : index\n"
-        << "        %c1_idx = arith.constant 1 : index\n"
-        << "        %zero_f32 = arith.constant 0.000000e+00 : f32\n"
-        << "        %row = arith.remui %gid, %arg" << (b + 3U) << " : i32\n"
-        << "        %col = arith.divui %gid, %arg" << (b + 3U) << " : i32\n"
-        << "        %ta = arith.cmpi ne, %arg" << (b + 1U) << ", %c0_i32 : i32\n"
-        << "        %tb = arith.cmpi ne, %arg" << (b + 2U) << ", %c0_i32 : i32\n"
-        << "        %k_idx = arith.index_cast %arg" << (b + 5U) << " : i32 to index\n"
-        << "        %row_lda = arith.muli %row, %arg" << (b + 6U) << " : i32\n"
-        << "        %col_ldb = arith.muli %col, %arg" << (b + 7U) << " : i32\n"
-        << "        %acc_final = scf.for %p_idx = %c0_idx to %k_idx step %c1_idx iter_args(%acc = %zero_f32) -> (f32) {\n"
-        << "          %p = arith.index_cast %p_idx : index to i32\n"
-        << "          %p_lda = arith.muli %p, %arg" << (b + 6U) << " : i32\n"
-        << "          %a_n = arith.addi %row, %p_lda : i32\n"
-        << "          %a_t = arith.addi %p, %row_lda : i32\n"
-        << "          %a_i32 = arith.select %ta, %a_t, %a_n : i32\n"
-        << "          %a_pos = arith.index_cast %a_i32 : i32 to index\n"
-        << "          %p_ldb = arith.muli %p, %arg" << (b + 7U) << " : i32\n"
-        << "          %b_n = arith.addi %p, %col_ldb : i32\n"
-        << "          %b_t = arith.addi %col, %p_ldb : i32\n"
-        << "          %b_i32 = arith.select %tb, %b_t, %b_n : i32\n"
-        << "          %b_pos = arith.index_cast %b_i32 : i32 to index\n";
-    emit_load_f32("%aval", "%arg1", "%a_pos", "          ");
-    emit_load_f32("%bval", "%arg2", "%b_pos", "          ");
-    out << "          %acc_next = math.fma %aval, %bval, %acc : f32\n"
-        << "          scf.yield %acc_next : f32\n"
+    out << "      %smA = memref.alloc() : memref<512xf32, #spirv.storage_class<Workgroup>>\n"
+        << "      %smB = memref.alloc() : memref<512xf32, #spirv.storage_class<Workgroup>>\n"
+        << "      %c0_i32 = arith.constant 0 : i32\n"
+        << "      %c2_i32 = arith.constant 2 : i32\n"
+        << "      %c4_i32 = arith.constant 4 : i32\n"
+        << "      %c5_i32 = arith.constant 5 : i32\n"
+        << "      %c8_i32 = arith.constant 8 : i32\n"
+        << "      %c15_i32 = arith.constant 15 : i32\n"
+        << "      %c16_i32 = arith.constant 16 : i32\n"
+        << "      %c24_i32 = arith.constant 24 : i32\n"
+        << "      %c31_i32 = arith.constant 31 : i32\n"
+        << "      %c0_idx = arith.constant 0 : index\n"
+        << "      %c1_idx = arith.constant 1 : index\n"
+        << "      %c4_idx = arith.constant 4 : index\n"
+        << "      %c16_idx = arith.constant 16 : index\n"
+        << "      %zero_f32 = arith.constant 0.000000e+00 : f32\n"
+        << "      %m_plus = arith.addi %arg" << (b + 3U) << ", %c31_i32 : i32\n"
+        << "      %m_tiles = arith.shrui %m_plus, %c5_i32 : i32\n"
+        << "      %tile_m = arith.remui %bid32, %m_tiles : i32\n"
+        << "      %tile_n = arith.divui %bid32, %m_tiles : i32\n"
+        << "      %row0 = arith.shli %tile_m, %c5_i32 : i32\n"
+        << "      %col0 = arith.shli %tile_n, %c5_i32 : i32\n"
+        << "      %tx = arith.andi %tid32, %c15_i32 : i32\n"
+        << "      %ty = arith.shrui %tid32, %c4_i32 : i32\n"
+        << "      %ld_rc = arith.andi %tid32, %c31_i32 : i32\n"
+        << "      %ld_p0 = arith.shrui %tid32, %c5_i32 : i32\n"
+        << "      %ta = arith.cmpi ne, %arg" << (b + 1U) << ", %c0_i32 : i32\n"
+        << "      %tb = arith.cmpi ne, %arg" << (b + 2U) << ", %c0_i32 : i32\n"
+        << "      %row_a = arith.addi %row0, %ld_rc : i32\n"
+        << "      %row_a_ok = arith.cmpi ult, %row_a, %arg" << (b + 3U) << " : i32\n"
+        << "      %row_a_lda = arith.muli %row_a, %arg" << (b + 6U) << " : i32\n"
+        << "      %col_b = arith.addi %col0, %ld_rc : i32\n"
+        << "      %col_b_ok = arith.cmpi ult, %col_b, %arg" << (b + 4U) << " : i32\n"
+        << "      %col_b_ldb = arith.muli %col_b, %arg" << (b + 7U) << " : i32\n"
+        << "      %tx_hi = arith.addi %tx, %c16_i32 : i32\n"
+        << "      %ty1 = arith.addi %ty, %c8_i32 : i32\n"
+        << "      %ty2 = arith.addi %ty, %c16_i32 : i32\n"
+        << "      %ty3 = arith.addi %ty, %c24_i32 : i32\n"
+        << "      %k_idx = arith.index_cast %arg" << (b + 5U) << " : i32 to index\n"
+        << "      %acc:8 = scf.for %kt_idx = %c0_idx to %k_idx step %c16_idx "
+           "iter_args(%c00 = %zero_f32, %c01 = %zero_f32, %c02 = %zero_f32, %c03 = %zero_f32, "
+           "%c10 = %zero_f32, %c11 = %zero_f32, %c12 = %zero_f32, %c13 = %zero_f32) -> "
+           "(f32, f32, f32, f32, f32, f32, f32, f32) {\n"
+        << "        %kt = arith.index_cast %kt_idx : index to i32\n"
+        << "        scf.for %s_idx = %c0_idx to %c4_idx step %c1_idx {\n"
+        << "          %s32 = arith.index_cast %s_idx : index to i32\n"
+        << "          %s4 = arith.shli %s32, %c2_i32 : i32\n"
+        << "          %p_loc = arith.addi %ld_p0, %s4 : i32\n"
+        << "          %k_pos = arith.addi %kt, %p_loc : i32\n"
+        << "          %k_ok = arith.cmpi ult, %k_pos, %arg" << (b + 5U) << " : i32\n"
+        << "          %p_sh5 = arith.shli %p_loc, %c5_i32 : i32\n"
+        << "          %sm_off_i32 = arith.addi %p_sh5, %ld_rc : i32\n"
+        << "          %sm_off = arith.index_cast %sm_off_i32 : i32 to index\n"
+        << "          %a_ok = arith.andi %row_a_ok, %k_ok : i1\n"
+        << "          %av = scf.if %a_ok -> (f32) {\n"
+        << "            %k_lda = arith.muli %k_pos, %arg" << (b + 6U) << " : i32\n"
+        << "            %a_n = arith.addi %row_a, %k_lda : i32\n"
+        << "            %a_t = arith.addi %k_pos, %row_a_lda : i32\n"
+        << "            %a_i32 = arith.select %ta, %a_t, %a_n : i32\n"
+        << "            %a_pos = arith.index_cast %a_i32 : i32 to index\n";
+    emit_load_f32("%al", "%arg1", "%a_pos", "            ");
+    out << "            scf.yield %al : f32\n"
+        << "          } else {\n"
+        << "            scf.yield %zero_f32 : f32\n"
+        << "          }\n"
+        << "          memref.store %av, %smA[%sm_off] : memref<512xf32, #spirv.storage_class<Workgroup>>\n"
+        << "          %b_ok = arith.andi %col_b_ok, %k_ok : i1\n"
+        << "          %bv = scf.if %b_ok -> (f32) {\n"
+        << "            %k_ldb = arith.muli %k_pos, %arg" << (b + 7U) << " : i32\n"
+        << "            %b_n = arith.addi %k_pos, %col_b_ldb : i32\n"
+        << "            %b_t = arith.addi %col_b, %k_ldb : i32\n"
+        << "            %b_i32 = arith.select %tb, %b_t, %b_n : i32\n"
+        << "            %b_pos = arith.index_cast %b_i32 : i32 to index\n";
+    emit_load_f32("%bl", "%arg2", "%b_pos", "            ");
+    out << "            scf.yield %bl : f32\n"
+        << "          } else {\n"
+        << "            scf.yield %zero_f32 : f32\n"
+        << "          }\n"
+        << "          memref.store %bv, %smB[%sm_off] : memref<512xf32, #spirv.storage_class<Workgroup>>\n"
         << "        }\n"
-        << "        %alpha = arith.bitcast %arg" << (b + 9U) << " : i32 to f32\n"
-        << "        %scaled = arith.mulf %alpha, %acc_final : f32\n"
-        << "        %col_ldc = arith.muli %col, %arg" << (b + 8U) << " : i32\n"
-        << "        %c_i32 = arith.addi %row, %col_ldc : i32\n"
-        << "        %c_pos = arith.index_cast %c_i32 : i32 to index\n"
-        << "        %has_beta = arith.cmpi ne, %arg" << (b + 10U) << ", %c0_i32 : i32\n"
-        << "        %with_beta = scf.if %has_beta -> (f32) {\n"
-        << "          %beta = arith.bitcast %arg" << (b + 10U) << " : i32 to f32\n";
-    emit_load_f32("%cold", "%arg0", "%c_pos", "          ");
-    out << "          %bc = arith.mulf %beta, %cold : f32\n"
-        << "          %sum = arith.addf %scaled, %bc : f32\n"
-        << "          scf.yield %sum : f32\n"
-        << "        } else {\n"
-        << "          scf.yield %scaled : f32\n"
-        << "        }\n";
-    if (with_bias) {
-      out << "        %row_pos = arith.index_cast %row : i32 to index\n";
-      emit_load_f32("%bias_val", "%arg3", "%row_pos", "        ");
-      out << "        %final_val = arith.addf %with_beta, %bias_val : f32\n";
-      emit_store_f32("%final_val", "%arg0", "%c_pos", "        ");
-    } else {
-      emit_store_f32("%with_beta", "%arg0", "%c_pos", "        ");
+        << "        gpu.barrier\n"
+        << "        %ic:8 = scf.for %p_idx = %c0_idx to %c16_idx step %c4_idx "
+           "iter_args(%a00 = %c00, %a01 = %c01, %a02 = %c02, %a03 = %c03, "
+           "%a10 = %c10, %a11 = %c11, %a12 = %c12, %a13 = %c13) -> "
+           "(f32, f32, f32, f32, f32, f32, f32, f32) {\n"
+        << "          %p32 = arith.index_cast %p_idx : index to i32\n"
+        << "          %p_b0 = arith.shli %p32, %c5_i32 : i32\n"
+        << "          %pa_u0 = arith.addi %p_b0, %tx : i32\n"
+        << "          %pb_u0 = arith.addi %p_b0, %ty : i32\n";
+    for (int u = 0; u < 4; ++u) {
+      const std::string us = std::to_string(u);
+      const std::string prev = (u == 0) ? "%a" : ("%u" + std::to_string(u - 1) + "_");
+      const std::string next = "%u" + us + "_";
+      if (u != 0) {
+        out << "          %cu_" << us << " = arith.constant " << (u * 32) << " : i32\n"
+            << "          %pa_u" << us << " = arith.addi %pa_u0, %cu_" << us << " : i32\n"
+            << "          %pb_u" << us << " = arith.addi %pb_u0, %cu_" << us << " : i32\n";
+      }
+      out << "          %ia0_" << us << " = arith.index_cast %pa_u" << us << " : i32 to index\n"
+          << "          %pa1_" << us << " = arith.addi %pa_u" << us << ", %c16_i32 : i32\n"
+          << "          %ia1_" << us << " = arith.index_cast %pa1_" << us << " : i32 to index\n"
+          << "          %ib0_" << us << " = arith.index_cast %pb_u" << us << " : i32 to index\n"
+          << "          %pb1_" << us << " = arith.addi %pb_u" << us << ", %c8_i32 : i32\n"
+          << "          %pb2_" << us << " = arith.addi %pb_u" << us << ", %c16_i32 : i32\n"
+          << "          %pb3_" << us << " = arith.addi %pb_u" << us << ", %c24_i32 : i32\n"
+          << "          %ib1_" << us << " = arith.index_cast %pb1_" << us << " : i32 to index\n"
+          << "          %ib2_" << us << " = arith.index_cast %pb2_" << us << " : i32 to index\n"
+          << "          %ib3_" << us << " = arith.index_cast %pb3_" << us << " : i32 to index\n"
+          << "          %va0_" << us << " = memref.load %smA[%ia0_" << us << "] : memref<512xf32, #spirv.storage_class<Workgroup>>\n"
+          << "          %va1_" << us << " = memref.load %smA[%ia1_" << us << "] : memref<512xf32, #spirv.storage_class<Workgroup>>\n"
+          << "          %vb0_" << us << " = memref.load %smB[%ib0_" << us << "] : memref<512xf32, #spirv.storage_class<Workgroup>>\n"
+          << "          %vb1_" << us << " = memref.load %smB[%ib1_" << us << "] : memref<512xf32, #spirv.storage_class<Workgroup>>\n"
+          << "          %vb2_" << us << " = memref.load %smB[%ib2_" << us << "] : memref<512xf32, #spirv.storage_class<Workgroup>>\n"
+          << "          %vb3_" << us << " = memref.load %smB[%ib3_" << us << "] : memref<512xf32, #spirv.storage_class<Workgroup>>\n";
+      for (int rm = 0; rm < 2; ++rm) {
+        for (int cn = 0; cn < 4; ++cn) {
+          out << "          " << next << rm << cn << " = math.fma %va" << rm << "_" << us
+              << ", %vb" << cn << "_" << us << ", " << prev << rm << cn << " : f32\n";
+        }
+      }
     }
-    out << "      }\n"
-        << "      gpu.return\n"
+    out << "          scf.yield %u3_00, %u3_01, %u3_02, %u3_03, "
+           "%u3_10, %u3_11, %u3_12, %u3_13 : f32, f32, f32, f32, f32, f32, f32, f32\n"
+        << "        }\n"
+        << "        gpu.barrier\n"
+        << "        scf.yield %ic#0, %ic#1, %ic#2, %ic#3, %ic#4, %ic#5, %ic#6, %ic#7 : f32, f32, f32, f32, f32, f32, f32, f32\n"
+        << "      }\n"
+        << "      %alpha = arith.bitcast %arg" << (b + 9U) << " : i32 to f32\n"
+        << "      %has_beta = arith.cmpi ne, %arg" << (b + 10U) << ", %c0_i32 : i32\n"
+        << "      %beta = arith.bitcast %arg" << (b + 10U) << " : i32 to f32\n"
+        << "      %r0 = arith.addi %row0, %tx : i32\n"
+        << "      %r1 = arith.addi %row0, %tx_hi : i32\n"
+        << "      %r0_ok = arith.cmpi ult, %r0, %arg" << (b + 3U) << " : i32\n"
+        << "      %r1_ok = arith.cmpi ult, %r1, %arg" << (b + 3U) << " : i32\n"
+        << "      %k0 = arith.addi %col0, %ty : i32\n"
+        << "      %k1 = arith.addi %col0, %ty1 : i32\n"
+        << "      %k2 = arith.addi %col0, %ty2 : i32\n"
+        << "      %k3 = arith.addi %col0, %ty3 : i32\n"
+        << "      %k0_ok = arith.cmpi ult, %k0, %arg" << (b + 4U) << " : i32\n"
+        << "      %k1_ok = arith.cmpi ult, %k1, %arg" << (b + 4U) << " : i32\n"
+        << "      %k2_ok = arith.cmpi ult, %k2, %arg" << (b + 4U) << " : i32\n"
+        << "      %k3_ok = arith.cmpi ult, %k3, %arg" << (b + 4U) << " : i32\n";
+    const char* const r_names[2] = {"%r0", "%r1"};
+    const char* const r_oks[2] = {"%r0_ok", "%r1_ok"};
+    const char* const k_names[4] = {"%k0", "%k1", "%k2", "%k3"};
+    const char* const k_oks[4] = {"%k0_ok", "%k1_ok", "%k2_ok", "%k3_ok"};
+    for (int rm = 0; rm < 2; ++rm) {
+      for (int cn = 0; cn < 4; ++cn) {
+        const int idx = rm * 4 + cn;
+        const std::string tag = std::to_string(idx);
+        out << "      %ok_" << tag << " = arith.andi " << r_oks[rm] << ", " << k_oks[cn] << " : i1\n"
+            << "      scf.if %ok_" << tag << " {\n"
+            << "        %sc_" << tag << " = arith.mulf %alpha, %acc#" << idx << " : f32\n"
+            << "        %cldc_" << tag << " = arith.muli " << k_names[cn] << ", %arg" << (b + 8U)
+            << " : i32\n"
+            << "        %ci_" << tag << " = arith.addi " << r_names[rm] << ", %cldc_" << tag
+            << " : i32\n"
+            << "        %cp_" << tag << " = arith.index_cast %ci_" << tag << " : i32 to index\n"
+            << "        %wb_" << tag << " = scf.if %has_beta -> (f32) {\n";
+        emit_load_f32("%co_" + tag, "%arg0", "%cp_" + tag, "          ");
+        out << "          %bc_" << tag << " = arith.mulf %beta, %co_" << tag << " : f32\n"
+            << "          %sm_" << tag << " = arith.addf %sc_" << tag << ", %bc_" << tag << " : f32\n"
+            << "          scf.yield %sm_" << tag << " : f32\n"
+            << "        } else {\n"
+            << "          scf.yield %sc_" << tag << " : f32\n"
+            << "        }\n";
+        if (with_bias) {
+          out << "        %rp_" << tag << " = arith.index_cast " << r_names[rm]
+              << " : i32 to index\n";
+          emit_load_f32("%bv_" + tag, "%arg3", "%rp_" + tag, "        ");
+          out << "        %fv_" << tag << " = arith.addf %wb_" << tag << ", %bv_" << tag
+              << " : f32\n";
+          emit_store_f32("%fv_" + tag, "%arg0", "%cp_" + tag, "        ");
+        } else {
+          emit_store_f32("%wb_" + tag, "%arg0", "%cp_" + tag, "        ");
+        }
+        out << "      }\n";
+      }
+    }
+    out << "      gpu.return\n"
         << "    }\n"
         << "  }\n"
         << "}\n";
@@ -3664,7 +3791,15 @@ LoweringResult lower_kernel(const compiler::Kernel& kernel,
       })) {
     requirements.address_space_flags |= kAddressUniform;
   }
-  if (!kernel.shared_allocations.empty()) {
+  const auto structured_kind = classify_general_structured_kernel(kernel);
+  const bool structured_uses_workgroup =
+      structured_kind == GeneralStructuredKind::gemm_f32 ||
+      structured_kind == GeneralStructuredKind::gemm_bias_f32 ||
+      structured_kind == GeneralStructuredKind::gemm_f16 ||
+      structured_kind == GeneralStructuredKind::gemm_bias_f16 ||
+      structured_kind == GeneralStructuredKind::gemm_bf16 ||
+      structured_kind == GeneralStructuredKind::gemm_bias_bf16;
+  if (!kernel.shared_allocations.empty() || structured_uses_workgroup) {
     requirements.address_space_flags |= kAddressWorkgroup;
   }
   if (requirements.address_space_flags == 0U) {
@@ -3695,7 +3830,7 @@ LoweringResult lower_kernel(const compiler::Kernel& kernel,
   reflection.argument_block_size = static_cast<std::uint32_t>(argument_size);
   std::memcpy(reflection.argument_target_digest.data(), profile.target_digest,
               reflection.argument_target_digest.size());
-  reflection.has_workgroup_storage = !kernel.shared_allocations.empty();
+  reflection.has_workgroup_storage = !kernel.shared_allocations.empty() || structured_uses_workgroup;
   for (const auto& operation : kernel.operations) {
     if (operation.opcode == Opcode::MoveSpecialU32) {
       add_builtin_for_special(static_cast<SpecialRegister>(operation.attribute),
