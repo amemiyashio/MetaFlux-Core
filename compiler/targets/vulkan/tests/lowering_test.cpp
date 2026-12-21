@@ -1350,6 +1350,12 @@ bool valid_general_structured_lowering() {
       Parameter{.kind = ParameterKind::BufferU32}, Parameter{.kind = ParameterKind::BufferU32},
       Parameter{.kind = ParameterKind::ScalarU32}, Parameter{.kind = ParameterKind::ScalarU32},
       Parameter{.kind = ParameterKind::ScalarU32}, Parameter{.kind = ParameterKind::ScalarU32}};
+  std::vector<Parameter> amp_gs_params = {
+      Parameter{.kind = ParameterKind::BufferU32}, Parameter{.kind = ParameterKind::BufferU32},
+      Parameter{.kind = ParameterKind::BufferU32}, Parameter{.kind = ParameterKind::ScalarU32},
+      Parameter{.kind = ParameterKind::ScalarU32}, Parameter{.kind = ParameterKind::ScalarU32},
+      Parameter{.kind = ParameterKind::ScalarU32}, Parameter{.kind = ParameterKind::ScalarU32},
+      Parameter{.kind = ParameterKind::ScalarU32}};
   return validate_one(make_stub("metaflux_general_gemm_f32", gemm_params)) &&
          validate_one(make_stub("metaflux_general_gemm_bias_f32", gemm_bias_params)) &&
          validate_one(make_stub("metaflux_general_gemm_f16", gemm_params)) &&
@@ -1400,7 +1406,8 @@ bool valid_general_structured_lowering() {
          validate_one(make_stub("metaflux_general_cast_f32_to_16b", gelu_params)) &&
          validate_one(make_stub("metaflux_general_cast_16b_to_f32", gelu_params)) &&
          validate_one(make_stub("metaflux_general_mixed_bcast_bin", broadcast_add_params)) &&
-         validate_one(make_stub("metaflux_general_lpnorm_f32", lpnorm_params));
+         validate_one(make_stub("metaflux_general_lpnorm_f32", lpnorm_params)) &&
+         validate_one(make_stub("metaflux_general_amp_gradscaler_f32", amp_gs_params));
 }
 
 int main() {

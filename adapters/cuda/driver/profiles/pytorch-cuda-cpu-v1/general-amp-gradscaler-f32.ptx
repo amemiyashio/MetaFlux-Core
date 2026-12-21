@@ -1,0 +1,25 @@
+.version 9.0
+.target sm_70
+.address_size 64
+.visible .entry metaflux_general_amp_gradscaler_f32(
+  .param .u64 buf0,
+  .param .u64 buf1,
+  .param .u64 buf2,
+  .param .u32 count,
+  .param .u32 mode,
+  .param .u32 growth_factor_bits,
+  .param .u32 backoff_factor_bits,
+  .param .u32 growth_interval,
+  .param .u32 aux
+)
+{
+  .reg .f32 %f0;
+  .reg .u64 %rd<3>;
+  ld.param.u64 %rd0, [buf0];
+  ld.param.u64 %rd1, [buf1];
+  ld.param.u64 %rd2, [buf2];
+  ld.global.f32 %f0, [%rd2];
+  st.global.f32 [%rd0], %f0;
+  st.global.f32 [%rd1], %f0;
+  ret;
+}

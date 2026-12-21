@@ -115,6 +115,8 @@ static CUresult mf_cuda_materialize_pytorch_baseline_locked(mf_cuda_object* modu
     materialized_variant = UINT32_C(14);
   } else if (strcmp(operation_name, "general-lpnorm-f32") == 0) {
     materialized_variant = UINT32_C(15);
+  } else if (strcmp(operation_name, "general-amp-gradscaler-f32") == 0) {
+    materialized_variant = UINT32_C(16);
   }
   if (module_record->remote_id != UINT64_C(0) && module_record->remote_generation != UINT64_C(0) &&
       mf_module_materialized_operation[module_index] == operation &&
@@ -1361,7 +1363,10 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
           strstr(kernel_name, "EUlfE_") != (char*)0) ||
          (strstr(kernel_name, "AUnaryFunctorIfff") != (char*)0 &&
           (strstr(kernel_name, "DivFunctorIfE") != (char*)0 ||
-           strstr(kernel_name, "MulFunctorIfE") != (char*)0))) &&
+           strstr(kernel_name, "MulFunctorIfE") != (char*)0)) ||
+         (strstr(kernel_name, "rsqrt_kernel_cuda") != (char*)0 &&
+          strstr(kernel_name, "EUlfE_") != (char*)0) ||
+         (strstr(kernel_name, "pow_tensor_scalar_kernel_implIffE") != (char*)0)) &&
         kernel_parameters[0] != (void*)0 && kernel_parameters[1] != (void*)0 &&
         kernel_parameters[2] != (void*)0) {
       /* FP32/FP16/BF16 training backward & optimizer elementwise ops -> general-bwd-elem-{f32,f16,bf16}. */
@@ -1403,6 +1408,22 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
         arity = UINT32_C(2);
         (void)memcpy(&scalar_bits, (const uint8_t*)kernel_parameters[1] + UINT32_C(4),
                      sizeof(scalar_bits));
+      } else if (strstr(kernel_name, "rsqrt_kernel_cuda") != (char*)0) {
+        bmode = UINT32_C(18);
+        arity = UINT32_C(2);
+        scalar_bits = UINT32_C(0xbf000000); /* -0.5f */
+      } else if (strstr(kernel_name, "pow_tensor_scalar_kernel_implIffE") != (char*)0) {
+        bmode = UINT32_C(18);
+        arity = UINT32_C(2);
+        if (strstr(kernel_name, "EUlfE_") != (char*)0) {
+          scalar_bits = UINT32_C(0x40000000); /* 2.0f */
+        } else if (strstr(kernel_name, "EUlfE0_") != (char*)0) {
+          scalar_bits = UINT32_C(0x40400000); /* 3.0f */
+        } else if (strstr(kernel_name, "EUlfE1_") != (char*)0) {
+          scalar_bits = UINT32_C(0xc0000000); /* -2.0f */
+        } else {
+          (void)memcpy(&scalar_bits, kernel_parameters[1], sizeof(scalar_bits));
+        }
       } else {
         bmode = UINT32_C(8);
         arity = UINT32_C(2);
@@ -1590,7 +1611,17 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
             }
           } else if (strstr(kernel_name, "UnaryOpFunctorIf") != (char*)0) {
             mt_res_idx = (depth == UINT32_C(2)) ? UINT32_C(1) : UINT32_C(0);
-            if (strstr(kernel_name, "Sqrt") != (char*)0 || strstr(kernel_name, "sqrt") != (char*)0) {
+            if (strstr(kernel_name, "_amp_foreach_non_finite_check_and_unscale_cuda_") != (char*)0 &&
+                kernel_parameters[2] != (void*)0) {
+              uint64_t amp_ptrs[2] = {0, 0};
+              (void)memcpy(amp_ptrs, kernel_parameters[2], sizeof(amp_ptrs));
+              if (amp_ptrs[0] != UINT64_C(0) && amp_ptrs[1] != UINT64_C(0)) {
+                mt_lp_out = amp_ptrs[0];
+                mt_scalar_ptr = amp_ptrs[1];
+                mt_is_lpnorm = 4;
+                mt_matched = 1;
+              }
+            } else if (strstr(kernel_name, "Sqrt") != (char*)0 || strstr(kernel_name, "sqrt") != (char*)0) {
               mt_bmode = UINT32_C(10);
               mt_matched = 1;
             } else if (strstr(kernel_name, "Neg") != (char*)0 ||
@@ -1647,7 +1678,13 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
         }
         if (mt_matched != 0) {
           module_record = &mf_cuda_global.modules[function_record->aux];
-          if (mt_is_lpnorm != 0) {
+          if (mt_is_lpnorm == 4) {
+            result = mf_cuda_materialize_pytorch_baseline_locked(
+                module_record, MF_CLIENT_KERNEL_REQUEST_OPERATION_ELEMENTWISE_ADD_F32_V1,
+                mf_pytorch_baseline_general_amp_gradscaler_f32_ptx,
+                sizeof(mf_pytorch_baseline_general_amp_gradscaler_f32_ptx) - 1U,
+                "general-amp-gradscaler-f32");
+          } else if (mt_is_lpnorm != 0) {
             result = mf_cuda_materialize_pytorch_baseline_locked(
                 module_record, MF_CLIENT_KERNEL_REQUEST_OPERATION_ELEMENTWISE_ADD_F32_V1,
                 mf_pytorch_baseline_general_lpnorm_f32_ptx,
@@ -1803,7 +1840,40 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
           normalized_output_element_size = UINT32_C(4);
           normalized_input_element_size = UINT32_C(4);
           normalized_write_mask = UINT32_C(1);
-          if (mt_is_lpnorm != 0) {
+          if (mt_is_lpnorm == 4) {
+            /* _amp_foreach_non_finite_check_and_unscale_cuda_:
+               buf0 = grad chunk (rw), buf1 = found_inf (rw), buf2 = inv_scale (ro). */
+            normalized_pointers[0] = (CUdeviceptr)t_ptrs[0];
+            normalized_pointers[1] = (CUdeviceptr)mt_lp_out;
+            normalized_pointers[2] = (CUdeviceptr)mt_scalar_ptr;
+            normalized_parameters[0] = &normalized_pointers[0];
+            normalized_parameters[1] = &normalized_pointers[1];
+            normalized_parameters[2] = &normalized_pointers[2];
+            normalized_buffer_count = UINT32_C(3);
+            normalized_write_mask = UINT32_C(3);
+            normalized_output_read = UINT32_C(1);
+            normalized_buffer_element_counts[0] = cnt;
+            normalized_buffer_element_counts[1] = UINT32_C(1);
+            normalized_buffer_element_counts[2] = UINT32_C(1);
+            normalized_element_count_index = UINT32_C(3);
+            normalized_kinds[3] = MF_CUDA_NORMALIZED_KIND_U32;
+            normalized_scalars[3] = (uint64_t)cnt;
+            normalized_parameters[3] = &normalized_scalars[3];
+            normalized_kinds[4] = MF_CUDA_NORMALIZED_KIND_U32;
+            normalized_scalars[4] = UINT64_C(0); /* mode 0 = unscale + check_inf */
+            normalized_parameters[4] = &normalized_scalars[4];
+            for (uint32_t si = UINT32_C(5); si < UINT32_C(9); ++si) {
+              normalized_kinds[si] = MF_CUDA_NORMALIZED_KIND_U32;
+              normalized_scalars[si] = UINT64_C(0);
+              normalized_parameters[si] = &normalized_scalars[si];
+            }
+            normalized_entry_total = UINT32_C(9);
+            block_x = UINT32_C(128);
+            block_y = UINT32_C(1);
+            grid_x = (cnt + UINT32_C(127)) / UINT32_C(128);
+            grid_y = UINT32_C(1);
+            shared_memory_bytes = UINT32_C(0);
+          } else if (mt_is_lpnorm != 0) {
             const uint32_t out_elem =
                 (uint32_t)((int32_t)mt_lp_start + (int32_t)t_loc) * mt_lp_max_chunks +
                 (uint32_t)chunk_i;
@@ -1933,6 +2003,87 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
         mt_block_idx = UINT32_C(0);
         goto mt_next_block;
       }
+    }
+
+    if (kernel_name[0] != '\0' &&
+        strstr(kernel_name, "amp_update_scale_cuda_kernel") != (char*)0 &&
+        kernel_parameters[0] != (void*)0 && kernel_parameters[1] != (void*)0 &&
+        kernel_parameters[2] != (void*)0 && kernel_parameters[3] != (void*)0 &&
+        kernel_parameters[4] != (void*)0 && kernel_parameters[5] != (void*)0) {
+      /* torch._amp_update_scale_(current_scale, growth_tracker, found_inf,
+         growth_factor(f64), backoff_factor(f64), growth_interval(i32))
+         -> general-amp-gradscaler-f32 mode 1. */
+      uint64_t p_scale = 0, p_tracker = 0, p_finf = 0;
+      double gf_d = 2.0, bf_d = 0.5;
+      int32_t g_int = 2000;
+      (void)memcpy(&p_scale, kernel_parameters[0], sizeof(p_scale));
+      (void)memcpy(&p_tracker, kernel_parameters[1], sizeof(p_tracker));
+      (void)memcpy(&p_finf, kernel_parameters[2], sizeof(p_finf));
+      (void)memcpy(&gf_d, kernel_parameters[3], sizeof(gf_d));
+      (void)memcpy(&bf_d, kernel_parameters[4], sizeof(bf_d));
+      (void)memcpy(&g_int, kernel_parameters[5], sizeof(g_int));
+      if (p_scale == UINT64_C(0) || p_tracker == UINT64_C(0) || p_finf == UINT64_C(0) ||
+          g_int <= 0) {
+        mf_cuda_queue_unlock();
+        return CUDA_ERROR_NOT_SUPPORTED;
+      }
+      const float gf_f = (float)gf_d;
+      const float bf_f = (float)bf_d;
+      uint32_t gf_bits = 0, bf_bits = 0;
+      (void)memcpy(&gf_bits, &gf_f, sizeof(gf_bits));
+      (void)memcpy(&bf_bits, &bf_f, sizeof(bf_bits));
+      normalized_pointers[0] = (CUdeviceptr)p_scale;
+      normalized_pointers[1] = (CUdeviceptr)p_tracker;
+      normalized_pointers[2] = (CUdeviceptr)p_finf;
+      normalized_parameters[0] = &normalized_pointers[0];
+      normalized_parameters[1] = &normalized_pointers[1];
+      normalized_parameters[2] = &normalized_pointers[2];
+      normalized_buffer_count = UINT32_C(3);
+      normalized_write_mask = UINT32_C(3);
+      normalized_output_read = UINT32_C(1);
+      normalized_output_element_size = UINT32_C(4);
+      normalized_input_element_size = UINT32_C(4);
+      normalized_element_count = UINT32_C(1);
+      normalized_buffer_element_counts[0] = UINT32_C(1);
+      normalized_buffer_element_counts[1] = UINT32_C(1);
+      normalized_buffer_element_counts[2] = UINT32_C(1);
+      normalized_element_count_index = UINT32_C(3);
+      normalized_kinds[3] = MF_CUDA_NORMALIZED_KIND_U32;
+      normalized_scalars[3] = UINT64_C(1);
+      normalized_parameters[3] = &normalized_scalars[3];
+      normalized_kinds[4] = MF_CUDA_NORMALIZED_KIND_U32;
+      normalized_scalars[4] = UINT64_C(1); /* mode 1 = amp_update_scale */
+      normalized_parameters[4] = &normalized_scalars[4];
+      normalized_kinds[5] = MF_CUDA_NORMALIZED_KIND_U32;
+      normalized_scalars[5] = (uint64_t)gf_bits;
+      normalized_parameters[5] = &normalized_scalars[5];
+      normalized_kinds[6] = MF_CUDA_NORMALIZED_KIND_U32;
+      normalized_scalars[6] = (uint64_t)bf_bits;
+      normalized_parameters[6] = &normalized_scalars[6];
+      normalized_kinds[7] = MF_CUDA_NORMALIZED_KIND_U32;
+      normalized_scalars[7] = (uint64_t)(uint32_t)g_int;
+      normalized_parameters[7] = &normalized_scalars[7];
+      normalized_kinds[8] = MF_CUDA_NORMALIZED_KIND_U32;
+      normalized_scalars[8] = UINT64_C(0);
+      normalized_parameters[8] = &normalized_scalars[8];
+      normalized_entry_total = UINT32_C(9);
+      block_x = UINT32_C(128);
+      block_y = UINT32_C(1);
+      grid_x = UINT32_C(1);
+      grid_y = UINT32_C(1);
+      shared_memory_bytes = UINT32_C(0);
+      module_record = &mf_cuda_global.modules[function_record->aux];
+      result = mf_cuda_materialize_pytorch_baseline_locked(
+          module_record, MF_CLIENT_KERNEL_REQUEST_OPERATION_ELEMENTWISE_ADD_F32_V1,
+          mf_pytorch_baseline_general_amp_gradscaler_f32_ptx,
+          sizeof(mf_pytorch_baseline_general_amp_gradscaler_f32_ptx) - 1U,
+          "general-amp-gradscaler-f32");
+      if (result != CUDA_SUCCESS) {
+        mf_cuda_queue_unlock();
+        return result;
+      }
+      kernel_parameters = normalized_parameters;
+      goto daemon_launch;
     }
 
     if (kernel_name[0] != '\0' &&
@@ -2547,6 +2698,7 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
     if (kernel_name[0] != '\0' &&
         strstr(kernel_name, "vectorized_elementwise_kernel") != (char*)0 &&
         strstr(kernel_name, "sqrt_kernel_cuda") != (char*)0 &&
+        strstr(kernel_name, "rsqrt_kernel_cuda") == (char*)0 &&
         kernel_parameters[0] != (void*)0 && kernel_parameters[1] != (void*)0 &&
         kernel_parameters[2] != (void*)0) {
       /* torch tensor square root: a two-pointer unary shape {out, input}
@@ -3442,8 +3594,8 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
         strstr(kernel_name, "direct_copy_kernel_cuda") != (char*)0 &&
         strstr(kernel_name, "EUlfE_") != (char*)0 &&
         kernel_parameters[0] != (void*)0 && kernel_parameters[2] != (void*)0) {
-      /* torch {int32, float16, bfloat16}-to-float32 cast copy: inspect
-         LoadWithCast<1>::dtypes[0] at kernel_parameters[5] (Int=3, Half=5, BFloat16=15). */
+      /* torch {int32, float16, bfloat16, float64}-to-float32 cast copy: inspect
+         LoadWithCast<1>::dtypes[0] at kernel_parameters[5] (Int=3, Half=5, Double=7, BFloat16=15). */
       void** tof_data_array = (void**)kernel_parameters[2];
       const uint8_t src_dtype = kernel_parameters[5] != (void*)0
                                     ? *(const uint8_t*)kernel_parameters[5]
@@ -3458,7 +3610,45 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
         return CUDA_ERROR_NOT_SUPPORTED;
       }
       module_record = &mf_cuda_global.modules[function_record->aux];
-      if (src_dtype == UINT8_C(5) || src_dtype == UINT8_C(15)) {
+      if (src_dtype == UINT8_C(7)) {
+        /* float64 -> float32 cast via general-amp-gradscaler-f32 mode 3 (src in arg2). */
+        normalized_pointers[2] = normalized_pointers[1];
+        normalized_pointers[1] = normalized_pointers[0];
+        normalized_parameters[0] = &normalized_pointers[0];
+        normalized_parameters[1] = &normalized_pointers[1];
+        normalized_parameters[2] = &normalized_pointers[2];
+        normalized_buffer_count = UINT32_C(3);
+        normalized_write_mask = UINT32_C(3);
+        normalized_output_read = UINT32_C(0);
+        normalized_output_element_size = UINT32_C(4);
+        normalized_input_element_size = UINT32_C(4);
+        normalized_buffer_element_counts[0] = normalized_element_count;
+        normalized_buffer_element_counts[1] = normalized_element_count;
+        normalized_buffer_element_counts[2] = normalized_element_count * UINT32_C(2);
+        normalized_element_count_index = UINT32_C(3);
+        normalized_kinds[3] = MF_CUDA_NORMALIZED_KIND_U32;
+        normalized_scalars[3] = (uint64_t)normalized_element_count;
+        normalized_parameters[3] = &normalized_scalars[3];
+        normalized_kinds[4] = MF_CUDA_NORMALIZED_KIND_U32;
+        normalized_scalars[4] = UINT64_C(3); /* mode 3 = cast_f64_to_f32 */
+        normalized_parameters[4] = &normalized_scalars[4];
+        for (uint32_t si = UINT32_C(5); si < UINT32_C(9); ++si) {
+          normalized_kinds[si] = MF_CUDA_NORMALIZED_KIND_U32;
+          normalized_scalars[si] = UINT64_C(0);
+          normalized_parameters[si] = &normalized_scalars[si];
+        }
+        normalized_entry_total = UINT32_C(9);
+        block_x = UINT32_C(128);
+        block_y = UINT32_C(1);
+        grid_x = (normalized_element_count + UINT32_C(127)) / UINT32_C(128);
+        grid_y = UINT32_C(1);
+        shared_memory_bytes = UINT32_C(0);
+        result = mf_cuda_materialize_pytorch_baseline_locked(
+            module_record, MF_CLIENT_KERNEL_REQUEST_OPERATION_ELEMENTWISE_ADD_F32_V1,
+            mf_pytorch_baseline_general_amp_gradscaler_f32_ptx,
+            sizeof(mf_pytorch_baseline_general_amp_gradscaler_f32_ptx) - 1U,
+            "general-amp-gradscaler-f32");
+      } else if (src_dtype == UINT8_C(5) || src_dtype == UINT8_C(15)) {
         normalized_parameters[0] = &normalized_pointers[0];
         normalized_parameters[1] = &normalized_pointers[1];
         normalized_buffer_count = UINT32_C(2);
@@ -3497,6 +3687,73 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
         mf_cuda_queue_unlock();
         return CUDA_ERROR_NOT_SUPPORTED;
       }
+      if (result != CUDA_SUCCESS) {
+        mf_cuda_queue_unlock();
+        return result;
+      }
+      kernel_parameters = normalized_parameters;
+      goto daemon_launch;
+    }
+
+    if (kernel_name[0] != '\0' &&
+        ((strstr(kernel_name, "unrolled_elementwise_kernel") != (char*)0 &&
+          strstr(kernel_name, "direct_copy_kernel_cuda") != (char*)0 &&
+          strstr(kernel_name, "EUldE_") != (char*)0 &&
+          kernel_parameters[5] != (void*)0 && *(const uint8_t*)kernel_parameters[5] == UINT8_C(6)) ||
+         (strstr(kernel_name, "vectorized_elementwise_kernel") != (char*)0 &&
+          strstr(kernel_name, "reciprocal_kernel_cuda") != (char*)0 &&
+          strstr(kernel_name, "EUldE_") != (char*)0)) &&
+        kernel_parameters[0] != (void*)0 && kernel_parameters[2] != (void*)0) {
+      /* torch float32 -> float64 cast (mode 2) and float64 reciprocal (mode 4)
+         used by GradScaler.unscale_() (scale.double().reciprocal().float()). */
+      const int is_recip_f64 = (strstr(kernel_name, "reciprocal_kernel_cuda") != (char*)0);
+      void** d_data = (void**)kernel_parameters[2];
+      normalized_element_count = *(const uint32_t*)kernel_parameters[0];
+      normalized_pointers[0] = (CUdeviceptr)(uintptr_t)d_data[0];
+      normalized_pointers[1] = normalized_pointers[0];
+      normalized_pointers[2] = (CUdeviceptr)(uintptr_t)d_data[1];
+      if (normalized_element_count == UINT32_C(0) ||
+          normalized_pointers[0] == (CUdeviceptr)0 ||
+          normalized_pointers[2] == (CUdeviceptr)0) {
+        mf_cuda_queue_unlock();
+        return CUDA_ERROR_NOT_SUPPORTED;
+      }
+      normalized_parameters[0] = &normalized_pointers[0];
+      normalized_parameters[1] = &normalized_pointers[1];
+      normalized_parameters[2] = &normalized_pointers[2];
+      normalized_buffer_count = UINT32_C(3);
+      normalized_write_mask = UINT32_C(3);
+      normalized_output_read = (normalized_pointers[0] == normalized_pointers[2]) ? UINT32_C(1) : UINT32_C(0);
+      normalized_output_element_size = UINT32_C(4);
+      normalized_input_element_size = UINT32_C(4);
+      normalized_buffer_element_counts[0] = normalized_element_count * UINT32_C(2);
+      normalized_buffer_element_counts[1] = normalized_element_count * UINT32_C(2);
+      normalized_buffer_element_counts[2] =
+          normalized_element_count * (is_recip_f64 != 0 ? UINT32_C(2) : UINT32_C(1));
+      normalized_element_count_index = UINT32_C(3);
+      normalized_kinds[3] = MF_CUDA_NORMALIZED_KIND_U32;
+      normalized_scalars[3] = (uint64_t)normalized_element_count;
+      normalized_parameters[3] = &normalized_scalars[3];
+      normalized_kinds[4] = MF_CUDA_NORMALIZED_KIND_U32;
+      normalized_scalars[4] = is_recip_f64 != 0 ? UINT64_C(4) : UINT64_C(2);
+      normalized_parameters[4] = &normalized_scalars[4];
+      for (uint32_t si = UINT32_C(5); si < UINT32_C(9); ++si) {
+        normalized_kinds[si] = MF_CUDA_NORMALIZED_KIND_U32;
+        normalized_scalars[si] = UINT64_C(0);
+        normalized_parameters[si] = &normalized_scalars[si];
+      }
+      normalized_entry_total = UINT32_C(9);
+      block_x = UINT32_C(128);
+      block_y = UINT32_C(1);
+      grid_x = (normalized_element_count + UINT32_C(127)) / UINT32_C(128);
+      grid_y = UINT32_C(1);
+      shared_memory_bytes = UINT32_C(0);
+      module_record = &mf_cuda_global.modules[function_record->aux];
+      result = mf_cuda_materialize_pytorch_baseline_locked(
+          module_record, MF_CLIENT_KERNEL_REQUEST_OPERATION_ELEMENTWISE_ADD_F32_V1,
+          mf_pytorch_baseline_general_amp_gradscaler_f32_ptx,
+          sizeof(mf_pytorch_baseline_general_amp_gradscaler_f32_ptx) - 1U,
+          "general-amp-gradscaler-f32");
       if (result != CUDA_SUCCESS) {
         mf_cuda_queue_unlock();
         return result;
