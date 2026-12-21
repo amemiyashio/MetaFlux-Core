@@ -2912,10 +2912,12 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node,
                 g_paged_pack_stage[sb] = NULL;
             }
             g_paged_pack_stage_bytes = 0U;
+            const size_t stg_align =
+                (need_stage >= (2U * 1024U * 1024U)) ? (2U * 1024U * 1024U) : 4096U;
             void * stg0 = NULL;
             void * stg1 = NULL;
-            if (posix_memalign(&stg0, 4096U, need_stage) == 0 && stg0 != NULL &&
-                posix_memalign(&stg1, 4096U, need_stage) == 0 && stg1 != NULL) {
+            if (posix_memalign(&stg0, stg_align, need_stage) == 0 && stg0 != NULL &&
+                posix_memalign(&stg1, stg_align, need_stage) == 0 && stg1 != NULL) {
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
                 (void)madvise(stg0, need_stage, MADV_HUGEPAGE);
                 (void)madvise(stg1, need_stage, MADV_HUGEPAGE);

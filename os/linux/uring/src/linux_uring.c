@@ -45,6 +45,7 @@ struct mf_os_uring_t {
   uint32_t unsubmitted;
   int files_registered;
   int buffers_registered;
+  int coop_taskrun;
 };
 
 static long sys_io_uring_setup(uint32_t entries, struct io_uring_params* p) {
@@ -143,8 +144,26 @@ int mf_os_uring_create(uint32_t entries, uint32_t flags, uint32_t sq_idle_ms,
   if ((flags & MF_OS_URING_FLAG_IOPOLL) != 0U) {
     p.flags |= IORING_SETUP_IOPOLL;
   }
+  int used_coop = 0;
+#if defined(IORING_SETUP_COOP_TASKRUN) && defined(IORING_SETUP_TASKRUN_FLAG)
+  if ((flags & MF_OS_URING_FLAG_COOP_TASKRUN) != 0U &&
+      (flags & MF_OS_URING_FLAG_SQPOLL) == 0U) {
+    p.flags |= IORING_SETUP_COOP_TASKRUN | IORING_SETUP_TASKRUN_FLAG;
+    used_coop = 1;
+  }
+#endif
 
   int fd = (int)sys_io_uring_setup(entries, &p);
+#if defined(IORING_SETUP_COOP_TASKRUN) && defined(IORING_SETUP_TASKRUN_FLAG)
+  if (fd < 0 && used_coop && errno == EINVAL) {
+    memset(&p, 0, sizeof(p));
+    if ((flags & MF_OS_URING_FLAG_IOPOLL) != 0U) {
+      p.flags |= IORING_SETUP_IOPOLL;
+    }
+    used_coop = 0;
+    fd = (int)sys_io_uring_setup(entries, &p);
+  }
+#endif
   if (fd < 0) {
     return -errno;
   }
@@ -157,6 +176,7 @@ int mf_os_uring_create(uint32_t entries, uint32_t flags, uint32_t sq_idle_ms,
   r->fd = fd;
   r->setup_flags = flags;
   r->single_mmap = (p.features & IORING_FEAT_SINGLE_MMAP) ? 1U : 0U;
+  r->coop_taskrun = used_coop;
 
   size_t sq_sz = (size_t)p.sq_off.array + (size_t)p.sq_entries * sizeof(uint32_t);
   size_t cq_sz = (size_t)p.cq_off.cqes + (size_t)p.cq_entries * sizeof(struct io_uring_cqe);
@@ -420,6 +440,13 @@ uint32_t mf_os_uring_drain_cq(mf_os_uring_t* ring, mf_os_uring_cqe_t* out_cqes, 
   }
   uint32_t head = *ring->cq_head;
   uint32_t tail = __atomic_load_n(ring->cq_tail, __ATOMIC_ACQUIRE);
+#if defined(IORING_SQ_TASKRUN)
+  if (head == tail && ring->coop_taskrun &&
+      (__atomic_load_n(ring->sq_flags, __ATOMIC_ACQUIRE) & IORING_SQ_TASKRUN) != 0U) {
+    (void)sys_io_uring_enter(ring->fd, 0U, 0U, IORING_ENTER_GETEVENTS);
+    tail = __atomic_load_n(ring->cq_tail, __ATOMIC_ACQUIRE);
+  }
+#endif
   uint32_t count = 0U;
   while (head != tail && count < max_cqes) {
     struct io_uring_cqe* cqe = &ring->cqes[head & *ring->cq_mask];

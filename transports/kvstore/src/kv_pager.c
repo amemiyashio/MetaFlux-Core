@@ -535,8 +535,10 @@ int mf_kv_pager_open(const mf_kv_pager_opts_t* opts,
           ? (p->max_virtual_pages - 1U)
           : 0U;
 
+  const size_t slab_align =
+      (p->slab_bytes >= (2U * 1024U * 1024U)) ? (2U * 1024U * 1024U) : MF_VKV_ALIGN;
   void* slab = NULL;
-  if (posix_memalign(&slab, MF_VKV_ALIGN, p->slab_bytes) != 0 || slab == NULL) {
+  if (posix_memalign(&slab, slab_align, p->slab_bytes) != 0 || slab == NULL) {
     pthread_mutex_destroy(&p->mu);
     free(p);
     return MF_KV_ERR_NOMEM;
@@ -562,7 +564,12 @@ int mf_kv_pager_open(const mf_kv_pager_opts_t* opts,
     if (l2n <= (uint64_t)UINT32_MAX / 2ULL) {
       void* l2 = NULL;
       const size_t l2_bytes = (size_t)l2n * (size_t)page_bytes;
-      if (posix_memalign(&l2, MF_VKV_ALIGN, l2_bytes) == 0 && l2 != NULL) {
+      const size_t l2_align =
+          (l2_bytes >= (2U * 1024U * 1024U)) ? (2U * 1024U * 1024U) : MF_VKV_ALIGN;
+      if (posix_memalign(&l2, l2_align, l2_bytes) == 0 && l2 != NULL) {
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+        (void)madvise(l2, l2_bytes, MADV_HUGEPAGE);
+#endif
         p->l2_of_cold = (uint32_t*)malloc((size_t)p->cold_slot_count * sizeof(uint32_t));
         p->l2_owner = (uint32_t*)malloc((size_t)l2n * sizeof(uint32_t));
         p->l2_ref = (uint8_t*)calloc((size_t)l2n, sizeof(uint8_t));
@@ -629,18 +636,23 @@ int mf_kv_pager_open(const mf_kv_pager_opts_t* opts,
 
   /* Optionally register a single contiguous hot-pool prefix as an io_uring fixed
    * buffer strictly within optimal_config.fixed_buffer_budget_bytes (O(1) range
-   * check in blockio_uring -> IORING_OP_READ_FIXED / WRITE_FIXED). */
+   * check in blockio_uring -> IORING_OP_READ_FIXED / WRITE_FIXED), halving cleanly
+   * on RLIMIT_MEMLOCK pressure when multiple tiers coexist. */
   if (p->config.use_fixed_buffers &&
       p->config.fixed_buffer_budget_bytes >= p->page_bytes) {
     size_t reg_len = (size_t)align_down_u64(p->config.fixed_buffer_budget_bytes,
                                             p->page_bytes);
     if (reg_len > p->slab_bytes) reg_len = p->slab_bytes;
-    if (reg_len >= p->page_bytes) {
-      void* base = (void*)p->slab_base;
-      if (mf_blockio_register_buffers(p->cold_io, &base, &reg_len, 1U) == 0) {
+    void* base = (void*)p->slab_base;
+    while (reg_len >= p->page_bytes) {
+      int rrc = mf_blockio_register_buffers(p->cold_io, &base, &reg_len, 1U);
+      if (rrc == 0) {
         p->fixed_buffers_registered = 1U;
         p->fixed_reg_bytes = reg_len;
+        break;
       }
+      if (rrc != -ENOMEM) break;
+      reg_len = (size_t)align_down_u64((uint64_t)(reg_len / 2U), p->page_bytes);
     }
   }
 

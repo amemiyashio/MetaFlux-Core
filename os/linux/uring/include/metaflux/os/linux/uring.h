@@ -19,8 +19,9 @@ extern "C" {
 #endif
 
 /* Ring creation flags */
-#define MF_OS_URING_FLAG_SQPOLL (UINT32_C(1) << 0U)
-#define MF_OS_URING_FLAG_IOPOLL (UINT32_C(1) << 1U)
+#define MF_OS_URING_FLAG_SQPOLL       (UINT32_C(1) << 0U)
+#define MF_OS_URING_FLAG_IOPOLL       (UINT32_C(1) << 1U)
+#define MF_OS_URING_FLAG_COOP_TASKRUN (UINT32_C(1) << 2U)
 
 /* Per-SQE operation types */
 typedef enum mf_os_uring_op_t {

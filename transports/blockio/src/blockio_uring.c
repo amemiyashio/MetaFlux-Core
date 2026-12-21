@@ -96,14 +96,17 @@ int mf_blockio_open(const char* file_path, uint64_t initial_bytes,
   }
 
   if (optimal_cfg->io_engine == MF_NVME_ENGINE_IO_URING) {
-    uint32_t rflags = (optimal_cfg->use_sqpoll ? MF_OS_URING_FLAG_SQPOLL : 0U) |
+    uint32_t rflags = (optimal_cfg->use_sqpoll ? MF_OS_URING_FLAG_SQPOLL
+                                               : MF_OS_URING_FLAG_COOP_TASKRUN) |
                       (optimal_cfg->use_iopoll ? MF_OS_URING_FLAG_IOPOLL : 0U);
     if (mf_os_uring_create(io->read_qd < 8U ? 8U : io->read_qd, rflags, 500U, &io->read_ring) != 0) {
       /* Fallback cleanly to standard non-polled io_uring */
-      (void)mf_os_uring_create(io->read_qd < 8U ? 8U : io->read_qd, 0U, 0U, &io->read_ring);
+      (void)mf_os_uring_create(io->read_qd < 8U ? 8U : io->read_qd,
+                               MF_OS_URING_FLAG_COOP_TASKRUN, 0U, &io->read_ring);
     }
     if (create_rw && io->read_ring) {
-      (void)mf_os_uring_create(io->write_qd < 8U ? 8U : io->write_qd, 0U, 0U, &io->write_ring);
+      (void)mf_os_uring_create(io->write_qd < 8U ? 8U : io->write_qd,
+                               MF_OS_URING_FLAG_COOP_TASKRUN, 0U, &io->write_ring);
     }
     if (io->read_ring) {
       io->using_uring = 1;

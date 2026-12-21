@@ -259,8 +259,10 @@ int mf_moe_tier_open(const mf_moe_tier_opts_t* opts, mf_moe_tier_t** out_tier) {
   t->hot_expert_slots = slots;
   t->slab_bytes = (size_t)slots * (size_t)t->expert_bytes_aligned;
 
+  const size_t slab_align =
+      (t->slab_bytes >= (2U * 1024U * 1024U)) ? (2U * 1024U * 1024U) : MF_MOE_ALIGN;
   void* slab = NULL;
-  if (posix_memalign(&slab, MF_MOE_ALIGN, t->slab_bytes) != 0 || slab == NULL) {
+  if (posix_memalign(&slab, slab_align, t->slab_bytes) != 0 || slab == NULL) {
     pthread_mutex_destroy(&t->mu);
     free(t);
     return MF_KV_ERR_NOMEM;
@@ -318,16 +320,20 @@ int mf_moe_tier_open(const mf_moe_tier_opts_t* opts, mf_moe_tier_t** out_tier) {
   }
 
   /* Optionally register a single contiguous hot-slab prefix as an io_uring fixed
-   * buffer within fixed_buffer_budget_bytes (O(1) range check -> IORING_OP_READ_FIXED). */
+   * buffer within fixed_buffer_budget_bytes (O(1) range check -> IORING_OP_READ_FIXED),
+   * halving cleanly on RLIMIT_MEMLOCK pressure when multiple tiers coexist. */
   if (t->config.use_fixed_buffers &&
       t->config.fixed_buffer_budget_bytes >= t->expert_bytes_aligned) {
     size_t reg_len =
         (size_t)(t->config.fixed_buffer_budget_bytes / t->expert_bytes_aligned) *
         (size_t)t->expert_bytes_aligned;
     if (reg_len > t->slab_bytes) reg_len = t->slab_bytes;
-    if (reg_len >= t->expert_bytes_aligned) {
-      void* base = (void*)t->slab_base;
-      (void)mf_blockio_register_buffers(t->cold_io, &base, &reg_len, 1U);
+    void* base = (void*)t->slab_base;
+    while (reg_len >= t->expert_bytes_aligned) {
+      int rrc = mf_blockio_register_buffers(t->cold_io, &base, &reg_len, 1U);
+      if (rrc == 0 || rrc != -ENOMEM) break;
+      reg_len = (size_t)((reg_len / 2U) / t->expert_bytes_aligned) *
+                (size_t)t->expert_bytes_aligned;
     }
   }
 
@@ -476,10 +482,12 @@ int mf_moe_tier_store_experts_batch(mf_moe_tier_t* tier, uint32_t layer_id,
   if (wave_max > count) wave_max = count;
 
   const size_t stage_bytes = (size_t)wave_max * (size_t)aligned_sz;
+  const size_t stg_align =
+      (stage_bytes >= (2U * 1024U * 1024U)) ? (2U * 1024U * 1024U) : MF_MOE_ALIGN;
   uint8_t* stg[2] = {NULL, NULL};
-  if (posix_memalign((void**)&stg[0], MF_MOE_ALIGN, stage_bytes) != 0 ||
+  if (posix_memalign((void**)&stg[0], stg_align, stage_bytes) != 0 ||
       stg[0] == NULL ||
-      posix_memalign((void**)&stg[1], MF_MOE_ALIGN, stage_bytes) != 0 ||
+      posix_memalign((void**)&stg[1], stg_align, stage_bytes) != 0 ||
       stg[1] == NULL) {
     free(stg[0]);
     free(stg[1]);

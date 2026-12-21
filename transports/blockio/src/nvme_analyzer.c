@@ -191,8 +191,11 @@ void mf_nvme_analyze_optimal_config(const mf_nvme_device_info_v1* info,
   }
   out_cfg->write_qd = wqd;
 
-  /* 4. Fixed-buffer budget strictly obeys RLIMIT_MEMLOCK (never trigger ENOMEM). */
+  /* 4. Fixed-buffer budget strictly obeys RLIMIT_MEMLOCK (never trigger ENOMEM),
+   *    sizing up to 64 MiB (or RLIMIT_MEMLOCK / 2) to cover GPU hot-slab DMA pools. */
   uint64_t ring_need = (uint64_t)chosen_bs * (uint64_t)chosen_rqd;
+  const uint64_t slab_target = UINT64_C(64) * 1024ULL * 1024ULL;
+  if (ring_need < slab_target) ring_need = slab_target;
   uint64_t mlock_budget = (info->rlimit_memlock_bytes == UINT64_MAX)
                               ? ring_need
                               : (info->rlimit_memlock_bytes / 2ULL);
