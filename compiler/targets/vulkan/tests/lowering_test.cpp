@@ -1369,6 +1369,13 @@ bool valid_general_structured_lowering() {
   for (int i = 0; i < 10; ++i) {
     fmha_fwd_params.push_back(Parameter{.kind = ParameterKind::ScalarU32});
   }
+  std::vector<Parameter> fmha_bwd_params;
+  for (int i = 0; i < 8; ++i) {
+    fmha_bwd_params.push_back(Parameter{.kind = ParameterKind::BufferU32});
+  }
+  for (int i = 0; i < 8; ++i) {
+    fmha_bwd_params.push_back(Parameter{.kind = ParameterKind::ScalarU32});
+  }
   return validate_one(make_stub("metaflux_general_gemm_f32", gemm_params)) &&
          validate_one(make_stub("metaflux_general_gemm_bias_f32", gemm_bias_params)) &&
          validate_one(make_stub("metaflux_general_gemm_f16", gemm_params)) &&
@@ -1423,7 +1430,8 @@ bool valid_general_structured_lowering() {
          validate_one(make_stub("metaflux_general_amp_gradscaler_f32", amp_gs_params)) &&
          validate_one(make_stub("metaflux_general_mask_cond_u8", mask_cond_params)) &&
          validate_one(make_stub("metaflux_general_reduce_strided", strided_copy_params)) &&
-         validate_one(make_stub("metaflux_general_fmha_fwd", fmha_fwd_params));
+         validate_one(make_stub("metaflux_general_fmha_fwd", fmha_fwd_params)) &&
+         validate_one(make_stub("metaflux_general_fmha_bwd", fmha_bwd_params));
 }
 
 int main() {

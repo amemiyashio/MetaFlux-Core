@@ -183,6 +183,7 @@ metaflux_embed_pytorch_cpu_kernel(mf_pytorch_baseline_general_amp_gradscaler_f32
 metaflux_embed_pytorch_cpu_kernel(mf_pytorch_baseline_general_mask_cond_u8_ptx general-mask-cond-u8.ptx)
 metaflux_embed_pytorch_cpu_kernel(mf_pytorch_baseline_general_reduce_strided_ptx general-reduce-strided.ptx)
 metaflux_embed_pytorch_cpu_kernel(mf_pytorch_baseline_general_fmha_fwd_ptx general-fmha-fwd.ptx)
+metaflux_embed_pytorch_cpu_kernel(mf_pytorch_baseline_general_fmha_bwd_ptx general-fmha-bwd.ptx)
 string(APPEND cuda_pytorch_cpu_kernels_content "#if defined(__clang__)\n")
 string(APPEND cuda_pytorch_cpu_kernels_content "#pragma clang diagnostic pop\n")
 string(APPEND cuda_pytorch_cpu_kernels_content "#elif defined(__GNUC__)\n")

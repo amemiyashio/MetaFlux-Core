@@ -186,11 +186,36 @@ CUresult cuDeviceCanAccessPeer(int* canAccessPeer, CUdevice dev, CUdevice peerDe
 
 CUresult cuFuncGetAttribute(int* pi, CUfunction_attribute attrib, CUfunction hfunc) {
   MF_STUB_TRACE;
-  (void)pi;
-  (void)attrib;
-  (void)hfunc;
-
-  return CUDA_ERROR_NOT_SUPPORTED;
+  if (pi == (int*)0 || hfunc == (CUfunction)0) {
+    return CUDA_ERROR_INVALID_VALUE;
+  }
+  switch ((int)attrib) {
+    case 0: /* CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK */
+      *pi = 1024;
+      return CUDA_SUCCESS;
+    case 1: /* CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES */
+    case 2: /* CU_FUNC_ATTRIBUTE_CONST_SIZE_BYTES */
+    case 3: /* CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES */
+    case 7: /* CU_FUNC_ATTRIBUTE_CACHE_MODE_CA */
+      *pi = 0;
+      return CUDA_SUCCESS;
+    case 4: /* CU_FUNC_ATTRIBUTE_NUM_REGS */
+      *pi = 32;
+      return CUDA_SUCCESS;
+    case 5: /* CU_FUNC_ATTRIBUTE_PTX_VERSION */
+    case 6: /* CU_FUNC_ATTRIBUTE_BINARY_VERSION */
+      *pi = 70;
+      return CUDA_SUCCESS;
+    case 8: /* CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES */
+      *pi = 98304;
+      return CUDA_SUCCESS;
+    case 9: /* CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT */
+      *pi = 100;
+      return CUDA_SUCCESS;
+    default:
+      *pi = 0;
+      return CUDA_SUCCESS;
+  }
 }
 
 CUresult cuFuncSetAttribute(CUfunction hfunc, CUfunction_attribute attrib, int value) {
