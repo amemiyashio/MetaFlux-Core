@@ -22,7 +22,9 @@
 #include <cstdlib>
 #include <array>
 #include <cassert>
+#include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <iostream>
 #include <string_view>
 
@@ -54,6 +56,73 @@ constexpr std::string_view source=R"ptx(
  ld.global.u32 %r6, [%rd6];
  add.u32 %r7, %r5, %r6;
  st.global.u32 [%rd4], %r7;
+done:
+ ret;
+}
+)ptx";
+constexpr std::string_view ptx_fma_f32_source=R"ptx(
+.version 9.0
+.target sm_70
+.address_size 64
+.visible .entry vulkan_live_fma_f32(
+ .param .u64 dst, .param .u64 left, .param .u64 right, .param .u32 count
+) {
+ .reg .pred %p;
+ .reg .b32 %r<8>;
+ .reg .f32 %f<4>;
+ .reg .b64 %rd<10>;
+ ld.param.u64 %rd0, [dst];
+ ld.param.u64 %rd1, [left];
+ ld.param.u64 %rd2, [right];
+ ld.param.u32 %r0, [count];
+ mov.u32 %r1, %tid.x;
+ mov.u32 %r2, %ctaid.x;
+ mov.u32 %r3, %ntid.x;
+ mad.lo.u32 %r4, %r2, %r3, %r1;
+ setp.ge.u32 %p, %r4, %r0;
+ @%p bra done;
+ mul.wide.u32 %rd3, %r4, 4;
+ add.u64 %rd4, %rd0, %rd3;
+ add.u64 %rd5, %rd1, %rd3;
+ add.u64 %rd6, %rd2, %rd3;
+ ld.global.f32 %f0, [%rd5];
+ ld.global.f32 %f1, [%rd6];
+ fma.rn.f32 %f2, %f0, %f1, %f0;
+ st.global.f32 [%rd4], %f2;
+done:
+ ret;
+}
+)ptx";
+constexpr std::string_view ptx_div_sqrt_f32_source=R"ptx(
+.version 9.0
+.target sm_70
+.address_size 64
+.visible .entry vulkan_live_div_sqrt_f32(
+ .param .u64 dst, .param .u64 left, .param .u64 right, .param .u32 count
+) {
+ .reg .pred %p;
+ .reg .b32 %r<8>;
+ .reg .f32 %f<6>;
+ .reg .b64 %rd<10>;
+ ld.param.u64 %rd0, [dst];
+ ld.param.u64 %rd1, [left];
+ ld.param.u64 %rd2, [right];
+ ld.param.u32 %r0, [count];
+ mov.u32 %r1, %tid.x;
+ mov.u32 %r2, %ctaid.x;
+ mov.u32 %r3, %ntid.x;
+ mad.lo.u32 %r4, %r2, %r3, %r1;
+ setp.ge.u32 %p, %r4, %r0;
+ @%p bra done;
+ mul.wide.u32 %rd3, %r4, 4;
+ add.u64 %rd4, %rd0, %rd3;
+ add.u64 %rd5, %rd1, %rd3;
+ add.u64 %rd6, %rd2, %rd3;
+ ld.global.f32 %f0, [%rd5];
+ ld.global.f32 %f1, [%rd6];
+ sqrt.rn.f32 %f2, %f1;
+ div.rn.f32 %f3, %f0, %f2;
+ st.global.f32 [%rd4], %f3;
 done:
  ret;
 }
@@ -145,6 +214,70 @@ int main(int argc,char** argv) {
     assert(cpu_calls==(cpu ? 1U : 0U));
     for (std::uint32_t i=0;i<count;++i) assert(out[i]==5U*i+8U);
     assert(out[63]==0);
+    if (mode=="--session-vulkan") {
+      auto parsed_fma=compiler::ptx::parse(ptx_fma_f32_source);
+      assert(parsed_fma.ok());
+      auto fma_mod=session.prepare(*parsed_fma.kernel,0,{});
+      assert(fma_mod && fma_mod->preferred_backend()==rt::BackendKind::Vulkan);
+      std::array<std::uint32_t,64> fa_u{},fb_u{},fo_u{};
+      for (std::uint32_t i=0;i<64;++i) {
+        const float a=0.25f*static_cast<float>(i+1U);
+        const float b=-0.125f*static_cast<float>(i%11U)+1.5f;
+        const float sentinel=-999.25f;
+        std::memcpy(&fa_u[i],&a,sizeof(float));
+        std::memcpy(&fb_u[i],&b,sizeof(float));
+        std::memcpy(&fo_u[i],&sentinel,sizeof(float));
+      }
+      const std::array<metaflux::backend::Argument,4> fma_args{
+          metaflux::backend::BufferArgument{fo_u,true},
+          metaflux::backend::BufferArgument{fa_u,false},
+          metaflux::backend::BufferArgument{fb_u,false},count};
+      const auto fma_res=session.launch(*fma_mod,fma_args,{1,64,1,1},{});
+      if (!fma_res.ok()) std::cerr<<fma_res.diagnostic<<'\n';
+      assert(fma_res.ok() && fma_res.backend==rt::BackendKind::Vulkan && fma_res.memory_active);
+      for (std::uint32_t i=0;i<count;++i) {
+        float a=0.0f,b=0.0f,got=0.0f;
+        std::memcpy(&a,&fa_u[i],sizeof(float));
+        std::memcpy(&b,&fb_u[i],sizeof(float));
+        std::memcpy(&got,&fo_u[i],sizeof(float));
+        assert(std::fabs(got-std::fmaf(a,b,a))<1e-5f);
+      }
+      float tail_fma=0.0f;
+      std::memcpy(&tail_fma,&fo_u[63],sizeof(float));
+      assert(tail_fma==-999.25f);
+
+      auto parsed_ds=compiler::ptx::parse(ptx_div_sqrt_f32_source);
+      assert(parsed_ds.ok());
+      auto ds_mod=session.prepare(*parsed_ds.kernel,0,{});
+      assert(ds_mod && ds_mod->preferred_backend()==rt::BackendKind::Vulkan);
+      std::array<std::uint32_t,64> da_u{},db_u{},do_u{};
+      for (std::uint32_t i=0;i<64;++i) {
+        const float a=1.5f*static_cast<float>(i+1U);
+        const float b=1.0f+0.75f*static_cast<float>(i+1U);
+        const float sentinel=-777.5f;
+        std::memcpy(&da_u[i],&a,sizeof(float));
+        std::memcpy(&db_u[i],&b,sizeof(float));
+        std::memcpy(&do_u[i],&sentinel,sizeof(float));
+      }
+      const std::array<metaflux::backend::Argument,4> ds_args{
+          metaflux::backend::BufferArgument{do_u,true},
+          metaflux::backend::BufferArgument{da_u,false},
+          metaflux::backend::BufferArgument{db_u,false},count};
+      const auto ds_res=session.launch(*ds_mod,ds_args,{1,64,1,1},{});
+      if (!ds_res.ok()) std::cerr<<ds_res.diagnostic<<'\n';
+      assert(ds_res.ok() && ds_res.backend==rt::BackendKind::Vulkan && ds_res.memory_active);
+      for (std::uint32_t i=0;i<count;++i) {
+        float a=0.0f,b=0.0f,got=0.0f;
+        std::memcpy(&a,&da_u[i],sizeof(float));
+        std::memcpy(&b,&db_u[i],sizeof(float));
+        std::memcpy(&got,&do_u[i],sizeof(float));
+        const float want=a/std::sqrt(b);
+        assert(std::fabs(got-want)<=1e-6f*(1.0f+std::fabs(want)));
+      }
+      float tail_ds=0.0f;
+      std::memcpy(&tail_ds,&do_u[63],sizeof(float));
+      assert(tail_ds==-777.5f);
+    }
     std::cout<<"Runtime session normalized arguments, backend output, cancellation and foreign owner rejection verified\n";
   }
 #endif
@@ -184,6 +317,60 @@ int main(int argc,char** argv) {
     for (std::uint32_t i=0;i<count;++i) assert(out[i]==5U*i+8U);
     assert(out[63]==0);
     frame.reset();
+    // Multi-kernel live qualification on VulkanExecutionRoute: PTX fma_f32 + GeneralEmitter div_sqrt_f32
+    {
+      auto route2=vk::create_vulkan_execution_route();
+      assert(route2 && route2->ready());
+      auto run_f32_ptx=[&](std::string_view ptx_src,std::array<float,64>& out_f,
+                           const std::array<float,64>& lhs_f,const std::array<float,64>& rhs_f) {
+        auto parsed_k=compiler::ptx::parse(ptx_src);
+        assert(parsed_k.ok());
+        vk::SpirvLoweredModule lw;
+        assert(vk::lower_kernel(*parsed_k.kernel,route2->profile(),{128,1,1},&lw).status==
+               vk::LoweringStatus::success);
+        vk::VulkanProgram prog{lw.entry_point,lw.requirements,lw.reflection,lw.spirv_binary};
+        std::string diag;
+        auto mod=route2->prepare(prog,diag);
+        assert(mod && mod->dispatchable());
+        std::array<vk::VulkanLaunchBuffer,4> vws{{
+            {reinterpret_cast<std::byte*>(out_f.data()),sizeof(out_f),true},
+            {reinterpret_cast<std::byte*>(const_cast<float*>(lhs_f.data())),sizeof(lhs_f),false},
+            {reinterpret_cast<std::byte*>(const_cast<float*>(rhs_f.data())),sizeof(rhs_f),false},
+            {reinterpret_cast<std::byte*>(&count),sizeof(count),false},
+        }};
+        auto frm=route2->prepare_launch(*mod,vws,count,diag);
+        assert(frm);
+        mf_runtime_execution ex{};
+        const auto bnd=frm->binding();
+        const auto req=frm->request();
+        assert(mf_runtime_execution_bind(&ex,&bnd)==MF_BACKEND_SUCCESS);
+        assert(mf_runtime_submit(&ex,&req,frm->event())==MF_BACKEND_SUCCESS);
+        assert(mf_runtime_wait(&ex,frm->event(),UINT64_C(10000000000))==MF_BACKEND_SUCCESS);
+        assert(frm->complete(diag));
+      };
+      std::array<float,64> fa{},fb{},fo{};
+      for (std::uint32_t i=0;i<64;++i) {
+        fa[i]=0.25f*static_cast<float>(i+1U);
+        fb[i]=-0.125f*static_cast<float>(i%11U)+1.5f;
+        fo[i]=-999.25f;
+      }
+      run_f32_ptx(ptx_fma_f32_source,fo,fa,fb);
+      for (std::uint32_t i=0;i<count;++i) assert(std::fabs(fo[i]-std::fmaf(fa[i],fb[i],fa[i]))<1e-5f);
+      assert(fo[63]==-999.25f);
+
+      std::array<float,64> da{},db{},dout{};
+      for (std::uint32_t i=0;i<64;++i) {
+        da[i]=1.5f*static_cast<float>(i+1U);
+        db[i]=1.0f+0.75f*static_cast<float>(i+1U);
+        dout[i]=-777.5f;
+      }
+      run_f32_ptx(ptx_div_sqrt_f32_source,dout,da,db);
+      for (std::uint32_t i=0;i<count;++i) {
+        const float want=da[i]/std::sqrt(db[i]);
+        assert(std::fabs(dout[i]-want)<=1e-6f*(1.0f+std::fabs(want)));
+      }
+      assert(dout[63]==-777.5f);
+    }
 #else
     std::cerr<<"mandatory Vulkan compute component absent\n";return 1;
 #endif

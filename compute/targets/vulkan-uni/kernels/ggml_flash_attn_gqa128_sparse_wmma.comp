@@ -254,6 +254,7 @@ void main() {
   const uint num_sel_pages = pc.mask_pass >> 16u;
 
   const uint kv_head = gl_WorkGroupID.x;
+  const uint token = is_paged_slab ? gl_WorkGroupID.y : 0u;
   const uint num_splits =
       (SPEC_FAST_Q8K_Q4V == 2u || SPEC_FAST_Q8K_Q4V == 3u)
           ? 1u
@@ -266,7 +267,7 @@ void main() {
       (SPEC_FAST_Q8K_Q4V == 2u || SPEC_FAST_Q8K_Q4V == 3u)
           ? 0u
           : (batched_streams ? (gl_WorkGroupID.z - st * num_splits) : gl_WorkGroupID.z);
-  if (kv_head >= pc.n_head_kv || split_id >= num_splits) {
+  if (kv_head >= pc.n_head_kv || token >= pc.n_q || split_id >= num_splits) {
     return;
   }
   const uint group = pc.n_head / pc.n_head_kv;
@@ -290,6 +291,8 @@ void main() {
     ranges_addr = D.data[5];
     step_params_addr = D.data[6];
     selected_pages_addr = D.data[7];
+  } else if (is_paged_slab && pc.n_q > 1u) {
+    q_addr += uint64_t(token) * uint64_t(pc.q_st_t) * 4ul;
   }
 
   // Prologue: load Q[group, 128] F32 -> FP16 into smemKV[0..15], issue page 0's Q8_0 K + mask
@@ -317,7 +320,9 @@ void main() {
     eff_n_kv = sp.n_kv;
     eff_mask_st_t = sp.mask_st_t;
   }
-  if (!is_paged_spec && batched_streams && has_mask && pc.n_q > 1u && mask_addr != 0ul) {
+  if (is_paged_slab && has_mask && pc.n_q > 1u && mask_addr != 0ul) {
+    mask_addr += uint64_t(token) * uint64_t(eff_mask_st_t) * 2ul;
+  } else if (!is_paged_spec && batched_streams && has_mask && pc.n_q > 1u && mask_addr != 0ul) {
     mask_addr += uint64_t(st) * uint64_t(eff_mask_st_t) * 2ul;
   }
   if (!has_mask && is_causal) {
@@ -823,7 +828,9 @@ void main() {
         Vec4Out(rec0).data[lane_16] = acc;
       }
     } else {
-      const uint64_t rec_idx = uint64_t(head_base + eh0) * uint64_t(num_splits) + uint64_t(split_id);
+      const uint64_t rec_idx =
+          (uint64_t(token) * uint64_t(pc.n_head) + uint64_t(head_base + eh0)) * uint64_t(num_splits) +
+          uint64_t(split_id);
       rec0 = out_addr + rec_idx * (132ul * 4ul);
       if (lane_16 == 0u) {
         FloatOut(rec0).data[128u] = (mc > -1.0e+30) ? (mc * kLn2) : mc;
@@ -874,7 +881,9 @@ void main() {
         Vec4Out(rec1).data[lane_16] = acc;
       }
     } else {
-      const uint64_t rec_idx = uint64_t(head_base + eh1) * uint64_t(num_splits) + uint64_t(split_id);
+      const uint64_t rec_idx =
+          (uint64_t(token) * uint64_t(pc.n_head) + uint64_t(head_base + eh1)) * uint64_t(num_splits) +
+          uint64_t(split_id);
       rec1 = out_addr + rec_idx * (132ul * 4ul);
       if (lane_16 == 0u) {
         FloatOut(rec1).data[128u] = (mc > -1.0e+30) ? (mc * kLn2) : mc;

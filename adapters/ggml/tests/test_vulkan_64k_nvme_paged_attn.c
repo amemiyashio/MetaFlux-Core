@@ -591,6 +591,122 @@ int main(void) {
          (unsigned long long)step_writebacks[1], step_gbps[1]);
   printf("  Accuracy:   %u/%u layers PASS | worst_f64_ref_err=%.3e | worst_64k_needle_err=%.3e\n",
          layers_passed, N_LAYERS, (double)worst_ref_err, (double)worst_needle_err);
+
+  /* Multi-query (n_q=8) speculative verify NVMe-paged FlashAttention parity check:
+   * exercises bit-30 page_all_zero on 31 pages + per-query causal masks on page 31! */
+  {
+    enum { NQ_TEST = 8U };
+    const size_t mq_q_bytes = (size_t)NQ_TEST * q_layer_bytes;
+    const size_t mq_mask_elems = (size_t)NQ_TEST * (size_t)HOT_SLOTS * PAGE_TOKENS;
+    const size_t mq_mask_bytes = mq_mask_elems * sizeof(uint16_t);
+    uint64_t mq_q_va = 0ULL, mq_out_va = 0ULL, mq_mask_va = 0ULL;
+    void *mq_q_raw = NULL, *mq_out_raw = NULL, *mq_mask_raw = NULL;
+    assert(mf_vk_direct_alloc(mq_q_bytes, &mq_q_raw, &mq_q_va) == 0);
+    assert(mf_vk_direct_alloc(mq_q_bytes, &mq_out_raw, &mq_out_va) == 0);
+    assert(mf_vk_direct_alloc(mq_mask_bytes, &mq_mask_raw, &mq_mask_va) == 0);
+    float* mq_q = (float*)mq_q_raw;
+    float* mq_out = (float*)mq_out_raw;
+    uint16_t* mq_mask = (uint16_t*)mq_mask_raw;
+    assert(mq_q != NULL && mq_out != NULL && mq_mask != NULL);
+    memset(mq_out, 0, mq_q_bytes);
+    memset(mq_mask, 0, mq_mask_bytes);
+
+    for (uint32_t qi = 0U; qi < NQ_TEST; ++qi) {
+      const float scale_q = 0.75f + 0.1f * (float)qi;
+      const float* q0 = (const float*)q_host_all;
+      for (uint32_t i = 0U; i < N_HEAD * HEAD_DIM; ++i) {
+        mq_q[(size_t)qi * N_HEAD * HEAD_DIM + i] = q0[i] * scale_q + 0.01f * (float)((qi + i) & 7U);
+      }
+    }
+
+    mf_vkv_slot_view_t mq_slots[MF_SPARSE_MAX_SELECTED];
+    mf_kv_prefetch_handle_t mq_ph;
+    const mf_kv_sparse_selection_t* sel0 = &recorded_sels[0];
+    assert(mf_kv_pager_begin_prefetch(pager, sel0->pages, sel0->count, 0ULL, &mq_ph) == MF_KV_OK);
+    assert(mf_kv_pager_finish_prefetch(pager, &mq_ph, mq_slots) == MF_KV_OK);
+
+    int32_t* mq_ids = (int32_t*)hot_ids_host[0];
+    for (uint32_t i = 0U; i < sel0->count; ++i) {
+      const uint32_t hs = mq_slots[i].hot_slot_id;
+      if (i + 1U < sel0->count) {
+        mq_ids[i] = (int32_t)(hs | 0x40000000U); /* page_all_zero fast path */
+      } else {
+        mq_ids[i] = (int32_t)hs; /* causal partial tail page */
+        for (uint32_t qi = 0U; qi < NQ_TEST; ++qi) {
+          uint16_t* mrow =
+              mq_mask + ((size_t)qi * (size_t)HOT_SLOTS + (size_t)hs) * PAGE_TOKENS;
+          const uint32_t allow = 56U + qi + 1U;
+          for (uint32_t t = allow; t < PAGE_TOKENS; ++t) {
+            mrow[t] = 0xFC00U; /* -inf */
+          }
+        }
+      }
+    }
+
+    assert(mf_vk_direct_nvme_paged_flash_attn_quant_had_nq(
+        mq_out_va, mq_q_va, pstats0.base_gpu_va, hot_ids_va[0], mq_mask_va, 0ULL, 0ULL, 0U,
+        sel0->count, HOT_SLOTS, N_HEAD, N_HEAD_KV, NQ_TEST, N_HEAD * HEAD_DIM, HEAD_DIM,
+        HEAD_DIM, N_HEAD * HEAD_DIM, 0U, attn_scale, 0U, PAGE_BYTES));
+    assert(mf_vk_queue_flush());
+
+    /* Verify all 8 queries x 28 heads x 128 dims against exact float64 causal reference. */
+    static uint16_t mq_page_tmp[K_PAGE_ELEMS * 2U];
+    float worst_mq_err = 0.0f;
+    for (uint32_t qi = 0U; qi < NQ_TEST; ++qi) {
+      double m_val[N_HEAD], l_val[N_HEAD], acc[N_HEAD][HEAD_DIM];
+      for (uint32_t h = 0U; h < N_HEAD; ++h) {
+        m_val[h] = -1e300;
+        l_val[h] = 0.0;
+        for (uint32_t d = 0U; d < HEAD_DIM; ++d) acc[h][d] = 0.0;
+      }
+      const float* q_row_all = mq_q + (size_t)qi * N_HEAD * HEAD_DIM;
+      const uint32_t allow_last = 56U + qi + 1U;
+      for (uint32_t p = 0U; p < sel0->count; ++p) {
+        fill_kv_page(0U, sel0->pages[p].chunk_idx, mq_page_tmp);
+        const uint16_t* kb = mq_page_tmp;
+        const uint16_t* vb = mq_page_tmp + K_PAGE_ELEMS;
+        const uint32_t t_lim = (p + 1U < sel0->count) ? PAGE_TOKENS : allow_last;
+        for (uint32_t h = 0U; h < N_HEAD; ++h) {
+          const uint32_t g = h / GQA_GROUP;
+          const float* qh = q_row_all + h * HEAD_DIM;
+          for (uint32_t t = 0U; t < t_lim; ++t) {
+            const uint16_t* kr = kb + (g * PAGE_TOKENS + t) * HEAD_DIM;
+            const uint16_t* vr = vb + (g * PAGE_TOKENS + t) * HEAD_DIM;
+            double dot = 0.0;
+            for (uint32_t d = 0U; d < HEAD_DIM; ++d) {
+              dot += (double)qh[d] * (double)f16_to_f32(kr[d]);
+            }
+            double sc = dot * (double)attn_scale;
+            double mn = (sc > m_val[h]) ? sc : m_val[h];
+            double al = exp(m_val[h] - mn);
+            double w = exp(sc - mn);
+            for (uint32_t d = 0U; d < HEAD_DIM; ++d) {
+              acc[h][d] = acc[h][d] * al + w * (double)f16_to_f32(vr[d]);
+            }
+            l_val[h] = l_val[h] * al + w;
+            m_val[h] = mn;
+          }
+        }
+      }
+      const float* got_q = mq_out + (size_t)qi * N_HEAD * HEAD_DIM;
+      for (uint32_t h = 0U; h < N_HEAD; ++h) {
+        double inv_l = (l_val[h] > 0.0) ? (1.0 / l_val[h]) : 0.0;
+        for (uint32_t d = 0U; d < HEAD_DIM; ++d) {
+          float ref = (float)(acc[h][d] * inv_l);
+          float err = fabsf(got_q[h * HEAD_DIM + d] - ref);
+          if (err > worst_mq_err) worst_mq_err = err;
+        }
+      }
+    }
+    assert(worst_mq_err < 5e-3f);
+    assert(mf_kv_pager_unpin_batch(pager, sel0->pages, sel0->count) == MF_KV_OK);
+    mf_vk_direct_free(mq_mask, mq_mask_bytes);
+    mf_vk_direct_free(mq_out, mq_q_bytes);
+    mf_vk_direct_free(mq_q, mq_q_bytes);
+    printf("  Multi-Q(8): PASS (bit30 page_all_zero + causal tail mask, worst_f64_err=%.3e)\n",
+           (double)worst_mq_err);
+  }
+
   printf("metaflux.vulkan-uni.kv-64k-nvme-paged-attn: ALL PASSED\n");
 
   free(cpu_ref);
