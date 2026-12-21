@@ -578,6 +578,25 @@ CUresult mf_cuda_poll_locked(void) {
   }
 }
 
+CUresult mf_cuda_drain_pending_below_locked(uint32_t target_count) {
+  CUresult result = mf_cuda_poll_locked();
+  while (result == CUDA_SUCCESS &&
+         mf_atomic_load_u32_acquire(&mf_cuda_global.pending_count) >= target_count) {
+    mf_client_completion_v1 completion;
+    CUresult completion_result = CUDA_SUCCESS;
+    uint32_t consumed = UINT32_C(0);
+    result = mf_cuda_consume_one_locked(MF_CUDA_CONSUME_BLOCKING_LOCKED, &completion,
+                                        &completion_result, &consumed);
+    (void)completion;
+    (void)completion_result;
+    if (result == CUDA_ERROR_NOT_READY || consumed == UINT32_C(0)) {
+      result = CUDA_SUCCESS;
+      break;
+    }
+  }
+  return result;
+}
+
 static CUresult mf_cuda_claim_pending_slot(mf_cuda_pending_slot** out_slot, uint64_t* out_tag) {
   uint32_t index = UINT32_C(0);
   for (index = UINT32_C(0); index < MF_CUDA_PENDING_CAPACITY; ++index) {

@@ -470,6 +470,7 @@ CUresult mf_cuda_clear_async_errors_locked(uint32_t context_index, uint32_t cont
                                            uint32_t match_stream, uint32_t stream_index,
                                            uint32_t stream_generation, uint64_t target_request);
 CUresult mf_cuda_poll_locked(void);
+CUresult mf_cuda_drain_pending_below_locked(uint32_t target_count);
 CUresult mf_cuda_enqueue_locked(const mf_cuda_command* command, mf_cuda_pending* pending,
                                 uint64_t* out_request_id);
 CUresult mf_cuda_drain_request_locked(uint64_t request_id, mf_client_completion_v1* out_completion,

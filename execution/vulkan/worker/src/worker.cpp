@@ -127,6 +127,7 @@ struct VulkanLaunch::State final {
   std::unique_lock<std::mutex> lock;
   std::vector<VulkanLaunchBuffer> buffers;
   std::vector<std::uint8_t> packed_args;
+  std::vector<std::uint8_t> skip_writeback;
   mf_backend_event_v1 event_handle = 0U;
   std::uint64_t timeline = 0U;
   std::uint32_t groups = 0U;
@@ -253,7 +254,8 @@ bool VulkanLaunch::complete(std::string& diagnostic) {
   auto& module = *state_->module;
   auto& b = *state_->owner->backend;
   for (std::uint32_t binding = 0U; binding < module.argument_count; ++binding) {
-    if (module.lowered.reflection.argument_roles[binding] != kBindingRoleWrite) {
+    if (module.lowered.reflection.argument_roles[binding] != kBindingRoleWrite ||
+        (binding < state_->skip_writeback.size() && state_->skip_writeback[binding] != 0U)) {
       continue;
     }
     const auto source = module.lowered.reflection.argument_sources[binding];
@@ -351,6 +353,7 @@ std::unique_ptr<VulkanLaunch> VulkanExecutionRoute::prepare_launch(
   const auto& sources = state.lowered.reflection.argument_sources;
   const auto& roles = state.lowered.reflection.argument_roles;
   frame->packed_args.resize(static_cast<std::size_t>(state.argument_count) * kPackedArgRecordSize);
+  frame->skip_writeback.assign(state.argument_count, 0U);
 
   for (std::uint32_t binding = 0U; binding < state.argument_count; ++binding) {
     const std::uint8_t source = sources[binding];
@@ -363,6 +366,23 @@ std::unique_ptr<VulkanLaunch> VulkanExecutionRoute::prepare_launch(
         (roles[binding] == kBindingRoleWrite && !buffers[source].writable)) {
       diagnostic = "vulkan launch: invalid buffer view";
       return nullptr;
+    }
+    if (roles[binding] == kBindingRoleWrite) {
+      std::uint32_t aliased_write = state.argument_count;
+      for (std::uint32_t prev = 0U; prev < binding; ++prev) {
+        if (roles[prev] == kBindingRoleWrite &&
+            buffers[sources[prev]].bytes == buffers[source].bytes &&
+            buffers[sources[prev]].size_bytes >= bytes && state.device_buffers[prev] != 0U) {
+          aliased_write = prev;
+          break;
+        }
+      }
+      if (aliased_write < state.argument_count) {
+        frame->skip_writeback[binding] = 1U;
+        pack_buffer_arg(frame->packed_args.data() + binding * kPackedArgRecordSize,
+                        MF_BACKEND_ARG_BUFFER_ACCESS_WO, state.device_buffers[aliased_write]);
+        continue;
+      }
     }
     if (state.device_buffers[binding] == 0U || state.buffer_capacities[binding] < bytes) {
       if (state.device_buffers[binding] != 0U) {

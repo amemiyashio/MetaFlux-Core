@@ -1325,6 +1325,27 @@ bool valid_general_structured_lowering() {
       Parameter{.kind = ParameterKind::BufferU32}, Parameter{.kind = ParameterKind::ScalarU32},
       Parameter{.kind = ParameterKind::ScalarU32}, Parameter{.kind = ParameterKind::ScalarU32},
       Parameter{.kind = ParameterKind::ScalarU32}};
+  std::vector<Parameter> bwd_elem_params = {
+      Parameter{.kind = ParameterKind::BufferU32}, Parameter{.kind = ParameterKind::BufferU32},
+      Parameter{.kind = ParameterKind::BufferU32}, Parameter{.kind = ParameterKind::BufferU32},
+      Parameter{.kind = ParameterKind::ScalarU32}, Parameter{.kind = ParameterKind::ScalarU32},
+      Parameter{.kind = ParameterKind::ScalarU32}};
+  std::vector<Parameter> softmax_bwd_params = {
+      Parameter{.kind = ParameterKind::BufferU32}, Parameter{.kind = ParameterKind::BufferU32},
+      Parameter{.kind = ParameterKind::BufferU32}, Parameter{.kind = ParameterKind::ScalarU32},
+      Parameter{.kind = ParameterKind::ScalarU32}, Parameter{.kind = ParameterKind::ScalarU32}};
+  std::vector<Parameter> nll_loss_params = {
+      Parameter{.kind = ParameterKind::BufferU32}, Parameter{.kind = ParameterKind::BufferU32},
+      Parameter{.kind = ParameterKind::BufferU32}, Parameter{.kind = ParameterKind::BufferU32},
+      Parameter{.kind = ParameterKind::BufferU32}, Parameter{.kind = ParameterKind::ScalarU32},
+      Parameter{.kind = ParameterKind::ScalarU32}, Parameter{.kind = ParameterKind::ScalarU32},
+      Parameter{.kind = ParameterKind::ScalarU32}};
+  std::vector<Parameter> norm_bwd_params = {
+      Parameter{.kind = ParameterKind::BufferU32}, Parameter{.kind = ParameterKind::BufferU32},
+      Parameter{.kind = ParameterKind::BufferU32}, Parameter{.kind = ParameterKind::BufferU32},
+      Parameter{.kind = ParameterKind::BufferU32}, Parameter{.kind = ParameterKind::ScalarU32},
+      Parameter{.kind = ParameterKind::ScalarU32}, Parameter{.kind = ParameterKind::ScalarF32},
+      Parameter{.kind = ParameterKind::ScalarU32}, Parameter{.kind = ParameterKind::ScalarU32}};
   return validate_one(make_stub("metaflux_general_gemm_f32", gemm_params)) &&
          validate_one(make_stub("metaflux_general_gemm_bias_f32", gemm_bias_params)) &&
          validate_one(make_stub("metaflux_general_gemm_f16", gemm_params)) &&
@@ -1359,7 +1380,12 @@ bool valid_general_structured_lowering() {
          validate_one(make_stub("metaflux_general_argmax_f16", argmax_params)) &&
          validate_one(make_stub("metaflux_general_argmax_bf16", argmax_params)) &&
          validate_one(make_stub("metaflux_general_cat2_u32", cat2_params)) &&
-         validate_one(make_stub("metaflux_general_cat2_u16", cat2_params));
+         validate_one(make_stub("metaflux_general_cat2_u16", cat2_params)) &&
+         validate_one(make_stub("metaflux_general_bwd_elem_f32", bwd_elem_params)) &&
+         validate_one(make_stub("metaflux_general_softmax_bwd_f32", softmax_bwd_params)) &&
+         validate_one(make_stub("metaflux_general_nll_loss_f32", nll_loss_params)) &&
+         validate_one(make_stub("metaflux_general_norm_bwd_f32", norm_bwd_params)) &&
+         validate_one(make_stub("metaflux_general_embedding_bwd_f32", cat2_params));
 }
 
 int main() {
