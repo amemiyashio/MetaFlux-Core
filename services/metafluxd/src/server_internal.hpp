@@ -604,13 +604,13 @@ struct PrefetchSlot final {
   L2SlabPool::Entry entry;
 };
 
-// Safe 2-4 slot background sequential-access async NVMe lookahead prefetcher.
+// Safe 2-6 slot background lookahead async NVMe prefetcher.
 // Thread-safety invariant: worker_ NEVER touches Session::objects_, runtime_session_,
 // L2SlabPool, DeviceBuffer::reset(), or AnonymousHostSlab::reset(), and drops mu_
 // BEFORE calling NvmeTierSupervisor::get_tensor().
 class NvmePrefetcher final {
 public:
-  static constexpr std::size_t kMaxSlots = 4U;
+  static constexpr std::size_t kMaxSlots = 6U;
   static constexpr std::size_t kWorkerCount = 3U;
 
   NvmePrefetcher() = default;
@@ -710,8 +710,8 @@ struct CompletedSpill final {
 // BEFORE calling NvmeTierSupervisor::put_tensor(); zero lock nesting with NvmePrefetcher::mu_.
 class NvmeSpiller final {
 public:
-  static constexpr std::size_t kMaxSlots = 6U;
-  static constexpr std::size_t kWorkerCount = 2U;
+  static constexpr std::size_t kMaxSlots = 8U;
+  static constexpr std::size_t kWorkerCount = 3U;
 
   NvmeSpiller() = default;
   ~NvmeSpiller() { shutdown(); }
@@ -784,6 +784,128 @@ private:
   bool stop_ = false;
   std::array<SpillSlot, kMaxSlots> slots_{};
   std::array<std::thread, kWorkerCount> workers_{};
+};
+
+struct LaunchGroupKey final {
+  std::uint32_t prev_anchor = 0U;
+  std::uint32_t cur_anchor = 0U;
+  std::uint32_t group_sig = 0U;
+
+  [[nodiscard]] bool operator==(const LaunchGroupKey&) const noexcept = default;
+};
+
+// Compact 2nd-order context-tagged launch-group Markov predictor (with 1st-order fallback)
+// mapping (prev_anchor, cur_anchor, group_sig) -> up to 6 target object IDs.
+class LaunchGroupMarkov final {
+public:
+  static constexpr std::size_t kMaxTargets = 6U;
+  static constexpr std::size_t kCapacity = 512U;
+  static constexpr std::size_t kWays = 4U;
+  static constexpr std::size_t kSets = kCapacity / kWays;
+
+  struct Entry final {
+    LaunchGroupKey key{};
+    std::uint32_t next_group_sig = 0U;
+    std::array<std::uint64_t, kMaxTargets> targets{};
+    std::uint32_t lru_tick = 0U;
+    std::uint8_t target_count = 0U;
+    bool valid = false;
+  };
+
+  [[nodiscard]] static constexpr std::uint32_t encode_anchor(std::uint64_t object_id) noexcept {
+    if (object_id == 0U) {
+      return 0U;
+    }
+    const std::uint32_t lo = static_cast<std::uint32_t>(object_id);
+    const std::uint32_t hi = static_cast<std::uint32_t>(object_id >> 32U);
+    const std::uint32_t mixed = lo ^ (hi * UINT32_C(0x9E3779B1));
+    return mixed != 0U ? mixed : 1U;
+  }
+
+  void record(const LaunchGroupKey& key, std::span<const std::uint64_t> targets,
+              std::uint32_t next_group_sig) noexcept {
+    if (key.cur_anchor == 0U || targets.empty()) {
+      return;
+    }
+    const std::size_t base = set_index(key) * kWays;
+    const std::uint32_t tick = ++clock_;
+    std::size_t victim = base;
+    bool found_empty = false;
+    std::uint32_t oldest = std::numeric_limits<std::uint32_t>::max();
+    for (std::size_t w = 0U; w < kWays; ++w) {
+      Entry& e = entries_[base + w];
+      if (e.valid && e.key == key) {
+        victim = base + w;
+        break;
+      }
+      if (!e.valid) {
+        if (!found_empty) {
+          found_empty = true;
+          victim = base + w;
+        }
+      } else if (!found_empty && e.lru_tick < oldest) {
+        oldest = e.lru_tick;
+        victim = base + w;
+      }
+    }
+    Entry& dst = entries_[victim];
+    dst.key = key;
+    dst.next_group_sig = next_group_sig;
+    const std::size_t count = std::min<std::size_t>(targets.size(), kMaxTargets);
+    for (std::size_t i = 0U; i < count; ++i) {
+      dst.targets[i] = targets[i];
+    }
+    for (std::size_t i = count; i < kMaxTargets; ++i) {
+      dst.targets[i] = 0U;
+    }
+    dst.target_count = static_cast<std::uint8_t>(count);
+    dst.lru_tick = tick;
+    dst.valid = true;
+  }
+
+  [[nodiscard]] const Entry* lookup(std::uint32_t prev_anchor, std::uint32_t cur_anchor,
+                                    std::uint32_t group_sig) noexcept {
+    if (cur_anchor == 0U) {
+      return nullptr;
+    }
+    if (prev_anchor != 0U) {
+      if (Entry* hit = find_exact(LaunchGroupKey{prev_anchor, cur_anchor, group_sig});
+          hit != nullptr) {
+        hit->lru_tick = ++clock_;
+        return hit;
+      }
+    }
+    if (Entry* hit = find_exact(LaunchGroupKey{0U, cur_anchor, group_sig}); hit != nullptr) {
+      hit->lru_tick = ++clock_;
+      return hit;
+    }
+    return nullptr;
+  }
+
+private:
+  [[nodiscard]] static std::size_t set_index(const LaunchGroupKey& key) noexcept {
+    std::uint64_t h = static_cast<std::uint64_t>(key.prev_anchor) * UINT64_C(0x9E3779B97F4A7C15);
+    h ^= static_cast<std::uint64_t>(key.cur_anchor) * UINT64_C(0xBF58476D1CE4E5B9);
+    h ^= static_cast<std::uint64_t>(key.group_sig) * UINT64_C(0x94D049BB133111EB);
+    h ^= h >> 30U;
+    h *= UINT64_C(0xBF58476D1CE4E5B9);
+    h ^= h >> 27U;
+    return static_cast<std::size_t>(h & (kSets - 1U));
+  }
+
+  [[nodiscard]] Entry* find_exact(const LaunchGroupKey& key) noexcept {
+    const std::size_t base = set_index(key) * kWays;
+    for (std::size_t w = 0U; w < kWays; ++w) {
+      Entry& e = entries_[base + w];
+      if (e.valid && e.key == key) {
+        return &e;
+      }
+    }
+    return nullptr;
+  }
+
+  std::array<Entry, kCapacity> entries_{};
+  std::uint32_t clock_ = 0U;
 };
 
 struct Object final {
@@ -982,7 +1104,7 @@ private:
   [[nodiscard]] mf_shared_status_v1 pump_cdev_once() noexcept;
 #endif
   static constexpr std::size_t kMaxInFlightGpuLaunches = 16U;
-  static constexpr std::uint32_t kL2FlushBatchLimit = 8U;
+  static constexpr std::uint32_t kL2FlushBatchLimit = 4U;
   struct PendingGpuLaunch final {
     mf_ring_descriptor_v1 completion{};
     std::uint64_t async_ticket = 0U;
@@ -1021,6 +1143,7 @@ private:
     std::uint64_t lru = 0U;
     std::uint64_t head_obj_id = 0U;
     std::uint64_t prev_obj_id = 0U;
+    std::uint8_t arg_slot = 0U;
     bool for_write = false;
     bool hint_only = false;
     bool valid = false;
@@ -1033,6 +1156,22 @@ private:
     bool allow_markov = true;
     bool valid = false;
   };
+  struct PrefetchCandidate final {
+    std::uint64_t id = 0U;
+    std::uint32_t generation = 0U;
+    std::uint64_t logical_bytes = 0U;
+  };
+  struct PendingPostLaunchPrefetch final {
+    std::array<std::uint64_t, LaunchGroupMarkov::kMaxTargets> cur_targets{};
+    std::size_t cur_target_count = 0U;
+    std::uint32_t prev_anchor = 0U;
+    std::uint32_t cur_anchor = 0U;
+    std::uint32_t group_sig = 0U;
+    std::vector<DeferredPrefetch> deferred_refs;
+    bool valid = false;
+  };
+  static constexpr std::size_t kKeepIdsCapacity =
+      NvmePrefetcher::kMaxSlots + kStrideStreamCount + LaunchGroupMarkov::kMaxTargets;
 
   void unpin_launch_objects(const std::vector<std::uint64_t>& ids) noexcept;
   [[nodiscard]] mf_shared_status_v1 retire_completed_gpu_launches(bool wait_all) noexcept;
@@ -1044,13 +1183,26 @@ private:
                                       L2SlabPool::Entry& out) noexcept;
   void recycle_l2_entry(L2SlabPool::Entry&& entry) noexcept;
   void update_l3_stride_detector(Object& cur_obj, std::uint32_t cur_slot_idx, bool for_write,
+                                 std::uint8_t arg_slot, bool multi_tensor_launch,
                                  std::int64_t& out_stride, std::uint32_t& out_streak) noexcept;
   void reap_failed_prefetches() noexcept;
   [[nodiscard]] bool try_claim_prefetch(std::uint64_t object_id, std::uint32_t generation,
                                         L2SlabPool::Entry& out) noexcept;
+  void collect_ref_prefetch_candidates(
+      std::uint32_t cur_slot_idx, std::uint64_t current_object_id, std::int64_t active_stride,
+      std::uint32_t active_streak, bool allow_markov, std::size_t max_slots,
+      std::size_t active_stream_count, std::span<const std::uint64_t> exclude_ids,
+      std::array<PrefetchCandidate, NvmePrefetcher::kMaxSlots>& candidates,
+      std::size_t& cand_count, std::array<std::uint64_t, kKeepIdsCapacity>& keep_ids,
+      std::size_t& keep_count) noexcept;
+  void enqueue_prefetch_candidates(
+      std::span<const PrefetchCandidate> candidates, std::span<const std::uint64_t> keep_span,
+      std::span<const std::uint64_t> exclude_ids, std::size_t active_stream_count,
+      std::size_t max_slots, std::size_t min_keep_in_flight) noexcept;
   void maybe_schedule_prefetch(std::uint32_t cur_slot_idx, std::uint64_t current_object_id,
                                std::int64_t active_stride, std::uint32_t active_streak,
                                bool allow_markov = true) noexcept;
+  void run_post_launch_prefetch(bool just_launched_async) noexcept;
   void record_first_spill_markov(Object& victim) noexcept;
   void invalidate_object_prefetch(std::uint64_t object_id, std::uint32_t generation) noexcept;
   void cancel_and_reclaim_all_prefetches() noexcept;
@@ -1065,7 +1217,8 @@ private:
   void track_l2_exit(Object* obj) noexcept;
   [[nodiscard]] mf_shared_status_v1 ensure_object_resident(
       Object& object, bool for_write, bool discard_contents = false,
-      DeferredPrefetch* out_deferred_prefetch = nullptr) noexcept;
+      DeferredPrefetch* out_deferred_prefetch = nullptr, std::uint8_t arg_slot = 0U,
+      bool multi_tensor_launch = false) noexcept;
   void erase_object_nvme(Object& object) noexcept;
   void account_tier_release(const Object& object) noexcept;
 
@@ -1157,7 +1310,7 @@ private:
   std::deque<PendingGpuLaunch> in_flight_launches_;
   bool gpu_batch_dirty_ = false;
   bool pending_l2_flush_ = false;
-  std::uint64_t unflushed_l2_sig_ = 0U;
+  std::uint64_t unflushed_l2_pinned_bytes_ = 0U;
   std::uint32_t unflushed_l2_launches_ = 0U;
   bool daemon_async_launch_ = true;
   NvmeTierSupervisor* nvme_supervisor_ = nullptr;
@@ -1171,12 +1324,18 @@ private:
   std::uint64_t last_l1_promotion_clock_ = 0U;
   std::uint64_t last_nvme_obj_id_ = 0U;
   std::uint64_t last_first_spill_obj_id_ = 0U;
+  std::uint32_t consecutive_cold_tier_allocs_ = 0U;
+  std::uint32_t prev_launch_anchor_id_ = 0U;
+  std::uint32_t last_launch_anchor_id_ = 0U;
+  std::uint32_t last_launch_group_sig_ = 0U;
   std::atomic<std::uint64_t> last_l3_read_ns_{0U};
   TierStats tier_stats_{};
   std::size_t nvme_prefetch_slots_ = 0U;
   bool nvme_async_spill_enabled_ = false;
   std::array<StrideStream, kStrideStreamCount> stride_streams_{};
   std::uint64_t stride_clock_ = 0U;
+  LaunchGroupMarkov launch_group_markov_{};
+  PendingPostLaunchPrefetch pending_post_launch_prefetch_{};
   // Declared AFTER runtime_session_ and BEFORE nvme_prefetcher_ / nvme_spiller_ so reverse
   // destruction order stops/joins workers, drops detached buffers, clears pooled slabs, and
   // only then destroys runtime_session_.

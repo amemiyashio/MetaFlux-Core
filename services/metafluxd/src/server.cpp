@@ -38,11 +38,17 @@ Session::Session(UniqueFd peer, ucred credentials, std::shared_ptr<CpuExecutionE
         UINT64_C(512) * UINT64_C(1024) * UINT64_C(1024));
     l2_slab_pool_.configure(pool_cap);
     l2_resident_objects_.reserve(64U);
+    pending_post_launch_prefetch_.deferred_refs.reserve(8U);
+    constexpr std::uint64_t kSmallL2ThresholdBytes =
+        UINT64_C(64) * UINT64_C(1024) * UINT64_C(1024);
     constexpr std::uint64_t kPrefetchSlotUnitBytes =
         UINT64_C(32) * UINT64_C(1024) * UINT64_C(1024);
-    nvme_prefetch_slots_ = std::clamp<std::size_t>(
-        static_cast<std::size_t>(nvme_policy_.l2_budget_bytes / kPrefetchSlotUnitBytes),
-        2U, NvmePrefetcher::kMaxSlots);
+    nvme_prefetch_slots_ =
+        (nvme_policy_.l2_budget_bytes <= kSmallL2ThresholdBytes)
+            ? std::size_t{2U}
+            : std::clamp<std::size_t>(
+                  static_cast<std::size_t>(nvme_policy_.l2_budget_bytes / kPrefetchSlotUnitBytes),
+                  2U, NvmePrefetcher::kMaxSlots);
     if (const char* pf = std::getenv("METAFLUX_NVME_PREFETCH_SLOTS");
         pf != nullptr && pf[0] >= '0' && pf[0] <= '9') {
       char* end = nullptr;
@@ -66,6 +72,13 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
                                             std::vector<std::uint64_t>& out_pinned_ids) {
   out_async_ticket = 0U;
   out_pinned_ids.clear();
+  consecutive_cold_tier_allocs_ = 0U;
+  pending_post_launch_prefetch_.valid = false;
+  pending_post_launch_prefetch_.cur_target_count = 0U;
+  pending_post_launch_prefetch_.prev_anchor = 0U;
+  pending_post_launch_prefetch_.cur_anchor = 0U;
+  pending_post_launch_prefetch_.group_sig = 0U;
+  pending_post_launch_prefetch_.deferred_refs.clear();
   Object* module = nullptr;
   Object* argument_block = nullptr;
   if (resolve(command.target_id, command.arguments[0], ObjectKind::kModule, module) !=
@@ -102,21 +115,16 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
   } pin_guard{this, &out_pinned_ids, true};
 
   bool uses_l2_tier = false;
-  std::uint64_t launch_l2_sig = 0U;
-  bool did_l3_load = false;
+  std::uint64_t launch_l2_pinned_bytes = 0U;
+  std::uint32_t launch_group_write_mask = 0U;
   if (nvme_tier_enabled_) {
-    constexpr auto splitmix64 = [](std::uint64_t x) noexcept -> std::uint64_t {
-      x += UINT64_C(0x9E3779B97F4A7C15);
-      x = (x ^ (x >> 30U)) * UINT64_C(0xBF58476D1CE4E5B9);
-      x = (x ^ (x >> 27U)) * UINT64_C(0x94D049BB133111EB);
-      return x ^ (x >> 31U);
-    };
     struct UniqueBufRef final {
       Object* object = nullptr;
       bool writable = false;
       bool readable = false;
       bool discard_ok = false;
       bool resolved = false;
+      std::uint8_t arg_slot = 0U;
       DeferredPrefetch deferred_prefetch{};
     };
     std::vector<UniqueBufRef> unique_refs;
@@ -155,19 +163,41 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
         }
       }
       if (!merged) {
-        unique_refs.push_back(UniqueBufRef{memory, writable, readable, discard_ok, false, {}});
+        const auto slot_tag =
+            static_cast<std::uint8_t>(std::min<std::size_t>(unique_refs.size(), 255U));
+        unique_refs.push_back(
+            UniqueBufRef{memory, writable, readable, discard_ok, false, slot_tag, {}});
       }
     }
-    const std::uint64_t l3_loads_before = tier_stats_.l3_loads;
+    std::size_t tiered_non_discard_count = 0U;
+    for (const auto& ref : unique_refs) {
+      if (!ref.discard_ok && ref.object->memory_tier != MemoryTier::kNone &&
+          ref.object->logical_byte_size >= nvme_policy_.min_tier_bytes) {
+        ++tiered_non_discard_count;
+        const bool l2_or_l3_candidate =
+            (ref.object->memory_tier != MemoryTier::kL1Gpu) || ref.object->nvme_spilled;
+        if (l2_or_l3_candidate &&
+            pending_post_launch_prefetch_.cur_target_count < LaunchGroupMarkov::kMaxTargets) {
+          if (ref.writable) {
+            launch_group_write_mask |=
+                (UINT32_C(1) << pending_post_launch_prefetch_.cur_target_count);
+          }
+          pending_post_launch_prefetch_.cur_targets[pending_post_launch_prefetch_.cur_target_count++] =
+              ref.object->id;
+        }
+      }
+    }
+    const bool multi_tensor_launch = (tiered_non_discard_count > 1U);
     auto resolve_ref_phase1 = [&](UniqueBufRef& ref) -> mf_shared_status_v1 {
       const mf_shared_status_v1 res = ensure_object_resident(
-          *ref.object, ref.writable, ref.discard_ok, &ref.deferred_prefetch);
+          *ref.object, ref.writable, ref.discard_ok, &ref.deferred_prefetch, ref.arg_slot,
+          multi_tensor_launch);
       if (res != MF_SHARED_SUCCESS) {
         return res;
       }
       if (ref.object->memory_tier == MemoryTier::kL2ZeroCopy) {
         uses_l2_tier = true;
-        launch_l2_sig ^= splitmix64(ref.object->id);
+        launch_l2_pinned_bytes += ref.object->logical_byte_size;
       }
       ++ref.object->tier_pin_count;
       out_pinned_ids.push_back(ref.object->id);
@@ -207,19 +237,11 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
         }
       }
     }
-    if (uses_l2_tier && launch_l2_sig == 0U) {
-      launch_l2_sig = 1U;
-    }
-    did_l3_load = (tier_stats_.l3_loads != l3_loads_before);
-    if (uses_l2_tier && unflushed_l2_launches_ > 0U && launch_l2_sig != unflushed_l2_sig_) {
-      flush_gpu_batch_if_dirty();
-    }
-    // Phase 2: Schedule lookahead prefetches AFTER all current launch refs are resident & pinned.
+    // Stash deferred prefetch refs; Phase 2 executes AFTER launch_async pushes
+    // PendingGpuLaunch and flushes so GPU Launch i overlaps CPU retirement + prefetch i+1.
     for (const auto& ref : unique_refs) {
       if (ref.deferred_prefetch.valid) {
-        maybe_schedule_prefetch(ref.deferred_prefetch.slot_idx, ref.deferred_prefetch.object_id,
-                                ref.deferred_prefetch.stride, ref.deferred_prefetch.streak,
-                                ref.deferred_prefetch.allow_markov);
+        pending_post_launch_prefetch_.deferred_refs.push_back(ref.deferred_prefetch);
       }
     }
   }
@@ -329,15 +351,52 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
                 : runtime_session_.launch(*module->runtime_kernel, arguments, dimensions,
                                           process_stop_token());
   memory_active = result.memory_active;
+  if (result.ok() && nvme_tier_enabled_) {
+    if (pending_post_launch_prefetch_.cur_target_count > 0U) {
+      const std::uint32_t cur_anchor =
+          LaunchGroupMarkov::encode_anchor(pending_post_launch_prefetch_.cur_targets[0]);
+      const std::uint32_t group_sig =
+          static_cast<std::uint32_t>(pending_post_launch_prefetch_.cur_target_count) |
+          (launch_group_write_mask << 8U);
+      if (last_launch_anchor_id_ != 0U &&
+          (cur_anchor != last_launch_anchor_id_ || group_sig != last_launch_group_sig_)) {
+        const std::span<const std::uint64_t> cur_span(
+            pending_post_launch_prefetch_.cur_targets.data(),
+            pending_post_launch_prefetch_.cur_target_count);
+        launch_group_markov_.record(
+            LaunchGroupKey{0U, last_launch_anchor_id_, last_launch_group_sig_}, cur_span,
+            group_sig);
+        if (prev_launch_anchor_id_ != 0U) {
+          launch_group_markov_.record(
+              LaunchGroupKey{prev_launch_anchor_id_, last_launch_anchor_id_,
+                             last_launch_group_sig_},
+              cur_span, group_sig);
+        }
+        prev_launch_anchor_id_ = last_launch_anchor_id_;
+        last_launch_anchor_id_ = cur_anchor;
+        last_launch_group_sig_ = group_sig;
+      } else if (last_launch_anchor_id_ == 0U) {
+        last_launch_anchor_id_ = cur_anchor;
+        last_launch_group_sig_ = group_sig;
+      }
+      pending_post_launch_prefetch_.prev_anchor = prev_launch_anchor_id_;
+      pending_post_launch_prefetch_.cur_anchor = cur_anchor;
+      pending_post_launch_prefetch_.group_sig = group_sig;
+    }
+    pending_post_launch_prefetch_.valid =
+        (pending_post_launch_prefetch_.cur_target_count > 0U ||
+         !pending_post_launch_prefetch_.deferred_refs.empty());
+  }
   if (result.ok() && result.async_ticket != 0U) {
     out_async_ticket = result.async_ticket;
     gpu_batch_dirty_ = true;
     ++tier_stats_.async_launches;
     pin_guard.active = false;
     if (uses_l2_tier) {
-      unflushed_l2_sig_ = launch_l2_sig;
       ++unflushed_l2_launches_;
-      if (did_l3_load || unflushed_l2_launches_ >= kL2FlushBatchLimit) {
+      unflushed_l2_pinned_bytes_ += launch_l2_pinned_bytes;
+      if (unflushed_l2_launches_ >= kL2FlushBatchLimit ||
+          unflushed_l2_pinned_bytes_ >= nvme_policy_.l2_budget_bytes / UINT64_C(2)) {
         pending_l2_flush_ = true;
       }
     }
