@@ -4908,7 +4908,8 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
       block_x = UINT32_C(128);
       block_y = UINT32_C(1);
       block_z = UINT32_C(1);
-      grid_x = (total_rows + UINT32_C(127)) / UINT32_C(128);
+      /* 1 Wave32 (32 lanes) per query row => 4 query rows per 128-thread workgroup. */
+      grid_x = (total_rows + UINT32_C(3)) / UINT32_C(4);
       grid_y = UINT32_C(1);
       grid_z = UINT32_C(1);
       shared_memory_bytes = UINT32_C(0);
