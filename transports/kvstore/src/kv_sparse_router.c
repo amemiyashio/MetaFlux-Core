@@ -2197,3 +2197,69 @@ int mf_kv_sparse_pipeline_release(mf_kv_sparse_pipeline_t* pipe,
   return mf_kv_pager_unpin_batch(pipe->pager, finished_sel->pages,
                                  finished_sel->count);
 }
+
+void mf_kv_sparse_pipeline_deep_init(mf_kv_sparse_pipeline_deep_t* pipe,
+                                     mf_kv_pager_t* pager,
+                                     mf_kv_sparse_router_t* router,
+                                     uint32_t depth) {
+  if (pipe == NULL) return;
+  memset(pipe, 0, sizeof(*pipe));
+  pipe->pager = pager;
+  pipe->router = router;
+  if (depth < 1U) depth = 1U;
+  if (depth > MF_SPARSE_PIPELINE_MAX_DEPTH) depth = MF_SPARSE_PIPELINE_MAX_DEPTH;
+  pipe->depth = depth;
+}
+
+int mf_kv_sparse_pipeline_deep_push(mf_kv_sparse_pipeline_deep_t* pipe,
+                                    uint64_t seq_id, uint32_t layer_id,
+                                    const float* query_vec, uint32_t top_k_cold,
+                                    uint64_t deadline_ns) {
+  if (pipe == NULL || pipe->pager == NULL || pipe->router == NULL ||
+      pipe->depth == 0U || pipe->in_flight >= pipe->depth) {
+    return MF_KV_ERR_INVALID_ARG;
+  }
+  const uint32_t slot = pipe->tail;
+  int src = mf_kv_sparse_router_select(pipe->router, seq_id, layer_id, query_vec,
+                                       top_k_cold, &pipe->selections[slot]);
+  if (src != MF_KV_OK) return src;
+  int prc = mf_kv_pager_begin_prefetch(pipe->pager, pipe->selections[slot].pages,
+                                       pipe->selections[slot].count, deadline_ns,
+                                       &pipe->handles[slot]);
+  if (prc != MF_KV_OK) return prc;
+  pipe->slot_active[slot] = 1U;
+  pipe->tail = (slot + 1U) % pipe->depth;
+  pipe->in_flight++;
+  if (pipe->in_flight > 1U) {
+    pipe->overlap_launches++;
+  }
+  return MF_KV_OK;
+}
+
+int mf_kv_sparse_pipeline_deep_pop(mf_kv_sparse_pipeline_deep_t* pipe,
+                                   mf_vkv_slot_view_t* out_cur_slots,
+                                   uint32_t* out_cur_count,
+                                   mf_kv_sparse_selection_t* out_cur_sel) {
+  if (pipe == NULL || pipe->in_flight == 0U || !pipe->slot_active[pipe->head]) {
+    return MF_KV_ERR_INVALID_ARG;
+  }
+  const uint32_t slot = pipe->head;
+  int frc = mf_kv_pager_finish_prefetch(pipe->pager, &pipe->handles[slot],
+                                        out_cur_slots);
+  pipe->slot_active[slot] = 0U;
+  pipe->head = (slot + 1U) % pipe->depth;
+  pipe->in_flight--;
+  if (frc != MF_KV_OK) return frc;
+  if (out_cur_count != NULL) *out_cur_count = pipe->selections[slot].count;
+  if (out_cur_sel != NULL) *out_cur_sel = pipe->selections[slot];
+  return MF_KV_OK;
+}
+
+int mf_kv_sparse_pipeline_deep_release(mf_kv_sparse_pipeline_deep_t* pipe,
+                                       const mf_kv_sparse_selection_t* finished_sel) {
+  if (pipe == NULL || pipe->pager == NULL || finished_sel == NULL) {
+    return MF_KV_ERR_INVALID_ARG;
+  }
+  return mf_kv_pager_unpin_batch(pipe->pager, finished_sel->pages,
+                                 finished_sel->count);
+}

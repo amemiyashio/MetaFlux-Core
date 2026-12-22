@@ -80,7 +80,9 @@ struct mf_moe_tier {
   uint64_t l2_gpu_va;
   uint64_t l2_hits;
   uint64_t l2_zero_copy_hits;
+  size_t l2_fixed_reg_bytes;
   uint8_t l2_gpu_va_registered;
+  uint8_t l2_fixed_buffers_registered;
   mf_kv_gpu_unregister_fn gpu_unregister;
   void* gpu_register_ctx;
 
@@ -448,7 +450,7 @@ int mf_moe_tier_open(const mf_moe_tier_opts_t* opts, mf_moe_tier_t** out_tier) {
   /* Ensure Top-K expert waves submit in a single io_uring wave and avoid
    * spinning SQPOLL kthread CPU contention unless explicitly opted in. */
   mf_nvme_optimal_config_v1 io_cfg = t->config;
-  if (io_cfg.read_qd < 32U) io_cfg.read_qd = 32U;
+  if (io_cfg.read_qd < 64U) io_cfg.read_qd = 64U;
   if (io_cfg.write_qd < 32U) io_cfg.write_qd = 32U;
   const char* sqp_env = getenv("METAFLUX_NVME_SQPOLL");
   if (sqp_env == NULL || strcmp(sqp_env, "1") != 0) {
@@ -463,29 +465,6 @@ int mf_moe_tier_open(const mf_moe_tier_opts_t* opts, mf_moe_tier_t** out_tier) {
     pthread_mutex_destroy(&t->mu);
     free(t);
     return MF_KV_ERR_IO;
-  }
-
-  /* Optionally register a single contiguous hot-slab prefix as an io_uring fixed
-   * buffer within fixed_buffer_budget_bytes (O(1) range check -> IORING_OP_READ_FIXED),
-   * halving cleanly on RLIMIT_MEMLOCK pressure when multiple tiers coexist. */
-  if (t->config.use_fixed_buffers &&
-      t->config.fixed_buffer_budget_bytes >= t->expert_bytes_aligned) {
-    size_t reg_len =
-        (size_t)(t->config.fixed_buffer_budget_bytes / t->expert_bytes_aligned) *
-        (size_t)t->expert_bytes_aligned;
-    if (reg_len > t->slab_bytes) reg_len = t->slab_bytes;
-    void* base = (void*)t->slab_base;
-    while (reg_len >= t->expert_bytes_aligned) {
-      int rrc = mf_blockio_register_buffers(t->cold_io, &base, &reg_len, 1U);
-      if (rrc == 0) {
-        t->fixed_reg_bytes = reg_len;
-        t->fixed_buffers_registered = 1U;
-        break;
-      }
-      if (rrc != -ENOMEM) break;
-      reg_len = (size_t)((reg_len / 2U) / t->expert_bytes_aligned) *
-                (size_t)t->expert_bytes_aligned;
-    }
   }
 
   /* Optional Tier-2 Host-DRAM L2 Expert Cache (lazily demand-paged 2 MiB THP,
@@ -534,6 +513,36 @@ int mf_moe_tier_open(const mf_moe_tier_opts_t* opts, mf_moe_tier_t** out_tier) {
           t->l2_pin = NULL;
         }
       }
+    }
+  }
+
+  /* Register io_uring fixed-buffer budget on the ACTIVE cold-read DMA target
+   * (l2_base when Zero-Copy GPU-Direct L2 is armed, otherwise slab_base). */
+  if (t->config.use_fixed_buffers &&
+      t->config.fixed_buffer_budget_bytes >= t->expert_bytes_aligned) {
+    const int reg_on_l2 =
+        (t->l2_gpu_va_registered && t->l2_base != NULL && t->l2_bytes >= t->expert_bytes_aligned);
+    const size_t target_bytes = reg_on_l2 ? t->l2_bytes : t->slab_bytes;
+    void* base = reg_on_l2 ? (void*)t->l2_base : (void*)t->slab_base;
+    size_t reg_len =
+        (size_t)(t->config.fixed_buffer_budget_bytes / t->expert_bytes_aligned) *
+        (size_t)t->expert_bytes_aligned;
+    if (reg_len > target_bytes) reg_len = target_bytes;
+    while (reg_len >= t->expert_bytes_aligned) {
+      int rrc = mf_blockio_register_buffers(t->cold_io, &base, &reg_len, 1U);
+      if (rrc == 0) {
+        if (reg_on_l2) {
+          t->l2_fixed_reg_bytes = reg_len;
+          t->l2_fixed_buffers_registered = 1U;
+        } else {
+          t->fixed_reg_bytes = reg_len;
+          t->fixed_buffers_registered = 1U;
+        }
+        break;
+      }
+      if (rrc != -ENOMEM) break;
+      reg_len = (size_t)((reg_len / 2U) / t->expert_bytes_aligned) *
+                (size_t)t->expert_bytes_aligned;
     }
   }
 
@@ -1073,9 +1082,18 @@ int mf_moe_tier_begin_prefetch(mf_moe_tier_t* tier, uint32_t layer_id,
           if (prev->file_offset + (uint64_t)prev->byte_len == m->nvme_offset &&
               (const uint8_t*)prev->buffer + prev->byte_len == (const uint8_t*)buf &&
               prev->byte_len + tier->expert_bytes_aligned <= max_coalesce) {
-            prev->byte_len += tier->expert_bytes_aligned;
-            prev->user_tag += 1ULL;
-            coalesced = 1;
+            const size_t prev_off = (size_t)((const uint8_t*)prev->buffer - tier->l2_base);
+            const int prev_fixed =
+                tier->l2_fixed_buffers_registered &&
+                (prev_off + prev->byte_len <= tier->l2_fixed_reg_bytes);
+            const int cur_fixed =
+                tier->l2_fixed_buffers_registered &&
+                (prev_off + prev->byte_len + tier->expert_bytes_aligned <= tier->l2_fixed_reg_bytes);
+            if (prev_fixed == cur_fixed) {
+              prev->byte_len += tier->expert_bytes_aligned;
+              prev->user_tag += 1ULL;
+              coalesced = 1;
+            }
           }
         }
         if (!coalesced) {

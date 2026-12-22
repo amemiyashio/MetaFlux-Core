@@ -196,7 +196,9 @@ struct mf_kv_pager {
   uint64_t l2_hits;
   uint64_t l2_gpu_va;
   uint64_t l2_zero_copy_hits;
+  size_t l2_fixed_reg_bytes;
   uint8_t l2_gpu_va_registered;
+  uint8_t l2_fixed_buffers_registered;
   mf_kv_gpu_unregister_fn gpu_unregister;
   void* gpu_register_ctx;
 };
@@ -730,11 +732,10 @@ int mf_kv_pager_open(const mf_kv_pager_opts_t* opts,
     hot_slot_clear_locked(p, s);
   }
 
-  /* Ensure sparse Top-K + runner-up speculative waves (up to 64 pages/layer) submit
-   * in one single io_uring read wave, bulk cold packing submits at wQD>=32, and
-   * avoid spinning SQPOLL kthread CPU contention unless explicitly opted in. */
+  /* Ensure multi-depth concurrent lookahead waves (up to 4 x 32 pages = 128 SQEs)
+   * stay in flight simultaneously without draining NVMe QD to 0 between layers. */
   mf_nvme_optimal_config_v1 io_cfg = p->config;
-  if (io_cfg.read_qd < 64U) io_cfg.read_qd = 64U;
+  if (io_cfg.read_qd < 128U) io_cfg.read_qd = 128U;
   if (io_cfg.write_qd < 64U) io_cfg.write_qd = 64U;
   const char* sqp_env = getenv("METAFLUX_NVME_SQPOLL");
   if (sqp_env == NULL || strcmp(sqp_env, "1") != 0) {
@@ -752,21 +753,27 @@ int mf_kv_pager_open(const mf_kv_pager_opts_t* opts,
     return MF_KV_ERR_IO;
   }
 
-  /* Optionally register a single contiguous hot-pool prefix as an io_uring fixed
-   * buffer strictly within optimal_config.fixed_buffer_budget_bytes (O(1) range
-   * check in blockio_uring -> IORING_OP_READ_FIXED / WRITE_FIXED), halving cleanly
-   * on RLIMIT_MEMLOCK pressure when multiple tiers coexist. */
+  /* Register the io_uring fixed-buffer budget on the ACTIVE cold-read DMA target:
+   * when Zero-Copy GPU-Direct L2 is armed, cold misses DMA straight into l2_base
+   * (so registering l2_base avoids wasting RLIMIT_MEMLOCK on unused slab_base!). */
   if (p->config.use_fixed_buffers &&
       p->config.fixed_buffer_budget_bytes >= p->page_bytes) {
+    const int reg_on_l2 = (p->l2_gpu_va_registered && p->l2_base != NULL && p->l2_bytes >= p->page_bytes);
+    const size_t target_bytes = reg_on_l2 ? p->l2_bytes : p->slab_bytes;
+    void* base = reg_on_l2 ? (void*)p->l2_base : (void*)p->slab_base;
     size_t reg_len = (size_t)align_down_u64(p->config.fixed_buffer_budget_bytes,
                                             p->page_bytes);
-    if (reg_len > p->slab_bytes) reg_len = p->slab_bytes;
-    void* base = (void*)p->slab_base;
+    if (reg_len > target_bytes) reg_len = target_bytes;
     while (reg_len >= p->page_bytes) {
       int rrc = mf_blockio_register_buffers(p->cold_io, &base, &reg_len, 1U);
       if (rrc == 0) {
-        p->fixed_buffers_registered = 1U;
-        p->fixed_reg_bytes = reg_len;
+        if (reg_on_l2) {
+          p->l2_fixed_buffers_registered = 1U;
+          p->l2_fixed_reg_bytes = reg_len;
+        } else {
+          p->fixed_buffers_registered = 1U;
+          p->fixed_reg_bytes = reg_len;
+        }
         break;
       }
       if (rrc != -ENOMEM) break;
@@ -1383,9 +1390,18 @@ int mf_kv_pager_begin_prefetch(mf_kv_pager_t* pager,
           if (prev->file_offset + (uint64_t)prev->byte_len == foff &&
               (const uint8_t*)prev->buffer + prev->byte_len == (const uint8_t*)buf &&
               prev->byte_len + pager->page_bytes <= max_coalesce) {
-            prev->byte_len += pager->page_bytes;
-            prev->user_tag += 1ULL;
-            coalesced = 1;
+            const size_t prev_off = (size_t)((const uint8_t*)prev->buffer - pager->l2_base);
+            const int prev_fixed =
+                pager->l2_fixed_buffers_registered &&
+                (prev_off + prev->byte_len <= pager->l2_fixed_reg_bytes);
+            const int cur_fixed =
+                pager->l2_fixed_buffers_registered &&
+                (prev_off + prev->byte_len + pager->page_bytes <= pager->l2_fixed_reg_bytes);
+            if (prev_fixed == cur_fixed) {
+              prev->byte_len += pager->page_bytes;
+              prev->user_tag += 1ULL;
+              coalesced = 1;
+            }
           }
         }
         if (!coalesced) {

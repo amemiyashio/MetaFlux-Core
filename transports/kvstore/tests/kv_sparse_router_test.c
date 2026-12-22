@@ -149,6 +149,40 @@ static void test_64k_sparse_routing_and_pipeline_overlap(void) {
   }
   assert(pipe.overlap_launches == n_layers - 1U);
 
+  /* 3b. Verify depth-3 multi-wave concurrent lookahead pipeline (mf_kv_sparse_pipeline_deep_t)
+   * keeps multiple io_uring waves concurrently in flight and delivers bit-exact payloads. */
+  {
+    mf_kv_sparse_pipeline_deep_t dpipe;
+    mf_kv_sparse_pipeline_deep_init(&dpipe, pager, router, 3U);
+    uint32_t dpushed = 0U;
+    while (dpushed < 3U && dpushed < n_layers) {
+      assert(mf_kv_sparse_pipeline_deep_push(&dpipe, seq, dpushed, queries[dpushed],
+                                             4U, 0ULL) == MF_KV_OK);
+      dpushed++;
+    }
+    for (uint32_t l = 0U; l < n_layers; ++l) {
+      mf_vkv_slot_view_t dslots[MF_SPARSE_MAX_SELECTED];
+      uint32_t dcnt = 0U;
+      mf_kv_sparse_selection_t dsel;
+      assert(mf_kv_sparse_pipeline_deep_pop(&dpipe, dslots, &dcnt, &dsel) == MF_KV_OK);
+      if (dpushed < n_layers) {
+        assert(mf_kv_sparse_pipeline_deep_push(&dpipe, seq, dpushed, queries[dpushed],
+                                               4U, 0ULL) == MF_KV_OK);
+        dpushed++;
+      }
+      assert(dcnt == 8U);
+      for (uint32_t i = 0U; i < dcnt; ++i) {
+        const uint32_t c = dsel.pages[i].chunk_idx;
+        const uint32_t* words = (const uint32_t*)dslots[i].host_ptr;
+        assert(words[0] == (0xCAFE0000U | (l << 10) | c));
+        assert(words[1] == (c * 31U + l));
+      }
+      assert(mf_kv_sparse_pipeline_deep_release(&dpipe, &dsel) == MF_KV_OK);
+    }
+    assert(dpipe.in_flight == 0U);
+    assert(dpipe.overlap_launches == n_layers - 1U);
+  }
+
   /* 4. Verify dense bypass for short sequence (< 8192 tokens). */
   const uint64_t short_seq = 9999ULL;
   for (uint32_t c = 0U; c < 4U; ++c) {
@@ -164,7 +198,7 @@ static void test_64k_sparse_routing_and_pipeline_overlap(void) {
 
   mf_kv_sparse_router_stats_t rst;
   mf_kv_sparse_router_get_stats(router, &rst);
-  assert(rst.sparse_calls == 4U);
+  assert(rst.sparse_calls == 8U);
   assert(rst.dense_bypass_calls == 1U);
   printf("kv_sparse_router: 64K-token virtual KV (64 MiB in 2 MiB hot pool, 32x "
          "expansion), selected 8/256 chunks/layer (32x reduction), 4/4 needles "

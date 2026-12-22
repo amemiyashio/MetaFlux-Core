@@ -92,6 +92,37 @@ static void run_batch_roundtrip(mf_nvme_io_engine_t engine) {
     assert(memcmp(wbuf + (size_t)i * bs, rbuf + (size_t)i * bs, bs) == 0);
   }
 
+  /* Verify 4-wave concurrent multi-batch overlap (depth-4 QD saturation) + 5th wave -EBUSY! */
+  {
+    mf_kv_batch_v1 mw[4];
+    mf_kv_status_v1 mstat[4][5];
+    uint32_t mcnt[4] = {5U, 5U, 5U, 5U};
+    cb_check_ctx_t mcb[4];
+    memset(rbuf, 0, (size_t)nchunks * bs);
+    for (uint32_t w = 0U; w < 4U; ++w) {
+      memset(&mcb[w], 0, sizeof(mcb[w]));
+      mcb[w].expected_bs = bs;
+      mw[w] = (mf_kv_batch_v1){&rreqs[w * 5U], &mcnt[w], 5U, MF_KV_IO_READ, mstat[w],
+                               mf_os_monotonic_ns() + UINT64_C(5000000000)};
+      assert(mf_blockio_submit(io, &mw[w]) == 0);
+    }
+    /* 5th simultaneous wave must cleanly report -EBUSY. */
+    uint32_t extra_cnt = 1U;
+    mf_kv_status_v1 extra_st;
+    mf_kv_batch_v1 extra_b = {rreqs, &extra_cnt, 1U, MF_KV_IO_READ, &extra_st, 0ULL};
+    assert(mf_blockio_submit(io, &extra_b) == -EBUSY);
+    for (uint32_t w = 0U; w < 4U; ++w) {
+      assert(mf_blockio_finish_cb(io, &mw[w], check_complete_cb, &mcb[w]) == 0);
+      assert(mcb[w].fired_count == 5U);
+      for (uint32_t j = 0U; j < 5U; ++j) {
+        const uint32_t idx = w * 5U + j;
+        assert(mcb[w].seen[j] == 1U);
+        assert(mstat[w][j].code == MF_KV_IO_SUCCESS);
+        assert(memcmp(wbuf + (size_t)idx * bs, rbuf + (size_t)idx * bs, bs) == 0);
+      }
+    }
+  }
+
   /* Verify expired deadline sets sticky fault and rejects subsequent submits. */
   uint32_t one = 1U;
   mf_kv_batch_v1 expired = {rreqs, &one, 1U, MF_KV_IO_READ, statuses, 1ULL /* already expired */};
@@ -104,7 +135,7 @@ static void run_batch_roundtrip(mf_nvme_io_engine_t engine) {
   mf_blockio_stats_v1 st;
   mf_blockio_get_stats(io, &st);
   assert(st.write_ops == nchunks);
-  assert(st.read_ops == nchunks);
+  assert(st.read_ops == nchunks * 2U);
   assert(st.sticky_fault == 1U);
 
   mf_blockio_close(io);

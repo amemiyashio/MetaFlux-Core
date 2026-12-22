@@ -65,6 +65,24 @@ typedef struct mf_kv_sparse_pipeline_s {
   uint64_t overlap_launches;
 } mf_kv_sparse_pipeline_t;
 
+/* Multi-depth (up to 4 concurrent io_uring waves) lookahead pipeline controller:
+ * keeps L+1..L+depth concurrently in flight in the NVMe controller so the multi-channel
+ * WD_BLACK SN7100 1TB never drains to QD=0 between layers (ideal with GPU-Direct L2!). */
+#define MF_SPARSE_PIPELINE_MAX_DEPTH 4U
+
+typedef struct mf_kv_sparse_pipeline_deep_s {
+  mf_kv_pager_t* pager;
+  mf_kv_sparse_router_t* router;
+  mf_kv_prefetch_handle_t handles[MF_SPARSE_PIPELINE_MAX_DEPTH];
+  mf_kv_sparse_selection_t selections[MF_SPARSE_PIPELINE_MAX_DEPTH];
+  uint8_t slot_active[MF_SPARSE_PIPELINE_MAX_DEPTH];
+  uint32_t depth;
+  uint32_t head;
+  uint32_t tail;
+  uint32_t in_flight;
+  uint64_t overlap_launches;
+} mf_kv_sparse_pipeline_deep_t;
+
 void mf_kv_sparse_router_opts_init_default(mf_kv_sparse_router_opts_t* out_opts,
                                            uint32_t summary_dim,
                                            uint32_t tokens_per_page);
@@ -144,6 +162,22 @@ int mf_kv_sparse_pipeline_step(mf_kv_sparse_pipeline_t* pipe, uint64_t seq_id,
 /* Unpin the finished current layer's pages after GPU attention completes. */
 int mf_kv_sparse_pipeline_release(mf_kv_sparse_pipeline_t* pipe,
                                   const mf_kv_sparse_selection_t* finished_sel);
+
+/* Multi-depth (1..MF_SPARSE_PIPELINE_MAX_DEPTH) concurrent lookahead pipeline helpers. */
+void mf_kv_sparse_pipeline_deep_init(mf_kv_sparse_pipeline_deep_t* pipe,
+                                     mf_kv_pager_t* pager,
+                                     mf_kv_sparse_router_t* router,
+                                     uint32_t depth);
+int mf_kv_sparse_pipeline_deep_push(mf_kv_sparse_pipeline_deep_t* pipe,
+                                    uint64_t seq_id, uint32_t layer_id,
+                                    const float* query_vec, uint32_t top_k_cold,
+                                    uint64_t deadline_ns);
+int mf_kv_sparse_pipeline_deep_pop(mf_kv_sparse_pipeline_deep_t* pipe,
+                                   mf_vkv_slot_view_t* out_cur_slots,
+                                   uint32_t* out_cur_count,
+                                   mf_kv_sparse_selection_t* out_cur_sel);
+int mf_kv_sparse_pipeline_deep_release(mf_kv_sparse_pipeline_deep_t* pipe,
+                                       const mf_kv_sparse_selection_t* finished_sel);
 
 #ifdef __cplusplus
 }

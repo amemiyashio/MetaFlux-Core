@@ -545,18 +545,25 @@ int main(void) {
       mf_moe_tier_get_stats(tier3, &sb);
       const uint64_t t0 = now_us();
 
-      /* Keep Vulkan-Uni in graph_async mode across the 16-layer step so Pass 0
-       * truly overlaps GPU FLUSH_ASYNC with Layer L+1 NVMe DMA, and Pass 1..2
-       * coalesce all 16 Zero-Copy L2 layers into 1 single GPU submit with NO_BARRIER! */
+      /* Keep Vulkan-Uni in graph_async mode across the 16-layer step AND keep
+       * depth-3 (up to 24 experts = 20.25 MiB) concurrently in flight in io_uring
+       * so WD_BLACK SN7100 never drains to QD=0 between MoE layers! */
       mf_vk_queue_set_graph_async(true);
-      mf_moe_prefetch_handle_t ph3[2];
-      assert(mf_moe_tier_begin_prefetch(tier3, 0U, routed3[0], MOE_TOPK, 0ULL, &ph3[0]) == MF_KV_OK);
+      enum { MOE3_DEPTH = 3U };
+      mf_moe_prefetch_handle_t ph3[4];
+      uint32_t m_pushed = 0U;
+      while (m_pushed < MOE3_DEPTH && m_pushed < MOE3_LAYERS) {
+        assert(mf_moe_tier_begin_prefetch(tier3, m_pushed, routed3[m_pushed], MOE_TOPK,
+                                          0ULL, &ph3[m_pushed & 3U]) == MF_KV_OK);
+        m_pushed++;
+      }
       for (uint32_t l = 0U; l < MOE3_LAYERS; ++l) {
         mf_moe_expert_view_t views3[MOE_TOPK];
-        assert(mf_moe_tier_finish_prefetch(tier3, &ph3[l & 1U], views3) == MF_KV_OK);
-        if (l + 1U < MOE3_LAYERS) {
-          assert(mf_moe_tier_begin_prefetch(tier3, l + 1U, routed3[l + 1U], MOE_TOPK,
-                                            0ULL, &ph3[(l + 1U) & 1U]) == MF_KV_OK);
+        assert(mf_moe_tier_finish_prefetch(tier3, &ph3[l & 3U], views3) == MF_KV_OK);
+        if (m_pushed < MOE3_LAYERS) {
+          assert(mf_moe_tier_begin_prefetch(tier3, m_pushed, routed3[m_pushed], MOE_TOPK,
+                                            0ULL, &ph3[m_pushed & 3U]) == MF_KV_OK);
+          m_pushed++;
         }
 
         int32_t* ids = (int32_t*)((uint8_t*)id3_host + (size_t)l * id3_stride);

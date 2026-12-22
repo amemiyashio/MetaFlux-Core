@@ -945,18 +945,26 @@ int main(void) {
       mf_kv_pager_stats_t sb;
       mf_kv_pager_get_stats(pager2, &sb);
       const uint64_t t0 = now_us();
-      mf_kv_sparse_pipeline_t pipe2;
-      mf_kv_sparse_pipeline_init(&pipe2, pager2, router2);
-      assert(mf_kv_sparse_pipeline_prime(&pipe2, seq2, 0U, q2_router[0], TOP_K_COLD, 0ULL) == MF_KV_OK);
+      enum { DEEP_DEPTH = 4U };
+      mf_kv_sparse_pipeline_deep_t pipe2;
+      mf_kv_sparse_pipeline_deep_init(&pipe2, pager2, router2, DEEP_DEPTH);
+      uint32_t pushed = 0U;
+      while (pushed < DEEP_DEPTH && pushed < N_LAYERS) {
+        assert(mf_kv_sparse_pipeline_deep_push(&pipe2, seq2, pushed, q2_router[pushed],
+                                               TOP_K_COLD, 0ULL) == MF_KV_OK);
+        pushed++;
+      }
 
       for (uint32_t l = 0U; l < N_LAYERS; ++l) {
         mf_vkv_slot_view_t slots2[MF_SPARSE_MAX_SELECTED];
         uint32_t cnt2 = 0U;
         mf_kv_sparse_selection_t sel2;
-        const int has_next = (l + 1U < N_LAYERS) ? 1 : 0;
-        assert(mf_kv_sparse_pipeline_step(&pipe2, seq2, has_next, l + 1U,
-                                           has_next ? q2_router[l + 1U] : NULL,
-                                           TOP_K_COLD, 0ULL, slots2, &cnt2, &sel2) == MF_KV_OK);
+        assert(mf_kv_sparse_pipeline_deep_pop(&pipe2, slots2, &cnt2, &sel2) == MF_KV_OK);
+        if (pushed < N_LAYERS) {
+          assert(mf_kv_sparse_pipeline_deep_push(&pipe2, seq2, pushed, q2_router[pushed],
+                                                 TOP_K_COLD, 0ULL) == MF_KV_OK);
+          pushed++;
+        }
         assert(cnt2 == SELECTED_PER_LAYER);
         assert(sel2.total_ctx_tokens == V256_VIRTUAL_PAGES * PAGE_TOKENS);
 
@@ -979,14 +987,14 @@ int main(void) {
             N_HEAD * HEAD_DIM, HEAD_DIM, HEAD_DIM, N_HEAD * HEAD_DIM, 0U,
             attn_scale, kv_flags_q8k_q4v, V256_PAGE_BYTES));
         if (pass == 0) {
-          /* Kick Radeon GPU async so Layer L WMMA overlaps Layer L+1 NVMe DMA! */
+          /* Kick Radeon GPU async so Layer L WMMA overlaps Layer L+1..L+4 NVMe DMA! */
           mf_vk_queue_submit_async();
         }
         sels2[l] = sel2;
       }
       assert(mf_vk_queue_flush());
       for (uint32_t l = 0U; l < N_LAYERS; ++l) {
-        assert(mf_kv_sparse_pipeline_release(&pipe2, &sels2[l]) == MF_KV_OK);
+        assert(mf_kv_sparse_pipeline_deep_release(&pipe2, &sels2[l]) == MF_KV_OK);
       }
       const uint64_t dt_us = now_us() - t0;
       mf_kv_pager_stats_t sa;
