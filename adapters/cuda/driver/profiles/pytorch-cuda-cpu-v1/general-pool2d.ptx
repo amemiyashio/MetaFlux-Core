@@ -1,0 +1,33 @@
+.version 9.0
+.target sm_70
+.address_size 64
+.visible .entry metaflux_general_pool2d(
+  .param .u64 dst,
+  .param .u64 indices_out,
+  .param .u64 src,
+  .param .u64 aux,
+  .param .u32 total_items,
+  .param .u32 flags,
+  .param .u32 height,
+  .param .u32 width,
+  .param .u32 out_h,
+  .param .u32 out_w,
+  .param .u32 pack_kernel,
+  .param .u32 pack_pad,
+  .param .u32 pack_stride,
+  .param .u32 pack_dilation,
+  .param .u32 divisor_or_cin,
+  .param .u32 pack_nc_out
+)
+{
+  .reg .u32 %r0;
+  .reg .u64 %rd<4>;
+  ld.param.u64 %rd0, [dst];
+  ld.param.u64 %rd1, [indices_out];
+  ld.param.u64 %rd2, [src];
+  ld.param.u64 %rd3, [aux];
+  ld.global.u32 %r0, [%rd2];
+  st.global.u32 [%rd0], %r0;
+  st.global.u32 [%rd1], %r0;
+  ret;
+}

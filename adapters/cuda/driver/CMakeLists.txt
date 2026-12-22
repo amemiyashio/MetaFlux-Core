@@ -187,6 +187,8 @@ metaflux_embed_pytorch_cpu_kernel(mf_pytorch_baseline_general_fmha_fwd_coopmat_p
 metaflux_embed_pytorch_cpu_kernel(mf_pytorch_baseline_general_fmha_bwd_ptx general-fmha-bwd.ptx)
 metaflux_embed_pytorch_cpu_kernel(mf_pytorch_baseline_general_fmha_bwd_coopmat_ptx general-fmha-bwd-coopmat.ptx)
 metaflux_embed_pytorch_cpu_kernel(mf_pytorch_baseline_general_im2col_col2im_ptx general-im2col-col2im.ptx)
+metaflux_embed_pytorch_cpu_kernel(mf_pytorch_baseline_general_batchnorm_ptx general-batchnorm.ptx)
+metaflux_embed_pytorch_cpu_kernel(mf_pytorch_baseline_general_pool2d_ptx general-pool2d.ptx)
 string(APPEND cuda_pytorch_cpu_kernels_content "#if defined(__clang__)\n")
 string(APPEND cuda_pytorch_cpu_kernels_content "#pragma clang diagnostic pop\n")
 string(APPEND cuda_pytorch_cpu_kernels_content "#elif defined(__GNUC__)\n")

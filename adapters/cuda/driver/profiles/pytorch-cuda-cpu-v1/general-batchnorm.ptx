@@ -1,0 +1,42 @@
+.version 9.0
+.target sm_70
+.address_size 64
+.visible .entry metaflux_general_batchnorm(
+  .param .u64 dst0,
+  .param .u64 dst1,
+  .param .u64 dst2,
+  .param .u64 dst3,
+  .param .u64 src_x,
+  .param .u64 src_dy,
+  .param .u64 src_mean,
+  .param .u64 src_invstd,
+  .param .u64 src_weight,
+  .param .u64 src_bias_or_sumdy,
+  .param .u64 src_sumdy_xmu,
+  .param .u32 flags,
+  .param .u32 pack_nc,
+  .param .u32 spatial_s,
+  .param .u32 eps_bits,
+  .param .u32 momentum_bits
+)
+{
+  .reg .u32 %r0;
+  .reg .u64 %rd<11>;
+  ld.param.u64 %rd0, [dst0];
+  ld.param.u64 %rd1, [dst1];
+  ld.param.u64 %rd2, [dst2];
+  ld.param.u64 %rd3, [dst3];
+  ld.param.u64 %rd4, [src_x];
+  ld.param.u64 %rd5, [src_dy];
+  ld.param.u64 %rd6, [src_mean];
+  ld.param.u64 %rd7, [src_invstd];
+  ld.param.u64 %rd8, [src_weight];
+  ld.param.u64 %rd9, [src_bias_or_sumdy];
+  ld.param.u64 %rd10, [src_sumdy_xmu];
+  ld.global.u32 %r0, [%rd4];
+  st.global.u32 [%rd0], %r0;
+  st.global.u32 [%rd1], %r0;
+  st.global.u32 [%rd2], %r0;
+  st.global.u32 [%rd3], %r0;
+  ret;
+}
