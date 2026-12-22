@@ -511,7 +511,7 @@ constexpr std::array<ShaderSpec, SH_COUNT> kShaderSpecs = {{
                      {{{0U, 2U}, {}, {}, {}}}),
     make_spec_shader("ggml_pack_q6k_affine_i6b", "ggml_pack_weights", 48U, 1U,
                      {{{0U, 3U}, {}, {}, {}}}),
-    make_shader_spec("gemm_coopmat_fp16", 48U),
+    make_shader_spec("gemm_coopmat_fp16", 56U),
 }};
 
 // Exact std430 push-constant layouts matching the validated SPIR-V shaders.
@@ -8463,10 +8463,10 @@ bool mf_vk_event_record(uint64_t event_handle) {
   return true;
 }
 
-bool mf_vk_direct_gemm_f16_coopmat_ex(uint64_t a_va, uint64_t b_va, uint64_t d_va,
-                                      uint32_t m, uint32_t n, uint32_t k,
-                                      uint32_t ld_d, uint32_t col_offset,
-                                      float alpha, uint32_t flags) {
+bool mf_vk_direct_gemm_f16_coopmat_strided(uint64_t a_va, uint64_t b_va, uint64_t d_va,
+                                           uint32_t m, uint32_t n, uint32_t k,
+                                           uint32_t ld_a, uint32_t ld_d, uint32_t col_offset,
+                                           float alpha, uint32_t flags) {
   if (!a_va || !b_va || !d_va || !m || !n || !k || !ensure_initialized() || !state().coopmat_fp16) {
     return false;
   }
@@ -8474,9 +8474,9 @@ bool mf_vk_direct_gemm_f16_coopmat_ex(uint64_t a_va, uint64_t b_va, uint64_t d_v
     std::uint64_t a_addr, b_addr, d_addr;
     std::uint32_t M, N, K;
     float alpha;
-    std::uint32_t ld_d, col_offset;
+    std::uint32_t ld_d, col_offset, ld_a, mode_flags;
   };
-  static_assert(sizeof(PcGemmCoopMatFp16) == 48U);
+  static_assert(sizeof(PcGemmCoopMatFp16) == 56U);
   PcGemmCoopMatFp16 pc{};
   pc.a_addr = a_va;
   pc.b_addr = b_va;
@@ -8487,9 +8487,19 @@ bool mf_vk_direct_gemm_f16_coopmat_ex(uint64_t a_va, uint64_t b_va, uint64_t d_v
   pc.alpha = alpha;
   pc.ld_d = (ld_d != 0U) ? ld_d : n;
   pc.col_offset = col_offset;
+  pc.ld_a = (ld_a != 0U) ? ld_a : k;
+  pc.mode_flags = ((flags & 2U) != 0U) ? 1U : 0U;
   const bool no_barrier = (flags & 1U) != 0U;
   return submit_shader(SH_GEMM_COOPMAT_FP16, &pc, sizeof(pc), div_ceil(n, 128U), div_ceil(m, 64U),
                        1U, no_barrier, false);
+}
+
+bool mf_vk_direct_gemm_f16_coopmat_ex(uint64_t a_va, uint64_t b_va, uint64_t d_va,
+                                      uint32_t m, uint32_t n, uint32_t k,
+                                      uint32_t ld_d, uint32_t col_offset,
+                                      float alpha, uint32_t flags) {
+  return mf_vk_direct_gemm_f16_coopmat_strided(a_va, b_va, d_va, m, n, k, k, ld_d, col_offset,
+                                               alpha, flags);
 }
 
 bool mf_vk_event_wait_queue(uint64_t event_handle) {

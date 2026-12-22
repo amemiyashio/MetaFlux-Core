@@ -26,7 +26,7 @@ KERNEL_SPECS = [
     ("silu_mul_f32", "silu_mul_f32.comp", "main", MODE_BDA_PUSH_CONST, 0, 28, 0),
     ("rmsnorm_f32", "rmsnorm_f32.comp", "main", MODE_BDA_PUSH_CONST, 32, 36, 0),
     ("rope_f32", "rope_f32.comp", "main", MODE_BDA_PUSH_CONST, 0, 36, 0),
-    ("gemm_coopmat_fp16", "gemm_coopmat_fp16.comp", "main", MODE_BDA_PUSH_CONST, 32, 48, 0),
+    ("gemm_coopmat_fp16", "gemm_coopmat_fp16.comp", "main", MODE_BDA_PUSH_CONST, 32, 56, 0),
     ("gemm_tiled_f32", "gemm_tiled_f32.comp", "main", MODE_BDA_PUSH_CONST, 0, 40, 0),
     ("gemv_w4", "gemv_w4.comp", "main", MODE_BDA_PUSH_CONST, 32, 40, 0),
     ("flash_attention_v2", "flash_attention_v2.comp", "main", MODE_BDA_PUSH_CONST, 32, 64, 0),

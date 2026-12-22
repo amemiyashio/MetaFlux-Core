@@ -174,13 +174,19 @@ bool mf_vk_direct_nvme_paged_flash_attn_l2(uint64_t out_va, uint64_t q_va,
                                            uint32_t out_is_f16, float scale,
                                            uint32_t kv_flags, uint32_t page_bytes);
 
-/* General-purpose Wave32 CoopMat 128x128x32 FP16->FP32 GEMM over arbitrary GPU BDA
+/* General-purpose Wave32 CoopMat 64x128x32 FP16->FP32 GEMM over arbitrary GPU BDA
  * (Tier-1 HostCached L1 or Tier-2 ImportedHost Zero-Copy L2). Supports strided column-tile
- * output (ld_d, col_offset) and flags bit 0 = NO_BARRIER for overlapping disjoint tiles. */
+ * output (ld_d, col_offset), strided K-slice input (ld_a), flags bit 0 = NO_BARRIER for
+ * overlapping disjoint tiles, and flags bit 1 = ACCUMULATE_D (D += alpha * A * B) for 2D
+ * K-split out-of-core GEMM. */
 bool mf_vk_direct_gemm_f16_coopmat_ex(uint64_t a_va, uint64_t b_va, uint64_t d_va,
                                       uint32_t m, uint32_t n, uint32_t k,
                                       uint32_t ld_d, uint32_t col_offset,
                                       float alpha, uint32_t flags);
+bool mf_vk_direct_gemm_f16_coopmat_strided(uint64_t a_va, uint64_t b_va, uint64_t d_va,
+                                           uint32_t m, uint32_t n, uint32_t k,
+                                           uint32_t ld_a, uint32_t ld_d, uint32_t col_offset,
+                                           float alpha, uint32_t flags);
 
 /* Batch-invariant uint32 fixed-point Philox4x32-10 sampling & exact int64 rejection sampling. */
 bool mf_vk_sample_fixed_f32(uint64_t out_tokens_va, uint64_t out_logprobs_va, uint64_t probs_va,
