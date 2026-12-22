@@ -27,6 +27,8 @@ TIER_LOG_RE = re.compile(
     r"(?:\s+l2_pool_hits=(?P<l2_pool_hits>\d+)\s+l2_pool_misses=(?P<l2_pool_misses>\d+)"
     r"\s+l2_pool_recycles=(?P<l2_pool_recycles>\d+)\s+l3_prefetch_hits=(?P<l3_prefetch_hits>\d+)"
     r"\s+l3_prefetch_enqueued=(?P<l3_prefetch_enqueued>\d+)\s+l3_prefetch_cancels=(?P<l3_prefetch_cancels>\d+))?"
+    r"(?:\s+async_spills=(?P<async_spills>\d+)\s+async_spill_reclaims=(?P<async_spill_reclaims>\d+)"
+    r"\s+zero_sync_evicts=(?P<zero_sync_evicts>\d+))?"
 )
 STAGED_SRC_RE = re.compile(r"staged-host-source-operations=(?P<count>\d+)")
 STAGED_DST_RE = re.compile(r"staged-host-destination-operations=(?P<count>\d+)")
@@ -391,6 +393,10 @@ def run_harness(args: argparse.Namespace) -> int:
         if tier_stats.get("l3_prefetch_hits", 0) <= 0:
             raise RuntimeError(
                 f"expected sequential async NVMe lookahead prefetch hits > 0, observed {tier_stats}"
+            )
+        if tier_stats.get("zero_sync_evicts", 0) <= 0:
+            raise RuntimeError(
+                f"expected zero-sync unpinned evictions > 0, observed {tier_stats}"
             )
 
         payload["vulkan_dispatches"] = vk_hits

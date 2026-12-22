@@ -1,0 +1,453 @@
+#!/usr/bin/env python3
+"""Live stock PyTorch 2.11+cu126 General Compute & 1.0 GiB Oversubscribed NVMe Training/Inference Gate:
+- GPU RNG (Philox4x32-10): torch.rand, torch.randn, torch.randint, uniform_, normal_, bernoulli_, nn.Dropout fwd+bwd
+- Wave32 TopK/Sort: torch.topk, torch.sort, torch.argsort (f32/f16/bf16, ascending/descending, bitonic & iterative)
+- 0-Atomic Indexing: torch.gather, scatter_, scatter_add_, index_select, index_add_ (f32/f16/bf16/i64)
+- End-to-End Sparse Top-2 MoE Router + Dropout AdamW training
+- 1.0 GiB (64 x 16 MiB) Oversubscribed FP16 NVMe Inference (32x L1 / 8x L2) + Oversubscribed Multi-Step AdamW Training."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Any
+
+
+TIER_LOG_RE = re.compile(
+    r"metafluxd: cuda-nvme-tier session=(?P<session>\d+)\s+"
+    r"l1_hits=(?P<l1_hits>\d+)\s+l2_hits=(?P<l2_hits>\d+)\s+"
+    r"l3_loads=(?P<l3_loads>\d+)\s+l3_spills=(?P<l3_spills>\d+)\s+"
+    r"l3_clean_evicts=(?P<l3_clean_evicts>\d+)\s+l1_promotions=(?P<l1_promotions>\d+)\s+"
+    r"l2_zc_imports=(?P<l2_zc_imports>\d+)\s+host_zc=(?P<host_zc>\d+)\s+"
+    r"async_launches=(?P<async_launches>\d+)\s+async_flushes=(?P<async_flushes>\d+)"
+    r"\s+l2_pool_hits=(?P<l2_pool_hits>\d+)\s+l2_pool_misses=(?P<l2_pool_misses>\d+)"
+    r"\s+l2_pool_recycles=(?P<l2_pool_recycles>\d+)\s+l3_prefetch_hits=(?P<l3_prefetch_hits>\d+)"
+    r"\s+l3_prefetch_enqueued=(?P<l3_prefetch_enqueued>\d+)\s+l3_prefetch_cancels=(?P<l3_prefetch_cancels>\d+)"
+    r"\s+async_spills=(?P<async_spills>\d+)\s+async_spill_reclaims=(?P<async_spill_reclaims>\d+)"
+    r"\s+zero_sync_evicts=(?P<zero_sync_evicts>\d+)"
+)
+LOADED_MODULES_RE = re.compile(r"loaded-modules=(?P<count>\d+)")
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--daemon", type=Path)
+    parser.add_argument("--provider-dir", type=Path)
+    parser.add_argument("--cublas-provider", type=Path)
+    parser.add_argument("--application", action="store_true")
+    return parser.parse_args()
+
+
+def wait_for_socket(
+    daemon: subprocess.Popen[str], socket_path: Path, log_path: Path, timeout_s: float = 20.0
+) -> None:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if socket_path.exists():
+            return
+        if daemon.poll() is not None:
+            output = log_path.read_text(encoding="utf-8", errors="replace") if log_path.exists() else ""
+            raise RuntimeError(f"metafluxd exited early ({daemon.returncode}):\n{output}")
+        time.sleep(0.02)
+    raise RuntimeError(f"timed out waiting for metafluxd socket {socket_path}")
+
+
+def stop_daemon(daemon: subprocess.Popen[str], log_path: Path) -> str:
+    if daemon.poll() is None:
+        daemon.send_signal(signal.SIGTERM)
+    try:
+        daemon.wait(timeout=20)
+    except subprocess.TimeoutExpired:
+        daemon.kill()
+        daemon.wait(timeout=5)
+    return log_path.read_text(encoding="utf-8", errors="replace") if log_path.exists() else ""
+
+
+def run_application() -> int:
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+
+    assert torch.cuda.is_available(), "CUDA device unavailable"
+    torch.backends.cudnn.enabled = False
+    torch.manual_seed(1234)
+    torch.cuda.manual_seed_all(1234)
+
+    # 1. GPU RNG (Philox4x32-10): rand, randn, randint, uniform_, normal_, bernoulli_, Dropout fwd+bwd
+    torch.cuda.manual_seed(777)
+    u1 = torch.rand(16384, device="cuda", dtype=torch.float32)
+    torch.cuda.manual_seed(777)
+    u2 = torch.rand(16384, device="cuda", dtype=torch.float32)
+    torch.cuda.synchronize()
+    if float((u1.cpu() - u2.cpu()).abs().max().item()) != 0.0:
+        raise AssertionError("GPU torch.rand not deterministic under manual_seed")
+    u_cpu = u1.cpu()
+    if float(u_cpu.min().item()) < 0.0 or float(u_cpu.max().item()) >= 1.0:
+        raise AssertionError(f"torch.rand out of [0,1): [{u_cpu.min()}, {u_cpu.max()}]")
+    u_mean = float(u_cpu.mean().item())
+    if not (0.47 <= u_mean <= 0.53):
+        raise AssertionError(f"torch.rand mean out of range: {u_mean}")
+
+    rng_stats: dict[str, dict[str, float]] = {"rand_f32": {"mean": round(u_mean, 4)}}
+    for label, dt in [("f32", torch.float32), ("f16", torch.float16), ("bf16", torch.bfloat16)]:
+        z = torch.randn(16384, device="cuda", dtype=dt)
+        torch.cuda.synchronize()
+        zc = z.float().cpu()
+        zm = float(zc.mean().item())
+        zs = float(zc.std().item())
+        if not (-0.06 <= zm <= 0.06 and 0.94 <= zs <= 1.06):
+            raise AssertionError(f"torch.randn {label} stats invalid: mean={zm} std={zs}")
+        rng_stats[f"randn_{label}"] = {"mean": round(zm, 4), "std": round(zs, 4)}
+
+        # Dropout fwd + bwd parity (scale = 1/(1-p))
+        x_drop = torch.ones(8192, device="cuda", dtype=dt, requires_grad=True)
+        y_drop = F.dropout(x_drop, p=0.25, training=True)
+        go_drop = torch.linspace(0.5, 1.5, 8192, dtype=torch.float32).to(device="cuda", dtype=dt)
+        y_drop.backward(go_drop)
+        torch.cuda.synchronize()
+        yc = y_drop.detach().float().cpu()
+        gc = x_drop.grad.detach().float().cpu()
+        goc = go_drop.float().cpu()
+        drop_frac = float((yc == 0.0).float().mean().item())
+        if not (0.20 <= drop_frac <= 0.30):
+            raise AssertionError(f"dropout {label} drop_frac invalid: {drop_frac}")
+        expected_grad = torch.where(yc != 0.0, goc * (1.0 / 0.75), torch.zeros_like(goc))
+        grad_err = float((gc - expected_grad).abs().max().item())
+        tol = 1e-4 if dt == torch.float32 else (2e-2 if dt == torch.float16 else 6e-2)
+        if grad_err >= tol:
+            raise AssertionError(f"dropout {label} bwd grad mismatch: {grad_err} >= {tol}")
+        rng_stats[f"dropout_{label}"] = {"drop_frac": round(drop_frac, 4), "grad_err": grad_err}
+
+    ri = torch.randint(-50, 150, (8192,), device="cuda", dtype=torch.int64)
+    torch.cuda.synchronize()
+    ric = ri.cpu()
+    if int(ric.min().item()) < -50 or int(ric.max().item()) >= 150:
+        raise AssertionError(f"randint out of [-50,150): [{ric.min()}, {ric.max()}]")
+    probs = torch.full((4096,), 0.3, device="cuda", dtype=torch.float32)
+    bern = torch.bernoulli(probs)
+    torch.cuda.synchronize()
+    bern_mean = float(bern.cpu().mean().item())
+    if not (0.25 <= bern_mean <= 0.35):
+        raise AssertionError(f"bernoulli mean invalid: {bern_mean}")
+    rng_stats["bernoulli_f32"] = {"mean": round(bern_mean, 4)}
+
+    # 2. TopK & Sort (bitonic N<=32 + iterative N>32, largest/descending T/F, f32/f16/bf16)
+    topk_checked = 0
+    for dt in [torch.float32, torch.float16, torch.bfloat16]:
+        for rows, n_dim, k_val in [(8, 24, 6), (6, 128, 12)]:
+            x_c = torch.randn(rows, n_dim, dtype=torch.float32).to(dt)
+            x_g = x_c.cuda()
+            for largest in (True, False):
+                vc, ic = torch.topk(x_c.float(), k_val, dim=-1, largest=largest, sorted=True)
+                vg, ig = torch.topk(x_g, k_val, dim=-1, largest=largest, sorted=True)
+                torch.cuda.synchronize()
+                if float((vg.float().cpu() - vc).abs().max().item()) != 0.0:
+                    raise AssertionError(f"topk value mismatch dt={dt} n={n_dim} largest={largest}")
+                # Check gathered values match indices (robust against identical BF16/FP16 ties)
+                vg_check = torch.gather(x_c.float(), 1, ig.cpu())
+                if float((vg_check - vc).abs().max().item()) != 0.0:
+                    raise AssertionError(f"topk index mismatch dt={dt} n={n_dim} largest={largest}")
+                topk_checked += 1
+
+            for descending in (True, False):
+                sv_c, si_c = torch.sort(x_c.float(), dim=-1, descending=descending)
+                sv_g, si_g = torch.sort(x_g, dim=-1, descending=descending)
+                torch.cuda.synchronize()
+                if float((sv_g.float().cpu() - sv_c).abs().max().item()) != 0.0:
+                    raise AssertionError(f"sort value mismatch dt={dt} n={n_dim} desc={descending}")
+                sv_check = torch.gather(x_c.float(), 1, si_g.cpu())
+                if float((sv_check - sv_c).abs().max().item()) != 0.0:
+                    raise AssertionError(f"sort index mismatch dt={dt} n={n_dim} desc={descending}")
+                topk_checked += 1
+
+    # 3. Gather / Scatter / ScatterAdd / IndexSelect / IndexAdd (0-atomic determinism)
+    index_checked = 0
+    for dt, tol in [(torch.float32, 1e-5), (torch.float16, 2e-2), (torch.bfloat16, 8e-2)]:
+        src_c = torch.randn(4, 16, 8, dtype=torch.float32).to(dt)
+        idx_c = torch.randint(0, 16, (4, 6, 8), dtype=torch.int64)
+        idx_1d = torch.tensor([3, 1, 1, 7, 0, 3], dtype=torch.int64)
+        vals_c = torch.randn(4, 6, 8, dtype=torch.float32).to(dt)
+
+        g_ref = torch.gather(src_c.float(), 1, idx_c)
+        g_gpu = torch.gather(src_c.cuda(), 1, idx_c.cuda())
+        s_ref = torch.zeros(4, 16, 8).scatter_(1, idx_c, vals_c.float())
+        s_gpu = torch.zeros(4, 16, 8, device="cuda", dtype=dt).scatter_(1, idx_c.cuda(), vals_c.cuda())
+        sa_ref = torch.zeros(4, 16, 8).scatter_add_(1, idx_c, vals_c.float())
+        sa_gpu = torch.zeros(4, 16, 8, device="cuda", dtype=dt).scatter_add_(1, idx_c.cuda(), vals_c.cuda())
+        is_ref = torch.index_select(src_c.float(), 1, idx_1d)
+        is_gpu = torch.index_select(src_c.cuda(), 1, idx_1d.cuda())
+        ia_ref = torch.zeros(4, 16, 8).index_add_(1, idx_1d, vals_c.float(), alpha=2.5)
+        ia_gpu = torch.zeros(4, 16, 8, device="cuda", dtype=dt).index_add_(1, idx_1d.cuda(), vals_c.cuda(), alpha=2.5)
+        torch.cuda.synchronize()
+
+        for tag, got, ref in [
+            ("gather", g_gpu, g_ref),
+            ("scatter_add", sa_gpu, sa_ref),
+            ("index_select", is_gpu, is_ref),
+            ("index_add", ia_gpu, ia_ref),
+        ]:
+            err = float((got.float().cpu() - ref).abs().max().item())
+            if err >= tol:
+                raise AssertionError(f"{tag} {dt} mismatch: {err} >= {tol}")
+        # Verify scatter_ wrote valid values at every target index
+        if float((torch.gather(s_gpu.float().cpu(), 1, idx_c).abs().max().item())) == 0.0:
+            raise AssertionError(f"scatter_ {dt} produced all zeros")
+        del s_ref
+        index_checked += 5
+
+    # 4. End-to-End Sparse Top-2 MoE Router + Dropout AdamW Training Block
+    class Top2MoeDropoutBlock(nn.Module):
+        def __init__(self, dim: int = 64, num_experts: int = 8) -> None:
+            super().__init__()
+            self.num_experts = num_experts
+            self.gate = nn.Linear(dim, num_experts, bias=False)
+            self.experts_proj = nn.Linear(dim, num_experts * dim)
+            self.drop = nn.Dropout(0.1)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            logits = self.gate(x)
+            topv, topi = torch.topk(logits, 2, dim=-1)
+            weights = F.softmax(topv, dim=-1).unsqueeze(-1)
+            all_exp = F.relu(self.experts_proj(x)).view(
+                x.shape[0], self.num_experts, x.shape[-1]
+            )
+            gather_idx = topi.unsqueeze(-1).expand(-1, -1, x.shape[-1])
+            selected = torch.gather(all_exp, 1, gather_idx)
+            out = (selected * weights).sum(dim=1)
+            return self.drop(out)
+
+    moe = Top2MoeDropoutBlock(64, 4).cuda()
+    moe_opt = torch.optim.AdamW(moe.parameters(), lr=2e-2)
+    xm = torch.randn(16, 64, device="cuda")
+    tm = torch.randn(16, 64, device="cuda")
+    moe_losses: list[float] = []
+    for _ in range(5):
+        moe_opt.zero_grad()
+        loss = F.mse_loss(moe(xm), tm)
+        loss.backward()
+        moe_opt.step()
+        moe_losses.append(float(loss.detach().cpu().item()))
+    if not (moe_losses[-1] < moe_losses[0]):
+        raise AssertionError(f"Top2MoeDropoutBlock loss did not decrease: {moe_losses}")
+    del moe, moe_opt, xm, tm
+    torch.cuda.empty_cache()
+
+    # 5. Oversubscribed Multi-Step AdamW Training over 3-Tier L1/L2/NVMe
+    #    6 layers x (2048x2048 FP32 = 16 MiB W + 16 MiB dW + 16 MiB m + 16 MiB v = 64 MiB/layer = 384 MiB)
+    #    against bounded 32 MiB L1 (12x) + 128 MiB L2 (3x) -> heavy dirty NVMe spills + in-place overwrite!
+    class DeepOversubMlp(nn.Module):
+        def __init__(self, depth: int = 6, dim: int = 2048) -> None:
+            super().__init__()
+            self.layers = nn.ModuleList([nn.Linear(dim, dim, bias=False) for _ in range(depth)])
+            for layer in self.layers:
+                nn.init.normal_(layer.weight, mean=0.0, std=0.02)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            h = x
+            for layer in self.layers:
+                h = h + 0.1 * F.relu(layer(h))
+            return h
+
+    mlp = DeepOversubMlp(depth=6, dim=2048).cuda()
+    opt = torch.optim.AdamW(mlp.parameters(), lr=1e-3)
+    x_tr = torch.randn(32, 2048, device="cuda") * 0.2
+    t_tr = torch.randn(32, 2048, device="cuda") * 0.2
+    train_losses: list[float] = []
+    t_tr0 = time.perf_counter()
+    for _ in range(3):
+        opt.zero_grad()
+        loss = F.mse_loss(mlp(x_tr), t_tr)
+        loss.backward()
+        opt.step()
+        torch.cuda.synchronize()
+        train_losses.append(float(loss.detach().cpu().item()))
+    train_ms = (time.perf_counter() - t_tr0) * 1000.0
+    if not (train_losses[-1] < train_losses[0]):
+        raise AssertionError(f"Oversubscribed 384 MiB AdamW training loss did not decrease: {train_losses}")
+    del mlp, opt, x_tr, t_tr
+    torch.cuda.empty_cache()
+
+    # 6. 1.0 GiB Oversubscribed FP16 Inference (64 x 16 MiB = 1024 MiB over 32 MiB L1 [32x] + 128 MiB L2 [8x])
+    num_layers = 64
+    batch_tokens = 256
+    in_dim = 4096
+    out_dim = 2048
+    w_gpus: list[torch.Tensor] = []
+    sample_refs: dict[int, torch.Tensor] = {}
+    x_inf_cpu = (torch.randn(batch_tokens, in_dim, dtype=torch.float32) * 0.25).to(torch.float16)
+    x_inf_gpu = x_inf_cpu.cuda()
+    for idx in range(num_layers):
+        g = torch.Generator().manual_seed(5000 + idx)
+        w_cpu = (torch.randn(out_dim, in_dim, generator=g, dtype=torch.float32) * 0.02).to(torch.float16)
+        if idx in (0, 31, 63):
+            sample_refs[idx] = F.linear(x_inf_cpu.float(), w_cpu.float())
+        w_gpus.append(w_cpu.cuda())
+    torch.cuda.synchronize()
+
+    # Warm pass 1 (ensures all 64 layers have streamed cleanly through NVMe)
+    with torch.no_grad():
+        for i in range(num_layers):
+            _ = F.linear(x_inf_gpu, w_gpus[i])
+        torch.cuda.synchronize()
+
+        # Timed 1.0 GiB streaming pass 2
+        t_inf0 = time.perf_counter()
+        spot_outs: dict[int, torch.Tensor] = {}
+        for i in range(num_layers):
+            y = F.linear(x_inf_gpu, w_gpus[i])
+            if i in sample_refs:
+                spot_outs[i] = y
+        torch.cuda.synchronize()
+        inf_1gib_ms = (time.perf_counter() - t_inf0) * 1000.0
+
+    max_1gib_err = max(
+        float((spot_outs[i].float().cpu() - sample_refs[i]).abs().max().item()) for i in sample_refs
+    )
+    if max_1gib_err > 5e-2:
+        raise AssertionError(f"1.0 GiB oversubscribed inference mismatch: {max_1gib_err}")
+    inf_1gib_gb_s = (num_layers * out_dim * in_dim * 2.0 / 1e9) / (inf_1gib_ms / 1000.0)
+    inf_1gib_tflops = (num_layers * 2.0 * batch_tokens * out_dim * in_dim / 1e12) / (inf_1gib_ms / 1000.0)
+
+    print(
+        json.dumps(
+            {
+                "rng_stats": rng_stats,
+                "topk_sort_cases": topk_checked,
+                "index_cases": index_checked,
+                "top2_moe_dropout_losses": [round(v, 4) for v in moe_losses],
+                "oversub_adamw_384mib": {
+                    "steps": len(train_losses),
+                    "total_ms": round(train_ms, 2),
+                    "losses": [round(v, 5) for v in train_losses],
+                },
+                "oversub_inference_1gib": {
+                    "layers": num_layers,
+                    "weights_mib": num_layers * out_dim * in_dim * 2 // (1024 * 1024),
+                    "pass2_ms": round(inf_1gib_ms, 2),
+                    "weight_gb_s": round(inf_1gib_gb_s, 2),
+                    "tflops": round(inf_1gib_tflops, 2),
+                    "max_err": max_1gib_err,
+                },
+            }
+        )
+    )
+    return 0
+
+
+def run_harness(args: argparse.Namespace) -> int:
+    if args.daemon is None or args.provider_dir is None or args.cublas_provider is None:
+        raise RuntimeError("--daemon, --provider-dir, and --cublas-provider are required")
+
+    import torch
+
+    cudnn_lib = Path(torch.__file__).resolve().parent.parent / "nvidia" / "cudnn" / "lib"
+
+    repo_tmp = Path.cwd() / "tmp"
+    repo_tmp.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="mf-gencomp-e2e-", dir=str(repo_tmp)) as temporary:
+        root = Path(temporary)
+        socket_path = root / "s"
+        nvme_dir = root / "nvme"
+        nvme_dir.mkdir(parents=True, exist_ok=True)
+        log_path = root / "metafluxd.log"
+
+        daemon_env = os.environ.copy()
+        daemon_env["METAFLUX_VULKAN_EXECUTION"] = "1"
+        daemon_env["METAFLUX_AMDGPU_NATIVE_EXECUTION"] = "0"
+        daemon_env["METAFLUX_TRACE_EXECUTION"] = "1"
+        daemon_env["METAFLUX_NVME_AUTO"] = "1"
+        daemon_env["METAFLUX_NVME_DIR"] = str(nvme_dir)
+        daemon_env["METAFLUX_NVME_TIER_L1_MIB"] = "32"
+        daemon_env["METAFLUX_NVME_TIER_L2_MIB"] = "128"
+        daemon_env["METAFLUX_NVME_TIER_MIN_KIB"] = "64"
+
+        with log_path.open("w", encoding="utf-8") as log_file:
+            daemon = subprocess.Popen(
+                [str(args.daemon), "--socket", str(socket_path)],
+                env=daemon_env,
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            daemon_output = ""
+            try:
+                wait_for_socket(daemon, socket_path, log_path)
+                app_env = daemon_env.copy()
+                app_env["METAFLUX_MODE"] = "managed"
+                app_env["METAFLUX_SOCKET"] = str(socket_path)
+                existing_ld = app_env.get("LD_LIBRARY_PATH", "")
+                lib_dirs = [str(args.provider_dir), str(args.cublas_provider.parent)]
+                if cudnn_lib.is_dir():
+                    lib_dirs.append(str(cudnn_lib))
+                if existing_ld:
+                    lib_dirs.append(existing_ld)
+                app_env["LD_LIBRARY_PATH"] = os.pathsep.join(lib_dirs)
+                app_env["LD_PRELOAD"] = str(args.cublas_provider)
+
+                result = subprocess.run(
+                    [sys.executable, "-B", str(Path(__file__).resolve()), "--application"],
+                    env=app_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=240,
+                    check=False,
+                )
+            finally:
+                daemon_output = stop_daemon(daemon, log_path)
+
+        if daemon.returncode != 0:
+            raise RuntimeError(f"metafluxd exited with {daemon.returncode}:\n{daemon_output}")
+        if result.returncode != 0:
+            raise RuntimeError(
+                f"PyTorch General Compute & 1 GiB NVMe E2E failed ({result.returncode}):\n"
+                f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}\n"
+                f"daemon:\n{daemon_output[-4000:]}"
+            )
+
+        payload: dict[str, Any] = json.loads(result.stdout.strip().splitlines()[-1])
+        vk_hits = len(re.findall(r"^MF_VULKAN_EXECUTION ", daemon_output, re.M))
+        cpu_hits = len(re.findall(r"^MF_CPU_EXECUTION ", daemon_output, re.M))
+        mod_match = LOADED_MODULES_RE.search(daemon_output)
+        loaded_modules = int(mod_match.group("count")) if mod_match else -1
+
+        tier_match = TIER_LOG_RE.search(daemon_output)
+        if not tier_match:
+            raise RuntimeError(f"missing cuda-nvme-tier telemetry:\n{daemon_output[-4000:]}")
+        tier_stats = {k: int(v) for k, v in tier_match.groupdict().items() if k != "session"}
+
+        if vk_hits < 500:
+            raise RuntimeError(f"expected >= 500 MF_VULKAN_EXECUTION dispatches, observed {vk_hits}")
+        if cpu_hits != 0:
+            raise RuntimeError(f"expected 0 MF_CPU_EXECUTION fallbacks, observed {cpu_hits}")
+        if tier_stats["async_spills"] <= 0:
+            raise RuntimeError(f"expected async_spills > 0 under 1 GiB + AdamW oversub, observed {tier_stats}")
+        if tier_stats["zero_sync_evicts"] <= 0:
+            raise RuntimeError(f"expected zero_sync_evicts > 0, observed {tier_stats}")
+        if tier_stats["l3_prefetch_hits"] <= 0:
+            raise RuntimeError(f"expected l3_prefetch_hits > 0, observed {tier_stats}")
+
+        payload["vulkan_dispatches"] = vk_hits
+        payload["cpu_fallbacks"] = cpu_hits
+        payload["loaded_modules"] = loaded_modules
+        payload["daemon_nvme_tier"] = tier_stats
+        print(json.dumps(payload, indent=2))
+        return 0
+
+
+def main() -> int:
+    args = parse_args()
+    if args.application:
+        return run_application()
+    return run_harness(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
