@@ -1737,7 +1737,7 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
             block_x = UINT32_C(128);
             block_y = UINT32_C(1);
             block_z = UINT32_C(1);
-            grid_x = (fmha_bwd_rows[ph] + UINT32_C(127)) / UINT32_C(128);
+            grid_x = (fmha_bwd_rows[ph] + UINT32_C(3)) / UINT32_C(4);
             grid_y = UINT32_C(1);
             grid_z = UINT32_C(1);
             shared_memory_bytes = UINT32_C(0);
