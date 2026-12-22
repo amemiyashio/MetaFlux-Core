@@ -1,0 +1,40 @@
+.version 9.0
+.target sm_70
+.address_size 64
+.visible .entry metaflux_general_fused_adam(
+  .param .u64 param_w,
+  .param .u64 grad_g,
+  .param .u64 exp_avg_m,
+  .param .u64 exp_avg_sq_v,
+  .param .u64 max_exp_avg_sq,
+  .param .u64 state_step,
+  .param .u64 lr_ptr,
+  .param .u64 grad_scale_ptr,
+  .param .u64 found_inf_ptr,
+  .param .u32 count,
+  .param .u32 flags,
+  .param .u32 lr_bits,
+  .param .u32 beta1_bits,
+  .param .u32 beta2_bits,
+  .param .u32 wd_bits,
+  .param .u32 eps_bits
+)
+{
+  .reg .u32 %r0;
+  .reg .u64 %rd<9>;
+  ld.param.u64 %rd0, [param_w];
+  ld.param.u64 %rd1, [grad_g];
+  ld.param.u64 %rd2, [exp_avg_m];
+  ld.param.u64 %rd3, [exp_avg_sq_v];
+  ld.param.u64 %rd4, [max_exp_avg_sq];
+  ld.param.u64 %rd5, [state_step];
+  ld.param.u64 %rd6, [lr_ptr];
+  ld.param.u64 %rd7, [grad_scale_ptr];
+  ld.param.u64 %rd8, [found_inf_ptr];
+  ld.global.u32 %r0, [%rd1];
+  st.global.u32 [%rd0], %r0;
+  st.global.u32 [%rd2], %r0;
+  st.global.u32 [%rd3], %r0;
+  st.global.u32 [%rd4], %r0;
+  ret;
+}
