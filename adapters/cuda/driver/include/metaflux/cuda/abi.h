@@ -83,7 +83,31 @@ typedef enum CUstreamAttrID_enum {
 } CUstreamAttrID;
 typedef struct CUstreamAttrValue_st CUstreamAttrValue;
 typedef struct CUstreamBatchMemOpParams_st CUstreamBatchMemOpParams;
-typedef struct CUDA_MEMCPY2D_st CUDA_MEMCPY2D;
+typedef struct CUarray_st* CUarray;
+typedef enum CUmemorytype_enum {
+    CU_MEMORYTYPE_HOST = 0x01,
+    CU_MEMORYTYPE_DEVICE = 0x02,
+    CU_MEMORYTYPE_ARRAY = 0x03,
+    CU_MEMORYTYPE_UNIFIED = 0x04
+} CUmemorytype;
+typedef struct CUDA_MEMCPY2D_st {
+    size_t srcXInBytes;
+    size_t srcY;
+    CUmemorytype srcMemoryType;
+    const void* srcHost;
+    CUdeviceptr srcDevice;
+    CUarray srcArray;
+    size_t srcPitch;
+    size_t dstXInBytes;
+    size_t dstY;
+    CUmemorytype dstMemoryType;
+    void* dstHost;
+    CUdeviceptr dstDevice;
+    CUarray dstArray;
+    size_t dstPitch;
+    size_t WidthInBytes;
+    size_t Height;
+} CUDA_MEMCPY2D;
 
 typedef struct CUgraphEdgeData_st CUgraphEdgeData;
 typedef struct CUgraphNodeParams_st CUgraphNodeParams;
@@ -289,6 +313,13 @@ MF_CUDA_ABI_STATIC_ASSERT(offsetof(CUctxCreateParams, numExecAffinityParams) == 
                           "CUctxCreateParams count offset");
 MF_CUDA_ABI_STATIC_ASSERT(offsetof(CUctxCreateParams, cigParams) == 16,
                           "CUctxCreateParams CIG offset");
+MF_CUDA_ABI_STATIC_ASSERT(sizeof(CUDA_MEMCPY2D) == 128, "CUDA_MEMCPY2D ABI size");
+MF_CUDA_ABI_STATIC_ASSERT(offsetof(CUDA_MEMCPY2D, srcPitch) == 48,
+                          "CUDA_MEMCPY2D srcPitch offset");
+MF_CUDA_ABI_STATIC_ASSERT(offsetof(CUDA_MEMCPY2D, dstMemoryType) == 72,
+                          "CUDA_MEMCPY2D dstMemoryType offset");
+MF_CUDA_ABI_STATIC_ASSERT(offsetof(CUDA_MEMCPY2D, Height) == 120,
+                          "CUDA_MEMCPY2D Height offset");
 #undef MF_CUDA_ABI_STATIC_ASSERT
 
 typedef enum cudaError_enum {

@@ -1803,6 +1803,134 @@ int main(void) {
                           cuMemFree_v2(managed_ptr) == CUDA_SUCCESS,
                       114);
     }
+    /* Verify cuMemAllocPitch, cuMemsetD2D8/Async, and cuMemcpy2D/Async (H2D/D2D/D2H/H2H/UNIFIED). */
+    {
+      CUdeviceptr pitch_a = (CUdeviceptr)0;
+      CUdeviceptr pitch_b = (CUdeviceptr)0;
+      size_t pitch_bytes_a = (size_t)0;
+      size_t pitch_bytes_b = (size_t)0;
+      CUstream copy2d_stream = (CUstream)0;
+      unsigned char host_src[4 * 20];
+      unsigned char host_dst[4 * 20];
+      unsigned char host_h2h[4 * 20];
+      CUDA_MEMCPY2D c2d;
+      MF_TEST_REQUIRE(cuMemAllocPitch((CUdeviceptr*)0, &pitch_bytes_a, 12U, 4U, 4U) ==
+                              CUDA_ERROR_INVALID_VALUE &&
+                          cuMemAllocPitch(&pitch_a, (size_t*)0, 12U, 4U, 4U) ==
+                              CUDA_ERROR_INVALID_VALUE &&
+                          cuMemAllocPitch(&pitch_a, &pitch_bytes_a, 0U, 4U, 4U) ==
+                              CUDA_ERROR_INVALID_VALUE &&
+                          cuMemAllocPitch(&pitch_a, &pitch_bytes_a, 12U, 0U, 4U) ==
+                              CUDA_ERROR_INVALID_VALUE &&
+                          cuMemAllocPitch(&pitch_a, &pitch_bytes_a, 12U, 4U, 3U) ==
+                              CUDA_ERROR_INVALID_VALUE &&
+                          cuMemAllocPitch(&pitch_a, &pitch_bytes_a, 12U, 4U, 4U) == CUDA_SUCCESS &&
+                          pitch_bytes_a == (size_t)256 &&
+                          cuMemAllocPitch(&pitch_b, &pitch_bytes_b, 20U, 4U, 8U) == CUDA_SUCCESS &&
+                          pitch_bytes_b == (size_t)256 &&
+                          cuStreamCreate(&copy2d_stream, CU_STREAM_NON_BLOCKING) == CUDA_SUCCESS,
+                      115);
+      /* 2D memset: fill full 4x12 rect with 0x11 sync, then inner 2x6 rect with 0x7E async. */
+      MF_TEST_REQUIRE(cuMemsetD2D8((CUdeviceptr)0, 256U, 0x11U, 12U, 4U) ==
+                              CUDA_ERROR_INVALID_VALUE &&
+                          cuMemsetD2D8(pitch_a, 8U, 0x11U, 12U, 4U) == CUDA_ERROR_INVALID_VALUE &&
+                          cuMemsetD2D8(pitch_a, pitch_bytes_a, 0x11U, 12U, 4U) == CUDA_SUCCESS &&
+                          cuMemsetD2D8Async(pitch_a + pitch_bytes_a + 3U, pitch_bytes_a, 0x7EU, 6U,
+                                            2U, copy2d_stream) == CUDA_SUCCESS &&
+                          cuStreamSynchronize(copy2d_stream) == CUDA_SUCCESS,
+                      116);
+      (void)memset(host_dst, 0xCC, sizeof(host_dst));
+      (void)memset(&c2d, 0, sizeof(c2d));
+      c2d.srcMemoryType = CU_MEMORYTYPE_DEVICE;
+      c2d.srcDevice = pitch_a;
+      c2d.srcPitch = pitch_bytes_a;
+      c2d.dstMemoryType = CU_MEMORYTYPE_HOST;
+      c2d.dstHost = host_dst;
+      c2d.dstPitch = 20U;
+      c2d.WidthInBytes = 12U;
+      c2d.Height = 4U;
+      MF_TEST_REQUIRE(cuMemcpy2D((const CUDA_MEMCPY2D*)0) == CUDA_ERROR_INVALID_VALUE &&
+                          cuMemcpy2D(&c2d) == CUDA_SUCCESS,
+                      117);
+      for (size_t r = 0U; r < 4U; ++r) {
+        for (size_t c = 0U; c < 12U; ++c) {
+          const unsigned char want =
+              (r >= 1U && r <= 2U && c >= 3U && c < 9U) ? 0x7EU : 0x11U;
+          MF_TEST_REQUIRE(host_dst[r * 20U + c] == want, 118);
+        }
+        MF_TEST_REQUIRE(host_dst[r * 20U + 12U] == 0xCCU, 119);
+      }
+      /* 2D H2D -> D2DAsync (with X/Y offsets) -> D2HAsync -> H2H + UNIFIED verification. */
+      for (size_t i = 0U; i < sizeof(host_src); ++i) {
+        host_src[i] = (unsigned char)((i * 13U + 5U) & 0xFFU);
+      }
+      (void)memset(&c2d, 0, sizeof(c2d));
+      c2d.srcXInBytes = 4U;
+      c2d.srcY = 1U;
+      c2d.srcMemoryType = CU_MEMORYTYPE_HOST;
+      c2d.srcHost = host_src;
+      c2d.srcPitch = 20U;
+      c2d.dstXInBytes = 2U;
+      c2d.dstY = 0U;
+      c2d.dstMemoryType = CU_MEMORYTYPE_DEVICE;
+      c2d.dstDevice = pitch_a;
+      c2d.dstPitch = pitch_bytes_a;
+      c2d.WidthInBytes = 10U;
+      c2d.Height = 3U;
+      MF_TEST_REQUIRE(cuMemcpy2D(&c2d) == CUDA_SUCCESS, 120);
+      (void)memset(&c2d, 0, sizeof(c2d));
+      c2d.srcXInBytes = 2U;
+      c2d.srcY = 0U;
+      c2d.srcMemoryType = CU_MEMORYTYPE_UNIFIED;
+      c2d.srcDevice = pitch_a;
+      c2d.srcPitch = pitch_bytes_a;
+      c2d.dstXInBytes = 8U;
+      c2d.dstY = 1U;
+      c2d.dstMemoryType = CU_MEMORYTYPE_DEVICE;
+      c2d.dstDevice = pitch_b;
+      c2d.dstPitch = pitch_bytes_b;
+      c2d.WidthInBytes = 10U;
+      c2d.Height = 3U;
+      MF_TEST_REQUIRE(cuMemcpy2DAsync(&c2d, copy2d_stream) == CUDA_SUCCESS, 121);
+      (void)memset(host_dst, 0x00, sizeof(host_dst));
+      (void)memset(&c2d, 0, sizeof(c2d));
+      c2d.srcXInBytes = 8U;
+      c2d.srcY = 1U;
+      c2d.srcMemoryType = CU_MEMORYTYPE_DEVICE;
+      c2d.srcDevice = pitch_b;
+      c2d.srcPitch = pitch_bytes_b;
+      c2d.dstXInBytes = 0U;
+      c2d.dstY = 0U;
+      c2d.dstMemoryType = CU_MEMORYTYPE_HOST;
+      c2d.dstHost = host_dst;
+      c2d.dstPitch = 20U;
+      c2d.WidthInBytes = 10U;
+      c2d.Height = 3U;
+      MF_TEST_REQUIRE(cuMemcpy2DAsync(&c2d, copy2d_stream) == CUDA_SUCCESS &&
+                          cuStreamSynchronize(copy2d_stream) == CUDA_SUCCESS,
+                      122);
+      /* H2H 2D copy from host_dst -> host_h2h and ARRAY rejection check. */
+      (void)memset(host_h2h, 0xEE, sizeof(host_h2h));
+      (void)memset(&c2d, 0, sizeof(c2d));
+      c2d.srcMemoryType = CU_MEMORYTYPE_HOST;
+      c2d.srcHost = host_dst;
+      c2d.srcPitch = 20U;
+      c2d.dstMemoryType = CU_MEMORYTYPE_HOST;
+      c2d.dstHost = host_h2h;
+      c2d.dstPitch = 20U;
+      c2d.WidthInBytes = 10U;
+      c2d.Height = 3U;
+      MF_TEST_REQUIRE(cuMemcpy2D(&c2d) == CUDA_SUCCESS, 123);
+      for (size_t r = 0U; r < 3U; ++r) {
+        MF_TEST_REQUIRE(memcmp(host_h2h + r * 20U, host_src + (r + 1U) * 20U + 4U, 10U) == 0, 124);
+      }
+      c2d.srcMemoryType = CU_MEMORYTYPE_ARRAY;
+      MF_TEST_REQUIRE(cuMemcpy2D(&c2d) == CUDA_ERROR_NOT_SUPPORTED &&
+                          cuStreamDestroy_v2(copy2d_stream) == CUDA_SUCCESS &&
+                          cuMemFree_v2(pitch_b) == CUDA_SUCCESS &&
+                          cuMemFree_v2(pitch_a) == CUDA_SUCCESS,
+                      125);
+    }
     MF_TEST_REQUIRE(cuFuncSetAttribute((CUfunction)0, (CUfunction_attribute)8, 65536) ==
                             CUDA_ERROR_INVALID_HANDLE &&
                         cuFuncSetAttribute((CUfunction)(uintptr_t)0x1, (CUfunction_attribute)8,

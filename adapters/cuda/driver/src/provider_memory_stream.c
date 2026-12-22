@@ -689,6 +689,283 @@ CUresult cuMemsetD8Async(CUdeviceptr dstDevice, unsigned char uc, size_t N, CUst
   return mf_cuda_memset_d8(dstDevice, uc, N, hStream, UINT32_C(1));
 }
 
+CUresult cuMemAllocPitch(CUdeviceptr* dptr, size_t* pPitch, size_t WidthInBytes, size_t Height,
+                         unsigned int ElementSizeBytes) {
+  size_t pitch = (size_t)0;
+  size_t total_bytes = (size_t)0;
+  CUresult result = CUDA_SUCCESS;
+
+  if (dptr == (CUdeviceptr*)0 || pPitch == (size_t*)0 || WidthInBytes == (size_t)0 ||
+      Height == (size_t)0 ||
+      (ElementSizeBytes != UINT32_C(4) && ElementSizeBytes != UINT32_C(8) &&
+       ElementSizeBytes != UINT32_C(16))) {
+    return CUDA_ERROR_INVALID_VALUE;
+  }
+  if (WidthInBytes > SIZE_MAX - (size_t)255) {
+    return CUDA_ERROR_OUT_OF_MEMORY;
+  }
+  pitch = (WidthInBytes + (size_t)255) & ~(size_t)255;
+  if (pitch > SIZE_MAX / Height) {
+    return CUDA_ERROR_OUT_OF_MEMORY;
+  }
+  total_bytes = pitch * Height;
+  result = cuMemAlloc_v2(dptr, total_bytes);
+  if (result == CUDA_SUCCESS) {
+    *pPitch = pitch;
+  }
+  return result;
+}
+
+static CUresult mf_cuda_memset_d2d8(CUdeviceptr dst_device, size_t dst_pitch, unsigned char value,
+                                    size_t width, size_t height, CUstream stream,
+                                    uint32_t asynchronous) {
+  uint32_t context_index = UINT32_C(0);
+  mf_cuda_object* context = (mf_cuda_object*)0;
+  mf_cuda_object* stream_record = (mf_cuda_object*)0;
+  mf_cuda_object* memory = (mf_cuda_object*)0;
+  uint64_t offset = UINT64_C(0);
+  size_t span_bytes = (size_t)0;
+  CUresult result = CUDA_SUCCESS;
+
+  if (dst_device == (CUdeviceptr)0 || (height > (size_t)1 && dst_pitch < width)) {
+    return CUDA_ERROR_INVALID_VALUE;
+  }
+  if (width > (size_t)0 && height > (size_t)0) {
+    if (height > (size_t)1 &&
+        (dst_pitch > (SIZE_MAX - width) / (height - (size_t)1))) {
+      return CUDA_ERROR_INVALID_VALUE;
+    }
+    span_bytes = (height - (size_t)1) * dst_pitch + width;
+  }
+  mf_cuda_lock();
+  result = mf_cuda_require_locked();
+  if (result == CUDA_SUCCESS) {
+    result = mf_cuda_current_locked(&context_index, &context);
+  }
+  if (result == CUDA_SUCCESS) {
+    result = mf_cuda_stream_locked(stream, context_index, &stream_record);
+  }
+  if (result == CUDA_SUCCESS && stream_record != (mf_cuda_object*)0 &&
+      mf_cuda_graph_stream_is_capturing((uint32_t)(stream_record - mf_cuda_global.streams),
+                                        stream_record->generation) != 0) {
+    result = CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED;
+  }
+  if (result == CUDA_SUCCESS) {
+    result = mf_cuda_memory_locked(dst_device, span_bytes, &memory, &offset);
+  }
+  if (result == CUDA_SUCCESS && memory->owner_context != context_index) {
+    result = CUDA_ERROR_INVALID_CONTEXT;
+  }
+  mf_cuda_unlock();
+  if (result != CUDA_SUCCESS || width == (size_t)0 || height == (size_t)0) {
+    return result;
+  }
+  if (height == (size_t)1 || dst_pitch == width) {
+    return mf_cuda_memset_d8(dst_device, value, width * height, stream, asynchronous);
+  }
+  for (size_t row = (size_t)0; row < height && result == CUDA_SUCCESS; ++row) {
+    result = mf_cuda_memset_d8(dst_device + (CUdeviceptr)(row * dst_pitch), value, width, stream,
+                               asynchronous);
+  }
+  return result;
+}
+
+CUresult cuMemsetD2D8(CUdeviceptr dstDevice, size_t dstPitch, unsigned char uc, size_t Width,
+                      size_t Height) {
+  return mf_cuda_memset_d2d8(dstDevice, dstPitch, uc, Width, Height, (CUstream)0, UINT32_C(0));
+}
+
+CUresult cuMemsetD2D8Async(CUdeviceptr dstDevice, size_t dstPitch, unsigned char uc, size_t Width,
+                           size_t Height, CUstream hStream) {
+  return mf_cuda_memset_d2d8(dstDevice, dstPitch, uc, Width, Height, hStream, UINT32_C(1));
+}
+
+static CUresult mf_cuda_resolve_2d_endpoint_locked(CUmemorytype mem_type, const void* host_ptr,
+                                                   CUdeviceptr dev_ptr, uint32_t context_index,
+                                                   uint32_t* out_is_device,
+                                                   CUdeviceptr* out_dev_base,
+                                                   const unsigned char** out_host_base) {
+  if (mem_type == CU_MEMORYTYPE_HOST) {
+    if (host_ptr == (const void*)0) {
+      return CUDA_ERROR_INVALID_VALUE;
+    }
+    *out_is_device = UINT32_C(0);
+    *out_dev_base = (CUdeviceptr)0;
+    *out_host_base = (const unsigned char*)host_ptr;
+    return CUDA_SUCCESS;
+  }
+  if (mem_type == CU_MEMORYTYPE_DEVICE) {
+    if (dev_ptr == (CUdeviceptr)0) {
+      return CUDA_ERROR_INVALID_VALUE;
+    }
+    *out_is_device = UINT32_C(1);
+    *out_dev_base = dev_ptr;
+    *out_host_base = (const unsigned char*)0;
+    return CUDA_SUCCESS;
+  }
+  if (mem_type == CU_MEMORYTYPE_UNIFIED) {
+    mf_cuda_object* mem = (mf_cuda_object*)0;
+    uint64_t off = UINT64_C(0);
+    if (dev_ptr == (CUdeviceptr)0) {
+      return CUDA_ERROR_INVALID_VALUE;
+    }
+    if (mf_cuda_memory_locked(dev_ptr, (size_t)0, &mem, &off) == CUDA_SUCCESS &&
+        mem != (mf_cuda_object*)0) {
+      if (mem->owner_context != context_index) {
+        return CUDA_ERROR_INVALID_CONTEXT;
+      }
+      *out_is_device = UINT32_C(1);
+      *out_dev_base = dev_ptr;
+      *out_host_base = (const unsigned char*)0;
+    } else {
+      *out_is_device = UINT32_C(0);
+      *out_dev_base = (CUdeviceptr)0;
+      *out_host_base = (const unsigned char*)(uintptr_t)dev_ptr;
+    }
+    return CUDA_SUCCESS;
+  }
+  if (mem_type == CU_MEMORYTYPE_ARRAY) {
+    return CUDA_ERROR_NOT_SUPPORTED;
+  }
+  return CUDA_ERROR_INVALID_VALUE;
+}
+
+static CUresult mf_cuda_memcpy_2d(const CUDA_MEMCPY2D* pCopy, CUstream stream,
+                                  uint32_t asynchronous) {
+  uint32_t context_index = UINT32_C(0);
+  mf_cuda_object* context = (mf_cuda_object*)0;
+  mf_cuda_object* stream_record = (mf_cuda_object*)0;
+  uint32_t src_is_dev = UINT32_C(0);
+  uint32_t dst_is_dev = UINT32_C(0);
+  CUdeviceptr src_dev_base = (CUdeviceptr)0;
+  CUdeviceptr dst_dev_base = (CUdeviceptr)0;
+  const unsigned char* src_host_base = (const unsigned char*)0;
+  const unsigned char* dst_host_base_c = (const unsigned char*)0;
+  unsigned char* dst_host_base = (unsigned char*)0;
+  size_t width = (size_t)0;
+  size_t height = (size_t)0;
+  size_t src_pitch = (size_t)0;
+  size_t dst_pitch = (size_t)0;
+  size_t src_start_off = (size_t)0;
+  size_t dst_start_off = (size_t)0;
+  size_t src_span = (size_t)0;
+  size_t dst_span = (size_t)0;
+  CUresult result = CUDA_SUCCESS;
+
+  if (pCopy == (const CUDA_MEMCPY2D*)0) {
+    return CUDA_ERROR_INVALID_VALUE;
+  }
+  width = pCopy->WidthInBytes;
+  height = pCopy->Height;
+  src_pitch = (height <= (size_t)1 && pCopy->srcPitch == (size_t)0) ? width : pCopy->srcPitch;
+  dst_pitch = (height <= (size_t)1 && pCopy->dstPitch == (size_t)0) ? width : pCopy->dstPitch;
+  if (width > (size_t)0 && height > (size_t)0) {
+    if ((height > (size_t)1 && (src_pitch < width || dst_pitch < width)) ||
+        (pCopy->srcY > (size_t)0 && src_pitch > SIZE_MAX / pCopy->srcY) ||
+        (pCopy->dstY > (size_t)0 && dst_pitch > SIZE_MAX / pCopy->dstY)) {
+      return CUDA_ERROR_INVALID_VALUE;
+    }
+    const size_t src_y_off = pCopy->srcY * src_pitch;
+    const size_t dst_y_off = pCopy->dstY * dst_pitch;
+    if (pCopy->srcXInBytes > SIZE_MAX - src_y_off || pCopy->dstXInBytes > SIZE_MAX - dst_y_off) {
+      return CUDA_ERROR_INVALID_VALUE;
+    }
+    src_start_off = src_y_off + pCopy->srcXInBytes;
+    dst_start_off = dst_y_off + pCopy->dstXInBytes;
+    if ((height > (size_t)1 && src_pitch > (SIZE_MAX - width) / (height - (size_t)1)) ||
+        (height > (size_t)1 && dst_pitch > (SIZE_MAX - width) / (height - (size_t)1))) {
+      return CUDA_ERROR_INVALID_VALUE;
+    }
+    src_span = (height - (size_t)1) * src_pitch + width;
+    dst_span = (height - (size_t)1) * dst_pitch + width;
+  }
+
+  mf_cuda_lock();
+  result = mf_cuda_require_locked();
+  if (result == CUDA_SUCCESS) {
+    result = mf_cuda_current_locked(&context_index, &context);
+  }
+  if (result == CUDA_SUCCESS) {
+    result = mf_cuda_stream_locked(stream, context_index, &stream_record);
+  }
+  if (result == CUDA_SUCCESS) {
+    result = mf_cuda_resolve_2d_endpoint_locked(pCopy->srcMemoryType, pCopy->srcHost,
+                                                pCopy->srcDevice, context_index, &src_is_dev,
+                                                &src_dev_base, &src_host_base);
+  }
+  if (result == CUDA_SUCCESS) {
+    result = mf_cuda_resolve_2d_endpoint_locked(pCopy->dstMemoryType, pCopy->dstHost,
+                                                pCopy->dstDevice, context_index, &dst_is_dev,
+                                                &dst_dev_base, &dst_host_base_c);
+  }
+  if (result == CUDA_SUCCESS && width > (size_t)0 && height > (size_t)0) {
+    mf_cuda_object* mem = (mf_cuda_object*)0;
+    uint64_t off = UINT64_C(0);
+    if (src_is_dev != UINT32_C(0)) {
+      result = mf_cuda_memory_locked(src_dev_base + (CUdeviceptr)src_start_off, src_span, &mem,
+                                     &off);
+      if (result == CUDA_SUCCESS && mem->owner_context != context_index) {
+        result = CUDA_ERROR_INVALID_CONTEXT;
+      }
+    }
+    if (result == CUDA_SUCCESS && dst_is_dev != UINT32_C(0)) {
+      result = mf_cuda_memory_locked(dst_dev_base + (CUdeviceptr)dst_start_off, dst_span, &mem,
+                                     &off);
+      if (result == CUDA_SUCCESS && mem->owner_context != context_index) {
+        result = CUDA_ERROR_INVALID_CONTEXT;
+      }
+    }
+  }
+  mf_cuda_unlock();
+  if (result != CUDA_SUCCESS || width == (size_t)0 || height == (size_t)0) {
+    return result;
+  }
+
+  dst_host_base = (unsigned char*)(uintptr_t)dst_host_base_c;
+  const int contiguous =
+      (height == (size_t)1 || (src_pitch == width && dst_pitch == width)) ? 1 : 0;
+  if (src_is_dev == UINT32_C(0) && dst_is_dev == UINT32_C(0)) {
+    if (contiguous) {
+      (void)memmove(dst_host_base + dst_start_off, src_host_base + src_start_off, width * height);
+    } else {
+      for (size_t row = (size_t)0; row < height; ++row) {
+        (void)memmove(dst_host_base + dst_start_off + row * dst_pitch,
+                      src_host_base + src_start_off + row * src_pitch, width);
+      }
+    }
+    return CUDA_SUCCESS;
+  }
+
+  const uint32_t dir = (src_is_dev == UINT32_C(0))
+                           ? MF_CUDA_COPY_H2D
+                           : ((dst_is_dev == UINT32_C(0)) ? MF_CUDA_COPY_D2H : MF_CUDA_COPY_D2D);
+  if (contiguous) {
+    return mf_cuda_copy(dir, dst_is_dev ? (dst_dev_base + (CUdeviceptr)dst_start_off) : 0,
+                        dst_is_dev ? (void*)0 : (void*)(dst_host_base + dst_start_off),
+                        src_is_dev ? (src_dev_base + (CUdeviceptr)src_start_off) : 0,
+                        src_is_dev ? (const void*)0 : (const void*)(src_host_base + src_start_off),
+                        width * height, stream, asynchronous, UINT32_C(0));
+  }
+  for (size_t row = (size_t)0; row < height && result == CUDA_SUCCESS; ++row) {
+    const size_t s_off = src_start_off + row * src_pitch;
+    const size_t d_off = dst_start_off + row * dst_pitch;
+    result = mf_cuda_copy(dir, dst_is_dev ? (dst_dev_base + (CUdeviceptr)d_off) : 0,
+                          dst_is_dev ? (void*)0 : (void*)(dst_host_base + d_off),
+                          src_is_dev ? (src_dev_base + (CUdeviceptr)s_off) : 0,
+                          src_is_dev ? (const void*)0 : (const void*)(src_host_base + s_off),
+                          width, stream, asynchronous, UINT32_C(0));
+  }
+  return result;
+}
+
+CUresult cuMemcpy2D(const CUDA_MEMCPY2D* pCopy) {
+  return mf_cuda_memcpy_2d(pCopy, (CUstream)0, UINT32_C(0));
+}
+
+CUresult cuMemcpy2DAsync(const CUDA_MEMCPY2D* pCopy, CUstream hStream) {
+  return mf_cuda_memcpy_2d(pCopy, hStream, UINT32_C(1));
+}
+
 CUresult cuStreamAttachMemAsync(CUstream hStream, CUdeviceptr dptr, size_t length,
                                 unsigned int flags) {
   uint32_t context_index = UINT32_C(0);

@@ -817,17 +817,6 @@ CUresult cuGetExportTable(const void** ppExportTable, const CUuuid* pExportTable
 }
 
 
-CUresult cuMemAllocPitch(CUdeviceptr* dptr, size_t* pPitch, size_t WidthInBytes, size_t Height, unsigned int ElementSizeBytes) {
-  MF_STUB_TRACE;
-  (void)dptr;
-  (void)pPitch;
-  (void)WidthInBytes;
-  (void)Height;
-  (void)ElementSizeBytes;
-
-  return CUDA_ERROR_NOT_SUPPORTED;
-}
-
 CUresult cuMemFreeHost(void* p) {
   MF_STUB_TRACE;
   if (p != (void*)0) {
@@ -894,21 +883,6 @@ CUresult cuMemHostUnregister(void* p) {
   return CUDA_SUCCESS;
 }
 
-CUresult cuMemcpy2D(const CUDA_MEMCPY2D* pCopy) {
-  MF_STUB_TRACE;
-  (void)pCopy;
-
-  return CUDA_ERROR_NOT_SUPPORTED;
-}
-
-CUresult cuMemcpy2DAsync(const CUDA_MEMCPY2D* pCopy, CUstream hStream) {
-  MF_STUB_TRACE;
-  (void)pCopy;
-  (void)hStream;
-
-  return CUDA_ERROR_NOT_SUPPORTED;
-}
-
 CUresult cuMemcpy3D(const CUDA_MEMCPY3D* pCopy) {
   MF_STUB_TRACE;
   (void)pCopy;
@@ -942,29 +916,6 @@ CUresult cuMemcpyPeerAsync(CUdeviceptr dstDevice, CUcontext dstContext, CUdevice
   (void)srcDevice;
   (void)srcContext;
   (void)ByteCount;
-  (void)hStream;
-
-  return CUDA_ERROR_NOT_SUPPORTED;
-}
-
-CUresult cuMemsetD2D8(CUdeviceptr dstDevice, size_t dstPitch, unsigned char uc, size_t Width, size_t Height) {
-  MF_STUB_TRACE;
-  (void)dstDevice;
-  (void)dstPitch;
-  (void)uc;
-  (void)Width;
-  (void)Height;
-
-  return CUDA_ERROR_NOT_SUPPORTED;
-}
-
-CUresult cuMemsetD2D8Async(CUdeviceptr dstDevice, size_t dstPitch, unsigned char uc, size_t Width, size_t Height, CUstream hStream) {
-  MF_STUB_TRACE;
-  (void)dstDevice;
-  (void)dstPitch;
-  (void)uc;
-  (void)Width;
-  (void)Height;
   (void)hStream;
 
   return CUDA_ERROR_NOT_SUPPORTED;
