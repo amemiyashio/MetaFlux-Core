@@ -153,6 +153,70 @@ static float cpu_q4k_row_dot(const uint8_t* row, const float* x) {
   return cpu_q4k_row_dot_k(row, x, Q4K_BLOCKS_PER_ROW);
 }
 
+/* Deterministic GGML Q6_K block (210 B / 256 elems: ql[128] + qh[64] + scales[16] + f16 d). */
+#define Q6K_BLOCK_BYTES 210U
+#define Q6K_ROW_BYTES (Q4K_BLOCKS_PER_ROW * Q6K_BLOCK_BYTES)
+#define Q6K_EXPERT_BYTES (MOE_N * Q6K_ROW_BYTES) /* 768 * 1680 = 1,290,240 B = 1,260 KiB */
+
+static void fill_q6k_expert(uint32_t layer_id, uint32_t expert_id, uint8_t* dst) {
+  uint32_t s = 0x5A3C9611U ^ (layer_id * 2654435761U) ^ (expert_id * 2246822519U);
+  for (uint32_t r = 0U; r < MOE_N; ++r) {
+    uint8_t* row = dst + (size_t)r * Q6K_ROW_BYTES;
+    for (uint32_t b = 0U; b < Q4K_BLOCKS_PER_ROW; ++b) {
+      uint8_t* blk = row + (size_t)b * Q6K_BLOCK_BYTES;
+      uint8_t* ql = blk;
+      uint8_t* qh = blk + 128U;
+      int8_t* sc = (int8_t*)(blk + 192U);
+      for (uint32_t i = 0U; i < 128U; ++i) {
+        s = s * 1664525U + 1013904223U;
+        ql[i] = (uint8_t)(s >> 24U);
+      }
+      for (uint32_t i = 0U; i < 64U; ++i) {
+        s = s * 1664525U + 1013904223U;
+        qh[i] = (uint8_t)(s >> 24U);
+      }
+      for (uint32_t i = 0U; i < 16U; ++i) {
+        s = s * 1664525U + 1013904223U;
+        sc[i] = (int8_t)(((int)((s >> 24U) % 19U)) - 9);
+      }
+      const float d = 0.004f + (float)((layer_id + expert_id + r + b) % 7U) * 0.001f;
+      const uint16_t dh = f32_to_f16(d);
+      blk[208U] = (uint8_t)(dh & 0xFFU);
+      blk[209U] = (uint8_t)(dh >> 8U);
+    }
+  }
+}
+
+static float cpu_q6k_row_dot(const uint8_t* row, const float* x) {
+  double acc = 0.0;
+  for (uint32_t b = 0U; b < Q4K_BLOCKS_PER_ROW; ++b) {
+    const uint8_t* blk = row + (size_t)b * Q6K_BLOCK_BYTES;
+    const uint8_t* ql = blk;
+    const uint8_t* qh = blk + 128U;
+    const int8_t* sc = (const int8_t*)(blk + 192U);
+    const uint16_t dh = (uint16_t)((uint16_t)blk[208U] | ((uint16_t)blk[209U] << 8U));
+    const double d = (double)f16_to_f32(dh);
+    for (uint32_t h = 0U; h < 2U; ++h) {
+      const uint8_t* qlh = ql + h * 64U;
+      const uint8_t* qhh = qh + h * 32U;
+      const int8_t* sch = sc + h * 8U;
+      const float* xb = x + b * 256U + h * 128U;
+      for (uint32_t l = 0U; l < 32U; ++l) {
+        const uint32_t is = l >> 4U;
+        const int q1 = (int)((qlh[l] & 0x0FU) | (((qhh[l] >> 0U) & 3U) << 4U)) - 32;
+        const int q2 = (int)((qlh[l + 32U] & 0x0FU) | (((qhh[l] >> 2U) & 3U) << 4U)) - 32;
+        const int q3 = (int)((qlh[l] >> 4U) | (((qhh[l] >> 4U) & 3U) << 4U)) - 32;
+        const int q4 = (int)((qlh[l + 32U] >> 4U) | (((qhh[l] >> 6U) & 3U) << 4U)) - 32;
+        acc += d * (double)sch[is + 0U] * (double)q1 * (double)xb[l + 0U];
+        acc += d * (double)sch[is + 2U] * (double)q2 * (double)xb[l + 32U];
+        acc += d * (double)sch[is + 4U] * (double)q3 * (double)xb[l + 64U];
+        acc += d * (double)sch[is + 6U] * (double)q4 * (double)xb[l + 96U];
+      }
+    }
+  }
+  return (float)acc;
+}
+
 int main(void) {
   if (mf_vk_direct_init() != 0) {
     fprintf(stderr, "test_vulkan_moe_q4k_nvme: Vulkan-Uni init failed\n");
@@ -743,6 +807,200 @@ int main(void) {
     snprintf(seg3, sizeof(seg3), "%s/moe_experts.seg", t3_dir);
     unlink(seg3);
     rmdir(t3_dir);
+  }
+
+  /* ============================================================================
+   * Phase 5: LIVE 3-Tier Q6_K (ffn_down_exps, 1,260 KiB/expert) MoE Verification
+   * (16L x 64 Q6_K experts = 1,260 MiB NVMe / 3.00 GiB F16-eq over 19.7 MiB
+   * GPU-Native HostCached L1 = 64.0x phys / 156.0x F16-eq + 256 MiB Zero-Copy L2):
+   * proves real Q4_K_M down_exps 2-block 64-bit Q6_K GPU + 8-wave NVMe bandwidth!
+   * ============================================================================ */
+  {
+    enum { Q6K_LAYERS = 16U };
+    char t6_tmpl[512];
+    char* t6_dir = make_temp_dir(t6_tmpl, sizeof(t6_tmpl), "moeq6k_l2zc");
+    assert(t6_dir != NULL);
+
+    const size_t q6_exp_al = ((size_t)Q6K_EXPERT_BYTES + 4095U) & ~((size_t)4095U);
+    const size_t q6_l1_bytes = (size_t)MOE_HOT_SLOTS * q6_exp_al;
+    void* q6_l1_host = NULL;
+    uint64_t q6_l1_va = 0ULL;
+    assert(mf_vk_direct_alloc_host_cached(q6_l1_bytes, &q6_l1_host, &q6_l1_va) == 0);
+
+    mf_moe_tier_opts_t m6opts;
+    mf_moe_tier_opts_init_default(&m6opts, t6_dir, Q6K_LAYERS, MOE_EXPERTS, Q6K_EXPERT_BYTES);
+    m6opts.explicit_config = &cfg;
+    m6opts.gpu_register = vk_gpu_reg;
+    m6opts.gpu_unregister = vk_gpu_unreg;
+    m6opts.hot_expert_slots = MOE_HOT_SLOTS;
+    m6opts.l2_cache_bytes = 256ULL * 1024ULL * 1024ULL;
+    m6opts.l2_gpu_direct = 1U;
+    m6opts.l1_external_host_ptr = q6_l1_host;
+    m6opts.l1_external_gpu_va = q6_l1_va;
+    m6opts.l1_promote_threshold = 2U;
+
+    mf_moe_tier_t* tier6 = NULL;
+    assert(mf_moe_tier_open(&m6opts, &tier6) == MF_KV_OK && tier6 != NULL);
+    mf_moe_tier_stats_t ms6_0;
+    mf_moe_tier_get_stats(tier6, &ms6_0);
+    assert(ms6_0.gpu_va_registered == 1U && ms6_0.base_gpu_va == q6_l1_va);
+    assert(ms6_0.l2_gpu_va_registered == 1U && ms6_0.l2_gpu_va != 0ULL);
+
+    uint8_t* lbuf6 = (uint8_t*)malloc((size_t)MOE_EXPERTS * (size_t)Q6K_EXPERT_BYTES);
+    assert(lbuf6 != NULL);
+    const uint64_t t_st6 = now_us();
+    for (uint32_t l = 0U; l < Q6K_LAYERS; ++l) {
+      for (uint32_t e = 0U; e < MOE_EXPERTS; ++e) {
+        fill_q6k_expert(l, e, lbuf6 + (size_t)e * (size_t)Q6K_EXPERT_BYTES);
+      }
+      assert(mf_moe_tier_store_experts_batch(tier6, l, 0U, MOE_EXPERTS, lbuf6,
+                                             Q6K_EXPERT_BYTES, Q6K_EXPERT_BYTES) == MF_KV_OK);
+    }
+    const uint64_t st6_us = now_us() - t_st6;
+
+    void* x6_host = NULL;
+    uint64_t x6_va = 0ULL;
+    assert(mf_vk_direct_alloc(MOE_K * sizeof(float), &x6_host, &x6_va) == 0);
+    float* x6 = (float*)x6_host;
+    for (uint32_t k = 0U; k < MOE_K; ++k) {
+      x6[k] = (float)(((int)((k * 23U + 7U) % 89U)) - 44) * 0.02f;
+    }
+    const size_t o6_layer_bytes = (size_t)MOE_N * MOE_TOPK * sizeof(float);
+    const size_t id6_stride = 64U;
+    void* o6_host = NULL;
+    uint64_t o6_va = 0ULL;
+    assert(mf_vk_direct_alloc((size_t)Q6K_LAYERS * o6_layer_bytes, &o6_host, &o6_va) == 0);
+    void* id6_host = NULL;
+    uint64_t id6_va = 0ULL;
+    assert(mf_vk_direct_alloc((size_t)Q6K_LAYERS * id6_stride, &id6_host, &id6_va) == 0);
+
+    uint32_t routed6[Q6K_LAYERS][MOE_TOPK];
+    for (uint32_t l = 0U; l < Q6K_LAYERS; ++l) {
+      for (uint32_t s = 0U; s < MOE_TOPK; ++s) {
+        routed6[l][s] = ((l * 5U + s * 7U + 1U) % MOE_EXPERTS);
+      }
+    }
+
+    double m6_ms[3] = {0.0, 0.0, 0.0};
+    uint64_t m6_dma[3] = {0ULL, 0ULL, 0ULL};
+    uint64_t m6_l2zc[3] = {0ULL, 0ULL, 0ULL};
+    uint64_t m6_l1hit[3] = {0ULL, 0ULL, 0ULL};
+    for (int pass = 0; pass < 3; ++pass) {
+      mf_moe_tier_stats_t sb;
+      mf_moe_tier_get_stats(tier6, &sb);
+      const uint64_t t0 = now_us();
+      mf_vk_queue_set_graph_async(true);
+      enum { Q6_DEPTH = 6U };
+      mf_moe_prefetch_handle_t ph6[8];
+      uint32_t m_pushed = 0U;
+      while (m_pushed < Q6_DEPTH && m_pushed < Q6K_LAYERS) {
+        assert(mf_moe_tier_begin_prefetch(tier6, m_pushed, routed6[m_pushed], MOE_TOPK,
+                                          0ULL, &ph6[m_pushed & 7U]) == MF_KV_OK);
+        m_pushed++;
+      }
+      for (uint32_t l = 0U; l < Q6K_LAYERS; ++l) {
+        mf_moe_expert_view_t views6[MOE_TOPK];
+        assert(mf_moe_tier_finish_prefetch(tier6, &ph6[l & 7U], views6) == MF_KV_OK);
+        if (m_pushed < Q6K_LAYERS) {
+          assert(mf_moe_tier_begin_prefetch(tier6, m_pushed, routed6[m_pushed], MOE_TOPK,
+                                            0ULL, &ph6[m_pushed & 7U]) == MF_KV_OK);
+          m_pushed++;
+        }
+        int32_t* ids = (int32_t*)((uint8_t*)id6_host + (size_t)l * id6_stride);
+        for (uint32_t s = 0U; s < MOE_TOPK; ++s) {
+          ids[s] = (int32_t)views6[s].hot_slot_id;
+        }
+        mf_compute_mul_mat_id_l2_request req6;
+        memset(&req6, 0, sizeof(req6));
+        req6.base.dst = o6_va + (uint64_t)l * (uint64_t)o6_layer_bytes;
+        req6.base.as = ms6_0.base_gpu_va;
+        req6.base.b = x6_va;
+        req6.base.ids = id6_va + (uint64_t)l * (uint64_t)id6_stride;
+        req6.base.as_nb1 = Q6K_ROW_BYTES;
+        req6.base.as_nb2 = ms6_0.expert_bytes_aligned;
+        req6.base.b_nb1 = MOE_K * sizeof(float);
+        req6.base.b_nb2 = MOE_K * sizeof(float);
+        req6.base.ids_nb1 = MOE_TOPK * sizeof(int32_t);
+        req6.base.dst_nb1 = MOE_N * sizeof(float);
+        req6.base.dst_nb2 = (uint64_t)MOE_TOPK * MOE_N * sizeof(float);
+        req6.base.k = MOE_K;
+        req6.base.n = MOE_N;
+        req6.base.n_experts = MOE_HOT_SLOTS;
+        req6.base.n_used = MOE_TOPK;
+        req6.base.b_ne1 = 1U;
+        req6.base.n_tokens = 1U;
+        const uint32_t nb_flag = (l > 0U) ? 32U : 0U;
+        req6.base.flags = (pass == 0) ? (5U | 16U | nb_flag) : (5U | nb_flag);
+        req6.as_l2 = ms6_0.l2_gpu_va;
+        req6.n_l2_experts = ms6_0.l2_expert_slots;
+        assert(mf_compute_vk_invoke(&ctx, MF_COMPUTE_GEMM, &req6, sizeof(req6),
+                                    NULL, 0U) == MF_BACKEND_SUCCESS);
+      }
+      assert(mf_vk_queue_flush());
+      mf_vk_queue_set_graph_async(false);
+      for (uint32_t l = 0U; l < Q6K_LAYERS; ++l) {
+        assert(mf_moe_tier_unpin_experts(tier6, l, routed6[l], MOE_TOPK) == MF_KV_OK);
+      }
+      const uint64_t dt_us = now_us() - t0;
+      mf_moe_tier_stats_t sa;
+      mf_moe_tier_get_stats(tier6, &sa);
+      assert(sa.pinned_experts == 0U);
+      m6_ms[pass] = (double)dt_us / 1000.0;
+      m6_dma[pass] = sa.bytes_dma_read - sb.bytes_dma_read;
+      m6_l2zc[pass] = sa.l2_zero_copy_hits - sb.l2_zero_copy_hits;
+      m6_l1hit[pass] = sa.hot_hits - sb.hot_hits;
+    }
+
+    assert(m6_dma[0] == (uint64_t)Q6K_LAYERS * MOE_TOPK * ms6_0.expert_bytes_aligned);
+    assert(m6_dma[1] == 0ULL && m6_dma[2] == 0ULL);
+    assert(m6_l1hit[2] == (uint64_t)MOE_HOT_SLOTS);
+    assert(m6_l2zc[2] == (uint64_t)Q6K_LAYERS * MOE_TOPK - (uint64_t)MOE_HOT_SLOTS);
+
+    float worst6_err = 0.0f;
+    for (uint32_t l = 0U; l < Q6K_LAYERS; ++l) {
+      for (uint32_t s = 0U; s < MOE_TOPK; ++s) {
+        fill_q6k_expert(l, routed6[l][s], lbuf6);
+        const float* got = (const float*)o6_host + ((size_t)l * MOE_TOPK + s) * MOE_N;
+        for (uint32_t r = 0U; r < MOE_N; ++r) {
+          const float ref = cpu_q6k_row_dot(lbuf6 + (size_t)r * Q6K_ROW_BYTES, x6);
+          const float err = fabsf(got[r] - ref);
+          if (err > worst6_err) worst6_err = err;
+        }
+      }
+    }
+    assert(isfinite(worst6_err) && worst6_err < 1e-3f);
+
+    const double q6_nvme_mib = ((double)Q6K_LAYERS * MOE_EXPERTS * Q6K_EXPERT_BYTES) / (1024.0 * 1024.0);
+    const double q6_l1_mib = (double)q6_l1_bytes / (1024.0 * 1024.0);
+    const double q6_act_phys_gib = (double)m6_dma[0] / (1024.0 * 1024.0 * 1024.0);
+    const double q6_act_f16_gib =
+        ((double)Q6K_LAYERS * MOE_TOPK * (double)MOE_K * (double)MOE_N * 2.0) /
+        (1024.0 * 1024.0 * 1024.0);
+    printf("\n=== LIVE 3-Tier Q6_K MoE down_exps (16L: 8-Wave NVMe <-> 256 MiB L2 <-> %.1f MiB HostCached L1) ===\n",
+           q6_l1_mib);
+    printf("  Overcommit: 16L x 64 Q6_K experts = %.1f MiB NVMe (3.00 GiB F16-eq) over %.1f MiB HostCached L1\n"
+           "              -> %.1fx physical / %.1fx F16-equiv L1 overcommit! (L2 @ 0x%llx, store=%.1f ms)\n",
+           q6_nvme_mib, q6_l1_mib, q6_nvme_mib / q6_l1_mib, (3.0 * 1024.0) / q6_l1_mib,
+           (unsigned long long)ms6_0.l2_gpu_va, (double)st6_us / 1000.0);
+    printf("  Pass 0 (Cold NVMe->L2 Direct DMA): %.2f ms | DMA=%.1f MiB (%.1f MiB F16-eq) | phys=%.2f GB/s | F16-eq=%.2f GB/s\n",
+           m6_ms[0], (double)m6_dma[0] / (1024.0 * 1024.0), q6_act_f16_gib * 1024.0,
+           q6_act_phys_gib / (m6_ms[0] / 1000.0), q6_act_f16_gib / (m6_ms[0] / 1000.0));
+    printf("  Pass 2 (Active L1+L2 Zero-Copy):   %.2f ms | 0 B copy, 0 B DMA (%llu HostCached L1 + %llu L2 zc_hits) | phys=%.2f GB/s | F16-eq=%.2f GB/s\n",
+           m6_ms[2], (unsigned long long)m6_l1hit[2], (unsigned long long)m6_l2zc[2],
+           q6_act_phys_gib / (m6_ms[2] / 1000.0), q6_act_f16_gib / (m6_ms[2] / 1000.0));
+    printf("  Accuracy:   %u floats verified vs f64 Q6_K CPU ref | worst_err=%.3e (PASS)\n",
+           Q6K_LAYERS * MOE_TOPK * MOE_N, (double)worst6_err);
+
+    mf_vk_direct_free(id6_host, (size_t)Q6K_LAYERS * id6_stride);
+    mf_vk_direct_free(o6_host, (size_t)Q6K_LAYERS * o6_layer_bytes);
+    mf_vk_direct_free(x6_host, MOE_K * sizeof(float));
+    free(lbuf6);
+    mf_moe_tier_close(tier6);
+    mf_vk_direct_free(q6_l1_host, q6_l1_bytes);
+    char seg6[512];
+    snprintf(seg6, sizeof(seg6), "%s/moe_experts.seg", t6_dir);
+    unlink(seg6);
+    rmdir(t6_dir);
   }
 
   printf("metaflux.vulkan-uni.moe-q4k-nvme-tier: ALL PASSED\n");

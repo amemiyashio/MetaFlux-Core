@@ -729,32 +729,54 @@ int main(void) {
   rmdir(pager_dir);
 
   /* ============================================================================
-   * Phase 2, 3 & 4: EXTREME OVERCOMMIT 256K-Context (14.00 GiB F16-eq -> 3,715x),
-   * 1M-Context (56.00 GiB F16-eq -> 14,858x), & 4M-Context (4,194,304 tokens x
-   * 28 layers = 224.00 GiB F16-eq / 91.00 GiB K=Q8_0, V=Q4_0 -> 59,432x F16-equiv
-   * / 24,144x physical virtual overcommit! 1,835,008 indexed pages routed via
-   * exact spherical ball-bound AVX-512 pruning) streaming through a strictly
-   * bounded 3.86 MiB (76-slot) GPU L1 slab + 128 MiB Zero-Copy GPU-Direct L2 BDA!
+   * Phase 2, 3, 4 & 5: ACTIVE 3-TIER ULTRA-EXTREME OVERCOMMIT
+   * (8-Wave NVMe <-> Zero-Copy ImportedHost L2 <-> GPU-Native HostCached L1 Hot-Promotion):
+   *   - Case 0: 256K-Context (14.00 GiB F16-eq -> 3,715x F16 / 1,509x phys)
+   *   - Case 1: 1M-Context   (56.00 GiB F16-eq -> 14,858x F16 / 6,036x phys)
+   *   - Case 2: 4M-Context   (224.00 GiB F16-eq -> 59,433x F16 / 24,145x phys)
+   *   - Case 3: 8M-Context   (8,388,608 tok x 28L = 448.00 GiB F16-eq / 182.00 GiB Q8K/Q4V
+   *                           -> 118,866x F16 / 48,290x phys over 3.86 MiB HostCached L1,
+   *                           3,670,016 indexed pages + 1.9x BOUNDED 24 MiB L2 THRASH!)
    * ============================================================================ */
-  for (int kv_tier_case = 0; kv_tier_case < 3; ++kv_tier_case) {
+  for (int kv_tier_case = 0; kv_tier_case < 4; ++kv_tier_case) {
     enum {
-      V256_HOT_SLOTS = 76U,       /* 76 x 52 KiB = 3.86 MiB (< 4.0 MiB GPU L1 slab) */
+      V256_HOT_SLOTS = 76U,       /* 76 x 52 KiB = 3.86 MiB (< 4.0 MiB GPU-Native HostCached L1) */
       V256_K_ROW_BYTES = 136U,    /* 4 x 34 B Q8_0 blocks */
       V256_V_ROW_BYTES = 72U,     /* 4 x 18 B Q4_0 blocks */
       V256_K_PAGE_BYTES = N_HEAD_KV * PAGE_TOKENS * V256_K_ROW_BYTES, /* 34,816 B */
       V256_V_PAGE_BYTES = N_HEAD_KV * PAGE_TOKENS * V256_V_ROW_BYTES, /* 18,432 B */
       V256_PAGE_BYTES = V256_K_PAGE_BYTES + V256_V_PAGE_BYTES         /* 53,248 B = 52 KiB */
     };
-    const uint32_t v_pages =
-        (kv_tier_case == 0) ? 4096U : ((kv_tier_case == 1) ? 16384U : 65536U); /* 256K / 1M / 4M */
-    const char* ctx_label =
-        (kv_tier_case == 0) ? "256K" : ((kv_tier_case == 1) ? "1M" : "4M");
+    const uint32_t v_pages = (kv_tier_case == 0)
+                                 ? 4096U
+                                 : ((kv_tier_case == 1)
+                                        ? 16384U
+                                        : ((kv_tier_case == 2) ? 65536U : 131072U));
+    const char* ctx_label = (kv_tier_case == 0)
+                                ? "256K"
+                                : ((kv_tier_case == 1)
+                                       ? "1M"
+                                       : ((kv_tier_case == 2) ? "4M" : "8M"));
+    const int bounded_l2_kv = (kv_tier_case == 3) ? 1 : 0;
+    const uint64_t l2_kv_bytes =
+        bounded_l2_kv ? (24ULL * 1024ULL * 1024ULL) : (128ULL * 1024ULL * 1024ULL);
 
     char p256_tmpl[512];
     char* p256_dir = make_temp_dir(
         p256_tmpl, sizeof(p256_tmpl),
-        (kv_tier_case == 0) ? "256k_l2zc" : ((kv_tier_case == 1) ? "1m_l2zc" : "4m_l2zc"));
+        (kv_tier_case == 0)
+            ? "256k_l2zc"
+            : ((kv_tier_case == 1)
+                   ? "1m_l2zc"
+                   : ((kv_tier_case == 2) ? "4m_l2zc" : "8m_l2thrash")));
     assert(p256_dir != NULL);
+
+    /* Allocate a true GPU-Native HostCached Tier-1 L1 BO (3.86 MiB) so Zipfian-hot KV pages
+     * auto-promote from Tier-2 ImportedHost L2 -> Tier-1 HostCached L1 with 0 NVMe writeback! */
+    const size_t l1_kv_bytes = (size_t)V256_HOT_SLOTS * (size_t)V256_PAGE_BYTES;
+    void* l1_kv_host = NULL;
+    uint64_t l1_kv_va = 0ULL;
+    assert(mf_vk_direct_alloc_host_cached(l1_kv_bytes, &l1_kv_host, &l1_kv_va) == 0);
 
     mf_kv_pager_opts_t popts2;
     mf_kv_pager_opts_init_default(&popts2, p256_dir);
@@ -762,17 +784,21 @@ int main(void) {
     popts2.gpu_register = vk_gpu_reg;
     popts2.gpu_unregister = vk_gpu_unreg;
     popts2.override_page_bytes = V256_PAGE_BYTES;
-    popts2.override_hot_pool_bytes = (uint64_t)V256_HOT_SLOTS * (uint64_t)V256_PAGE_BYTES;
+    popts2.override_hot_pool_bytes = (uint64_t)l1_kv_bytes;
     popts2.override_cold_cap_bytes = 256ULL * 1024ULL * 1024ULL;
     popts2.max_virtual_pages = 131072U;
-    popts2.l2_cache_bytes = 128ULL * 1024ULL * 1024ULL;
+    popts2.l2_cache_bytes = l2_kv_bytes;
     popts2.l2_gpu_direct = 1U;
+    popts2.l1_external_host_ptr = l1_kv_host;
+    popts2.l1_external_gpu_va = l1_kv_va;
+    popts2.l1_promote_threshold = 2U;
 
     mf_kv_pager_t* pager2 = NULL;
     assert(mf_kv_pager_open(&popts2, &pager2) == MF_KV_OK && pager2 != NULL);
     mf_kv_pager_stats_t ps2_0;
     mf_kv_pager_get_stats(pager2, &ps2_0);
-    assert(ps2_0.gpu_va_registered == 1U && ps2_0.base_gpu_va != 0ULL);
+    assert(ps2_0.gpu_va_registered == 1U && ps2_0.base_gpu_va == l1_kv_va);
+    assert(ps2_0.l1_external_backing == 1U);
     assert(ps2_0.l2_gpu_va_registered == 1U && ps2_0.l2_gpu_va != 0ULL);
     assert(ps2_0.hot_slot_count == V256_HOT_SLOTS);
 
@@ -781,13 +807,16 @@ int main(void) {
     ropts2.sink_pages = SINK_PAGES;
     ropts2.recent_pages = RECENT_PAGES;
     ropts2.min_sparse_ctx_tokens = 8192U;
-    ropts2.max_indexed_pages =
-        (kv_tier_case == 0) ? 131072U : ((kv_tier_case == 1) ? 1048576U : 2097152U);
+    ropts2.max_indexed_pages = (kv_tier_case == 0)
+                                   ? 131072U
+                                   : ((kv_tier_case == 1)
+                                          ? 1048576U
+                                          : ((kv_tier_case == 2) ? 2097152U : 4194304U));
     mf_kv_sparse_router_t* router2 = NULL;
     assert(mf_kv_sparse_router_create(&ropts2, pager2, &router2) == MF_KV_OK && router2 != NULL);
     mf_kv_sparse_router_set_approx_scores(router2, 1);
 
-    /* Quantize deterministic 256K / 1M KV page into native 52 KiB (K=Q8_0, V=Q4_0) layout. */
+    /* Quantize deterministic 256K / 1M / 4M / 8M KV page into native 52 KiB (K=Q8_0, V=Q4_0) layout. */
     const uint64_t seq2 = (uint64_t)v_pages * (uint64_t)PAGE_TOKENS;
     uint8_t* stage2 = NULL;
     assert(posix_memalign((void**)&stage2, 4096U, (size_t)POPULATED_PER_LAYER * V256_PAGE_BYTES) == 0);
@@ -800,13 +829,19 @@ int main(void) {
       memset(is_pop2, 0, v_pages);
       for (uint32_t c = 0U; c < SINK_PAGES; ++c) is_pop2[c] = 1U;
       for (uint32_t c = v_pages - RECENT_PAGES; c < v_pages; ++c) is_pop2[c] = 1U;
-      const uint32_t needle2 =
-          (kv_tier_case == 0) ? (256U + 120U * l)
-                              : ((kv_tier_case == 1) ? (1024U + 500U * l) : (2048U + 2000U * l));
+      const uint32_t needle2 = (kv_tier_case == 0)
+                                   ? (256U + 120U * l)
+                                   : ((kv_tier_case == 1)
+                                          ? (1024U + 500U * l)
+                                          : ((kv_tier_case == 2) ? (2048U + 2000U * l)
+                                                                 : (4096U + 4000U * l)));
       is_pop2[needle2] = 1U;
       uint32_t h_added = 0U;
-      const uint32_t h_stride =
-          (kv_tier_case == 0) ? 72U : ((kv_tier_case == 1) ? 240U : 960U);
+      const uint32_t h_stride = (kv_tier_case == 0)
+                                    ? 72U
+                                    : ((kv_tier_case == 1)
+                                           ? 240U
+                                           : ((kv_tier_case == 2) ? 960U : 1920U));
       for (uint32_t h = 0U; h < 256U && h_added < HAYSTACK_POPULATED; ++h) {
         uint32_t c = 16U + h * h_stride + (l % 7U);
         if (c < v_pages - RECENT_PAGES && !is_pop2[c]) {
@@ -946,28 +981,28 @@ int main(void) {
       assert(mf_vk_queue_flush());
     }
 
-    /* Run 3 full 28-layer 256K passes (async overlapped GPU + NVMe, single end-of-step flush!):
-     *   Pass 0: 100% Cold NVMe -> Zero-Copy GPU-Direct L2 Direct DMA (896 faults = 45.5 MiB / 112 MiB F16-eq)
-     *   Pass 1: Warmup Zero-Copy GPU-Direct Host-DRAM L2 Hit (0 B CPU copy, 0 B NVMe DMA)
-     *   Pass 2: Steady Zero-Copy GPU-Direct Host-DRAM L2 Hit (0 B CPU copy, 0 B NVMe DMA) */
+    /* Run 3 passes (or 2 passes under bounded-24MiB-L2 thrash):
+     *   Pass 0: 100% Cold NVMe -> Zero-Copy GPU-Direct L2 Direct DMA (896 faults = 45.5 MiB)
+     *   Pass 1: Zipfian L2 -> GPU-Native HostCached L1 hot-promotion (or bounded-L2 thrash stream)
+     *   Pass 2: Active 3-Tier Zero-Copy Decode (76 HostCached L1 + 820 ImportedHost L2 hits!) */
     double p2_ms[3] = {0.0, 0.0, 0.0};
     uint64_t p2_dma[3] = {0ULL, 0ULL, 0ULL};
     uint64_t p2_l2zc[3] = {0ULL, 0ULL, 0ULL};
+    uint64_t p2_l1hit[3] = {0ULL, 0ULL, 0ULL};
     uint64_t p2_faults[3] = {0ULL, 0ULL, 0ULL};
     mf_kv_sparse_selection_t sels2[N_LAYERS];
+    const int n_kv_passes = bounded_l2_kv ? 2 : 3;
 
-    for (int pass = 0; pass < 3; ++pass) {
+    for (int pass = 0; pass < n_kv_passes; ++pass) {
       mf_kv_pager_stats_t sb;
       mf_kv_pager_get_stats(pager2, &sb);
       const uint64_t t0 = now_us();
-      /* Keep Vulkan-Uni in graph_async mode across all 28 layers so 1-pass direct_out
-       * WMMA (bit 14 = 16384U) + NO_BARRIER (bit 15 = 32768U) eliminates all 28 combine
-       * dispatches, all 56 pipeline barriers, and all 28 synchronous host waits! */
       mf_vk_queue_set_graph_async(true);
       enum { DEEP_DEPTH = 8U };
       mf_kv_sparse_pipeline_deep_t pipe2;
       mf_kv_sparse_pipeline_deep_init(&pipe2, pager2, router2, DEEP_DEPTH);
       uint32_t pushed = 0U;
+      uint32_t released_upto = 0U;
       while (pushed < DEEP_DEPTH && pushed < N_LAYERS) {
         assert(mf_kv_sparse_pipeline_deep_push(&pipe2, seq2, pushed, q2_router[pushed],
                                                TOP_K_COLD, 0ULL) == MF_KV_OK);
@@ -979,21 +1014,21 @@ int main(void) {
         uint32_t cnt2 = 0U;
         mf_kv_sparse_selection_t sel2;
         assert(mf_kv_sparse_pipeline_deep_pop(&pipe2, slots2, &cnt2, &sel2) == MF_KV_OK);
-        if (pushed < N_LAYERS) {
-          assert(mf_kv_sparse_pipeline_deep_push(&pipe2, seq2, pushed, q2_router[pushed],
-                                                 TOP_K_COLD, 0ULL) == MF_KV_OK);
-          pushed++;
-        }
         assert(cnt2 == SELECTED_PER_LAYER);
         assert(sel2.total_ctx_tokens == v_pages * PAGE_TOKENS);
 
         int32_t* ids = (int32_t*)((uint8_t*)ids2_host + (size_t)l * ids2_stride);
         int found_n = 0;
-        const uint32_t want_n =
-            (kv_tier_case == 0) ? (256U + 120U * l)
-                                : ((kv_tier_case == 1) ? (1024U + 500U * l) : (2048U + 2000U * l));
+        const uint32_t want_n = (kv_tier_case == 0)
+                                    ? (256U + 120U * l)
+                                    : ((kv_tier_case == 1)
+                                           ? (1024U + 500U * l)
+                                           : ((kv_tier_case == 2) ? (2048U + 2000U * l)
+                                                                  : (4096U + 4000U * l)));
         for (uint32_t i = 0U; i < cnt2; ++i) {
-          assert((slots2[i].hot_slot_id & MF_VKV_SLOT_L2_BIT) != 0U);
+          if (pass == 0) {
+            assert((slots2[i].hot_slot_id & MF_VKV_SLOT_L2_BIT) != 0U);
+          }
           ids[i] = (int32_t)(slots2[i].hot_slot_id | 0x40000000U);
           if (sel2.pages[i].chunk_idx == want_n) found_n = 1;
         }
@@ -1003,41 +1038,65 @@ int main(void) {
         const uint64_t o_va_l = o2_va + (uint64_t)l * (uint64_t)q_layer_bytes;
         const uint64_t ids_va_l = ids2_va + (uint64_t)l * (uint64_t)ids2_stride;
         const uint32_t layer_kv_flags =
-            kv_flags_q8k_q4v | 16384U | ((l > 0U) ? 32768U : 0U);
+            kv_flags_q8k_q4v | 16384U | ((l > released_upto) ? 32768U : 0U);
         assert(mf_vk_direct_nvme_paged_flash_attn_l2(
             o_va_l, q_va_l, ps2_0.base_gpu_va, ps2_0.l2_gpu_va, ids_va_l,
             0ULL, 0ULL, 0ULL, 0U, cnt2, V256_HOT_SLOTS, N_HEAD, N_HEAD_KV, 1U,
             N_HEAD * HEAD_DIM, HEAD_DIM, HEAD_DIM, N_HEAD * HEAD_DIM, 0U,
             attn_scale, layer_kv_flags, V256_PAGE_BYTES));
-        if (pass == 0 && ((l & 3U) == 3U)) {
-          /* Kick 4-layer WMMA waves async to overlap with in-flight depth-4 NVMe DMA! */
+        sels2[l] = sel2;
+
+        if (bounded_l2_kv && (((l + 1U) & 3U) == 0U)) {
+          /* Under bounded 24 MiB L2 (472 slots < 896 active pages = 1.90x L2 thrash),
+           * flush & unpin completed 4-layer waves so CLOCK recycles L2 slots while
+           * keeping 8 concurrent io_uring waves saturated in flight! */
+          assert(mf_vk_queue_flush());
+          while (released_upto <= l) {
+            assert(mf_kv_sparse_pipeline_deep_release(&pipe2, &sels2[released_upto]) == MF_KV_OK);
+            released_upto++;
+          }
+        } else if (pass == 0 && ((l & 3U) == 3U)) {
           mf_vk_queue_submit_async();
         }
-        sels2[l] = sel2;
+        if (pushed < N_LAYERS) {
+          assert(mf_kv_sparse_pipeline_deep_push(&pipe2, seq2, pushed, q2_router[pushed],
+                                                 TOP_K_COLD, 0ULL) == MF_KV_OK);
+          pushed++;
+        }
       }
       assert(mf_vk_queue_flush());
       mf_vk_queue_set_graph_async(false);
-      for (uint32_t l = 0U; l < N_LAYERS; ++l) {
-        assert(mf_kv_sparse_pipeline_deep_release(&pipe2, &sels2[l]) == MF_KV_OK);
+      while (released_upto < N_LAYERS) {
+        assert(mf_kv_sparse_pipeline_deep_release(&pipe2, &sels2[released_upto]) == MF_KV_OK);
+        released_upto++;
       }
       const uint64_t dt_us = now_us() - t0;
       mf_kv_pager_stats_t sa;
       mf_kv_pager_get_stats(pager2, &sa);
       assert(sa.pinned_pages == 0U);
-      assert(sa.resident_pages == 0U);
       assert(sa.evictions == 0ULL);
       p2_ms[pass] = (double)dt_us / 1000.0;
       p2_dma[pass] = sa.bytes_dma_read - sb.bytes_dma_read;
       p2_l2zc[pass] = sa.l2_zero_copy_hits - sb.l2_zero_copy_hits;
+      p2_l1hit[pass] = sa.hot_hits - sb.hot_hits;
       p2_faults[pass] = sa.cold_faults - sb.cold_faults;
     }
 
     assert(p2_faults[0] == (uint64_t)N_LAYERS * SELECTED_PER_LAYER);
     assert(p2_dma[0] == (uint64_t)N_LAYERS * SELECTED_PER_LAYER * V256_PAGE_BYTES);
-    assert(p2_dma[1] == 0ULL && p2_l2zc[1] == (uint64_t)N_LAYERS * SELECTED_PER_LAYER);
-    assert(p2_dma[2] == 0ULL && p2_l2zc[2] == (uint64_t)N_LAYERS * SELECTED_PER_LAYER);
+    if (!bounded_l2_kv) {
+      assert(p2_dma[1] == 0ULL && p2_dma[2] == 0ULL);
+      /* Pass 1 promotes V256_HOT_SLOTS (76) hot KV pages into GPU-Native HostCached L1;
+       * Pass 2 serves 76 from HostCached L1 + 820 from Zero-Copy ImportedHost L2! */
+      assert(p2_l1hit[2] == (uint64_t)V256_HOT_SLOTS);
+      assert(p2_l2zc[2] == (uint64_t)N_LAYERS * SELECTED_PER_LAYER - (uint64_t)V256_HOT_SLOTS);
+    } else {
+      /* 8M bounded 24 MiB L2 (472 slots < 896 active pages = 1.90x L2 thrash):
+       * proves continuous L2 CLOCK eviction + 8-wave Cold NVMe re-DMA streaming! */
+      assert(p2_faults[1] >= 400ULL);
+    }
 
-    /* Verify 28/28 planted 256K needle recall across all 100,352 output floats! */
+    /* Verify 28/28 planted needle recall across all 100,352 output floats! */
     float worst_256k_needle = 0.0f;
     for (uint32_t l = 0U; l < N_LAYERS; ++l) {
       const float* gl = (const float*)o2_host + (size_t)l * N_HEAD * HEAD_DIM;
@@ -1049,27 +1108,26 @@ int main(void) {
         }
       }
     }
-    /* Q4_0 V quantization step on ~2.5 value range is ~0.18 -> exact needle recall < 0.25! */
     assert(isfinite(worst_256k_needle) && worst_256k_needle < 0.25f);
 
     const double v256_f16_gib =
         ((double)N_LAYERS * v_pages * PAGE_BYTES) / (1024.0 * 1024.0 * 1024.0);
     const double v256_phys_gib =
         ((double)N_LAYERS * v_pages * V256_PAGE_BYTES) / (1024.0 * 1024.0 * 1024.0);
-    const double l1_mib =
-        ((double)V256_HOT_SLOTS * V256_PAGE_BYTES) / (1024.0 * 1024.0);
+    const double l1_mib = (double)l1_kv_bytes / (1024.0 * 1024.0);
     const double dma2_gib = (double)p2_dma[0] / (1024.0 * 1024.0 * 1024.0);
     const double f16eq_gib =
         ((double)N_LAYERS * SELECTED_PER_LAYER * PAGE_BYTES) / (1024.0 * 1024.0 * 1024.0);
 
-    printf("\n=== LIVE %s-Context EXTREME OVERCOMMIT 3-Tier (NVMe <-> GPU-Direct L2 <-> 4 MiB Slab) ===\n",
-           ctx_label);
+    printf("\n=== LIVE %s-Context ACTIVE 3-Tier (8-Wave NVMe <-> %llu MiB L2 <-> %.2f MiB HostCached L1) ===\n",
+           ctx_label, (unsigned long long)(l2_kv_bytes / (1024ULL * 1024ULL)), l1_mib);
     printf("  Shape:      Qwen2.5-7B GQA-128 (%u layers, K=Q8_0/V=Q4_0 = %u KiB/page, 2.46x compact)\n",
            N_LAYERS, V256_PAGE_BYTES / 1024U);
-    printf("  Overcommit: %u tok x 28L = %.2f GiB F16-eq (%.2f GiB Q8K/Q4V) over %.2f MiB GPU L1 slab\n"
-           "              -> %.0fx F16-equiv / %.0fx physical virtual overcommit! (L2 GPU-Direct=128 MiB @ 0x%llx)\n",
+    printf("  Overcommit: %u tok x 28L = %.2f GiB F16-eq (%.2f GiB Q8K/Q4V) over %.2f MiB HostCached L1\n"
+           "              -> %.0fx F16-equiv / %.0fx physical virtual overcommit%s (L2 @ 0x%llx)\n",
            v_pages * PAGE_TOKENS, v256_f16_gib, v256_phys_gib, l1_mib,
            (v256_f16_gib * 1024.0) / l1_mib, (v256_phys_gib * 1024.0) / l1_mib,
+           bounded_l2_kv ? " + 1.9x BOUNDED-L2 THRASH!" : "!",
            (unsigned long long)ps2_0.l2_gpu_va);
     printf("  Cold NVMe:  %u pages = %.1f MiB (indexed=%u pages, setup=%.1f ms, 0 B Slab->L2 copy)\n",
            total_pop2, ((double)total_pop2 * V256_PAGE_BYTES) / (1024.0 * 1024.0),
@@ -1077,9 +1135,17 @@ int main(void) {
     printf("  Pass 0 (Cold NVMe->L2 Direct DMA): %.2f ms | DMA=%.1f MiB (%.1f MiB F16-eq) | phys=%.2f GB/s | F16-eq=%.2f GB/s\n",
            p2_ms[0], (double)p2_dma[0] / (1024.0 * 1024.0), f16eq_gib * 1024.0,
            dma2_gib / (p2_ms[0] / 1000.0), f16eq_gib / (p2_ms[0] / 1000.0));
-    printf("  Pass 2 (Zero-Copy GPU-Direct L2):  %.2f ms | 0 B CPU copy, 0 B NVMe DMA (%llu zc_hits) | phys=%.2f GB/s | F16-eq=%.2f GB/s\n",
-           p2_ms[2], (unsigned long long)p2_l2zc[2],
-           dma2_gib / (p2_ms[2] / 1000.0), f16eq_gib / (p2_ms[2] / 1000.0));
+    if (!bounded_l2_kv) {
+      printf("  Pass 2 (Active L1+L2 Zero-Copy):   %.2f ms | 0 B copy, 0 B DMA (%llu HostCached L1 + %llu L2 zc_hits) | phys=%.2f GB/s | F16-eq=%.2f GB/s\n",
+             p2_ms[2], (unsigned long long)p2_l1hit[2], (unsigned long long)p2_l2zc[2],
+             dma2_gib / (p2_ms[2] / 1000.0), f16eq_gib / (p2_ms[2] / 1000.0));
+    } else {
+      printf("  Pass 1 (Bounded-L2 Thrash Stream): %.2f ms | DMA=%.1f MiB (%llu faults, %llu L2 zc_hits) | phys=%.2f GB/s | F16-eq=%.2f GB/s\n",
+             p2_ms[1], (double)p2_dma[1] / (1024.0 * 1024.0), (unsigned long long)p2_faults[1],
+             (unsigned long long)p2_l2zc[1],
+             ((double)p2_dma[1] / (1024.0 * 1024.0 * 1024.0)) / (p2_ms[1] / 1000.0),
+             f16eq_gib / (p2_ms[1] / 1000.0));
+    }
     printf("  Accuracy:   28/28 layers %s needle recall PASS | worst_q4v_needle_err=%.3e\n",
            ctx_label, (double)worst_256k_needle);
 
@@ -1088,6 +1154,7 @@ int main(void) {
     mf_vk_direct_free(q2_host, (size_t)N_LAYERS * q_layer_bytes);
     mf_kv_sparse_router_destroy(router2);
     mf_kv_pager_close(pager2);
+    mf_vk_direct_free(l1_kv_host, l1_kv_bytes);
     char seg2[512];
     snprintf(seg2, sizeof(seg2), "%s/vkv_cold.seg", p256_dir);
     unlink(seg2);
