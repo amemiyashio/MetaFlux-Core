@@ -721,7 +721,7 @@ int mf_moe_tier_store_experts_batch(mf_moe_tier_t* tier, uint32_t layer_id,
   }
 
   const uint32_t aligned_sz = tier->expert_bytes_aligned;
-  enum { MOE_STAGE_MAX_EXPERTS = 64U, MOE_MAX_COALESCE = 2048U * 1024U };
+  enum { MOE_STAGE_MAX_EXPERTS = 64U, MOE_MAX_COALESCE = 4096U * 1024U };
   uint32_t wave_max = (32U * 1024U * 1024U) / aligned_sz;
   if (wave_max < 1U) wave_max = 1U;
   if (wave_max > MOE_STAGE_MAX_EXPERTS) wave_max = MOE_STAGE_MAX_EXPERTS;
@@ -1090,8 +1090,8 @@ int mf_moe_tier_begin_prefetch(mf_moe_tier_t* tier, uint32_t layer_id,
     miss_gidx[b] = kg;
   }
 
-  /* Pass 2: Allocate contiguous L2/L1 slots and coalesce adjacent NVMe reads up to 2 MiB. */
-  const uint32_t max_coalesce = 2U * 1024U * 1024U;
+  /* Pass 2: Allocate contiguous L2/L1 slots and coalesce adjacent NVMe reads up to 4 MiB. */
+  const uint32_t max_coalesce = 4U * 1024U * 1024U;
   const uint32_t max_run =
       (tier->expert_bytes_aligned > 0U && max_coalesce >= tier->expert_bytes_aligned)
           ? (max_coalesce / tier->expert_bytes_aligned)

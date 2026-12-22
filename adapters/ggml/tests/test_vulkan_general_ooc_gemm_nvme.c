@@ -39,11 +39,13 @@ enum {
   OOC_M_MAX = 1536U,                       /* 24 x 64 = exact 2x 12-CU multiple (0% tail waste!) */
   OOC_M_1K = 1024U,
   OOC_K = 4096U,
+  OOC_K_SLICES = 4U,                       /* 2D K-split: 4 x 4096 = 16,384 K */
+  OOC_K_2D = OOC_K * OOC_K_SLICES,         /* 16,384 */
   OOC_NTILE = 512U,                        /* 4.0 MiB/tile -> 2x on-chip L2 A-reuse (grid_x=4) */
-  OOC_TILE_BYTES = OOC_K * OOC_NTILE * 2U, /* 4,194,304 B = 4.00 MiB/tile */
-  OOC_GROUPS = 16U,                        /* 16 groups x 64 tiles = 1,024 tiles = 4.00 GiB */
+  OOC_TILE_BYTES = OOC_K * OOC_NTILE * 2U, /* 4,194,304 B = 4.00 MiB/tile (1 single 4 MiB SQE!) */
+  OOC_GROUPS = 32U,                        /* 32 groups x 64 tiles = 2,048 tiles = 8.00 GiB! */
   OOC_TILES_PER_GROUP = 64U,
-  OOC_L1_SLOTS = 4U,                       /* 16.0 MiB GPU-Native HostCached L1 -> 256.0x overcommit */
+  OOC_L1_SLOTS = 4U,                       /* 16.0 MiB GPU-Native HostCached L1 -> 512.0x overcommit */
   OOC_L2_SLOTS = 32U,                      /* 128.0 MiB Zero-Copy GPU-Direct 2 MiB-THP L2 */
   OOC_WAVE_TILES = 2U,                     /* 2 tiles = 8.0 MiB per concurrent wave */
   OOC_PREFETCH_WAVES = 7U,                 /* 7 concurrent io_uring waves in flight (<= 8 max) */
@@ -125,12 +127,14 @@ typedef struct ooc_wave_slot_s {
 } ooc_wave_slot_t;
 
 static double run_ooc_gemm_pass(mf_moe_tier_t* tier, uint64_t a_va, uint64_t d_va,
-                                uint32_t m_rows, uint32_t start_group, uint32_t num_tiles,
-                                uint32_t d_window_tiles, uint32_t ld_d, float alpha,
+                                uint32_t m_rows, uint32_t start_group, uint32_t start_local_tile,
+                                uint32_t num_tiles, uint32_t d_window_tiles, uint32_t ld_a,
+                                uint32_t ld_d, float alpha, uint32_t gemm_flags,
                                 uint64_t* out_l1_hits, uint64_t* out_l2_hits) {
   const uint32_t num_waves = num_tiles / OOC_WAVE_TILES;
   assert(num_tiles % OOC_WAVE_TILES == 0U && num_waves > 0U);
   assert(d_window_tiles > 0U && d_window_tiles % OOC_WAVE_TILES == 0U);
+  const uint32_t global_start = start_group * OOC_TILES_PER_GROUP + start_local_tile;
 
   enum { RING_SLOTS = OOC_PREFETCH_WAVES + OOC_GPU_RING + 2U };
   ooc_wave_slot_t ring[RING_SLOTS];
@@ -153,8 +157,9 @@ static double run_ooc_gemm_pass(mf_moe_tier_t* tier, uint64_t a_va, uint64_t d_v
   for (uint32_t w = 0U; w < init_waves; ++w) {
     ooc_wave_slot_t* sl = &ring[w % RING_SLOTS];
     const uint32_t base_tile = w * OOC_WAVE_TILES;
-    sl->group_id = start_group + (base_tile / OOC_TILES_PER_GROUP);
-    const uint32_t local_start = base_tile % OOC_TILES_PER_GROUP;
+    const uint32_t g_tile = global_start + base_tile;
+    sl->group_id = g_tile / OOC_TILES_PER_GROUP;
+    const uint32_t local_start = g_tile % OOC_TILES_PER_GROUP;
     sl->count = OOC_WAVE_TILES;
     sl->col_base = (base_tile % d_window_tiles) * OOC_NTILE;
     for (uint32_t k = 0U; k < OOC_WAVE_TILES; ++k) {
@@ -186,8 +191,9 @@ static double run_ooc_gemm_pass(mf_moe_tier_t* tier, uint64_t a_va, uint64_t d_v
       ooc_wave_slot_t* psl = &ring[next_pref % RING_SLOTS];
       assert(!psl->pref_active && !psl->gpu_active);
       const uint32_t base_tile = next_pref * OOC_WAVE_TILES;
-      psl->group_id = start_group + (base_tile / OOC_TILES_PER_GROUP);
-      const uint32_t local_start = base_tile % OOC_TILES_PER_GROUP;
+      const uint32_t g_tile = global_start + base_tile;
+      psl->group_id = g_tile / OOC_TILES_PER_GROUP;
+      const uint32_t local_start = g_tile % OOC_TILES_PER_GROUP;
       psl->count = OOC_WAVE_TILES;
       psl->col_base = (base_tile % d_window_tiles) * OOC_NTILE;
       for (uint32_t k = 0U; k < OOC_WAVE_TILES; ++k) {
@@ -216,10 +222,11 @@ static double run_ooc_gemm_pass(mf_moe_tier_t* tier, uint64_t a_va, uint64_t d_v
         l1_hits++;
       }
       const uint32_t col_off = cur->col_base + k * OOC_NTILE;
-      /* Disjoint column strips of D -> NO_BARRIER (flags=1U) overlaps all tiles on GPU! */
-      assert(mf_vk_direct_gemm_f16_coopmat_ex(a_va, views[k].gpu_va, d_va,
-                                              m_rows, OOC_NTILE, OOC_K,
-                                              ld_d, col_off, alpha, 1U));
+      /* Disjoint column strips of D -> NO_BARRIER (bit 0) overlaps all tiles on GPU;
+       * bit 1 = ACCUMULATE_D enables true 2D K-split out-of-core accumulation! */
+      assert(mf_vk_direct_gemm_f16_coopmat_strided(a_va, views[k].gpu_va, d_va,
+                                                   m_rows, OOC_NTILE, OOC_K,
+                                                   ld_a, ld_d, col_off, alpha, gemm_flags));
     }
     assert(mf_vk_event_record(cur->gpu_event));
     cur->gpu_active = 1U;
@@ -276,6 +283,37 @@ static float verify_ooc_gemm_samples(const float* d_host, uint32_t m_rows, uint3
   return worst_err;
 }
 
+static float verify_ooc_gemm_2d_samples(const float* d_host, uint32_t m_rows, uint32_t ld_d,
+                                        uint32_t start_group, uint32_t num_tiles,
+                                        uint32_t k_slices, float alpha) {
+  float worst_err = 0.0f;
+  const uint32_t sample_rows[4] = {0U, 137U, m_rows / 2U, m_rows - 1U};
+  const uint32_t sample_cols[2] = {0U, OOC_NTILE - 1U};
+  for (uint32_t t = 0U; t < num_tiles; ++t) {
+    for (uint32_t ri = 0U; ri < 4U; ++ri) {
+      const uint32_t r = sample_rows[ri];
+      for (uint32_t ci = 0U; ci < 2U; ++ci) {
+        const uint32_t c_loc = sample_cols[ci];
+        double acc = 0.0;
+        for (uint32_t ks = 0U; ks < k_slices; ++ks) {
+          const uint32_t g_tile = start_group * OOC_TILES_PER_GROUP + ks * num_tiles + t;
+          const uint32_t g = g_tile / OOC_TILES_PER_GROUP;
+          const uint32_t lt = g_tile % OOC_TILES_PER_GROUP;
+          const uint32_t pat_id = (g * 131U + lt * 17U) & 15U;
+          for (uint32_t k = 0U; k < OOC_K; ++k) {
+            acc += (double)a_elem_f32(r, ks * OOC_K + k) * (double)tile_elem_f32(pat_id, k, c_loc);
+          }
+        }
+        const float ref = (float)((double)alpha * acc);
+        const float got = d_host[(size_t)r * (size_t)ld_d + (size_t)t * OOC_NTILE + c_loc];
+        const float err = fabsf(got - ref);
+        if (err > worst_err) worst_err = err;
+      }
+    }
+  }
+  return worst_err;
+}
+
 int main(void) {
   assert(mf_vk_direct_init() == 0);
 
@@ -307,8 +345,9 @@ int main(void) {
   uint64_t l1_va = 0ULL;
   assert(mf_vk_direct_alloc_host_cached(l1_bytes, &l1_host, &l1_va) == 0);
 
-  /* Allocate input A[1536, 4096] FP16 (12.0 MiB) and bounded output window D[1536, 65536] FP32 (384.0 MiB). */
-  const size_t a_bytes = (size_t)OOC_M_MAX * (size_t)OOC_K * sizeof(uint16_t);
+  /* Allocate input A[1536, 16384] FP16 (48.0 MiB, row stride ld_a=16384 for 1D & 2D K-split)
+   * and bounded output window D[1536, 65536] FP32 (384.0 MiB). */
+  const size_t a_bytes = (size_t)OOC_M_MAX * (size_t)OOC_K_2D * sizeof(uint16_t);
   const uint32_t d_win_tiles = 128U;
   const uint32_t d_win_n = d_win_tiles * OOC_NTILE; /* 65,536 */
   const size_t d_bytes = (size_t)OOC_M_MAX * (size_t)d_win_n * sizeof(float);
@@ -321,8 +360,8 @@ int main(void) {
 
   uint16_t* a16 = (uint16_t*)a_host;
   for (uint32_t r = 0U; r < OOC_M_MAX; ++r) {
-    for (uint32_t k = 0U; k < OOC_K; ++k) {
-      a16[(size_t)r * OOC_K + k] = f32_to_f16(a_elem_f32(r, k));
+    for (uint32_t k = 0U; k < OOC_K_2D; ++k) {
+      a16[(size_t)r * OOC_K_2D + k] = f32_to_f16(a_elem_f32(r, k));
     }
   }
 
@@ -388,8 +427,8 @@ int main(void) {
   mf_moe_tier_stats_t sb, sa;
   for (uint32_t pass = 0U; pass < 3U; ++pass) {
     mf_moe_tier_get_stats(tier, &sb);
-    p1_ms[pass] = run_ooc_gemm_pass(tier, a_va, d_va, OOC_M_MAX, 0U, p1_tiles, p1_tiles, p1_n,
-                                    alpha, &p1_l1[pass], &p1_l2[pass]);
+    p1_ms[pass] = run_ooc_gemm_pass(tier, a_va, d_va, OOC_M_MAX, 0U, 0U, p1_tiles, p1_tiles,
+                                    OOC_K_2D, p1_n, alpha, 1U, &p1_l1[pass], &p1_l2[pass]);
     mf_moe_tier_get_stats(tier, &sa);
     if (pass == 0U) {
       assert(sa.cold_loads - sb.cold_loads == p1_tiles);
@@ -406,9 +445,9 @@ int main(void) {
   assert(p1_err < 1e-2f);
 
   printf("\n=== LIVE General-Purpose 3-Tier Out-of-Core Wave32 CoopMat FP16->FP32 GEMM ===\n");
-  printf("  NVMe Matrix: B[4096, 524288] FP16 = 4.00 GiB (1024 x 4.0 MiB tiles, store=%.1f ms)\n",
+  printf("  NVMe Matrix: B[4096, 1048576] FP16 = 8.00 GiB (2048 x 4.0 MiB tiles, store=%.1f ms)\n",
          store_ms);
-  printf("  Hierarchy:   16.0 MiB GPU-Native HostCached L1 (256.0x physical overcommit!)\n");
+  printf("  Hierarchy:   16.0 MiB GPU-Native HostCached L1 (512.0x physical overcommit!)\n");
   printf("               <-> 128.0 MiB Zero-Copy GPU-Direct 2 MiB-THP L2 @ 0x%llx\n",
          (unsigned long long)st0.l2_gpu_va);
   printf("  Phase 1 (128 MiB Slice: M=1536, N=16384, K=4096 = %.2f GFLOPs):\n", p1_gflops);
@@ -431,8 +470,8 @@ int main(void) {
   uint64_t p2_faults[2] = {0}, p2_evicts[2] = {0};
   for (uint32_t pass = 0U; pass < 2U; ++pass) {
     mf_moe_tier_get_stats(tier, &sb);
-    p2_ms[pass] = run_ooc_gemm_pass(tier, a_va, d_va, OOC_M_1K, 2U, p2_tiles, p2_tiles, p2_n,
-                                    alpha, NULL, NULL);
+    p2_ms[pass] = run_ooc_gemm_pass(tier, a_va, d_va, OOC_M_1K, 2U, 0U, p2_tiles, p2_tiles,
+                                    OOC_K_2D, p2_n, alpha, 1U, NULL, NULL);
     mf_moe_tier_get_stats(tier, &sa);
     p2_faults[pass] = sa.cold_loads - sb.cold_loads;
     p2_evicts[pass] = sa.evictions - sb.evictions;
@@ -466,8 +505,8 @@ int main(void) {
   const double p3_gb = ((double)p3_tiles * (double)OOC_TILE_BYTES) / 1e9;
 
   mf_moe_tier_get_stats(tier, &sb);
-  const double p3_ms = run_ooc_gemm_pass(tier, a_va, d_va, OOC_M_MAX, 8U, p3_tiles, d_win_tiles,
-                                         d_win_n, alpha, NULL, NULL);
+  const double p3_ms = run_ooc_gemm_pass(tier, a_va, d_va, OOC_M_MAX, 8U, 0U, p3_tiles,
+                                         d_win_tiles, OOC_K_2D, d_win_n, alpha, 1U, NULL, NULL);
   mf_moe_tier_get_stats(tier, &sa);
   const uint64_t p3_faults = sa.cold_loads - sb.cold_loads;
   const uint64_t p3_evicts = sa.evictions - sb.evictions;
@@ -485,6 +524,43 @@ int main(void) {
          (unsigned long long)p3_faults, (unsigned long long)p3_evicts);
   printf("    Accuracy:  final %u tiles x 8 coords verified vs f64 CPU ref | worst_err=%.3e (PASS)\n",
          d_win_tiles, (double)p3_err);
+
+  /* === PHASE 4: True 2D (K=16384 x N=16384) Out-of-Core NVMe GEMM (512 MiB 4.0x L2 Thrash, 824.6 GFLOPs) ===
+   * Streams 4 K-slices x 32 N-tiles (groups 24..25 = 128 x 4.0 MiB = 512 MiB cold NVMe tiles)
+   * using strided ld_a=16384 and hardware CoopMat ACCUMULATE_D (flags=3U for K-slices 1..3)! */
+  const uint32_t p4_ntiles = 32U;
+  const uint32_t p4_n = p4_ntiles * OOC_NTILE; /* 16,384 */
+  const double p4_gflops = 2.0 * (double)OOC_M_MAX * (double)p4_n * (double)OOC_K_2D / 1e9;
+  const double p4_gb = ((double)(OOC_K_SLICES * p4_ntiles) * (double)OOC_TILE_BYTES) / 1e9;
+
+  mf_moe_tier_get_stats(tier, &sb);
+  double p4_ms = 0.0;
+  for (uint32_t ks = 0U; ks < OOC_K_SLICES; ++ks) {
+    const uint64_t a_slice_va = a_va + (uint64_t)ks * (uint64_t)OOC_K * sizeof(uint16_t);
+    const uint32_t slice_group = 24U + (ks * p4_ntiles) / OOC_TILES_PER_GROUP;
+    const uint32_t slice_local = (ks * p4_ntiles) % OOC_TILES_PER_GROUP;
+    const uint32_t fl = (ks == 0U) ? 1U : 3U; /* bit 0=NO_BARRIER, bit 1=ACCUMULATE_D */
+    p4_ms += run_ooc_gemm_pass(tier, a_slice_va, d_va, OOC_M_MAX, slice_group, slice_local,
+                               p4_ntiles, p4_ntiles, OOC_K_2D, p4_n, alpha, fl, NULL, NULL);
+  }
+  mf_moe_tier_get_stats(tier, &sa);
+  const uint64_t p4_faults = sa.cold_loads - sb.cold_loads;
+  const uint64_t p4_evicts = sa.evictions - sb.evictions;
+  assert(p4_faults == OOC_K_SLICES * p4_ntiles);
+  assert(p4_evicts >= OOC_K_SLICES * p4_ntiles - OOC_L2_SLOTS);
+  const float p4_err = verify_ooc_gemm_2d_samples((const float*)d_host, OOC_M_MAX, p4_n, 24U,
+                                                  p4_ntiles, OOC_K_SLICES, alpha);
+  assert(p4_err < 1e-2f);
+
+  printf("  Phase 4 (2D KxN OUT-OF-CORE: M=1536, N=16384, K=16384 [4x4096 ACCUM] = %.2f GFLOPs):\n",
+         p4_gflops);
+  printf("    2D K-Split Stream (512 MiB 4.0x L2 Thrash):     %.2f ms | %.2f TFLOP/s | "
+         "DMA=512 MiB (eff_NVMe=%.2f GB/s, %llu faults, %llu evicts)\n",
+         p4_ms, p4_gflops / p4_ms, p4_gb / (p4_ms / 1000.0),
+         (unsigned long long)p4_faults, (unsigned long long)p4_evicts);
+  printf("    Accuracy:  %u N-tiles x 8 coords verified across FULL K=%u vs f64 CPU ref | "
+         "worst_err=%.3e (PASS)\n",
+         p4_ntiles, OOC_K_2D, (double)p4_err);
 
   mf_moe_tier_close(tier);
   mf_vk_direct_free(d_host, d_bytes);
