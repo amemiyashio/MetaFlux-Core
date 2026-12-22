@@ -915,10 +915,10 @@ void NvmeSpiller::worker_loop() noexcept {
         if (queued == 0U) {
           return false;
         }
-        // Full 2-worker parallel write bandwidth during write bursts; yield the 2nd write
-        // lane during active mixed read+write streaming so concurrent writes never starve
-        // NVMe read latency on SSD write buffers.
-        if (writing >= 1U && last_read_ns_ != nullptr) {
+        // Full 2-worker parallel write bandwidth during write bursts or spill backpressure
+        // (queued >= 3); yield the 2nd write lane during light mixed read+write streaming so
+        // concurrent writes never starve NVMe read latency on SSD write buffers.
+        if (writing >= 1U && queued < 3U && last_read_ns_ != nullptr) {
           const std::uint64_t lr = last_read_ns_->load(std::memory_order_relaxed);
           if (lr != 0U) {
             const std::uint64_t now = monotonic_time_ns();
@@ -1025,8 +1025,10 @@ Session::~Session() {
               << " l3_prefetch_cancels=" << tier_stats_.l3_prefetch_cancels
               << " async_spills=" << tier_stats_.async_spills
               << " async_spill_reclaims=" << tier_stats_.async_spill_reclaims
-              << " zero_sync_evicts=" << tier_stats_.zero_sync_evicts << '\n';
+              << " zero_sync_evicts=" << tier_stats_.zero_sync_evicts
+              << " l3_load_skips=" << tier_stats_.l3_load_skips << '\n';
   }
+  l2_resident_objects_.clear();
   objects_.clear();
   l2_slab_pool_.clear();
   device_memory_bytes_ = 0U;
@@ -1245,6 +1247,31 @@ void Session::account_tier_release(const Object& object) noexcept {
     l2_used_bytes_ = (l2_used_bytes_ >= sz) ? (l2_used_bytes_ - sz) : 0U;
   } else if (object.memory_tier == MemoryTier::kL3Nvme) {
     l3_used_bytes_ = (l3_used_bytes_ >= sz) ? (l3_used_bytes_ - sz) : 0U;
+  }
+}
+
+void Session::track_l2_enter(Object* obj) noexcept {
+  if (obj == nullptr) {
+    return;
+  }
+  for (Object* existing : l2_resident_objects_) {
+    if (existing == obj) {
+      return;
+    }
+  }
+  try {
+    l2_resident_objects_.push_back(obj);
+  } catch (...) {
+  }
+}
+
+void Session::track_l2_exit(Object* obj) noexcept {
+  for (std::size_t i = 0U; i < l2_resident_objects_.size(); ++i) {
+    if (l2_resident_objects_[i] == obj) {
+      l2_resident_objects_[i] = l2_resident_objects_.back();
+      l2_resident_objects_.pop_back();
+      return;
+    }
   }
 }
 
@@ -1648,7 +1675,8 @@ void Session::maybe_schedule_prefetch(std::uint32_t cur_slot_idx, std::uint64_t 
   std::size_t active_stream_count = 0U;
   if (active_streak >= 1U && active_stride != 0) {
     for (const StrideStream& s : stride_streams_) {
-      if (s.valid && s.streak >= 1U && s.stride != 0 && (stride_clock_ - s.lru) < UINT64_C(4)) {
+      if (s.valid && s.streak >= 1U && s.stride != 0 &&
+          (stride_clock_ - s.lru) < static_cast<std::uint64_t>(kStrideStreamCount)) {
         ++active_stream_count;
       }
     }
@@ -1661,23 +1689,33 @@ void Session::maybe_schedule_prefetch(std::uint32_t cur_slot_idx, std::uint64_t 
     const std::size_t per_stream_depth =
         allow_markov ? std::max<std::size_t>(1U, max_slots / active_stream_count)
                      : (active_stream_count > 1U ? 1U : std::min<std::size_t>(max_slots, 2U));
+    const bool unit_stride = (active_stride == 1 || active_stride == -1);
+    bool hit_run_end = false;
+    std::size_t resident_skip_count = 0U;
     for (std::size_t step = 1U; step <= per_stream_depth && cand_count < max_slots; ++step) {
       const std::int64_t cand_i64 =
           static_cast<std::int64_t>(cur_slot_idx) + active_stride * static_cast<std::int64_t>(step);
       if (cand_i64 < 0 || static_cast<std::size_t>(cand_i64) >= raw_size) {
+        if (unit_stride) {
+          hit_run_end = true;
+        }
         break;
       }
       const auto& raw = raw_entries[static_cast<std::size_t>(cand_i64)];
       if (!raw.occupied || raw.value == nullptr) {
+        if (unit_stride) {
+          hit_run_end = true;
+          break;
+        }
         continue;
       }
       const Object& obj = *raw.value;
-      if (!obj.alive || obj.kind != ObjectKind::kDeviceMemory || obj.id == current_object_id ||
-          obj.memory_tier != MemoryTier::kL3Nvme || !obj.nvme_spilled || obj.nvme_spill_in_flight ||
-          obj.logical_byte_size < nvme_policy_.min_tier_bytes ||
-          obj.logical_byte_size > nvme_policy_.l2_budget_bytes ||
-          (cur_obj != nullptr && obj.logical_byte_size != cur_obj->logical_byte_size) ||
-          is_in_keep(obj.id)) {
+      if (!obj.alive || obj.kind != ObjectKind::kDeviceMemory ||
+          (cur_obj != nullptr && obj.logical_byte_size != cur_obj->logical_byte_size)) {
+        if (unit_stride) {
+          hit_run_end = true;
+          break;
+        }
         continue;
       }
       if (obj.l3_confirmed_stride != 0) {
@@ -1687,8 +1725,20 @@ void Session::maybe_schedule_prefetch(std::uint32_t cur_slot_idx, std::uint64_t 
                 ? -static_cast<std::int64_t>(obj.l3_confirmed_stride)
                 : static_cast<std::int64_t>(obj.l3_confirmed_stride);
         if (s_abs != o_abs) {
+          if (unit_stride) {
+            hit_run_end = true;
+          }
           break;
         }
+      }
+      if (obj.id == current_object_id || obj.memory_tier != MemoryTier::kL3Nvme ||
+          !obj.nvme_spilled || obj.nvme_spill_in_flight ||
+          obj.logical_byte_size < nvme_policy_.min_tier_bytes ||
+          obj.logical_byte_size > nvme_policy_.l2_budget_bytes || is_in_keep(obj.id)) {
+        if (obj.memory_tier == MemoryTier::kL1Gpu || obj.memory_tier == MemoryTier::kL2ZeroCopy) {
+          ++resident_skip_count;
+        }
+        continue;
       }
       candidates[cand_count] = Candidate{
           .id = obj.id,
@@ -1698,6 +1748,78 @@ void Session::maybe_schedule_prefetch(std::uint32_t cur_slot_idx, std::uint64_t 
       keep_ids[keep_count++] = obj.id;
       ++cand_count;
     }
+    if (!hit_run_end && unit_stride && cand_count == 0U && resident_skip_count == per_stream_depth) {
+      const std::int64_t probe_i64 =
+          static_cast<std::int64_t>(cur_slot_idx) +
+          active_stride * static_cast<std::int64_t>(per_stream_depth + 1U);
+      if (probe_i64 < 0 || static_cast<std::size_t>(probe_i64) >= raw_size) {
+        hit_run_end = true;
+      } else {
+        const auto& raw = raw_entries[static_cast<std::size_t>(probe_i64)];
+        if (!raw.occupied || raw.value == nullptr || !raw.value->alive ||
+            raw.value->kind != ObjectKind::kDeviceMemory ||
+            (cur_obj != nullptr && raw.value->logical_byte_size != cur_obj->logical_byte_size)) {
+          hit_run_end = true;
+        }
+      }
+    }
+    // End-of-run wraparound speculative prefetch: walk backward by -active_stride to locate
+    // the head of a contiguous clean same-size SlotTable run and enqueue clean L3 head object(s).
+    if (hit_run_end && unit_stride && allow_markov && cand_count < max_slots &&
+        active_streak >= 4U && cur_obj != nullptr && cur_obj->alive && !cur_obj->nvme_dirty &&
+        !cur_obj->nvme_mutated_after_spill) {
+      std::int64_t head_i64 = static_cast<std::int64_t>(cur_slot_idx);
+      std::size_t run_len = 1U;
+      constexpr std::size_t kMaxRunWalk = 4096U;
+      for (std::size_t walk = 0U; walk < kMaxRunWalk; ++walk) {
+        const std::int64_t prev_i64 = head_i64 - active_stride;
+        if (prev_i64 < 0 || static_cast<std::size_t>(prev_i64) >= raw_size) {
+          break;
+        }
+        const auto& prev_raw = raw_entries[static_cast<std::size_t>(prev_i64)];
+        if (!prev_raw.occupied || prev_raw.value == nullptr) {
+          break;
+        }
+        const Object& prev_obj = *prev_raw.value;
+        if (!prev_obj.alive || prev_obj.kind != ObjectKind::kDeviceMemory ||
+            prev_obj.logical_byte_size != cur_obj->logical_byte_size || prev_obj.nvme_dirty ||
+            prev_obj.nvme_mutated_after_spill) {
+          break;
+        }
+        head_i64 = prev_i64;
+        ++run_len;
+      }
+      if (run_len >= 4U && head_i64 != static_cast<std::int64_t>(cur_slot_idx)) {
+        const std::size_t wrap_budget = std::min<std::size_t>(
+            max_slots - cand_count, std::min<std::size_t>(per_stream_depth, 2U));
+        for (std::size_t w = 0U; w < wrap_budget && cand_count < max_slots; ++w) {
+          const std::int64_t wi64 = head_i64 + active_stride * static_cast<std::int64_t>(w);
+          if (wi64 < 0 || static_cast<std::size_t>(wi64) >= raw_size) {
+            break;
+          }
+          const auto& wraw = raw_entries[static_cast<std::size_t>(wi64)];
+          if (!wraw.occupied || wraw.value == nullptr) {
+            break;
+          }
+          const Object& wobj = *wraw.value;
+          if (!wobj.alive || wobj.kind != ObjectKind::kDeviceMemory ||
+              wobj.id == current_object_id || wobj.memory_tier != MemoryTier::kL3Nvme ||
+              !wobj.nvme_spilled || wobj.nvme_dirty || wobj.nvme_mutated_after_spill ||
+              wobj.nvme_spill_in_flight || wobj.logical_byte_size != cur_obj->logical_byte_size ||
+              wobj.logical_byte_size < nvme_policy_.min_tier_bytes ||
+              wobj.logical_byte_size > nvme_policy_.l2_budget_bytes || is_in_keep(wobj.id)) {
+            continue;
+          }
+          candidates[cand_count] = Candidate{
+              .id = wobj.id,
+              .generation = static_cast<std::uint32_t>(wobj.generation),
+              .logical_bytes = wobj.logical_byte_size,
+          };
+          keep_ids[keep_count++] = wobj.id;
+          ++cand_count;
+        }
+      }
+    }
   }
   if (cand_count == 0U) {
     return;
@@ -1705,7 +1827,8 @@ void Session::maybe_schedule_prefetch(std::uint32_t cur_slot_idx, std::uint64_t 
   // Protect next-step predictions of sibling active streams from stale-slot eviction.
   if (active_stream_count > 1U) {
     for (const StrideStream& s : stride_streams_) {
-      if (!s.valid || s.streak < 1U || s.stride == 0 || (stride_clock_ - s.lru) >= UINT64_C(4) ||
+      if (!s.valid || s.streak < 1U || s.stride == 0 ||
+          (stride_clock_ - s.lru) >= static_cast<std::uint64_t>(kStrideStreamCount) ||
           s.last_idx == cur_slot_idx) {
         continue;
       }
@@ -1753,24 +1876,23 @@ void Session::maybe_schedule_prefetch(std::uint32_t cur_slot_idx, std::uint64_t 
            nvme_policy_.l2_budget_bytes) {
       Object* clean_victim = nullptr;
       bool has_pinned_clean = false;
-      objects_.for_each([&](std::uint64_t, std::unique_ptr<Object>& obj) {
+      for (Object* obj : l2_resident_objects_) {
         if (obj == nullptr || !obj->alive || obj->kind != ObjectKind::kDeviceMemory ||
             obj->id == current_object_id || obj->memory_tier != MemoryTier::kL2ZeroCopy ||
             obj->nvme_dirty || !obj->nvme_spilled || obj->nvme_spill_in_flight ||
             obj->logical_byte_size < nvme_policy_.min_tier_bytes || !obj->l2_host_slab.valid()) {
-          return;
+          continue;
         }
         if (obj->tier_pin_count != 0U) {
           has_pinned_clean = true;
-          return;
+          continue;
         }
         if (clean_victim == nullptr || obj->tier_lru_tick < clean_victim->tier_lru_tick) {
-          clean_victim = obj.get();
+          clean_victim = obj;
         }
-      });
+      }
       if (clean_victim == nullptr) {
-        if (has_pinned_clean &&
-            (nvme_prefetcher_.active_slot_count() == 0U || in_flight_launches_.size() >= 2U) &&
+        if (has_pinned_clean && nvme_prefetcher_.active_slot_count() < max_slots &&
             !in_flight_launches_.empty() && retire_oldest_in_flight_launch()) {
           continue;
         }
@@ -1781,6 +1903,7 @@ void Session::maybe_schedule_prefetch(std::uint32_t cur_slot_idx, std::uint64_t 
       recycled.slab = std::move(clean_victim->l2_host_slab);
       recycled.device_buffer = std::move(clean_victim->device_buffer);
       clean_victim->memory_tier = MemoryTier::kL3Nvme;
+      track_l2_exit(clean_victim);
       l2_used_bytes_ = (l2_used_bytes_ >= vsz) ? (l2_used_bytes_ - vsz) : 0U;
       l3_used_bytes_ += vsz;
       ++tier_stats_.l3_clean_evicts;
@@ -1798,10 +1921,11 @@ void Session::maybe_schedule_prefetch(std::uint32_t cur_slot_idx, std::uint64_t 
       tier_stats_.l3_prefetch_cancels += cancels;
       recycle_l2_entry(std::move(stale_entry));
     }
-    // 3. If still short on L2 budget and active_slot_count() < 2U, allow 1 non-blocking (<1 us)
-    //    async spill of the oldest unpinned peer-sized dirty L2 victim so Pass 1 startup & AdamW
-    //    fill prefetch slots immediately while preserving resident L2 working-set capacity.
-    const std::size_t dirty_spill_pf_cap = std::min<std::size_t>(max_slots, 2U);
+    // 3. If still short on L2 budget and active_slot_count() < dirty_spill_pf_cap, allow a
+    //    non-blocking (<1 us) async spill of the oldest unpinned peer-sized dirty L2 victim so
+    //    Pass 1 startup & 4-stream fused AdamW fill prefetch slots immediately.
+    const std::size_t dirty_spill_pf_cap =
+        std::min<std::size_t>(max_slots, std::max<std::size_t>(2U, active_stream_count));
     if (l2_used_bytes_ + nvme_prefetcher_.reserved_bytes() + cand.logical_bytes >
             nvme_policy_.l2_budget_bytes &&
         nvme_prefetcher_.active_slot_count() < dirty_spill_pf_cap && nvme_async_spill_enabled_) {
@@ -1817,19 +1941,33 @@ void Session::maybe_schedule_prefetch(std::uint32_t cur_slot_idx, std::uint64_t 
       }
       if (nvme_spiller_.enabled() && nvme_spiller_.has_free_slot()) {
         Object* dirty_victim = nullptr;
-        objects_.for_each([&](std::uint64_t, std::unique_ptr<Object>& obj) {
-          if (obj == nullptr || !obj->alive || obj->kind != ObjectKind::kDeviceMemory ||
-              obj->id == current_object_id || obj->memory_tier != MemoryTier::kL2ZeroCopy ||
-              obj->tier_pin_count != 0U || obj->nvme_spill_in_flight ||
-              (!obj->nvme_dirty && obj->nvme_spilled) ||
-              obj->logical_byte_size < cand.logical_bytes || !obj->l2_host_slab.valid() ||
-              is_in_keep(obj->id)) {
-            return;
+        for (;;) {
+          bool has_pinned_dirty = false;
+          for (Object* obj : l2_resident_objects_) {
+            if (obj == nullptr || !obj->alive || obj->kind != ObjectKind::kDeviceMemory ||
+                obj->id == current_object_id || obj->memory_tier != MemoryTier::kL2ZeroCopy ||
+                obj->nvme_spill_in_flight || (!obj->nvme_dirty && obj->nvme_spilled) ||
+                obj->logical_byte_size < cand.logical_bytes || !obj->l2_host_slab.valid() ||
+                is_in_keep(obj->id)) {
+              continue;
+            }
+            if (obj->tier_pin_count != 0U) {
+              has_pinned_dirty = true;
+              continue;
+            }
+            if (dirty_victim == nullptr || obj->tier_lru_tick < dirty_victim->tier_lru_tick) {
+              dirty_victim = obj;
+            }
           }
-          if (dirty_victim == nullptr || obj->tier_lru_tick < dirty_victim->tier_lru_tick) {
-            dirty_victim = obj.get();
+          if (dirty_victim != nullptr) {
+            break;
           }
-        });
+          if (has_pinned_dirty && !in_flight_launches_.empty() &&
+              retire_oldest_in_flight_launch()) {
+            continue;
+          }
+          break;
+        }
         if (dirty_victim != nullptr) {
           const std::uint64_t vsz = dirty_victim->logical_byte_size;
           const std::uint64_t projected_l2 =
@@ -1847,6 +1985,7 @@ void Session::maybe_schedule_prefetch(std::uint32_t cur_slot_idx, std::uint64_t 
               record_first_spill_markov(*dirty_victim);
               dirty_victim->memory_tier = MemoryTier::kL3Nvme;
               dirty_victim->nvme_spill_in_flight = true;
+              track_l2_exit(dirty_victim);
               l2_used_bytes_ = projected_l2;
               l3_used_bytes_ += vsz;
               ++tier_stats_.zero_sync_evicts;
@@ -1945,6 +2084,7 @@ void Session::apply_completed_spill(CompletedSpill& cs, bool* out_any_failed) no
       obj->device_buffer = std::move(cs.entry.device_buffer);
       obj->memory_tier = MemoryTier::kL2ZeroCopy;
       obj->nvme_dirty = true;
+      track_l2_enter(obj);
     }
   } else if (!cs.was_borrowed) {
     recycle_l2_entry(std::move(cs.entry));
@@ -2033,6 +2173,7 @@ void Session::evict_l1_to_l2(std::uint64_t needed_bytes, std::uint64_t exclude_i
     victim->l1_demote_tick = tier_clock_;
     l1_used_bytes_ = (l1_used_bytes_ >= sz) ? (l1_used_bytes_ - sz) : 0U;
     l2_used_bytes_ += sz;
+    track_l2_enter(victim);
   }
 }
 
@@ -2067,37 +2208,37 @@ void Session::evict_l2_to_l3(std::uint64_t needed_bytes, std::uint64_t exclude_i
     Object* sized_dirty_victim = nullptr;
     Object* clean_victim = nullptr;
     Object* sized_clean_victim = nullptr;
-    objects_.for_each([&](std::uint64_t, std::unique_ptr<Object>& obj) {
+    for (Object* obj : l2_resident_objects_) {
       if (obj == nullptr || !obj->alive || obj->kind != ObjectKind::kDeviceMemory ||
           obj->id == exclude_id || obj->memory_tier != MemoryTier::kL2ZeroCopy ||
           obj->tier_pin_count != 0U || obj->nvme_spill_in_flight ||
           obj->logical_byte_size < nvme_policy_.min_tier_bytes ||
           !obj->l2_host_slab.valid()) {
-        return;
+        continue;
       }
       const bool is_clean = obj->nvme_spilled && !obj->nvme_dirty;
       if (saw_spill_failure && !is_clean) {
-        return;
+        continue;
       }
       const bool meets_size = (obj->logical_byte_size >= rem_needed);
       if (is_clean) {
         if (clean_victim == nullptr || obj->tier_lru_tick < clean_victim->tier_lru_tick) {
-          clean_victim = obj.get();
+          clean_victim = obj;
         }
         if (meets_size &&
             (sized_clean_victim == nullptr ||
              obj->tier_lru_tick < sized_clean_victim->tier_lru_tick)) {
-          sized_clean_victim = obj.get();
+          sized_clean_victim = obj;
         }
       } else if (meets_size &&
                  (sized_dirty_victim == nullptr ||
                   obj->tier_lru_tick < sized_dirty_victim->tier_lru_tick)) {
-        sized_dirty_victim = obj.get();
+        sized_dirty_victim = obj;
       }
       if (lru_victim == nullptr || obj->tier_lru_tick < lru_victim->tier_lru_tick) {
-        lru_victim = obj.get();
+        lru_victim = obj;
       }
-    });
+    }
     (void)spiller_full;
     Object* victim = (sized_clean_victim != nullptr)
                          ? sized_clean_victim
@@ -2132,6 +2273,7 @@ void Session::evict_l2_to_l3(std::uint64_t needed_bytes, std::uint64_t exclude_i
       recycled.slab = std::move(victim->l2_host_slab);
       recycled.device_buffer = std::move(victim->device_buffer);
       victim->memory_tier = MemoryTier::kL3Nvme;
+      track_l2_exit(victim);
       l2_used_bytes_ = (l2_used_bytes_ >= sz) ? (l2_used_bytes_ - sz) : 0U;
       l3_used_bytes_ += sz;
       ++tier_stats_.l3_clean_evicts;
@@ -2166,6 +2308,7 @@ void Session::evict_l2_to_l3(std::uint64_t needed_bytes, std::uint64_t exclude_i
           record_first_spill_markov(*victim);
           victim->memory_tier = MemoryTier::kL3Nvme;
           victim->nvme_spill_in_flight = true;
+          track_l2_exit(victim);
           l2_used_bytes_ = (l2_used_bytes_ >= sz) ? (l2_used_bytes_ - sz) : 0U;
           l3_used_bytes_ += sz;
           continue;
@@ -2190,13 +2333,19 @@ void Session::evict_l2_to_l3(std::uint64_t needed_bytes, std::uint64_t exclude_i
     recycled.slab = std::move(victim->l2_host_slab);
     recycled.device_buffer = std::move(victim->device_buffer);
     victim->memory_tier = MemoryTier::kL3Nvme;
+    track_l2_exit(victim);
     l2_used_bytes_ = (l2_used_bytes_ >= sz) ? (l2_used_bytes_ - sz) : 0U;
     l3_used_bytes_ += sz;
     recycle_l2_entry(std::move(recycled));
   }
 }
 
-mf_shared_status_v1 Session::ensure_object_resident(Object& object, bool for_write) noexcept {
+mf_shared_status_v1 Session::ensure_object_resident(
+    Object& object, bool for_write, bool discard_contents,
+    DeferredPrefetch* out_deferred_prefetch) noexcept {
+  if (out_deferred_prefetch != nullptr) {
+    out_deferred_prefetch->valid = false;
+  }
   if (!nvme_tier_enabled_ || object.kind != ObjectKind::kDeviceMemory ||
       object.memory_tier == MemoryTier::kNone) {
     return MF_SHARED_SUCCESS;
@@ -2297,6 +2446,7 @@ mf_shared_status_v1 Session::ensure_object_resident(Object& object, bool for_wri
             recycled.device_buffer = std::move(object.device_buffer);
             object.device_buffer = std::move(l1_buf);
             object.memory_tier = MemoryTier::kL1Gpu;
+            track_l2_exit(&object);
             l2_used_bytes_ = (l2_used_bytes_ >= sz) ? (l2_used_bytes_ - sz) : 0U;
             l1_used_bytes_ += sz;
             last_l1_promotion_clock_ = tier_clock_;
@@ -2306,8 +2456,8 @@ mf_shared_status_v1 Session::ensure_object_resident(Object& object, bool for_wri
         }
       }
     }
-    if (object.memory_tier == MemoryTier::kL2ZeroCopy && object.tier_touch_count <= 2U &&
-        sz >= nvme_policy_.min_tier_bytes &&
+    if (!discard_contents && object.memory_tier == MemoryTier::kL2ZeroCopy &&
+        object.tier_touch_count <= 2U && sz >= nvme_policy_.min_tier_bytes &&
         (object.nvme_spilled || object.l3_confirmed_stride != 0)) {
       const std::uint32_t cur_slot_idx =
           metaflux::backend::SlotTable<std::unique_ptr<Object>>::decode_index(object.id);
@@ -2342,16 +2492,77 @@ mf_shared_status_v1 Session::ensure_object_resident(Object& object, bool for_wri
           std::int64_t active_stride = 0;
           std::uint32_t active_streak = 0U;
           update_l3_stride_detector(object, cur_slot_idx, for_write, active_stride, active_streak);
-          maybe_schedule_prefetch(cur_slot_idx, object.id, active_stride, active_streak,
-                                  /*allow_markov=*/!for_write);
+          if (out_deferred_prefetch != nullptr) {
+            *out_deferred_prefetch = DeferredPrefetch{
+                .slot_idx = cur_slot_idx,
+                .object_id = object.id,
+                .stride = active_stride,
+                .streak = active_streak,
+                .allow_markov = !for_write,
+                .valid = true,
+            };
+          } else {
+            maybe_schedule_prefetch(cur_slot_idx, object.id, active_stride, active_streak,
+                                    /*allow_markov=*/!for_write);
+          }
         }
       }
     }
     return MF_SHARED_SUCCESS;
   }
   if (object.memory_tier == MemoryTier::kL3Nvme) {
-    last_l3_read_ns_.store(monotonic_time_ns(), std::memory_order_relaxed);
     const std::uint32_t obj_gen = static_cast<std::uint32_t>(object.generation);
+    if (for_write && discard_contents) {
+      invalidate_object_prefetch(object.id, obj_gen);
+      L2SlabPool::Entry entry;
+      bool reclaimed_spill = false;
+      if (object.nvme_spill_in_flight) {
+        bool wrote_ok = false;
+        if (nvme_spiller_.cancel_and_reclaim(object.id, obj_gen, entry, wrote_ok,
+                                             &Session::flush_gpu_before_nvme_wait, this)) {
+          object.nvme_spill_in_flight = false;
+          if (wrote_ok) {
+            object.nvme_spilled = true;
+            ++tier_stats_.l3_spills;
+            ++tier_stats_.async_spills;
+          }
+          ++tier_stats_.async_spill_reclaims;
+          reclaimed_spill = entry.slab.valid();
+        } else {
+          reap_completed_spills();
+          if (object.memory_tier == MemoryTier::kL2ZeroCopy) {
+            ++tier_stats_.l2_hits;
+            object.nvme_dirty = true;
+            object.nvme_mutated_after_spill = true;
+            object.l3_markov_next_id = 0U;
+            return MF_SHARED_SUCCESS;
+          }
+        }
+      }
+      if (!reclaimed_spill) {
+        evict_l2_to_l3(sz, object.id);
+        if (!acquire_l2_entry(sz, entry)) {
+          return MF_SHARED_RESOURCE_EXHAUSTED;
+        }
+      }
+      object.l2_host_slab = std::move(entry.slab);
+      object.device_buffer = std::move(entry.device_buffer);
+      object.memory_tier = MemoryTier::kL2ZeroCopy;
+      object.tier_touch_count = 1U;
+      object.nvme_dirty = true;
+      object.nvme_mutated_after_spill = true;
+      object.l3_markov_next_id = 0U;
+      l3_used_bytes_ = (l3_used_bytes_ >= sz) ? (l3_used_bytes_ - sz) : 0U;
+      l2_used_bytes_ += sz;
+      track_l2_enter(&object);
+      ++tier_stats_.l3_load_skips;
+      if (reclaimed_spill &&
+          l2_used_bytes_ + nvme_prefetcher_.reserved_bytes() > nvme_policy_.l2_budget_bytes) {
+        evict_l2_to_l3(0U, object.id);
+      }
+      return MF_SHARED_SUCCESS;
+    }
+    last_l3_read_ns_.store(monotonic_time_ns(), std::memory_order_relaxed);
     if (object.nvme_spill_in_flight) {
       L2SlabPool::Entry reclaimed_entry;
       bool wrote_ok = false;
@@ -2378,6 +2589,7 @@ mf_shared_status_v1 Session::ensure_object_resident(Object& object, bool for_wri
         }
         l3_used_bytes_ = (l3_used_bytes_ >= sz) ? (l3_used_bytes_ - sz) : 0U;
         l2_used_bytes_ += sz;
+        track_l2_enter(&object);
         ++tier_stats_.async_spill_reclaims;
         if (l2_used_bytes_ + nvme_prefetcher_.reserved_bytes() > nvme_policy_.l2_budget_bytes) {
           evict_l2_to_l3(0U, object.id);
@@ -2388,8 +2600,19 @@ mf_shared_status_v1 Session::ensure_object_resident(Object& object, bool for_wri
           std::int64_t active_stride = 0;
           std::uint32_t active_streak = 0U;
           update_l3_stride_detector(object, cur_slot_idx, for_write, active_stride, active_streak);
-          maybe_schedule_prefetch(cur_slot_idx, object.id, active_stride, active_streak,
-                                  /*allow_markov=*/!for_write);
+          if (out_deferred_prefetch != nullptr) {
+            *out_deferred_prefetch = DeferredPrefetch{
+                .slot_idx = cur_slot_idx,
+                .object_id = object.id,
+                .stride = active_stride,
+                .streak = active_streak,
+                .allow_markov = !for_write,
+                .valid = true,
+            };
+          } else {
+            maybe_schedule_prefetch(cur_slot_idx, object.id, active_stride, active_streak,
+                                    /*allow_markov=*/!for_write);
+          }
         }
         return MF_SHARED_SUCCESS;
       }
@@ -2459,10 +2682,22 @@ mf_shared_status_v1 Session::ensure_object_resident(Object& object, bool for_wri
     }
     l3_used_bytes_ = (l3_used_bytes_ >= sz) ? (l3_used_bytes_ - sz) : 0U;
     l2_used_bytes_ += sz;
+    track_l2_enter(&object);
     ++tier_stats_.l3_loads;
 
-    maybe_schedule_prefetch(cur_slot_idx, object.id, active_stride, active_streak,
-                            /*allow_markov=*/!for_write);
+    if (out_deferred_prefetch != nullptr) {
+      *out_deferred_prefetch = DeferredPrefetch{
+          .slot_idx = cur_slot_idx,
+          .object_id = object.id,
+          .stride = active_stride,
+          .streak = active_streak,
+          .allow_markov = !for_write,
+          .valid = true,
+      };
+    } else {
+      maybe_schedule_prefetch(cur_slot_idx, object.id, active_stride, active_streak,
+                              /*allow_markov=*/!for_write);
+    }
     return MF_SHARED_SUCCESS;
   }
   return MF_SHARED_SUCCESS;
@@ -2608,6 +2843,9 @@ mf_shared_status_v1 Session::add_owned_object(ObjectKind kind, std::uint64_t byt
         static_cast<std::uint64_t>(metaflux::backend::SlotTable<std::unique_ptr<Object>>::decode_generation(handle));
     if (kind == ObjectKind::kDeviceMemory) {
       device_memory_bytes_ += byte_count;
+      if (stored->memory_tier == MemoryTier::kL2ZeroCopy) {
+        track_l2_enter(stored);
+      }
     }
     out_id = stored->id;
     out_generation = stored->generation;
@@ -2791,6 +3029,7 @@ mf_shared_status_v1 Session::release_object(std::uint64_t id, std::uint64_t gene
     }
     erase_object_nvme(*object);
     account_tier_release(*object);
+    track_l2_exit(object);
     if (nvme_tier_enabled_ && object->memory_tier == MemoryTier::kL2ZeroCopy &&
         object->l2_host_slab.valid()) {
       L2SlabPool::Entry recycled;
@@ -3308,8 +3547,10 @@ mf_shared_status_v1 Session::process_command(const mf_ring_descriptor_v1& comman
           byte_count > device_memory->byte_size() - device_offset) {
         return MF_SHARED_INVALID_ARGUMENT;
       }
+      const bool discard_contents =
+          host_is_source && device_offset == 0U && byte_count == device_memory->logical_byte_size;
       const mf_shared_status_v1 res_status =
-          ensure_object_resident(*device_memory, host_is_source);
+          ensure_object_resident(*device_memory, host_is_source, discard_contents);
       if (res_status != MF_SHARED_SUCCESS) {
         return res_status;
       }
@@ -3479,7 +3720,10 @@ mf_shared_status_v1 Session::process_command(const mf_ring_descriptor_v1& comman
       return MF_SHARED_INVALID_ARGUMENT;
     }
     if (nvme_tier_enabled_) {
-      const mf_shared_status_v1 dst_res = ensure_object_resident(*destination, true);
+      const bool discard_dst = (destination != source) && (destination_offset == 0U) &&
+                               (byte_count == destination->logical_byte_size);
+      const mf_shared_status_v1 dst_res =
+          ensure_object_resident(*destination, true, discard_dst);
       if (dst_res != MF_SHARED_SUCCESS) {
         return dst_res;
       }

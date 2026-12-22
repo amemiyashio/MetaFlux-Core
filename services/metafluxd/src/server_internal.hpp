@@ -611,7 +611,7 @@ struct PrefetchSlot final {
 class NvmePrefetcher final {
 public:
   static constexpr std::size_t kMaxSlots = 4U;
-  static constexpr std::size_t kWorkerCount = 2U;
+  static constexpr std::size_t kWorkerCount = 3U;
 
   NvmePrefetcher() = default;
   ~NvmePrefetcher() { shutdown(); }
@@ -710,7 +710,7 @@ struct CompletedSpill final {
 // BEFORE calling NvmeTierSupervisor::put_tensor(); zero lock nesting with NvmePrefetcher::mu_.
 class NvmeSpiller final {
 public:
-  static constexpr std::size_t kMaxSlots = 4U;
+  static constexpr std::size_t kMaxSlots = 6U;
   static constexpr std::size_t kWorkerCount = 2U;
 
   NvmeSpiller() = default;
@@ -1011,6 +1011,7 @@ private:
     std::uint64_t async_spills = 0U;
     std::uint64_t async_spill_reclaims = 0U;
     std::uint64_t zero_sync_evicts = 0U;
+    std::uint64_t l3_load_skips = 0U;
   };
   static constexpr std::size_t kStrideStreamCount = 8U;
   struct StrideStream final {
@@ -1022,6 +1023,14 @@ private:
     std::uint64_t prev_obj_id = 0U;
     bool for_write = false;
     bool hint_only = false;
+    bool valid = false;
+  };
+  struct DeferredPrefetch final {
+    std::uint32_t slot_idx = 0U;
+    std::uint64_t object_id = 0U;
+    std::int64_t stride = 0;
+    std::uint32_t streak = 0U;
+    bool allow_markov = true;
     bool valid = false;
   };
 
@@ -1052,8 +1061,11 @@ private:
   void shutdown_spiller() noexcept;
   void evict_l1_to_l2(std::uint64_t needed_bytes, std::uint64_t exclude_id = 0U) noexcept;
   void evict_l2_to_l3(std::uint64_t needed_bytes, std::uint64_t exclude_id = 0U) noexcept;
-  [[nodiscard]] mf_shared_status_v1 ensure_object_resident(Object& object,
-                                                           bool for_write) noexcept;
+  void track_l2_enter(Object* obj) noexcept;
+  void track_l2_exit(Object* obj) noexcept;
+  [[nodiscard]] mf_shared_status_v1 ensure_object_resident(
+      Object& object, bool for_write, bool discard_contents = false,
+      DeferredPrefetch* out_deferred_prefetch = nullptr) noexcept;
   void erase_object_nvme(Object& object) noexcept;
   void account_tier_release(const Object& object) noexcept;
 
@@ -1154,6 +1166,7 @@ private:
   std::uint64_t l1_used_bytes_ = 0U;
   std::uint64_t l2_used_bytes_ = 0U;
   std::uint64_t l3_used_bytes_ = 0U;
+  std::vector<Object*> l2_resident_objects_;
   std::uint64_t tier_clock_ = 0U;
   std::uint64_t last_l1_promotion_clock_ = 0U;
   std::uint64_t last_nvme_obj_id_ = 0U;

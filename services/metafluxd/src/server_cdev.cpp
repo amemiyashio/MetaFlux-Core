@@ -262,7 +262,10 @@ mf_shared_status_v1 Session::cdev_launch_resolve(
     }
     if (source_entry.kind != MF_ARGUMENT_KIND_BUFFER ||
         (source_entry.flags & ~MF_ARGUMENT_BUFFER_KNOWN_FLAGS) != 0U ||
-        (source_entry.flags & MF_ARGUMENT_BUFFER_KNOWN_FLAGS) == 0U ||
+        (source_entry.flags & (MF_ARGUMENT_BUFFER_READ | MF_ARGUMENT_BUFFER_WRITE)) == 0U ||
+        ((source_entry.flags & MF_ARGUMENT_BUFFER_DISCARD_V1) != 0U &&
+         ((source_entry.flags & MF_ARGUMENT_BUFFER_WRITE) == 0U ||
+          (source_entry.flags & MF_ARGUMENT_BUFFER_READ) != 0U || source_entry.value != 0U)) ||
         memory_reference_count >=
             metaflux::transport::cdev::kCdevLaunchMemoryReferenceCapacity) {
       return MF_SHARED_INVALID_ARGUMENT;

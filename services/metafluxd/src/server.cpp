@@ -27,16 +27,17 @@ Session::Session(UniqueFd peer, ucred credentials, std::shared_ptr<CpuExecutionE
   if (nvme_supervisor_ != nullptr && nvme_supervisor_->active()) {
     nvme_tier_enabled_ = true;
     nvme_policy_ = nvme_supervisor_->policy();
-    const std::uint64_t doubled_l2 =
+    const std::uint64_t tripled_l2 =
         (nvme_policy_.l2_budget_bytes >
-         std::numeric_limits<std::uint64_t>::max() / UINT64_C(2))
+         std::numeric_limits<std::uint64_t>::max() / UINT64_C(3))
             ? std::numeric_limits<std::uint64_t>::max()
-            : (nvme_policy_.l2_budget_bytes * UINT64_C(2));
+            : (nvme_policy_.l2_budget_bytes * UINT64_C(3));
     const std::uint64_t pool_cap = std::clamp<std::uint64_t>(
-        doubled_l2,
+        tripled_l2,
         UINT64_C(128) * UINT64_C(1024) * UINT64_C(1024),
         UINT64_C(512) * UINT64_C(1024) * UINT64_C(1024));
     l2_slab_pool_.configure(pool_cap);
+    l2_resident_objects_.reserve(64U);
     constexpr std::uint64_t kPrefetchSlotUnitBytes =
         UINT64_C(32) * UINT64_C(1024) * UINT64_C(1024);
     nvme_prefetch_slots_ = std::clamp<std::size_t>(
@@ -113,6 +114,10 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
     struct UniqueBufRef final {
       Object* object = nullptr;
       bool writable = false;
+      bool readable = false;
+      bool discard_ok = false;
+      bool resolved = false;
+      DeferredPrefetch deferred_prefetch{};
     };
     std::vector<UniqueBufRef> unique_refs;
     unique_refs.reserve(header->entry_count);
@@ -123,9 +128,12 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
       }
       Object* memory = nullptr;
       const bool writable = (entry.flags & MF_ARGUMENT_BUFFER_WRITE) != 0U;
+      const bool readable = (entry.flags & MF_ARGUMENT_BUFFER_READ) != 0U;
+      const bool discard_ok = ((entry.flags & MF_ARGUMENT_BUFFER_DISCARD_V1) != 0U) && writable &&
+                              !readable && entry.value == UINT64_C(0);
       mf_shared_status_v1 status =
           resolve_memory(entry.object_id, entry.object_generation, writable, memory);
-      if (status == MF_SHARED_SUCCESS && (entry.flags & MF_ARGUMENT_BUFFER_READ) != 0U &&
+      if (status == MF_SHARED_SUCCESS && readable &&
           memory->kind == ObjectKind::kHostMemory &&
           (memory->access_flags & MF_CLIENT_CONTROL_FLAG_READ) == 0U) {
         status = MF_SHARED_INVALID_ARGUMENT;
@@ -140,17 +148,20 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
       for (auto& ref : unique_refs) {
         if (ref.object == memory) {
           ref.writable = ref.writable || writable;
+          ref.readable = ref.readable || readable;
+          ref.discard_ok = false;
           merged = true;
           break;
         }
       }
       if (!merged) {
-        unique_refs.push_back(UniqueBufRef{memory, writable});
+        unique_refs.push_back(UniqueBufRef{memory, writable, readable, discard_ok, false, {}});
       }
     }
     const std::uint64_t l3_loads_before = tier_stats_.l3_loads;
-    for (const auto& ref : unique_refs) {
-      const mf_shared_status_v1 res = ensure_object_resident(*ref.object, ref.writable);
+    auto resolve_ref_phase1 = [&](UniqueBufRef& ref) -> mf_shared_status_v1 {
+      const mf_shared_status_v1 res = ensure_object_resident(
+          *ref.object, ref.writable, ref.discard_ok, &ref.deferred_prefetch);
       if (res != MF_SHARED_SUCCESS) {
         return res;
       }
@@ -160,6 +171,41 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
       }
       ++ref.object->tier_pin_count;
       out_pinned_ids.push_back(ref.object->id);
+      ref.resolved = true;
+      return MF_SHARED_SUCCESS;
+    };
+    // Phase 1a: Pin already-resident (L1/L2) refs first so L3 loads in the same launch
+    // never evict a sibling buffer needed by this launch.
+    for (auto& ref : unique_refs) {
+      if (ref.object->memory_tier != MemoryTier::kL3Nvme) {
+        const mf_shared_status_v1 res = resolve_ref_phase1(ref);
+        if (res != MF_SHARED_SUCCESS) {
+          return res;
+        }
+      }
+    }
+    // Phase 1b: Claim prefetched L3 refs before non-prefetched L3 refs so a demand miss
+    // cannot evict an already-prefetched sibling ref of the same multi-tensor launch.
+    if (nvme_prefetcher_.active_slot_count() > 0U && unique_refs.size() > 1U) {
+      for (auto& ref : unique_refs) {
+        if (!ref.resolved && !ref.discard_ok &&
+            nvme_prefetcher_.has_object(ref.object->id,
+                                        static_cast<std::uint32_t>(ref.object->generation))) {
+          const mf_shared_status_v1 res = resolve_ref_phase1(ref);
+          if (res != MF_SHARED_SUCCESS) {
+            return res;
+          }
+        }
+      }
+    }
+    // Phase 1c: Bring remaining L3 refs resident & pinned.
+    for (auto& ref : unique_refs) {
+      if (!ref.resolved) {
+        const mf_shared_status_v1 res = resolve_ref_phase1(ref);
+        if (res != MF_SHARED_SUCCESS) {
+          return res;
+        }
+      }
     }
     if (uses_l2_tier && launch_l2_sig == 0U) {
       launch_l2_sig = 1U;
@@ -167,6 +213,14 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
     did_l3_load = (tier_stats_.l3_loads != l3_loads_before);
     if (uses_l2_tier && unflushed_l2_launches_ > 0U && launch_l2_sig != unflushed_l2_sig_) {
       flush_gpu_batch_if_dirty();
+    }
+    // Phase 2: Schedule lookahead prefetches AFTER all current launch refs are resident & pinned.
+    for (const auto& ref : unique_refs) {
+      if (ref.deferred_prefetch.valid) {
+        maybe_schedule_prefetch(ref.deferred_prefetch.slot_idx, ref.deferred_prefetch.object_id,
+                                ref.deferred_prefetch.stride, ref.deferred_prefetch.streak,
+                                ref.deferred_prefetch.allow_markov);
+      }
     }
   }
 
