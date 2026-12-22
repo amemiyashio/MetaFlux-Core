@@ -24,6 +24,9 @@ TIER_LOG_RE = re.compile(
     r"l3_clean_evicts=(?P<l3_clean_evicts>\d+)\s+l1_promotions=(?P<l1_promotions>\d+)\s+"
     r"l2_zc_imports=(?P<l2_zc_imports>\d+)\s+host_zc=(?P<host_zc>\d+)\s+"
     r"async_launches=(?P<async_launches>\d+)\s+async_flushes=(?P<async_flushes>\d+)"
+    r"(?:\s+l2_pool_hits=(?P<l2_pool_hits>\d+)\s+l2_pool_misses=(?P<l2_pool_misses>\d+)"
+    r"\s+l2_pool_recycles=(?P<l2_pool_recycles>\d+)\s+l3_prefetch_hits=(?P<l3_prefetch_hits>\d+)"
+    r"\s+l3_prefetch_enqueued=(?P<l3_prefetch_enqueued>\d+)\s+l3_prefetch_cancels=(?P<l3_prefetch_cancels>\d+))?"
 )
 STAGED_SRC_RE = re.compile(r"staged-host-source-operations=(?P<count>\d+)")
 STAGED_DST_RE = re.compile(r"staged-host-destination-operations=(?P<count>\d+)")
@@ -346,7 +349,9 @@ def run_harness(args: argparse.Namespace) -> int:
         tier_match = TIER_LOG_RE.search(daemon_output)
         if not tier_match:
             raise RuntimeError(f"missing cuda-nvme-tier telemetry in daemon log:\n{daemon_output[-4000:]}")
-        tier_stats = {k: int(v) for k, v in tier_match.groupdict().items() if k != "session"}
+        tier_stats = {
+            k: int(v) for k, v in tier_match.groupdict().items() if k != "session" and v is not None
+        }
 
         if vk_hits < 100:
             raise RuntimeError(f"expected >= 100 MF_VULKAN_EXECUTION dispatches, observed {vk_hits}")
@@ -378,6 +383,14 @@ def run_harness(args: argparse.Namespace) -> int:
         if tier_stats["async_launches"] <= 0 or tier_stats["async_launches"] <= tier_stats["async_flushes"]:
             raise RuntimeError(
                 f"expected multi-kernel async GPU batching (launches > flushes), observed {tier_stats}"
+            )
+        if tier_stats.get("l2_pool_hits", 0) <= 0 or tier_stats.get("l2_pool_recycles", 0) <= 0:
+            raise RuntimeError(
+                f"expected L2SlabPool reuse (l2_pool_hits > 0, l2_pool_recycles > 0), observed {tier_stats}"
+            )
+        if tier_stats.get("l3_prefetch_hits", 0) <= 0:
+            raise RuntimeError(
+                f"expected sequential async NVMe lookahead prefetch hits > 0, observed {tier_stats}"
             )
 
         payload["vulkan_dispatches"] = vk_hits
