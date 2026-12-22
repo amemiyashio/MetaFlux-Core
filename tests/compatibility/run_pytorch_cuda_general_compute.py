@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""Live stock PyTorch 2.11+cu126 General Compute & 1.0 GiB Oversubscribed NVMe Training/Inference Gate:
+"""Live stock PyTorch 2.11+cu126 General Compute & 2.0 GiB Oversubscribed NVMe Training/Inference Gate:
 - GPU RNG (Philox4x32-10): torch.rand, torch.randn, torch.randint, uniform_, normal_, bernoulli_, nn.Dropout fwd+bwd
-- Wave32 TopK/Sort: torch.topk, torch.sort, torch.argsort (f32/f16/bf16, ascending/descending, bitonic & iterative)
-- 0-Atomic Indexing: torch.gather, scatter_, scatter_add_, index_select, index_add_ (f32/f16/bf16/i64)
+- Wave32 TopK/Sort/Reduce: torch.topk, torch.sort, torch.argsort, argmax, argmin, max(dim), min(dim) (f32/f16/bf16)
+- 0-Atomic Indexing & Layout: gather, scatter_, scatter_add_, index_select, index_add_, K-way cat/stack, cumsum (f32/f16/bf16/i64)
+- Comparisons, Masks, Elementwise Math & Vision Upsample: ==/!=/</<=/>/>=, bool->numeric cast, masked_fill,
+  clamp(lo,hi), log, tanh, F.interpolate (nearest/bilinear 2D fwd+bwd)
 - End-to-End Sparse Top-2 MoE Router + Dropout AdamW training
-- 1.0 GiB (64 x 16 MiB) Oversubscribed FP16 NVMe Inference (32x L1 / 8x L2) + Oversubscribed Multi-Step AdamW Training."""
+- 384 MiB 3-Step Oversubscribed AdamW Training (64x multi-tensor chunk coalescing) +
+  2.0 GiB (128 x 16 MiB) Oversubscribed FP16 NVMe Inference (64x L1 / 16x L2)."""
 
 from __future__ import annotations
 
@@ -168,6 +171,31 @@ def run_application() -> int:
                     raise AssertionError(f"sort index mismatch dt={dt} n={n_dim} desc={descending}")
                 topk_checked += 1
 
+    # 2b. argmax / argmin / max(dim) / min(dim) across last dim & middle dim (f32/f16/bf16)
+    reduce_checked = 0
+    for dt in [torch.float32, torch.float16, torch.bfloat16]:
+        # Distinct values along reduction axes prevent ties on fp16/bf16
+        base = torch.arange(3 * 7 * 13, dtype=torch.float32).view(3, 7, 13)
+        x_r = ((base * 37.0) % 271.0 - 135.0).to(dt)
+        x_rg = x_r.cuda()
+        for dim in (-1, 1):
+            amx_c, amn_c = x_r.float().argmax(dim=dim), x_r.float().argmin(dim=dim)
+            mxv_c, mxi_c = x_r.float().max(dim=dim)
+            mnv_c, mni_c = x_r.float().min(dim=dim)
+            amx_g, amn_g = x_rg.argmax(dim=dim), x_rg.argmin(dim=dim)
+            mxv_g, mxi_g = x_rg.max(dim=dim)
+            mnv_g, mni_g = x_rg.min(dim=dim)
+            torch.cuda.synchronize()
+            if not torch.equal(amx_g.cpu(), amx_c) or not torch.equal(amn_g.cpu(), amn_c):
+                raise AssertionError(f"argmax/argmin mismatch dt={dt} dim={dim}")
+            if float((mxv_g.float().cpu() - mxv_c).abs().max().item()) != 0.0:
+                raise AssertionError(f"max(dim) values mismatch dt={dt} dim={dim}")
+            if float((mnv_g.float().cpu() - mnv_c).abs().max().item()) != 0.0:
+                raise AssertionError(f"min(dim) values mismatch dt={dt} dim={dim}")
+            if not torch.equal(mxi_g.cpu(), mxi_c) or not torch.equal(mni_g.cpu(), mni_c):
+                raise AssertionError(f"max/min(dim) indices mismatch dt={dt} dim={dim}")
+            reduce_checked += 4
+
     # 3. Gather / Scatter / ScatterAdd / IndexSelect / IndexAdd (0-atomic determinism)
     index_checked = 0
     for dt, tol in [(torch.float32, 1e-5), (torch.float16, 2e-2), (torch.bfloat16, 8e-2)]:
@@ -202,6 +230,133 @@ def run_application() -> int:
             raise AssertionError(f"scatter_ {dt} produced all zeros")
         del s_ref
         index_checked += 5
+
+    # 3b. K-way torch.cat (4-way across dim=0,1,2), torch.stack, and torch.cumsum (f32/f16/bf16/i64)
+    cat_cumsum_checked = 0
+    for dt in [torch.float32, torch.float16, torch.bfloat16, torch.int64]:
+        for dim in (0, 1, 2):
+            parts_c = []
+            for k in range(4):
+                sh = [2, 3, 8]
+                sh[dim] = k + 2
+                if dt == torch.int64:
+                    t = torch.randint(-100, 100, tuple(sh), dtype=torch.int64)
+                else:
+                    t = torch.randn(tuple(sh), dtype=torch.float32).to(dt)
+                parts_c.append(t)
+            cat_ref = torch.cat(parts_c, dim=dim)
+            cat_gpu = torch.cat([p.cuda() for p in parts_c], dim=dim)
+            torch.cuda.synchronize()
+            if not torch.equal(cat_gpu.cpu(), cat_ref):
+                raise AssertionError(f"4-way cat mismatch dt={dt} dim={dim}")
+            cat_cumsum_checked += 1
+
+        stk_parts = [
+            (torch.randint(-50, 50, (3, 5), dtype=torch.int64) if dt == torch.int64 else torch.randn(3, 5).to(dt))
+            for _ in range(4)
+        ]
+        stk_ref = torch.stack(stk_parts, dim=1)
+        stk_gpu = torch.stack([p.cuda() for p in stk_parts], dim=1)
+        torch.cuda.synchronize()
+        if not torch.equal(stk_gpu.cpu(), stk_ref):
+            raise AssertionError(f"4-way stack mismatch dt={dt}")
+        cat_cumsum_checked += 1
+
+    for dt, tol in [(torch.float32, 1e-4), (torch.int64, 0.0)]:
+        for dim in (-1, 1):
+            if dt == torch.int64:
+                cs_c = torch.randint(-10, 10, (4, 6, 17), dtype=torch.int64)
+            else:
+                cs_c = torch.randn(4, 6, 17, dtype=torch.float32) * 0.5
+            cs_ref = torch.cumsum(cs_c, dim=dim)
+            cs_gpu = torch.cumsum(cs_c.cuda(), dim=dim)
+            torch.cuda.synchronize()
+            err = float((cs_gpu.cpu() - cs_ref).abs().max().item())
+            if err > tol:
+                raise AssertionError(f"cumsum mismatch dt={dt} dim={dim}: err={err} > {tol}")
+            cat_cumsum_checked += 1
+
+    # 3c. Comparisons (==, !=, <, <=, >, >=), bool->numeric cast, masked_fill, clamp, log, tanh
+    cmp_math_checked = 0
+    for dt in [torch.float32, torch.float16, torch.bfloat16, torch.int64]:
+        if dt == torch.int64:
+            a_c = torch.randint(-5, 6, (4, 8), dtype=torch.int64)
+            b_c = torch.randint(-5, 6, (1, 8), dtype=torch.int64)
+            sc = 1
+        else:
+            a_c = (torch.randint(-4, 5, (4, 8), dtype=torch.float32) * 0.5).to(dt)
+            b_c = (torch.randint(-4, 5, (1, 8), dtype=torch.float32) * 0.5).to(dt)
+            sc = 0.5
+        a_g, b_g = a_c.cuda(), b_c.cuda()
+        for cname, g_res, c_res in [
+            ("eq_s", a_g == sc, a_c == sc),
+            ("ne_s", a_g != sc, a_c != sc),
+            ("lt_s", a_g < sc, a_c < sc),
+            ("le_s", a_g <= sc, a_c <= sc),
+            ("gt_s", a_g > sc, a_c > sc),
+            ("ge_s", a_g >= sc, a_c >= sc),
+            ("eq_t", a_g == b_g, a_c == b_c),
+            ("ne_t", a_g != b_g, a_c != b_c),
+            ("lt_t", a_g < b_g, a_c < b_c),
+            ("le_t", a_g <= b_g, a_c <= b_c),
+            ("gt_t", a_g > b_g, a_c > b_c),
+            ("ge_t", a_g >= b_g, a_c >= b_c),
+        ]:
+            torch.cuda.synchronize()
+            if not torch.equal(g_res.cpu(), c_res):
+                raise AssertionError(f"compare {cname} mismatch dt={dt}")
+            cmp_math_checked += 1
+
+        # bool -> numeric cast & masked_fill
+        mask_g = a_g > sc
+        cast_g = mask_g.to(dt)
+        cast_ref = (a_c > sc).to(dt)
+        mf_g = a_g.masked_fill(mask_g, -3 if dt == torch.int64 else -3.0)
+        mf_ref = a_c.masked_fill(a_c > sc, -3 if dt == torch.int64 else -3.0)
+        torch.cuda.synchronize()
+        if not torch.equal(cast_g.cpu(), cast_ref):
+            raise AssertionError(f"bool->numeric cast mismatch dt={dt}")
+        if not torch.equal(mf_g.cpu(), mf_ref):
+            raise AssertionError(f"masked_fill mismatch dt={dt}")
+        cmp_math_checked += 2
+
+    for dt, tol in [(torch.float32, 1e-5), (torch.float16, 2e-2), (torch.bfloat16, 6e-2)]:
+        xm_c = torch.linspace(-2.0, 2.0, 256, dtype=torch.float32).to(dt)
+        xm_g = xm_c.cuda()
+        cl_g = torch.clamp(xm_g, -0.5, 0.75)
+        cl_ref = torch.clamp(xm_c.float(), -0.5, 0.75)
+        lg_g = torch.log(xm_g.abs() + 0.25)
+        lg_ref = torch.log(xm_c.float().abs() + 0.25)
+        th_g = torch.tanh(xm_g)
+        th_ref = torch.tanh(xm_c.float())
+        torch.cuda.synchronize()
+        for tag, got, ref in [("clamp", cl_g, cl_ref), ("log", lg_g, lg_ref), ("tanh", th_g, th_ref)]:
+            err = float((got.float().cpu() - ref).abs().max().item())
+            if err >= tol:
+                raise AssertionError(f"{tag} {dt} mismatch: {err} >= {tol}")
+            cmp_math_checked += 1
+
+    # 3d. F.interpolate (nearest & bilinear, align_corners=False/True) forward + backward dx parity
+    interp_checked = 0
+    for dt, tol in [(torch.float32, 1e-4), (torch.float16, 2e-2)]:
+        for mode, ac in [("nearest", None), ("bilinear", False), ("bilinear", True)]:
+            xi_c = torch.randn(2, 4, 5, 7, dtype=torch.float32).to(dt)
+            go_c = torch.randn(2, 4, 11, 13, dtype=torch.float32).to(dt)
+            xi_ref = xi_c.float().clone().detach().requires_grad_(True)
+            xi_gpu = xi_c.cuda().detach().requires_grad_(True)
+            kw = {"align_corners": ac} if ac is not None else {}
+            yo_ref = F.interpolate(xi_ref, size=(11, 13), mode=mode, **kw)
+            yo_ref.backward(go_c.float())
+            yo_gpu = F.interpolate(xi_gpu, size=(11, 13), mode=mode, **kw)
+            yo_gpu.backward(go_c.cuda())
+            torch.cuda.synchronize()
+            fwd_err = float((yo_gpu.detach().float().cpu() - yo_ref.detach()).abs().max().item())
+            bwd_err = float((xi_gpu.grad.detach().float().cpu() - xi_ref.grad.detach()).abs().max().item())
+            if fwd_err >= tol or bwd_err >= tol:
+                raise AssertionError(
+                    f"interpolate {mode} ac={ac} {dt} mismatch: fwd={fwd_err} bwd={bwd_err} >= {tol}"
+                )
+            interp_checked += 2
 
     # 4. End-to-End Sparse Top-2 MoE Router + Dropout AdamW Training Block
     class Top2MoeDropoutBlock(nn.Module):
@@ -275,8 +430,8 @@ def run_application() -> int:
     del mlp, opt, x_tr, t_tr
     torch.cuda.empty_cache()
 
-    # 6. 1.0 GiB Oversubscribed FP16 Inference (64 x 16 MiB = 1024 MiB over 32 MiB L1 [32x] + 128 MiB L2 [8x])
-    num_layers = 64
+    # 6. 2.0 GiB Oversubscribed FP16 Inference (128 x 16 MiB = 2048 MiB over 32 MiB L1 [64x] + 128 MiB L2 [16x])
+    num_layers = 128
     batch_tokens = 256
     in_dim = 4096
     out_dim = 2048
@@ -284,21 +439,30 @@ def run_application() -> int:
     sample_refs: dict[int, torch.Tensor] = {}
     x_inf_cpu = (torch.randn(batch_tokens, in_dim, dtype=torch.float32) * 0.25).to(torch.float16)
     x_inf_gpu = x_inf_cpu.cuda()
+    base_seeds = [
+        (torch.randn(out_dim, in_dim, generator=torch.Generator().manual_seed(5000 + s), dtype=torch.float32) * 0.02).to(
+            torch.float16
+        )
+        for s in range(4)
+    ]
     for idx in range(num_layers):
-        g = torch.Generator().manual_seed(5000 + idx)
-        w_cpu = (torch.randn(out_dim, in_dim, generator=g, dtype=torch.float32) * 0.02).to(torch.float16)
-        if idx in (0, 31, 63):
+        scale = 0.75 + 0.004 * (idx % 64)
+        if idx % 2 == 1:
+            scale = -scale
+        w_cpu = (base_seeds[idx & 3] * scale).to(torch.float16)
+        if idx in (0, 42, 85, 127):
             sample_refs[idx] = F.linear(x_inf_cpu.float(), w_cpu.float())
         w_gpus.append(w_cpu.cuda())
+    del base_seeds
     torch.cuda.synchronize()
 
-    # Warm pass 1 (ensures all 64 layers have streamed cleanly through NVMe)
+    # Warm pass 1 (ensures all 128 layers = 2.0 GiB have streamed cleanly through NVMe)
     with torch.no_grad():
         for i in range(num_layers):
             _ = F.linear(x_inf_gpu, w_gpus[i])
         torch.cuda.synchronize()
 
-        # Timed 1.0 GiB streaming pass 2
+        # Timed 2.0 GiB streaming pass 2
         t_inf0 = time.perf_counter()
         spot_outs: dict[int, torch.Tensor] = {}
         for i in range(num_layers):
@@ -306,35 +470,39 @@ def run_application() -> int:
             if i in sample_refs:
                 spot_outs[i] = y
         torch.cuda.synchronize()
-        inf_1gib_ms = (time.perf_counter() - t_inf0) * 1000.0
+        inf_2gib_ms = (time.perf_counter() - t_inf0) * 1000.0
 
-    max_1gib_err = max(
+    max_2gib_err = max(
         float((spot_outs[i].float().cpu() - sample_refs[i]).abs().max().item()) for i in sample_refs
     )
-    if max_1gib_err > 5e-2:
-        raise AssertionError(f"1.0 GiB oversubscribed inference mismatch: {max_1gib_err}")
-    inf_1gib_gb_s = (num_layers * out_dim * in_dim * 2.0 / 1e9) / (inf_1gib_ms / 1000.0)
-    inf_1gib_tflops = (num_layers * 2.0 * batch_tokens * out_dim * in_dim / 1e12) / (inf_1gib_ms / 1000.0)
+    if max_2gib_err > 5e-2:
+        raise AssertionError(f"2.0 GiB oversubscribed inference mismatch: {max_2gib_err}")
+    inf_2gib_gb_s = (num_layers * out_dim * in_dim * 2.0 / 1e9) / (inf_2gib_ms / 1000.0)
+    inf_2gib_tflops = (num_layers * 2.0 * batch_tokens * out_dim * in_dim / 1e12) / (inf_2gib_ms / 1000.0)
 
     print(
         json.dumps(
             {
                 "rng_stats": rng_stats,
                 "topk_sort_cases": topk_checked,
+                "reduce_cases": reduce_checked,
                 "index_cases": index_checked,
+                "cat_stack_cumsum_cases": cat_cumsum_checked,
+                "compare_mask_math_cases": cmp_math_checked,
+                "interpolate_fwd_bwd_cases": interp_checked,
                 "top2_moe_dropout_losses": [round(v, 4) for v in moe_losses],
                 "oversub_adamw_384mib": {
                     "steps": len(train_losses),
                     "total_ms": round(train_ms, 2),
                     "losses": [round(v, 5) for v in train_losses],
                 },
-                "oversub_inference_1gib": {
+                "oversub_inference_2gib": {
                     "layers": num_layers,
                     "weights_mib": num_layers * out_dim * in_dim * 2 // (1024 * 1024),
-                    "pass2_ms": round(inf_1gib_ms, 2),
-                    "weight_gb_s": round(inf_1gib_gb_s, 2),
-                    "tflops": round(inf_1gib_tflops, 2),
-                    "max_err": max_1gib_err,
+                    "pass2_ms": round(inf_2gib_ms, 2),
+                    "weight_gb_s": round(inf_2gib_gb_s, 2),
+                    "tflops": round(inf_2gib_tflops, 2),
+                    "max_err": max_2gib_err,
                 },
             }
         )
@@ -407,7 +575,7 @@ def run_harness(args: argparse.Namespace) -> int:
             raise RuntimeError(f"metafluxd exited with {daemon.returncode}:\n{daemon_output}")
         if result.returncode != 0:
             raise RuntimeError(
-                f"PyTorch General Compute & 1 GiB NVMe E2E failed ({result.returncode}):\n"
+                f"PyTorch General Compute & 2 GiB NVMe E2E failed ({result.returncode}):\n"
                 f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}\n"
                 f"daemon:\n{daemon_output[-4000:]}"
             )
