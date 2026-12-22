@@ -236,16 +236,17 @@ void main() {
 
   const bool has_mask = (pc.mask_pass & 1u) != 0u;
   const bool out_f16 = (pc.mask_pass & 2u) != 0u;
-  const bool is_paged_spec = (SPEC_FAST_Q8K_Q4V == 4u || SPEC_FAST_Q8K_Q4V == 5u);
+  const bool is_paged_spec =
+      (SPEC_FAST_Q8K_Q4V == 4u || SPEC_FAST_Q8K_Q4V == 5u || SPEC_FAST_Q8K_Q4V == 6u);
   const bool is_q8k_q4v_spec =
-      (SPEC_FAST_Q8K_Q4V >= 1u && SPEC_FAST_Q8K_Q4V <= 4u);
+      (SPEC_FAST_Q8K_Q4V >= 1u && SPEC_FAST_Q8K_Q4V <= 4u) || (SPEC_FAST_Q8K_Q4V == 6u);
   const bool is_causal = is_paged_spec ? false : ((pc.mask_pass & 16u) != 0u);
   const bool is_paged_slab =
       is_paged_spec ? true : ((SPEC_FAST_Q8K_Q4V != 0u) ? false : ((pc.mask_pass & 64u) != 0u));
   const bool split_kv =
       is_q8k_q4v_spec ? true : ((SPEC_FAST_Q8K_Q4V == 5u) ? false : ((pc.mask_pass & 512u) != 0u));
   const bool direct_out =
-      (SPEC_FAST_Q8K_Q4V == 2u || SPEC_FAST_Q8K_Q4V == 3u)
+      (SPEC_FAST_Q8K_Q4V == 2u || SPEC_FAST_Q8K_Q4V == 3u || SPEC_FAST_Q8K_Q4V == 6u)
           ? true
           : ((SPEC_FAST_Q8K_Q4V == 1u || is_paged_spec) ? false : ((pc.mask_pass & 1024u) != 0u));
   const bool batched_streams =
@@ -269,15 +270,15 @@ void main() {
   const uint kv_head = gl_WorkGroupID.x;
   const uint token = is_paged_slab ? gl_WorkGroupID.y : 0u;
   const uint num_splits =
-      (SPEC_FAST_Q8K_Q4V == 2u || SPEC_FAST_Q8K_Q4V == 3u)
+      (SPEC_FAST_Q8K_Q4V == 2u || SPEC_FAST_Q8K_Q4V == 3u || SPEC_FAST_Q8K_Q4V == 6u)
           ? 1u
           : (batched_streams ? max(1u, uint(pc.q_addr)) : gl_NumWorkGroups.z);
   const uint st =
-      (SPEC_FAST_Q8K_Q4V == 2u || SPEC_FAST_Q8K_Q4V == 3u)
-          ? gl_WorkGroupID.z
+      (SPEC_FAST_Q8K_Q4V == 2u || SPEC_FAST_Q8K_Q4V == 3u || SPEC_FAST_Q8K_Q4V == 6u)
+          ? ((SPEC_FAST_Q8K_Q4V == 6u) ? 0u : gl_WorkGroupID.z)
           : (batched_streams ? (gl_WorkGroupID.z / num_splits) : 0u);
   const uint split_id =
-      (SPEC_FAST_Q8K_Q4V == 2u || SPEC_FAST_Q8K_Q4V == 3u)
+      (SPEC_FAST_Q8K_Q4V == 2u || SPEC_FAST_Q8K_Q4V == 3u || SPEC_FAST_Q8K_Q4V == 6u)
           ? 0u
           : (batched_streams ? (gl_WorkGroupID.z - st * num_splits) : gl_WorkGroupID.z);
   if (kv_head >= pc.n_head_kv || token >= pc.n_q || split_id >= num_splits) {

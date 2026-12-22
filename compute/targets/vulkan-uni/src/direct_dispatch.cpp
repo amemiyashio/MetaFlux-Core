@@ -150,6 +150,7 @@ enum ShaderId : std::uint32_t {
   SH_FLASH_ATTN_GQA128_SPARSE_WMMA_Q8K_Q4V_DIRECT_FWHT64,
   SH_FLASH_ATTN_GQA128_SPARSE_WMMA_Q8K_Q4V_DIRECT,
   SH_FLASH_ATTN_GQA128_SPARSE_WMMA_Q8K_Q4V_PAGED,
+  SH_FLASH_ATTN_GQA128_SPARSE_WMMA_Q8K_Q4V_PAGED_DIRECT,
   SH_FLASH_ATTN_GQA128_SPARSE_WMMA_F16_PAGED,
   SH_KV_SPARSE_SCORE_F16,
   SH_KV_SPARSE_SCORE_TOPK,
@@ -436,6 +437,8 @@ constexpr std::array<ShaderSpec, SH_COUNT> kShaderSpecs = {{
                      {{{0U, 3U}, {}, {}, {}}}),
     make_spec_shader("ggml_flash_attn_gqa128_sparse_wmma_q8k_q4v_paged", "ggml_flash_attn_gqa128_sparse_wmma", 116U, 1U,
                      {{{0U, 4U}, {}, {}, {}}}),
+    make_spec_shader("ggml_flash_attn_gqa128_sparse_wmma_q8k_q4v_paged_direct", "ggml_flash_attn_gqa128_sparse_wmma", 116U, 1U,
+                     {{{0U, 6U}, {}, {}, {}}}),
     make_spec_shader("ggml_flash_attn_gqa128_sparse_wmma_f16_paged", "ggml_flash_attn_gqa128_sparse_wmma", 116U, 1U,
                      {{{0U, 5U}, {}, {}, {}}}),
     make_shader_spec("ggml_kv_sparse_score_f16", 104U),
@@ -7692,18 +7695,25 @@ bool mf_vk_direct_nvme_paged_flash_attn_l2(uint64_t out_va, uint64_t q_va,
   if (l2_slab_va != 0ULL && !use_wmma) {
     return false;
   }
+  const bool want_direct_batched = (kv_flags & 16384U) != 0U;
+  const bool no_barrier = (kv_flags & 32768U) != 0U;
+  const bool use_direct_out =
+      want_direct_batched && use_wmma && n_q == 1U && sinks_va == 0U && had_va == 0U;
   const std::uint32_t q_chunks = (group + 7U) >> 3U;
   /* Match 3-WGs/CU occupancy of the 20.875 KiB LDS Wave32 WMMA kernel (32 WGs = 8 balanced
    * splits x 4 KV heads for 32 selected pages -> exact 4 pages/WG vs unbalanced 6/6/6/6/6/2!). */
   const std::uint32_t target_wgs = state().cu_count * 3U;
   const std::uint32_t max_splits =
       use_wmma ? std::clamp<std::uint32_t>(target_wgs / (n_head_kv * n_q), 1U, 8U) : 8U;
-  const std::uint32_t num_splits = std::min<std::uint32_t>(max_splits, num_selected_slots);
-  const std::size_t scratch_needed = static_cast<std::size_t>(n_q) *
-                                     static_cast<std::size_t>(n_head) *
-                                     static_cast<std::size_t>(num_splits) * 132U * sizeof(float);
-  if (!ensure_attn_split_scratch_buf(scratch_needed)) {
-    return false;
+  const std::uint32_t num_splits =
+      use_direct_out ? 1U : std::min<std::uint32_t>(max_splits, num_selected_slots);
+  if (!use_direct_out) {
+    const std::size_t scratch_needed = static_cast<std::size_t>(n_q) *
+                                       static_cast<std::size_t>(n_head) *
+                                       static_cast<std::size_t>(num_splits) * 132U * sizeof(float);
+    if (!ensure_attn_split_scratch_buf(scratch_needed)) {
+      return false;
+    }
   }
   const bool k_q8 = (kv_flags & 4U) != 0U;
   const bool k_q4 = (kv_flags & 8U) != 0U;
@@ -7724,7 +7734,7 @@ bool mf_vk_direct_nvme_paged_flash_attn_l2(uint64_t out_va, uint64_t q_va,
           : static_cast<std::uint32_t>((k_page_bytes + v_page_bytes + 4095ULL) & ~4095ULL);
 
   PcFlashAttnGqa128 spc{};
-  spc.out_addr = g_attn_split_scratch_tls.va;
+  spc.out_addr = use_direct_out ? out_va : g_attn_split_scratch_tls.va;
   spc.q_addr = q_va;
   spc.k_addr = pager_slab_va;
   spc.v_addr = pager_slab_va + k_page_bytes;
@@ -7750,8 +7760,16 @@ bool mf_vk_direct_nvme_paged_flash_attn_l2(uint64_t out_va, uint64_t q_va,
       use_quant_layout
           ? (512U | (k_q8 ? 4U : 0U) | (k_q4 ? 8U : 0U) | (v_q8 ? 128U : 0U) | (v_q4 ? 256U : 0U))
           : 0U;
-  spc.mask_pass = (slab_mask_va != 0U ? 1U : 0U) | 64U | qbits |
-                  (num_selected_slots << 16U); // bit6 = IS_NVME_PAGED_SLAB
+  spc.mask_pass = (slab_mask_va != 0U ? 1U : 0U) |
+                  ((use_direct_out && out_is_f16 != 0U) ? 2U : 0U) | 64U |
+                  (use_direct_out ? 1024U : 0U) | qbits |
+                  (num_selected_slots << 16U); // bit6 = IS_NVME_PAGED_SLAB, bit10 = DIRECT_OUT
+  if (use_direct_out) {
+    const ShaderId direct_sh =
+        (k_q8 && v_q4) ? SH_FLASH_ATTN_GQA128_SPARSE_WMMA_Q8K_Q4V_PAGED_DIRECT
+                       : SH_FLASH_ATTN_GQA128_SPARSE_WMMA;
+    return submit_shader(direct_sh, &spc, sizeof(spc), n_head_kv, 1U, 1U, no_barrier, true, false);
+  }
   const ShaderId attn_sh =
       use_wmma
           ? ((k_q8 && v_q4)
@@ -7760,7 +7778,7 @@ bool mf_vk_direct_nvme_paged_flash_attn_l2(uint64_t out_va, uint64_t q_va,
                                       : SH_FLASH_ATTN_GQA128_SPARSE_WMMA))
           : SH_FLASH_ATTN_GQA128_SPARSE;
   const std::uint32_t grid_x = use_wmma ? n_head_kv : (n_head_kv * q_chunks);
-  if (!submit_shader(attn_sh, &spc, sizeof(spc), grid_x, n_q, num_splits, false, false)) {
+  if (!submit_shader(attn_sh, &spc, sizeof(spc), grid_x, n_q, num_splits, no_barrier, false)) {
     return false;
   }
 
@@ -7788,7 +7806,7 @@ bool mf_vk_direct_nvme_paged_flash_attn_l2(uint64_t out_va, uint64_t q_va,
    * with CPU recording of Layer L O_proj+FFN+Layer L+1 QKV (A/B proven +0.27 tok/s
    * & -84 us/layer flush on 60.5K / 6.5 MiB NVMe-Paged). */
   return submit_shader(SH_FLASH_ATTN_GQA128_COMBINE, &cpc, sizeof(cpc), n_head, n_q, 1U, false,
-                       true, true);
+                       true, !want_direct_batched);
 }
 
 bool mf_vk_direct_nvme_paged_flash_attn_quant_had_nq(uint64_t out_va, uint64_t q_va,

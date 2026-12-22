@@ -1239,7 +1239,7 @@ score_and_select_128_bf16_slice_avx512(
 
       _MM_TRANSPOSE4_PS(r0, r1, r2, r3);
       __m128 sums = _mm_add_ps(_mm_add_ps(r0, r1), _mm_add_ps(r2, r3));
-      const int mask = _mm_movemask_ps(_mm_cmpge_ps(sums, v_min));
+      const int mask = (hsz < want_total) ? 0xF : _mm_movemask_ps(_mm_cmpgt_ps(sums, v_min));
       if (__builtin_expect(mask != 0, 0)) {
         float sc[4];
         _mm_storeu_ps(sc, sums);
@@ -1494,7 +1494,7 @@ score_and_select_128_vnni_slice_avx512(
       __m128i h23 = _mm_hadd_epi32(r2, r3);
       __m128i dots = _mm_sub_epi32(_mm_hadd_epi32(h01, h23), v_bias);
       __m128 sums = _mm_mul_ps(_mm_cvtepi32_ps(dots), _mm_loadu_ps(base_scales + c));
-      const int mask = _mm_movemask_ps(_mm_cmpge_ps(sums, v_min));
+      const int mask = (hsz < want_total) ? 0xF : _mm_movemask_ps(_mm_cmpgt_ps(sums, v_min));
       if (__builtin_expect(mask != 0, 0)) {
         float sc[4];
         _mm_storeu_ps(sc, sums);

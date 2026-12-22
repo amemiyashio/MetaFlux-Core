@@ -919,7 +919,7 @@ int main(void) {
     assert(mf_vk_direct_alloc((size_t)N_LAYERS * ids2_stride, &ids2_host, &ids2_va) == 0);
     const uint32_t kv_flags_q8k_q4v = 512U | 4U | 256U;
 
-    /* Pre-compile the Q8K/Q4V paged Wave32 WMMA PSO on a single zeroed L1 slot
+    /* Pre-compile the 1-pass direct_out Q8K/Q4V paged Wave32 WMMA PSO on a single zeroed L1 slot
      * (0 NVMe reads, 0 L2 touches) so Pass 0 measures pure Cold NVMe->L2 DMA + GPU! */
     {
       ((int32_t*)ids2_host)[0] = (int32_t)0x40000000U;
@@ -927,7 +927,7 @@ int main(void) {
           o2_va, q2_va, ps2_0.base_gpu_va, ps2_0.l2_gpu_va, ids2_va,
           0ULL, 0ULL, 0ULL, 0U, 1U, V256_HOT_SLOTS, N_HEAD, N_HEAD_KV, 1U,
           N_HEAD * HEAD_DIM, HEAD_DIM, HEAD_DIM, N_HEAD * HEAD_DIM, 0U,
-          attn_scale, kv_flags_q8k_q4v, V256_PAGE_BYTES));
+          attn_scale, kv_flags_q8k_q4v | 16384U, V256_PAGE_BYTES));
       assert(mf_vk_queue_flush());
     }
 
@@ -945,6 +945,10 @@ int main(void) {
       mf_kv_pager_stats_t sb;
       mf_kv_pager_get_stats(pager2, &sb);
       const uint64_t t0 = now_us();
+      /* Keep Vulkan-Uni in graph_async mode across all 28 layers so 1-pass direct_out
+       * WMMA (bit 14 = 16384U) + NO_BARRIER (bit 15 = 32768U) eliminates all 28 combine
+       * dispatches, all 56 pipeline barriers, and all 28 synchronous host waits! */
+      mf_vk_queue_set_graph_async(true);
       enum { DEEP_DEPTH = 4U };
       mf_kv_sparse_pipeline_deep_t pipe2;
       mf_kv_sparse_pipeline_deep_init(&pipe2, pager2, router2, DEEP_DEPTH);
@@ -981,18 +985,21 @@ int main(void) {
         const uint64_t q_va_l = q2_va + (uint64_t)l * (uint64_t)q_layer_bytes;
         const uint64_t o_va_l = o2_va + (uint64_t)l * (uint64_t)q_layer_bytes;
         const uint64_t ids_va_l = ids2_va + (uint64_t)l * (uint64_t)ids2_stride;
+        const uint32_t layer_kv_flags =
+            kv_flags_q8k_q4v | 16384U | ((l > 0U) ? 32768U : 0U);
         assert(mf_vk_direct_nvme_paged_flash_attn_l2(
             o_va_l, q_va_l, ps2_0.base_gpu_va, ps2_0.l2_gpu_va, ids_va_l,
             0ULL, 0ULL, 0ULL, 0U, cnt2, V256_HOT_SLOTS, N_HEAD, N_HEAD_KV, 1U,
             N_HEAD * HEAD_DIM, HEAD_DIM, HEAD_DIM, N_HEAD * HEAD_DIM, 0U,
-            attn_scale, kv_flags_q8k_q4v, V256_PAGE_BYTES));
-        if (pass == 0) {
-          /* Kick Radeon GPU async so Layer L WMMA overlaps Layer L+1..L+4 NVMe DMA! */
+            attn_scale, layer_kv_flags, V256_PAGE_BYTES));
+        if (pass == 0 && ((l & 3U) == 3U)) {
+          /* Kick 4-layer WMMA waves async to overlap with in-flight depth-4 NVMe DMA! */
           mf_vk_queue_submit_async();
         }
         sels2[l] = sel2;
       }
       assert(mf_vk_queue_flush());
+      mf_vk_queue_set_graph_async(false);
       for (uint32_t l = 0U; l < N_LAYERS; ++l) {
         assert(mf_kv_sparse_pipeline_deep_release(&pipe2, &sels2[l]) == MF_KV_OK);
       }
