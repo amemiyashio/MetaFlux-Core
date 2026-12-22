@@ -545,6 +545,10 @@ int main(void) {
       mf_moe_tier_get_stats(tier3, &sb);
       const uint64_t t0 = now_us();
 
+      /* Keep Vulkan-Uni in graph_async mode across the 16-layer step so Pass 0
+       * truly overlaps GPU FLUSH_ASYNC with Layer L+1 NVMe DMA, and Pass 1..2
+       * coalesce all 16 Zero-Copy L2 layers into 1 single GPU submit with NO_BARRIER! */
+      mf_vk_queue_set_graph_async(true);
       mf_moe_prefetch_handle_t ph3[2];
       assert(mf_moe_tier_begin_prefetch(tier3, 0U, routed3[0], MOE_TOPK, 0ULL, &ph3[0]) == MF_KV_OK);
       for (uint32_t l = 0U; l < MOE3_LAYERS; ++l) {
@@ -582,8 +586,10 @@ int main(void) {
         req3.base.b_ne1 = 1U;
         req3.base.n_tokens = 1U;
         /* Pass 0: FLUSH_ASYNC overlaps GPU Q4_K with Layer L+1 NVMe DMA!
-         * Pass 1..2 (Zero-Copy L2): batch all 16 layers into 1 GPU submit! */
-        req3.base.flags = (pass == 0) ? (4U | 16U) : 4U;
+         * Pass 1..2 (Zero-Copy L2): batch all 16 disjoint layers into 1 GPU submit
+         * with NO_BARRIER (bit 5 = 32U) for zero inter-layer GL2 flush stalls! */
+        const uint32_t nb_flag = (l > 0U) ? 32U : 0U;
+        req3.base.flags = (pass == 0) ? (4U | 16U | nb_flag) : (4U | nb_flag);
         req3.as_l2 = ms3_0.l2_gpu_va;
         req3.n_l2_experts = ms3_0.l2_expert_slots;
 
@@ -591,6 +597,7 @@ int main(void) {
                                     NULL, 0U) == MF_BACKEND_SUCCESS);
       }
       assert(mf_vk_queue_flush());
+      mf_vk_queue_set_graph_async(false);
       for (uint32_t l = 0U; l < MOE3_LAYERS; ++l) {
         assert(mf_moe_tier_unpin_experts(tier3, l, routed3[l], MOE_TOPK) == MF_KV_OK);
       }

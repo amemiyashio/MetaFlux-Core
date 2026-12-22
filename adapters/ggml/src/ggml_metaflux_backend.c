@@ -1667,11 +1667,23 @@ vk_dispatch_retry:
                 }
                 break;
             }
-            case GGML_OP_MUL_MAT_ID:
+            case GGML_OP_MUL_MAT_ID: {
                 metaflux_kvtier_observe_moe(node);
+                const bool mmid_nb =
+                    last_gpu_node != NULL && last_gpu_node->op == GGML_OP_MUL_MAT_ID &&
+                    last_gpu_node->data != NULL && node->data != NULL &&
+                    node->src[1] != NULL && node->src[1]->data != NULL &&
+                    node->src[2] != NULL && node->src[2]->data != NULL &&
+                    metaflux_ranges_disjoint(node->data, ggml_nbytes(node),
+                                             last_gpu_node->data, ggml_nbytes(last_gpu_node)) &&
+                    metaflux_ranges_disjoint(node->src[1]->data, ggml_nbytes(node->src[1]),
+                                             last_gpu_node->data, ggml_nbytes(last_gpu_node)) &&
+                    metaflux_ranges_disjoint(node->src[2]->data, ggml_nbytes(node->src[2]),
+                                             last_gpu_node->data, ggml_nbytes(last_gpu_node));
                 dispatched = metaflux_kvtier_try_moe_mul_mat_id(node) ||
-                             mf_ops_dispatch_versioned(node, 0);
+                             mf_ops_dispatch_mul_mat_id_flags(node, mmid_nb);
                 break;
+            }
             default:
                 dispatched = mf_ops_dispatch_versioned(node, 0);
                 break;

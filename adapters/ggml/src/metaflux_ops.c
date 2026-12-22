@@ -1376,7 +1376,7 @@ static bool mf_mul_mat_id_supported(const struct ggml_tensor * node) {
            (size_t)node->nb[0] == sizeof(float);
 }
 
-static bool mf_mul_mat_id_dispatch(struct ggml_tensor * node) {
+bool mf_ops_dispatch_mul_mat_id_flags(struct ggml_tensor * node, bool no_barrier) {
     if (!mf_mul_mat_id_supported(node) || !node->data ||
         !node->src[0]->data || !node->src[1]->data || !node->src[2]->data) {
         return false;
@@ -1404,8 +1404,18 @@ static bool mf_mul_mat_id_dispatch(struct ggml_tensor * node) {
     req.n_used = (uint32_t)ids->ne[0];
     req.b_ne1 = (uint32_t)b->ne[1];
     req.n_tokens = (uint32_t)b->ne[2];
-    req.flags = (uint32_t)fmt;
+    req.flags = (uint32_t)fmt | (no_barrier ? 32U : 0U);
     return mf_adapter_compute(MF_COMPUTE_GEMM, &req, sizeof(req), NULL, 0);
+}
+
+static bool mf_mul_mat_id_dispatch(struct ggml_tensor * node) {
+    return mf_ops_dispatch_mul_mat_id_flags(node, false);
+}
+#else
+bool mf_ops_dispatch_mul_mat_id_flags(struct ggml_tensor * node, bool no_barrier) {
+    (void)node;
+    (void)no_barrier;
+    return false;
 }
 #endif
 

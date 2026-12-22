@@ -6850,13 +6850,14 @@ bool dispatch_mul_mat_id_l2(const mf_compute_mul_mat_id_request* r, std::uint64_
       SH_MUL_MAT_ID_Q4_0, SH_MUL_MAT_ID_Q4_K, SH_MUL_MAT_ID_Q6_K,
   };
   const bool async_kick = (r->flags & 16U) != 0U;
+  const bool no_barrier = (r->flags & 32U) != 0U;
   PcMulMatIdF16 pc{r->dst,       r->as,      r->b,         r->ids,     r->as_nb1,
                    r->as_nb2,    r->b_nb1,   r->b_nb2,     r->ids_nb1, r->dst_nb1,
                    r->dst_nb2,   r->k,       r->n,         r->n_experts,
                    r->n_used,    r->b_ne1,   r->n_tokens,  r->flags,   n_l2_experts,
                    as_l2};
   return submit_shader(kFmtShaders[fmt], &pc, sizeof(pc), div_ceil(r->n, 16U), r->n_used,
-                       r->n_tokens, false, true, async_kick);
+                       r->n_tokens, no_barrier, true, async_kick);
 }
 
 bool dispatch_mul_mat_id(const mf_compute_mul_mat_id_request* r) noexcept {

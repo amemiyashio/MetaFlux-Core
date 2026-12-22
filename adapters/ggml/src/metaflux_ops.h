@@ -43,6 +43,7 @@ bool mf_ops_dispatch_rope_small_f32_matmul(struct ggml_tensor * rope_node,
                                            uint64_t dst_f16_override_va,
                                            uint64_t version, bool no_barrier);
 bool mf_ops_dispatch_kv_rows_flags(struct ggml_tensor * node, bool no_barrier);
+bool mf_ops_dispatch_mul_mat_id_flags(struct ggml_tensor * node, bool no_barrier);
 typedef struct {
     struct ggml_tensor * top_k_node;
     struct ggml_tensor * vals_node;
