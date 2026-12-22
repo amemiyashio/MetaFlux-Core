@@ -4,6 +4,7 @@
 
 #undef NDEBUG
 #include <assert.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -350,6 +351,261 @@ static void test_multiwave_overlapped_crc32c_roundtrip(void) {
   cleanup_dir(dir);
 }
 
+static size_t align_up_4k(size_t v) { return (v + 4095U) & ~(size_t)4095U; }
+
+static void test_aligned_zero_bounce_roundtrip(void) {
+  char dir[256];
+  assert(make_temp_dir(dir, sizeof(dir), "aligned") != NULL);
+
+  mf_nvme_optimal_config_v1 cfg =
+      make_test_cfg(MF_NVME_HEALTH_HEALTHY, MF_NVME_TIER_FULL_TIERED);
+  cfg.disk_quota_bytes = 64ULL * 1024ULL * 1024ULL;
+  cfg.daily_write_budget_bytes = 256ULL * 1024ULL * 1024ULL;
+  mf_kvstore_opts_t opts;
+  mf_kvstore_opts_init_default(&opts, dir);
+  opts.explicit_config = &cfg;
+  opts.override_disk_quota_bytes = 64ULL * 1024ULL * 1024ULL;
+  opts.segment_cap_bytes = 64ULL * 1024ULL * 1024ULL;
+
+  mf_kvstore_t* store = NULL;
+  assert(mf_kvstore_open(&opts, &store) == MF_KV_OK);
+
+  /* 1. Zero-length payload */
+  mf_kv_key_v1 k_zero = mf_kvstore_make_key(MF_KV_NS_MOE_EXPERT, 0x101ULL,
+                                            "zero", 4, 0, 0, 0);
+  assert(mf_kvstore_put_aligned(store, &k_zero, NULL, 0U) == MF_KV_OK);
+  uint32_t got_len = 999U;
+  assert(mf_kvstore_get_aligned(store, &k_zero, NULL, 0U, &got_len) ==
+         MF_KV_OK);
+  assert(got_len == 0U);
+
+  /* 2. Small 4 KiB aligned payload + cross-check with mf_kvstore_get */
+  void* small_src = NULL;
+  void* small_dst = NULL;
+  assert(posix_memalign(&small_src, 4096U, 4096U) == 0);
+  assert(posix_memalign(&small_dst, 4096U, 4096U) == 0);
+  for (size_t i = 0; i < 4096U; ++i) {
+    ((uint8_t*)small_src)[i] = (uint8_t)((i * 29U + 7U) & 0xFFU);
+  }
+  mf_kv_key_v1 k_small = mf_kvstore_make_key(MF_KV_NS_MOE_EXPERT, 0x102ULL,
+                                             "small4k", 7, 0, 0, 0);
+  assert(mf_kvstore_put_aligned(store, &k_small, small_src, 4096U) == MF_KV_OK);
+  memset(small_dst, 0, 4096U);
+  got_len = 0U;
+  assert(mf_kvstore_get_aligned(store, &k_small, small_dst, 4096U, &got_len) ==
+         MF_KV_OK);
+  assert(got_len == 4096U && memcmp(small_src, small_dst, 4096U) == 0);
+  memset(small_dst, 0, 4096U);
+  got_len = 0U;
+  assert(mf_kvstore_get(store, &k_small, small_dst, 4096U, &got_len) ==
+         MF_KV_OK);
+  assert(got_len == 4096U && memcmp(small_src, small_dst, 4096U) == 0);
+
+  /* 3. Multi-MiB aligned payload (10 MiB >= 8 MiB, triggers multi-SQE parallel stripes) */
+  const uint32_t big_len = 10U * 1024U * 1024U;
+  void* big_src = NULL;
+  void* big_dst = NULL;
+  assert(posix_memalign(&big_src, 4096U, big_len) == 0);
+  assert(posix_memalign(&big_dst, 4096U, big_len) == 0);
+  uint8_t* big_src_u8 = (uint8_t*)big_src;
+  for (size_t i = 0; i < big_len; i += 64U) {
+    big_src_u8[i] = (uint8_t)((i * 113U + 41U) & 0xFFU);
+  }
+  big_src_u8[big_len - 1U] = 0xE7U;
+  mf_kv_key_v1 k_big = mf_kvstore_make_key(MF_KV_NS_MOE_EXPERT, 0x103ULL,
+                                           "big10m", 6, 1, 0, 0);
+  assert(mf_kvstore_put_aligned(store, &k_big, big_src, big_len) == MF_KV_OK);
+  memset(big_dst, 0, big_len);
+  got_len = 0U;
+  assert(mf_kvstore_get_aligned(store, &k_big, big_dst, big_len, &got_len) ==
+         MF_KV_OK);
+  assert(got_len == big_len && memcmp(big_src, big_dst, big_len) == 0);
+  free(big_src);
+  free(big_dst);
+
+  /* 4. Non-4K lengths (both >4K and <4K): Case A (padded out_cap) AND Case B (exact out_cap + canary) */
+  const uint32_t non4k_sizes[2] = {(4U * 1024U * 1024U) + 1237U, 777U};
+  for (size_t sidx = 0; sidx < 2U; ++sidx) {
+    const uint32_t nlen = non4k_sizes[sidx];
+    const size_t ncap = align_up_4k(nlen);
+    void* nsrc = NULL;
+    void* ndst = NULL;
+    assert(posix_memalign(&nsrc, 4096U, ncap) == 0);
+    assert(posix_memalign(&ndst, 4096U, ncap) == 0);
+    memset(nsrc, 0x55, ncap);
+    for (uint32_t i = 0; i < nlen; ++i) {
+      ((uint8_t*)nsrc)[i] = (uint8_t)((i * 53U + (uint32_t)sidx * 17U + 3U) & 0xFFU);
+    }
+    mf_kv_key_v1 k_n4k = mf_kvstore_make_key(MF_KV_NS_MOE_EXPERT, 0x104ULL,
+                                             "non4k", 5, (uint32_t)sidx, 0, 0);
+    assert(mf_kvstore_put_aligned(store, &k_n4k, nsrc, nlen) == MF_KV_OK);
+
+    /* Case A: padded out_cap == align_up(len, 4096) */
+    memset(ndst, 0xAA, ncap);
+    got_len = 0U;
+    assert(mf_kvstore_get_aligned(store, &k_n4k, ndst, (uint32_t)ncap,
+                                  &got_len) == MF_KV_OK);
+    assert(got_len == nlen && memcmp(nsrc, ndst, nlen) == 0);
+
+    /* Case B: exact out_cap == len; verify canary bytes past len are untouched! */
+    memset(ndst, 0xCC, ncap);
+    got_len = 0U;
+    assert(mf_kvstore_get_aligned(store, &k_n4k, ndst, nlen, &got_len) ==
+           MF_KV_OK);
+    assert(got_len == nlen && memcmp(nsrc, ndst, nlen) == 0);
+    const uint8_t* ndst_u8 = (const uint8_t*)ndst;
+    for (size_t i = nlen; i < ncap; ++i) {
+      assert(ndst_u8[i] == 0xCCU);
+    }
+    free(nsrc);
+    free(ndst);
+  }
+
+  /* 5. Unaligned pointer fallback */
+  uint8_t unaligned_src[5000];
+  uint8_t unaligned_dst[5000];
+  for (size_t i = 0; i < sizeof(unaligned_src); ++i) {
+    unaligned_src[i] = (uint8_t)((i * 43U + 11U) & 0xFFU);
+  }
+  uint8_t* u_src = unaligned_src + 13U;
+  uint8_t* u_dst = unaligned_dst + 7U;
+  const uint32_t u_len = 4500U;
+  mf_kv_key_v1 k_unalign = mf_kvstore_make_key(MF_KV_NS_MOE_EXPERT, 0x105ULL,
+                                               "unalign", 7, 0, 0, 0);
+  assert(mf_kvstore_put_aligned(store, &k_unalign, u_src, u_len) == MF_KV_OK);
+  memset(unaligned_dst, 0, sizeof(unaligned_dst));
+  got_len = 0U;
+  assert(mf_kvstore_get_aligned(store, &k_unalign, u_dst, u_len, &got_len) ==
+         MF_KV_OK);
+  assert(got_len == u_len && memcmp(u_src, u_dst, u_len) == 0);
+
+  /* 6. v1 put + aligned get fallback (both normal 5000 B and boundary 4080 B) */
+  const uint32_t v1_sizes[2] = {5000U, 4080U};
+  for (size_t vidx = 0; vidx < 2U; ++vidx) {
+    const uint32_t vlen = v1_sizes[vidx];
+    const size_t vcap = align_up_4k(vlen);
+    void* vsrc = NULL;
+    void* vdst = NULL;
+    assert(posix_memalign(&vsrc, 4096U, vcap) == 0);
+    assert(posix_memalign(&vdst, 4096U, vcap) == 0);
+    for (uint32_t i = 0; i < vlen; ++i) {
+      ((uint8_t*)vsrc)[i] = (uint8_t)((i * 61U + (uint32_t)vidx * 31U) & 0xFFU);
+    }
+    mf_kv_key_v1 k_v1 = mf_kvstore_make_key(MF_KV_NS_MOE_EXPERT, 0x106ULL,
+                                            "v1fb", 4, (uint32_t)vidx, 0, 0);
+    assert(mf_kvstore_put(store, &k_v1, vsrc, vlen) == MF_KV_OK);
+
+    /* Case A capacity */
+    memset(vdst, 0, vcap);
+    got_len = 0U;
+    assert(mf_kvstore_get_aligned(store, &k_v1, vdst, (uint32_t)vcap,
+                                  &got_len) == MF_KV_OK);
+    assert(got_len == vlen && memcmp(vsrc, vdst, vlen) == 0);
+
+    /* Case B exact capacity + canary guard */
+    memset(vdst, 0xDD, vcap);
+    got_len = 0U;
+    assert(mf_kvstore_get_aligned(store, &k_v1, vdst, vlen, &got_len) ==
+           MF_KV_OK);
+    assert(got_len == vlen && memcmp(vsrc, vdst, vlen) == 0);
+    for (size_t i = vlen; i < vcap; ++i) {
+      assert(((const uint8_t*)vdst)[i] == 0xDDU);
+    }
+    free(vsrc);
+    free(vdst);
+  }
+
+  /* 7. Error codes: MF_KV_ERR_NOT_FOUND & MF_KV_ERR_TOO_SMALL */
+  mf_kv_key_v1 k_missing = mf_kvstore_make_key(MF_KV_NS_MOE_EXPERT, 0x999ULL,
+                                               "missing", 7, 0, 0, 0);
+  assert(mf_kvstore_get_aligned(store, &k_missing, small_dst, 4096U,
+                                &got_len) == MF_KV_ERR_NOT_FOUND);
+  got_len = 0U;
+  assert(mf_kvstore_get_aligned(store, &k_small, small_dst, 1024U, &got_len) ==
+         MF_KV_ERR_TOO_SMALL);
+  assert(got_len == 4096U);
+  got_len = 0U;
+  assert(mf_kvstore_get_aligned(store, &k_small, NULL, 4096U, &got_len) ==
+         MF_KV_ERR_TOO_SMALL);
+  assert(got_len == 4096U);
+
+  free(small_src);
+  free(small_dst);
+  mf_kvstore_close(store);
+  cleanup_dir(dir);
+}
+
+static void test_aligned_corrupt_crc_detection(void) {
+  char dir[256];
+  assert(make_temp_dir(dir, sizeof(dir), "al_crc") != NULL);
+
+  mf_nvme_optimal_config_v1 cfg =
+      make_test_cfg(MF_NVME_HEALTH_HEALTHY, MF_NVME_TIER_FULL_TIERED);
+  mf_kvstore_opts_t opts;
+  mf_kvstore_opts_init_default(&opts, dir);
+  opts.explicit_config = &cfg;
+  opts.override_disk_quota_bytes = 4ULL * 1024ULL * 1024ULL;
+  opts.segment_cap_bytes = 4ULL * 1024ULL * 1024ULL;
+
+  mf_kvstore_t* store = NULL;
+  assert(mf_kvstore_open(&opts, &store) == MF_KV_OK);
+
+  void* buf1 = NULL;
+  void* buf2 = NULL;
+  void* out = NULL;
+  assert(posix_memalign(&buf1, 4096U, 8192U) == 0);
+  assert(posix_memalign(&buf2, 4096U, 8192U) == 0);
+  assert(posix_memalign(&out, 4096U, 8192U) == 0);
+  for (size_t i = 0; i < 8192U; ++i) {
+    ((uint8_t*)buf1)[i] = (uint8_t)((i * 19U + 5U) & 0xFFU);
+    ((uint8_t*)buf2)[i] = (uint8_t)((i * 31U + 9U) & 0xFFU);
+  }
+
+  /* Record 1 at offset 0: 4K hdr + 8K payload = 12288 B */
+  mf_kv_key_v1 k1 =
+      mf_kvstore_make_key(MF_KV_NS_MOE_EXPERT, 0x201ULL, "crc1", 4, 0, 0, 0);
+  assert(mf_kvstore_put_aligned(store, &k1, buf1, 8192U) == MF_KV_OK);
+
+  /* Record 2 at offset 12288: 4K hdr + 4K full + 4K tail (137 B) = 12288 B */
+  const uint32_t len2 = 4096U + 137U;
+  mf_kv_key_v1 k2 =
+      mf_kvstore_make_key(MF_KV_NS_MOE_EXPERT, 0x202ULL, "crc2", 4, 0, 0, 0);
+  assert(mf_kvstore_put_aligned(store, &k2, buf2, len2) == MF_KV_OK);
+
+  mf_kvstore_close(store);
+  store = NULL;
+
+  /* Flip 1 byte in Record 1 payload (4096 + 33) and Record 2 tail (12288 + 4096 + 4096 + 11). */
+  char seg_path[512];
+  snprintf(seg_path, sizeof(seg_path), "%s/kvstore.seg", dir);
+  int sfd = open(seg_path, O_RDWR);
+  assert(sfd >= 0);
+  uint8_t b = 0U;
+  assert(pread(sfd, &b, 1, 4096 + 33) == 1);
+  b ^= 0xFFU;
+  assert(pwrite(sfd, &b, 1, 4096 + 33) == 1);
+  assert(pread(sfd, &b, 1, 12288 + 4096 + 4096 + 11) == 1);
+  b ^= 0xFFU;
+  assert(pwrite(sfd, &b, 1, 12288 + 4096 + 4096 + 11) == 1);
+  assert(fsync(sfd) == 0);
+  close(sfd);
+
+  assert(mf_kvstore_open(&opts, &store) == MF_KV_OK);
+  uint32_t got_len = 0U;
+  assert(mf_kvstore_get_aligned(store, &k1, out, 8192U, &got_len) ==
+         MF_KV_ERR_CORRUPT);
+  assert(mf_kvstore_get_aligned(store, &k2, out, 8192U, &got_len) ==
+         MF_KV_ERR_CORRUPT);
+  assert(mf_kvstore_get_aligned(store, &k2, out, len2, &got_len) ==
+         MF_KV_ERR_CORRUPT);
+
+  free(buf1);
+  free(buf2);
+  free(out);
+  mf_kvstore_close(store);
+  cleanup_dir(dir);
+}
+
 int main(void) {
   test_roundtrip_and_restart_persistence();
   test_quota_lru_and_tbw_budget_trip();
@@ -357,6 +613,8 @@ int main(void) {
   test_auto_selfcheck_open();
   test_memfd_zero_copy_roundtrip();
   test_multiwave_overlapped_crc32c_roundtrip();
+  test_aligned_zero_bounce_roundtrip();
+  test_aligned_corrupt_crc_detection();
   printf("metaflux.transport.kvstore.unit: ALL PASSED\n");
   return 0;
 }

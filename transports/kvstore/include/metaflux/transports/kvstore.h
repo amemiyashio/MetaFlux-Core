@@ -111,6 +111,17 @@ int mf_kvstore_get_to_mapped_fd(mf_kvstore_t* store, const mf_kv_key_v1* key,
                                 int dst_fd, void** io_map_ptr,
                                 size_t* io_map_cap, uint32_t* out_payload_len);
 
+/* Zero-bounce O_DIRECT aligned buffer<->NVMe transfers: eliminates intermediate
+ * multi-MiB heap bounce buffers when the caller supplies a 4 KiB-aligned buffer,
+ * using pipelined multi-SQE io_uring stripes overlapped with hardware CRC32C.
+ * Unaligned pointers transparently delegate to mf_kvstore_put / mf_kvstore_get. */
+int mf_kvstore_put_aligned(mf_kvstore_t* store, const mf_kv_key_v1* key,
+                           const void* aligned_data, uint32_t len);
+
+int mf_kvstore_get_aligned(mf_kvstore_t* store, const mf_kv_key_v1* key,
+                           void* aligned_out_buf, uint32_t out_cap,
+                           uint32_t* out_len);
+
 /* Return largest live entry payload_len (bytes) currently indexed, or 0. */
 uint32_t mf_kvstore_max_entry_bytes(const mf_kvstore_t* store);
 
