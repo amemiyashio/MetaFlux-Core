@@ -628,6 +628,10 @@ mf_shared_status_v1 mf_client_argument_block_validate_v1(const uint8_t* bytes,
     } else if (entry->kind == MF_ARGUMENT_KIND_BUFFER) {
       if (entry->flags == UINT32_C(0) ||
           (entry->flags & ~MF_ARGUMENT_BUFFER_KNOWN_FLAGS) != UINT32_C(0) ||
+          ((entry->flags & MF_ARGUMENT_BUFFER_DISCARD_V1) != UINT32_C(0) &&
+           ((entry->flags & MF_ARGUMENT_BUFFER_WRITE) == UINT32_C(0) ||
+            (entry->flags & MF_ARGUMENT_BUFFER_READ) != UINT32_C(0) ||
+            entry->value != UINT64_C(0))) ||
           entry->object_id == UINT64_C(0) || entry->object_generation == UINT64_C(0) ||
           (header->flags != MF_ARGUMENT_BLOCK_FLAG_COPY_REGION_V1 &&
            (entry->value % sizeof(uint16_t)) != UINT64_C(0))) {

@@ -259,10 +259,38 @@ static int run_argument_block_test(void) {
     return 7;
   }
   block.entries[0].value = sizeof(uint32_t);
+  if (mf_client_argument_block_validate_v1((const uint8_t*)&block, sizeof(block)) !=
+      MF_SHARED_SUCCESS) {
+    return 8;
+  }
+  block.entries[0].flags = MF_ARGUMENT_BUFFER_WRITE | MF_ARGUMENT_BUFFER_DISCARD_V1;
+  block.entries[0].value = UINT64_C(0);
+  if (mf_client_argument_block_validate_v1((const uint8_t*)&block, sizeof(block)) !=
+      MF_SHARED_SUCCESS) {
+    return 11;
+  }
+  block.entries[0].flags = MF_ARGUMENT_BUFFER_DISCARD_V1;
+  if (mf_client_argument_block_validate_v1((const uint8_t*)&block, sizeof(block)) !=
+      MF_SHARED_MALFORMED) {
+    return 12;
+  }
+  block.entries[0].flags = MF_ARGUMENT_BUFFER_READ | MF_ARGUMENT_BUFFER_DISCARD_V1;
+  if (mf_client_argument_block_validate_v1((const uint8_t*)&block, sizeof(block)) !=
+      MF_SHARED_MALFORMED) {
+    return 13;
+  }
+  block.entries[0].flags =
+      MF_ARGUMENT_BUFFER_READ | MF_ARGUMENT_BUFFER_WRITE | MF_ARGUMENT_BUFFER_DISCARD_V1;
+  if (mf_client_argument_block_validate_v1((const uint8_t*)&block, sizeof(block)) !=
+      MF_SHARED_MALFORMED) {
+    return 14;
+  }
+  block.entries[0].flags = MF_ARGUMENT_BUFFER_WRITE | MF_ARGUMENT_BUFFER_DISCARD_V1;
+  block.entries[0].value = sizeof(uint32_t);
   return mf_client_argument_block_validate_v1((const uint8_t*)&block, sizeof(block)) ==
-                 MF_SHARED_SUCCESS
+                 MF_SHARED_MALFORMED
              ? 0
-             : 8;
+             : 15;
 }
 
 static int run_copy_region_argument_test(void) {
@@ -301,6 +329,14 @@ static int run_copy_region_argument_test(void) {
       MF_SHARED_MALFORMED) {
     return 3;
   }
+  block.entries[MF_COPY_REGION_DESTINATION_INDEX_V1].flags =
+      MF_ARGUMENT_BUFFER_WRITE | MF_ARGUMENT_BUFFER_DISCARD_V1;
+  block.entries[MF_COPY_REGION_DESTINATION_INDEX_V1].value = UINT64_C(0);
+  if (mf_client_copy_region_argument_block_validate_v1((const uint8_t*)&block, byte_count) !=
+      MF_SHARED_MALFORMED) {
+    return 6;
+  }
+  block.entries[MF_COPY_REGION_DESTINATION_INDEX_V1].value = UINT64_C(1);
   block.entries[MF_COPY_REGION_DESTINATION_INDEX_V1].flags = MF_ARGUMENT_BUFFER_WRITE;
   block.entries[MF_COPY_REGION_BYTE_COUNT_INDEX_V1].value = UINT64_C(0);
   if (mf_client_copy_region_argument_block_validate_v1((const uint8_t*)&block, byte_count) !=
