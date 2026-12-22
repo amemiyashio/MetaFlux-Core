@@ -2,25 +2,27 @@
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference2 : require
 #extension GL_EXT_shader_16bit_storage : require
 
-// Peak-Throughput Software-Pipelined Wave32 Cooperative Matrix FP16->FP32 GEMM v2:
-//   D[M, N] = alpha * A[M, K] * B[K, N]
-// Workgroup: 256 threads = 8 Wave32 subgroups arranged 4x2.
-// Macro-tile: 128x128 output, K_TILE=32.
-// Universal Phase 3 Optimizations:
-//   - 2-stage ping-pong LDS + register prefetching on interior tiles:
-//     overlaps global VRAM/L2 loads for k+32 behind 16x coopMatMulAdd and cuts
-//     workgroup barriers in HALF (1 barrier per K=32 step instead of 2!).
-//   - 2x4 = 8 independent 16x16 FP32 coopmat accumulators per Wave32 subgroup.
-//   - Direct 128-bit uvec4 global -> shared LDS loads + bank-conflict-free strides.
+// Peak-Throughput Wave32 Cooperative Matrix FP16->FP32 GEMM v3:
+//   D[M, col_offset + N] = alpha * A[M, K] * B[K, N]
+// Workgroup: 128 threads = 4 Wave32 subgroups arranged 2x2.
+// Macro-tile: 64x128 output, K_TILE=32.
+// RDNA3 Silicon-Ceiling Architecture (27.0 KiB LDS <= 32 KiB => 2 WGs/CU = 8 waves/CU):
+//   - Zero-ds_load_u16 contiguous-K LDS layout:
+//       smemA[2 * 64 * 18 uint]  =  9.0 KiB (RowMajor along K, 8B-aligned, reused as edge staging)
+//       smemB[2 * 128 * 18 uint] = 18.0 KiB (ColumnMajor along K via 2-op Wave32 ShuffleXor(16)
+//                                            in-register transpose from coalesced 256B uvec4 bursts)
+//     Both MatrixA (RowMajor) and MatrixB (ColumnMajor) coopMatLoads emit 4x ds_load_b64 (0 ds_load_u16!).
+//   - 2-stage ping-pong LDS + peeled zero-branch K-loop (1 barrier per K=32 step, 64 WMMAs/WG).
 //   - 4-row L2 tile swizzle maximizing L2 cache reuse across concurrent workgroups.
 //   - Direct coopMatStore to global D on interior tiles (zero output barrier).
-layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer F16Buf {
   float16_t data[];
@@ -46,18 +48,41 @@ layout(push_constant, std430) uniform Push {
   uint col_offset; // column offset in output D in floats (for out-of-core N-tiled GEMM)
 } pc;
 
-const uint SA_VEC_STRIDE = 5u;  // 4 + 1 uvec4 = 40 halfs (bank-conflict-free)
-const uint SB_VEC_STRIDE = 17u; // 16 + 1 uvec4 = 136 halfs
-const uint SA_STAGE_SIZE = 128u * SA_VEC_STRIDE; // 640 uvec4 (10 KiB)
-const uint SB_STAGE_SIZE = 32u * SB_VEC_STRIDE;  // 544 uvec4 (8.5 KiB)
-shared uvec4 smemA[2u * SA_STAGE_SIZE];          // 20 KiB
-shared uvec4 smemB[2u * SB_STAGE_SIZE];          // 17 KiB
-shared float smemEdge[8u * 256u];                // 8 KiB (total 45 KiB <= 48 KiB)
+// 18 uint32 = 36 float16 = 72 bytes (8B aligned, 0 bank conflicts across 16 coopMatLoad rows/cols).
+const uint SA_U32_STRIDE = 18u;
+const uint SB_U32_STRIDE = 18u;
+const uint SA_STAGE_SIZE = 64u * SA_U32_STRIDE;   // 1152 uint32 (4.5 KiB)
+const uint SB_STAGE_SIZE = 128u * SB_U32_STRIDE;  // 2304 uint32 (9.0 KiB)
+shared uint smemA[2u * SA_STAGE_SIZE];            // 9.0 KiB (also reused for 4x256 edge staging!)
+shared uint smemB[2u * SB_STAGE_SIZE];            // 18.0 KiB (total 27.0 KiB <= 32 KiB => 2 WGs/CU)
+
+void store_uvec4_smemA(uint off, uvec4 v) {
+  smemA[off + 0u] = v.x;
+  smemA[off + 1u] = v.y;
+  smemA[off + 2u] = v.z;
+  smemA[off + 3u] = v.w;
+}
+
+// Transpose 2 consecutive K-rows (even lane k=2r, odd lane k=2r+1) x 8 contiguous N-cols
+// using only 2 Wave32 subgroupShuffleXor(..., 16u) instructions and store ColumnMajor into smemB.
+void transpose_store_b_pair(uint base_col_off, uint k_word, uint k_pair_bit, uvec4 v) {
+  const uint s0 = subgroupShuffleXor((k_pair_bit == 0u) ? v.z : v.x, 16u);
+  const uint s1 = subgroupShuffleXor((k_pair_bit == 0u) ? v.w : v.y, 16u);
+  const uint lo0 = (k_pair_bit == 0u) ? v.x : s0;
+  const uint hi0 = (k_pair_bit == 0u) ? s0 : v.z;
+  const uint lo1 = (k_pair_bit == 0u) ? v.y : s1;
+  const uint hi1 = (k_pair_bit == 0u) ? s1 : v.w;
+  const uint off = base_col_off + k_word;
+  smemB[off + 0u * SB_U32_STRIDE] = (lo0 & 0xFFFFu) | (hi0 << 16u);
+  smemB[off + 1u * SB_U32_STRIDE] = (lo0 >> 16u) | (hi0 & 0xFFFF0000u);
+  smemB[off + 2u * SB_U32_STRIDE] = (lo1 & 0xFFFFu) | (hi1 << 16u);
+  smemB[off + 3u * SB_U32_STRIDE] = (lo1 >> 16u) | (hi1 & 0xFFFF0000u);
+}
 
 void store_edge_tile(coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> mat,
                      F32Buf D, uint sg_id, uint lane, uint gr_base, uint gc_base, uint d_stride) {
   const uint base = sg_id * 256u;
-  coopMatStore(mat, smemEdge, base, 16u, gl_CooperativeMatrixLayoutRowMajor);
+  coopMatStore(mat, smemA, base, 16u, gl_CooperativeMatrixLayoutRowMajor);
   subgroupBarrier();
   for (uint idx = lane; idx < 256u; idx += 32u) {
     const uint r = idx >> 4u;
@@ -65,7 +90,7 @@ void store_edge_tile(coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumu
     const uint gr = gr_base + r;
     const uint gc = gc_base + c;
     if (gr < pc.M && gc < pc.N) {
-      D.data[gr * d_stride + pc.col_offset + gc] = smemEdge[base + idx];
+      D.data[gr * d_stride + pc.col_offset + gc] = uintBitsToFloat(smemA[base + idx]);
     }
   }
   subgroupBarrier();
@@ -84,12 +109,12 @@ void main() {
   const uint wg_y = band * group_rows + (band_rem % rows_in_band);
   const uint wg_x = band_rem / rows_in_band;
 
-  const uint tile_row = wg_y * 128u;
+  const uint tile_row = wg_y * 64u;
   const uint tile_col = wg_x * 128u;
   const uint tid = gl_LocalInvocationID.x;
-  const uint sg_id = gl_SubgroupID;          // 0..7
+  const uint sg_id = gl_SubgroupID;          // 0..3
   const uint lane = gl_SubgroupInvocationID; // 0..31
-  const uint sg_row = (sg_id >> 1u) * 32u;   // 0, 32, 64, 96
+  const uint sg_row = (sg_id >> 1u) * 32u;   // 0, 32
   const uint sg_col = (sg_id & 1u) * 64u;    // 0, 64
 
   F16Buf A = F16Buf(pc.a_addr);
@@ -113,70 +138,72 @@ void main() {
   coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc13 =
       coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
 
-  const bool interior = (tile_row + 128u <= pc.M) && (tile_col + 128u <= pc.N) &&
+  const bool interior = (tile_row + 64u <= pc.M) && (tile_col + 128u <= pc.N) &&
                         (pc.K >= 32u) && ((pc.K & 31u) == 0u) && ((pc.N & 7u) == 0u);
   const uint k_vec = pc.K >> 3u;
   const uint n_vec = pc.N >> 3u;
   const uint tc_vec = tile_col >> 3u;
-  const uint b_col_vec = sg_col >> 3u;
   Uvec4Buf A4 = Uvec4Buf(pc.a_addr);
   Uvec4Buf B4 = Uvec4Buf(pc.b_addr);
 
-  if (interior) {
-    // Precompute per-thread LDS/global indexing invariants outside the K-loop.
-    const uint idx0 = tid;
-    const uint idx1 = tid + 256u;
-    const uint a_r0 = idx0 >> 2u;
-    const uint a_c0 = idx0 & 3u;
-    const uint a_r1 = idx1 >> 2u;
-    const uint a_c1 = idx1 & 3u;
-    const uint b_r0 = idx0 >> 4u;
-    const uint b_c0 = idx0 & 15u;
-    const uint b_r1 = idx1 >> 4u;
-    const uint b_c1 = idx1 & 15u;
+  const uint k_pair_bit = lane >> 4u;  // 0 = even k, 1 = odd k
+  const uint col_grp = lane & 15u;     // 0..15 => 128 cols in 1 coalesced 256B burst
+  const uint b_col_base = col_grp * 8u + k_pair_bit * 4u;
+  const uint sb_col_off = b_col_base * SB_U32_STRIDE;
+  const uint k_word_base = sg_id * 4u; // each Wave32 owns 4 consecutive k-pairs (8 k-rows)
 
-    const uint sa_off0 = a_r0 * SA_VEC_STRIDE + a_c0;
-    const uint sa_off1 = a_r1 * SA_VEC_STRIDE + a_c1;
-    const uint sb_off0 = b_r0 * SB_VEC_STRIDE + b_c0;
-    const uint sb_off1 = b_r1 * SB_VEC_STRIDE + b_c1;
+  if (interior) {
+    const uint a_r0 = tid >> 2u;       // 0..31
+    const uint a_c0 = tid & 3u;        // 0..3
+    const uint a_r1 = a_r0 + 32u;      // 32..63
+    const uint sa_off0 = a_r0 * SA_U32_STRIDE + a_c0 * 4u;
+    const uint sa_off1 = a_r1 * SA_U32_STRIDE + a_c0 * 4u;
 
     uint ga0 = (tile_row + a_r0) * k_vec + a_c0;
-    uint ga1 = (tile_row + a_r1) * k_vec + a_c1;
-    uint gb0 = b_r0 * n_vec + tc_vec + b_c0;
-    uint gb1 = b_r1 * n_vec + tc_vec + b_c1;
+    uint ga1 = (tile_row + a_r1) * k_vec + a_c0;
+
+    const uint kr0 = (k_word_base + 0u) * 2u + k_pair_bit;
+    const uint kr1 = (k_word_base + 1u) * 2u + k_pair_bit;
+    const uint kr2 = (k_word_base + 2u) * 2u + k_pair_bit;
+    const uint kr3 = (k_word_base + 3u) * 2u + k_pair_bit;
+    uint gb0 = kr0 * n_vec + tc_vec + col_grp;
+    uint gb1 = kr1 * n_vec + tc_vec + col_grp;
+    uint gb2 = kr2 * n_vec + tc_vec + col_grp;
+    uint gb3 = kr3 * n_vec + tc_vec + col_grp;
     const uint gb_step = 32u * n_vec;
 
-    // Prologue: load tile 0 into stage 0.
-    smemA[sa_off0] = A4.data[ga0];
-    smemA[sa_off1] = A4.data[ga1];
-    smemB[sb_off0] = B4.data[gb0];
-    smemB[sb_off1] = B4.data[gb1];
+    // Prologue: load K-tile 0 into stage 0.
+    store_uvec4_smemA(sa_off0, A4.data[ga0]);
+    store_uvec4_smemA(sa_off1, A4.data[ga1]);
+    transpose_store_b_pair(sb_col_off, k_word_base + 0u, k_pair_bit, B4.data[gb0]);
+    transpose_store_b_pair(sb_col_off, k_word_base + 1u, k_pair_bit, B4.data[gb1]);
+    transpose_store_b_pair(sb_col_off, k_word_base + 2u, k_pair_bit, B4.data[gb2]);
+    transpose_store_b_pair(sb_col_off, k_word_base + 3u, k_pair_bit, B4.data[gb3]);
     barrier();
 
     uint stage = 0u;
-    for (uint k_base = 0u; k_base < pc.K; k_base += 32u) {
-      const bool has_next = (k_base + 32u < pc.K);
-      uvec4 pa0 = uvec4(0u);
-      uvec4 pa1 = uvec4(0u);
-      uvec4 pb0 = uvec4(0u);
-      uvec4 pb1 = uvec4(0u);
-      if (has_next) {
-        ga0 += 4u;
-        ga1 += 4u;
-        gb0 += gb_step;
-        gb1 += gb_step;
-        pa0 = A4.data[ga0];
-        pa1 = A4.data[ga1];
-        pb0 = B4.data[gb0];
-        pb1 = B4.data[gb1];
-      }
+    const uint k_end_main = pc.K - 32u;
+    for (uint k_base = 0u; k_base < k_end_main; k_base += 32u) {
+      // Prefetch K-tile (k_base + 32) into VGPRs while stage `stage` executes 16 WMMAs/wave.
+      ga0 += 4u;
+      ga1 += 4u;
+      gb0 += gb_step;
+      gb1 += gb_step;
+      gb2 += gb_step;
+      gb3 += gb_step;
+      const uvec4 pa0 = A4.data[ga0];
+      const uvec4 pa1 = A4.data[ga1];
+      const uvec4 pb0 = B4.data[gb0];
+      const uvec4 pb1 = B4.data[gb1];
+      const uvec4 pb2 = B4.data[gb2];
+      const uvec4 pb3 = B4.data[gb3];
 
       const uint cur_a_base = stage * SA_STAGE_SIZE;
       const uint cur_b_base = stage * SB_STAGE_SIZE;
 
+      // ks = 0 (K = 0..15) and ks = 1 (K = 16..31) — 0 ds_load_u16, 100% ds_load_b64!
       for (uint ks = 0u; ks < 2u; ++ks) {
-        const uint k_vec_off = ks * 2u;
-        const uint k_row_off = ks * 16u;
+        const uint k_u32 = ks * 8u;
         coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a0;
         coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a1;
         coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b0;
@@ -184,18 +211,18 @@ void main() {
         coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b2;
         coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b3;
 
-        coopMatLoad(a0, smemA, cur_a_base + (sg_row + 0u) * SA_VEC_STRIDE + k_vec_off,
-                    SA_VEC_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-        coopMatLoad(a1, smemA, cur_a_base + (sg_row + 16u) * SA_VEC_STRIDE + k_vec_off,
-                    SA_VEC_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-        coopMatLoad(b0, smemB, cur_b_base + k_row_off * SB_VEC_STRIDE + b_col_vec + 0u,
-                    SB_VEC_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-        coopMatLoad(b1, smemB, cur_b_base + k_row_off * SB_VEC_STRIDE + b_col_vec + 2u,
-                    SB_VEC_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-        coopMatLoad(b2, smemB, cur_b_base + k_row_off * SB_VEC_STRIDE + b_col_vec + 4u,
-                    SB_VEC_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-        coopMatLoad(b3, smemB, cur_b_base + k_row_off * SB_VEC_STRIDE + b_col_vec + 6u,
-                    SB_VEC_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(a0, smemA, cur_a_base + (sg_row + 0u) * SA_U32_STRIDE + k_u32,
+                    SA_U32_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(a1, smemA, cur_a_base + (sg_row + 16u) * SA_U32_STRIDE + k_u32,
+                    SA_U32_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(b0, smemB, cur_b_base + (sg_col + 0u) * SB_U32_STRIDE + k_u32,
+                    SB_U32_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(b1, smemB, cur_b_base + (sg_col + 16u) * SB_U32_STRIDE + k_u32,
+                    SB_U32_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(b2, smemB, cur_b_base + (sg_col + 32u) * SB_U32_STRIDE + k_u32,
+                    SB_U32_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(b3, smemB, cur_b_base + (sg_col + 48u) * SB_U32_STRIDE + k_u32,
+                    SB_U32_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
 
         acc00 = coopMatMulAdd(a0, b0, acc00);
         acc01 = coopMatMulAdd(a0, b1, acc01);
@@ -207,22 +234,61 @@ void main() {
         acc13 = coopMatMulAdd(a1, b3, acc13);
       }
 
-      if (has_next) {
-        const uint next_stage = stage ^ 1u;
-        const uint nxt_a_base = next_stage * SA_STAGE_SIZE;
-        const uint nxt_b_base = next_stage * SB_STAGE_SIZE;
-        smemA[nxt_a_base + sa_off0] = pa0;
-        smemA[nxt_a_base + sa_off1] = pa1;
-        smemB[nxt_b_base + sb_off0] = pb0;
-        smemB[nxt_b_base + sb_off1] = pb1;
-        barrier();
-        stage = next_stage;
+      const uint next_stage = stage ^ 1u;
+      const uint nxt_a_base = next_stage * SA_STAGE_SIZE;
+      const uint nxt_b_base = next_stage * SB_STAGE_SIZE;
+      store_uvec4_smemA(nxt_a_base + sa_off0, pa0);
+      store_uvec4_smemA(nxt_a_base + sa_off1, pa1);
+      transpose_store_b_pair(nxt_b_base + sb_col_off, k_word_base + 0u, k_pair_bit, pb0);
+      transpose_store_b_pair(nxt_b_base + sb_col_off, k_word_base + 1u, k_pair_bit, pb1);
+      transpose_store_b_pair(nxt_b_base + sb_col_off, k_word_base + 2u, k_pair_bit, pb2);
+      transpose_store_b_pair(nxt_b_base + sb_col_off, k_word_base + 3u, k_pair_bit, pb3);
+      barrier();
+      stage = next_stage;
+    }
+
+    // Peeled final K-tile (no prefetch, no trailing barrier).
+    {
+      const uint cur_a_base = stage * SA_STAGE_SIZE;
+      const uint cur_b_base = stage * SB_STAGE_SIZE;
+      for (uint ks = 0u; ks < 2u; ++ks) {
+        const uint k_u32 = ks * 8u;
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a0;
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a1;
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b0;
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b1;
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b2;
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b3;
+
+        coopMatLoad(a0, smemA, cur_a_base + (sg_row + 0u) * SA_U32_STRIDE + k_u32,
+                    SA_U32_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(a1, smemA, cur_a_base + (sg_row + 16u) * SA_U32_STRIDE + k_u32,
+                    SA_U32_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(b0, smemB, cur_b_base + (sg_col + 0u) * SB_U32_STRIDE + k_u32,
+                    SB_U32_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(b1, smemB, cur_b_base + (sg_col + 16u) * SB_U32_STRIDE + k_u32,
+                    SB_U32_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(b2, smemB, cur_b_base + (sg_col + 32u) * SB_U32_STRIDE + k_u32,
+                    SB_U32_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(b3, smemB, cur_b_base + (sg_col + 48u) * SB_U32_STRIDE + k_u32,
+                    SB_U32_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+
+        acc00 = coopMatMulAdd(a0, b0, acc00);
+        acc01 = coopMatMulAdd(a0, b1, acc01);
+        acc02 = coopMatMulAdd(a0, b2, acc02);
+        acc03 = coopMatMulAdd(a0, b3, acc03);
+        acc10 = coopMatMulAdd(a1, b0, acc10);
+        acc11 = coopMatMulAdd(a1, b1, acc11);
+        acc12 = coopMatMulAdd(a1, b2, acc12);
+        acc13 = coopMatMulAdd(a1, b3, acc13);
       }
     }
   } else {
+    // Arbitrary edge-tile path (any M, N, K >= 1).
     for (uint k_base = 0u; k_base < pc.K; k_base += 32u) {
+      // Load A[64, 32] -> smemA (2 uvec4 per thread = 256 uvec4).
       for (uint step = 0u; step < 2u; ++step) {
-        const uint idx = tid + step * 256u;
+        const uint idx = tid + step * 128u;
         const uint ar = idx >> 2u;
         const uint ac8 = (idx & 3u) << 3u;
         const uint gar = tile_row + ar;
@@ -238,16 +304,18 @@ void main() {
           av.z = packHalf2x16(vec2(float(tmp[4]), float(tmp[5])));
           av.w = packHalf2x16(vec2(float(tmp[6]), float(tmp[7])));
         }
-        smemA[ar * SA_VEC_STRIDE + (idx & 3u)] = av;
+        store_uvec4_smemA(ar * SA_U32_STRIDE + (idx & 3u) * 4u, av);
+      }
 
-        const uint br = idx >> 4u;
-        const uint bc8 = (idx & 15u) << 3u;
-        const uint gbr = k_base + br;
+      // Load B[32, 128] -> smemB ColumnMajor (4 k-pairs per Wave32).
+      for (uint p = 0u; p < 4u; ++p) {
+        const uint kr = (k_word_base + p) * 2u + k_pair_bit;
+        const uint gbr = k_base + kr;
         uvec4 bv = uvec4(0u);
         if (gbr < pc.K) {
           float16_t tmp[8];
           for (uint e = 0u; e < 8u; ++e) {
-            const uint gc = tile_col + bc8 + e;
+            const uint gc = tile_col + col_grp * 8u + e;
             tmp[e] = (gc < pc.N) ? B.data[gbr * pc.N + gc] : float16_t(0.0);
           }
           bv.x = packHalf2x16(vec2(float(tmp[0]), float(tmp[1])));
@@ -255,13 +323,12 @@ void main() {
           bv.z = packHalf2x16(vec2(float(tmp[4]), float(tmp[5])));
           bv.w = packHalf2x16(vec2(float(tmp[6]), float(tmp[7])));
         }
-        smemB[br * SB_VEC_STRIDE + (idx & 15u)] = bv;
+        transpose_store_b_pair(sb_col_off, k_word_base + p, k_pair_bit, bv);
       }
       barrier();
 
       for (uint ks = 0u; ks < 2u; ++ks) {
-        const uint k_vec_off = ks * 2u;
-        const uint k_row_off = ks * 16u;
+        const uint k_u32 = ks * 8u;
         coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a0;
         coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a1;
         coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b0;
@@ -269,18 +336,18 @@ void main() {
         coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b2;
         coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b3;
 
-        coopMatLoad(a0, smemA, (sg_row + 0u) * SA_VEC_STRIDE + k_vec_off, SA_VEC_STRIDE,
+        coopMatLoad(a0, smemA, (sg_row + 0u) * SA_U32_STRIDE + k_u32, SA_U32_STRIDE,
                     gl_CooperativeMatrixLayoutRowMajor);
-        coopMatLoad(a1, smemA, (sg_row + 16u) * SA_VEC_STRIDE + k_vec_off, SA_VEC_STRIDE,
+        coopMatLoad(a1, smemA, (sg_row + 16u) * SA_U32_STRIDE + k_u32, SA_U32_STRIDE,
                     gl_CooperativeMatrixLayoutRowMajor);
-        coopMatLoad(b0, smemB, k_row_off * SB_VEC_STRIDE + b_col_vec + 0u, SB_VEC_STRIDE,
-                    gl_CooperativeMatrixLayoutRowMajor);
-        coopMatLoad(b1, smemB, k_row_off * SB_VEC_STRIDE + b_col_vec + 2u, SB_VEC_STRIDE,
-                    gl_CooperativeMatrixLayoutRowMajor);
-        coopMatLoad(b2, smemB, k_row_off * SB_VEC_STRIDE + b_col_vec + 4u, SB_VEC_STRIDE,
-                    gl_CooperativeMatrixLayoutRowMajor);
-        coopMatLoad(b3, smemB, k_row_off * SB_VEC_STRIDE + b_col_vec + 6u, SB_VEC_STRIDE,
-                    gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(b0, smemB, (sg_col + 0u) * SB_U32_STRIDE + k_u32, SB_U32_STRIDE,
+                    gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(b1, smemB, (sg_col + 16u) * SB_U32_STRIDE + k_u32, SB_U32_STRIDE,
+                    gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(b2, smemB, (sg_col + 32u) * SB_U32_STRIDE + k_u32, SB_U32_STRIDE,
+                    gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(b3, smemB, (sg_col + 48u) * SB_U32_STRIDE + k_u32, SB_U32_STRIDE,
+                    gl_CooperativeMatrixLayoutColumnMajor);
 
         acc00 = coopMatMulAdd(a0, b0, acc00);
         acc01 = coopMatMulAdd(a0, b1, acc01);
@@ -311,7 +378,7 @@ void main() {
   const uint gc0 = tile_col + sg_col;
   const uint d_stride = (pc.ld_d != 0u) ? pc.ld_d : pc.N;
 
-  if (tile_row + 128u <= pc.M && tile_col + 128u <= pc.N) {
+  if (tile_row + 64u <= pc.M && tile_col + 128u <= pc.N) {
     const uint dc0 = pc.col_offset + gc0;
     coopMatStore(acc00, D.data, gr0 * d_stride + dc0 + 0u, d_stride,
                  gl_CooperativeMatrixLayoutRowMajor);
@@ -330,6 +397,7 @@ void main() {
     coopMatStore(acc13, D.data, gr1 * d_stride + dc0 + 48u, d_stride,
                  gl_CooperativeMatrixLayoutRowMajor);
   } else {
+    barrier(); // Ensure all threads finished reading smemA before reusing smemA as edge staging.
     store_edge_tile(acc00, D, sg_id, lane, gr0, gc0 + 0u, d_stride);
     store_edge_tile(acc01, D, sg_id, lane, gr0, gc0 + 16u, d_stride);
     store_edge_tile(acc02, D, sg_id, lane, gr0, gc0 + 32u, d_stride);

@@ -8488,7 +8488,7 @@ bool mf_vk_direct_gemm_f16_coopmat_ex(uint64_t a_va, uint64_t b_va, uint64_t d_v
   pc.ld_d = (ld_d != 0U) ? ld_d : n;
   pc.col_offset = col_offset;
   const bool no_barrier = (flags & 1U) != 0U;
-  return submit_shader(SH_GEMM_COOPMAT_FP16, &pc, sizeof(pc), div_ceil(n, 128U), div_ceil(m, 128U),
+  return submit_shader(SH_GEMM_COOPMAT_FP16, &pc, sizeof(pc), div_ceil(n, 128U), div_ceil(m, 64U),
                        1U, no_barrier, false);
 }
 

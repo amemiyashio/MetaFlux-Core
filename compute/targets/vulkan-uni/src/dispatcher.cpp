@@ -356,9 +356,9 @@ mf_backend_status_v1 VulkanUniDispatcher::gemm_coopmat_fp16(mf_backend_memory_v1
   launch.argument_bytes = args.data();
   launch.argument_size = args.size();
   launch.grid[0] = div_ceil(n, 128U);
-  launch.grid[1] = div_ceil(m, 128U);
+  launch.grid[1] = div_ceil(m, 64U);
   launch.grid[2] = 1U;
-  launch.block[0] = 256U;
+  launch.block[0] = 128U;
   launch.block[1] = 1U;
   launch.block[2] = 1U;
   return api_->submit(instance_, queue_, &launch, ev);
