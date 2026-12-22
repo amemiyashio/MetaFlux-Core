@@ -24,8 +24,8 @@
 #define MF_KVSTORE_DEFAULT_MAX_ENTRIES 65536U
 #define MF_KVSTORE_DEFAULT_SEG_CAP (64ULL * 1024ULL * 1024ULL)
 #define MF_KVSTORE_IO_TIMEOUT_NS (15000ULL * 1000ULL * 1000ULL)
-#define MF_KVSTORE_STRIPE_BYTES (2U * 1024U * 1024U) /* 2 MiB parallel io_uring stripe */
-#define MF_KVSTORE_WAVE_MAX_SQES 128U /* 256 MiB stack-fast sliding-window io_uring batch */
+#define MF_KVSTORE_STRIPE_BYTES (512U * 1024U) /* 512 KiB parallel io_uring stripe */
+#define MF_KVSTORE_WAVE_MAX_SQES 128U /* 64 MiB stack-fast sliding-window io_uring batch */
 
 static uint32_t crc32c_update(uint32_t acc, const void* data, size_t len);
 
@@ -225,16 +225,17 @@ static int bio_write_parallel_crc32c(mf_blockio_t* bio, uint64_t file_offset,
 
 /* Continuous single-batch sliding-window io_uring read overlapped with in-order
  * hardware CRC32C on every completing stripe:
- *   - Eliminates 7..42 per-wave NVMe queue drains (keeps QD pinned continuously!)
+ *   - Eliminates per-wave NVMe queue drains (keeps QD pinned continuously!)
  *   - Piggybacks the 4 KiB v2 record header read as SQE #0 (zero extra round-trip)
- *   - Defers only the final <= 2 MiB stripe via out_tail_* after store->mu unlock. */
-static int bio_read_parallel_crc32c(mf_blockio_t* bio, uint64_t hdr_offset,
-                                    void* hdr_blk, uint64_t file_offset,
-                                    void* aligned_buf, uint64_t aligned_len,
-                                    uint32_t payload_len,
-                                    uint32_t* out_crc_acc,
-                                    uint64_t* out_tail_off,
-                                    size_t* out_tail_len) {
+ *   - Defers up to max_defer_stripes trailing stripes via out_tail_* after io_mu unlock. */
+static int bio_read_parallel_crc32c_ex(mf_blockio_t* bio, uint64_t hdr_offset,
+                                       void* hdr_blk, uint64_t file_offset,
+                                       void* aligned_buf, uint64_t aligned_len,
+                                       uint32_t payload_len,
+                                       uint32_t max_defer_stripes,
+                                       uint32_t* out_crc_acc,
+                                       uint64_t* out_tail_off,
+                                       size_t* out_tail_len) {
   uint8_t* base = (uint8_t*)aligned_buf;
   const uint32_t hdr_n = (hdr_blk != NULL) ? 1U : 0U;
   const uint32_t n_pay =
@@ -296,9 +297,10 @@ static int bio_read_parallel_crc32c(mf_blockio_t* bio, uint64_t hdr_offset,
   }
 
   const int defer_tail = (out_tail_off != NULL && out_tail_len != NULL);
-  const uint32_t defer_stripes = (defer_tail && n_pay > 0U)
-                                     ? ((n_pay >= 16U) ? 16U : n_pay)
-                                     : 0U;
+  const uint32_t defer_stripes =
+      (defer_tail && n_pay > 0U && max_defer_stripes > 0U)
+          ? ((n_pay >= max_defer_stripes) ? max_defer_stripes : n_pay)
+          : 0U;
   kv_stream_crc_ctx_t cctx;
   memset(&cctx, 0, sizeof(cctx));
   cctx.base = base;
@@ -433,7 +435,11 @@ struct mf_kvstore {
 
   uint32_t max_entries;
   uint32_t entry_count;
+  uint32_t high_water_idx;
   mf_kv_index_entry_t* entries;
+
+  void* hdr_blk;  /* preallocated 4 KiB-aligned header scratch (serialized under io_mu) */
+  void* tail_blk; /* preallocated 4 KiB-aligned tail scratch (serialized under io_mu) */
 
   uint8_t read_only_active;
   uint8_t tbw_budget_tripped;
@@ -746,11 +752,14 @@ static void evict_entry_locked(mf_kvstore_t* s, uint32_t idx) {
   }
   memset(e, 0, sizeof(*e));
   if (s->entry_count > 0) s->entry_count--;
+  while (s->high_water_idx > 0U && !s->entries[s->high_water_idx - 1U].occupied) {
+    s->high_water_idx--;
+  }
   s->eviction_count++;
 }
 
 static int find_entry_locked(const mf_kvstore_t* s, const mf_kv_key_v1* key) {
-  for (uint32_t i = 0; i < s->max_entries; ++i) {
+  for (uint32_t i = 0; i < s->high_water_idx; ++i) {
     if (s->entries[i].occupied && kv_key_equal(&s->entries[i].key, key)) {
       return (int)i;
     }
@@ -759,8 +768,11 @@ static int find_entry_locked(const mf_kvstore_t* s, const mf_kv_key_v1* key) {
 }
 
 static int find_free_slot_locked(const mf_kvstore_t* s) {
-  for (uint32_t i = 0; i < s->max_entries; ++i) {
+  for (uint32_t i = 0; i < s->high_water_idx; ++i) {
     if (!s->entries[i].occupied) return (int)i;
+  }
+  if (s->high_water_idx < s->max_entries) {
+    return (int)s->high_water_idx;
   }
   return -1;
 }
@@ -768,7 +780,7 @@ static int find_free_slot_locked(const mf_kvstore_t* s) {
 static int find_lru_entry_locked(const mf_kvstore_t* s) {
   int best = -1;
   uint64_t best_ts = UINT64_MAX;
-  for (uint32_t i = 0; i < s->max_entries; ++i) {
+  for (uint32_t i = 0; i < s->high_water_idx; ++i) {
     if (!s->entries[i].occupied) continue;
     if (s->entries[i].last_access_ns < best_ts) {
       best_ts = s->entries[i].last_access_ns;
@@ -781,7 +793,7 @@ static int find_lru_entry_locked(const mf_kvstore_t* s) {
 static void evict_overlapping_locked(mf_kvstore_t* s, uint64_t start,
                                      uint64_t len) {
   uint64_t end = start + len;
-  for (uint32_t i = 0; i < s->max_entries; ++i) {
+  for (uint32_t i = 0; i < s->high_water_idx; ++i) {
     mf_kv_index_entry_t* e = &s->entries[i];
     if (!e->occupied) continue;
     uint64_t es = e->offset;
@@ -830,6 +842,7 @@ static int load_index_locked(mf_kvstore_t* s) {
 
   memset(s->entries, 0, (size_t)s->max_entries * sizeof(mf_kv_index_entry_t));
   s->entry_count = 0;
+  s->high_water_idx = 0U;
   s->live_bytes = 0;
   s->hotpool_used_bytes = 0;
   s->hotpool_resident_count = 0;
@@ -843,6 +856,7 @@ static int load_index_locked(mf_kvstore_t* s) {
     s->live_bytes += tmp[i].aligned_len;
     s->entry_count++;
   }
+  s->high_water_idx = s->entry_count;
   free(tmp);
 
   if (hdr.write_head < s->segment_cap_bytes) {
@@ -876,7 +890,7 @@ static int flush_index_locked(mf_kvstore_t* s) {
     packed = (mf_kv_index_entry_t*)calloc(s->entry_count,
                                           sizeof(mf_kv_index_entry_t));
     if (packed == NULL) return MF_KV_ERR_NOMEM;
-    for (uint32_t i = 0; i < s->max_entries && count < s->entry_count; ++i) {
+    for (uint32_t i = 0; i < s->high_water_idx && count < s->entry_count; ++i) {
       if (s->entries[i].occupied) {
         packed[count++] = s->entries[i];
       }
@@ -1039,11 +1053,26 @@ int mf_kvstore_open(const mf_kvstore_opts_t* opts, mf_kvstore_t** out_store) {
     return MF_KV_ERR_NOMEM;
   }
 
+  if (posix_memalign(&s->hdr_blk, MF_KVSTORE_ALIGN, MF_KVSTORE_HDR_STRIDE) != 0 ||
+      s->hdr_blk == NULL ||
+      posix_memalign(&s->tail_blk, MF_KVSTORE_ALIGN, MF_KVSTORE_ALIGN) != 0 ||
+      s->tail_blk == NULL) {
+    free(s->hdr_blk);
+    free(s->tail_blk);
+    free(s->entries);
+    pthread_mutex_destroy(&s->mu);
+    pthread_mutex_destroy(&s->io_mu);
+    free(s);
+    return MF_KV_ERR_NOMEM;
+  }
+  memset(s->hdr_blk, 0, MF_KVSTORE_HDR_STRIDE);
+  memset(s->tail_blk, 0, MF_KVSTORE_ALIGN);
+
   s->auto_flush_on_close = opts->auto_flush_index_on_close;
   s->day_epoch = current_day_epoch();
 
   mf_nvme_optimal_config_v1 bio_cfg = s->config;
-  bio_cfg.read_qd = 16U;
+  bio_cfg.read_qd = 32U;
   if (bio_cfg.write_qd < 32U) bio_cfg.write_qd = 32U;
   const char* sqp_env = getenv("METAFLUX_NVME_SQPOLL");
   if (sqp_env == NULL || strcmp(sqp_env, "1") != 0) {
@@ -1051,6 +1080,8 @@ int mf_kvstore_open(const mf_kvstore_opts_t* opts, mf_kvstore_t** out_store) {
   }
   int brc = mf_blockio_open(s->seg_path, 0ULL, &bio_cfg, &s->bio);
   if (brc != 0 || s->bio == NULL) {
+    free(s->hdr_blk);
+    free(s->tail_blk);
     free(s->entries);
     pthread_mutex_destroy(&s->mu);
     pthread_mutex_destroy(&s->io_mu);
@@ -1081,6 +1112,10 @@ void mf_kvstore_close(mf_kvstore_t* store) {
     mf_blockio_close(store->bio);
     store->bio = NULL;
   }
+  free(store->hdr_blk);
+  store->hdr_blk = NULL;
+  free(store->tail_blk);
+  store->tail_blk = NULL;
   free(store->entries);
   store->entries = NULL;
   pthread_mutex_unlock(&store->mu);
@@ -1215,6 +1250,9 @@ int mf_kvstore_put(mf_kvstore_t* store, const mf_kv_key_v1* key,
   e->aligned_len = (uint32_t)aligned_len;
   e->payload_crc32 = hdr.payload_crc32;
   e->occupied = 1;
+  if ((uint32_t)slot + 1U > store->high_water_idx) {
+    store->high_water_idx = (uint32_t)slot + 1U;
+  }
 
   store->write_head = write_off + aligned_len;
   if (store->write_head >= store->segment_cap_bytes) {
@@ -1528,6 +1566,9 @@ int mf_kvstore_put_from_fd(mf_kvstore_t* store, const mf_kv_key_v1* key,
   e->aligned_len = (uint32_t)aligned_len;
   e->payload_crc32 = payload_crc;
   e->occupied = 1;
+  if ((uint32_t)slot + 1U > store->high_water_idx) {
+    store->high_water_idx = (uint32_t)slot + 1U;
+  }
 
   store->write_head = write_off + aligned_len;
   if (store->write_head >= store->segment_cap_bytes) store->write_head = 0;
@@ -1560,20 +1601,14 @@ int mf_kvstore_get_to_mapped_fd(mf_kvstore_t* store, const mf_kv_key_v1* key,
     return MF_KV_ERR_INVALID_ARG;
   }
 
-  void* hdr_blk = NULL;
-  if (posix_memalign(&hdr_blk, MF_KVSTORE_ALIGN, MF_KVSTORE_HDR_STRIDE) != 0 ||
-      hdr_blk == NULL) {
-    return MF_KV_ERR_NOMEM;
-  }
-
   pthread_mutex_lock(&store->io_mu);
+  void* hdr_blk = store->hdr_blk;
   pthread_mutex_lock(&store->mu);
   int idx = find_entry_locked(store, key);
   if (idx < 0) {
     store->miss_count++;
     pthread_mutex_unlock(&store->mu);
     pthread_mutex_unlock(&store->io_mu);
-    free(hdr_blk);
     return MF_KV_ERR_NOT_FOUND;
   }
   uint64_t offset = store->entries[idx].offset;
@@ -1599,7 +1634,6 @@ int mf_kvstore_get_to_mapped_fd(mf_kvstore_t* store, const mf_kv_key_v1* key,
     if (!have_st || (uint64_t)dst_st.st_size < payload_aligned) {
       if (ftruncate(dst_fd, (off_t)payload_aligned) != 0) {
         pthread_mutex_unlock(&store->io_mu);
-        free(hdr_blk);
         return MF_KV_ERR_IO;
       }
     }
@@ -1632,13 +1666,12 @@ int mf_kvstore_get_to_mapped_fd(mf_kvstore_t* store, const mf_kv_key_v1* key,
       uint32_t crc_acc = 0xFFFFFFFFU;
       uint64_t tail_off = 0ULL;
       size_t tail_len = 0U;
-      int io_rc = bio_read_parallel_crc32c(
+      int io_rc = bio_read_parallel_crc32c_ex(
           store->bio, offset, hdr_blk, offset + MF_KVSTORE_HDR_STRIDE, map_ptr,
-          payload_aligned, expected_len, &crc_acc, &tail_off, &tail_len);
+          payload_aligned, expected_len, 16U, &crc_acc, &tail_off, &tail_len);
       if (io_rc != 0) {
         if (!persist_map) munmap(map_ptr, map_len);
         pthread_mutex_unlock(&store->io_mu);
-        free(hdr_blk);
         return MF_KV_ERR_IO;
       }
       mf_kv_record_hdr_t hdr;
@@ -1648,11 +1681,9 @@ int mf_kvstore_get_to_mapped_fd(mf_kvstore_t* store, const mf_kv_key_v1* key,
           hdr.payload_len != expected_len || !kv_key_equal(&hdr.key, key)) {
         if (!persist_map) munmap(map_ptr, map_len);
         pthread_mutex_unlock(&store->io_mu);
-        free(hdr_blk);
         return MF_KV_ERR_CORRUPT;
       }
       if (hdr.version == 2U) {
-        free(hdr_blk);
         pthread_mutex_lock(&store->mu);
         if (store->entries[idx].occupied && kv_key_equal(&store->entries[idx].key, key)) {
           store->entries[idx].last_access_ns = now_monotonic_ns();
@@ -1689,13 +1720,11 @@ int mf_kvstore_get_to_mapped_fd(mf_kvstore_t* store, const mf_kv_key_v1* key,
                                MF_KVSTORE_HDR_STRIDE, MF_KVSTORE_IO_TIMEOUT_NS);
   if (hrc != 0) {
     pthread_mutex_unlock(&store->io_mu);
-    free(hdr_blk);
     return MF_KV_ERR_IO;
   }
 
   mf_kv_record_hdr_t hdr;
   memcpy(&hdr, hdr_blk, sizeof(hdr));
-  free(hdr_blk);
 
   if (hdr.magic != MF_KVSTORE_REC_MAGIC ||
       (hdr.version != 1U && hdr.version != 2U) ||
@@ -1794,13 +1823,6 @@ int mf_kvstore_put_aligned(mf_kvstore_t* store, const mf_kv_key_v1* key,
     return MF_KV_ERR_INVALID_ARG;
   }
 
-  void* hdr_blk = NULL;
-  if (posix_memalign(&hdr_blk, MF_KVSTORE_ALIGN, MF_KVSTORE_HDR_STRIDE) != 0 ||
-      hdr_blk == NULL) {
-    return MF_KV_ERR_NOMEM;
-  }
-  memset(hdr_blk, 0, MF_KVSTORE_HDR_STRIDE);
-
   pthread_mutex_lock(&store->io_mu);
   pthread_mutex_lock(&store->mu);
 
@@ -1818,14 +1840,12 @@ int mf_kvstore_put_aligned(mf_kvstore_t* store, const mf_kv_key_v1* key,
     int rc = store->tbw_budget_tripped ? MF_KV_ERR_QUOTA : MF_KV_ERR_READ_ONLY;
     pthread_mutex_unlock(&store->mu);
     pthread_mutex_unlock(&store->io_mu);
-    free(hdr_blk);
     return rc;
   }
   if (aligned_len > store->segment_cap_bytes ||
       aligned_len > store->disk_quota_bytes) {
     pthread_mutex_unlock(&store->mu);
     pthread_mutex_unlock(&store->io_mu);
-    free(hdr_blk);
     return MF_KV_ERR_QUOTA;
   }
   if (store->daily_write_budget_bytes > 0 &&
@@ -1835,86 +1855,225 @@ int mf_kvstore_put_aligned(mf_kvstore_t* store, const mf_kv_key_v1* key,
     store->read_only_active = 1;
     pthread_mutex_unlock(&store->mu);
     pthread_mutex_unlock(&store->io_mu);
-    free(hdr_blk);
     return MF_KV_ERR_QUOTA;
   }
 
   uint64_t now_ns = now_monotonic_ns();
-  if (store->write_head + aligned_len > store->segment_cap_bytes) {
-    store->write_head = 0;
-  }
-  uint64_t write_off = store->write_head;
-
   int existing = find_entry_locked(store, key);
-  if (existing >= 0) evict_entry_locked(store, (uint32_t)existing);
-  evict_overlapping_locked(store, write_off, aligned_len);
-  while (store->live_bytes + aligned_len > store->disk_quota_bytes) {
-    int lru = find_lru_entry_locked(store);
-    if (lru < 0) break;
-    evict_entry_locked(store, (uint32_t)lru);
-  }
-  int slot = find_free_slot_locked(store);
-  if (slot < 0) {
-    int lru = find_lru_entry_locked(store);
-    if (lru < 0) {
-      pthread_mutex_unlock(&store->mu);
-      pthread_mutex_unlock(&store->io_mu);
-      free(hdr_blk);
-      return MF_KV_ERR_NOMEM;
+  int reuse_in_place = 0;
+  uint64_t write_off = 0ULL;
+  int slot = -1;
+
+  /* In-place overwrite reuse for identical-size re-spills (e.g. AdamW weights/states):
+   * preserves segment write_head and never evicts cold live tensors on wraparound! */
+  if (existing >= 0 &&
+      store->entries[existing].aligned_len == (uint32_t)aligned_len &&
+      store->entries[existing].offset + aligned_len <= store->segment_cap_bytes) {
+    reuse_in_place = 1;
+    slot = existing;
+    write_off = store->entries[existing].offset;
+  } else {
+    if (store->write_head + aligned_len > store->segment_cap_bytes) {
+      store->write_head = 0;
     }
-    evict_entry_locked(store, (uint32_t)lru);
-    slot = lru;
+    write_off = store->write_head;
+
+    if (existing >= 0) evict_entry_locked(store, (uint32_t)existing);
+    evict_overlapping_locked(store, write_off, aligned_len);
+    while (store->live_bytes + aligned_len > store->disk_quota_bytes) {
+      int lru = find_lru_entry_locked(store);
+      if (lru < 0) break;
+      evict_entry_locked(store, (uint32_t)lru);
+    }
+    slot = find_free_slot_locked(store);
+    if (slot < 0) {
+      int lru = find_lru_entry_locked(store);
+      if (lru < 0) {
+        pthread_mutex_unlock(&store->mu);
+        pthread_mutex_unlock(&store->io_mu);
+        return MF_KV_ERR_NOMEM;
+      }
+      evict_entry_locked(store, (uint32_t)lru);
+      slot = lru;
+    }
   }
   pthread_mutex_unlock(&store->mu);
 
   maybe_preallocate_seg_locked(store, write_off + aligned_len);
   int io_rc = 0;
-  uint32_t crc_acc = 0xFFFFFFFFU;
   uint32_t payload_crc = 0U;
-  if (len > 0U) {
-    uint64_t full_blocks = align_down_u64((uint64_t)len, MF_KVSTORE_ALIGN);
-    uint32_t tail_bytes = (uint32_t)((uint64_t)len - full_blocks);
-    if (full_blocks > 0U) {
-      io_rc = bio_write_parallel_crc32c(store->bio,
-                                        write_off + MF_KVSTORE_HDR_STRIDE,
-                                        aligned_data, full_blocks, &crc_acc);
-    }
-    if (io_rc == 0 && tail_bytes > 0U) {
-      const uint8_t* tail_ptr = (const uint8_t*)aligned_data + full_blocks;
-      memset(hdr_blk, 0, MF_KVSTORE_ALIGN);
-      memcpy(hdr_blk, tail_ptr, tail_bytes);
-      crc_acc = crc32c_update(crc_acc, tail_ptr, (size_t)tail_bytes);
-      io_rc = mf_blockio_rw_sync(
-          store->bio, MF_KV_IO_WRITE,
-          write_off + MF_KVSTORE_HDR_STRIDE + full_blocks, hdr_blk,
-          MF_KVSTORE_ALIGN, MF_KVSTORE_IO_TIMEOUT_NS);
-    }
-    payload_crc = ~crc_acc;
-  }
-  if (io_rc == 0) {
+  if (len == 0U) {
     mf_kv_record_hdr_t hdr;
     memset(&hdr, 0, sizeof(hdr));
     hdr.magic = MF_KVSTORE_REC_MAGIC;
     hdr.version = 2U;
-    hdr.payload_len = len;
-    hdr.payload_crc32 = payload_crc;
+    hdr.payload_len = 0U;
+    hdr.payload_crc32 = 0U;
     hdr.key = *key;
     hdr.created_ns = now_ns;
-    memset(hdr_blk, 0, MF_KVSTORE_HDR_STRIDE);
-    memcpy(hdr_blk, &hdr, sizeof(hdr));
-    io_rc = mf_blockio_rw_sync(store->bio, MF_KV_IO_WRITE, write_off, hdr_blk,
-                               MF_KVSTORE_HDR_STRIDE,
+    memset(store->hdr_blk, 0, MF_KVSTORE_HDR_STRIDE);
+    memcpy(store->hdr_blk, &hdr, sizeof(hdr));
+    io_rc = mf_blockio_rw_sync(store->bio, MF_KV_IO_WRITE, write_off,
+                               store->hdr_blk, MF_KVSTORE_HDR_STRIDE,
                                MF_KVSTORE_IO_TIMEOUT_NS);
+  } else {
+    const uint64_t full_blocks = align_down_u64((uint64_t)len, MF_KVSTORE_ALIGN);
+    const uint32_t tail_bytes = (uint32_t)((uint64_t)len - full_blocks);
+    const uint32_t n_full =
+        (full_blocks > 0ULL)
+            ? (uint32_t)((full_blocks + MF_KVSTORE_STRIPE_BYTES - 1ULL) /
+                         MF_KVSTORE_STRIPE_BYTES)
+            : 0U;
+    const uint32_t n_tail = (tail_bytes > 0U) ? 1U : 0U;
+    const uint32_t n_pay_sqes = n_full + n_tail;
+
+    mf_kv_chunk_req_v1 stack_reqs[MF_KVSTORE_WAVE_MAX_SQES + 1U];
+    mf_kv_status_v1 stack_statuses[MF_KVSTORE_WAVE_MAX_SQES + 1U];
+    mf_kv_chunk_req_v1* reqs = stack_reqs;
+    mf_kv_status_v1* statuses = stack_statuses;
+    int heap_alloc = 0;
+    if (n_pay_sqes > MF_KVSTORE_WAVE_MAX_SQES + 1U) {
+      reqs = (mf_kv_chunk_req_v1*)malloc((size_t)n_pay_sqes * sizeof(*reqs));
+      statuses = (mf_kv_status_v1*)malloc((size_t)n_pay_sqes * sizeof(*statuses));
+      if (reqs == NULL || statuses == NULL) {
+        free(reqs);
+        free(statuses);
+        pthread_mutex_unlock(&store->io_mu);
+        return MF_KV_ERR_NOMEM;
+      }
+      heap_alloc = 1;
+    }
+
+    uint8_t* pay_base = (uint8_t*)(uintptr_t)aligned_data;
+    uint64_t off = 0ULL;
+    for (uint32_t i = 0U; i < n_full; ++i) {
+      const uint64_t rem = full_blocks - off;
+      const uint32_t chunk = (rem > MF_KVSTORE_STRIPE_BYTES)
+                                 ? MF_KVSTORE_STRIPE_BYTES
+                                 : (uint32_t)rem;
+      reqs[i].file_offset = write_off + MF_KVSTORE_HDR_STRIDE + off;
+      reqs[i].buffer = pay_base + off;
+      reqs[i].byte_len = chunk;
+      reqs[i].flags = 0U;
+      reqs[i].user_tag = i;
+      off += chunk;
+    }
+    if (tail_bytes > 0U) {
+      memcpy(store->tail_blk, pay_base + full_blocks, tail_bytes);
+      memset((uint8_t*)store->tail_blk + tail_bytes, 0,
+             MF_KVSTORE_ALIGN - tail_bytes);
+      reqs[n_full].file_offset = write_off + MF_KVSTORE_HDR_STRIDE + full_blocks;
+      reqs[n_full].buffer = store->tail_blk;
+      reqs[n_full].byte_len = MF_KVSTORE_ALIGN;
+      reqs[n_full].flags = 0U;
+      reqs[n_full].user_tag = n_full;
+    }
+
+    uint32_t pay_count = n_pay_sqes;
+    memset(statuses, 0, (size_t)n_pay_sqes * sizeof(*statuses));
+    mf_kv_batch_v1 pay_batch;
+    pay_batch.items = reqs;
+    pay_batch.count_ptr = &pay_count;
+    pay_batch.capacity = n_pay_sqes;
+    pay_batch.op = (uint32_t)MF_KV_IO_WRITE;
+    pay_batch.results = statuses;
+    pay_batch.deadline_ns = 0ULL;
+
+    mf_kv_chunk_req_v1 hdr_req;
+    mf_kv_status_v1 hdr_status;
+    uint32_t hdr_count = 1U;
+    mf_kv_batch_v1 hdr_batch;
+    int pay_submitted = 0;
+    int hdr_submitted = 0;
+
+    if (mf_blockio_submit(store->bio, &pay_batch) != 0) {
+      io_rc = -1;
+    } else {
+      pay_submitted = 1;
+      /* Overlap full hardware SSE4.2 CRC32C while the payload+tail write wave is in flight. */
+      payload_crc = crc32c_compute(aligned_data, (size_t)len);
+
+      mf_kv_record_hdr_t hdr;
+      memset(&hdr, 0, sizeof(hdr));
+      hdr.magic = MF_KVSTORE_REC_MAGIC;
+      hdr.version = 2U;
+      hdr.payload_len = len;
+      hdr.payload_crc32 = payload_crc;
+      hdr.key = *key;
+      hdr.created_ns = now_ns;
+      memset(store->hdr_blk, 0, MF_KVSTORE_HDR_STRIDE);
+      memcpy(store->hdr_blk, &hdr, sizeof(hdr));
+
+      hdr_req.file_offset = write_off;
+      hdr_req.buffer = store->hdr_blk;
+      hdr_req.byte_len = MF_KVSTORE_HDR_STRIDE;
+      hdr_req.flags = 0U;
+      hdr_req.user_tag = 0U;
+      memset(&hdr_status, 0, sizeof(hdr_status));
+      hdr_batch.items = &hdr_req;
+      hdr_batch.count_ptr = &hdr_count;
+      hdr_batch.capacity = 1U;
+      hdr_batch.op = (uint32_t)MF_KV_IO_WRITE;
+      hdr_batch.results = &hdr_status;
+      hdr_batch.deadline_ns = 0ULL;
+
+      /* Submit header wave BEFORE finishing payload wave so blockio queues the
+       * 4 KiB header without an extra NVMe queue drain! */
+      if (mf_blockio_submit(store->bio, &hdr_batch) != 0) {
+        io_rc = -1;
+      } else {
+        hdr_submitted = 1;
+      }
+    }
+
+    if (pay_submitted) {
+      if (mf_blockio_finish(store->bio, &pay_batch) != 0) {
+        io_rc = -1;
+      } else if (io_rc == 0) {
+        for (uint32_t i = 0U; i < n_pay_sqes; ++i) {
+          if (statuses[i].code != MF_KV_IO_SUCCESS ||
+              statuses[i].bytes_transferred != reqs[i].byte_len) {
+            io_rc = -1;
+            break;
+          }
+        }
+      }
+    }
+    if (hdr_submitted) {
+      if (mf_blockio_finish(store->bio, &hdr_batch) != 0) {
+        io_rc = -1;
+      } else if (io_rc == 0) {
+        if (hdr_status.code != MF_KV_IO_SUCCESS ||
+            hdr_status.bytes_transferred != hdr_req.byte_len) {
+          io_rc = -1;
+        }
+      }
+    }
+    if (heap_alloc) {
+      free(reqs);
+      free(statuses);
+    }
   }
-  free(hdr_blk);
 
   if (io_rc != 0) {
+    if (reuse_in_place) {
+      pthread_mutex_lock(&store->mu);
+      if (store->entries[slot].occupied &&
+          kv_key_equal(&store->entries[slot].key, key)) {
+        evict_entry_locked(store, (uint32_t)slot);
+      }
+      pthread_mutex_unlock(&store->mu);
+    }
     pthread_mutex_unlock(&store->io_mu);
     return MF_KV_ERR_IO;
   }
 
   pthread_mutex_lock(&store->mu);
   mf_kv_index_entry_t* e = &store->entries[slot];
+  const int was_occupied = e->occupied ? 1 : 0;
+  const uint8_t prev_hot = (reuse_in_place && was_occupied) ? e->hot_resident : 0U;
+  const uint32_t prev_hot_slot = (reuse_in_place && was_occupied) ? e->hot_slot_id : 0U;
+  const uint32_t prev_hot_bytes = (reuse_in_place && was_occupied) ? e->hot_byte_len : 0U;
   memset(e, 0, sizeof(*e));
   e->key = *key;
   e->offset = write_off;
@@ -1923,13 +2082,26 @@ int mf_kvstore_put_aligned(mf_kvstore_t* store, const mf_kv_key_v1* key,
   e->aligned_len = (uint32_t)aligned_len;
   e->payload_crc32 = payload_crc;
   e->occupied = 1;
-
-  store->write_head = write_off + aligned_len;
-  if (store->write_head >= store->segment_cap_bytes) {
-    store->write_head = 0;
+  if (prev_hot) {
+    e->hot_resident = prev_hot;
+    e->hot_slot_id = prev_hot_slot;
+    e->hot_byte_len = prev_hot_bytes;
   }
-  store->entry_count++;
-  store->live_bytes += aligned_len;
+  if ((uint32_t)slot + 1U > store->high_water_idx) {
+    store->high_water_idx = (uint32_t)slot + 1U;
+  }
+
+  if (!reuse_in_place) {
+    store->write_head = write_off + aligned_len;
+    if (store->write_head >= store->segment_cap_bytes) {
+      store->write_head = 0;
+    }
+    store->entry_count++;
+    store->live_bytes += aligned_len;
+  } else if (!was_occupied) {
+    store->entry_count++;
+    store->live_bytes += aligned_len;
+  }
   store->bytes_written_today += aligned_len;
   store->put_count++;
 
@@ -1969,35 +2141,32 @@ int mf_kvstore_get_aligned(mf_kvstore_t* store, const mf_kv_key_v1* key,
   }
   pthread_mutex_unlock(&store->mu);
 
-  void* hdr_blk = NULL;
-  if (posix_memalign(&hdr_blk, MF_KVSTORE_ALIGN, MF_KVSTORE_HDR_STRIDE) != 0 ||
-      hdr_blk == NULL) {
-    pthread_mutex_unlock(&store->io_mu);
-    return MF_KV_ERR_NOMEM;
-  }
-
+  void* hdr_blk = store->hdr_blk;
   uint64_t payload_aligned =
       align_up_u64((uint64_t)e_snap.payload_len, MF_KVSTORE_ALIGN);
   int have_hdr = 0;
   mf_kv_record_hdr_t hdr;
   memset(&hdr, 0, sizeof(hdr));
 
-  /* v2 zero-bounce fast path: piggybacks 4 KiB header read as SQE #0 and runs
-   * 100% overlapped HW CRC32C inside io_uring DMA by passing NULL, NULL for
-   * out_tail_off / out_tail_len. */
+  /* v2 zero-bounce fast path: piggybacks 4 KiB header read as SQE #0, overlaps
+   * hardware CRC32C inside io_uring DMA for stripes 0..N-2, and defers only the
+   * final <= 512 KiB stripe until AFTER io_mu is unlocked so another thread can
+   * immediately submit the next NVMe I/O! */
   if (e_snap.payload_len > 0U &&
       (uint64_t)MF_KVSTORE_HDR_STRIDE + payload_aligned <=
           (uint64_t)e_snap.aligned_len) {
     if ((e_snap.payload_len & (MF_KVSTORE_ALIGN - 1U)) == 0U ||
         (uint64_t)out_cap >= payload_aligned) {
       /* Case A: 4 KiB-multiple payload or padded caller buffer >= payload_aligned. */
-      uint32_t streamed_crc = 0U;
-      int io_rc = bio_read_parallel_crc32c(
+      uint32_t crc_acc = 0xFFFFFFFFU;
+      uint64_t tail_off = 0ULL;
+      size_t tail_len = 0U;
+      int io_rc = bio_read_parallel_crc32c_ex(
           store->bio, e_snap.offset, hdr_blk,
           e_snap.offset + MF_KVSTORE_HDR_STRIDE, aligned_out_buf,
-          payload_aligned, e_snap.payload_len, &streamed_crc, NULL, NULL);
+          payload_aligned, e_snap.payload_len, 1U, &crc_acc, &tail_off,
+          &tail_len);
       if (io_rc != 0) {
-        free(hdr_blk);
         pthread_mutex_unlock(&store->io_mu);
         return MF_KV_ERR_IO;
       }
@@ -2006,16 +2175,21 @@ int mf_kvstore_get_aligned(mf_kvstore_t* store, const mf_kv_key_v1* key,
           (hdr.version != 1U && hdr.version != 2U) ||
           hdr.payload_len != e_snap.payload_len ||
           !kv_key_equal(&hdr.key, key)) {
-        free(hdr_blk);
         pthread_mutex_unlock(&store->io_mu);
         return MF_KV_ERR_CORRUPT;
       }
       have_hdr = 1;
       if (hdr.version == 2U) {
-        free(hdr_blk);
+        /* Release io_mu BEFORE hashing the final deferred <= 512 KiB stripe! */
+        pthread_mutex_unlock(&store->io_mu);
+        if (tail_len > 0U) {
+          crc_acc = crc32c_update(crc_acc,
+                                  (const uint8_t*)aligned_out_buf + tail_off,
+                                  tail_len);
+        }
+        uint32_t streamed_crc = ~crc_acc;
         if (streamed_crc != hdr.payload_crc32 ||
             streamed_crc != e_snap.payload_crc32) {
-          pthread_mutex_unlock(&store->io_mu);
           return MF_KV_ERR_CORRUPT;
         }
         pthread_mutex_lock(&store->mu);
@@ -2026,7 +2200,6 @@ int mf_kvstore_get_aligned(mf_kvstore_t* store, const mf_kv_key_v1* key,
         store->hit_count++;
         store->bytes_read_total += e_snap.aligned_len;
         pthread_mutex_unlock(&store->mu);
-        pthread_mutex_unlock(&store->io_mu);
         return MF_KV_OK;
       }
     } else {
@@ -2036,12 +2209,11 @@ int mf_kvstore_get_aligned(mf_kvstore_t* store, const mf_kv_key_v1* key,
       uint32_t tail_bytes =
           (uint32_t)((uint64_t)e_snap.payload_len - full_blocks);
       uint32_t full_crc = 0U;
-      int io_rc = bio_read_parallel_crc32c(
+      int io_rc = bio_read_parallel_crc32c_ex(
           store->bio, e_snap.offset, hdr_blk,
           e_snap.offset + MF_KVSTORE_HDR_STRIDE, aligned_out_buf, full_blocks,
-          (uint32_t)full_blocks, &full_crc, NULL, NULL);
+          (uint32_t)full_blocks, 0U, &full_crc, NULL, NULL);
       if (io_rc != 0) {
-        free(hdr_blk);
         pthread_mutex_unlock(&store->io_mu);
         return MF_KV_ERR_IO;
       }
@@ -2050,7 +2222,6 @@ int mf_kvstore_get_aligned(mf_kvstore_t* store, const mf_kv_key_v1* key,
           (hdr.version != 1U && hdr.version != 2U) ||
           hdr.payload_len != e_snap.payload_len ||
           !kv_key_equal(&hdr.key, key)) {
-        free(hdr_blk);
         pthread_mutex_unlock(&store->io_mu);
         return MF_KV_ERR_CORRUPT;
       }
@@ -2061,7 +2232,6 @@ int mf_kvstore_get_aligned(mf_kvstore_t* store, const mf_kv_key_v1* key,
             e_snap.offset + MF_KVSTORE_HDR_STRIDE + full_blocks, hdr_blk,
             MF_KVSTORE_ALIGN, MF_KVSTORE_IO_TIMEOUT_NS);
         if (io_rc != 0) {
-          free(hdr_blk);
           pthread_mutex_unlock(&store->io_mu);
           return MF_KV_ERR_IO;
         }
@@ -2069,7 +2239,6 @@ int mf_kvstore_get_aligned(mf_kvstore_t* store, const mf_kv_key_v1* key,
         uint32_t crc_acc = (full_blocks > 0U) ? ~full_crc : 0xFFFFFFFFU;
         uint32_t actual_crc =
             ~crc32c_update(crc_acc, hdr_blk, (size_t)tail_bytes);
-        free(hdr_blk);
         if (actual_crc != hdr.payload_crc32 ||
             actual_crc != e_snap.payload_crc32) {
           pthread_mutex_unlock(&store->io_mu);
@@ -2094,7 +2263,6 @@ int mf_kvstore_get_aligned(mf_kvstore_t* store, const mf_kv_key_v1* key,
                                  hdr_blk, MF_KVSTORE_HDR_STRIDE,
                                  MF_KVSTORE_IO_TIMEOUT_NS);
     if (hrc != 0) {
-      free(hdr_blk);
       pthread_mutex_unlock(&store->io_mu);
       return MF_KV_ERR_IO;
     }
@@ -2103,12 +2271,10 @@ int mf_kvstore_get_aligned(mf_kvstore_t* store, const mf_kv_key_v1* key,
         (hdr.version != 1U && hdr.version != 2U) ||
         hdr.payload_len != e_snap.payload_len ||
         !kv_key_equal(&hdr.key, key)) {
-      free(hdr_blk);
       pthread_mutex_unlock(&store->io_mu);
       return MF_KV_ERR_CORRUPT;
     }
   }
-  free(hdr_blk);
 
   if (hdr.payload_len == 0U) {
     pthread_mutex_lock(&store->mu);
@@ -2171,7 +2337,7 @@ uint32_t mf_kvstore_max_entry_bytes(const mf_kvstore_t* store) {
   mf_kvstore_t* mut = (mf_kvstore_t*)store;
   pthread_mutex_lock(&mut->mu);
   uint32_t max_len = 0U;
-  for (uint32_t i = 0U; i < mut->max_entries; ++i) {
+  for (uint32_t i = 0U; i < mut->high_water_idx; ++i) {
     if (mut->entries[i].occupied && mut->entries[i].payload_len > max_len) {
       max_len = mut->entries[i].payload_len;
     }

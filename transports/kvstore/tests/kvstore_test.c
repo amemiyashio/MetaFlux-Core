@@ -606,6 +606,206 @@ static void test_aligned_corrupt_crc_detection(void) {
   cleanup_dir(dir);
 }
 
+static void test_aligned_inplace_overwrite_reuse(void) {
+  char dir[256];
+  assert(make_temp_dir(dir, sizeof(dir), "inplace") != NULL);
+
+  /* Tight 2 MiB segment cap & disk quota: overwriting a 512 KiB key 50 times
+   * writes ~25 MiB (> 12x segment_cap_bytes), which MUST reuse its offset
+   * in-place and NEVER evict a cold live bystander key! */
+  mf_nvme_optimal_config_v1 cfg =
+      make_test_cfg(MF_NVME_HEALTH_HEALTHY, MF_NVME_TIER_FULL_TIERED);
+  cfg.disk_quota_bytes = 2ULL * 1024ULL * 1024ULL;
+  cfg.daily_write_budget_bytes = 256ULL * 1024ULL * 1024ULL;
+  mf_kvstore_opts_t opts;
+  mf_kvstore_opts_init_default(&opts, dir);
+  opts.explicit_config = &cfg;
+  opts.override_disk_quota_bytes = 2ULL * 1024ULL * 1024ULL;
+  opts.segment_cap_bytes = 2ULL * 1024ULL * 1024ULL;
+  opts.override_daily_write_budget_bytes = 256ULL * 1024ULL * 1024ULL;
+
+  mf_kvstore_t* store = NULL;
+  assert(mf_kvstore_open(&opts, &store) == MF_KV_OK);
+
+  const uint32_t blob_len = 512U * 1024U;
+  void* cold_buf = NULL;
+  void* hot_buf = NULL;
+  void* read_buf = NULL;
+  assert(posix_memalign(&cold_buf, 4096U, blob_len) == 0);
+  assert(posix_memalign(&hot_buf, 4096U, blob_len) == 0);
+  assert(posix_memalign(&read_buf, 4096U, blob_len) == 0);
+  for (uint32_t i = 0U; i < blob_len; ++i) {
+    ((uint8_t*)cold_buf)[i] = (uint8_t)((i * 17U + 5U) & 0xFFU);
+  }
+
+  mf_kv_key_v1 k_cold =
+      mf_kvstore_make_key(MF_KV_NS_MOE_EXPERT, 0x301ULL, "cold", 4, 0, 0, 0);
+  mf_kv_key_v1 k_hot =
+      mf_kvstore_make_key(MF_KV_NS_MOE_EXPERT, 0x301ULL, "adamw_w", 7, 1, 0, 0);
+  mf_kv_key_v1 k_non4k =
+      mf_kvstore_make_key(MF_KV_NS_MOE_EXPERT, 0x301ULL, "non4k_w", 7, 2, 0, 0);
+
+  assert(mf_kvstore_put_aligned(store, &k_cold, cold_buf, blob_len) == MF_KV_OK);
+
+  for (uint32_t step = 0U; step < 50U; ++step) {
+    memset(hot_buf, (int)((step * 13U + 7U) & 0xFFU), blob_len);
+    ((uint8_t*)hot_buf)[0] = (uint8_t)step;
+    ((uint8_t*)hot_buf)[blob_len - 1U] = (uint8_t)(step ^ 0xA5U);
+    assert(mf_kvstore_put_aligned(store, &k_hot, hot_buf, blob_len) == MF_KV_OK);
+  }
+
+  /* Also verify identical aligned_len with slightly varying non-4K payload_len
+   * reuses in-place cleanly (508 KiB + 111 B -> 508 KiB + 3333 B, both 512 KiB aligned). */
+  const uint32_t nlen_a = (508U * 1024U) + 111U;
+  const uint32_t nlen_b = (508U * 1024U) + 3333U;
+  memset(read_buf, 0x42, blob_len);
+  assert(mf_kvstore_put_aligned(store, &k_non4k, read_buf, nlen_a) == MF_KV_OK);
+  for (uint32_t step = 0U; step < 10U; ++step) {
+    memset(read_buf, (int)(0x60U + step), blob_len);
+    const uint32_t cur_len = (step & 1U) ? nlen_b : nlen_a;
+    assert(mf_kvstore_put_aligned(store, &k_non4k, read_buf, cur_len) == MF_KV_OK);
+  }
+
+  mf_kvstore_stats_t st;
+  mf_kvstore_get_stats(store, &st);
+  assert(st.entry_count == 3U);
+  assert(st.eviction_count == 0U);
+
+  /* Bystander cold key MUST still be resident and bit-exact! */
+  uint32_t got_len = 0U;
+  memset(read_buf, 0, blob_len);
+  assert(mf_kvstore_get_aligned(store, &k_cold, read_buf, blob_len, &got_len) ==
+         MF_KV_OK);
+  assert(got_len == blob_len && memcmp(cold_buf, read_buf, blob_len) == 0);
+
+  /* Latest overwritten hot key MUST be bit-exact! */
+  memset(read_buf, 0, blob_len);
+  got_len = 0U;
+  assert(mf_kvstore_get_aligned(store, &k_hot, read_buf, blob_len, &got_len) ==
+         MF_KV_OK);
+  assert(got_len == blob_len && memcmp(hot_buf, read_buf, blob_len) == 0);
+
+  /* Latest non-4K key (step 9 => odd => nlen_b, filled with 0x69) MUST be bit-exact! */
+  memset(read_buf, 0, blob_len);
+  got_len = 0U;
+  assert(mf_kvstore_get_aligned(store, &k_non4k, read_buf, blob_len, &got_len) ==
+         MF_KV_OK);
+  assert(got_len == nlen_b);
+  for (uint32_t i = 0U; i < nlen_b; ++i) {
+    assert(((const uint8_t*)read_buf)[i] == 0x69U);
+  }
+
+  /* Verify persistence across close/reopen with high_water_idx reload. */
+  mf_kvstore_close(store);
+  store = NULL;
+  assert(mf_kvstore_open(&opts, &store) == MF_KV_OK);
+  memset(read_buf, 0, blob_len);
+  got_len = 0U;
+  assert(mf_kvstore_get_aligned(store, &k_cold, read_buf, blob_len, &got_len) ==
+         MF_KV_OK);
+  assert(got_len == blob_len && memcmp(cold_buf, read_buf, blob_len) == 0);
+  memset(read_buf, 0, blob_len);
+  got_len = 0U;
+  assert(mf_kvstore_get_aligned(store, &k_hot, read_buf, blob_len, &got_len) ==
+         MF_KV_OK);
+  assert(got_len == blob_len && memcmp(hot_buf, read_buf, blob_len) == 0);
+
+  free(cold_buf);
+  free(hot_buf);
+  free(read_buf);
+  mf_kvstore_close(store);
+  cleanup_dir(dir);
+}
+
+static void test_aligned_16mib_512k_stripes_and_tail(void) {
+  char dir[256];
+  assert(make_temp_dir(dir, sizeof(dir), "s16m") != NULL);
+
+  mf_nvme_optimal_config_v1 cfg =
+      make_test_cfg(MF_NVME_HEALTH_HEALTHY, MF_NVME_TIER_FULL_TIERED);
+  cfg.disk_quota_bytes = 64ULL * 1024ULL * 1024ULL;
+  cfg.daily_write_budget_bytes = 256ULL * 1024ULL * 1024ULL;
+  mf_kvstore_opts_t opts;
+  mf_kvstore_opts_init_default(&opts, dir);
+  opts.explicit_config = &cfg;
+  opts.override_disk_quota_bytes = 64ULL * 1024ULL * 1024ULL;
+  opts.segment_cap_bytes = 64ULL * 1024ULL * 1024ULL;
+  opts.override_daily_write_budget_bytes = 256ULL * 1024ULL * 1024ULL;
+
+  mf_kvstore_t* store = NULL;
+  assert(mf_kvstore_open(&opts, &store) == MF_KV_OK);
+
+  /* 1. Exact 16 MiB (32 x 512 KiB stripes -> full rQD=32 + post-io_mu final-stripe CRC32C). */
+  const uint32_t len_exact = 16U * 1024U * 1024U;
+  /* 2. 16 MiB + 1337 B (32 x 512 KiB stripes + 4 KiB padded tail block in 2-wave write). */
+  const uint32_t len_tail = (16U * 1024U * 1024U) + 1337U;
+  const size_t cap_tail = align_up_4k(len_tail);
+
+  void* src = NULL;
+  void* dst = NULL;
+  assert(posix_memalign(&src, 4096U, cap_tail) == 0);
+  assert(posix_memalign(&dst, 4096U, cap_tail) == 0);
+  uint8_t* src_u8 = (uint8_t*)src;
+  for (size_t i = 0U; i < cap_tail; i += 64U) {
+    src_u8[i] = (uint8_t)((i * 97U + 23U) & 0xFFU);
+  }
+  src_u8[len_exact - 1U] = 0x3CU;
+  for (size_t i = len_exact; i < len_tail; ++i) {
+    src_u8[i] = (uint8_t)((i * 41U + 11U) & 0xFFU);
+  }
+
+  mf_kv_key_v1 k_exact =
+      mf_kvstore_make_key(MF_KV_NS_MOE_EXPERT, 0x401ULL, "exact16m", 8, 0, 0, 0);
+  mf_kv_key_v1 k_tail =
+      mf_kvstore_make_key(MF_KV_NS_MOE_EXPERT, 0x401ULL, "tail16m", 7, 1, 0, 0);
+
+  assert(mf_kvstore_put_aligned(store, &k_exact, src, len_exact) == MF_KV_OK);
+  assert(mf_kvstore_put_aligned(store, &k_tail, src, len_tail) == MF_KV_OK);
+
+  uint32_t got_len = 0U;
+  memset(dst, 0, cap_tail);
+  assert(mf_kvstore_get_aligned(store, &k_exact, dst, len_exact, &got_len) ==
+         MF_KV_OK);
+  assert(got_len == len_exact && memcmp(src, dst, len_exact) == 0);
+
+  /* Case A (padded out_cap) on 16 MiB + 1337 B tail */
+  memset(dst, 0xAA, cap_tail);
+  got_len = 0U;
+  assert(mf_kvstore_get_aligned(store, &k_tail, dst, (uint32_t)cap_tail,
+                                &got_len) == MF_KV_OK);
+  assert(got_len == len_tail && memcmp(src, dst, len_tail) == 0);
+
+  /* Case B (exact out_cap + canary guard past len_tail) */
+  memset(dst, 0xEE, cap_tail);
+  got_len = 0U;
+  assert(mf_kvstore_get_aligned(store, &k_tail, dst, len_tail, &got_len) ==
+         MF_KV_OK);
+  assert(got_len == len_tail && memcmp(src, dst, len_tail) == 0);
+  for (size_t i = len_tail; i < cap_tail; ++i) {
+    assert(((const uint8_t*)dst)[i] == 0xEEU);
+  }
+
+  /* Overwrite 16 MiB + 1337 B in-place and verify bit-exact readback. */
+  src_u8[0] ^= 0xFFU;
+  src_u8[len_tail - 1U] ^= 0xFFU;
+  assert(mf_kvstore_put_aligned(store, &k_tail, src, len_tail) == MF_KV_OK);
+  memset(dst, 0, cap_tail);
+  got_len = 0U;
+  assert(mf_kvstore_get_aligned(store, &k_tail, dst, (uint32_t)cap_tail,
+                                &got_len) == MF_KV_OK);
+  assert(got_len == len_tail && memcmp(src, dst, len_tail) == 0);
+
+  mf_kvstore_stats_t st;
+  mf_kvstore_get_stats(store, &st);
+  assert(st.entry_count == 2U);
+  assert(st.eviction_count == 0U);
+
+  free(src);
+  free(dst);
+  mf_kvstore_close(store);
+  cleanup_dir(dir);
+}
+
 int main(void) {
   test_roundtrip_and_restart_persistence();
   test_quota_lru_and_tbw_budget_trip();
@@ -615,6 +815,8 @@ int main(void) {
   test_multiwave_overlapped_crc32c_roundtrip();
   test_aligned_zero_bounce_roundtrip();
   test_aligned_corrupt_crc_detection();
+  test_aligned_inplace_overwrite_reuse();
+  test_aligned_16mib_512k_stripes_and_tail();
   printf("metaflux.transport.kvstore.unit: ALL PASSED\n");
   return 0;
 }
