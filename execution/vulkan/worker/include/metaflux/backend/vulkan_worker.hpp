@@ -42,6 +42,12 @@ private:
 // mark that selects the copy-back set after the device dispatch.
 using VulkanLaunchBuffer = mf_buffer_view_v1;
 
+// Non-blocking completion ticket returned by VulkanExecutionRoute::submit_async.
+struct VulkanAsyncTicket {
+  std::uint64_t event_handle = 0U;
+  std::uint64_t timeline = 0U;
+};
+
 // Owns prepared device work and borrows host views until completion. Runtime
 // submits and waits through the neutral backend ABI before requesting copy-back.
 class VulkanLaunch final {
@@ -92,8 +98,23 @@ public:
                                           std::uint64_t& out_handle,
                                           std::uint64_t& out_device_address);
   void unregister_host_buffer(std::uint64_t handle) noexcept;
+  [[nodiscard]] bool lookup_device_buffer(std::uint64_t handle, void*& out_ptr,
+                                          std::uint64_t& out_byte_count) const noexcept;
   [[nodiscard]] std::uint64_t direct_binding_count() const noexcept;
   [[nodiscard]] std::uint64_t staged_copy_count() const noexcept;
+
+  // Non-blocking multi-in-flight async dispatch API (batches multiple dispatches
+  // into one UniQueue command buffer until flush_async / wait_ticket / synchronize).
+  [[nodiscard]] bool submit_async(VulkanKernelModule& module,
+                                  std::span<const VulkanLaunchBuffer> buffers,
+                                  std::uint32_t element_count, std::uint32_t launch_flags,
+                                  VulkanAsyncTicket& out_ticket, std::string& diagnostic);
+  [[nodiscard]] bool flush_async(std::string& diagnostic);
+  [[nodiscard]] bool poll_ticket(const VulkanAsyncTicket& ticket,
+                                 bool& out_complete) const noexcept;
+  [[nodiscard]] bool wait_ticket(const VulkanAsyncTicket& ticket,
+                                 std::uint64_t timeout_ns) noexcept;
+  [[nodiscard]] bool synchronize(std::uint64_t timeout_ns = UINT64_C(10000000000)) noexcept;
 
   // Uploads buffers and records work; submission and waiting belong to runtime.
   [[nodiscard]] std::unique_ptr<VulkanLaunch> prepare_launch(VulkanKernelModule& module,

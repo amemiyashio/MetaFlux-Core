@@ -51,6 +51,9 @@ constexpr std::uint32_t kL1Slots = 4U;                                    /* 16 
 constexpr std::uint32_t kL2Slots = 16U;                                   /* 64 MiB zero-copy L2 */
 constexpr std::uint32_t kWaveTiles = 2U;                                  /* 8 MiB per prefetch wave */
 constexpr std::uint32_t kPrefetchWaves = 4U;                              /* 4 concurrent io_uring waves */
+constexpr std::uint32_t kGpuWaveRing = 4U;                                /* 4-wave C ring (8 x 2 MiB = 16 MiB) */
+constexpr std::uint32_t kMaxGpuInFlight = 2U;                             /* retire w-2 (2-3 GPU waves overlapped) */
+constexpr std::uint32_t kScalarPageBytes = 4096U;                         /* 1 scalar page per ring slot */
 constexpr std::uint32_t kScalarStride = 256U;                             /* >= ssbo_offset_align */
 
 constexpr std::string_view kGemmF16Ptx = R"ptx(
@@ -214,17 +217,19 @@ struct ScalarSlots {
   }
 };
 
-void dispatch_gemm_tile(metaflux::backend::vulkan::VulkanExecutionRoute& route,
-                        metaflux::backend::vulkan::VulkanKernelModule& module,
-                        ScalarSlots& scalars,
-                        std::uint16_t* c_tile,
-                        const std::uint16_t* a_buf,
-                        const void* b_tile,
-                        std::uint32_t rows,
-                        std::uint32_t cols,
-                        std::uint32_t inner,
-                        float alpha,
-                        float beta) {
+metaflux::backend::vulkan::VulkanAsyncTicket submit_gemm_tile_async(
+    metaflux::backend::vulkan::VulkanExecutionRoute& route,
+    metaflux::backend::vulkan::VulkanKernelModule& module,
+    ScalarSlots& scalars,
+    std::uint16_t* c_tile,
+    const std::uint16_t* a_buf,
+    const void* b_tile,
+    std::uint32_t rows,
+    std::uint32_t cols,
+    std::uint32_t inner,
+    float alpha,
+    float beta,
+    std::uint32_t launch_flags) {
   namespace vk = metaflux::backend::vulkan;
   const std::uint32_t m_tiles = (rows + 63U) / 64U;
   const std::uint32_t n_tiles = (cols + 127U) / 128U;
@@ -265,23 +270,18 @@ void dispatch_gemm_tile(metaflux::backend::vulkan::VulkanExecutionRoute& route,
   std::string diag;
   const std::uint64_t direct_before = route.direct_binding_count();
   const std::uint64_t staged_before = route.staged_copy_count();
-  auto frame = route.prepare_launch(module, views, elem_count, diag);
-  if (!frame) {
-    std::cerr << "prepare_launch failed: " << diag << '\n';
+  vk::VulkanAsyncTicket ticket{};
+  const bool ok = route.submit_async(module, views, elem_count, launch_flags, ticket, diag);
+  if (!ok) {
+    std::cerr << "submit_async failed: " << diag << '\n';
   }
-  assert(frame != nullptr);
+  assert(ok);
+  assert(ticket.event_handle != 0U);
   /* 100% zero-copy: all 14 SSBO bindings (C, A, NVMe L1/L2 B tile, and 11 scalars)
    * resolve directly into mapped GPU / VK_EXT_external_memory_host slabs with 0 staged copies! */
   assert(route.direct_binding_count() == direct_before + 14U);
   assert(route.staged_copy_count() == staged_before);
-
-  mf_runtime_execution exec{};
-  const auto bnd = frame->binding();
-  const auto req = frame->request();
-  assert(mf_runtime_execution_bind(&exec, &bnd) == MF_BACKEND_SUCCESS);
-  assert(mf_runtime_submit(&exec, &req, frame->event()) == MF_BACKEND_SUCCESS);
-  assert(mf_runtime_wait(&exec, frame->event(), UINT64_C(10000000000)) == MF_BACKEND_SUCCESS);
-  assert(frame->complete(diag));
+  return ticket;
 }
 
 float verify_tile_colmajor(const std::uint16_t* c_tile,
@@ -335,8 +335,8 @@ int main() {
   /* Allocate GPU-native HostCached buffers owned by VulkanExecutionRoute:
    *   - L1 slab: 16.0 MiB (4 x 4 MiB tiles -> 32.0x physical L1 overcommit over 512 MiB NVMe)
    *   - A0, A1:  4.0 MiB each (M=1024 x K=2048 FP16, A1 used for 2D K=4096 split)
-   *   - C_tile:  2.0 MiB (M=1024 x N_tile=1024 FP16 output buffer)
-   *   - scalars: 4 KiB (11 scalar args at 256-byte stride for 0-copy scalar binding) */
+   *   - C_ring:  16.0 MiB (4-wave x 2-tile x 2.0 MiB output ring for multi-in-flight async waves)
+   *   - scalars: 16 KiB (4 wave scalar pages x 4 KiB at 256-byte stride for 0-copy scalar binding) */
   std::uint64_t l1_handle = 0U, l1_bda = 0U;
   void* l1_mapped = nullptr;
   const std::uint64_t l1_bytes = static_cast<std::uint64_t>(kL1Slots) * kTileBytes;
@@ -352,13 +352,21 @@ int main() {
 
   std::uint64_t c_handle = 0U, c_bda = 0U;
   void* c_mapped = nullptr;
-  const std::uint64_t c_bytes = static_cast<std::uint64_t>(kM) * kNTile * sizeof(std::uint16_t);
-  assert(route->allocate_device_buffer(c_bytes, 4096U, c_handle, c_mapped, c_bda));
+  const std::uint64_t c_tile_elems = static_cast<std::uint64_t>(kM) * kNTile;
+  const std::uint64_t c_tile_bytes = c_tile_elems * sizeof(std::uint16_t);
+  const std::uint64_t c_ring_bytes =
+      static_cast<std::uint64_t>(kGpuWaveRing) * kWaveTiles * c_tile_bytes;
+  assert(route->allocate_device_buffer(c_ring_bytes, 4096U, c_handle, c_mapped, c_bda));
 
   std::uint64_t sc_handle = 0U, sc_bda = 0U;
   void* sc_mapped = nullptr;
-  assert(route->allocate_device_buffer(4096U, 4096U, sc_handle, sc_mapped, sc_bda));
-  ScalarSlots scalars{static_cast<std::uint8_t*>(sc_mapped)};
+  assert(route->allocate_device_buffer(static_cast<std::uint64_t>(kGpuWaveRing) * kScalarPageBytes,
+                                       4096U, sc_handle, sc_mapped, sc_bda));
+  ScalarSlots wave_scalars[kGpuWaveRing]{};
+  for (std::uint32_t s = 0U; s < kGpuWaveRing; ++s) {
+    wave_scalars[s] = ScalarSlots{static_cast<std::uint8_t*>(sc_mapped) +
+                                  static_cast<std::size_t>(s) * kScalarPageBytes};
+  }
 
   /* Initialize A0 (K=[0..2048)) and A1 (K=[2048..4096)) in exact dyadic FP16. */
   auto* a0_h = static_cast<std::uint16_t*>(a0_mapped);
@@ -449,7 +457,11 @@ int main() {
               (static_cast<double>(kTotalTiles) * kTileBytes / 1e9) / store_s);
 
   const float alpha = 0.5f;
-  auto* c_h = static_cast<std::uint16_t*>(c_mapped);
+  auto* c_ring_h = static_cast<std::uint16_t*>(c_mapped);
+  auto c_tile_ptr = [&](std::uint32_t wave_slot, std::uint32_t tile_idx) noexcept -> std::uint16_t* {
+    return c_ring_h +
+           (static_cast<std::size_t>(wave_slot) * kWaveTiles + tile_idx) * c_tile_elems;
+  };
 
   auto run_stream = [&](std::uint32_t start_tile, std::uint32_t num_tiles,
                         bool verify, double& out_ms, std::uint32_t& out_l1_hits,
@@ -463,7 +475,16 @@ int main() {
       std::uint32_t global_ids[kWaveTiles]{};
       bool active = false;
     };
+    struct GpuWaveSlot {
+      vk::VulkanAsyncTicket ticket{};
+      std::uint32_t group_id = 0U;
+      std::uint32_t tile_ids[kWaveTiles]{};
+      std::uint32_t global_ids[kWaveTiles]{};
+      std::uint16_t* c_tiles[kWaveTiles]{};
+      bool in_flight = false;
+    };
     WaveSlot ring[kPrefetchWaves]{};
+    GpuWaveSlot gpu_ring[kGpuWaveRing]{};
     std::uint32_t next_pref = 0U;
     out_l1_hits = 0U;
     out_l2_hits = 0U;
@@ -484,6 +505,24 @@ int main() {
       sl.active = true;
     };
 
+    auto retire_gpu_wave = [&](std::uint32_t gw) {
+      GpuWaveSlot& gsl = gpu_ring[gw % kGpuWaveRing];
+      if (!gsl.in_flight) {
+        return;
+      }
+      assert(route->wait_ticket(gsl.ticket, UINT64_C(10000000000)));
+      if (verify) {
+        for (std::uint32_t k = 0U; k < kWaveTiles; ++k) {
+          const float err = verify_tile_colmajor(gsl.c_tiles[k], gsl.global_ids[k], alpha);
+          if (err > out_worst_err) {
+            out_worst_err = err;
+          }
+        }
+      }
+      assert(mf_moe_tier_unpin_experts(tier, gsl.group_id, gsl.tile_ids, kWaveTiles) == MF_KV_OK);
+      gsl.in_flight = false;
+    };
+
     const std::uint64_t t0 = now_us();
     while (next_pref < num_waves && next_pref < kPrefetchWaves) {
       issue_wave(next_pref++);
@@ -494,25 +533,42 @@ int main() {
       mf_moe_expert_view_t views[kWaveTiles]{};
       assert(mf_moe_tier_finish_prefetch(tier, &cur.pref, views) == MF_KV_OK);
       cur.active = false;
+
+      const std::uint32_t gslot_idx = w % kGpuWaveRing;
+      GpuWaveSlot& gsl = gpu_ring[gslot_idx];
+      assert(!gsl.in_flight);
+      gsl.group_id = cur.group_id;
       for (std::uint32_t k = 0U; k < kWaveTiles; ++k) {
         if ((views[k].hot_slot_id & MF_MOE_SLOT_L2_BIT) != 0U) {
           out_l2_hits++;
         } else {
           out_l1_hits++;
         }
-        dispatch_gemm_tile(*route, *module, scalars, c_h, a0_h, views[k].host_ptr,
-                           kM, kNTile, kK, alpha, 0.0f);
-        if (verify) {
-          const float err = verify_tile_colmajor(c_h, cur.global_ids[k], alpha);
-          if (err > out_worst_err) {
-            out_worst_err = err;
-          }
-        }
+        gsl.tile_ids[k] = cur.tile_ids[k];
+        gsl.global_ids[k] = cur.global_ids[k];
+        gsl.c_tiles[k] = c_tile_ptr(gslot_idx, k);
+        gsl.ticket = submit_gemm_tile_async(
+            *route, *module, wave_scalars[gslot_idx], gsl.c_tiles[k], a0_h, views[k].host_ptr,
+            kM, kNTile, kK, alpha, 0.0f, MF_BACKEND_LAUNCH_NO_BARRIER);
       }
-      assert(mf_moe_tier_unpin_experts(tier, cur.group_id, cur.tile_ids, kWaveTiles) == MF_KV_OK);
+      std::string flush_diag;
+      assert(route->flush_async(flush_diag));
+      gsl.in_flight = true;
+
+      /* Keep 2-3 GPU waves overlapped with 4 io_uring NVMe prefetch waves:
+       * retire wave (w - 2) before issuing the next NVMe prefetch wave so
+       * pinned L2 occupancy stays <= (2 + 4) * 2 = 12 <= 16 L2 slots. */
+      if (w >= kMaxGpuInFlight) {
+        retire_gpu_wave(w - kMaxGpuInFlight);
+      }
       if (next_pref < num_waves) {
         issue_wave(next_pref++);
       }
+    }
+    const std::uint32_t drain_start =
+        (num_waves > kMaxGpuInFlight) ? (num_waves - kMaxGpuInFlight) : 0U;
+    for (std::uint32_t w = drain_start; w < num_waves; ++w) {
+      retire_gpu_wave(w);
     }
     out_ms = static_cast<double>(now_us() - t0) / 1000.0;
   };
@@ -568,7 +624,10 @@ int main() {
               p2_gb / (p2_ms / 1000.0), static_cast<double>(p2_err));
 
   /* Phase 3: True 2D K=4096 Out-of-Core Accumulation via hardware beta=1.0f in
-   * metaflux_general_gemm_f16 (tiles 80..83 for K=[0..2048), tiles 84..87 for K=[2048..4096)). */
+   * metaflux_general_gemm_f16 (tiles 80..83 for K=[0..2048), tiles 84..87 for K=[2048..4096)).
+   * Batches K0 (beta=0.0f) and K1 (beta=1.0f) onto the same C slice with launch_flags=0U so
+   * UniQueue's range-based HazardTracker inserts the exact WAW barrier on each C tile while
+   * keeping all 4 output N-tiles disjoint in c_ring! */
   float p3_err = 0.0f;
   for (std::uint32_t nt = 0U; nt < 4U; ++nt) {
     const std::uint32_t gt0 = 80U + nt;
@@ -580,13 +639,19 @@ int main() {
     assert(mf_moe_tier_begin_prefetch(tier, gt0 / kTilesPerGroup, &id0, 1U, 0ULL, &h0) == MF_KV_OK);
     assert(mf_moe_tier_begin_prefetch(tier, gt1 / kTilesPerGroup, &id1, 1U, 0ULL, &h1) == MF_KV_OK);
     assert(mf_moe_tier_finish_prefetch(tier, &h0, &v0) == MF_KV_OK);
-    dispatch_gemm_tile(*route, *module, scalars, c_h, a0_h, v0.host_ptr,
-                       kM, kNTile, kK, alpha, 0.0f);
-    assert(mf_moe_tier_unpin_experts(tier, gt0 / kTilesPerGroup, &id0, 1U) == MF_KV_OK);
-
     assert(mf_moe_tier_finish_prefetch(tier, &h1, &v1) == MF_KV_OK);
-    dispatch_gemm_tile(*route, *module, scalars, c_h, a1_h, v1.host_ptr,
-                       kM, kNTile, kK, alpha, 1.0f);
+
+    std::uint16_t* c_nt = c_tile_ptr(nt, 0U);
+    (void)submit_gemm_tile_async(*route, *module, wave_scalars[0], c_nt, a0_h, v0.host_ptr,
+                                 kM, kNTile, kK, alpha, 0.0f, 0U);
+    const auto t1 = submit_gemm_tile_async(*route, *module, wave_scalars[1], c_nt, a1_h,
+                                           v1.host_ptr, kM, kNTile, kK, alpha, 1.0f, 0U);
+    std::string p3_diag;
+    assert(route->flush_async(p3_diag));
+    assert(route->wait_ticket(t1, UINT64_C(10000000000)));
+    bool p3_done = false;
+    assert(route->poll_ticket(t1, p3_done) && p3_done);
+    assert(mf_moe_tier_unpin_experts(tier, gt0 / kTilesPerGroup, &id0, 1U) == MF_KV_OK);
     assert(mf_moe_tier_unpin_experts(tier, gt1 / kTilesPerGroup, &id1, 1U) == MF_KV_OK);
 
     const std::uint32_t pat0 = tile_pat_id(gt0);
@@ -602,7 +667,7 @@ int main() {
                  static_cast<double>(b_elem_f32(pat1, k, c));
         }
         const float ref = static_cast<float>(static_cast<double>(alpha) * acc);
-        const float got = f16_to_f32(c_h[static_cast<std::size_t>(c) * kM + r]);
+        const float got = f16_to_f32(c_nt[static_cast<std::size_t>(c) * kM + r]);
         const float err = std::fabs(got - ref);
         if (err > p3_err) {
           p3_err = err;
@@ -611,6 +676,7 @@ int main() {
     }
   }
   assert(p3_err < 2e-2f);
+  assert(route->synchronize());
   assert(route->staged_copy_count() == 0U);
   std::printf("  Phase 3 (2D K=4096 x N=4096 beta=1.0f OOC Accumulation): worst_err=%.3e | "
               "total_direct_bindings=%llu | staged_copies=%llu (100%% zero-copy!)\n",

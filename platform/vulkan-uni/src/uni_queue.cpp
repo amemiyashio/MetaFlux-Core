@@ -1,5 +1,7 @@
 #include "uni_queue.hpp"
 
+#include "metaflux/backend/execution.h"
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -22,6 +24,7 @@ constexpr std::size_t kPackedArgSubkindOffset = 4U;
 constexpr std::size_t kPackedArgSizeOffset = 8U;
 constexpr std::size_t kPackedArgValueOffset = 24U;
 constexpr std::size_t kPackedArgByteOffsetOffset = 32U;
+constexpr std::size_t kPackedArgByteRangeOffset = 40U;
 constexpr std::uint32_t kPackedArgKindBuffer = 1U;
 constexpr std::uint64_t kDefaultTimeoutNs = UINT64_C(10000000000);
 constexpr std::uint32_t kFallbackMaxSetsPerSlot = 128U;
@@ -942,8 +945,8 @@ mf_backend_status_v1 UniQueue::record_dispatch(const UniPipeline& pipeline,
   std::array<VkWriteDescriptorSet, kMaxSsboBindings> ssbo_writes{};
   std::uint32_t ssbo_count = 0U;
 
-  std::array<mf_backend_memory_v1, kMaxSsboBindings> op_reads{};
-  std::array<mf_backend_memory_v1, kMaxSsboBindings> op_writes{};
+  std::array<HazardRange, kMaxSsboBindings> op_reads{};
+  std::array<HazardRange, kMaxSsboBindings> op_writes{};
   std::uint32_t op_read_count = 0U;
   std::uint32_t op_write_count = 0U;
   bool op_hazard_overflow = false;
@@ -968,7 +971,9 @@ mf_backend_status_v1 UniQueue::record_dispatch(const UniPipeline& pipeline,
         return MF_BACKEND_INVALID_ARGUMENT;
       }
       std::uint64_t arg_offset = 0U;
+      std::uint64_t arg_range = 0U;
       std::memcpy(&arg_offset, rec + kPackedArgByteOffsetOffset, sizeof(arg_offset));
+      std::memcpy(&arg_range, rec + kPackedArgByteRangeOffset, sizeof(arg_range));
       if (arg_offset != 0U) {
         if (arg_offset >= alloc.requested_size) {
           return MF_BACKEND_INVALID_ARGUMENT;
@@ -981,18 +986,24 @@ mf_backend_status_v1 UniQueue::record_dispatch(const UniPipeline& pipeline,
         }
       }
 
+      const std::uint64_t remaining = static_cast<std::uint64_t>(alloc.requested_size - arg_offset);
+      const std::uint64_t hazard_size =
+          (arg_range > 0U) ? std::min<std::uint64_t>(arg_range, remaining)
+                           : ((arg_offset == 0U) ? 0U : remaining);
+      const HazardRange hrange{val, arg_offset, hazard_size};
+
       const bool is_ro = (subkind == MF_BACKEND_ARG_BUFFER_ACCESS_RO);
       const bool is_wo = (subkind == MF_BACKEND_ARG_BUFFER_ACCESS_WO);
       if (!is_wo) {
         if (op_read_count < kMaxSsboBindings) {
-          op_reads[op_read_count++] = val;
+          op_reads[op_read_count++] = hrange;
         } else {
           op_hazard_overflow = true;
         }
       }
       if (!is_ro) {
         if (op_write_count < kMaxSsboBindings) {
-          op_writes[op_write_count++] = val;
+          op_writes[op_write_count++] = hrange;
         } else {
           op_hazard_overflow = true;
         }
@@ -1038,21 +1049,23 @@ mf_backend_status_v1 UniQueue::record_dispatch(const UniPipeline& pipeline,
   }
 
   const auto& d = device_.ddisp();
+  const bool skip_barrier =
+      !force_barrier_ && ((launch.flags & MF_BACKEND_LAUNCH_NO_BARRIER) != 0U);
 
   auto check_and_update_hazard = [&](VkCommandBuffer cmd, HazardTracker& tracker,
-                                     std::uint32_t prior_dispatches) noexcept {
+                                     std::uint32_t prior_dispatches) noexcept -> bool {
     bool need_barrier = false;
-    if (prior_dispatches > 0U) {
+    if (prior_dispatches > 0U && !skip_barrier) {
       if (force_barrier_ || tracker.overflow || op_hazard_overflow) {
         need_barrier = true;
       } else {
         for (std::uint32_t r = 0U; !need_barrier && r < op_read_count; ++r) {
-          if (tracker.contains_write(op_reads[r])) {
+          if (tracker.overlaps_write(op_reads[r])) {
             need_barrier = true;
           }
         }
         for (std::uint32_t w = 0U; !need_barrier && w < op_write_count; ++w) {
-          if (tracker.contains_write(op_writes[w]) || tracker.contains_read(op_writes[w])) {
+          if (tracker.overlaps_write(op_writes[w]) || tracker.overlaps_read(op_writes[w])) {
             need_barrier = true;
           }
         }
@@ -1072,29 +1085,13 @@ mf_backend_status_v1 UniQueue::record_dispatch(const UniPipeline& pipeline,
         tracker.add_write(op_writes[w]);
       }
     }
+    return need_barrier;
   };
 
   if (capturing_) {
-    const std::uint32_t prior = capture_dispatch_count_;
-    const bool had_overflow = capture_hazard_.overflow;
-    const auto prev_writes = capture_hazard_.write_count;
-    const auto prev_reads = capture_hazard_.read_count;
-    const bool need_cap_bar = [&]() noexcept {
-      if (prior == 0U) return false;
-      if (force_barrier_ || had_overflow || op_hazard_overflow) return true;
-      for (std::uint32_t r = 0U; r < op_read_count; ++r) {
-        if (capture_hazard_.contains_write(op_reads[r])) return true;
-      }
-      for (std::uint32_t w = 0U; w < op_write_count; ++w) {
-        if (capture_hazard_.contains_write(op_writes[w]) ||
-            capture_hazard_.contains_read(op_writes[w])) return true;
-      }
-      return false;
-    }();
-    (void)prev_writes;
-    (void)prev_reads;
-    check_and_update_hazard(capture_cmd_, capture_hazard_, capture_dispatch_count_);
-    if (capture_pingpong_cmd_ != VK_NULL_HANDLE && need_cap_bar) {
+    const bool did_cap_bar =
+        check_and_update_hazard(capture_cmd_, capture_hazard_, capture_dispatch_count_);
+    if (capture_pingpong_cmd_ != VK_NULL_HANDLE && did_cap_bar) {
       emit_intra_batch_barrier_locked(capture_pingpong_cmd_);
     }
     if (capture_last_pipeline_ != pipeline.handle()) {
@@ -1350,14 +1347,17 @@ mf_backend_status_v1 UniQueue::record_buffer_copy(VkBuffer src_buffer, VkDeviceS
                                                   std::uint64_t* out_timeline) noexcept {
   std::lock_guard lock(mutex_);
 
+  const HazardRange src_range{src_handle, 0U, 0U};
+  const HazardRange dst_range{dst_handle, 0U, 0U};
+
   auto check_copy_hazard = [&](VkCommandBuffer cmd, HazardTracker& tracker,
-                               std::uint32_t prior_ops) noexcept {
+                               std::uint32_t prior_ops) noexcept -> bool {
     bool need_barrier = false;
     if (prior_ops > 0U) {
       if (force_barrier_ || tracker.overflow || src_handle == 0U || dst_handle == 0U) {
         need_barrier = true;
-      } else if (tracker.contains_write(src_handle) || tracker.contains_write(dst_handle) ||
-                 tracker.contains_read(dst_handle)) {
+      } else if (tracker.overlaps_write(src_range) || tracker.overlaps_write(dst_range) ||
+                 tracker.overlaps_read(dst_range)) {
         need_barrier = true;
       }
     }
@@ -1365,8 +1365,9 @@ mf_backend_status_v1 UniQueue::record_buffer_copy(VkBuffer src_buffer, VkDeviceS
       emit_intra_batch_barrier_locked(cmd);
       tracker.reset();
     }
-    tracker.add_read(src_handle);
-    tracker.add_write(dst_handle);
+    tracker.add_read(src_range);
+    tracker.add_write(dst_range);
+    return need_barrier;
   };
 
   VkBufferCopy region{};
@@ -1375,13 +1376,9 @@ mf_backend_status_v1 UniQueue::record_buffer_copy(VkBuffer src_buffer, VkDeviceS
   region.size = bytes;
 
   if (capturing_) {
-    const bool need_copy_bar =
-        capture_dispatch_count_ > 0U &&
-        (force_barrier_ || capture_hazard_.overflow || src_handle == 0U || dst_handle == 0U ||
-         capture_hazard_.contains_write(src_handle) || capture_hazard_.contains_write(dst_handle) ||
-         capture_hazard_.contains_read(dst_handle));
-    check_copy_hazard(capture_cmd_, capture_hazard_, capture_dispatch_count_);
-    if (capture_pingpong_cmd_ != VK_NULL_HANDLE && need_copy_bar) {
+    const bool did_copy_bar =
+        check_copy_hazard(capture_cmd_, capture_hazard_, capture_dispatch_count_);
+    if (capture_pingpong_cmd_ != VK_NULL_HANDLE && did_copy_bar) {
       emit_intra_batch_barrier_locked(capture_pingpong_cmd_);
     }
     device_.ddisp().cmd_copy_buffer(capture_cmd_, src_buffer, dst_buffer, 1U, &region);

@@ -10,7 +10,9 @@
 #include "metaflux/backend/vulkan_lowering.hpp"
 #include "metaflux/backend/vulkan_worker.hpp"
 #endif
+#include <array>
 #include <cstdlib>
+#include <cstring>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -103,7 +105,25 @@ public:
         accepts_f64_scalars_(accepts_f64_scalars) {}
   BackendKind backend() const noexcept override { return BackendKind::Vulkan; }
   bool supports(const LaunchRequest& request) const noexcept override {
-    if (request.has_device_buffers || (!request.native_compatible && !accepts_f64_scalars_)) {
+    if (request.has_device_buffers) {
+      if (!route_ || !route_->ready()) {
+        return false;
+      }
+      for (const auto& arg : request.arguments) {
+        if (const auto* dev_buf = std::get_if<backend::DeviceBufferArgument>(&arg)) {
+          void* ptr = nullptr;
+          std::uint64_t total_bytes = 0U;
+          if (!route_->lookup_device_buffer(dev_buf->handle, ptr, total_bytes) || ptr == nullptr ||
+              dev_buf->byte_count == 0U || dev_buf->offset_bytes > total_bytes ||
+              dev_buf->byte_count > total_bytes - dev_buf->offset_bytes) {
+            return false;
+          }
+        } else if (!accepts_f64_scalars_ &&
+                   std::holds_alternative<backend::Float64Argument>(arg)) {
+          return false;
+        }
+      }
+    } else if (!request.native_compatible && !accepts_f64_scalars_) {
       return false;
     }
     const auto d = request.dimensions;
@@ -130,8 +150,55 @@ public:
     const std::uint64_t threads = static_cast<std::uint64_t>(d.grid_x) * d.block_x;
     const std::uint32_t dispatch_threads =
         threads > 0U ? static_cast<std::uint32_t>(threads) : request.element_count;
+
+    constexpr std::size_t kStackViews = 16U;
+    std::array<backend::vulkan::VulkanLaunchBuffer, kStackViews> stack_views{};
+    std::vector<backend::vulkan::VulkanLaunchBuffer> heap_views;
+    std::span<const backend::vulkan::VulkanLaunchBuffer> launch_views = request.buffers;
+    if (request.has_device_buffers) {
+      const std::size_t arg_count = request.arguments.size();
+      backend::vulkan::VulkanLaunchBuffer* dst_views = stack_views.data();
+      if (arg_count > kStackViews) {
+        heap_views.resize(arg_count);
+        dst_views = heap_views.data();
+      }
+      for (std::size_t i = 0U; i < arg_count; ++i) {
+        if (const auto* dev_buf = std::get_if<backend::DeviceBufferArgument>(&request.arguments[i])) {
+          void* ptr = nullptr;
+          std::uint64_t total_bytes = 0U;
+          if (!route_->lookup_device_buffer(dev_buf->handle, ptr, total_bytes) || ptr == nullptr ||
+              dev_buf->byte_count == 0U || dev_buf->offset_bytes > total_bytes ||
+              dev_buf->byte_count > total_bytes - dev_buf->offset_bytes) {
+            result.status = MF_SHARED_INVALID_ARGUMENT;
+            result.diagnostic = "vulkan launch: invalid device buffer argument";
+            return result;
+          }
+          dst_views[i] = {static_cast<std::byte*>(ptr) + dev_buf->offset_bytes,
+                          static_cast<std::size_t>(dev_buf->byte_count), dev_buf->writable, 0};
+        } else {
+          dst_views[i] = request.buffers[i];
+        }
+      }
+      launch_views = std::span<const backend::vulkan::VulkanLaunchBuffer>(dst_views, arg_count);
+    }
+
+    if (request.mode == backend::LaunchMode::Async ||
+        request.mode == backend::LaunchMode::AsyncNoBarrier) {
+      const std::uint32_t launch_flags =
+          (request.mode == backend::LaunchMode::AsyncNoBarrier) ? MF_BACKEND_LAUNCH_NO_BARRIER : 0U;
+      backend::vulkan::VulkanAsyncTicket ticket{};
+      if (route_->submit_async(*module_, launch_views, dispatch_threads, launch_flags, ticket,
+                               result.diagnostic)) {
+        result.async_ticket = ticket.event_handle;
+        result.status = MF_SHARED_SUCCESS;
+        result.memory_active = true;
+        return result;
+      }
+      result.diagnostic.clear();
+    }
+
     auto frame =
-        route_->prepare_launch(*module_, request.buffers, dispatch_threads, result.diagnostic);
+        route_->prepare_launch(*module_, launch_views, dispatch_threads, result.diagnostic);
     mf_runtime_execution execution{};
     const auto binding = frame ? frame->binding() : mf_backend_binding_v1{};
     const auto launch = frame ? frame->request() : mf_backend_launch_v1{};
@@ -182,6 +249,109 @@ public:
     if (route_) {
       route_->free_device_buffer(handle);
     }
+  }
+  mf_shared_status_v1 register_host_buffer(void* host_ptr, std::uint64_t byte_count,
+                                           backend::DeviceBufferInfo& out_info) override {
+    out_info = {};
+    if (host_ptr == nullptr || byte_count == 0U) {
+      return MF_SHARED_INVALID_ARGUMENT;
+    }
+    if (!route_) {
+      route_ = backend::vulkan::create_vulkan_execution_route();
+    }
+    if (!route_ || !route_->ready()) {
+      return MF_SHARED_NOT_SUPPORTED;
+    }
+    std::uint64_t handle = 0U;
+    std::uint64_t device_addr = 0U;
+    if (!route_->register_host_buffer(host_ptr, byte_count, handle, device_addr)) {
+      return MF_SHARED_NOT_SUPPORTED;
+    }
+    out_info.handle = handle;
+    out_info.byte_count = byte_count;
+    out_info.mapped_ptr = host_ptr;
+    out_info.device_address = device_addr;
+    return MF_SHARED_SUCCESS;
+  }
+  void unregister_host_buffer(std::uint64_t handle) noexcept override {
+    if (route_) {
+      route_->unregister_host_buffer(handle);
+    }
+  }
+  mf_shared_status_v1 upload_device_buffer(std::uint64_t dst_handle, std::uint64_t dst_offset,
+                                           const void* src_host,
+                                           std::uint64_t byte_count) override {
+    if (!route_ || !route_->ready()) {
+      return MF_SHARED_NOT_SUPPORTED;
+    }
+    if (dst_handle == 0U || src_host == nullptr || byte_count == 0U) {
+      return MF_SHARED_INVALID_ARGUMENT;
+    }
+    void* mapped = nullptr;
+    std::uint64_t total_bytes = 0U;
+    if (!route_->lookup_device_buffer(dst_handle, mapped, total_bytes) || mapped == nullptr ||
+        dst_offset > total_bytes || byte_count > total_bytes - dst_offset) {
+      return MF_SHARED_INVALID_ARGUMENT;
+    }
+    if (!route_->synchronize()) {
+      return MF_SHARED_DEVICE_LOST;
+    }
+    std::memcpy(static_cast<std::uint8_t*>(mapped) + dst_offset, src_host,
+                static_cast<std::size_t>(byte_count));
+    return MF_SHARED_SUCCESS;
+  }
+  mf_shared_status_v1 download_device_buffer(std::uint64_t src_handle, std::uint64_t src_offset,
+                                             void* dst_host,
+                                             std::uint64_t byte_count) override {
+    if (!route_ || !route_->ready()) {
+      return MF_SHARED_NOT_SUPPORTED;
+    }
+    if (src_handle == 0U || dst_host == nullptr || byte_count == 0U) {
+      return MF_SHARED_INVALID_ARGUMENT;
+    }
+    void* mapped = nullptr;
+    std::uint64_t total_bytes = 0U;
+    if (!route_->lookup_device_buffer(src_handle, mapped, total_bytes) || mapped == nullptr ||
+        src_offset > total_bytes || byte_count > total_bytes - src_offset) {
+      return MF_SHARED_INVALID_ARGUMENT;
+    }
+    if (!route_->synchronize()) {
+      return MF_SHARED_DEVICE_LOST;
+    }
+    std::memcpy(dst_host, static_cast<const std::uint8_t*>(mapped) + src_offset,
+                static_cast<std::size_t>(byte_count));
+    return MF_SHARED_SUCCESS;
+  }
+  mf_shared_status_v1 flush_provider() override {
+    if (!route_ || !route_->ready()) {
+      return MF_SHARED_SUCCESS;
+    }
+    std::string diagnostic;
+    return route_->flush_async(diagnostic) ? MF_SHARED_SUCCESS : MF_SHARED_DEVICE_LOST;
+  }
+  mf_shared_status_v1 synchronize_provider() override {
+    if (!route_ || !route_->ready()) {
+      return MF_SHARED_SUCCESS;
+    }
+    return route_->synchronize() ? MF_SHARED_SUCCESS : MF_SHARED_DEVICE_LOST;
+  }
+  mf_shared_status_v1 poll_async_ticket(std::uint64_t ticket_handle,
+                                        bool& out_complete) override {
+    out_complete = true;
+    if (!route_ || !route_->ready() || ticket_handle == 0U) {
+      return MF_SHARED_SUCCESS;
+    }
+    const backend::vulkan::VulkanAsyncTicket ticket{ticket_handle, 0U};
+    return route_->poll_ticket(ticket, out_complete) ? MF_SHARED_SUCCESS
+                                                     : MF_SHARED_INVALID_ARGUMENT;
+  }
+  mf_shared_status_v1 wait_async_ticket(std::uint64_t ticket_handle,
+                                        std::uint64_t timeout_ns) override {
+    if (!route_ || !route_->ready() || ticket_handle == 0U) {
+      return MF_SHARED_SUCCESS;
+    }
+    const backend::vulkan::VulkanAsyncTicket ticket{ticket_handle, 0U};
+    return route_->wait_ticket(ticket, timeout_ns) ? MF_SHARED_SUCCESS : MF_SHARED_TIMEOUT;
   }
   std::unique_ptr<PreparedCall> prepare(const PrepareRequest& request) override {
     if (!route_)

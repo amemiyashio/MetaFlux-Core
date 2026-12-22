@@ -30,6 +30,7 @@ struct LaunchResult {
   bool memory_active = false;
   std::string executor_name = "cpu-interpreter";
   std::string diagnostic;
+  std::uint64_t async_ticket = 0U;
   [[nodiscard]] bool ok() const noexcept { return status == MF_SHARED_SUCCESS; }
 };
 
@@ -84,6 +85,15 @@ public:
   }
   virtual void free_device_buffer(std::uint64_t handle) noexcept { (void)handle; }
   [[nodiscard]] virtual mf_shared_status_v1
+  register_host_buffer(void* host_ptr, std::uint64_t byte_count,
+                       backend::DeviceBufferInfo& out_info) {
+    (void)host_ptr;
+    (void)byte_count;
+    out_info = {};
+    return MF_SHARED_NOT_SUPPORTED;
+  }
+  virtual void unregister_host_buffer(std::uint64_t handle) noexcept { (void)handle; }
+  [[nodiscard]] virtual mf_shared_status_v1
   upload_device_buffer(std::uint64_t dst_handle, std::uint64_t dst_offset, const void* src_host,
                        std::uint64_t byte_count) {
     (void)dst_handle;
@@ -101,7 +111,22 @@ public:
     (void)byte_count;
     return MF_SHARED_NOT_SUPPORTED;
   }
+  [[nodiscard]] virtual mf_shared_status_v1 flush_provider() {
+    return MF_SHARED_SUCCESS;
+  }
   [[nodiscard]] virtual mf_shared_status_v1 synchronize_provider() {
+    return MF_SHARED_SUCCESS;
+  }
+  [[nodiscard]] virtual mf_shared_status_v1
+  poll_async_ticket(std::uint64_t ticket_handle, bool& out_complete) {
+    (void)ticket_handle;
+    out_complete = true;
+    return MF_SHARED_SUCCESS;
+  }
+  [[nodiscard]] virtual mf_shared_status_v1
+  wait_async_ticket(std::uint64_t ticket_handle, std::uint64_t timeout_ns) {
+    (void)ticket_handle;
+    (void)timeout_ns;
     return MF_SHARED_SUCCESS;
   }
 

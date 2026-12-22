@@ -5,27 +5,38 @@
 #include <vector>
 namespace metaflux::runtime {
 DeviceBuffer::DeviceBuffer(std::shared_ptr<Provider> provider,
-                           backend::DeviceBufferInfo info) noexcept
-    : provider_(std::move(provider)), info_(info) {}
+                           backend::DeviceBufferInfo info, bool host_registered) noexcept
+    : provider_(std::move(provider)), info_(info), host_registered_(host_registered) {}
 DeviceBuffer::~DeviceBuffer() { reset(); }
 DeviceBuffer::DeviceBuffer(DeviceBuffer&& other) noexcept
-    : provider_(std::move(other.provider_)), info_(other.info_) {
+    : provider_(std::move(other.provider_)),
+      info_(other.info_),
+      host_registered_(other.host_registered_) {
   other.info_ = {};
+  other.host_registered_ = false;
 }
 DeviceBuffer& DeviceBuffer::operator=(DeviceBuffer&& other) noexcept {
   if (this != &other) {
     reset();
     provider_ = std::move(other.provider_);
     info_ = other.info_;
+    host_registered_ = other.host_registered_;
     other.info_ = {};
+    other.host_registered_ = false;
   }
   return *this;
 }
 void DeviceBuffer::reset() noexcept {
-  if (provider_ && info_.handle != 0U)
-    provider_->free_device_buffer(info_.handle);
+  if (provider_ && info_.handle != 0U) {
+    if (host_registered_) {
+      provider_->unregister_host_buffer(info_.handle);
+    } else {
+      provider_->free_device_buffer(info_.handle);
+    }
+  }
   provider_.reset();
   info_ = {};
+  host_registered_ = false;
 }
 mf_shared_status_v1 DeviceBuffer::upload(const void* src_host, std::uint64_t byte_count,
                                          std::uint64_t dst_offset) {
@@ -102,6 +113,31 @@ DeviceBuffer Session::allocate_buffer(const Kernel& target, std::uint64_t byte_c
   }
   return {};
 }
+DeviceBuffer Session::register_host_buffer(void* host_ptr, std::uint64_t byte_count) {
+  if (host_ptr == nullptr || byte_count == 0U)
+    return {};
+  for (const auto& entry : state_->providers.entries_) {
+    backend::DeviceBufferInfo info{};
+    if (entry.provider->register_host_buffer(host_ptr, byte_count, info) == MF_SHARED_SUCCESS &&
+        info.handle != 0U) {
+      return DeviceBuffer(entry.provider, info, true);
+    }
+  }
+  return {};
+}
+DeviceBuffer Session::register_host_buffer(const Kernel& target, void* host_ptr,
+                                           std::uint64_t byte_count) {
+  if (host_ptr == nullptr || byte_count == 0U || target.state_->owner != state_->generation)
+    return {};
+  for (const auto& candidate : target.state_->candidates) {
+    backend::DeviceBufferInfo info{};
+    if (candidate.owner->register_host_buffer(host_ptr, byte_count, info) == MF_SHARED_SUCCESS &&
+        info.handle != 0U) {
+      return DeviceBuffer(candidate.owner, info, true);
+    }
+  }
+  return {};
+}
 std::unique_ptr<Kernel> Session::prepare(const compiler::Kernel& input, std::uint32_t operation,
                                          CpuKernel cpu) {
   auto module = std::unique_ptr<Kernel>(new Kernel);
@@ -128,10 +164,44 @@ LaunchResult Session::launch_async(Kernel& module, std::span<const backend::Argu
                                    std::stop_token cancellation, backend::LaunchMode mode) {
   return launch_impl(module, arguments, dimensions, cancellation, mode);
 }
+mf_shared_status_v1 Session::flush() {
+  for (const auto& entry : state_->providers.entries_) {
+    const auto status = entry.provider->flush_provider();
+    if (status != MF_SHARED_SUCCESS && status != MF_SHARED_NOT_SUPPORTED)
+      return status;
+  }
+  return MF_SHARED_SUCCESS;
+}
 mf_shared_status_v1 Session::synchronize() {
   for (const auto& entry : state_->providers.entries_) {
     const auto status = entry.provider->synchronize_provider();
     if (status != MF_SHARED_SUCCESS)
+      return status;
+  }
+  return MF_SHARED_SUCCESS;
+}
+mf_shared_status_v1 Session::poll_launch(std::uint64_t ticket, bool& out_complete) {
+  out_complete = true;
+  if (ticket == 0U)
+    return MF_SHARED_SUCCESS;
+  for (const auto& entry : state_->providers.entries_) {
+    bool complete = true;
+    const auto status = entry.provider->poll_async_ticket(ticket, complete);
+    if (status != MF_SHARED_SUCCESS && status != MF_SHARED_NOT_SUPPORTED) {
+      out_complete = false;
+      return status;
+    }
+    if (status == MF_SHARED_SUCCESS && !complete)
+      out_complete = false;
+  }
+  return MF_SHARED_SUCCESS;
+}
+mf_shared_status_v1 Session::wait_launch(std::uint64_t ticket, std::uint64_t timeout_ns) {
+  if (ticket == 0U)
+    return MF_SHARED_SUCCESS;
+  for (const auto& entry : state_->providers.entries_) {
+    const auto status = entry.provider->wait_async_ticket(ticket, timeout_ns);
+    if (status != MF_SHARED_SUCCESS && status != MF_SHARED_NOT_SUPPORTED)
       return status;
   }
   return MF_SHARED_SUCCESS;
