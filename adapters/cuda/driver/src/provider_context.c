@@ -165,7 +165,7 @@ CUresult cuDevicePrimaryCtxRetain(CUcontext* context, CUdevice device) {
 
 static void mf_cuda_invalidate_module_functions_locked(uint32_t module_index) {
   uint32_t index = 0;
-  for (index = 0; index < MF_CUDA_OBJECT_CAPACITY; ++index) {
+  for (index = 0; index < MF_CUDA_FUNCTION_CAPACITY; ++index) {
     if (mf_cuda_global.functions[index].active != UINT32_C(0) &&
         mf_cuda_global.functions[index].aux == module_index) {
       mf_cuda_global.functions[index].active = UINT32_C(0);

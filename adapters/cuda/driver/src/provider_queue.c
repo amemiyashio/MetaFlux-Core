@@ -918,6 +918,16 @@ uint32_t mf_cuda_free_module_slot(void) {
   return MF_CUDA_MODULE_CAPACITY;
 }
 
+uint32_t mf_cuda_free_function_slot(void) {
+  uint32_t index = 0;
+  for (index = 0; index < MF_CUDA_FUNCTION_CAPACITY; ++index) {
+    if (mf_cuda_global.functions[index].active == UINT32_C(0)) {
+      return index;
+    }
+  }
+  return MF_CUDA_FUNCTION_CAPACITY;
+}
+
 uint32_t mf_cuda_free_memory_slot(void) {
   uint32_t index = 0;
   for (index = 0; index < MF_CUDA_MEMORY_CAPACITY; ++index) {
@@ -974,8 +984,10 @@ CUresult mf_cuda_lookup_token_locked(void* token, uint64_t tag, uint32_t type,
   }
   if (index >= (type == MF_CUDA_OBJECT_MODULE
                     ? MF_CUDA_MODULE_CAPACITY
-                    : (type == MF_CUDA_OBJECT_MEMORY ? MF_CUDA_MEMORY_CAPACITY
-                                                     : MF_CUDA_OBJECT_CAPACITY))) {
+                    : (type == MF_CUDA_OBJECT_FUNCTION
+                           ? MF_CUDA_FUNCTION_CAPACITY
+                           : (type == MF_CUDA_OBJECT_MEMORY ? MF_CUDA_MEMORY_CAPACITY
+                                                            : MF_CUDA_OBJECT_CAPACITY)))) {
     return CUDA_ERROR_INVALID_HANDLE;
   }
   result = mf_cuda_validate_locked(&objects[index], generation, type);

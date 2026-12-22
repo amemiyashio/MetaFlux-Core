@@ -60,6 +60,9 @@ int mf_cuda_entry_trace_enabled(void);
 /* Oversubscribed multi-GiB inference & AdamW training register thousands of
    device/managed/host buffers simultaneously via CUDACachingAllocator. */
 #define MF_CUDA_MEMORY_CAPACITY UINT32_C(4096)
+/* Broad PyTorch workloads resolve hundreds of distinct CUDA kernel symbols
+   across modules in a single process. */
+#define MF_CUDA_FUNCTION_CAPACITY UINT32_C(2048)
 
 #define MF_CUDA_CONTEXT_STACK_CAPACITY UINT32_C(16)
 #define MF_CUDA_PENDING_CAPACITY UINT32_C(128)
@@ -317,7 +320,7 @@ typedef struct mf_cuda_state {
 #endif
   mf_cuda_object contexts[MF_CUDA_OBJECT_CAPACITY];
   mf_cuda_object modules[MF_CUDA_MODULE_CAPACITY];
-  mf_cuda_object functions[MF_CUDA_OBJECT_CAPACITY];
+  mf_cuda_object functions[MF_CUDA_FUNCTION_CAPACITY];
   mf_cuda_object memories[MF_CUDA_MEMORY_CAPACITY];
   mf_cuda_object streams[MF_CUDA_OBJECT_CAPACITY];
   mf_cuda_object events[MF_CUDA_OBJECT_CAPACITY];
@@ -442,7 +445,7 @@ extern mf_cuda_baseline_cache_entry mf_cuda_baseline_cache[MF_CUDA_BASELINE_CACH
 extern uint32_t mf_module_kernel_operation[MF_CUDA_MODULE_CAPACITY];
 extern uint32_t mf_module_materialized_operation[MF_CUDA_MODULE_CAPACITY];
 extern uint32_t mf_module_materialized_variant[MF_CUDA_MODULE_CAPACITY];
-extern char mf_function_names[MF_CUDA_OBJECT_CAPACITY][512];
+extern char mf_function_names[MF_CUDA_FUNCTION_CAPACITY][512];
 extern const unsigned char* mf_module_blob[MF_CUDA_MODULE_CAPACITY];
 extern size_t mf_module_blob_size[MF_CUDA_MODULE_CAPACITY];
 extern uint32_t mf_kernel_entry_parsed[MF_CUDA_MODULE_CAPACITY];
@@ -522,6 +525,7 @@ int mf_cuda_has_pending_stream_locked(uint32_t context_index, uint32_t context_g
                                       uint32_t stream_index, uint32_t stream_generation);
 uint32_t mf_cuda_free_slot(mf_cuda_object* objects);
 uint32_t mf_cuda_free_module_slot(void);
+uint32_t mf_cuda_free_function_slot(void);
 uint32_t mf_cuda_free_memory_slot(void);
 CUresult mf_cuda_activate_locked(mf_cuda_object* object, uint32_t type, uint32_t device_index,
                                  uint32_t owner_context);

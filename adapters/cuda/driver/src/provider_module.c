@@ -6,7 +6,7 @@ mf_cuda_baseline_cache_entry mf_cuda_baseline_cache[MF_CUDA_BASELINE_CACHE_CAPAC
 uint32_t mf_module_kernel_operation[MF_CUDA_MODULE_CAPACITY];
 uint32_t mf_module_materialized_operation[MF_CUDA_MODULE_CAPACITY];
 uint32_t mf_module_materialized_variant[MF_CUDA_MODULE_CAPACITY];
-char mf_function_names[MF_CUDA_OBJECT_CAPACITY][512];
+char mf_function_names[MF_CUDA_FUNCTION_CAPACITY][512];
 const unsigned char* mf_module_blob[MF_CUDA_MODULE_CAPACITY];
 size_t mf_module_blob_size[MF_CUDA_MODULE_CAPACITY];
 uint32_t mf_kernel_entry_parsed[MF_CUDA_MODULE_CAPACITY];
@@ -426,7 +426,7 @@ CUresult cuModuleGetFunction(CUfunction* function, CUmodule module, const char* 
   }
   if (result == CUDA_SUCCESS) {
     uint32_t scan_fi = 0;
-    for (scan_fi = 0; scan_fi < MF_CUDA_OBJECT_CAPACITY; ++scan_fi) {
+    for (scan_fi = 0; scan_fi < MF_CUDA_FUNCTION_CAPACITY; ++scan_fi) {
       mf_cuda_object* f_rec = &mf_cuda_global.functions[scan_fi];
       if (f_rec->active != 0 && f_rec->aux == (uint64_t)module_index &&
           strcmp(mf_function_names[scan_fi], name) == 0) {
@@ -439,8 +439,8 @@ CUresult cuModuleGetFunction(CUfunction* function, CUmodule module, const char* 
   }
   /* Kernel-name resolution is delegated to the module's compiled artifact:
      any name the module exposes resolves to a function token. */
-  function_index = mf_cuda_free_slot(mf_cuda_global.functions);
-  if (result == CUDA_SUCCESS && function_index == MF_CUDA_OBJECT_CAPACITY) {
+  function_index = mf_cuda_free_function_slot();
+  if (result == CUDA_SUCCESS && function_index == MF_CUDA_FUNCTION_CAPACITY) {
     result = CUDA_ERROR_OUT_OF_MEMORY;
   }
   if (result == CUDA_SUCCESS) {
