@@ -30,6 +30,12 @@ layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer F16
 layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16ReadBuf {
   uint16_t data[];
 };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16Vec2A2Buf {
+  u16vec2 data[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16Vec4A2Buf {
+  u16vec4 data[];
+};
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32ReadBuf {
   uint data[];
 };
@@ -163,6 +169,26 @@ vec2 decode_q4k_dm_hi(uvec4 hdr, uint sh, bool hi_half) {
   const uint sc = !hi_half ? ((py >> 8u) & 63u) : (((pw >> 8u) & 15u) | (((py >> 14u) & 3u) << 4u));
   const uint mn = !hi_half ? ((pz >> 8u) & 63u) : (((pw >> 12u) & 15u) | (((pz >> 14u) & 3u) << 4u));
   return vec2(dm_sup.x * float(sc), -(dm_sup.y * float(mn)));
+}
+
+float dot_q6k_half8(u16vec4 ql64, uvec2 qh64, bool hi_nib, uint qh_sh, vec4 b0, vec4 b1) {
+  const uint q03 = pack32(ql64.xy);
+  const uint q47 = pack32(ql64.zw);
+  const uint l03 = (hi_nib ? (q03 >> 4u) : q03) & 0x0F0F0F0Fu;
+  const uint l47 = (hi_nib ? (q47 >> 4u) : q47) & 0x0F0F0F0Fu;
+  const uint h03 = ((qh64.x >> qh_sh) & 0x03030303u) << 4u;
+  const uint h47 = ((qh64.y >> qh_sh) & 0x03030303u) << 4u;
+  const uint v03 = l03 | h03;
+  const uint v47 = l47 | h47;
+  const f16vec2 c1056 = f16vec2(-1056.0hf);
+  const f16vec2 x02 = uint16BitsToFloat16(unpack16((v03 & 0x00FF00FFu) | 0x64006400u)) + c1056;
+  const f16vec2 x13 = uint16BitsToFloat16(unpack16(((v03 >> 8u) & 0x00FF00FFu) | 0x64006400u)) + c1056;
+  const f16vec2 y02 = uint16BitsToFloat16(unpack16((v47 & 0x00FF00FFu) | 0x64006400u)) + c1056;
+  const f16vec2 y13 = uint16BitsToFloat16(unpack16(((v47 >> 8u) & 0x00FF00FFu) | 0x64006400u)) + c1056;
+  return fma(float(x02.x), b0.x, fma(float(x13.x), b0.y,
+         fma(float(x02.y), b0.z, fma(float(x13.y), b0.w,
+         fma(float(y02.x), b1.x, fma(float(y13.x), b1.y,
+         fma(float(y02.y), b1.z, float(y13.y) * b1.w)))))));
 }
 
 float accum_q6k_loaded(float d, uint ql0, uint ql1, uint qh,
@@ -670,79 +696,158 @@ void main() {
       }
     }
   } else if (SPEC_FMT == 5u) {
-    // Q6_K: 4 rows per Wave32 with cooperative lane-sharded scale+d loading via
-    // subgroupShuffle (slashing 16 VMEM loads/block -> 4!), hoisted in 2 pairs!
+    // Q6_K: 2 super-blocks/Wave32 (16 lanes/block) with 64-bit U16Vec4A2 ql loads,
+    // 32-bit U16Vec2A2 qh loads (shared via subgroupShuffleXor), lane-sharded scales+d,
+    // and ALL 4 rows hoisted sharing a single L0-streamed vec4 b pass!
     const uint n_blk = pc.K >> 8u;
-    const uint h = lane >> 4u;
-    const uint t = lane & 15u;
-    const uint h_base = h << 4u;
-    const uint64_t ql0_off = uint64_t(h) * 64ul;
-    const uint64_t ql1_off = ql0_off + 32ul;
-    const uint64_t qh_off  = 128ul + uint64_t(h) * 32ul;
-    // Lanes t=0..3 load scales[8*h + 2*t .. +1], lanes t>=4 load d at byte 208 (offset 16).
-    const uint64_t meta_off = 192ul + ((t < 4u) ? (uint64_t(h) * 8ul + uint64_t(t) * 2ul) : 16ul);
-    const int sc_sh = int(t & 8u);
-    const uint b2_base = (h << 6u) + t;
-    for (uint blk = 0u; blk < n_blk; ++blk) {
-      const uint b2 = (blk << 7u) + b2_base;
-      const vec2 b0 = Bv2.data[b2 + 0u];
-      const vec2 b1 = Bv2.data[b2 + 16u];
-      const vec2 b2v = Bv2.data[b2 + 32u];
-      const vec2 b3 = Bv2.data[b2 + 48u];
-      const uint64_t blk_off = uint64_t(blk) * 210ul;
-      // Pair 0..1 hoisted
-      {
+    uint blk = 0u;
+    if (n_blk >= 2u) {
+      const uint b_half = lane >> 4u;        // 0 or 1 (2 super-blocks/Wave32)
+      const uint t16 = lane & 15u;           // 0..15 within super-block
+      const uint hbase = b_half << 4u;       // 0 or 16
+      const uint h = t16 >> 3u;              // 0 or 1 (128-elem half)
+      const uint p = (t16 >> 2u) & 1u;       // 0 => (q1,q3), 1 => (q2,q4)
+      const uint g = t16 & 3u;               // 0..3 (8-elem group within 32-elem sub-block)
+      const uint64_t qh_off = 128ul + uint64_t(h * 32u + g * 8u + p * 4u);
+      const uint64_t meta_off = 192ul + ((t16 < 8u) ? (uint64_t(t16) * 2ul) : 16ul);
+      const uint sc_src_lo = hbase | (h * 4u + p);
+      const uint sc_src_hi = hbase | (h * 4u + p + 2u);
+      const int sc_sh = int((g >> 1u) * 8u);
+      const uint qh_sh_lo = p * 2u;
+      const uint qh_sh_hi = 4u + p * 2u;
+      const uint b4_lane = (h << 5u) + (p << 3u) + (g << 1u);
+      for (; blk + 1u < n_blk; blk += 2u) {
+        const uint b_idx = blk + b_half;
+        const uint64_t blk_off = uint64_t(b_idx) * 210ul;
+        const uint b4_off = (b_idx << 6u) + b4_lane;
         const uint64_t ba0 = a_row0 + blk_off;
         const uint64_t ba1 = a_row1 + blk_off;
-        const uint m0 = uint(U16ReadBuf(ba0 + meta_off).data[0]);
-        const uint m1 = uint(U16ReadBuf(ba1 + meta_off).data[0]);
-        const uint ql0_0 = uint(U16ReadBuf(ba0 + ql0_off).data[t]);
-        const uint ql1_0 = uint(U16ReadBuf(ba0 + ql1_off).data[t]);
-        const uint qh_0  = uint(U16ReadBuf(ba0 + qh_off).data[t]);
-        const uint ql0_1 = uint(U16ReadBuf(ba1 + ql0_off).data[t]);
-        const uint ql1_1 = uint(U16ReadBuf(ba1 + ql1_off).data[t]);
-        const uint qh_1  = uint(U16ReadBuf(ba1 + qh_off).data[t]);
-        const float d0 = unpackHalf2x16(subgroupShuffle(m0, h_base | 4u)).x;
-        const float d1 = unpackHalf2x16(subgroupShuffle(m1, h_base | 4u)).x;
-        acc0 = accum_q6k_loaded(d0, ql0_0, ql1_0, qh_0,
-                                subgroupShuffle(m0, h_base | 0u),
-                                subgroupShuffle(m0, h_base | 1u),
-                                subgroupShuffle(m0, h_base | 2u),
-                                subgroupShuffle(m0, h_base | 3u),
-                                sc_sh, b0, b1, b2v, b3, acc0);
-        acc1 = accum_q6k_loaded(d1, ql0_1, ql1_1, qh_1,
-                                subgroupShuffle(m1, h_base | 0u),
-                                subgroupShuffle(m1, h_base | 1u),
-                                subgroupShuffle(m1, h_base | 2u),
-                                subgroupShuffle(m1, h_base | 3u),
-                                sc_sh, b0, b1, b2v, b3, acc1);
-      }
-      // Pair 2..3 hoisted
-      {
         const uint64_t ba2 = a_row2 + blk_off;
         const uint64_t ba3 = a_row3 + blk_off;
+
+        // Hoist ALL 4 rows' 64-bit ql + 32-bit qh + 16-bit lane-sharded meta in ONE s_clause!
+        const u16vec4 ql0 = U16Vec4A2Buf(ba0).data[t16];
+        const u16vec4 ql1 = U16Vec4A2Buf(ba1).data[t16];
+        const u16vec4 ql2 = U16Vec4A2Buf(ba2).data[t16];
+        const u16vec4 ql3 = U16Vec4A2Buf(ba3).data[t16];
+        const uint qhp0 = pack32(U16Vec2A2Buf(ba0 + qh_off).data[0]);
+        const uint qhp1 = pack32(U16Vec2A2Buf(ba1 + qh_off).data[0]);
+        const uint qhp2 = pack32(U16Vec2A2Buf(ba2 + qh_off).data[0]);
+        const uint qhp3 = pack32(U16Vec2A2Buf(ba3 + qh_off).data[0]);
+        const uint m0 = uint(U16ReadBuf(ba0 + meta_off).data[0]);
+        const uint m1 = uint(U16ReadBuf(ba1 + meta_off).data[0]);
         const uint m2 = uint(U16ReadBuf(ba2 + meta_off).data[0]);
         const uint m3 = uint(U16ReadBuf(ba3 + meta_off).data[0]);
-        const uint ql0_2 = uint(U16ReadBuf(ba2 + ql0_off).data[t]);
-        const uint ql1_2 = uint(U16ReadBuf(ba2 + ql1_off).data[t]);
-        const uint qh_2  = uint(U16ReadBuf(ba2 + qh_off).data[t]);
-        const uint ql0_3 = uint(U16ReadBuf(ba3 + ql0_off).data[t]);
-        const uint ql1_3 = uint(U16ReadBuf(ba3 + ql1_off).data[t]);
-        const uint qh_3  = uint(U16ReadBuf(ba3 + qh_off).data[t]);
-        const float d2 = unpackHalf2x16(subgroupShuffle(m2, h_base | 4u)).x;
-        const float d3 = unpackHalf2x16(subgroupShuffle(m3, h_base | 4u)).x;
-        acc2 = accum_q6k_loaded(d2, ql0_2, ql1_2, qh_2,
-                                subgroupShuffle(m2, h_base | 0u),
-                                subgroupShuffle(m2, h_base | 1u),
-                                subgroupShuffle(m2, h_base | 2u),
-                                subgroupShuffle(m2, h_base | 3u),
-                                sc_sh, b0, b1, b2v, b3, acc2);
-        acc3 = accum_q6k_loaded(d3, ql0_3, ql1_3, qh_3,
-                                subgroupShuffle(m3, h_base | 0u),
-                                subgroupShuffle(m3, h_base | 1u),
-                                subgroupShuffle(m3, h_base | 2u),
-                                subgroupShuffle(m3, h_base | 3u),
-                                sc_sh, b0, b1, b2v, b3, acc3);
+
+        const uint qhp0_o = subgroupShuffleXor(qhp0, 4u);
+        const uint qhp1_o = subgroupShuffleXor(qhp1, 4u);
+        const uint qhp2_o = subgroupShuffleXor(qhp2, 4u);
+        const uint qhp3_o = subgroupShuffleXor(qhp3, 4u);
+        const uvec2 qh0 = (p == 0u) ? uvec2(qhp0, qhp0_o) : uvec2(qhp0_o, qhp0);
+        const uvec2 qh1 = (p == 0u) ? uvec2(qhp1, qhp1_o) : uvec2(qhp1_o, qhp1);
+        const uvec2 qh2 = (p == 0u) ? uvec2(qhp2, qhp2_o) : uvec2(qhp2_o, qhp2);
+        const uvec2 qh3 = (p == 0u) ? uvec2(qhp3, qhp3_o) : uvec2(qhp3_o, qhp3);
+
+        const float d0 = unpackHalf2x16(subgroupShuffle(m0, hbase | 8u)).x;
+        const float d1 = unpackHalf2x16(subgroupShuffle(m1, hbase | 8u)).x;
+        const float d2 = unpackHalf2x16(subgroupShuffle(m2, hbase | 8u)).x;
+        const float d3 = unpackHalf2x16(subgroupShuffle(m3, hbase | 8u)).x;
+
+        {
+          const vec4 blo0 = Bv4.data[b4_off + 0u];
+          const vec4 blo1 = Bv4.data[b4_off + 1u];
+          const float s0 = d0 * float(bitfieldExtract(int(subgroupShuffle(m0, sc_src_lo)), sc_sh, 8));
+          const float s1 = d1 * float(bitfieldExtract(int(subgroupShuffle(m1, sc_src_lo)), sc_sh, 8));
+          const float s2 = d2 * float(bitfieldExtract(int(subgroupShuffle(m2, sc_src_lo)), sc_sh, 8));
+          const float s3 = d3 * float(bitfieldExtract(int(subgroupShuffle(m3, sc_src_lo)), sc_sh, 8));
+          acc0 = fma(s0, dot_q6k_half8(ql0, qh0, false, qh_sh_lo, blo0, blo1), acc0);
+          acc1 = fma(s1, dot_q6k_half8(ql1, qh1, false, qh_sh_lo, blo0, blo1), acc1);
+          acc2 = fma(s2, dot_q6k_half8(ql2, qh2, false, qh_sh_lo, blo0, blo1), acc2);
+          acc3 = fma(s3, dot_q6k_half8(ql3, qh3, false, qh_sh_lo, blo0, blo1), acc3);
+        }
+        {
+          const vec4 bhi0 = Bv4.data[b4_off + 16u];
+          const vec4 bhi1 = Bv4.data[b4_off + 17u];
+          const float s0 = d0 * float(bitfieldExtract(int(subgroupShuffle(m0, sc_src_hi)), sc_sh, 8));
+          const float s1 = d1 * float(bitfieldExtract(int(subgroupShuffle(m1, sc_src_hi)), sc_sh, 8));
+          const float s2 = d2 * float(bitfieldExtract(int(subgroupShuffle(m2, sc_src_hi)), sc_sh, 8));
+          const float s3 = d3 * float(bitfieldExtract(int(subgroupShuffle(m3, sc_src_hi)), sc_sh, 8));
+          acc0 = fma(s0, dot_q6k_half8(ql0, qh0, true, qh_sh_hi, bhi0, bhi1), acc0);
+          acc1 = fma(s1, dot_q6k_half8(ql1, qh1, true, qh_sh_hi, bhi0, bhi1), acc1);
+          acc2 = fma(s2, dot_q6k_half8(ql2, qh2, true, qh_sh_hi, bhi0, bhi1), acc2);
+          acc3 = fma(s3, dot_q6k_half8(ql3, qh3, true, qh_sh_hi, bhi0, bhi1), acc3);
+        }
+      }
+    }
+    if (blk < n_blk) {
+      const uint h = lane >> 4u;
+      const uint t = lane & 15u;
+      const uint h_base = h << 4u;
+      const uint64_t ql0_off = uint64_t(h) * 64ul;
+      const uint64_t ql1_off = ql0_off + 32ul;
+      const uint64_t qh_off  = 128ul + uint64_t(h) * 32ul;
+      const uint64_t meta_off = 192ul + ((t < 4u) ? (uint64_t(h) * 8ul + uint64_t(t) * 2ul) : 16ul);
+      const int sc_sh = int(t & 8u);
+      const uint b2_base = (h << 6u) + t;
+      for (; blk < n_blk; ++blk) {
+        const uint b2 = (blk << 7u) + b2_base;
+        const vec2 b0 = Bv2.data[b2 + 0u];
+        const vec2 b1 = Bv2.data[b2 + 16u];
+        const vec2 b2v = Bv2.data[b2 + 32u];
+        const vec2 b3 = Bv2.data[b2 + 48u];
+        const uint64_t blk_off = uint64_t(blk) * 210ul;
+        {
+          const uint64_t ba0 = a_row0 + blk_off;
+          const uint64_t ba1 = a_row1 + blk_off;
+          const uint m0 = uint(U16ReadBuf(ba0 + meta_off).data[0]);
+          const uint m1 = uint(U16ReadBuf(ba1 + meta_off).data[0]);
+          const uint ql0_0 = uint(U16ReadBuf(ba0 + ql0_off).data[t]);
+          const uint ql1_0 = uint(U16ReadBuf(ba0 + ql1_off).data[t]);
+          const uint qh_0  = uint(U16ReadBuf(ba0 + qh_off).data[t]);
+          const uint ql0_1 = uint(U16ReadBuf(ba1 + ql0_off).data[t]);
+          const uint ql1_1 = uint(U16ReadBuf(ba1 + ql1_off).data[t]);
+          const uint qh_1  = uint(U16ReadBuf(ba1 + qh_off).data[t]);
+          const float d0 = unpackHalf2x16(subgroupShuffle(m0, h_base | 4u)).x;
+          const float d1 = unpackHalf2x16(subgroupShuffle(m1, h_base | 4u)).x;
+          acc0 = accum_q6k_loaded(d0, ql0_0, ql1_0, qh_0,
+                                  subgroupShuffle(m0, h_base | 0u),
+                                  subgroupShuffle(m0, h_base | 1u),
+                                  subgroupShuffle(m0, h_base | 2u),
+                                  subgroupShuffle(m0, h_base | 3u),
+                                  sc_sh, b0, b1, b2v, b3, acc0);
+          acc1 = accum_q6k_loaded(d1, ql0_1, ql1_1, qh_1,
+                                  subgroupShuffle(m1, h_base | 0u),
+                                  subgroupShuffle(m1, h_base | 1u),
+                                  subgroupShuffle(m1, h_base | 2u),
+                                  subgroupShuffle(m1, h_base | 3u),
+                                  sc_sh, b0, b1, b2v, b3, acc1);
+        }
+        {
+          const uint64_t ba2 = a_row2 + blk_off;
+          const uint64_t ba3 = a_row3 + blk_off;
+          const uint m2 = uint(U16ReadBuf(ba2 + meta_off).data[0]);
+          const uint m3 = uint(U16ReadBuf(ba3 + meta_off).data[0]);
+          const uint ql0_2 = uint(U16ReadBuf(ba2 + ql0_off).data[t]);
+          const uint ql1_2 = uint(U16ReadBuf(ba2 + ql1_off).data[t]);
+          const uint qh_2  = uint(U16ReadBuf(ba2 + qh_off).data[t]);
+          const uint ql0_3 = uint(U16ReadBuf(ba3 + ql0_off).data[t]);
+          const uint ql1_3 = uint(U16ReadBuf(ba3 + ql1_off).data[t]);
+          const uint qh_3  = uint(U16ReadBuf(ba3 + qh_off).data[t]);
+          const float d2 = unpackHalf2x16(subgroupShuffle(m2, h_base | 4u)).x;
+          const float d3 = unpackHalf2x16(subgroupShuffle(m3, h_base | 4u)).x;
+          acc2 = accum_q6k_loaded(d2, ql0_2, ql1_2, qh_2,
+                                  subgroupShuffle(m2, h_base | 0u),
+                                  subgroupShuffle(m2, h_base | 1u),
+                                  subgroupShuffle(m2, h_base | 2u),
+                                  subgroupShuffle(m2, h_base | 3u),
+                                  sc_sh, b0, b1, b2v, b3, acc2);
+          acc3 = accum_q6k_loaded(d3, ql0_3, ql1_3, qh_3,
+                                  subgroupShuffle(m3, h_base | 0u),
+                                  subgroupShuffle(m3, h_base | 1u),
+                                  subgroupShuffle(m3, h_base | 2u),
+                                  subgroupShuffle(m3, h_base | 3u),
+                                  sc_sh, b0, b1, b2v, b3, acc3);
+        }
       }
     }
   }
