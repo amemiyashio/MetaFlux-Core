@@ -27,7 +27,7 @@
 #define MF_KVSTORE_STRIPE_BYTES (1024U * 1024U) /* 1 MiB parallel io_uring stripe */
 #define MF_KVSTORE_WAVE_MAX_SQES 128U /* 128 MiB stack-fast sliding-window io_uring batch */
 #define MF_KVSTORE_READ_LANES 4U
-#define MF_KVSTORE_WRITE_LANES 2U
+#define MF_KVSTORE_WRITE_LANES 3U
 
 static uint32_t crc32c_update(uint32_t acc, const void* data, size_t len);
 
@@ -408,9 +408,10 @@ typedef struct mf_kv_index_file_hdr_s {
 } mf_kv_index_file_hdr_t;
 
 struct mf_kvstore {
-  /* STRICT global lock order: write_io_mu[0..1] -> read_io_mu[0..3] -> mu */
+  /* STRICT global lock order: write_io_mu[0..2] -> read_io_mu[0..3] -> prealloc_mu -> mu */
   pthread_mutex_t write_io_mu[MF_KVSTORE_WRITE_LANES];
   pthread_mutex_t read_io_mu[MF_KVSTORE_READ_LANES];
+  pthread_mutex_t prealloc_mu; /* serializes fallocate across concurrent write lanes */
   pthread_mutex_t mu;          /* fast index/stats/extent-guard lock (microseconds only) */
   pthread_cond_t read_drain_cv;
   pthread_cond_t write_drain_cv;
@@ -924,31 +925,36 @@ static void kv_maybe_preallocate_seg(mf_kvstore_t* s, uint32_t wlane,
                                      uint64_t end_off) {
   mf_blockio_t* bio = s->write_bio[wlane];
   if (bio == NULL) return;
-  pthread_mutex_lock(&s->mu);
-  if (end_off <= s->seg_preallocated_bytes) {
-    pthread_mutex_unlock(&s->mu);
+  if (end_off <= __atomic_load_n(&s->seg_preallocated_bytes, __ATOMIC_ACQUIRE)) {
     return;
   }
-  const uint64_t chunk = 256ULL * 1024ULL * 1024ULL;
-  uint64_t target = align_up_u64(end_off, chunk);
+  pthread_mutex_lock(&s->prealloc_mu);
+  uint64_t cur_prealloc =
+      __atomic_load_n(&s->seg_preallocated_bytes, __ATOMIC_RELAXED);
+  if (end_off <= cur_prealloc) {
+    pthread_mutex_unlock(&s->prealloc_mu);
+    return;
+  }
+  const uint64_t chunk = 1024ULL * 1024ULL * 1024ULL;
+  uint64_t target = (end_off > UINT64_MAX - (chunk - 1ULL))
+                        ? s->segment_cap_bytes
+                        : align_up_u64(end_off, chunk);
   if (target > s->segment_cap_bytes) target = s->segment_cap_bytes;
-  if (target <= s->seg_preallocated_bytes) {
-    pthread_mutex_unlock(&s->mu);
+  if (target <= cur_prealloc) {
+    pthread_mutex_unlock(&s->prealloc_mu);
     return;
   }
-  pthread_mutex_unlock(&s->mu);
 
   int rc = mf_blockio_preallocate(bio, target);
-
-  pthread_mutex_lock(&s->mu);
   if (rc == 0) {
-    if (target > s->seg_preallocated_bytes) {
-      s->seg_preallocated_bytes = target;
+    if (target > cur_prealloc) {
+      __atomic_store_n(&s->seg_preallocated_bytes, target, __ATOMIC_RELEASE);
     }
   } else {
-    s->seg_preallocated_bytes = s->segment_cap_bytes;
+    __atomic_store_n(&s->seg_preallocated_bytes, s->segment_cap_bytes,
+                     __ATOMIC_RELEASE);
   }
-  pthread_mutex_unlock(&s->mu);
+  pthread_mutex_unlock(&s->prealloc_mu);
 }
 
 static int ensure_dir_exists(const char* path) {
@@ -1208,6 +1214,7 @@ static void kv_open_cleanup(mf_kvstore_t* s) {
   pthread_cond_destroy(&s->write_drain_cv);
   pthread_cond_destroy(&s->read_drain_cv);
   pthread_mutex_destroy(&s->mu);
+  pthread_mutex_destroy(&s->prealloc_mu);
   for (uint32_t i = 0U; i < MF_KVSTORE_READ_LANES; ++i) {
     pthread_mutex_destroy(&s->read_io_mu[i]);
   }
@@ -1237,6 +1244,7 @@ int mf_kvstore_open(const mf_kvstore_opts_t* opts, mf_kvstore_t** out_store) {
   for (uint32_t i = 0U; i < MF_KVSTORE_READ_LANES; ++i) {
     pthread_mutex_init(&s->read_io_mu[i], NULL);
   }
+  pthread_mutex_init(&s->prealloc_mu, NULL);
   pthread_mutex_init(&s->mu, NULL);
   pthread_cond_init(&s->read_drain_cv, NULL);
   pthread_cond_init(&s->write_drain_cv, NULL);
@@ -1303,7 +1311,7 @@ int mf_kvstore_open(const mf_kvstore_opts_t* opts, mf_kvstore_t** out_store) {
   if (seg_cap > s->disk_quota_bytes) seg_cap = s->disk_quota_bytes;
   if (opts->segment_cap_bytes == 0 && seg_cap > MF_KVSTORE_DEFAULT_SEG_CAP &&
       opts->override_disk_quota_bytes == 0) {
-    uint64_t max_default = 16ULL * 1024ULL * 1024ULL * 1024ULL;
+    uint64_t max_default = 64ULL * 1024ULL * 1024ULL * 1024ULL;
     if (seg_cap > max_default) seg_cap = max_default;
   }
   seg_cap = align_down_u64(seg_cap, MF_KVSTORE_ALIGN);
@@ -1467,6 +1475,7 @@ void mf_kvstore_close(mf_kvstore_t* store) {
   pthread_cond_destroy(&store->write_drain_cv);
   pthread_cond_destroy(&store->read_drain_cv);
   pthread_mutex_destroy(&store->mu);
+  pthread_mutex_destroy(&store->prealloc_mu);
   for (uint32_t r = 0U; r < MF_KVSTORE_READ_LANES; ++r) {
     pthread_mutex_destroy(&store->read_io_mu[r]);
   }
