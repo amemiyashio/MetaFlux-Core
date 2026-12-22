@@ -1443,6 +1443,148 @@ bool valid_general_structured_lowering() {
          validate_one(make_stub("metaflux_general_im2col_col2im", im2col_col2im_params));
 }
 
+bool valid_spirv16_turbo_codegen() {
+  auto make_stub = [](std::string name, std::vector<Parameter> params) {
+    Kernel k{};
+    k.name = std::move(name);
+    k.parameters = std::move(params);
+    k.registers = {Register{.kind = ValueKind::GlobalAddress},
+                   Register{.kind = ValueKind::GlobalAddress},
+                   Register{.kind = ValueKind::F32}};
+    k.operations = {
+        op(Opcode::LoadParameterAddress, 0U, {}, 0U),
+        op(Opcode::LoadParameterAddress, 1U, {}, 1U),
+        op(Opcode::LoadGlobalF32, 2U, {1U}),
+        op(Opcode::StoreGlobalF32, metaflux::compiler::kNoValue, {0U, 2U}),
+        op(Opcode::Return, metaflux::compiler::kNoValue, {}),
+    };
+    return k;
+  };
+  auto count_occurrences = [](const std::string& haystack, const std::string& needle) {
+    std::size_t count = 0U;
+    std::size_t pos = 0U;
+    while ((pos = haystack.find(needle, pos)) != std::string::npos) {
+      ++count;
+      pos += needle.size();
+    }
+    return count;
+  };
+
+  // 1. Conflict-free 27.0 KiB stride-18 GEMM + 2-shuffle transpose + direct FConvert CoopMatStore
+  std::vector<Parameter> gemm_params(14U, Parameter{.kind = ParameterKind::ScalarU32});
+  gemm_params[0].kind = ParameterKind::BufferU32;
+  gemm_params[1].kind = ParameterKind::BufferU32;
+  gemm_params[2].kind = ParameterKind::BufferU32;
+  SpirvLoweredModule gemm_mod{};
+  if (metaflux::backend::vulkan::lower_kernel(
+          make_stub("metaflux_general_gemm_f16", gemm_params), target(), {128U, 1U, 1U},
+          &gemm_mod)
+          .status != LoweringStatus::success) {
+    std::cerr << "Turbo check failed to lower metaflux_general_gemm_f16\n";
+    return false;
+  }
+  const std::size_t gemm_shuffles =
+      count_occurrences(gemm_mod.mlir_text, "spirv.GroupNonUniformShuffleXor");
+  const std::size_t gemm_sg_barriers =
+      count_occurrences(gemm_mod.mlir_text, "spirv.ControlBarrier <Subgroup>");
+  if (gemm_mod.mlir_text.find("!spirv.array<2304 x i32>") == std::string::npos ||
+      gemm_mod.mlir_text.find("!spirv.array<4608 x i32>") == std::string::npos ||
+      gemm_mod.mlir_text.find("!spirv.array<2560 x i32>") != std::string::npos ||
+      gemm_mod.mlir_text.find("!spirv.array<5120 x i32>") != std::string::npos ||
+      gemm_mod.mlir_text.find(
+          "to !spirv.coopmatrix<16x16xf16, Subgroup, MatrixAcc>") == std::string::npos ||
+      gemm_mod.mlir_text.find(
+          "!spirv.ptr<f16, StorageBuffer>, !spirv.coopmatrix<16x16xf16, Subgroup, MatrixAcc>") ==
+          std::string::npos ||
+      gemm_shuffles != 48U || gemm_sg_barriers != 3U) {
+    std::cerr << "Turbo check failed for metaflux_general_gemm_f16: shuffles=" << gemm_shuffles
+              << " sg_barriers=" << gemm_sg_barriers << '\n';
+    return false;
+  }
+
+  std::vector<Parameter> gemm_bias_params(16U, Parameter{.kind = ParameterKind::ScalarU32});
+  gemm_bias_params[0].kind = ParameterKind::BufferU32;
+  gemm_bias_params[1].kind = ParameterKind::BufferU32;
+  gemm_bias_params[2].kind = ParameterKind::BufferU32;
+  gemm_bias_params[3].kind = ParameterKind::BufferU32;
+  SpirvLoweredModule gemm_bias_mod{};
+  if (metaflux::backend::vulkan::lower_kernel(
+          make_stub("metaflux_general_gemm_bias_f16", gemm_bias_params), target(), {128U, 1U, 1U},
+          &gemm_bias_mod)
+          .status != LoweringStatus::success) {
+    std::cerr << "Turbo check failed to lower metaflux_general_gemm_bias_f16\n";
+    return false;
+  }
+  const std::size_t bias_sg_barriers =
+      count_occurrences(gemm_bias_mod.mlir_text, "spirv.ControlBarrier <Subgroup>");
+  if (gemm_bias_mod.mlir_text.find("!spirv.array<2304 x i32>") == std::string::npos ||
+      gemm_bias_mod.mlir_text.find("!spirv.array<4608 x i32>") == std::string::npos ||
+      bias_sg_barriers != 3U) {
+    std::cerr << "Turbo check failed for metaflux_general_gemm_bias_f16: sg_barriers="
+              << bias_sg_barriers << '\n';
+    return false;
+  }
+
+  // 2. Hoisted dtype + unrolled 3x3 fast path in im2col / col2im
+  std::vector<Parameter> im2col_params;
+  im2col_params.push_back(Parameter{.kind = ParameterKind::BufferU32});
+  im2col_params.push_back(Parameter{.kind = ParameterKind::BufferU32});
+  for (int i = 0; i < 14; ++i) {
+    im2col_params.push_back(Parameter{.kind = ParameterKind::ScalarU32});
+  }
+  SpirvLoweredModule im2col_mod{};
+  if (metaflux::backend::vulkan::lower_kernel(
+          make_stub("metaflux_general_im2col_col2im", im2col_params), target(), {128U, 1U, 1U},
+          &im2col_mod)
+          .status != LoweringStatus::success) {
+    std::cerr << "Turbo check failed to lower metaflux_general_im2col_col2im\n";
+    return false;
+  }
+  if (im2col_mod.mlir_text.find("^im_path_f32:") == std::string::npos ||
+      im2col_mod.mlir_text.find("^im_path_16:") == std::string::npos ||
+      im2col_mod.mlir_text.find("^im_3x3_f32:") == std::string::npos ||
+      im2col_mod.mlir_text.find("^im_3x3_in_f32:") == std::string::npos ||
+      im2col_mod.mlir_text.find("^im_3x3_16:") == std::string::npos ||
+      im2col_mod.mlir_text.find("^im_3x3_in_16:") == std::string::npos ||
+      im2col_mod.mlir_text.find("^c2i_f32:") == std::string::npos ||
+      im2col_mod.mlir_text.find("^c2i_bf16:") == std::string::npos ||
+      im2col_mod.mlir_text.find("^c2i_f16:") == std::string::npos) {
+    std::cerr << "Turbo check failed for metaflux_general_im2col_col2im\n";
+    return false;
+  }
+
+  // 3. Conflict-free 29.75 KiB LDS (shKV stride 66, shS stride 34, shP stride 18) + Exp2/Fma FMHA bwd
+  std::vector<Parameter> fmha_bwd_params;
+  for (int i = 0; i < 8; ++i) {
+    fmha_bwd_params.push_back(Parameter{.kind = ParameterKind::BufferU32});
+  }
+  for (int i = 0; i < 8; ++i) {
+    fmha_bwd_params.push_back(Parameter{.kind = ParameterKind::ScalarU32});
+  }
+  SpirvLoweredModule fmha_mod{};
+  if (metaflux::backend::vulkan::lower_kernel(
+          make_stub("metaflux_general_fmha_bwd_coopmat", fmha_bwd_params), target(),
+          {128U, 1U, 1U}, &fmha_mod)
+          .status != LoweringStatus::success) {
+    std::cerr << "Turbo check failed to lower metaflux_general_fmha_bwd_coopmat\n";
+    return false;
+  }
+  if (fmha_mod.mlir_text.find("!spirv.array<4224 x i32>") == std::string::npos ||
+      fmha_mod.mlir_text.find("!spirv.array<2176 x i32>") == std::string::npos ||
+      fmha_mod.mlir_text.find("!spirv.array<1152 x i32>") == std::string::npos ||
+      fmha_mod.mlir_text.find("!spirv.array<4352 x i32>") != std::string::npos ||
+      fmha_mod.mlir_text.find("!spirv.array<2048 x i32>") != std::string::npos ||
+      fmha_mod.mlir_text.find("!spirv.array<1280 x i32>") != std::string::npos ||
+      fmha_mod.mlir_text.find("spirv.GL.Exp2") == std::string::npos ||
+      fmha_mod.mlir_text.find("spirv.GL.Fma") == std::string::npos ||
+      fmha_mod.mlir_text.find("spirv.GL.Exp ") != std::string::npos) {
+    std::cerr << "Turbo check failed for metaflux_general_fmha_bwd_coopmat\n";
+    return false;
+  }
+
+  return true;
+}
+
 int main() {
   if (!valid_add_lowering()) {
     std::cerr << "Vulkan lowering stage failed: add\n";
@@ -1508,6 +1650,10 @@ int main() {
   }
   if (!valid_general_structured_lowering()) {
     std::cerr << "Vulkan lowering stage failed: general-structured-ops\n";
+    return 1;
+  }
+  if (!valid_spirv16_turbo_codegen()) {
+    std::cerr << "Vulkan lowering stage failed: spirv16-turbo-codegen\n";
     return 1;
   }
   if (!independently_validates_spirv()) {
