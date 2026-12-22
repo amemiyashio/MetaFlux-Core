@@ -49,7 +49,9 @@ class NvmeTierSupervisor {
                     std::uint32_t generation, std::uint64_t byte_count);
 
  private:
-  mutable std::mutex kvstore_mutex_;
+  void stop_locked();
+
+  mutable std::mutex lifecycle_mutex_;
   std::unique_ptr<metaflux::kvd::KvDaemonEngine> engine_;
   std::unique_ptr<metaflux::kvd::KvHttpServer> http_server_;
   std::thread http_thread_;

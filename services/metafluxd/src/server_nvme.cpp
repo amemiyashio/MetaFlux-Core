@@ -62,7 +62,8 @@ static std::string resolve_default_nvme_dir() {
 NvmeTierSupervisor::~NvmeTierSupervisor() { stop(); }
 
 bool NvmeTierSupervisor::start_from_environment() {
-  stop();
+  const std::scoped_lock lock(lifecycle_mutex_);
+  stop_locked();
   std::string dir_env, http_port_env;
   const bool has_dir = env_nonempty("METAFLUX_NVME_DIR", dir_env);
   const bool has_http = env_nonempty("METAFLUX_NVME_HTTP_PORT", http_port_env);
@@ -142,6 +143,11 @@ bool NvmeTierSupervisor::start_from_environment() {
 }
 
 void NvmeTierSupervisor::stop() {
+  const std::scoped_lock lock(lifecycle_mutex_);
+  stop_locked();
+}
+
+void NvmeTierSupervisor::stop_locked() {
   if (http_server_) {
     http_server_->stop();
   }
@@ -164,6 +170,7 @@ void NvmeTierSupervisor::stop() {
 }
 
 std::string NvmeTierSupervisor::summary() const {
+  const std::scoped_lock lock(lifecycle_mutex_);
   return engine_ ? engine_->summary_line() : "NVMe[inactive]";
 }
 
@@ -189,7 +196,8 @@ bool NvmeTierSupervisor::put_tensor(std::uint64_t incarnation, std::uint64_t ses
   if (!active_ || !engine_ || data == nullptr || byte_count == 0U) {
     return false;
   }
-  const std::scoped_lock lock(kvstore_mutex_);
+  // mf_kvstore internally serializes ring I/O (io_mu) and index updates (mu);
+  // server.cpp joins all sessions before nvme_supervisor.stop().
   mf_kvstore_t* store = engine_->raw_store();
   if (store == nullptr) {
     return false;
@@ -223,7 +231,6 @@ bool NvmeTierSupervisor::get_tensor(std::uint64_t incarnation, std::uint64_t ses
   if (!active_ || !engine_ || out_data == nullptr || byte_count == 0U) {
     return false;
   }
-  const std::scoped_lock lock(kvstore_mutex_);
   mf_kvstore_t* store = engine_->raw_store();
   if (store == nullptr) {
     return false;
@@ -261,7 +268,6 @@ void NvmeTierSupervisor::erase_tensor(std::uint64_t incarnation, std::uint64_t s
   if (!active_ || !engine_ || byte_count == 0U) {
     return;
   }
-  const std::scoped_lock lock(kvstore_mutex_);
   mf_kvstore_t* store = engine_->raw_store();
   if (store == nullptr) {
     return;

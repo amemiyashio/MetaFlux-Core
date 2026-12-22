@@ -604,13 +604,13 @@ struct PrefetchSlot final {
   L2SlabPool::Entry entry;
 };
 
-// Safe 1-2 slot background sequential-access async NVMe lookahead prefetcher.
+// Safe 2-4 slot background sequential-access async NVMe lookahead prefetcher.
 // Thread-safety invariant: worker_ NEVER touches Session::objects_, runtime_session_,
 // L2SlabPool, DeviceBuffer::reset(), or AnonymousHostSlab::reset(), and drops mu_
 // BEFORE calling NvmeTierSupervisor::get_tensor().
 class NvmePrefetcher final {
 public:
-  static constexpr std::size_t kMaxSlots = 2U;
+  static constexpr std::size_t kMaxSlots = 4U;
 
   NvmePrefetcher() = default;
   ~NvmePrefetcher() { shutdown(); }
@@ -635,11 +635,13 @@ public:
                                L2SlabPool::Entry& out_entry,
                                std::array<L2SlabPool::Entry, kMaxSlots>& out_reclaimed,
                                std::size_t& out_reclaimed_count,
-                               std::uint64_t& out_cancels) noexcept;
+                               std::uint64_t& out_cancels,
+                               void (*before_wait)(void*) noexcept = nullptr,
+                               void* before_wait_ctx = nullptr) noexcept;
   void reap_failed(std::array<L2SlabPool::Entry, kMaxSlots>& out_reclaimed,
                    std::size_t& out_reclaimed_count) noexcept;
-  [[nodiscard]] bool evict_stale_slot(const std::array<std::uint64_t, kMaxSlots>& keep_ids,
-                                      std::size_t keep_count, L2SlabPool::Entry& out_reclaimed,
+  [[nodiscard]] bool evict_stale_slot(std::span<const std::uint64_t> keep_ids,
+                                      L2SlabPool::Entry& out_reclaimed,
                                       std::uint64_t& out_cancels) noexcept;
   void invalidate(std::uint64_t object_id, std::uint32_t generation,
                   std::array<L2SlabPool::Entry, kMaxSlots>& out_reclaimed,
@@ -667,6 +669,104 @@ private:
   std::thread worker_;
 };
 
+enum class SpillState : std::uint8_t {
+  kEmpty = 0U,
+  kQueued = 1U,
+  kWriting = 2U,
+  kDone = 3U,
+  kFailed = 4U,
+};
+
+struct SpillSlot final {
+  SpillState state = SpillState::kEmpty;
+  std::uint64_t object_id = 0U;
+  std::uint32_t object_generation = 0U;
+  std::uint64_t logical_bytes = 0U;
+  std::uint64_t enqueue_seq = 0U;
+  L2SlabPool::Entry entry;
+};
+
+struct CompletedSpill final {
+  std::uint64_t object_id = 0U;
+  std::uint32_t object_generation = 0U;
+  std::uint64_t logical_bytes = 0U;
+  bool succeeded = false;
+  L2SlabPool::Entry entry;
+};
+
+// Race-free detached-slab background dirty L2->L3 NVMe spiller.
+// Thread-safety invariant: worker_ NEVER touches Session::objects_, runtime_session_,
+// L2SlabPool, DeviceBuffer::reset(), or AnonymousHostSlab::reset(), and drops mu_
+// BEFORE calling NvmeTierSupervisor::put_tensor(); zero lock nesting with NvmePrefetcher::mu_.
+class NvmeSpiller final {
+public:
+  static constexpr std::size_t kMaxSlots = 4U;
+
+  NvmeSpiller() = default;
+  ~NvmeSpiller() { shutdown(); }
+  NvmeSpiller(const NvmeSpiller&) = delete;
+  NvmeSpiller& operator=(const NvmeSpiller&) = delete;
+
+  void start(NvmeTierSupervisor* supervisor, std::uint64_t incarnation, std::uint64_t session_id,
+             std::size_t max_slots = kMaxSlots) noexcept;
+  void stop_worker() noexcept;
+  void clear_remaining_slots() noexcept;
+  void shutdown() noexcept {
+    stop_worker();
+    clear_remaining_slots();
+  }
+
+  [[nodiscard]] bool enabled() const noexcept { return running_ && max_slots_ > 0U; }
+  [[nodiscard]] std::size_t max_slots() const noexcept { return max_slots_; }
+  [[nodiscard]] std::size_t active_slot_count() const noexcept {
+    return active_slots_.load(std::memory_order_acquire);
+  }
+  [[nodiscard]] std::size_t completed_slot_count() const noexcept {
+    return completed_slots_.load(std::memory_order_acquire);
+  }
+  [[nodiscard]] bool has_free_slot() const noexcept {
+    return active_slots_.load(std::memory_order_acquire) < max_slots_;
+  }
+
+  [[nodiscard]] bool enqueue(std::uint64_t object_id, std::uint32_t generation,
+                             std::uint64_t logical_bytes, L2SlabPool::Entry& entry) noexcept;
+  void reap_completed(std::array<CompletedSpill, kMaxSlots>& out_completed,
+                      std::size_t& out_count) noexcept;
+  [[nodiscard]] bool wait_one_completed(CompletedSpill& out_completed,
+                                        void (*before_wait)(void*) noexcept = nullptr,
+                                        void* before_wait_ctx = nullptr) noexcept;
+  [[nodiscard]] bool reclaim_object(std::uint64_t object_id, std::uint32_t generation,
+                                    L2SlabPool::Entry& out_entry, bool& out_wrote_ok,
+                                    void (*before_wait)(void*) noexcept = nullptr,
+                                    void* before_wait_ctx = nullptr) noexcept;
+  [[nodiscard]] bool cancel_and_reclaim(std::uint64_t object_id, std::uint32_t generation,
+                                        L2SlabPool::Entry& out_entry, bool& out_wrote_ok,
+                                        void (*before_wait)(void*) noexcept = nullptr,
+                                        void* before_wait_ctx = nullptr) noexcept {
+    return reclaim_object(object_id, generation, out_entry, out_wrote_ok, before_wait,
+                          before_wait_ctx);
+  }
+
+private:
+  void worker_loop() noexcept;
+
+  NvmeTierSupervisor* supervisor_ = nullptr;
+  std::uint64_t incarnation_ = 0U;
+  std::uint64_t session_id_ = 0U;
+  std::size_t max_slots_ = 0U;
+  bool running_ = false;
+  std::uint64_t next_seq_ = 0U;
+  std::atomic<std::size_t> active_slots_{0U};
+  std::atomic<std::size_t> completed_slots_{0U};
+
+  std::mutex mu_;
+  std::condition_variable cv_worker_;
+  std::condition_variable cv_session_;
+  bool stop_ = false;
+  std::array<SpillSlot, kMaxSlots> slots_{};
+  std::thread worker_;
+};
+
 struct Object final {
   std::uint64_t id = 0;
   std::uint64_t generation = 0;
@@ -687,6 +787,7 @@ struct Object final {
   std::uint64_t tier_lru_tick = 0U;
   bool nvme_spilled = false;
   bool nvme_dirty = false;
+  bool nvme_spill_in_flight = false;
   std::shared_ptr<PreparedModule> prepared_module;
   std::unique_ptr<runtime::Kernel> runtime_kernel;
   uint32_t kernel_operation = 0U;
@@ -863,6 +964,7 @@ private:
     std::uint64_t async_ticket = 0U;
     std::uint64_t work_start_ns = 0U;
     bool memory_active = false;
+    bool flushed = false;
     std::vector<std::uint64_t> pinned_ids;
   };
   struct TierStats final {
@@ -882,24 +984,42 @@ private:
     std::uint64_t l3_prefetch_hits = 0U;
     std::uint64_t l3_prefetch_enqueued = 0U;
     std::uint64_t l3_prefetch_cancels = 0U;
+    std::uint64_t async_spills = 0U;
+    std::uint64_t async_spill_reclaims = 0U;
+    std::uint64_t zero_sync_evicts = 0U;
+  };
+  static constexpr std::size_t kStrideStreamCount = 4U;
+  struct StrideStream final {
+    std::uint32_t last_idx = 0U;
+    std::int64_t stride = 0;
+    std::uint32_t streak = 0U;
+    std::uint64_t lru = 0U;
+    bool valid = false;
   };
 
   void unpin_launch_objects(const std::vector<std::uint64_t>& ids) noexcept;
   [[nodiscard]] mf_shared_status_v1 retire_completed_gpu_launches(bool wait_all) noexcept;
+  [[nodiscard]] bool retire_oldest_in_flight_launch() noexcept;
   void synchronize_in_flight_launches() noexcept;
   void flush_gpu_batch_if_dirty() noexcept;
+  static void flush_gpu_before_nvme_wait(void* ctx) noexcept;
   [[nodiscard]] bool acquire_l2_entry(std::uint64_t logical_bytes,
                                       L2SlabPool::Entry& out) noexcept;
   void recycle_l2_entry(L2SlabPool::Entry&& entry) noexcept;
-  void update_l3_stride_detector(std::uint32_t cur_slot_idx) noexcept;
+  void update_l3_stride_detector(std::uint32_t cur_slot_idx, std::int64_t& out_stride,
+                                 std::uint32_t& out_streak) noexcept;
   void reap_failed_prefetches() noexcept;
   [[nodiscard]] bool try_claim_prefetch(std::uint64_t object_id, std::uint32_t generation,
                                         L2SlabPool::Entry& out) noexcept;
-  void maybe_schedule_prefetch(std::uint32_t cur_slot_idx,
-                               std::uint64_t current_object_id) noexcept;
+  void maybe_schedule_prefetch(std::uint32_t cur_slot_idx, std::uint64_t current_object_id,
+                               std::int64_t active_stride, std::uint32_t active_streak) noexcept;
   void invalidate_object_prefetch(std::uint64_t object_id, std::uint32_t generation) noexcept;
   void cancel_and_reclaim_all_prefetches() noexcept;
   void shutdown_prefetcher() noexcept;
+  void apply_completed_spill(CompletedSpill& cs, bool* out_any_failed = nullptr) noexcept;
+  void reap_completed_spills(bool* out_any_failed = nullptr) noexcept;
+  [[nodiscard]] bool wait_and_reap_one_spill(bool* out_any_failed = nullptr) noexcept;
+  void shutdown_spiller() noexcept;
   void evict_l1_to_l2(std::uint64_t needed_bytes, std::uint64_t exclude_id = 0U) noexcept;
   void evict_l2_to_l3(std::uint64_t needed_bytes, std::uint64_t exclude_id = 0U) noexcept;
   [[nodiscard]] mf_shared_status_v1 ensure_object_resident(Object& object,
@@ -994,6 +1114,7 @@ private:
   std::optional<mf_ring_descriptor_v1> deferred_ring_command_;
   std::deque<PendingGpuLaunch> in_flight_launches_;
   bool gpu_batch_dirty_ = false;
+  bool pending_l2_flush_ = false;
   bool daemon_async_launch_ = true;
   NvmeTierSupervisor* nvme_supervisor_ = nullptr;
   NvmeTierPolicy nvme_policy_{};
@@ -1004,15 +1125,15 @@ private:
   std::uint64_t tier_clock_ = 0U;
   TierStats tier_stats_{};
   std::size_t nvme_prefetch_slots_ = 0U;
-  bool has_last_l3_slot_ = false;
-  std::uint32_t last_l3_slot_idx_ = 0U;
-  std::int32_t last_l3_stride_ = 0;
-  std::uint32_t l3_sequential_streak_ = 0U;
-  // Declared AFTER runtime_session_ and BEFORE nvme_prefetcher_ so reverse destruction
-  // order stops/joins worker_, drops prefetch buffers, clears pooled slabs, and only then
-  // destroys runtime_session_.
+  bool nvme_async_spill_enabled_ = false;
+  std::array<StrideStream, kStrideStreamCount> stride_streams_{};
+  std::uint64_t stride_clock_ = 0U;
+  // Declared AFTER runtime_session_ and BEFORE nvme_prefetcher_ / nvme_spiller_ so reverse
+  // destruction order stops/joins workers, drops detached buffers, clears pooled slabs, and
+  // only then destroys runtime_session_.
   L2SlabPool l2_slab_pool_;
   NvmePrefetcher nvme_prefetcher_;
+  NvmeSpiller nvme_spiller_;
   std::optional<ReceivedPacket> deferred_control_;
   std::uint64_t event_timeline_ = 0;
   std::uint64_t process_session_id_ = 0;

@@ -27,11 +27,21 @@ Session::Session(UniqueFd peer, ucred credentials, std::shared_ptr<CpuExecutionE
   if (nvme_supervisor_ != nullptr && nvme_supervisor_->active()) {
     nvme_tier_enabled_ = true;
     nvme_policy_ = nvme_supervisor_->policy();
-    const std::uint64_t pool_cap = std::min<std::uint64_t>(
-        nvme_policy_.l2_budget_bytes,
+    const std::uint64_t doubled_l2 =
+        (nvme_policy_.l2_budget_bytes >
+         std::numeric_limits<std::uint64_t>::max() / UINT64_C(2))
+            ? std::numeric_limits<std::uint64_t>::max()
+            : (nvme_policy_.l2_budget_bytes * UINT64_C(2));
+    const std::uint64_t pool_cap = std::clamp<std::uint64_t>(
+        doubled_l2,
+        UINT64_C(128) * UINT64_C(1024) * UINT64_C(1024),
         UINT64_C(512) * UINT64_C(1024) * UINT64_C(1024));
     l2_slab_pool_.configure(pool_cap);
-    nvme_prefetch_slots_ = NvmePrefetcher::kMaxSlots;
+    constexpr std::uint64_t kPrefetchSlotUnitBytes =
+        UINT64_C(32) * UINT64_C(1024) * UINT64_C(1024);
+    nvme_prefetch_slots_ = std::clamp<std::size_t>(
+        static_cast<std::size_t>(nvme_policy_.l2_budget_bytes / kPrefetchSlotUnitBytes),
+        2U, NvmePrefetcher::kMaxSlots);
     if (const char* pf = std::getenv("METAFLUX_NVME_PREFETCH_SLOTS");
         pf != nullptr && pf[0] >= '0' && pf[0] <= '9') {
       char* end = nullptr;
@@ -40,6 +50,11 @@ Session::Session(UniqueFd peer, ucred credentials, std::shared_ptr<CpuExecutionE
         nvme_prefetch_slots_ =
             std::min<std::size_t>(static_cast<std::size_t>(parsed), NvmePrefetcher::kMaxSlots);
       }
+    }
+    nvme_async_spill_enabled_ = true;
+    if (const char* asp = std::getenv("METAFLUX_NVME_ASYNC_SPILL");
+        asp != nullptr && std::string_view(asp) == "0") {
+      nvme_async_spill_enabled_ = false;
     }
   }
 }
@@ -85,6 +100,7 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
     }
   } pin_guard{this, &out_pinned_ids, true};
 
+  bool uses_l2_tier = false;
   if (nvme_tier_enabled_) {
     struct UniqueBufRef final {
       Object* object = nullptr;
@@ -129,6 +145,9 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
       if (res != MF_SHARED_SUCCESS) {
         return res;
       }
+      if (ref.object->memory_tier == MemoryTier::kL2ZeroCopy) {
+        uses_l2_tier = true;
+      }
       ++ref.object->tier_pin_count;
       out_pinned_ids.push_back(ref.object->id);
     }
@@ -137,6 +156,8 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
   auto& arguments = launch_arguments_;
   arguments.clear();
   arguments.reserve(header->entry_count);
+  std::vector<Object*> extra_pin_objects;
+  extra_pin_objects.reserve(header->entry_count + 1U);
   std::uint32_t launch_count = 1U;
   for (std::uint32_t index = 0; index < header->entry_count; ++index) {
     const mf_argument_entry_v1& entry = entries[index];
@@ -172,6 +193,9 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
     }
     if (entry.value > memory->byte_size()) {
       return MF_SHARED_INVALID_ARGUMENT;
+    }
+    if (!nvme_tier_enabled_ || memory->kind != ObjectKind::kDeviceMemory) {
+      extra_pin_objects.push_back(memory);
     }
     if (memory->has_device_buffer() && module->runtime_kernel != nullptr &&
         module->runtime_kernel->preferred_backend() == runtime::BackendKind::Plugin) {
@@ -218,6 +242,16 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
   const bool try_async =
       daemon_async_launch_ &&
       module->runtime_kernel->preferred_backend() == runtime::BackendKind::Vulkan;
+  if (try_async) {
+    extra_pin_objects.push_back(module);
+    for (Object* pin_obj : extra_pin_objects) {
+      const std::uint64_t pid = pin_obj->id;
+      if (std::find(out_pinned_ids.begin(), out_pinned_ids.end(), pid) == out_pinned_ids.end()) {
+        ++pin_obj->tier_pin_count;
+        out_pinned_ids.push_back(pid);
+      }
+    }
+  }
   const auto result =
       try_async ? runtime_session_.launch_async(*module->runtime_kernel, arguments, dimensions,
                                                 process_stop_token(), backend::LaunchMode::Async)
@@ -229,6 +263,9 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
     gpu_batch_dirty_ = true;
     ++tier_stats_.async_launches;
     pin_guard.active = false;
+    if (uses_l2_tier) {
+      pending_l2_flush_ = true;
+    }
   }
   if (result.ok() && trace_execution_) {
     const char* trace=result.backend==runtime::BackendKind::AmdgpuRdna3KfdDirect
