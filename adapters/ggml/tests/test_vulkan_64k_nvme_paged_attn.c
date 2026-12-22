@@ -729,13 +729,14 @@ int main(void) {
   rmdir(pager_dir);
 
   /* ============================================================================
-   * Phase 2 & 3: EXTREME OVERCOMMIT 256K-Context (14.00 GiB F16-eq -> 3,715x) &
-   * 1M-Context (1,048,576 tokens x 28 layers = 56.00 GiB F16-eq / 22.75 GiB
-   * K=Q8_0, V=Q4_0 -> 14,860x F16-equiv / 6,036x physical virtual overcommit!)
-   * streaming through a strictly bounded 3.86 MiB (76-slot) GPU L1 slab +
-   * 128 MiB Zero-Copy GPU-Direct Host-DRAM L2 BDA!
+   * Phase 2, 3 & 4: EXTREME OVERCOMMIT 256K-Context (14.00 GiB F16-eq -> 3,715x),
+   * 1M-Context (56.00 GiB F16-eq -> 14,858x), & 4M-Context (4,194,304 tokens x
+   * 28 layers = 224.00 GiB F16-eq / 91.00 GiB K=Q8_0, V=Q4_0 -> 59,432x F16-equiv
+   * / 24,144x physical virtual overcommit! 1,835,008 indexed pages routed via
+   * exact spherical ball-bound AVX-512 pruning) streaming through a strictly
+   * bounded 3.86 MiB (76-slot) GPU L1 slab + 128 MiB Zero-Copy GPU-Direct L2 BDA!
    * ============================================================================ */
-  for (int kv_tier_case = 0; kv_tier_case < 2; ++kv_tier_case) {
+  for (int kv_tier_case = 0; kv_tier_case < 3; ++kv_tier_case) {
     enum {
       V256_HOT_SLOTS = 76U,       /* 76 x 52 KiB = 3.86 MiB (< 4.0 MiB GPU L1 slab) */
       V256_K_ROW_BYTES = 136U,    /* 4 x 34 B Q8_0 blocks */
@@ -744,12 +745,15 @@ int main(void) {
       V256_V_PAGE_BYTES = N_HEAD_KV * PAGE_TOKENS * V256_V_ROW_BYTES, /* 18,432 B */
       V256_PAGE_BYTES = V256_K_PAGE_BYTES + V256_V_PAGE_BYTES         /* 53,248 B = 52 KiB */
     };
-    const uint32_t v_pages = (kv_tier_case == 0) ? 4096U : 16384U; /* 256K / 1M tokens */
-    const char* ctx_label = (kv_tier_case == 0) ? "256K" : "1M";
+    const uint32_t v_pages =
+        (kv_tier_case == 0) ? 4096U : ((kv_tier_case == 1) ? 16384U : 65536U); /* 256K / 1M / 4M */
+    const char* ctx_label =
+        (kv_tier_case == 0) ? "256K" : ((kv_tier_case == 1) ? "1M" : "4M");
 
     char p256_tmpl[512];
-    char* p256_dir = make_temp_dir(p256_tmpl, sizeof(p256_tmpl),
-                                   (kv_tier_case == 0) ? "256k_l2zc" : "1m_l2zc");
+    char* p256_dir = make_temp_dir(
+        p256_tmpl, sizeof(p256_tmpl),
+        (kv_tier_case == 0) ? "256k_l2zc" : ((kv_tier_case == 1) ? "1m_l2zc" : "4m_l2zc"));
     assert(p256_dir != NULL);
 
     mf_kv_pager_opts_t popts2;
@@ -777,7 +781,8 @@ int main(void) {
     ropts2.sink_pages = SINK_PAGES;
     ropts2.recent_pages = RECENT_PAGES;
     ropts2.min_sparse_ctx_tokens = 8192U;
-    ropts2.max_indexed_pages = (kv_tier_case == 0) ? 131072U : 1048576U;
+    ropts2.max_indexed_pages =
+        (kv_tier_case == 0) ? 131072U : ((kv_tier_case == 1) ? 1048576U : 2097152U);
     mf_kv_sparse_router_t* router2 = NULL;
     assert(mf_kv_sparse_router_create(&ropts2, pager2, &router2) == MF_KV_OK && router2 != NULL);
     mf_kv_sparse_router_set_approx_scores(router2, 1);
@@ -795,10 +800,13 @@ int main(void) {
       memset(is_pop2, 0, v_pages);
       for (uint32_t c = 0U; c < SINK_PAGES; ++c) is_pop2[c] = 1U;
       for (uint32_t c = v_pages - RECENT_PAGES; c < v_pages; ++c) is_pop2[c] = 1U;
-      const uint32_t needle2 = (kv_tier_case == 0) ? (256U + 120U * l) : (1024U + 500U * l);
+      const uint32_t needle2 =
+          (kv_tier_case == 0) ? (256U + 120U * l)
+                              : ((kv_tier_case == 1) ? (1024U + 500U * l) : (2048U + 2000U * l));
       is_pop2[needle2] = 1U;
       uint32_t h_added = 0U;
-      const uint32_t h_stride = (kv_tier_case == 0) ? 72U : 240U;
+      const uint32_t h_stride =
+          (kv_tier_case == 0) ? 72U : ((kv_tier_case == 1) ? 240U : 960U);
       for (uint32_t h = 0U; h < 256U && h_added < HAYSTACK_POPULATED; ++h) {
         uint32_t c = 16U + h * h_stride + (l % 7U);
         if (c < v_pages - RECENT_PAGES && !is_pop2[c]) {
@@ -981,7 +989,9 @@ int main(void) {
 
         int32_t* ids = (int32_t*)((uint8_t*)ids2_host + (size_t)l * ids2_stride);
         int found_n = 0;
-        const uint32_t want_n = (kv_tier_case == 0) ? (256U + 120U * l) : (1024U + 500U * l);
+        const uint32_t want_n =
+            (kv_tier_case == 0) ? (256U + 120U * l)
+                                : ((kv_tier_case == 1) ? (1024U + 500U * l) : (2048U + 2000U * l));
         for (uint32_t i = 0U; i < cnt2; ++i) {
           assert((slots2[i].hot_slot_id & MF_VKV_SLOT_L2_BIT) != 0U);
           ids[i] = (int32_t)(slots2[i].hot_slot_id | 0x40000000U);
