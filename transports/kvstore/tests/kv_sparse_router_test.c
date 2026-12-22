@@ -583,7 +583,7 @@ static void test_spherical_ball_pruning_exact_parity(void) {
   }
   assert(overlap >= 28U); /* INT8 quantization vs FP32 exact: >=87.5% overlap on pure white noise! */
 
-  /* Case 4: Truncate + free_sequence compaction rebuilds superblocks cleanly. */
+  /* Case 4: Truncate + free_sequence compaction rebuilds superblocks & mega-balls cleanly. */
   assert(mf_kv_sparse_router_free_sequence(r_sb, 111ULL) == 5U);
   assert(mf_kv_sparse_router_truncate_layer(r_sb, 888ULL, 1U, 1500U) == 548U);
   assert(mf_kv_sparse_router_select(r_sb, 888ULL, 1U, q, 24U, &sb) == MF_KV_OK);
@@ -591,6 +591,50 @@ static void test_spherical_ball_pruning_exact_parity(void) {
   for (uint32_t i = 0U; i < sb.count; ++i) {
     assert(sb.pages[i].chunk_idx < 1500U);
   }
+
+  /* Case 5: 16,384-page (1M-token = 64 mega-balls, exercises 16-wide AVX-512 mb_ub sweep!)
+   * exact needle recovery + mid-megaball overwrite invalidation. */
+  mf_kv_sparse_router_opts_t ropts1m = ropts;
+  ropts1m.max_indexed_pages = 32768U;
+  mf_kv_sparse_router_t* r_1m = NULL;
+  assert(mf_kv_sparse_router_create(&ropts1m, NULL, &r_1m) == MF_KV_OK);
+  mf_kv_sparse_router_set_approx_scores(r_1m, 1);
+  const uint32_t n1m[4] = {273U, 4111U, 10257U, 15900U};
+  for (uint32_t c = 0U; c < 16384U; ++c) {
+    int is_n = 0;
+    for (uint32_t k = 0U; k < 4U; ++k) {
+      if (c == n1m[k]) is_n = 1;
+    }
+    for (uint32_t d = 0U; d < 128U; ++d) {
+      if (is_n) {
+        v[d] = q[d] * 8.0f;
+      } else {
+        seed = seed * 1664525U + 1013904223U;
+        v[d] = -0.25f * q[d] + ((float)((int32_t)(seed >> 24) - 128)) * 0.0005f;
+      }
+    }
+    mf_vkv_page_id_t pid = {999ULL, 0U, c};
+    assert(mf_kv_sparse_router_register_page(r_1m, pid, v, 64U) == MF_KV_OK);
+  }
+  assert(mf_kv_sparse_router_select(r_1m, 999ULL, 0U, q, 24U, &sb) == MF_KV_OK);
+  assert(sb.count == 32U && sb.evaluated_pages == 16384U);
+  for (uint32_t k = 0U; k < 4U; ++k) {
+    int hit = 0;
+    for (uint32_t i = 0U; i < sb.count; ++i) {
+      if (sb.pages[i].chunk_idx == n1m[k]) hit = 1;
+    }
+    assert(hit == 1);
+  }
+  for (uint32_t d = 0U; d < 128U; ++d) v[d] = q[d] * 24.0f;
+  mf_vkv_page_id_t upd1m = {999ULL, 0U, 12345U};
+  assert(mf_kv_sparse_router_register_page(r_1m, upd1m, v, 64U) == MF_KV_OK);
+  assert(mf_kv_sparse_router_select(r_1m, 999ULL, 0U, q, 24U, &sb) == MF_KV_OK);
+  int hit_upd1m = 0;
+  for (uint32_t i = 0U; i < sb.count; ++i) {
+    if (sb.pages[i].chunk_idx == 12345U) hit_upd1m = 1;
+  }
+  assert(hit_upd1m == 1);
+  mf_kv_sparse_router_destroy(r_1m);
 
   mf_kv_sparse_router_destroy(r_exact);
   mf_kv_sparse_router_destroy(r_sb);

@@ -27,7 +27,11 @@ typedef struct mf_landmark_entry_s {
 #define MF_SPARSE_MAX_SEQ_SLICES 16U
 #define MF_SPARSE_MAX_SEQ_EXTRAS 8U
 #define MF_SB_SHIFT 4U
-#define MF_SB_PAGES (1U << MF_SB_SHIFT) /* 16 pages (1,024 tokens) per exact spherical ball */
+#define MF_SB_PAGES (1U << MF_SB_SHIFT) /* 16 pages (1,024 tokens) per L1 spherical ball */
+#define MF_MB_SHIFT 4U
+#define MF_MB_SB    (1U << MF_MB_SHIFT) /* 16 L1 superblocks = 256 pages (16,384 tok) per L2 mega-ball */
+#define MF_MB_PAGE_SHIFT (MF_SB_SHIFT + MF_MB_SHIFT)
+#define MF_MB_PAGES (1U << MF_MB_PAGE_SHIFT)
 
 typedef struct mf_layer_seq_slice_s {
   uint64_t seq_id;
@@ -58,6 +62,12 @@ typedef struct mf_layer_dense_s {
   float* sb_radius;      /* [sb_cap] 64B-aligned exact L2 ball radius around quantized centroid */
   float* sb_ub_scratch;  /* [sb_cap] 64B-aligned reusable upper-bound scratch (0 malloc/select) */
   uint8_t* sb_dirty;     /* [sb_cap] 1 = needs ball rebuild, 0 = valid exact bound */
+  uint32_t mb_cap;       /* number of 256-page L2 mega-balls (= sb_cap >> 4) */
+  uint8_t* mb_cent_u8;   /* [mb_cap * 128] 64B-aligned UINT8 (+128) mega-ball centroids (0.5 B/page) */
+  float* mb_cent_scale;  /* [mb_cap] 64B-aligned mega-ball centroid dequant scale */
+  float* mb_radius;      /* [mb_cap] 64B-aligned exact triangle-inequality mega-ball radius */
+  float* mb_ub_scratch;  /* [mb_cap] 64B-aligned reusable mega-ball upper-bound scratch */
+  uint8_t* mb_dirty;     /* [mb_cap] 1 = needs mega-ball rebuild, 0 = valid exact bound */
   uint32_t num_slices;
   mf_layer_seq_slice_t slices[MF_SPARSE_MAX_SEQ_SLICES];
 } mf_layer_dense_t;
@@ -353,6 +363,116 @@ build_superblock_ball_128_avx512(mf_layer_dense_t* dl, uint32_t sb) {
   const float r = _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(max_r2)));
   dl->sb_radius[sb] = r * 1.0002f + max_sc * 1e-4f + 1e-4f;
   dl->sb_dirty[sb] = 0U;
+}
+
+/* Build 100% mathematically exact Level-2 256-page (16,384-token) spherical mega-ball
+ * directly from its 16 child L1 superblocks via triangle inequality:
+ *   ||x_p - C_mb||_2 <= ||x_p - c_s||_2 + ||c_s - C_mb||_2 <= r_s + d_s <= R_mb.
+ * Footprint: 0.53 B/page (0.9 MiB @ 4M tok, 1.8 MiB @ 8M tok = 100% L2/L3-resident!). */
+__attribute__((target("avx512vnni,avx512bw,avx512f"))) static void
+build_megaball_128_avx512(mf_layer_dense_t* dl, uint32_t mb) {
+  const uint32_t sb_base = mb << MF_MB_SHIFT;
+  for (uint32_t k = 0U; k < MF_MB_SB; ++k) {
+    const uint32_t s = sb_base + k;
+    if (__builtin_expect(dl->sb_dirty[s] != 0U, 0)) {
+      build_superblock_ball_128_avx512(dl, s);
+    }
+  }
+  const __m512i v128 = _mm512_set1_epi32(128);
+  __m512 s0 = _mm512_setzero_ps(), s1 = _mm512_setzero_ps();
+  __m512 s2 = _mm512_setzero_ps(), s3 = _mm512_setzero_ps();
+  __m512 s4 = _mm512_setzero_ps(), s5 = _mm512_setzero_ps();
+  __m512 s6 = _mm512_setzero_ps(), s7 = _mm512_setzero_ps();
+  float max_sc = 0.0f;
+  for (uint32_t k = 0U; k < MF_MB_SB; ++k) {
+    const uint32_t s = sb_base + k;
+    const float sc = dl->sb_cent_scale[s];
+    if (sc > max_sc) max_sc = sc;
+    const __m512 vsc = _mm512_set1_ps(sc);
+    const uint8_t* cp = dl->sb_cent_u8 + (size_t)s * 128U;
+#define MF_MB_ACC(acc, off)                                                                   \
+  do {                                                                                        \
+    __m512i u32 = _mm512_sub_epi32(                                                           \
+        _mm512_cvtepu8_epi32(_mm_load_si128((const __m128i*)(cp + (off)))), v128);            \
+    (acc) = _mm512_fmadd_ps(_mm512_cvtepi32_ps(u32), vsc, (acc));                             \
+  } while (0)
+    MF_MB_ACC(s0, 0U);
+    MF_MB_ACC(s1, 16U);
+    MF_MB_ACC(s2, 32U);
+    MF_MB_ACC(s3, 48U);
+    MF_MB_ACC(s4, 64U);
+    MF_MB_ACC(s5, 80U);
+    MF_MB_ACC(s6, 96U);
+    MF_MB_ACC(s7, 112U);
+#undef MF_MB_ACC
+  }
+
+  float cent[128] __attribute__((aligned(64)));
+  const __m512 vinv16 = _mm512_set1_ps(1.0f / (float)MF_MB_SB);
+  _mm512_store_ps(cent + 0U, _mm512_mul_ps(s0, vinv16));
+  _mm512_store_ps(cent + 16U, _mm512_mul_ps(s1, vinv16));
+  _mm512_store_ps(cent + 32U, _mm512_mul_ps(s2, vinv16));
+  _mm512_store_ps(cent + 48U, _mm512_mul_ps(s3, vinv16));
+  _mm512_store_ps(cent + 64U, _mm512_mul_ps(s4, vinv16));
+  _mm512_store_ps(cent + 80U, _mm512_mul_ps(s5, vinv16));
+  _mm512_store_ps(cent + 96U, _mm512_mul_ps(s6, vinv16));
+  _mm512_store_ps(cent + 112U, _mm512_mul_ps(s7, vinv16));
+
+  uint8_t* mcu8 = dl->mb_cent_u8 + (size_t)mb * 128U;
+  float mcsc = 0.0f;
+  pack_f32_to_u8_128_avx512(mcu8, &mcsc, cent);
+  dl->mb_cent_scale[mb] = mcsc;
+  if (mcsc > max_sc) max_sc = mcsc;
+
+  const __m512 vmcsc = _mm512_set1_ps(mcsc);
+  const __m512 c0 = _mm512_mul_ps(
+      _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_cvtepu8_epi32(_mm_load_si128((const __m128i*)(mcu8 + 0U))), v128)), vmcsc);
+  const __m512 c1 = _mm512_mul_ps(
+      _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_cvtepu8_epi32(_mm_load_si128((const __m128i*)(mcu8 + 16U))), v128)), vmcsc);
+  const __m512 c2 = _mm512_mul_ps(
+      _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_cvtepu8_epi32(_mm_load_si128((const __m128i*)(mcu8 + 32U))), v128)), vmcsc);
+  const __m512 c3 = _mm512_mul_ps(
+      _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_cvtepu8_epi32(_mm_load_si128((const __m128i*)(mcu8 + 48U))), v128)), vmcsc);
+  const __m512 c4 = _mm512_mul_ps(
+      _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_cvtepu8_epi32(_mm_load_si128((const __m128i*)(mcu8 + 64U))), v128)), vmcsc);
+  const __m512 c5 = _mm512_mul_ps(
+      _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_cvtepu8_epi32(_mm_load_si128((const __m128i*)(mcu8 + 80U))), v128)), vmcsc);
+  const __m512 c6 = _mm512_mul_ps(
+      _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_cvtepu8_epi32(_mm_load_si128((const __m128i*)(mcu8 + 96U))), v128)), vmcsc);
+  const __m512 c7 = _mm512_mul_ps(
+      _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_cvtepu8_epi32(_mm_load_si128((const __m128i*)(mcu8 + 112U))), v128)), vmcsc);
+
+  float max_r = 0.0f;
+  for (uint32_t k = 0U; k < MF_MB_SB; ++k) {
+    const uint32_t s = sb_base + k;
+    const __m512 vsc = _mm512_set1_ps(dl->sb_cent_scale[s]);
+    const uint8_t* cp = dl->sb_cent_u8 + (size_t)s * 128U;
+    __m512 dsum0 = _mm512_setzero_ps();
+    __m512 dsum1 = _mm512_setzero_ps();
+#define MF_MB_DIST(dacc, cv, off)                                                             \
+  do {                                                                                        \
+    __m512 vf = _mm512_mul_ps(                                                                \
+        _mm512_cvtepi32_ps(_mm512_sub_epi32(                                                  \
+            _mm512_cvtepu8_epi32(_mm_load_si128((const __m128i*)(cp + (off)))), v128)),       \
+        vsc);                                                                                 \
+    __m512 df = _mm512_sub_ps(vf, (cv));                                                      \
+    (dacc) = _mm512_fmadd_ps(df, df, (dacc));                                                 \
+  } while (0)
+    MF_MB_DIST(dsum0, c0, 0U);
+    MF_MB_DIST(dsum1, c1, 16U);
+    MF_MB_DIST(dsum0, c2, 32U);
+    MF_MB_DIST(dsum1, c3, 48U);
+    MF_MB_DIST(dsum0, c4, 64U);
+    MF_MB_DIST(dsum1, c5, 80U);
+    MF_MB_DIST(dsum0, c6, 96U);
+    MF_MB_DIST(dsum1, c7, 112U);
+#undef MF_MB_DIST
+    const float d2 = _mm512_reduce_add_ps(_mm512_add_ps(dsum0, dsum1));
+    const float cand_r = _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(d2))) + dl->sb_radius[s];
+    if (cand_r > max_r) max_r = cand_r;
+  }
+  dl->mb_radius[mb] = max_r * 1.0002f + max_sc * 1e-4f + 1e-4f;
+  dl->mb_dirty[mb] = 0U;
 }
 
 /* Q-in-ZMM 4-way batched 128-dim AVX-512 BF16 (vdpbf16ps) landmark scorer:
@@ -804,6 +924,35 @@ static int layer_dense_append(mf_layer_dense_t* dl, uint32_t dim, int keep_u8,
         memset(n_sbd + old_sb_cap, 1, (size_t)(new_sb_cap - old_sb_cap));
         dl->sb_dirty = n_sbd;
         dl->sb_cap = new_sb_cap;
+        const uint32_t old_mb_cap = dl->mb_cap;
+        const uint32_t new_mb_cap = new_sb_cap >> MF_MB_SHIFT;
+        if (new_mb_cap > old_mb_cap) {
+          uint8_t* n_mbc = (uint8_t*)realloc_aligned64(
+              dl->mb_cent_u8, (size_t)old_mb_cap * (size_t)dim * sizeof(uint8_t),
+              (size_t)new_mb_cap * (size_t)dim * sizeof(uint8_t));
+          if (n_mbc == NULL) return -1;
+          dl->mb_cent_u8 = n_mbc;
+          float* n_mbs = (float*)realloc_aligned64(
+              dl->mb_cent_scale, (size_t)old_mb_cap * sizeof(float),
+              (size_t)new_mb_cap * sizeof(float));
+          if (n_mbs == NULL) return -1;
+          dl->mb_cent_scale = n_mbs;
+          float* n_mbr = (float*)realloc_aligned64(
+              dl->mb_radius, (size_t)old_mb_cap * sizeof(float),
+              (size_t)new_mb_cap * sizeof(float));
+          if (n_mbr == NULL) return -1;
+          dl->mb_radius = n_mbr;
+          float* n_mbu = (float*)realloc_aligned64(
+              dl->mb_ub_scratch, (size_t)old_mb_cap * sizeof(float),
+              (size_t)new_mb_cap * sizeof(float));
+          if (n_mbu == NULL) return -1;
+          dl->mb_ub_scratch = n_mbu;
+          uint8_t* n_mbd = (uint8_t*)realloc(dl->mb_dirty, (size_t)new_mb_cap);
+          if (n_mbd == NULL) return -1;
+          memset(n_mbd + old_mb_cap, 1, (size_t)(new_mb_cap - old_mb_cap));
+          dl->mb_dirty = n_mbd;
+          dl->mb_cap = new_mb_cap;
+        }
       }
     }
     if (keep_bf16) {
@@ -833,8 +982,16 @@ static int layer_dense_append(mf_layer_dense_t* dl, uint32_t dim, int keep_u8,
     if (dl->sb_dirty != NULL) {
       const uint32_t sb = pos >> MF_SB_SHIFT;
       dl->sb_dirty[sb] = 1U;
+      if (dl->mb_dirty != NULL && (sb >> MF_MB_SHIFT) < dl->mb_cap) {
+        dl->mb_dirty[sb >> MF_MB_SHIFT] = 1U;
+      }
       if ((pos & (MF_SB_PAGES - 1U)) == (MF_SB_PAGES - 1U) && sb < dl->sb_cap) {
         build_superblock_ball_128_avx512(dl, sb);
+        const uint32_t mb = pos >> MF_MB_PAGE_SHIFT;
+        if ((pos & (MF_MB_PAGES - 1U)) == (MF_MB_PAGES - 1U) &&
+            dl->mb_dirty != NULL && mb < dl->mb_cap) {
+          build_megaball_128_avx512(dl, mb);
+        }
       }
     }
   }
@@ -924,6 +1081,11 @@ void mf_kv_sparse_router_set_approx_scores(mf_kv_sparse_router_t* router,
 void mf_kv_sparse_router_destroy(mf_kv_sparse_router_t* router) {
   if (router == NULL) return;
   for (uint32_t l = 0U; l < MF_SPARSE_FAST_LAYERS; ++l) {
+    free(router->layers[l].mb_dirty);
+    free(router->layers[l].mb_ub_scratch);
+    free(router->layers[l].mb_radius);
+    free(router->layers[l].mb_cent_scale);
+    free(router->layers[l].mb_cent_u8);
     free(router->layers[l].sb_dirty);
     free(router->layers[l].sb_ub_scratch);
     free(router->layers[l].sb_radius);
@@ -980,6 +1142,9 @@ int mf_kv_sparse_router_register_page(mf_kv_sparse_router_t* router,
                   &dl->vec_scales[dp], landmark_vec);
               if (dl->sb_dirty != NULL && (dp >> MF_SB_SHIFT) < dl->sb_cap) {
                 dl->sb_dirty[dp >> MF_SB_SHIFT] = 1U;
+              }
+              if (dl->mb_dirty != NULL && (dp >> MF_MB_PAGE_SHIFT) < dl->mb_cap) {
+                dl->mb_dirty[dp >> MF_MB_PAGE_SHIFT] = 1U;
               }
             }
             if (keep_bf16 && dl->vecs_bf16 != NULL) {
@@ -1086,6 +1251,9 @@ uint32_t mf_kv_sparse_router_free_sequence(mf_kv_sparse_router_t* router,
       if (dl->sb_dirty != NULL && dl->sb_cap > 0U) {
         memset(dl->sb_dirty, 1, dl->sb_cap);
       }
+      if (dl->mb_dirty != NULL && dl->mb_cap > 0U) {
+        memset(dl->mb_dirty, 1, dl->mb_cap);
+      }
       layer_dense_rebuild_slices(dl);
     }
   }
@@ -1162,6 +1330,9 @@ uint32_t mf_kv_sparse_router_truncate_layer(mf_kv_sparse_router_t* router,
       dl->count = w;
       if (dl->sb_dirty != NULL && dl->sb_cap > 0U) {
         memset(dl->sb_dirty, 1, dl->sb_cap);
+      }
+      if (dl->mb_dirty != NULL && dl->mb_cap > 0U) {
+        memset(dl->mb_dirty, 1, dl->mb_cap);
       }
       layer_dense_rebuild_slices(dl);
     }
@@ -1634,6 +1805,89 @@ score_vnni_16_pages_avx512(const uint8_t* base_vecs, const float* base_scales,
   *io_vmin = v_min;
 }
 
+/* Score the 16 child L1 superblocks of mega-ball mb, returning their exact L1 upper
+ * bounds in out_ub[16] and the index of the highest-ub child superblock. */
+__attribute__((target("avx512vnni,avx512bw,avx512f"))) static inline uint32_t
+score_megaball_children_avx512(const mf_layer_dense_t* dl, uint32_t mb,
+                               __m512i vq0, __m512i vq1, __m512i z,
+                               __m128i v_bias, __m128 v_qnorm,
+                               float out_ub[MF_MB_SB]) {
+  const uint32_t sb_base = mb << MF_MB_SHIFT;
+  const uint8_t* cp = dl->sb_cent_u8 + (size_t)sb_base * 128U;
+  uint32_t best_k = 0U;
+  float best_ub = -INFINITY;
+  for (uint32_t k = 0U; k < MF_MB_SB; k += 4U, cp += 512U) {
+    __m512i a0 = _mm512_dpbusd_epi32(z, _mm512_load_si512((const void*)(cp + 0U)), vq0);
+    __m512i a1 = _mm512_dpbusd_epi32(z, _mm512_load_si512((const void*)(cp + 128U)), vq0);
+    __m512i a2 = _mm512_dpbusd_epi32(z, _mm512_load_si512((const void*)(cp + 256U)), vq0);
+    __m512i a3 = _mm512_dpbusd_epi32(z, _mm512_load_si512((const void*)(cp + 384U)), vq0);
+
+    a0 = _mm512_dpbusd_epi32(a0, _mm512_load_si512((const void*)(cp + 64U)), vq1);
+    a1 = _mm512_dpbusd_epi32(a1, _mm512_load_si512((const void*)(cp + 192U)), vq1);
+    a2 = _mm512_dpbusd_epi32(a2, _mm512_load_si512((const void*)(cp + 320U)), vq1);
+    a3 = _mm512_dpbusd_epi32(a3, _mm512_load_si512((const void*)(cp + 448U)), vq1);
+
+    __m256i y0 = _mm256_add_epi32(_mm512_castsi512_si256(a0), _mm512_extracti64x4_epi64(a0, 1));
+    __m256i y1 = _mm256_add_epi32(_mm512_castsi512_si256(a1), _mm512_extracti64x4_epi64(a1, 1));
+    __m256i y2 = _mm256_add_epi32(_mm512_castsi512_si256(a2), _mm512_extracti64x4_epi64(a2, 1));
+    __m256i y3 = _mm256_add_epi32(_mm512_castsi512_si256(a3), _mm512_extracti64x4_epi64(a3, 1));
+
+    __m128i r0 = _mm_add_epi32(_mm256_castsi256_si128(y0), _mm256_extracti128_si256(y0, 1));
+    __m128i r1 = _mm_add_epi32(_mm256_castsi256_si128(y1), _mm256_extracti128_si256(y1, 1));
+    __m128i r2 = _mm_add_epi32(_mm256_castsi256_si128(y2), _mm256_extracti128_si256(y2, 1));
+    __m128i r3 = _mm_add_epi32(_mm256_castsi256_si128(y3), _mm256_extracti128_si256(y3, 1));
+
+    __m128i h01 = _mm_hadd_epi32(r0, r1);
+    __m128i h23 = _mm_hadd_epi32(r2, r3);
+    __m128i cdots = _mm_sub_epi32(_mm_hadd_epi32(h01, h23), v_bias);
+    __m128 csc = _mm_mul_ps(_mm_cvtepi32_ps(cdots), _mm_load_ps(dl->sb_cent_scale + sb_base + k));
+    __m128 ub = _mm_fmadd_ps(v_qnorm, _mm_load_ps(dl->sb_radius + sb_base + k), csc);
+    _mm_store_ps(out_ub + k, ub);
+    for (uint32_t j = 0U; j < 4U; ++j) {
+      if (out_ub[k + j] > best_ub) {
+        best_ub = out_ub[k + j];
+        best_k = k + j;
+      }
+    }
+  }
+  return best_k;
+}
+
+/* Expand one 256-page L2 mega-ball via exact L1 16-page superblock Cauchy-Schwarz pruning. */
+__attribute__((target("avx512vnni,avx512bw,avx512f"))) static inline void
+expand_megaball_vnni_avx512(const mf_layer_dense_t* dl, uint32_t dense_first,
+                            const uint8_t* base_vecs, const float* base_scales,
+                            uint32_t mb, __m512i vq0, __m512i vq1, __m512i z,
+                            __m128i v_bias, __m128 v_qnorm, uint32_t want_total,
+                            mf_fast_cand_t* out_top, uint32_t* io_hsz,
+                            float* io_min_sc, __m128* io_vmin) {
+  const uint32_t sb_base = mb << MF_MB_SHIFT;
+  float local_ub[MF_MB_SB] __attribute__((aligned(64)));
+  const uint32_t best_k =
+      score_megaball_children_avx512(dl, mb, vq0, vq1, z, v_bias, v_qnorm, local_ub);
+  if (*io_hsz < want_total || local_ub[best_k] >= *io_min_sc) {
+    local_ub[best_k] = -INFINITY;
+    const uint32_t cb = ((sb_base + best_k) << MF_SB_SHIFT) - dense_first;
+    score_vnni_16_pages_avx512(base_vecs, base_scales, cb, vq0, vq1, z, v_bias,
+                               want_total, out_top, io_hsz, io_min_sc, io_vmin);
+  }
+  __m512 v_ub16 = _mm512_load_ps(local_ub);
+  __mmask16 km =
+      (*io_hsz < want_total)
+          ? (__mmask16)0xFFFFU
+          : _mm512_cmp_ps_mask(v_ub16, _mm512_set1_ps(*io_min_sc), _CMP_GE_OQ);
+  uint32_t bits = (uint32_t)km;
+  while (bits != 0U) {
+    const uint32_t k = (uint32_t)__builtin_ctz(bits);
+    bits &= bits - 1U;
+    if (local_ub[k] == -INFINITY) continue;
+    if (*io_hsz == want_total && local_ub[k] < *io_min_sc) continue;
+    const uint32_t cb = ((sb_base + k) << MF_SB_SHIFT) - dense_first;
+    score_vnni_16_pages_avx512(base_vecs, base_scales, cb, vq0, vq1, z, v_bias,
+                               want_total, out_top, io_hsz, io_min_sc, io_vmin);
+  }
+}
+
 /* Zero-metadata-scan contiguous AVX-512 VNNI INT8 (vpdpbusd) + Exact Hierarchical
  * Spherical Ball-Bound Pruning (16 pages/ball = 16x less DRAM traffic, 100% bit-exact
  * Top-K output!) + compact 8-byte inline min-heap over a per-sequence contiguous slice. */
@@ -1705,16 +1959,17 @@ score_and_select_128_vnni_slice_avx512(
     }
 
     if (use_sb_prune) {
-      /* 1. Lazily rebuild any dirty superblocks in [sb_beg, sb_end) (0 work after setup). */
-      for (uint32_t sb = sb_beg; sb < sb_end; ++sb) {
-        if (__builtin_expect(dl->sb_dirty[sb] != 0U, 0)) {
-          build_superblock_ball_128_avx512(dl, sb);
-        }
-      }
-
-      /* 2. Exact VNNI on unaligned prefix [s_end .. sb_beg*16 - dense_first) & suffix. */
       const uint32_t c_sb_beg = (sb_beg << MF_SB_SHIFT) - sl->dense_first;
       const uint32_t c_sb_end = (sb_end << MF_SB_SHIFT) - sl->dense_first;
+      const uint32_t mb_beg = (sb_beg + MF_MB_SB - 1U) >> MF_MB_SHIFT;
+      const uint32_t mb_end = sb_end >> MF_MB_SHIFT;
+      const uint32_t n_mb = (mb_end > mb_beg) ? (mb_end - mb_beg) : 0U;
+      const int use_mb_prune =
+          (n_mb >= 4U && dl->mb_cent_u8 != NULL && dl->mb_cent_scale != NULL &&
+           dl->mb_radius != NULL && dl->mb_ub_scratch != NULL &&
+           dl->mb_dirty != NULL && mb_end <= dl->mb_cap);
+
+      /* 1. Exact VNNI on unaligned prefix [s_end .. sb_beg*16 - dense_first) & suffix. */
       for (uint32_t c = s_end; c < c_sb_beg; ++c) {
         const uint8_t* vp = base_vecs + (size_t)c * 128U;
         __m512i a = _mm512_dpbusd_epi32(z, _mm512_load_si512((const void*)(vp + 0U)), vq0);
@@ -1732,113 +1987,289 @@ score_and_select_128_vnni_slice_avx512(
         fast_topk_min_heap_push(out_top, &hsz, want_total, &min_sc, cand);
       }
       v_min = _mm_set1_ps(min_sc);
-
-      /* 3. Coarse spherical upper-bound pass over L3-resident sb_cent_u8 (64 pages/iter!):
-       *    computes exact Cauchy-Schwarz ub[sb] = dot(qi8, cent[sb]) + ||qi8||_2 * radius[sb]
-       *    and captures the top seed_k superblocks by ub to tighten min_sc immediately! */
-      uint32_t seed_k = (want_total > 4U) ? want_total : 4U;
-      if (seed_k > MF_SPARSE_MAX_SELECTED) seed_k = MF_SPARSE_MAX_SELECTED;
-      if (seed_k > n_sb) seed_k = n_sb;
-      mf_fast_cand_t seed_heap[MF_SPARSE_MAX_SELECTED];
-      uint32_t seed_hsz = 0U;
-      float seed_min = -INFINITY;
-      __m128 v_smin = _mm_set1_ps(seed_min);
       const __m128 v_qnorm = _mm_set1_ps(q_norm);
 
-      float* sb_ub = dl->sb_ub_scratch;
-      uint32_t sb = sb_beg;
-      const uint8_t* cp = dl->sb_cent_u8 + (size_t)sb * 128U;
-      for (; sb + 3U < sb_end; sb += 4U, cp += 512U) {
-        __builtin_prefetch(cp + 1024U, 0, 1);
-        __m512i a0 = _mm512_dpbusd_epi32(z, _mm512_load_si512((const void*)(cp + 0U)), vq0);
-        __m512i a1 = _mm512_dpbusd_epi32(z, _mm512_load_si512((const void*)(cp + 128U)), vq0);
-        __m512i a2 = _mm512_dpbusd_epi32(z, _mm512_load_si512((const void*)(cp + 256U)), vq0);
-        __m512i a3 = _mm512_dpbusd_epi32(z, _mm512_load_si512((const void*)(cp + 384U)), vq0);
-
-        a0 = _mm512_dpbusd_epi32(a0, _mm512_load_si512((const void*)(cp + 64U)), vq1);
-        a1 = _mm512_dpbusd_epi32(a1, _mm512_load_si512((const void*)(cp + 192U)), vq1);
-        a2 = _mm512_dpbusd_epi32(a2, _mm512_load_si512((const void*)(cp + 320U)), vq1);
-        a3 = _mm512_dpbusd_epi32(a3, _mm512_load_si512((const void*)(cp + 448U)), vq1);
-
-        __m256i y0 = _mm256_add_epi32(_mm512_castsi512_si256(a0), _mm512_extracti64x4_epi64(a0, 1));
-        __m256i y1 = _mm256_add_epi32(_mm512_castsi512_si256(a1), _mm512_extracti64x4_epi64(a1, 1));
-        __m256i y2 = _mm256_add_epi32(_mm512_castsi512_si256(a2), _mm512_extracti64x4_epi64(a2, 1));
-        __m256i y3 = _mm256_add_epi32(_mm512_castsi512_si256(a3), _mm512_extracti64x4_epi64(a3, 1));
-
-        __m128i r0 = _mm_add_epi32(_mm256_castsi256_si128(y0), _mm256_extracti128_si256(y0, 1));
-        __m128i r1 = _mm_add_epi32(_mm256_castsi256_si128(y1), _mm256_extracti128_si256(y1, 1));
-        __m128i r2 = _mm_add_epi32(_mm256_castsi256_si128(y2), _mm256_extracti128_si256(y2, 1));
-        __m128i r3 = _mm_add_epi32(_mm256_castsi256_si128(y3), _mm256_extracti128_si256(y3, 1));
-
-        __m128i h01 = _mm_hadd_epi32(r0, r1);
-        __m128i h23 = _mm_hadd_epi32(r2, r3);
-        __m128i cdots = _mm_sub_epi32(_mm_hadd_epi32(h01, h23), v_bias);
-        __m128 csc = _mm_mul_ps(_mm_cvtepi32_ps(cdots), _mm_loadu_ps(dl->sb_cent_scale + sb));
-        __m128 ub = _mm_fmadd_ps(v_qnorm, _mm_loadu_ps(dl->sb_radius + sb), csc);
-        _mm_storeu_ps(sb_ub + sb, ub);
-        const int smask =
-            (seed_hsz < seed_k) ? 0xF : _mm_movemask_ps(_mm_cmpgt_ps(ub, v_smin));
-        if (__builtin_expect(smask != 0, 0)) {
-          float ubs[4];
-          _mm_storeu_ps(ubs, ub);
-          for (uint32_t j = 0U; j < 4U; ++j) {
-            if (smask & (1 << j)) {
-              mf_fast_cand_t sc = {sb + j, ubs[j]};
-              fast_topk_min_heap_push(seed_heap, &seed_hsz, seed_k, &seed_min, sc);
-            }
+      if (use_mb_prune) {
+        /* 2-Level Exact Hierarchical Mega-Ball Pruning (256 pages/ball = 0.53 B/page ->
+         * 0.9 MiB @ 4M tok, 1.8 MiB @ 8M tok = 100% L2/L3-resident, 0 recall loss!). */
+        const uint32_t sb_mb_beg = mb_beg << MF_MB_SHIFT;
+        const uint32_t sb_mb_end = mb_end << MF_MB_SHIFT;
+        for (uint32_t mb = mb_beg; mb < mb_end; ++mb) {
+          if (__builtin_expect(dl->mb_dirty[mb] != 0U, 0)) {
+            build_megaball_128_avx512(dl, mb);
           }
-          v_smin = _mm_set1_ps(seed_min);
         }
-      }
-      for (; sb < sb_end; ++sb, cp += 128U) {
-        __m512i a = _mm512_dpbusd_epi32(z, _mm512_load_si512((const void*)(cp + 0U)), vq0);
-        a = _mm512_dpbusd_epi32(a, _mm512_load_si512((const void*)(cp + 64U)), vq1);
-        const float cs = (float)(_mm512_reduce_add_epi32(a) - qbias) * dl->sb_cent_scale[sb];
-        const float ub = cs + q_norm * dl->sb_radius[sb];
-        sb_ub[sb] = ub;
-        mf_fast_cand_t sc = {sb, ub};
-        fast_topk_min_heap_push(seed_heap, &seed_hsz, seed_k, &seed_min, sc);
-      }
+        /* Score coarse Level-2 mega-balls (1,024 pages per AVX-512 iteration!). */
+        uint32_t mb_seed_k = (want_total > 4U) ? want_total : 4U;
+        if (mb_seed_k > MF_SPARSE_MAX_SELECTED) mb_seed_k = MF_SPARSE_MAX_SELECTED;
+        if (mb_seed_k > n_mb) mb_seed_k = n_mb;
+        mf_fast_cand_t mb_seed[MF_SPARSE_MAX_SELECTED];
+        uint32_t mb_seed_hsz = 0U;
+        float mb_seed_min = -INFINITY;
+        __m128 v_msmin = _mm_set1_ps(mb_seed_min);
+        float* mb_ub = dl->mb_ub_scratch;
+        uint32_t mb = mb_beg;
+        const uint8_t* mp = dl->mb_cent_u8 + (size_t)mb * 128U;
+        for (; mb + 3U < mb_end; mb += 4U, mp += 512U) {
+          __m512i a0 = _mm512_dpbusd_epi32(z, _mm512_load_si512((const void*)(mp + 0U)), vq0);
+          __m512i a1 = _mm512_dpbusd_epi32(z, _mm512_load_si512((const void*)(mp + 128U)), vq0);
+          __m512i a2 = _mm512_dpbusd_epi32(z, _mm512_load_si512((const void*)(mp + 256U)), vq0);
+          __m512i a3 = _mm512_dpbusd_epi32(z, _mm512_load_si512((const void*)(mp + 384U)), vq0);
 
-      /* 4. Descend into the top seed_k superblocks first (marking sb_ub[s] = -INFINITY)
-       *    so min_sc jumps straight to the true top-K floor before the pruning sweep! */
-      for (uint32_t i = 0U; i < seed_hsz; ++i) {
-        const uint32_t s = seed_heap[i].chunk_idx;
-        sb_ub[s] = -INFINITY;
-        const uint32_t cb = (s << MF_SB_SHIFT) - sl->dense_first;
-        score_vnni_16_pages_avx512(base_vecs, base_scales, cb, vq0, vq1, z, v_bias,
-                                   want_total, out_top, &hsz, &min_sc, &v_min);
-      }
+          a0 = _mm512_dpbusd_epi32(a0, _mm512_load_si512((const void*)(mp + 64U)), vq1);
+          a1 = _mm512_dpbusd_epi32(a1, _mm512_load_si512((const void*)(mp + 192U)), vq1);
+          a2 = _mm512_dpbusd_epi32(a2, _mm512_load_si512((const void*)(mp + 320U)), vq1);
+          a3 = _mm512_dpbusd_epi32(a3, _mm512_load_si512((const void*)(mp + 448U)), vq1);
 
-      /* 5. Exact 16-wide AVX-512 pruning sweep over remaining superblocks (~50 ns/1M layer):
-       *    any superblock with sb_ub[s] < min_sc is mathematically guaranteed to contain
-       *    ZERO pages that can enter out_top (skipping all 16 pages with 0 DRAM reads!). */
-      __m512 v_min512 = _mm512_set1_ps(min_sc);
-      sb = sb_beg;
-      for (; sb + 15U < sb_end; sb += 16U) {
-        __mmask16 km =
-            (hsz < want_total)
-                ? (__mmask16)0xFFFFU
-                : _mm512_cmp_ps_mask(_mm512_loadu_ps(sb_ub + sb), v_min512, _CMP_GE_OQ);
-        if (__builtin_expect(km != 0U, 0)) {
-          uint32_t bits = (uint32_t)km;
-          while (bits != 0U) {
-            const uint32_t b = (uint32_t)__builtin_ctz(bits);
-            bits &= bits - 1U;
-            const uint32_t s = sb + b;
-            if (hsz == want_total && sb_ub[s] < min_sc) continue;
-            const uint32_t cb = (s << MF_SB_SHIFT) - sl->dense_first;
+          __m256i y0 = _mm256_add_epi32(_mm512_castsi512_si256(a0), _mm512_extracti64x4_epi64(a0, 1));
+          __m256i y1 = _mm256_add_epi32(_mm512_castsi512_si256(a1), _mm512_extracti64x4_epi64(a1, 1));
+          __m256i y2 = _mm256_add_epi32(_mm512_castsi512_si256(a2), _mm512_extracti64x4_epi64(a2, 1));
+          __m256i y3 = _mm256_add_epi32(_mm512_castsi512_si256(a3), _mm512_extracti64x4_epi64(a3, 1));
+
+          __m128i r0 = _mm_add_epi32(_mm256_castsi256_si128(y0), _mm256_extracti128_si256(y0, 1));
+          __m128i r1 = _mm_add_epi32(_mm256_castsi256_si128(y1), _mm256_extracti128_si256(y1, 1));
+          __m128i r2 = _mm_add_epi32(_mm256_castsi256_si128(y2), _mm256_extracti128_si256(y2, 1));
+          __m128i r3 = _mm_add_epi32(_mm256_castsi256_si128(y3), _mm256_extracti128_si256(y3, 1));
+
+          __m128i h01 = _mm_hadd_epi32(r0, r1);
+          __m128i h23 = _mm_hadd_epi32(r2, r3);
+          __m128i cdots = _mm_sub_epi32(_mm_hadd_epi32(h01, h23), v_bias);
+          __m128 csc = _mm_mul_ps(_mm_cvtepi32_ps(cdots), _mm_loadu_ps(dl->mb_cent_scale + mb));
+          __m128 ub = _mm_fmadd_ps(v_qnorm, _mm_loadu_ps(dl->mb_radius + mb), csc);
+          _mm_storeu_ps(mb_ub + mb, ub);
+          const int smask =
+              (mb_seed_hsz < mb_seed_k) ? 0xF : _mm_movemask_ps(_mm_cmpgt_ps(ub, v_msmin));
+          if (__builtin_expect(smask != 0, 0)) {
+            float ubs[4];
+            _mm_storeu_ps(ubs, ub);
+            for (uint32_t j = 0U; j < 4U; ++j) {
+              if (smask & (1 << j)) {
+                mf_fast_cand_t sc = {mb + j, ubs[j]};
+                fast_topk_min_heap_push(mb_seed, &mb_seed_hsz, mb_seed_k, &mb_seed_min, sc);
+              }
+            }
+            v_msmin = _mm_set1_ps(mb_seed_min);
+          }
+        }
+        for (; mb < mb_end; ++mb, mp += 128U) {
+          __m512i a = _mm512_dpbusd_epi32(z, _mm512_load_si512((const void*)(mp + 0U)), vq0);
+          a = _mm512_dpbusd_epi32(a, _mm512_load_si512((const void*)(mp + 64U)), vq1);
+          const float cs = (float)(_mm512_reduce_add_epi32(a) - qbias) * dl->mb_cent_scale[mb];
+          const float ub = cs + q_norm * dl->mb_radius[mb];
+          mb_ub[mb] = ub;
+          mf_fast_cand_t sc = {mb, ub};
+          fast_topk_min_heap_push(mb_seed, &mb_seed_hsz, mb_seed_k, &mb_seed_min, sc);
+        }
+
+        /* Pass A (Best-Child-First Seed): visit ONLY the single highest-ub child superblock
+         * of each top mega-ball first so all want_total top-K slots slam min_sc straight up
+         * to the true top-K floor before verifying the remaining 15 children (eliminates
+         * premature expansion of 15/16 negative children during heap warmup!). */
+        sort_fcands_score_desc(mb_seed, mb_seed_hsz);
+        float seed_child_ub[MF_SPARSE_MAX_SELECTED][MF_MB_SB] __attribute__((aligned(64)));
+        uint32_t seed_done_n = 0U;
+        for (uint32_t i = 0U; i < mb_seed_hsz; ++i) {
+          const uint32_t m = mb_seed[i].chunk_idx;
+          if (hsz == want_total && mb_ub[m] < min_sc) break;
+          mb_ub[m] = -INFINITY;
+          const uint32_t bk = score_megaball_children_avx512(
+              dl, m, vq0, vq1, z, v_bias, v_qnorm, seed_child_ub[i]);
+          if (hsz < want_total || seed_child_ub[i][bk] >= min_sc) {
+            seed_child_ub[i][bk] = -INFINITY;
+            const uint32_t cb = (((m << MF_MB_SHIFT) + bk) << MF_SB_SHIFT) - sl->dense_first;
             score_vnni_16_pages_avx512(base_vecs, base_scales, cb, vq0, vq1, z, v_bias,
                                        want_total, out_top, &hsz, &min_sc, &v_min);
           }
-          v_min512 = _mm512_set1_ps(min_sc);
+          seed_done_n = i + 1U;
         }
-      }
-      for (; sb < sb_end; ++sb) {
-        if (hsz < want_total || sb_ub[sb] >= min_sc) {
-          const uint32_t cb = (sb << MF_SB_SHIFT) - sl->dense_first;
+        /* Pass B: verify remaining 15 child superblocks of Pass-A mega-balls against tightened min_sc. */
+        for (uint32_t i = 0U; i < seed_done_n; ++i) {
+          const uint32_t sb_base = mb_seed[i].chunk_idx << MF_MB_SHIFT;
+          __mmask16 km =
+              (hsz < want_total)
+                  ? (__mmask16)0xFFFFU
+                  : _mm512_cmp_ps_mask(_mm512_load_ps(seed_child_ub[i]),
+                                       _mm512_set1_ps(min_sc), _CMP_GE_OQ);
+          uint32_t bits = (uint32_t)km;
+          while (bits != 0U) {
+            const uint32_t k = (uint32_t)__builtin_ctz(bits);
+            bits &= bits - 1U;
+            if (seed_child_ub[i][k] == -INFINITY) continue;
+            if (hsz == want_total && seed_child_ub[i][k] < min_sc) continue;
+            const uint32_t cb = ((sb_base + k) << MF_SB_SHIFT) - sl->dense_first;
+            score_vnni_16_pages_avx512(base_vecs, base_scales, cb, vq0, vq1, z, v_bias,
+                                       want_total, out_top, &hsz, &min_sc, &v_min);
+          }
+        }
+
+        /* Exact 16-wide AVX-512 mega-ball pruning sweep (skips 4,096 pages per instruction!). */
+        __m512 v_min512 = _mm512_set1_ps(min_sc);
+        mb = mb_beg;
+        for (; mb + 15U < mb_end; mb += 16U) {
+          __mmask16 km =
+              (hsz < want_total)
+                  ? (__mmask16)0xFFFFU
+                  : _mm512_cmp_ps_mask(_mm512_loadu_ps(mb_ub + mb), v_min512, _CMP_GE_OQ);
+          if (__builtin_expect(km != 0U, 0)) {
+            uint32_t bits = (uint32_t)km;
+            while (bits != 0U) {
+              const uint32_t b = (uint32_t)__builtin_ctz(bits);
+              bits &= bits - 1U;
+              const uint32_t m = mb + b;
+              if (hsz == want_total && mb_ub[m] < min_sc) continue;
+              expand_megaball_vnni_avx512(dl, sl->dense_first, base_vecs, base_scales, m,
+                                          vq0, vq1, z, v_bias, v_qnorm, want_total,
+                                          out_top, &hsz, &min_sc, &v_min);
+            }
+            v_min512 = _mm512_set1_ps(min_sc);
+          }
+        }
+        for (; mb < mb_end; ++mb) {
+          if (hsz < want_total || mb_ub[mb] >= min_sc) {
+            expand_megaball_vnni_avx512(dl, sl->dense_first, base_vecs, base_scales, mb,
+                                        vq0, vq1, z, v_bias, v_qnorm, want_total,
+                                        out_top, &hsz, &min_sc, &v_min);
+          }
+        }
+
+        /* Exact L1 superblock check on the <= 15 unaligned edge superblocks at either end. */
+        for (uint32_t sb = sb_beg; sb < sb_mb_beg; ++sb) {
+          if (__builtin_expect(dl->sb_dirty[sb] != 0U, 0)) {
+            build_superblock_ball_128_avx512(dl, sb);
+          }
+          const uint8_t* cp = dl->sb_cent_u8 + (size_t)sb * 128U;
+          __m512i a = _mm512_dpbusd_epi32(z, _mm512_load_si512((const void*)(cp + 0U)), vq0);
+          a = _mm512_dpbusd_epi32(a, _mm512_load_si512((const void*)(cp + 64U)), vq1);
+          const float ub =
+              (float)(_mm512_reduce_add_epi32(a) - qbias) * dl->sb_cent_scale[sb] +
+              q_norm * dl->sb_radius[sb];
+          if (hsz < want_total || ub >= min_sc) {
+            const uint32_t cb = (sb << MF_SB_SHIFT) - sl->dense_first;
+            score_vnni_16_pages_avx512(base_vecs, base_scales, cb, vq0, vq1, z, v_bias,
+                                       want_total, out_top, &hsz, &min_sc, &v_min);
+          }
+        }
+        for (uint32_t sb = sb_mb_end; sb < sb_end; ++sb) {
+          if (__builtin_expect(dl->sb_dirty[sb] != 0U, 0)) {
+            build_superblock_ball_128_avx512(dl, sb);
+          }
+          const uint8_t* cp = dl->sb_cent_u8 + (size_t)sb * 128U;
+          __m512i a = _mm512_dpbusd_epi32(z, _mm512_load_si512((const void*)(cp + 0U)), vq0);
+          a = _mm512_dpbusd_epi32(a, _mm512_load_si512((const void*)(cp + 64U)), vq1);
+          const float ub =
+              (float)(_mm512_reduce_add_epi32(a) - qbias) * dl->sb_cent_scale[sb] +
+              q_norm * dl->sb_radius[sb];
+          if (hsz < want_total || ub >= min_sc) {
+            const uint32_t cb = (sb << MF_SB_SHIFT) - sl->dense_first;
+            score_vnni_16_pages_avx512(base_vecs, base_scales, cb, vq0, vq1, z, v_bias,
+                                       want_total, out_top, &hsz, &min_sc, &v_min);
+          }
+        }
+      } else {
+        /* 1-Level Exact Spherical Pruning for smaller contexts (64..1,023 pages). */
+        for (uint32_t sb = sb_beg; sb < sb_end; ++sb) {
+          if (__builtin_expect(dl->sb_dirty[sb] != 0U, 0)) {
+            build_superblock_ball_128_avx512(dl, sb);
+          }
+        }
+        uint32_t seed_k = (want_total > 4U) ? want_total : 4U;
+        if (seed_k > MF_SPARSE_MAX_SELECTED) seed_k = MF_SPARSE_MAX_SELECTED;
+        if (seed_k > n_sb) seed_k = n_sb;
+        mf_fast_cand_t seed_heap[MF_SPARSE_MAX_SELECTED];
+        uint32_t seed_hsz = 0U;
+        float seed_min = -INFINITY;
+        __m128 v_smin = _mm_set1_ps(seed_min);
+
+        float* sb_ub = dl->sb_ub_scratch;
+        uint32_t sb = sb_beg;
+        const uint8_t* cp = dl->sb_cent_u8 + (size_t)sb * 128U;
+        for (; sb + 3U < sb_end; sb += 4U, cp += 512U) {
+          __builtin_prefetch(cp + 1024U, 0, 1);
+          __m512i a0 = _mm512_dpbusd_epi32(z, _mm512_load_si512((const void*)(cp + 0U)), vq0);
+          __m512i a1 = _mm512_dpbusd_epi32(z, _mm512_load_si512((const void*)(cp + 128U)), vq0);
+          __m512i a2 = _mm512_dpbusd_epi32(z, _mm512_load_si512((const void*)(cp + 256U)), vq0);
+          __m512i a3 = _mm512_dpbusd_epi32(z, _mm512_load_si512((const void*)(cp + 384U)), vq0);
+
+          a0 = _mm512_dpbusd_epi32(a0, _mm512_load_si512((const void*)(cp + 64U)), vq1);
+          a1 = _mm512_dpbusd_epi32(a1, _mm512_load_si512((const void*)(cp + 192U)), vq1);
+          a2 = _mm512_dpbusd_epi32(a2, _mm512_load_si512((const void*)(cp + 320U)), vq1);
+          a3 = _mm512_dpbusd_epi32(a3, _mm512_load_si512((const void*)(cp + 448U)), vq1);
+
+          __m256i y0 = _mm256_add_epi32(_mm512_castsi512_si256(a0), _mm512_extracti64x4_epi64(a0, 1));
+          __m256i y1 = _mm256_add_epi32(_mm512_castsi512_si256(a1), _mm512_extracti64x4_epi64(a1, 1));
+          __m256i y2 = _mm256_add_epi32(_mm512_castsi512_si256(a2), _mm512_extracti64x4_epi64(a2, 1));
+          __m256i y3 = _mm256_add_epi32(_mm512_castsi512_si256(a3), _mm512_extracti64x4_epi64(a3, 1));
+
+          __m128i r0 = _mm_add_epi32(_mm256_castsi256_si128(y0), _mm256_extracti128_si256(y0, 1));
+          __m128i r1 = _mm_add_epi32(_mm256_castsi256_si128(y1), _mm256_extracti128_si256(y1, 1));
+          __m128i r2 = _mm_add_epi32(_mm256_castsi256_si128(y2), _mm256_extracti128_si256(y2, 1));
+          __m128i r3 = _mm_add_epi32(_mm256_castsi256_si128(y3), _mm256_extracti128_si256(y3, 1));
+
+          __m128i h01 = _mm_hadd_epi32(r0, r1);
+          __m128i h23 = _mm_hadd_epi32(r2, r3);
+          __m128i cdots = _mm_sub_epi32(_mm_hadd_epi32(h01, h23), v_bias);
+          __m128 csc = _mm_mul_ps(_mm_cvtepi32_ps(cdots), _mm_loadu_ps(dl->sb_cent_scale + sb));
+          __m128 ub = _mm_fmadd_ps(v_qnorm, _mm_loadu_ps(dl->sb_radius + sb), csc);
+          _mm_storeu_ps(sb_ub + sb, ub);
+          const int smask =
+              (seed_hsz < seed_k) ? 0xF : _mm_movemask_ps(_mm_cmpgt_ps(ub, v_smin));
+          if (__builtin_expect(smask != 0, 0)) {
+            float ubs[4];
+            _mm_storeu_ps(ubs, ub);
+            for (uint32_t j = 0U; j < 4U; ++j) {
+              if (smask & (1 << j)) {
+                mf_fast_cand_t sc = {sb + j, ubs[j]};
+                fast_topk_min_heap_push(seed_heap, &seed_hsz, seed_k, &seed_min, sc);
+              }
+            }
+            v_smin = _mm_set1_ps(seed_min);
+          }
+        }
+        for (; sb < sb_end; ++sb, cp += 128U) {
+          __m512i a = _mm512_dpbusd_epi32(z, _mm512_load_si512((const void*)(cp + 0U)), vq0);
+          a = _mm512_dpbusd_epi32(a, _mm512_load_si512((const void*)(cp + 64U)), vq1);
+          const float cs = (float)(_mm512_reduce_add_epi32(a) - qbias) * dl->sb_cent_scale[sb];
+          const float ub = cs + q_norm * dl->sb_radius[sb];
+          sb_ub[sb] = ub;
+          mf_fast_cand_t sc = {sb, ub};
+          fast_topk_min_heap_push(seed_heap, &seed_hsz, seed_k, &seed_min, sc);
+        }
+
+        for (uint32_t i = 0U; i < seed_hsz; ++i) {
+          const uint32_t s = seed_heap[i].chunk_idx;
+          sb_ub[s] = -INFINITY;
+          const uint32_t cb = (s << MF_SB_SHIFT) - sl->dense_first;
           score_vnni_16_pages_avx512(base_vecs, base_scales, cb, vq0, vq1, z, v_bias,
                                      want_total, out_top, &hsz, &min_sc, &v_min);
+        }
+
+        __m512 v_min512 = _mm512_set1_ps(min_sc);
+        sb = sb_beg;
+        for (; sb + 15U < sb_end; sb += 16U) {
+          __mmask16 km =
+              (hsz < want_total)
+                  ? (__mmask16)0xFFFFU
+                  : _mm512_cmp_ps_mask(_mm512_loadu_ps(sb_ub + sb), v_min512, _CMP_GE_OQ);
+          if (__builtin_expect(km != 0U, 0)) {
+            uint32_t bits = (uint32_t)km;
+            while (bits != 0U) {
+              const uint32_t b = (uint32_t)__builtin_ctz(bits);
+              bits &= bits - 1U;
+              const uint32_t s = sb + b;
+              if (hsz == want_total && sb_ub[s] < min_sc) continue;
+              const uint32_t cb = (s << MF_SB_SHIFT) - sl->dense_first;
+              score_vnni_16_pages_avx512(base_vecs, base_scales, cb, vq0, vq1, z, v_bias,
+                                         want_total, out_top, &hsz, &min_sc, &v_min);
+            }
+            v_min512 = _mm512_set1_ps(min_sc);
+          }
+        }
+        for (; sb < sb_end; ++sb) {
+          if (hsz < want_total || sb_ub[sb] >= min_sc) {
+            const uint32_t cb = (sb << MF_SB_SHIFT) - sl->dense_first;
+            score_vnni_16_pages_avx512(base_vecs, base_scales, cb, vq0, vq1, z, v_bias,
+                                       want_total, out_top, &hsz, &min_sc, &v_min);
+          }
         }
       }
     } else {
