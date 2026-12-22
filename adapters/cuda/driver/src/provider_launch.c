@@ -1074,7 +1074,8 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
         compiled_matmul_name = target_op == MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_BF16_V1
                                    ? "matmul-rect-bf16"
                                    : "matmul-rect-f16";
-      } else {
+      } else if (descriptor[3] >= UINT32_C(4) || descriptor[4] >= UINT32_C(4) ||
+                 descriptor[5] >= UINT32_C(4)) {
         const int is_bf16_mm = (target_op == MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_BF16_V1);
         descriptor[9] = alpha_f32_bits;
         descriptor[10] = beta_f32_bits;
@@ -1162,7 +1163,8 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
         compiled_matmul_ptx = mf_pytorch_baseline_matmulrectf32_ptx;
         compiled_matmul_ptx_size = sizeof(mf_pytorch_baseline_matmulrectf32_ptx) - 1U;
         compiled_matmul_name = "matmul-rect-f32";
-      } else {
+      } else if (descriptor[3] >= UINT32_C(4) || descriptor[4] >= UINT32_C(4) ||
+                 descriptor[5] >= UINT32_C(4)) {
         descriptor[9] = alpha_f32_bits;
         descriptor[10] = beta_f32_bits;
         compiled_matmul = with_bias != UINT32_C(0) ? 7 : 6;
