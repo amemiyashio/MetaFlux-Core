@@ -261,6 +261,41 @@ if(BUILD_TESTING AND METAFLUX_BUILD_TESTS)
         ENVIRONMENT "LD_LIBRARY_PATH=${METAFLUX_VULKAN_TEST_LD_LIBRARY_PATH}"
     )
   endif()
+
+  if(
+    METAFLUX_DAEMON_VULKAN_EXECUTION
+    AND TARGET MetaFlux::ExecutionVulkanWorker
+    AND TARGET MetaFlux::RuntimeExecution
+    AND TARGET MetaFlux::TransportKvStore
+    AND TARGET MetaFlux::CompilerCore
+    AND TARGET MetaFlux::CompilerPtx
+    AND TARGET MetaFlux::CompilerVulkan
+  )
+    add_executable(metaflux_vulkan_worker_nvme_ooc_test architecture/vulkan_worker_nvme_ooc.cpp)
+    target_link_libraries(
+      metaflux_vulkan_worker_nvme_ooc_test
+      PRIVATE
+        MetaFlux::ExecutionVulkanWorker
+        MetaFlux::RuntimeExecution
+        MetaFlux::TransportKvStore
+        MetaFlux::CompilerCore
+        MetaFlux::CompilerPtx
+        MetaFlux::CompilerVulkan
+    )
+    metaflux_configure_target(metaflux_vulkan_worker_nvme_ooc_test CXX)
+    add_test(
+      NAME metaflux.architecture-integration.vulkan-worker-nvme-ooc
+      COMMAND metaflux_vulkan_worker_nvme_ooc_test
+    )
+    set_tests_properties(
+      metaflux.architecture-integration.vulkan-worker-nvme-ooc
+      PROPERTIES
+        LABELS "architecture;vulkan;nvme;integration"
+        ENVIRONMENT "METAFLUX_VULKAN_EXECUTION=1"
+        RESOURCE_LOCK "metaflux-gfx1103"
+        TIMEOUT 120
+    )
+  endif()
 endif()
 
 # Source relocation checks are product acceptance, separate from the Harness
