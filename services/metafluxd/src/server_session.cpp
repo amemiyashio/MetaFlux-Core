@@ -3,6 +3,7 @@
 namespace metaflux::service::detail {
 
 Session::~Session() {
+  synchronize_in_flight_launches();
   if (process_registered_) {
     process_authority_->unregister_session(process_session_id_);
     process_registered_ = false;
@@ -18,9 +19,14 @@ Session::~Session() {
   mf_client_ring_close_v1(&completion_);
   mf_client_ring_close_v1(&submission_);
   objects_.for_each([this](std::uint64_t, std::unique_ptr<Object>& object) {
-    if (object != nullptr && object->alive && object->mapped_bytes.size() != 0U) {
-      resource_authority_->release_mapping(static_cast<std::uint32_t>(credentials_.uid),
-                                           object->mapped_bytes.size());
+    if (object != nullptr && object->alive) {
+      if (object->nvme_spilled) {
+        erase_object_nvme(*object);
+      }
+      if (object->mapped_bytes.size() != 0U) {
+        resource_authority_->release_mapping(static_cast<std::uint32_t>(credentials_.uid),
+                                             object->mapped_bytes.size());
+      }
     }
   });
 #if METAFLUX_DAEMON_CDEV_BACKEND
@@ -38,9 +44,319 @@ Session::~Session() {
   destroy_cdev_backend();
   cdev_worker_session_.close();
 #endif
+  if (nvme_tier_enabled_) {
+    std::cerr << "metafluxd: cuda-nvme-tier session=" << process_session_id_
+              << " l1_hits=" << tier_stats_.l1_hits << " l2_hits=" << tier_stats_.l2_hits
+              << " l3_loads=" << tier_stats_.l3_loads << " l3_spills=" << tier_stats_.l3_spills
+              << " l3_clean_evicts=" << tier_stats_.l3_clean_evicts
+              << " l1_promotions=" << tier_stats_.l1_promotions
+              << " host_zc=" << tier_stats_.host_zc_registrations
+              << " async_launches=" << tier_stats_.async_launches
+              << " async_flushes=" << tier_stats_.async_flushes << '\n';
+  }
   objects_.clear();
   device_memory_bytes_ = 0U;
   mapped_memory_bytes_ = 0U;
+  l1_used_bytes_ = 0U;
+  l2_used_bytes_ = 0U;
+  l3_used_bytes_ = 0U;
+}
+
+void Session::unpin_launch_objects(const std::vector<std::uint64_t>& ids) noexcept {
+  for (std::uint64_t id : ids) {
+    Object* obj = find(id);
+    if (obj != nullptr && obj->tier_pin_count > 0U) {
+      --obj->tier_pin_count;
+    }
+  }
+}
+
+void Session::flush_gpu_batch_if_dirty() noexcept {
+  if (gpu_batch_dirty_) {
+    (void)runtime_session_.flush();
+    gpu_batch_dirty_ = false;
+    ++tier_stats_.async_flushes;
+  }
+}
+
+mf_shared_status_v1 Session::retire_completed_gpu_launches(bool wait_all) noexcept {
+  if (pending_completion_.has_value()) {
+    const mf_shared_status_v1 st =
+        mf_client_ring_try_submit_v1(&completion_, &*pending_completion_);
+    if (st == MF_SHARED_SUCCESS) {
+      pending_completion_.reset();
+      if (terminate_after_response_) {
+        return MF_SHARED_STALE_HANDLE;
+      }
+    } else {
+      return st;
+    }
+  }
+  if (in_flight_launches_.empty()) {
+    return MF_SHARED_SUCCESS;
+  }
+  if (wait_all) {
+    flush_gpu_batch_if_dirty();
+  }
+  while (!in_flight_launches_.empty()) {
+    auto& front = in_flight_launches_.front();
+    if (front.async_ticket != 0U) {
+      if (wait_all) {
+        const mf_shared_status_v1 wst = runtime_session_.wait_launch(front.async_ticket);
+        if (wst != MF_SHARED_SUCCESS) {
+          front.completion.arguments[0] = static_cast<std::uint32_t>(wst);
+        }
+        front.async_ticket = 0U;
+      } else {
+        if (gpu_batch_dirty_) {
+          break;
+        }
+        bool done = false;
+        const mf_shared_status_v1 pst = runtime_session_.poll_launch(front.async_ticket, done);
+        if (pst != MF_SHARED_SUCCESS) {
+          front.completion.arguments[0] = static_cast<std::uint32_t>(pst);
+          front.async_ticket = 0U;
+        } else if (!done) {
+          break;
+        } else {
+          front.async_ticket = 0U;
+        }
+      }
+    }
+    unpin_launch_objects(front.pinned_ids);
+    front.pinned_ids.clear();
+    (void)registry_authority_->record_work(front.work_start_ns, monotonic_time_ns(),
+                                           front.memory_active);
+    if (!process_admitted()) {
+      front.completion.arguments[0] = static_cast<std::uint32_t>(MF_SHARED_STALE_HANDLE);
+      terminate_after_response_ = true;
+    }
+    const mf_ring_descriptor_v1 comp = front.completion;
+    in_flight_launches_.pop_front();
+    const mf_shared_status_v1 sub = mf_client_ring_try_submit_v1(&completion_, &comp);
+    if (sub == MF_SHARED_WOULD_BLOCK) {
+      pending_completion_ = comp;
+      return MF_SHARED_WOULD_BLOCK;
+    }
+    if (sub != MF_SHARED_SUCCESS) {
+      return sub;
+    }
+    if (terminate_after_response_) {
+      return MF_SHARED_STALE_HANDLE;
+    }
+  }
+  return MF_SHARED_SUCCESS;
+}
+
+void Session::synchronize_in_flight_launches() noexcept {
+  if (in_flight_launches_.empty() && !gpu_batch_dirty_) {
+    return;
+  }
+  flush_gpu_batch_if_dirty();
+  for (auto& entry : in_flight_launches_) {
+    if (entry.async_ticket != 0U) {
+      const mf_shared_status_v1 wst = runtime_session_.wait_launch(entry.async_ticket);
+      if (wst != MF_SHARED_SUCCESS) {
+        entry.completion.arguments[0] = static_cast<std::uint32_t>(wst);
+      }
+      entry.async_ticket = 0U;
+    }
+    if (!entry.pinned_ids.empty()) {
+      unpin_launch_objects(entry.pinned_ids);
+      entry.pinned_ids.clear();
+    }
+  }
+  (void)retire_completed_gpu_launches(false);
+}
+
+void Session::erase_object_nvme(Object& object) noexcept {
+  if (!object.nvme_spilled || nvme_supervisor_ == nullptr) {
+    return;
+  }
+  nvme_supervisor_->erase_tensor(view_id_.daemon_incarnation, process_session_id_, object.id,
+                                 static_cast<std::uint32_t>(object.generation),
+                                 object.logical_byte_size);
+  object.nvme_spilled = false;
+  object.nvme_dirty = false;
+}
+
+void Session::account_tier_release(const Object& object) noexcept {
+  const std::uint64_t sz = object.logical_byte_size;
+  if (sz == 0U) {
+    return;
+  }
+  if (object.memory_tier == MemoryTier::kL1Gpu) {
+    l1_used_bytes_ = (l1_used_bytes_ >= sz) ? (l1_used_bytes_ - sz) : 0U;
+  } else if (object.memory_tier == MemoryTier::kL2ZeroCopy) {
+    l2_used_bytes_ = (l2_used_bytes_ >= sz) ? (l2_used_bytes_ - sz) : 0U;
+  } else if (object.memory_tier == MemoryTier::kL3Nvme) {
+    l3_used_bytes_ = (l3_used_bytes_ >= sz) ? (l3_used_bytes_ - sz) : 0U;
+  }
+}
+
+void Session::evict_l1_to_l2(std::uint64_t needed_bytes, std::uint64_t exclude_id) noexcept {
+  if (!nvme_tier_enabled_) {
+    return;
+  }
+  const std::uint64_t l1_budget = nvme_policy_.l1_budget_bytes;
+  if (needed_bytes > l1_budget) {
+    return;
+  }
+  const std::uint64_t target_used = l1_budget - needed_bytes;
+  if (l1_used_bytes_ <= target_used) {
+    return;
+  }
+  synchronize_in_flight_launches();
+  while (l1_used_bytes_ > target_used) {
+    Object* victim = nullptr;
+    objects_.for_each([&](std::uint64_t, std::unique_ptr<Object>& obj) {
+      if (obj == nullptr || !obj->alive || obj->kind != ObjectKind::kDeviceMemory ||
+          obj->id == exclude_id || obj->memory_tier != MemoryTier::kL1Gpu ||
+          obj->tier_pin_count != 0U || obj->logical_byte_size < nvme_policy_.min_tier_bytes ||
+          !obj->device_buffer.valid() || obj->device_buffer.mapped_ptr() == nullptr) {
+        return;
+      }
+      if (victim == nullptr || obj->tier_lru_tick < victim->tier_lru_tick) {
+        victim = obj.get();
+      }
+    });
+    if (victim == nullptr) {
+      break;
+    }
+    const std::uint64_t sz = victim->logical_byte_size;
+    evict_l2_to_l3(sz, exclude_id);
+    AnonymousHostSlab slab;
+    if (!slab.allocate(sz)) {
+      break;
+    }
+    std::memcpy(slab.data(), victim->device_buffer.mapped_ptr(), static_cast<std::size_t>(sz));
+    runtime::DeviceBuffer zc =
+        runtime_session_.register_host_buffer(slab.data(), slab.mapped_size());
+    victim->device_buffer.reset();
+    victim->l2_host_slab = std::move(slab);
+    victim->device_buffer = std::move(zc);
+    victim->memory_tier = MemoryTier::kL2ZeroCopy;
+    victim->tier_touch_count = 0U;
+    l1_used_bytes_ = (l1_used_bytes_ >= sz) ? (l1_used_bytes_ - sz) : 0U;
+    l2_used_bytes_ += sz;
+  }
+}
+
+void Session::evict_l2_to_l3(std::uint64_t needed_bytes, std::uint64_t exclude_id) noexcept {
+  if (!nvme_tier_enabled_ || nvme_supervisor_ == nullptr) {
+    return;
+  }
+  const std::uint64_t l2_budget = nvme_policy_.l2_budget_bytes;
+  const std::uint64_t target_used = (needed_bytes < l2_budget) ? (l2_budget - needed_bytes) : 0U;
+  if (l2_used_bytes_ <= target_used) {
+    return;
+  }
+  synchronize_in_flight_launches();
+  while (l2_used_bytes_ > target_used) {
+    Object* victim = nullptr;
+    objects_.for_each([&](std::uint64_t, std::unique_ptr<Object>& obj) {
+      if (obj == nullptr || !obj->alive || obj->kind != ObjectKind::kDeviceMemory ||
+          obj->id == exclude_id || obj->memory_tier != MemoryTier::kL2ZeroCopy ||
+          obj->tier_pin_count != 0U || obj->logical_byte_size < nvme_policy_.min_tier_bytes ||
+          !obj->l2_host_slab.valid()) {
+        return;
+      }
+      if (victim == nullptr || obj->tier_lru_tick < victim->tier_lru_tick) {
+        victim = obj.get();
+      }
+    });
+    if (victim == nullptr) {
+      break;
+    }
+    const std::uint64_t sz = victim->logical_byte_size;
+    if (!victim->nvme_spilled || victim->nvme_dirty) {
+      if (!nvme_supervisor_->put_tensor(view_id_.daemon_incarnation, process_session_id_,
+                                        victim->id,
+                                        static_cast<std::uint32_t>(victim->generation),
+                                        victim->l2_host_slab.data(), sz)) {
+        break;
+      }
+      victim->nvme_spilled = true;
+      victim->nvme_dirty = false;
+      ++tier_stats_.l3_spills;
+    } else {
+      ++tier_stats_.l3_clean_evicts;
+    }
+    // Unregister VK_EXT_external_memory_host BEFORE munmap() of l2_host_slab!
+    victim->device_buffer.reset();
+    victim->l2_host_slab.reset();
+    victim->memory_tier = MemoryTier::kL3Nvme;
+    l2_used_bytes_ = (l2_used_bytes_ >= sz) ? (l2_used_bytes_ - sz) : 0U;
+    l3_used_bytes_ += sz;
+  }
+}
+
+mf_shared_status_v1 Session::ensure_object_resident(Object& object, bool for_write) noexcept {
+  if (!nvme_tier_enabled_ || object.kind != ObjectKind::kDeviceMemory ||
+      object.memory_tier == MemoryTier::kNone) {
+    return MF_SHARED_SUCCESS;
+  }
+  object.tier_lru_tick = ++tier_clock_;
+  if (for_write) {
+    object.nvme_dirty = true;
+  }
+  if (object.memory_tier == MemoryTier::kL1Gpu) {
+    ++tier_stats_.l1_hits;
+    return MF_SHARED_SUCCESS;
+  }
+  const std::uint64_t sz = object.logical_byte_size;
+  if (object.memory_tier == MemoryTier::kL2ZeroCopy) {
+    ++tier_stats_.l2_hits;
+    ++object.tier_touch_count;
+    // Zipfian promotion: frequently reused tensors migrate from L2 Zero-Copy into L1 HostCached BO.
+    if (object.tier_touch_count >= 2U && object.tier_pin_count == 0U &&
+        sz >= nvme_policy_.min_tier_bytes && sz <= nvme_policy_.l1_budget_bytes &&
+        object.l2_host_slab.valid()) {
+      evict_l1_to_l2(sz, object.id);
+      if (l1_used_bytes_ + sz <= nvme_policy_.l1_budget_bytes) {
+        runtime::DeviceBuffer l1_buf = runtime_session_.allocate_buffer(sz);
+        if (l1_buf.valid() && l1_buf.mapped_ptr() != nullptr) {
+          synchronize_in_flight_launches();
+          std::memcpy(l1_buf.mapped_ptr(), object.l2_host_slab.data(),
+                      static_cast<std::size_t>(sz));
+          object.device_buffer = std::move(l1_buf);
+          object.l2_host_slab.reset();
+          object.memory_tier = MemoryTier::kL1Gpu;
+          l2_used_bytes_ = (l2_used_bytes_ >= sz) ? (l2_used_bytes_ - sz) : 0U;
+          l1_used_bytes_ += sz;
+          ++tier_stats_.l1_promotions;
+        }
+      }
+    }
+    return MF_SHARED_SUCCESS;
+  }
+  if (object.memory_tier == MemoryTier::kL3Nvme) {
+    if (nvme_supervisor_ == nullptr || !object.nvme_spilled) {
+      return MF_SHARED_SYSTEM_ERROR;
+    }
+    evict_l2_to_l3(sz, object.id);
+    AnonymousHostSlab slab;
+    if (!slab.allocate(sz)) {
+      return MF_SHARED_RESOURCE_EXHAUSTED;
+    }
+    if (!nvme_supervisor_->get_tensor(view_id_.daemon_incarnation, process_session_id_, object.id,
+                                      static_cast<std::uint32_t>(object.generation), slab.data(),
+                                      sz)) {
+      return MF_SHARED_SYSTEM_ERROR;
+    }
+    runtime::DeviceBuffer zc =
+        runtime_session_.register_host_buffer(slab.data(), slab.mapped_size());
+    object.l2_host_slab = std::move(slab);
+    object.device_buffer = std::move(zc);
+    object.memory_tier = MemoryTier::kL2ZeroCopy;
+    object.tier_touch_count = 1U;
+    object.nvme_dirty = for_write;
+    l3_used_bytes_ = (l3_used_bytes_ >= sz) ? (l3_used_bytes_ - sz) : 0U;
+    l2_used_bytes_ += sz;
+    ++tier_stats_.l3_loads;
+    return MF_SHARED_SUCCESS;
+  }
+  return MF_SHARED_SUCCESS;
 }
 
 mf_shared_status_v1 Session::initialize() noexcept {
@@ -108,9 +424,10 @@ mf_shared_status_v1 Session::add_owned_object(ObjectKind kind, std::uint64_t byt
       objects_.live_count() >= kMaximumObjects) {
     return MF_SHARED_RESOURCE_EXHAUSTED;
   }
+  const std::uint64_t memory_capacity = registry_authority_->memory_capacity();
   if (kind == ObjectKind::kDeviceMemory &&
-      (device_memory_bytes_ > kMemoryCapacity ||
-       byte_count > kMemoryCapacity - device_memory_bytes_)) {
+      (device_memory_bytes_ > memory_capacity ||
+       byte_count > memory_capacity - device_memory_bytes_)) {
     return MF_SHARED_RESOURCE_EXHAUSTED;
   }
   bool process_accounted = false;
@@ -118,12 +435,48 @@ mf_shared_status_v1 Session::add_owned_object(ObjectKind kind, std::uint64_t byt
     auto object = std::make_unique<Object>();
     object->kind = kind;
     object->alive = true;
+    object->logical_byte_size = byte_count;
     if (kind == ObjectKind::kDeviceMemory) {
-      runtime::DeviceBuffer dev_buf = runtime_session_.allocate_buffer(byte_count);
-      if (dev_buf.valid()) {
-        object->device_buffer = std::move(dev_buf);
+      const bool tier_eligible = nvme_tier_enabled_ && byte_count >= nvme_policy_.min_tier_bytes;
+      bool allocated_l1 = false;
+      bool allocated_l2 = false;
+      if (!tier_eligible) {
+        runtime::DeviceBuffer dev_buf = runtime_session_.allocate_buffer(byte_count);
+        if (dev_buf.valid()) {
+          object->device_buffer = std::move(dev_buf);
+          allocated_l1 = true;
+        } else {
+          object->owned_bytes.resize(static_cast<std::size_t>(byte_count));
+        }
       } else {
-        object->owned_bytes.resize(static_cast<std::size_t>(byte_count));
+        if (byte_count <= nvme_policy_.l1_budget_bytes) {
+          evict_l1_to_l2(byte_count);
+          if (l1_used_bytes_ + byte_count <= nvme_policy_.l1_budget_bytes) {
+            runtime::DeviceBuffer dev_buf = runtime_session_.allocate_buffer(byte_count);
+            if (dev_buf.valid()) {
+              object->device_buffer = std::move(dev_buf);
+              object->memory_tier = MemoryTier::kL1Gpu;
+              object->tier_lru_tick = ++tier_clock_;
+              object->nvme_dirty = true;
+              allocated_l1 = true;
+            }
+          }
+        }
+        if (!allocated_l1) {
+          evict_l2_to_l3(byte_count);
+          AnonymousHostSlab slab;
+          if (!slab.allocate(byte_count)) {
+            return MF_SHARED_RESOURCE_EXHAUSTED;
+          }
+          runtime::DeviceBuffer zc =
+              runtime_session_.register_host_buffer(slab.data(), slab.mapped_size());
+          object->l2_host_slab = std::move(slab);
+          object->device_buffer = std::move(zc);
+          object->memory_tier = MemoryTier::kL2ZeroCopy;
+          object->tier_lru_tick = ++tier_clock_;
+          object->nvme_dirty = true;
+          allocated_l2 = true;
+        }
       }
       const mf_shared_status_v1 account_status =
           process_authority_->allocate(process_session_id_, byte_count);
@@ -131,6 +484,13 @@ mf_shared_status_v1 Session::add_owned_object(ObjectKind kind, std::uint64_t byt
         return account_status;
       }
       process_accounted = true;
+      if (tier_eligible) {
+        if (allocated_l1) {
+          l1_used_bytes_ += byte_count;
+        } else if (allocated_l2) {
+          l2_used_bytes_ += byte_count;
+        }
+      }
     } else {
       object->owned_bytes.resize(static_cast<std::size_t>(byte_count));
     }
@@ -185,6 +545,16 @@ mf_shared_status_v1 Session::add_mapped_object(ObjectKind kind, std::uint32_t ac
     object->access_flags = access_flags;
     object->artifact_source = artifact_source;
     object->mapped_bytes = std::move(mapping);
+    if (kind == ObjectKind::kHostMemory && object->mapped_bytes.mutable_data() != nullptr &&
+        object->mapped_bytes.size() >= UINT64_C(4096) &&
+        (object->mapped_bytes.size() % UINT64_C(4096)) == 0U) {
+      runtime::DeviceBuffer zc = runtime_session_.register_host_buffer(
+          object->mapped_bytes.mutable_data(), object->mapped_bytes.size());
+      if (zc.valid()) {
+        object->device_buffer = std::move(zc);
+        ++tier_stats_.host_zc_registrations;
+      }
+    }
     const std::uint64_t handle = objects_.emplace(std::move(object));
     Object* stored = objects_.find(handle)->get();
     stored->id = handle;
@@ -254,6 +624,7 @@ mf_shared_status_v1 Session::add_module(std::unique_ptr<PreparedModule> module,
 
 mf_shared_status_v1 Session::release_object(std::uint64_t id, std::uint64_t generation,
                                             ObjectKind kind) noexcept {
+  synchronize_in_flight_launches();
   Object* object = nullptr;
   const mf_shared_status_v1 status = resolve(id, generation, kind, object);
   if (status != MF_SHARED_SUCCESS) {
@@ -272,6 +643,8 @@ mf_shared_status_v1 Session::release_object(std::uint64_t id, std::uint64_t gene
     } else {
       device_memory_bytes_ = 0U;
     }
+    erase_object_nvme(*object);
+    account_tier_release(*object);
   }
   if (map_bytes != 0U) {
     resource_authority_->release_mapping(static_cast<std::uint32_t>(credentials_.uid), map_bytes);
@@ -665,12 +1038,16 @@ mf_shared_status_v1 Session::process_command(const mf_ring_descriptor_v1& comman
                                              std::uint64_t& result_id,
                                              std::uint64_t& result_generation,
                                              std::uint64_t& timeline, std::uint64_t& detail,
-                                             bool& memory_active) {
+                                             bool& memory_active,
+                                             std::uint64_t& async_ticket,
+                                             std::vector<std::uint64_t>& pinned_ids) {
   result_id = command.target_id;
   result_generation = 0U;
   timeline = 0U;
   detail = 0U;
   memory_active = false;
+  async_ticket = 0U;
+  pinned_ids.clear();
   if (observer_) {
     return MF_SHARED_NOT_SUPPORTED;
   }
@@ -775,9 +1152,16 @@ mf_shared_status_v1 Session::process_command(const mf_ring_descriptor_v1& comman
       byte_count = command.arguments[3];
       if (device_memory->kind != ObjectKind::kDeviceMemory || byte_count == 0U ||
           device_offset > device_memory->byte_size() ||
-          byte_count > device_memory->byte_size() - device_offset ||
-          (host_is_source && !device_memory->has_device_buffer() &&
-           device_memory->mutable_data() == nullptr)) {
+          byte_count > device_memory->byte_size() - device_offset) {
+        return MF_SHARED_INVALID_ARGUMENT;
+      }
+      const mf_shared_status_v1 res_status =
+          ensure_object_resident(*device_memory, host_is_source);
+      if (res_status != MF_SHARED_SUCCESS) {
+        return res_status;
+      }
+      if (host_is_source && !device_memory->has_device_buffer() &&
+          device_memory->mutable_data() == nullptr) {
         return MF_SHARED_INVALID_ARGUMENT;
       }
       mf_shared_status_v1 copy_status = MF_SHARED_SUCCESS;
@@ -938,8 +1322,25 @@ mf_shared_status_v1 Session::process_command(const mf_ring_descriptor_v1& comman
     if (byte_count == 0U || destination_offset > destination->byte_size() ||
         source_offset > source->byte_size() ||
         byte_count > destination->byte_size() - destination_offset ||
-        byte_count > source->byte_size() - source_offset ||
-        (!destination->has_device_buffer() && destination->mutable_data() == nullptr) ||
+        byte_count > source->byte_size() - source_offset) {
+      return MF_SHARED_INVALID_ARGUMENT;
+    }
+    if (nvme_tier_enabled_) {
+      const mf_shared_status_v1 dst_res = ensure_object_resident(*destination, true);
+      if (dst_res != MF_SHARED_SUCCESS) {
+        return dst_res;
+      }
+      ++destination->tier_pin_count;
+      const mf_shared_status_v1 src_res =
+          (source == destination) ? MF_SHARED_SUCCESS : ensure_object_resident(*source, false);
+      if (destination->tier_pin_count > 0U) {
+        --destination->tier_pin_count;
+      }
+      if (src_res != MF_SHARED_SUCCESS) {
+        return src_res;
+      }
+    }
+    if ((!destination->has_device_buffer() && destination->mutable_data() == nullptr) ||
         (!source->has_device_buffer() && source->data() == nullptr)) {
       return MF_SHARED_INVALID_ARGUMENT;
     }
@@ -997,7 +1398,7 @@ mf_shared_status_v1 Session::process_command(const mf_ring_descriptor_v1& comman
   }
   case MF_RING_OPCODE_LAUNCH:
     result_generation = command.arguments[0];
-    return process_launch(command, memory_active);
+    return process_launch(command, memory_active, async_ticket, pinned_ids);
   case MF_RING_OPCODE_EVENT_RECORD:
     result_generation = command.arguments[0];
     if (command.target_id != MF_CLIENT_RUNTIME_EVENT_ID_V1 ||
@@ -1042,29 +1443,93 @@ mf_shared_status_v1 Session::pump_once() noexcept {
     return status;
   }
 
-  mf_ring_descriptor_v1 command{};
-  const mf_shared_status_v1 consume_status = mf_client_ring_try_consume_v1(&submission_, &command);
-  if (consume_status != MF_SHARED_SUCCESS) {
-    return consume_status;
+  if (!in_flight_launches_.empty()) {
+    const mf_shared_status_v1 retire_st = retire_completed_gpu_launches(false);
+    if (retire_st != MF_SHARED_SUCCESS) {
+      return retire_st;
+    }
+    if (in_flight_launches_.size() >= kMaxInFlightGpuLaunches) {
+      const mf_shared_status_v1 drain_st = retire_completed_gpu_launches(true);
+      if (drain_st != MF_SHARED_SUCCESS) {
+        return drain_st;
+      }
+    }
   }
+
+  mf_ring_descriptor_v1 command{};
+  if (deferred_ring_command_.has_value()) {
+    command = *deferred_ring_command_;
+    deferred_ring_command_.reset();
+  } else {
+    const mf_shared_status_v1 consume_status =
+        mf_client_ring_try_consume_v1(&submission_, &command);
+    if (consume_status != MF_SHARED_SUCCESS) {
+      return consume_status;
+    }
+  }
+
+  // Drain in-flight GPU batches before any non-launch command to maintain strict
+  // FIFO completion order and memory visibility (copies, frees, syncs, events).
+  if (command.opcode != MF_RING_OPCODE_LAUNCH && !in_flight_launches_.empty()) {
+    const mf_shared_status_v1 drain_st = retire_completed_gpu_launches(true);
+    if (drain_st != MF_SHARED_SUCCESS) {
+      deferred_ring_command_ = command;
+      return drain_st;
+    }
+  }
+
   std::uint64_t result_id = command.target_id;
   std::uint64_t result_generation = 0U;
   std::uint64_t timeline = 0U;
   std::uint64_t detail = 0U;
+  std::uint64_t async_ticket = 0U;
+  std::vector<std::uint64_t> pinned_ids;
   mf_shared_status_v1 command_status = MF_SHARED_SYSTEM_ERROR;
+  const std::uint64_t work_start_ns = monotonic_time_ns();
+  bool memory_active = false;
   if (!process_admitted()) {
+    if (!in_flight_launches_.empty()) {
+      (void)retire_completed_gpu_launches(true);
+    }
     command_status = MF_SHARED_STALE_HANDLE;
     terminate_after_response_ = true;
   } else {
-    const std::uint64_t work_start_ns = monotonic_time_ns();
-    bool memory_active = false;
     try {
-      command_status =
-          process_command(command, result_id, result_generation, timeline, detail, memory_active);
+      command_status = process_command(command, result_id, result_generation, timeline, detail,
+                                       memory_active, async_ticket, pinned_ids);
     } catch (const std::bad_alloc&) {
       command_status = MF_SHARED_RESOURCE_EXHAUSTED;
     } catch (...) {
       command_status = MF_SHARED_SYSTEM_ERROR;
+    }
+    if (async_ticket != 0U && command_status == MF_SHARED_SUCCESS) {
+      mf_ring_descriptor_v1 completion{};
+      completion.opcode = MF_RING_OPCODE_COMPLETION;
+      completion.flags = command.flags;
+      completion.request_id = command.request_id;
+      completion.target_id = result_id;
+      completion.arguments[0] = static_cast<std::uint32_t>(MF_SHARED_SUCCESS);
+      completion.arguments[1] = result_generation;
+      completion.arguments[2] = timeline;
+      completion.arguments[3] = detail;
+      in_flight_launches_.push_back(PendingGpuLaunch{
+          .completion = completion,
+          .async_ticket = async_ticket,
+          .work_start_ns = work_start_ns,
+          .memory_active = memory_active,
+          .pinned_ids = std::move(pinned_ids),
+      });
+      if (in_flight_launches_.size() >= kMaxInFlightGpuLaunches) {
+        flush_gpu_batch_if_dirty();
+      }
+      return MF_SHARED_SUCCESS;
+    }
+    // Synchronous launch or non-launch: ensure any earlier async completions post first.
+    if (!in_flight_launches_.empty()) {
+      const mf_shared_status_v1 drain_st = retire_completed_gpu_launches(true);
+      if (drain_st != MF_SHARED_SUCCESS && drain_st != MF_SHARED_WOULD_BLOCK) {
+        return drain_st;
+      }
     }
     (void)registry_authority_->record_work(work_start_ns, monotonic_time_ns(), memory_active);
     if (!process_admitted()) {
@@ -1082,6 +1547,17 @@ mf_shared_status_v1 Session::pump_once() noexcept {
   completion.arguments[1] = result_generation;
   completion.arguments[2] = timeline;
   completion.arguments[3] = detail;
+  if (pending_completion_.has_value()) {
+    // Queue behind pending completion by reusing in_flight_launches_ with ticket 0.
+    in_flight_launches_.push_back(PendingGpuLaunch{
+        .completion = completion,
+        .async_ticket = 0U,
+        .work_start_ns = work_start_ns,
+        .memory_active = memory_active,
+        .pinned_ids = {},
+    });
+    return MF_SHARED_WOULD_BLOCK;
+  }
   const mf_shared_status_v1 submit_status = mf_client_ring_try_submit_v1(&completion_, &completion);
   if (submit_status == MF_SHARED_WOULD_BLOCK) {
     pending_completion_ = completion;
@@ -1162,11 +1638,26 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
       break;
     }
 
+    // Flush any accumulated async GPU command batch as soon as the submission
+    // ring burst empties, and non-blockingly retire completed GPU tickets.
+    if (gpu_batch_dirty_) {
+      flush_gpu_batch_if_dirty();
+    }
+    if (!in_flight_launches_.empty()) {
+      const mf_shared_status_v1 retire_st = retire_completed_gpu_launches(false);
+      if (retire_st == MF_SHARED_SUCCESS) {
+        did_work = true;
+      } else if (retire_st != MF_SHARED_WOULD_BLOCK && retire_st != MF_SHARED_RETRY) {
+        return;
+      }
+    }
+
     if (tombstone_deadline_expired()) {
       return;
     }
     const bool tombstoned = process_tombstoned();
-    if (tombstoned && !pending_completion_.has_value() && deferred_control_.has_value()) {
+    if (tombstoned && !pending_completion_.has_value() && in_flight_launches_.empty() &&
+        deferred_control_.has_value()) {
       ReceivedPacket packet = std::move(*deferred_control_);
       deferred_control_.reset();
       if (!handle_control_packet(std::move(packet))) {
@@ -1175,20 +1666,23 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
       continue;
     }
 
+    const bool has_in_flight = !in_flight_launches_.empty();
     const bool can_ring_wait = !observer_ && !pending_completion_.has_value() && !tombstoned
 #if METAFLUX_DAEMON_CDEV_BACKEND
                                && !cdev_worker_
 #endif
                                ;
-    if (can_ring_wait && did_work && hot_ring_streak < 32U) {
+    if (can_ring_wait && (did_work || has_in_flight) && hot_ring_streak < 32U) {
       ++hot_ring_streak;
-      if (mf_client_ring_wait_readable_v1(&submission_, UINT64_C(50000)) == MF_SHARED_SUCCESS) {
+      const std::uint64_t hot_wait_ns = has_in_flight ? UINT64_C(20000) : UINT64_C(50000);
+      if (mf_client_ring_wait_readable_v1(&submission_, hot_wait_ns) == MF_SHARED_SUCCESS ||
+          has_in_flight) {
         continue;
       }
     }
     hot_ring_streak = 0U;
 
-    const bool draining_completion = tombstoned && pending_completion_.has_value();
+    const bool draining_completion = tombstoned && (pending_completion_.has_value() || has_in_flight);
     pollfd descriptor{.fd = peer_.get(),
                       .events = static_cast<short>(draining_completion ? 0 : POLLIN),
                       .revents = 0};
@@ -1196,7 +1690,7 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
     const int poll_timeout =
         draining_completion
             ? tombstone_poll_timeout_ms()
-            : ((tombstoned || can_ring_wait) ? 0 : kSessionPollMilliseconds);
+            : ((tombstoned || can_ring_wait || has_in_flight) ? 0 : kSessionPollMilliseconds);
     do {
       poll_result = poll(&descriptor, 1U, poll_timeout);
     } while (poll_result < 0 && errno == EINTR && shutdown_requested == 0);
@@ -1216,7 +1710,8 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
       // Wait on the submission ring so both hot bursts and cold-idle requests
       // wake directly on producer publication without a 2 ms poll blindspot.
       if (can_ring_wait) {
-        const std::uint64_t wait_ns = did_work ? UINT64_C(50000) : UINT64_C(500000);
+        const std::uint64_t wait_ns =
+            has_in_flight ? UINT64_C(20000) : (did_work ? UINT64_C(50000) : UINT64_C(500000));
         (void)mf_client_ring_wait_readable_v1(&submission_, wait_ns);
       }
       continue;

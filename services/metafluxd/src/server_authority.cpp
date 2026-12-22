@@ -15,8 +15,10 @@ RegistryAuthority::~RegistryAuthority() {
   fd_.reset();
 }
 
-mf_shared_status_v1 RegistryAuthority::initialize(mf_registry_view_id_v1 view_id) noexcept {
+mf_shared_status_v1 RegistryAuthority::initialize(mf_registry_view_id_v1 view_id,
+                                                  std::uint64_t memory_capacity) noexcept {
   const std::scoped_lock lock(mutex_);
+  memory_capacity_ = memory_capacity != 0U ? memory_capacity : kMemoryCapacity;
   if (initialized_ ||
       runtime::RegistryView::required_recovery_mapping_size(1U, mapping_size_) !=
           MF_SHARED_SUCCESS ||
@@ -62,7 +64,7 @@ mf_shared_status_v1 RegistryAuthority::initialize(mf_registry_view_id_v1 view_id
   identities[0].pci_device = 1U;
   identities[0].pci_function = 0U;
   const std::array<runtime::FenceSnapshot, 1> fences{{
-      {kIdentityRecordId, 1U, 1U, kMemoryCapacity, 0U, MF_DEVICE_STATE_ONLINE},
+      {kIdentityRecordId, 1U, 1U, memory_capacity_, 0U, MF_DEVICE_STATE_ONLINE},
   }};
   if (runtime::RegistryView::initialize(mapping_, mapping_size_, view_id, view_id.view_serial,
                                         identities, fences, view_) != MF_SHARED_SUCCESS ||
@@ -197,7 +199,7 @@ std::uint64_t RegistryAuthority::window_active_time_locked(IntervalWindow& windo
 }
 
 mf_shared_status_v1 RegistryAuthority::publish_locked(std::uint64_t now_ns) noexcept {
-  if (!initialized_ || memory_used_ > kMemoryCapacity || now_ns == 0U) {
+  if (!initialized_ || memory_used_ > memory_capacity_ || now_ns == 0U) {
     return MF_SHARED_SYSTEM_ERROR;
   }
   const std::uint64_t window_start =
@@ -214,7 +216,7 @@ mf_shared_status_v1 RegistryAuthority::publish_locked(std::uint64_t now_ns) noex
   row.active_time_ns = active_time_ns;
   row.memory_active_time_ns = memory_active_time_ns;
   row.memory_used_bytes = memory_used_;
-  row.memory_capacity_bytes = kMemoryCapacity;
+  row.memory_capacity_bytes = memory_capacity_;
   row.sample_time_ns = now_ns;
   return view_.publish_telemetry(std::span<const mf_virtual_device_telemetry_v1>(&row, 1U));
 }
@@ -225,7 +227,7 @@ mf_shared_status_v1 RegistryAuthority::adjust_memory(std::uint64_t byte_count,
     return MF_SHARED_INVALID_ARGUMENT;
   }
   const std::scoped_lock lock(mutex_);
-  if ((allocate && byte_count > kMemoryCapacity - memory_used_) ||
+  if ((allocate && byte_count > memory_capacity_ - memory_used_) ||
       (!allocate && byte_count > memory_used_)) {
     return MF_SHARED_OVERFLOW;
   }

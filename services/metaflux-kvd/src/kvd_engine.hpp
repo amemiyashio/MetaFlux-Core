@@ -32,6 +32,7 @@ class KvDaemonEngine {
   int initialize(const KvDaemonOptions& opts);
   void shutdown();
   bool is_open() const { return store_ != nullptr; }
+  mf_kvstore_t* raw_store() const { return store_; }
 
   int save_prefix_state(std::string_view model_id, std::string_view prefix_key,
                         const std::vector<uint8_t>& payload,

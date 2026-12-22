@@ -8,22 +8,34 @@ Session::Session(UniqueFd peer, ucred credentials, std::shared_ptr<CpuExecutionE
                  std::shared_ptr<ProcessAuthority> process_authority,
                  std::shared_ptr<ResourceAuthority> resource_authority,
                  std::shared_ptr<CopyPathStatistics> copy_path_statistics,
-                 SessionLease session_lease, bool observer) noexcept
+                 SessionLease session_lease, bool observer,
+                 NvmeTierSupervisor* nvme_supervisor) noexcept
     : peer_(std::move(peer)), credentials_(credentials), view_id_(registry_authority->view_id()),
       execution_(std::move(execution)), runtime_session_(runtime::make_default_registry()),
       registry_authority_(std::move(registry_authority)),
       process_authority_(std::move(process_authority)),
       resource_authority_(std::move(resource_authority)),
       copy_path_statistics_(std::move(copy_path_statistics)),
-      session_lease_(std::move(session_lease)), observer_(observer) {
+      session_lease_(std::move(session_lease)), observer_(observer),
+      nvme_supervisor_(nvme_supervisor) {
   submission_.owned_fd = -1;
   completion_.owned_fd = -1;
   const char* trace = std::getenv("METAFLUX_TRACE_EXECUTION");
   trace_execution_ = trace != nullptr && std::string_view(trace) == "1";
+  const char* sync_launch = std::getenv("METAFLUX_DAEMON_SYNC_LAUNCH");
+  daemon_async_launch_ = !(sync_launch != nullptr && std::string_view(sync_launch) == "1");
+  if (nvme_supervisor_ != nullptr && nvme_supervisor_->active()) {
+    nvme_tier_enabled_ = true;
+    nvme_policy_ = nvme_supervisor_->policy();
+  }
 }
 
 mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command,
-                                            bool& memory_active) {
+                                            bool& memory_active,
+                                            std::uint64_t& out_async_ticket,
+                                            std::vector<std::uint64_t>& out_pinned_ids) {
+  out_async_ticket = 0U;
+  out_pinned_ids.clear();
   Object* module = nullptr;
   Object* argument_block = nullptr;
   if (resolve(command.target_id, command.arguments[0], ObjectKind::kModule, module) !=
@@ -44,6 +56,70 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
   if (header->flags == MF_ARGUMENT_BLOCK_FLAG_COPY_REGION_V1) {
     return MF_SHARED_INVALID_ARGUMENT;
   }
+
+  // RAII guard ensures any objects pinned for 3-tier residency are unpinned on
+  // early return or synchronous launch; disarmed only when transferred to async queue.
+  struct PinGuard final {
+    Session* self;
+    std::vector<std::uint64_t>* ids;
+    bool active = true;
+    ~PinGuard() {
+      if (active && self != nullptr && ids != nullptr && !ids->empty()) {
+        self->unpin_launch_objects(*ids);
+        ids->clear();
+      }
+    }
+  } pin_guard{this, &out_pinned_ids, true};
+
+  if (nvme_tier_enabled_) {
+    struct UniqueBufRef final {
+      Object* object = nullptr;
+      bool writable = false;
+    };
+    std::vector<UniqueBufRef> unique_refs;
+    unique_refs.reserve(header->entry_count);
+    for (std::uint32_t index = 0; index < header->entry_count; ++index) {
+      const mf_argument_entry_v1& entry = entries[index];
+      if (entry.kind != MF_ARGUMENT_KIND_BUFFER) {
+        continue;
+      }
+      Object* memory = nullptr;
+      const bool writable = (entry.flags & MF_ARGUMENT_BUFFER_WRITE) != 0U;
+      mf_shared_status_v1 status =
+          resolve_memory(entry.object_id, entry.object_generation, writable, memory);
+      if (status == MF_SHARED_SUCCESS && (entry.flags & MF_ARGUMENT_BUFFER_READ) != 0U &&
+          memory->kind == ObjectKind::kHostMemory &&
+          (memory->access_flags & MF_CLIENT_CONTROL_FLAG_READ) == 0U) {
+        status = MF_SHARED_INVALID_ARGUMENT;
+      }
+      if (status != MF_SHARED_SUCCESS) {
+        return status;
+      }
+      if (memory->kind != ObjectKind::kDeviceMemory) {
+        continue;
+      }
+      bool merged = false;
+      for (auto& ref : unique_refs) {
+        if (ref.object == memory) {
+          ref.writable = ref.writable || writable;
+          merged = true;
+          break;
+        }
+      }
+      if (!merged) {
+        unique_refs.push_back(UniqueBufRef{memory, writable});
+      }
+    }
+    for (const auto& ref : unique_refs) {
+      const mf_shared_status_v1 res = ensure_object_resident(*ref.object, ref.writable);
+      if (res != MF_SHARED_SUCCESS) {
+        return res;
+      }
+      ++ref.object->tier_pin_count;
+      out_pinned_ids.push_back(ref.object->id);
+    }
+  }
+
   auto& arguments = launch_arguments_;
   arguments.clear();
   arguments.reserve(header->entry_count);
@@ -125,8 +201,21 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
     return MF_SHARED_MALFORMED;
   }
   if (!module->runtime_kernel) return MF_SHARED_MALFORMED;
-  const auto result=runtime_session_.launch(*module->runtime_kernel,arguments,dimensions,process_stop_token());
-  memory_active=result.memory_active;
+  const bool try_async =
+      daemon_async_launch_ &&
+      module->runtime_kernel->preferred_backend() == runtime::BackendKind::Vulkan;
+  const auto result =
+      try_async ? runtime_session_.launch_async(*module->runtime_kernel, arguments, dimensions,
+                                                process_stop_token(), backend::LaunchMode::Async)
+                : runtime_session_.launch(*module->runtime_kernel, arguments, dimensions,
+                                          process_stop_token());
+  memory_active = result.memory_active;
+  if (result.ok() && result.async_ticket != 0U) {
+    out_async_ticket = result.async_ticket;
+    gpu_batch_dirty_ = true;
+    ++tier_stats_.async_launches;
+    pin_guard.active = false;
+  }
   if (result.ok() && trace_execution_) {
     const char* trace=result.backend==runtime::BackendKind::AmdgpuRdna3KfdDirect
         ? "MF_AMDGPU_RDNA3_KFD_DIRECT_EXECUTION"
@@ -301,7 +390,8 @@ void serve_peer(UniqueFd peer, ucred credentials, std::shared_ptr<CpuExecutionEn
                 std::shared_ptr<ProcessAuthority> process_authority,
                 std::shared_ptr<ResourceAuthority> resource_authority,
                 std::shared_ptr<CopyPathStatistics> copy_path_statistics,
-                SessionLease session_lease, const std::shared_ptr<std::atomic_bool>& finished,
+                SessionLease session_lease, NvmeTierSupervisor* nvme_supervisor,
+                const std::shared_ptr<std::atomic_bool>& finished,
                 std::stop_token stop_token) noexcept {
   try {
     const std::uint64_t started = monotonic_time_ns();
@@ -360,7 +450,7 @@ void serve_peer(UniqueFd peer, ucred credentials, std::shared_ptr<CpuExecutionEn
       Session session(std::move(peer), credentials, std::move(execution),
                       std::move(registry_authority), std::move(process_authority),
                       std::move(resource_authority), std::move(copy_path_statistics),
-                      std::move(session_lease), observer);
+                      std::move(session_lease), observer, nvme_supervisor);
       if (session.initialize() == MF_SHARED_SUCCESS) {
         session.serve(request, stop_token);
       }
@@ -451,13 +541,16 @@ int run(std::string_view socket_path) {
     std::cerr << "metafluxd: registry authority allocation failed\n";
     return 1;
   }
+  NvmeTierSupervisor nvme_supervisor;
+  (void)nvme_supervisor.start_from_environment();
+  const std::uint64_t virtual_memory_capacity =
+      nvme_supervisor.virtual_memory_capacity_bytes(kMemoryCapacity);
   const mf_registry_view_id_v1 canonical_view_id{*incarnation, 1U};
-  if (registry_authority->initialize(canonical_view_id) != MF_SHARED_SUCCESS) {
+  if (registry_authority->initialize(canonical_view_id, virtual_memory_capacity) !=
+      MF_SHARED_SUCCESS) {
     std::cerr << "metafluxd: registry authority initialization failed\n";
     return 1;
   }
-  NvmeTierSupervisor nvme_supervisor;
-  (void)nvme_supervisor.start_from_environment();
   while (shutdown_requested == 0) {
     std::erase_if(sessions, [](const ActiveSession& session) {
       return session.finished->load(std::memory_order_acquire);
@@ -522,18 +615,19 @@ int run(std::string_view socket_path) {
           .thread = std::jthread([peer = std::move(peer), credentials, execution,
                                   registry_authority, process_authority, resource_authority,
                                   copy_path_statistics, session_lease = std::move(*session_lease),
+                                  nvme_ptr = &nvme_supervisor,
                                   finished](std::stop_token stop_token) mutable {
             serve_peer(std::move(peer), credentials, std::move(execution),
                        std::move(registry_authority), std::move(process_authority),
                        std::move(resource_authority), std::move(copy_path_statistics),
-                       std::move(session_lease), finished, stop_token);
+                       std::move(session_lease), nvme_ptr, finished, stop_token);
           }),
       });
     }
   }
 
-  nvme_supervisor.stop();
   sessions.clear();
+  nvme_supervisor.stop();
   const auto statistics = execution->statistics();
   std::cerr
       << "metafluxd: cpu-execution mode=" << cpu_execution_mode_name(execution->mode())

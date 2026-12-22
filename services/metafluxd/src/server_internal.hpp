@@ -4,6 +4,7 @@
 #include "daemon_limits.h"
 #include "execution.hpp"
 #include "server.hpp"
+#include "server_nvme.hpp"
 
 #include "metaflux/backend/cpu.h"
 #include "metaflux/backend/slot_table.hpp"
@@ -278,7 +279,10 @@ class RegistryAuthority final {
 public:
   ~RegistryAuthority();
 
-  [[nodiscard]] mf_shared_status_v1 initialize(mf_registry_view_id_v1 view_id) noexcept;
+  [[nodiscard]] mf_shared_status_v1 initialize(
+      mf_registry_view_id_v1 view_id,
+      std::uint64_t memory_capacity = kMemoryCapacity) noexcept;
+  [[nodiscard]] std::uint64_t memory_capacity() const noexcept { return memory_capacity_; }
   [[nodiscard]] mf_shared_status_v1 adjust_memory(std::uint64_t byte_count, bool allocate) noexcept;
   [[nodiscard]] mf_shared_status_v1 record_work(std::uint64_t start_ns, std::uint64_t end_ns,
                                                 bool memory_active) noexcept;
@@ -320,6 +324,7 @@ private:
   std::uint64_t mapping_size_ = 0;
   mf_registry_view_id_v1 view_id_{};
   runtime::RegistryView view_;
+  std::uint64_t memory_capacity_ = kMemoryCapacity;
   std::uint64_t memory_used_ = 0;
   std::uint64_t committed_work_items_ = 0;
   std::uint64_t completed_work_items_ = 0;
@@ -452,6 +457,76 @@ struct ArtifactSourceRange final {
   std::uint64_t size = 0U;
 };
 
+enum class MemoryTier : std::uint8_t {
+  kNone = 0U,
+  kL1Gpu = 1U,
+  kL2ZeroCopy = 2U,
+  kL3Nvme = 3U,
+};
+
+class AnonymousHostSlab final {
+public:
+  AnonymousHostSlab() = default;
+  ~AnonymousHostSlab() { reset(); }
+  AnonymousHostSlab(const AnonymousHostSlab&) = delete;
+  AnonymousHostSlab& operator=(const AnonymousHostSlab&) = delete;
+
+  AnonymousHostSlab(AnonymousHostSlab&& other) noexcept
+      : ptr_(std::exchange(other.ptr_, nullptr)),
+        mapped_size_(std::exchange(other.mapped_size_, 0U)) {}
+
+  AnonymousHostSlab& operator=(AnonymousHostSlab&& other) noexcept {
+    if (this != &other) {
+      reset();
+      ptr_ = std::exchange(other.ptr_, nullptr);
+      mapped_size_ = std::exchange(other.mapped_size_, 0U);
+    }
+    return *this;
+  }
+
+  [[nodiscard]] bool allocate(std::uint64_t byte_count) noexcept {
+    reset();
+    if (byte_count == 0U || byte_count > std::numeric_limits<std::uint64_t>::max() - 4095U) {
+      return false;
+    }
+    const std::uint64_t aligned = (byte_count + UINT64_C(4095)) & ~UINT64_C(4095);
+    if (aligned == 0U || aligned > std::numeric_limits<std::size_t>::max()) {
+      return false;
+    }
+    void* p = mmap(nullptr, static_cast<std::size_t>(aligned), PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) {
+      return false;
+    }
+#ifdef MADV_HUGEPAGE
+    if (aligned >= (UINT64_C(2) * UINT64_C(1024) * UINT64_C(1024))) {
+      (void)madvise(p, static_cast<std::size_t>(aligned), MADV_HUGEPAGE);
+    }
+#endif
+    ptr_ = p;
+    mapped_size_ = static_cast<std::size_t>(aligned);
+    return true;
+  }
+
+  void reset() noexcept {
+    if (ptr_ != nullptr && mapped_size_ != 0U) {
+      (void)munmap(ptr_, mapped_size_);
+    }
+    ptr_ = nullptr;
+    mapped_size_ = 0U;
+  }
+
+  [[nodiscard]] void* data() const noexcept { return ptr_; }
+  [[nodiscard]] std::uint64_t mapped_size() const noexcept {
+    return static_cast<std::uint64_t>(mapped_size_);
+  }
+  [[nodiscard]] bool valid() const noexcept { return ptr_ != nullptr; }
+
+private:
+  void* ptr_ = nullptr;
+  std::size_t mapped_size_ = 0U;
+};
+
 struct Object final {
   std::uint64_t id = 0;
   std::uint64_t generation = 0;
@@ -459,9 +534,19 @@ struct Object final {
   bool alive = false;
   std::uint32_t access_flags = 0;
   ArtifactSourceRange artifact_source{};
-  runtime::DeviceBuffer device_buffer;
-  std::vector<std::uint8_t> owned_bytes;
+  // Backing host mappings MUST precede device_buffer so ~Object() unregisters
+  // VK_EXT_external_memory_host BEFORE munmap().
   PayloadMapping mapped_bytes;
+  AnonymousHostSlab l2_host_slab;
+  std::vector<std::uint8_t> owned_bytes;
+  runtime::DeviceBuffer device_buffer;
+  MemoryTier memory_tier = MemoryTier::kNone;
+  std::uint64_t logical_byte_size = 0U;
+  std::uint32_t tier_pin_count = 0U;
+  std::uint32_t tier_touch_count = 0U;
+  std::uint64_t tier_lru_tick = 0U;
+  bool nvme_spilled = false;
+  bool nvme_dirty = false;
   std::shared_ptr<PreparedModule> prepared_module;
   std::unique_ptr<runtime::Kernel> runtime_kernel;
   uint32_t kernel_operation = 0U;
@@ -472,8 +557,14 @@ struct Object final {
 
   [[nodiscard]] bool has_device_buffer() const noexcept { return device_buffer.valid(); }
   [[nodiscard]] std::uint64_t byte_size() const noexcept {
+    if (logical_byte_size != 0U) {
+      return logical_byte_size;
+    }
     if (device_buffer.valid()) {
       return device_buffer.byte_count();
+    }
+    if (l2_host_slab.valid()) {
+      return l2_host_slab.mapped_size();
     }
     return mapped_bytes.size() != 0U ? mapped_bytes.size()
                                      : static_cast<std::uint64_t>(owned_bytes.size());
@@ -482,11 +573,17 @@ struct Object final {
     if (device_buffer.valid()) {
       return static_cast<const std::uint8_t*>(device_buffer.mapped_ptr());
     }
+    if (l2_host_slab.valid()) {
+      return static_cast<const std::uint8_t*>(l2_host_slab.data());
+    }
     return mapped_bytes.size() != 0U ? mapped_bytes.data() : owned_bytes.data();
   }
   [[nodiscard]] std::uint8_t* mutable_data() noexcept {
     if (device_buffer.valid()) {
       return static_cast<std::uint8_t*>(device_buffer.mapped_ptr());
+    }
+    if (l2_host_slab.valid()) {
+      return static_cast<std::uint8_t*>(l2_host_slab.data());
     }
     return mapped_bytes.size() != 0U ? mapped_bytes.mutable_data() : owned_bytes.data();
   }
@@ -550,7 +647,7 @@ public:
           std::shared_ptr<ProcessAuthority> process_authority,
           std::shared_ptr<ResourceAuthority> resource_authority,
           std::shared_ptr<CopyPathStatistics> copy_path_statistics, SessionLease session_lease,
-          bool observer) noexcept;
+          bool observer, NvmeTierSupervisor* nvme_supervisor = nullptr) noexcept;
   ~Session();
 
   Session(const Session&) = delete;
@@ -620,14 +717,49 @@ private:
 #if METAFLUX_DAEMON_CDEV_BACKEND
   [[nodiscard]] mf_shared_status_v1 pump_cdev_once() noexcept;
 #endif
+  static constexpr std::size_t kMaxInFlightGpuLaunches = 16U;
+  struct PendingGpuLaunch final {
+    mf_ring_descriptor_v1 completion{};
+    std::uint64_t async_ticket = 0U;
+    std::uint64_t work_start_ns = 0U;
+    bool memory_active = false;
+    std::vector<std::uint64_t> pinned_ids;
+  };
+  struct TierStats final {
+    std::uint64_t l1_hits = 0U;
+    std::uint64_t l2_hits = 0U;
+    std::uint64_t l3_loads = 0U;
+    std::uint64_t l3_spills = 0U;
+    std::uint64_t l3_clean_evicts = 0U;
+    std::uint64_t l1_promotions = 0U;
+    std::uint64_t host_zc_registrations = 0U;
+    std::uint64_t async_launches = 0U;
+    std::uint64_t async_flushes = 0U;
+  };
+
+  void unpin_launch_objects(const std::vector<std::uint64_t>& ids) noexcept;
+  [[nodiscard]] mf_shared_status_v1 retire_completed_gpu_launches(bool wait_all) noexcept;
+  void synchronize_in_flight_launches() noexcept;
+  void flush_gpu_batch_if_dirty() noexcept;
+  void evict_l1_to_l2(std::uint64_t needed_bytes, std::uint64_t exclude_id = 0U) noexcept;
+  void evict_l2_to_l3(std::uint64_t needed_bytes, std::uint64_t exclude_id = 0U) noexcept;
+  [[nodiscard]] mf_shared_status_v1 ensure_object_resident(Object& object,
+                                                           bool for_write) noexcept;
+  void erase_object_nvme(Object& object) noexcept;
+  void account_tier_release(const Object& object) noexcept;
+
   [[nodiscard]] mf_shared_status_v1 pump_once() noexcept;
   [[nodiscard]] mf_shared_status_v1 process_command(const mf_ring_descriptor_v1& command,
                                                     std::uint64_t& result_id,
                                                     std::uint64_t& result_generation,
                                                     std::uint64_t& timeline, std::uint64_t& detail,
-                                                    bool& memory_active);
+                                                    bool& memory_active,
+                                                    std::uint64_t& async_ticket,
+                                                    std::vector<std::uint64_t>& pinned_ids);
   [[nodiscard]] mf_shared_status_v1 process_launch(const mf_ring_descriptor_v1& command,
-                                                   bool& memory_active);
+                                                   bool& memory_active,
+                                                   std::uint64_t& out_async_ticket,
+                                                   std::vector<std::uint64_t>& out_pinned_ids);
   [[nodiscard]] bool process_admitted() const noexcept {
     return process_registered_ && process_admission_ != nullptr &&
            process_admission_->admitted.load(std::memory_order_acquire);
@@ -700,6 +832,18 @@ private:
   std::uint64_t mapped_memory_bytes_ = 0U;
   std::vector<backend::cpu::Argument> launch_arguments_;
   std::optional<mf_ring_descriptor_v1> pending_completion_;
+  std::optional<mf_ring_descriptor_v1> deferred_ring_command_;
+  std::deque<PendingGpuLaunch> in_flight_launches_;
+  bool gpu_batch_dirty_ = false;
+  bool daemon_async_launch_ = true;
+  NvmeTierSupervisor* nvme_supervisor_ = nullptr;
+  NvmeTierPolicy nvme_policy_{};
+  bool nvme_tier_enabled_ = false;
+  std::uint64_t l1_used_bytes_ = 0U;
+  std::uint64_t l2_used_bytes_ = 0U;
+  std::uint64_t l3_used_bytes_ = 0U;
+  std::uint64_t tier_clock_ = 0U;
+  TierStats tier_stats_{};
   std::optional<ReceivedPacket> deferred_control_;
   std::uint64_t event_timeline_ = 0;
   std::uint64_t process_session_id_ = 0;

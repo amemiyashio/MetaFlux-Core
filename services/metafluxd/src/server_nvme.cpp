@@ -1,5 +1,6 @@
 #include "server_nvme.hpp"
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
@@ -9,11 +10,37 @@ namespace metaflux::service {
 
 namespace {
 
+inline constexpr std::uint64_t kNvmeTensorChunkBytes = UINT64_C(32) * UINT64_C(1024) * UINT64_C(1024);
+
 static bool env_nonempty(const char* name, std::string& out) {
   const char* v = std::getenv(name);
   if (v == nullptr || v[0] == '\0') return false;
   out = v;
   return true;
+}
+
+static bool env_u64(const char* name, std::uint64_t& out) {
+  const char* v = std::getenv(name);
+  if (v == nullptr || v[0] == '\0') return false;
+  char* end = nullptr;
+  const unsigned long long parsed = std::strtoull(v, &end, 10);
+  if (end == v || (end != nullptr && *end != '\0')) return false;
+  out = static_cast<std::uint64_t>(parsed);
+  return true;
+}
+
+static mf_kv_key_v1 make_tensor_chunk_key(std::uint64_t incarnation, std::uint64_t session_id,
+                                          std::uint64_t object_id, std::uint32_t generation,
+                                          std::uint32_t chunk_index) noexcept {
+  mf_kv_key_v1 key{};
+  key.model_hash = incarnation ^ (session_id * UINT64_C(0x9E3779B97F4A7C15));
+  key.prefix_hash = object_id;
+  key.layer_id = generation;
+  key.chunk_index = chunk_index;
+  key.kv_dtype = 0U;
+  key.namespace_id = MF_KV_NS_MOE_EXPERT;
+  key.reserved = 0U;
+  return key;
 }
 
 static bool env_is_one(const char* name) {
@@ -60,6 +87,26 @@ bool NvmeTierSupervisor::start_from_environment() {
   }
 
   active_ = true;
+  {
+    const mf_nvme_optimal_config_v1 opt = engine_->optimal_config();
+    policy_ = NvmeTierPolicy{};
+    if (opt.hot_pool_bytes >= UINT64_C(512) * UINT64_C(1024) * UINT64_C(1024)) {
+      policy_.l2_budget_bytes = opt.hot_pool_bytes;
+      policy_.l1_budget_bytes = std::min<std::uint64_t>(
+          UINT64_C(4) * UINT64_C(1024) * UINT64_C(1024) * UINT64_C(1024),
+          opt.hot_pool_bytes / 2U);
+    }
+    std::uint64_t val = 0U;
+    if (env_u64("METAFLUX_NVME_TIER_L1_MIB", val) && val > 0U) {
+      policy_.l1_budget_bytes = val * UINT64_C(1024) * UINT64_C(1024);
+    }
+    if (env_u64("METAFLUX_NVME_TIER_L2_MIB", val) && val > 0U) {
+      policy_.l2_budget_bytes = val * UINT64_C(1024) * UINT64_C(1024);
+    }
+    if (env_u64("METAFLUX_NVME_TIER_MIN_KIB", val) && val > 0U) {
+      policy_.min_tier_bytes = val * UINT64_C(1024);
+    }
+  }
   std::cerr << "metafluxd: " << engine_->summary_line() << '\n';
 
   if (has_http) {
@@ -117,6 +164,105 @@ void NvmeTierSupervisor::stop() {
 
 std::string NvmeTierSupervisor::summary() const {
   return engine_ ? engine_->summary_line() : "NVMe[inactive]";
+}
+
+std::uint64_t NvmeTierSupervisor::virtual_memory_capacity_bytes(
+    std::uint64_t default_capacity) const {
+  if (!active_ || !engine_) {
+    return default_capacity;
+  }
+  std::uint64_t quota_mib = 0U;
+  if (env_u64("METAFLUX_NVME_TIER_QUOTA_MIB", quota_mib) && quota_mib > 0U) {
+    return quota_mib * UINT64_C(1024) * UINT64_C(1024);
+  }
+  const mf_nvme_optimal_config_v1 opt = engine_->optimal_config();
+  constexpr std::uint64_t kMaxVirtualCap =
+      UINT64_C(64) * UINT64_C(1024) * UINT64_C(1024) * UINT64_C(1024);
+  const std::uint64_t cold_cap = std::min<std::uint64_t>(opt.disk_quota_bytes, kMaxVirtualCap);
+  return std::max<std::uint64_t>(default_capacity, cold_cap);
+}
+
+bool NvmeTierSupervisor::put_tensor(std::uint64_t incarnation, std::uint64_t session_id,
+                                    std::uint64_t object_id, std::uint32_t generation,
+                                    const void* data, std::uint64_t byte_count) {
+  if (!active_ || !engine_ || data == nullptr || byte_count == 0U) {
+    return false;
+  }
+  const std::scoped_lock lock(kvstore_mutex_);
+  mf_kvstore_t* store = engine_->raw_store();
+  if (store == nullptr) {
+    return false;
+  }
+  const auto* bytes = static_cast<const std::uint8_t*>(data);
+  std::uint64_t offset = 0U;
+  std::uint32_t chunk_idx = 0U;
+  while (offset < byte_count) {
+    const auto chunk_len = static_cast<std::uint32_t>(
+        std::min<std::uint64_t>(byte_count - offset, kNvmeTensorChunkBytes));
+    const mf_kv_key_v1 key =
+        make_tensor_chunk_key(incarnation, session_id, object_id, generation, chunk_idx);
+    if (mf_kvstore_put(store, &key, bytes + offset, chunk_len) != MF_KV_OK) {
+      for (std::uint32_t prev = 0U; prev < chunk_idx; ++prev) {
+        const mf_kv_key_v1 prev_key =
+            make_tensor_chunk_key(incarnation, session_id, object_id, generation, prev);
+        (void)mf_kvstore_erase(store, &prev_key);
+      }
+      return false;
+    }
+    offset += chunk_len;
+    ++chunk_idx;
+  }
+  return true;
+}
+
+bool NvmeTierSupervisor::get_tensor(std::uint64_t incarnation, std::uint64_t session_id,
+                                    std::uint64_t object_id, std::uint32_t generation,
+                                    void* out_data, std::uint64_t byte_count) {
+  if (!active_ || !engine_ || out_data == nullptr || byte_count == 0U) {
+    return false;
+  }
+  const std::scoped_lock lock(kvstore_mutex_);
+  mf_kvstore_t* store = engine_->raw_store();
+  if (store == nullptr) {
+    return false;
+  }
+  auto* bytes = static_cast<std::uint8_t*>(out_data);
+  std::uint64_t offset = 0U;
+  std::uint32_t chunk_idx = 0U;
+  while (offset < byte_count) {
+    const auto chunk_len = static_cast<std::uint32_t>(
+        std::min<std::uint64_t>(byte_count - offset, kNvmeTensorChunkBytes));
+    const mf_kv_key_v1 key =
+        make_tensor_chunk_key(incarnation, session_id, object_id, generation, chunk_idx);
+    std::uint32_t got_len = 0U;
+    if (mf_kvstore_get(store, &key, bytes + offset, chunk_len, &got_len) != MF_KV_OK ||
+        got_len != chunk_len) {
+      return false;
+    }
+    offset += chunk_len;
+    ++chunk_idx;
+  }
+  return true;
+}
+
+void NvmeTierSupervisor::erase_tensor(std::uint64_t incarnation, std::uint64_t session_id,
+                                      std::uint64_t object_id, std::uint32_t generation,
+                                      std::uint64_t byte_count) {
+  if (!active_ || !engine_ || byte_count == 0U) {
+    return;
+  }
+  const std::scoped_lock lock(kvstore_mutex_);
+  mf_kvstore_t* store = engine_->raw_store();
+  if (store == nullptr) {
+    return;
+  }
+  const std::uint32_t chunk_count = static_cast<std::uint32_t>(
+      (byte_count + kNvmeTensorChunkBytes - 1U) / kNvmeTensorChunkBytes);
+  for (std::uint32_t chunk_idx = 0U; chunk_idx < chunk_count; ++chunk_idx) {
+    const mf_kv_key_v1 key =
+        make_tensor_chunk_key(incarnation, session_id, object_id, generation, chunk_idx);
+    (void)mf_kvstore_erase(store, &key);
+  }
 }
 
 int run_nvme_check_cli(bool emit_json) {
