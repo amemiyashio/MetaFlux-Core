@@ -611,6 +611,7 @@ struct PrefetchSlot final {
 class NvmePrefetcher final {
 public:
   static constexpr std::size_t kMaxSlots = 4U;
+  static constexpr std::size_t kWorkerCount = 2U;
 
   NvmePrefetcher() = default;
   ~NvmePrefetcher() { shutdown(); }
@@ -626,6 +627,9 @@ public:
   [[nodiscard]] std::uint64_t reserved_bytes() const noexcept { return reserved_bytes_; }
   [[nodiscard]] std::size_t active_slot_count() const noexcept {
     return active_slots_.load(std::memory_order_acquire);
+  }
+  [[nodiscard]] const std::atomic<std::size_t>* active_counter() const noexcept {
+    return &active_slots_;
   }
 
   [[nodiscard]] bool has_object(std::uint64_t object_id, std::uint32_t generation) noexcept;
@@ -643,6 +647,10 @@ public:
   [[nodiscard]] bool evict_stale_slot(std::span<const std::uint64_t> keep_ids,
                                       L2SlabPool::Entry& out_reclaimed,
                                       std::uint64_t& out_cancels) noexcept;
+  [[nodiscard]] bool evict_one_slot(L2SlabPool::Entry& out_reclaimed,
+                                    std::uint64_t& out_cancels,
+                                    void (*before_wait)(void*) noexcept = nullptr,
+                                    void* before_wait_ctx = nullptr) noexcept;
   void invalidate(std::uint64_t object_id, std::uint32_t generation,
                   std::array<L2SlabPool::Entry, kMaxSlots>& out_reclaimed,
                   std::size_t& out_reclaimed_count, std::uint64_t& out_cancels) noexcept;
@@ -666,7 +674,7 @@ private:
   std::condition_variable cv_session_;
   bool stop_ = false;
   std::array<PrefetchSlot, kMaxSlots> slots_{};
-  std::thread worker_;
+  std::array<std::thread, kWorkerCount> workers_{};
 };
 
 enum class SpillState : std::uint8_t {
@@ -683,6 +691,7 @@ struct SpillSlot final {
   std::uint32_t object_generation = 0U;
   std::uint64_t logical_bytes = 0U;
   std::uint64_t enqueue_seq = 0U;
+  bool borrowed = false;
   L2SlabPool::Entry entry;
 };
 
@@ -691,6 +700,7 @@ struct CompletedSpill final {
   std::uint32_t object_generation = 0U;
   std::uint64_t logical_bytes = 0U;
   bool succeeded = false;
+  bool was_borrowed = false;
   L2SlabPool::Entry entry;
 };
 
@@ -701,6 +711,7 @@ struct CompletedSpill final {
 class NvmeSpiller final {
 public:
   static constexpr std::size_t kMaxSlots = 4U;
+  static constexpr std::size_t kWorkerCount = 2U;
 
   NvmeSpiller() = default;
   ~NvmeSpiller() { shutdown(); }
@@ -708,7 +719,8 @@ public:
   NvmeSpiller& operator=(const NvmeSpiller&) = delete;
 
   void start(NvmeTierSupervisor* supervisor, std::uint64_t incarnation, std::uint64_t session_id,
-             std::size_t max_slots = kMaxSlots) noexcept;
+             std::size_t max_slots = kMaxSlots,
+             const std::atomic<std::uint64_t>* last_read_ns = nullptr) noexcept;
   void stop_worker() noexcept;
   void clear_remaining_slots() noexcept;
   void shutdown() noexcept {
@@ -737,14 +749,20 @@ public:
                                         void* before_wait_ctx = nullptr) noexcept;
   [[nodiscard]] bool reclaim_object(std::uint64_t object_id, std::uint32_t generation,
                                     L2SlabPool::Entry& out_entry, bool& out_wrote_ok,
+                                    bool allow_borrow, bool& out_borrowed,
                                     void (*before_wait)(void*) noexcept = nullptr,
                                     void* before_wait_ctx = nullptr) noexcept;
+  [[nodiscard]] bool wait_borrowed_complete(std::uint64_t object_id, std::uint32_t generation,
+                                            bool& out_wrote_ok,
+                                            void (*before_wait)(void*) noexcept = nullptr,
+                                            void* before_wait_ctx = nullptr) noexcept;
   [[nodiscard]] bool cancel_and_reclaim(std::uint64_t object_id, std::uint32_t generation,
                                         L2SlabPool::Entry& out_entry, bool& out_wrote_ok,
                                         void (*before_wait)(void*) noexcept = nullptr,
                                         void* before_wait_ctx = nullptr) noexcept {
-    return reclaim_object(object_id, generation, out_entry, out_wrote_ok, before_wait,
-                          before_wait_ctx);
+    bool borrowed = false;
+    return reclaim_object(object_id, generation, out_entry, out_wrote_ok, false, borrowed,
+                          before_wait, before_wait_ctx);
   }
 
 private:
@@ -758,13 +776,14 @@ private:
   std::uint64_t next_seq_ = 0U;
   std::atomic<std::size_t> active_slots_{0U};
   std::atomic<std::size_t> completed_slots_{0U};
+  const std::atomic<std::uint64_t>* last_read_ns_ = nullptr;
 
   std::mutex mu_;
   std::condition_variable cv_worker_;
   std::condition_variable cv_session_;
   bool stop_ = false;
   std::array<SpillSlot, kMaxSlots> slots_{};
-  std::thread worker_;
+  std::array<std::thread, kWorkerCount> workers_{};
 };
 
 struct Object final {
@@ -787,9 +806,11 @@ struct Object final {
   std::uint64_t tier_lru_tick = 0U;
   std::uint64_t l1_demote_tick = 0U;
   std::uint64_t l3_markov_next_id = 0U;
+  std::int16_t l3_confirmed_stride = 0;
   bool nvme_spilled = false;
   bool nvme_dirty = false;
   bool nvme_spill_in_flight = false;
+  bool nvme_mutated_after_spill = false;
   std::shared_ptr<PreparedModule> prepared_module;
   std::unique_ptr<runtime::Kernel> runtime_kernel;
   uint32_t kernel_operation = 0U;
@@ -991,12 +1012,16 @@ private:
     std::uint64_t async_spill_reclaims = 0U;
     std::uint64_t zero_sync_evicts = 0U;
   };
-  static constexpr std::size_t kStrideStreamCount = 4U;
+  static constexpr std::size_t kStrideStreamCount = 8U;
   struct StrideStream final {
     std::uint32_t last_idx = 0U;
     std::int64_t stride = 0;
     std::uint32_t streak = 0U;
     std::uint64_t lru = 0U;
+    std::uint64_t head_obj_id = 0U;
+    std::uint64_t prev_obj_id = 0U;
+    bool for_write = false;
+    bool hint_only = false;
     bool valid = false;
   };
 
@@ -1009,13 +1034,15 @@ private:
   [[nodiscard]] bool acquire_l2_entry(std::uint64_t logical_bytes,
                                       L2SlabPool::Entry& out) noexcept;
   void recycle_l2_entry(L2SlabPool::Entry&& entry) noexcept;
-  void update_l3_stride_detector(std::uint32_t cur_slot_idx, std::int64_t& out_stride,
-                                 std::uint32_t& out_streak) noexcept;
+  void update_l3_stride_detector(Object& cur_obj, std::uint32_t cur_slot_idx, bool for_write,
+                                 std::int64_t& out_stride, std::uint32_t& out_streak) noexcept;
   void reap_failed_prefetches() noexcept;
   [[nodiscard]] bool try_claim_prefetch(std::uint64_t object_id, std::uint32_t generation,
                                         L2SlabPool::Entry& out) noexcept;
   void maybe_schedule_prefetch(std::uint32_t cur_slot_idx, std::uint64_t current_object_id,
-                               std::int64_t active_stride, std::uint32_t active_streak) noexcept;
+                               std::int64_t active_stride, std::uint32_t active_streak,
+                               bool allow_markov = true) noexcept;
+  void record_first_spill_markov(Object& victim) noexcept;
   void invalidate_object_prefetch(std::uint64_t object_id, std::uint32_t generation) noexcept;
   void cancel_and_reclaim_all_prefetches() noexcept;
   void shutdown_prefetcher() noexcept;
@@ -1130,6 +1157,8 @@ private:
   std::uint64_t tier_clock_ = 0U;
   std::uint64_t last_l1_promotion_clock_ = 0U;
   std::uint64_t last_nvme_obj_id_ = 0U;
+  std::uint64_t last_first_spill_obj_id_ = 0U;
+  std::atomic<std::uint64_t> last_l3_read_ns_{0U};
   TierStats tier_stats_{};
   std::size_t nvme_prefetch_slots_ = 0U;
   bool nvme_async_spill_enabled_ = false;
