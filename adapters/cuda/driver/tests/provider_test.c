@@ -3077,6 +3077,402 @@ int main(void) {
     device_copy = (CUdeviceptr)0;
   }
 
+  /* Verify coherent UMA cuMemAllocManaged, zero-copy cuMemHost*, live cuMemGetInfo,
+     graduated gap stubs (cuMemcpy/Async, cuMemAdvise, cuMemPrefetchAsync,
+     cuMemAllocAsync/cuMemFreeAsync), and arbitrary GEMM alpha/beta. */
+  {
+    typedef CUresult (*fn_cuMemcpy_t)(CUdeviceptr, CUdeviceptr, size_t);
+    typedef CUresult (*fn_cuMemcpyAsync_t)(CUdeviceptr, CUdeviceptr, size_t, CUstream);
+    typedef CUresult (*fn_cuMemAdvise_t)(CUdeviceptr, size_t, int, CUdevice);
+    typedef CUresult (*fn_cuMemPrefetchAsync_t)(CUdeviceptr, size_t, CUdevice, CUstream);
+    typedef CUresult (*fn_cuMemAllocAsync_t)(CUdeviceptr*, size_t, CUstream);
+    typedef CUresult (*fn_cuMemFreeAsync_t)(CUdeviceptr, CUstream);
+
+    void* sym_memcpy = (void*)0;
+    void* sym_memcpy_async = (void*)0;
+    void* sym_mem_advise = (void*)0;
+    void* sym_mem_prefetch = (void*)0;
+    void* sym_mem_alloc_async = (void*)0;
+    void* sym_mem_free_async = (void*)0;
+    CUdriverProcAddressQueryResult qres = CU_GET_PROC_ADDRESS_SYMBOL_NOT_FOUND;
+
+    CUdeviceptr managed_buf = (CUdeviceptr)0;
+    CUdeviceptr dev_buf = (CUdeviceptr)0;
+    CUdeviceptr async_buf = (CUdeviceptr)0;
+    CUdeviceptr pinned_dev = (CUdeviceptr)0;
+    CUdeviceptr reg_dev = (CUdeviceptr)0;
+    void* pinned_host = (void*)0;
+    void* queried_host = (void*)0;
+    unsigned int mem_type = UINT32_C(0);
+    unsigned int host_flags = UINT32_C(0);
+    size_t mem_free = (size_t)0;
+    size_t mem_total = (size_t)0;
+    CUstream uma_stream = (CUstream)0;
+    uint32_t cpu_src[4] = {0x11110001U, 0x22220002U, 0x33330003U, 0x44440004U};
+    uint32_t cpu_dst[4] = {0U, 0U, 0U, 0U};
+    uint32_t h2h_dst[4] = {0U, 0U, 0U, 0U};
+    uint32_t reg_stack[8] = {0U};
+
+    MF_TEST_REQUIRE(cuCtxCreate_v2(&context, UINT32_C(0), device) == CUDA_SUCCESS &&
+                        cuStreamCreate(&uma_stream, CU_STREAM_NON_BLOCKING) == CUDA_SUCCESS,
+                    162);
+
+    /* Live cuMemGetInfo reads fixture telemetry (1 GiB total, 0 used). */
+    MF_TEST_REQUIRE(cuMemGetInfo((size_t*)0, &mem_total) == CUDA_ERROR_INVALID_VALUE &&
+                        cuMemGetInfo(&mem_free, (size_t*)0) == CUDA_ERROR_INVALID_VALUE &&
+                        cuMemGetInfo(&mem_free, &mem_total) == CUDA_SUCCESS &&
+                        mem_total == (size_t)1073741824ULL && mem_free == mem_total,
+                    163);
+
+    /* Coherent UMA cuMemAllocManaged: direct CPU deref + HOST_POINTER + D2D coherence. */
+    MF_TEST_REQUIRE(cuMemAllocManaged(&managed_buf, sizeof(cpu_src), UINT32_C(1)) == CUDA_SUCCESS &&
+                        cuMemAlloc_v2(&dev_buf, sizeof(cpu_src)) == CUDA_SUCCESS &&
+                        cuPointerGetAttribute(&queried_host, (CUpointer_attribute)4, managed_buf) ==
+                            CUDA_SUCCESS &&
+                        queried_host == (void*)(uintptr_t)managed_buf &&
+                        cuPointerGetAttribute(&queried_host, (CUpointer_attribute)4, dev_buf) ==
+                            CUDA_ERROR_INVALID_VALUE,
+                    164);
+    /* Directly write through CPU pointer and verify via DtoH and D2D -> pure device -> DtoH. */
+    (void)memcpy((void*)(uintptr_t)managed_buf, cpu_src, sizeof(cpu_src));
+    MF_TEST_REQUIRE(cuMemcpyDtoH_v2(cpu_dst, managed_buf, sizeof(cpu_dst)) == CUDA_SUCCESS &&
+                        memcmp(cpu_dst, cpu_src, sizeof(cpu_src)) == 0 &&
+                        cuMemcpyDtoD_v2(dev_buf, managed_buf, sizeof(cpu_src)) == CUDA_SUCCESS &&
+                        cuMemcpyDtoH_v2(cpu_dst, dev_buf, sizeof(cpu_dst)) == CUDA_SUCCESS &&
+                        memcmp(cpu_dst, cpu_src, sizeof(cpu_src)) == 0,
+                    165);
+
+    /* Zero-copy pinned host allocation + queries + host register/unregister. */
+    MF_TEST_REQUIRE(cuMemHostAlloc((void**)0, 64U, UINT32_C(0)) == CUDA_ERROR_INVALID_VALUE &&
+                        cuMemHostAlloc(&pinned_host, 64U, UINT32_C(0x10)) ==
+                            CUDA_ERROR_INVALID_VALUE &&
+                        cuMemHostAlloc(&pinned_host, 64U, UINT32_C(0x3)) == CUDA_SUCCESS &&
+                        pinned_host != (void*)0 &&
+                        (((uintptr_t)pinned_host) & (uintptr_t)4095U) == (uintptr_t)0 &&
+                        cuMemHostGetDevicePointer(&pinned_dev, pinned_host, UINT32_C(1)) ==
+                            CUDA_ERROR_INVALID_VALUE &&
+                        cuMemHostGetDevicePointer(&pinned_dev, pinned_host, UINT32_C(0)) ==
+                            CUDA_SUCCESS &&
+                        pinned_dev == (CUdeviceptr)(uintptr_t)pinned_host &&
+                        cuMemHostGetFlags(&host_flags, pinned_host) == CUDA_SUCCESS &&
+                        host_flags == UINT32_C(0x3) &&
+                        cuPointerGetAttribute(&mem_type, (CUpointer_attribute)2, pinned_dev) ==
+                            CUDA_SUCCESS &&
+                        mem_type == UINT32_C(1) &&
+                        cuPointerGetAttribute(&queried_host, (CUpointer_attribute)4, pinned_dev) ==
+                            CUDA_SUCCESS &&
+                        queried_host == pinned_host &&
+                        cuMemFree_v2(pinned_dev) == CUDA_ERROR_INVALID_VALUE,
+                    166);
+    MF_TEST_REQUIRE(cuMemHostRegister((void*)0, 16U, UINT32_C(0)) == CUDA_ERROR_INVALID_VALUE &&
+                        cuMemHostRegister(reg_stack, 0U, UINT32_C(0)) == CUDA_ERROR_INVALID_VALUE &&
+                        cuMemHostRegister(reg_stack, sizeof(reg_stack), UINT32_C(0x1)) ==
+                            CUDA_SUCCESS &&
+                        cuMemHostGetFlags(&host_flags, reg_stack) == CUDA_SUCCESS &&
+                        host_flags == UINT32_C(0x1) &&
+                        cuMemHostGetDevicePointer(&reg_dev, reg_stack, UINT32_C(0)) ==
+                            CUDA_SUCCESS &&
+                        reg_dev == (CUdeviceptr)(uintptr_t)reg_stack &&
+                        cuMemHostUnregister(reg_stack) == CUDA_SUCCESS &&
+                        cuMemFreeHost(pinned_host) == CUDA_SUCCESS,
+                    167);
+
+    /* Graduated gap stubs via cuGetProcAddress_v2. */
+    MF_TEST_REQUIRE(
+        cuGetProcAddress_v2("cuMemcpy", &sym_memcpy, 12000, UINT64_C(0), &qres) == CUDA_SUCCESS &&
+            qres == CU_GET_PROC_ADDRESS_SUCCESS && sym_memcpy != (void*)0 &&
+            cuGetProcAddress_v2("cuMemcpyAsync", &sym_memcpy_async, 12000, UINT64_C(0), &qres) ==
+                CUDA_SUCCESS &&
+            qres == CU_GET_PROC_ADDRESS_SUCCESS && sym_memcpy_async != (void*)0 &&
+            cuGetProcAddress_v2("cuMemAdvise", &sym_mem_advise, 12000, UINT64_C(0), &qres) ==
+                CUDA_SUCCESS &&
+            qres == CU_GET_PROC_ADDRESS_SUCCESS && sym_mem_advise != (void*)0 &&
+            cuGetProcAddress_v2("cuMemPrefetchAsync", &sym_mem_prefetch, 12000, UINT64_C(0),
+                                &qres) == CUDA_SUCCESS &&
+            qres == CU_GET_PROC_ADDRESS_SUCCESS && sym_mem_prefetch != (void*)0 &&
+            cuGetProcAddress_v2("cuMemAllocAsync", &sym_mem_alloc_async, 12000, UINT64_C(0),
+                                &qres) == CUDA_SUCCESS &&
+            qres == CU_GET_PROC_ADDRESS_SUCCESS && sym_mem_alloc_async != (void*)0 &&
+            cuGetProcAddress_v2("cuMemFreeAsync", &sym_mem_free_async, 12000, UINT64_C(0),
+                                &qres) == CUDA_SUCCESS &&
+            qres == CU_GET_PROC_ADDRESS_SUCCESS && sym_mem_free_async != (void*)0,
+        168);
+
+    {
+      fn_cuMemcpy_t fn_memcpy = (fn_cuMemcpy_t)0;
+      fn_cuMemcpyAsync_t fn_memcpy_async = (fn_cuMemcpyAsync_t)0;
+      fn_cuMemAdvise_t fn_mem_advise = (fn_cuMemAdvise_t)0;
+      fn_cuMemPrefetchAsync_t fn_mem_prefetch = (fn_cuMemPrefetchAsync_t)0;
+      fn_cuMemAllocAsync_t fn_mem_alloc_async = (fn_cuMemAllocAsync_t)0;
+      fn_cuMemFreeAsync_t fn_mem_free_async = (fn_cuMemFreeAsync_t)0;
+      uint32_t mutated[4] = {9U, 8U, 7U, 6U};
+      (void)memcpy(&fn_memcpy, &sym_memcpy, sizeof(fn_memcpy));
+      (void)memcpy(&fn_memcpy_async, &sym_memcpy_async, sizeof(fn_memcpy_async));
+      (void)memcpy(&fn_mem_advise, &sym_mem_advise, sizeof(fn_mem_advise));
+      (void)memcpy(&fn_mem_prefetch, &sym_mem_prefetch, sizeof(fn_mem_prefetch));
+      (void)memcpy(&fn_mem_alloc_async, &sym_mem_alloc_async, sizeof(fn_mem_alloc_async));
+      (void)memcpy(&fn_mem_free_async, &sym_mem_free_async, sizeof(fn_mem_free_async));
+
+      /* cuMemcpy / cuMemcpyAsync across H2H, H2D, D2D, D2H, and 0-byte no-op. */
+      MF_TEST_REQUIRE(
+          fn_memcpy((CUdeviceptr)0, (CUdeviceptr)0, (size_t)0) == CUDA_SUCCESS &&
+              fn_memcpy((CUdeviceptr)0, dev_buf, sizeof(mutated)) == CUDA_ERROR_INVALID_VALUE &&
+              fn_memcpy((CUdeviceptr)(uintptr_t)h2h_dst, (CUdeviceptr)(uintptr_t)mutated,
+                        sizeof(mutated)) == CUDA_SUCCESS &&
+              memcmp(h2h_dst, mutated, sizeof(mutated)) == 0 &&
+              fn_memcpy(dev_buf, (CUdeviceptr)(uintptr_t)mutated, sizeof(mutated)) ==
+                  CUDA_SUCCESS &&
+              fn_memcpy(managed_buf, dev_buf, sizeof(mutated)) == CUDA_SUCCESS &&
+              memcmp((const void*)(uintptr_t)managed_buf, mutated, sizeof(mutated)) == 0 &&
+              fn_memcpy_async((CUdeviceptr)(uintptr_t)cpu_dst, dev_buf, sizeof(cpu_dst),
+                              uma_stream) == CUDA_SUCCESS &&
+              cuStreamSynchronize(uma_stream) == CUDA_SUCCESS &&
+              memcmp(cpu_dst, mutated, sizeof(mutated)) == 0,
+          169);
+
+      /* cuMemAdvise + cuMemPrefetchAsync validation and success paths. */
+      MF_TEST_REQUIRE(
+          fn_mem_advise((CUdeviceptr)0, 16U, 1, device) == CUDA_ERROR_INVALID_VALUE &&
+              fn_mem_advise(managed_buf, 0U, 1, device) == CUDA_ERROR_INVALID_VALUE &&
+              fn_mem_advise(managed_buf, 16U, 0, device) == CUDA_ERROR_INVALID_VALUE &&
+              fn_mem_advise(managed_buf, 16U, 7, device) == CUDA_ERROR_INVALID_VALUE &&
+              fn_mem_advise(managed_buf, 16U, 3, (CUdevice)99) == CUDA_ERROR_INVALID_DEVICE &&
+              fn_mem_advise(managed_buf, sizeof(cpu_src), 1, device) == CUDA_SUCCESS &&
+              fn_mem_advise(managed_buf, sizeof(cpu_src), 2, device) == CUDA_SUCCESS &&
+              fn_mem_advise(managed_buf, sizeof(cpu_src), 3, device) == CUDA_SUCCESS &&
+              fn_mem_advise(managed_buf, sizeof(cpu_src), 4, (CUdevice)-1) == CUDA_SUCCESS &&
+              fn_mem_advise(managed_buf, sizeof(cpu_src), 5, device) == CUDA_SUCCESS &&
+              fn_mem_advise(managed_buf, sizeof(cpu_src), 6, device) == CUDA_SUCCESS &&
+              fn_mem_prefetch((CUdeviceptr)0, 16U, device, uma_stream) ==
+                  CUDA_ERROR_INVALID_VALUE &&
+              fn_mem_prefetch(managed_buf, 0U, device, uma_stream) == CUDA_ERROR_INVALID_VALUE &&
+              fn_mem_prefetch(managed_buf, 16U, (CUdevice)99, uma_stream) ==
+                  CUDA_ERROR_INVALID_DEVICE &&
+              fn_mem_prefetch(managed_buf, sizeof(cpu_src), device, uma_stream) == CUDA_SUCCESS &&
+              fn_mem_prefetch(managed_buf, sizeof(cpu_src), (CUdevice)-1, uma_stream) ==
+                  CUDA_SUCCESS,
+          170);
+
+      /* cuMemAllocAsync / cuMemFreeAsync. */
+      MF_TEST_REQUIRE(
+          fn_mem_alloc_async((CUdeviceptr*)0, 16U, uma_stream) == CUDA_ERROR_INVALID_VALUE &&
+              fn_mem_alloc_async(&async_buf, 0U, uma_stream) == CUDA_ERROR_INVALID_VALUE &&
+              fn_mem_alloc_async(&async_buf, sizeof(mutated), uma_stream) == CUDA_SUCCESS &&
+              fn_memcpy_async(async_buf, (CUdeviceptr)(uintptr_t)mutated, sizeof(mutated),
+                              uma_stream) == CUDA_SUCCESS &&
+              fn_memcpy_async((CUdeviceptr)(uintptr_t)cpu_dst, async_buf, sizeof(cpu_dst),
+                              uma_stream) == CUDA_SUCCESS &&
+              fn_mem_free_async(async_buf, uma_stream) == CUDA_SUCCESS &&
+              memcmp(cpu_dst, mutated, sizeof(mutated)) == 0 &&
+              fn_mem_free_async((CUdeviceptr)0, uma_stream) == CUDA_SUCCESS,
+          171);
+    }
+
+    /* Arbitrary finite GEMM alpha/beta (0.5f / 2.0f) accepted; NaN rejected. */
+    {
+      uint8_t gemm_req_buf[MF_CLIENT_KERNEL_REQUEST_HEADER_SIZE_V1 + 1U] = {0};
+      mf_client_kernel_request_v1* gemm_req = (mf_client_kernel_request_v1*)gemm_req_buf;
+      CUmodule gemm_mod = (CUmodule)0;
+      CUfunction gemm_fn = (CUfunction)0;
+      CUdeviceptr g_out = (CUdeviceptr)0;
+      CUdeviceptr g_a = (CUdeviceptr)0;
+      CUdeviceptr g_b = (CUdeviceptr)0;
+      uint32_t g_desc[11] = {4U, 0U, 0U, 2U, 2U, 2U, 2U, 2U, 2U, UINT32_C(0x3f000000),
+                             UINT32_C(0x40000000)};
+      void* g_params[14] = {0};
+      uint32_t di = UINT32_C(0);
+      mf_client_kernel_request_init_v1(gemm_req, MF_CLIENT_KERNEL_REQUEST_PROFILE_BASELINE_V1,
+                                       MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F32_V1,
+                                       MF_CLIENT_KERNEL_REQUEST_KERNEL_IR_SCHEMA_VERSION_V1,
+                                       sizeof(gemm_req_buf));
+      gemm_req_buf[MF_CLIENT_KERNEL_REQUEST_HEADER_SIZE_V1] = UINT8_C(0x7f);
+      g_params[0] = &g_out;
+      g_params[1] = &g_a;
+      g_params[2] = &g_b;
+      for (di = UINT32_C(0); di < UINT32_C(11); ++di) {
+        g_params[UINT32_C(3) + di] = &g_desc[di];
+      }
+      MF_TEST_REQUIRE(
+          cuMemAlloc_v2(&g_out, 16U) == CUDA_SUCCESS && cuMemAlloc_v2(&g_a, 16U) == CUDA_SUCCESS &&
+              cuMemAlloc_v2(&g_b, 16U) == CUDA_SUCCESS &&
+              cuModuleLoadData(&gemm_mod, gemm_req_buf) == CUDA_SUCCESS &&
+              cuModuleGetFunction(&gemm_fn, gemm_mod, "metaflux_cublas_sgemm_f32") ==
+                  CUDA_SUCCESS &&
+              cuLaunchKernel(gemm_fn, UINT32_C(1), UINT32_C(1), UINT32_C(1), UINT32_C(8),
+                             UINT32_C(8), UINT32_C(1), UINT32_C(0), (CUstream)0, g_params,
+                             (void**)0) == CUDA_SUCCESS &&
+              cuStreamSynchronize((CUstream)0) == CUDA_SUCCESS,
+          172);
+      g_desc[9] = UINT32_C(0x7fc00000); /* NaN alpha */
+      MF_TEST_REQUIRE(
+          cuLaunchKernel(gemm_fn, UINT32_C(1), UINT32_C(1), UINT32_C(1), UINT32_C(8),
+                         UINT32_C(8), UINT32_C(1), UINT32_C(0), (CUstream)0, g_params,
+                         (void**)0) == CUDA_ERROR_INVALID_VALUE &&
+              cuModuleUnload(gemm_mod) == CUDA_SUCCESS && cuMemFree_v2(g_b) == CUDA_SUCCESS &&
+              cuMemFree_v2(g_a) == CUDA_SUCCESS && cuMemFree_v2(g_out) == CUDA_SUCCESS,
+          173);
+    }
+
+    /* Verify PyTorch FP16/BF16 launch_clamp_scalar (ReLU), FP16/BF16 mse_kernel_cuda,
+       threshold_kernel_impl (FP32/FP16/BF16 ReLU backward), and mse_backward_cuda_kernel
+       (FP32 contiguous + 0-D scalar broadcast OffsetCalculator<4>). */
+    {
+      CUlibrary vision_lib = (CUlibrary)0;
+      CUmodule vision_mod = (CUmodule)0;
+      CUfunction fn_relu_f16 = (CUfunction)0;
+      CUfunction fn_relu_bf16 = (CUfunction)0;
+      CUfunction fn_mse_f16 = (CUfunction)0;
+      CUfunction fn_mse_bf16 = (CUfunction)0;
+      CUfunction fn_tb_f32 = (CUfunction)0;
+      CUfunction fn_tb_f16 = (CUfunction)0;
+      CUfunction fn_tb_bf16 = (CUfunction)0;
+      CUfunction fn_mb_f32 = (CUfunction)0;
+      CUfunction fn_mb_bcast_f32 = (CUfunction)0;
+      CUdeviceptr v_dst = (CUdeviceptr)0;
+      CUdeviceptr v_in1 = (CUdeviceptr)0;
+      CUdeviceptr v_in2 = (CUdeviceptr)0;
+      CUdeviceptr v_gout = (CUdeviceptr)0;
+      uint32_t v_count = UINT32_C(4);
+      uint32_t clamp_closure[3] = {UINT32_C(0), UINT32_C(0), UINT32_C(0)};
+      uint32_t tb_closure_f32[2] = {UINT32_C(0), UINT32_C(0)};
+      uint16_t tb_closure_16[2] = {UINT16_C(0), UINT16_C(0)};
+      uint32_t mb_closure_f32 = UINT32_C(0x3f000000); /* 0.5f */
+      void* v_ptrs4[4] = {0, 0, 0, 0};
+      void* v_params3[3] = {0, 0, 0};
+      unsigned char bcast_closure[768];
+      void* bcast_params2[2] = {0, 0};
+
+      MF_TEST_REQUIRE(
+          cuMemAlloc_v2(&v_dst, 32U) == CUDA_SUCCESS &&
+              cuMemAlloc_v2(&v_in1, 32U) == CUDA_SUCCESS &&
+              cuMemAlloc_v2(&v_in2, 32U) == CUDA_SUCCESS &&
+              cuMemAlloc_v2(&v_gout, 32U) == CUDA_SUCCESS &&
+              cuLibraryLoadData(&vision_lib, ".version 9.0\n", (CUjit_option*)0, (void**)0,
+                                UINT32_C(0), (CUjit_option*)0, (void**)0, UINT32_C(0)) ==
+                  CUDA_SUCCESS &&
+              cuLibraryGetModule(&vision_mod, vision_lib) == CUDA_SUCCESS &&
+              cuModuleGetFunction(
+                  &fn_relu_f16, vision_mod,
+                  "_ZN2at6native29vectorized_elementwise_kernelILi4E18__nv_hdl_wrapper_tILb0E"
+                  "TensorCompare_launch_clamp_scalar_4Half_EJS9_ffEESt5arrayIPcLm2EEEEviT0_T1_") ==
+                  CUDA_SUCCESS &&
+              cuModuleGetFunction(
+                  &fn_relu_bf16, vision_mod,
+                  "_ZN2at6native29vectorized_elementwise_kernelILi4E18__nv_hdl_wrapper_tILb0E"
+                  "TensorCompare_launch_clamp_scalar_8BFloat16_EJS9_ffEESt5arrayIPcLm2EEEEviT0_T1_") ==
+                  CUDA_SUCCESS &&
+              cuModuleGetFunction(
+                  &fn_mse_f16, vision_mod,
+                  "_ZN2at6native29vectorized_elementwise_kernelILi4E18__nv_hdl_wrapper_tILb0E"
+                  "15mse_kernel_cuda_4Half_St5arrayIPcLm3EEEEviT0_T1_") == CUDA_SUCCESS &&
+              cuModuleGetFunction(
+                  &fn_mse_bf16, vision_mod,
+                  "_ZN2at6native29vectorized_elementwise_kernelILi4E18__nv_hdl_wrapper_tILb0E"
+                  "15mse_kernel_cuda_8BFloat16_St5arrayIPcLm3EEEEviT0_T1_") == CUDA_SUCCESS &&
+              cuModuleGetFunction(
+                  &fn_tb_f32, vision_mod,
+                  "_ZN2at6native29vectorized_elementwise_kernelILi4ENS0_13BinaryFunctorIfff"
+                  "21threshold_kernel_implIfEESt5arrayIPcLm3EEEEviT0_T1_") == CUDA_SUCCESS &&
+              cuModuleGetFunction(
+                  &fn_tb_f16, vision_mod,
+                  "_ZN2at6native29vectorized_elementwise_kernelILi4ENS0_13BinaryFunctorIN3c104HalfE"
+                  "21threshold_kernel_implIS4_EESt5arrayIPcLm3EEEEviT0_T1_") == CUDA_SUCCESS &&
+              cuModuleGetFunction(
+                  &fn_tb_bf16, vision_mod,
+                  "_ZN2at6native29vectorized_elementwise_kernelILi4ENS0_13BinaryFunctorIN3c108BFloat16E"
+                  "21threshold_kernel_implIS4_EESt5arrayIPcLm3EEEEviT0_T1_") == CUDA_SUCCESS &&
+              cuModuleGetFunction(
+                  &fn_mb_f32, vision_mod,
+                  "_ZN2at6native29vectorized_elementwise_kernelILi4E24mse_backward_cuda_kernel"
+                  "EEFffffEJfEESt5arrayIPcLm4EEEEviT0_T1_") == CUDA_SUCCESS &&
+              cuModuleGetFunction(
+                  &fn_mb_bcast_f32, vision_mod,
+                  "_ZN2at6native18elementwise_kernelILi128ELi4E24mse_backward_cuda_kernel"
+                  "EEFffffEJfEEgpu_kernel_impl_nocast16OffsetCalculatorILi4EjLb0EESt5arrayIPcLm4EEEEviT1_") ==
+                  CUDA_SUCCESS,
+          175);
+
+      v_ptrs4[0] = (void*)(uintptr_t)v_dst;
+      v_ptrs4[1] = (void*)(uintptr_t)v_in1;
+      v_ptrs4[2] = (void*)(uintptr_t)v_in2;
+      v_ptrs4[3] = (void*)(uintptr_t)v_gout;
+
+      v_params3[0] = &v_count;
+      v_params3[1] = clamp_closure;
+      v_params3[2] = v_ptrs4;
+      MF_TEST_REQUIRE(
+          cuLaunchKernel(fn_relu_f16, UINT32_C(1), UINT32_C(1), UINT32_C(1), UINT32_C(128),
+                         UINT32_C(1), UINT32_C(1), UINT32_C(0), (CUstream)0, v_params3,
+                         (void**)0) == CUDA_SUCCESS &&
+              cuLaunchKernel(fn_relu_bf16, UINT32_C(1), UINT32_C(1), UINT32_C(1), UINT32_C(128),
+                             UINT32_C(1), UINT32_C(1), UINT32_C(0), (CUstream)0, v_params3,
+                             (void**)0) == CUDA_SUCCESS &&
+              cuLaunchKernel(fn_mse_f16, UINT32_C(1), UINT32_C(1), UINT32_C(1), UINT32_C(128),
+                             UINT32_C(1), UINT32_C(1), UINT32_C(0), (CUstream)0, v_params3,
+                             (void**)0) == CUDA_SUCCESS &&
+              cuLaunchKernel(fn_mse_bf16, UINT32_C(1), UINT32_C(1), UINT32_C(1), UINT32_C(128),
+                             UINT32_C(1), UINT32_C(1), UINT32_C(0), (CUstream)0, v_params3,
+                             (void**)0) == CUDA_SUCCESS,
+          176);
+
+      v_params3[1] = tb_closure_f32;
+      MF_TEST_REQUIRE(
+          cuLaunchKernel(fn_tb_f32, UINT32_C(1), UINT32_C(1), UINT32_C(1), UINT32_C(128),
+                         UINT32_C(1), UINT32_C(1), UINT32_C(0), (CUstream)0, v_params3,
+                         (void**)0) == CUDA_SUCCESS,
+          177);
+      v_params3[1] = tb_closure_16;
+      MF_TEST_REQUIRE(
+          cuLaunchKernel(fn_tb_f16, UINT32_C(1), UINT32_C(1), UINT32_C(1), UINT32_C(128),
+                         UINT32_C(1), UINT32_C(1), UINT32_C(0), (CUstream)0, v_params3,
+                         (void**)0) == CUDA_SUCCESS &&
+              cuLaunchKernel(fn_tb_bf16, UINT32_C(1), UINT32_C(1), UINT32_C(1), UINT32_C(128),
+                             UINT32_C(1), UINT32_C(1), UINT32_C(0), (CUstream)0, v_params3,
+                             (void**)0) == CUDA_SUCCESS,
+          178);
+
+      v_params3[1] = &mb_closure_f32;
+      MF_TEST_REQUIRE(
+          cuLaunchKernel(fn_mb_f32, UINT32_C(1), UINT32_C(1), UINT32_C(1), UINT32_C(128),
+                         UINT32_C(1), UINT32_C(1), UINT32_C(0), (CUstream)0, v_params3,
+                         (void**)0) == CUDA_SUCCESS,
+          179);
+
+      /* Build 1D OffsetCalculator<4> closure with 0-D scalar broadcast on grad_output (stride 0). */
+      (void)memset(bcast_closure, 0, sizeof(bcast_closure));
+      {
+        int32_t dims = INT32_C(1);
+        uint32_t st4[4] = {UINT32_C(4), UINT32_C(4), UINT32_C(4), UINT32_C(0)};
+        uint64_t ptrs4[4] = {(uint64_t)v_dst, (uint64_t)v_in1, (uint64_t)v_in2, (uint64_t)v_gout};
+        (void)memcpy(bcast_closure + 0, &dims, sizeof(dims));
+        (void)memcpy(bcast_closure + 4, &v_count, sizeof(v_count));
+        (void)memcpy(bcast_closure + 304, st4, sizeof(st4));
+        (void)memcpy(bcast_closure + 704, ptrs4, sizeof(ptrs4));
+        (void)memcpy(bcast_closure + 736, &mb_closure_f32, sizeof(mb_closure_f32));
+      }
+      bcast_params2[0] = &v_count;
+      bcast_params2[1] = bcast_closure;
+      MF_TEST_REQUIRE(
+          cuLaunchKernel(fn_mb_bcast_f32, UINT32_C(1), UINT32_C(1), UINT32_C(1), UINT32_C(128),
+                         UINT32_C(1), UINT32_C(1), UINT32_C(0), (CUstream)0, bcast_params2,
+                         (void**)0) == CUDA_SUCCESS &&
+              cuStreamSynchronize((CUstream)0) == CUDA_SUCCESS &&
+              cuLibraryUnload(vision_lib) == CUDA_SUCCESS &&
+              cuMemFree_v2(v_gout) == CUDA_SUCCESS && cuMemFree_v2(v_in2) == CUDA_SUCCESS &&
+              cuMemFree_v2(v_in1) == CUDA_SUCCESS && cuMemFree_v2(v_dst) == CUDA_SUCCESS,
+          180);
+    }
+
+    MF_TEST_REQUIRE(cuStreamDestroy_v2(uma_stream) == CUDA_SUCCESS &&
+                        cuMemFree_v2(dev_buf) == CUDA_SUCCESS &&
+                        cuMemFree_v2(managed_buf) == CUDA_SUCCESS &&
+                        cuCtxDestroy_v2(context) == CUDA_SUCCESS &&
+                        mf_test_active_kind_count(&fixture, MF_TEST_OBJECT_HOST_MEMORY) ==
+                            UINT32_C(0),
+                    174);
+    context = (CUcontext)0;
+  }
+
   mf_cuda_provider_test_reset_v1();
   MF_TEST_REQUIRE(setenv("CUDA_VISIBLE_DEVICES", "", 1) == 0 &&
                       mf_cuda_provider_test_install_transport_v1(&transport) == 0 &&

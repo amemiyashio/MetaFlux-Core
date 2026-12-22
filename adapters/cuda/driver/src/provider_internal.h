@@ -105,6 +105,13 @@ int mf_cuda_entry_trace_enabled(void);
 #define MF_CUDA_COPY_D2D UINT32_C(3)
 #define MF_CUDA_MATERIALIZED_POINTER UINT32_C(0x80000000)
 #define MF_CUDA_MEMORY_FLAG_MANAGED UINT32_C(0x80000000)
+#define MF_CUDA_MEMORY_FLAG_HOST_PINNED UINT32_C(0x40000000)
+#define MF_CUDA_MEMORY_FLAG_HOST_REGISTERED UINT32_C(0x20000000)
+#define MF_CUDA_MEMORY_FLAG_MEMFD_BACKED UINT32_C(0x10000000)
+#define MF_CUDA_MEMORY_FLAG_READ_MOSTLY UINT32_C(0x08000000)
+#define MF_CUDA_MEMORY_FLAG_PREFERRED_LOCATION UINT32_C(0x04000000)
+#define MF_CUDA_MEMORY_FLAG_ACCESSED_BY UINT32_C(0x02000000)
+#define MF_CUDA_MEMORY_HOST_FLAGS_MASK UINT32_C(0x0000ffff)
 
 #define MF_CUDA_SUBMISSION_UNIX UINT32_C(0)
 #define MF_CUDA_SUBMISSION_CDEV UINT32_C(1)
@@ -149,7 +156,35 @@ typedef struct mf_cuda_object {
   int32_t completion_status;
   uint32_t completion_reserved;
   mf_generation_handle_v1 handle;
+  void* host_ptr;
+  size_t host_mapped_bytes;
+  mf_client_payload_v1 host_payload;
+  uint32_t host_owner_context;
+  uint32_t host_owner_generation;
 } mf_cuda_object;
+
+static inline int mf_cuda_memory_accessible_in_context(const mf_cuda_object* memory,
+                                                       uint32_t context_index) {
+  if (memory == (const mf_cuda_object*)0) {
+    return 0;
+  }
+  if (memory->owner_context == context_index) {
+    return 1;
+  }
+  if (memory->owner_context == MF_CUDA_INDEX_NONE &&
+      (memory->flags & (MF_CUDA_MEMORY_FLAG_HOST_PINNED | MF_CUDA_MEMORY_FLAG_HOST_REGISTERED |
+                        MF_CUDA_MEMORY_FLAG_MANAGED)) != UINT32_C(0)) {
+    if (memory->host_owner_context == context_index ||
+        memory->host_owner_context == MF_CUDA_INDEX_NONE) {
+      return 1;
+    }
+    if ((memory->flags & MF_CUDA_MEMORY_FLAG_MANAGED) != UINT32_C(0) ||
+        (memory->flags & UINT32_C(0x1)) != UINT32_C(0)) {
+      return 1;
+    }
+  }
+  return 0;
+}
 
 typedef enum mf_cuda_pending_kind {
   MF_CUDA_PENDING_GENERIC,
@@ -521,6 +556,16 @@ CUresult mf_cuda_copy_replay(uint32_t direction, CUdeviceptr destination_device,
                              uint32_t per_thread_default);
 CUresult mf_cuda_event_record_with_flags(CUevent event, CUstream stream, unsigned int flags);
 CUresult mf_cuda_event_record_with_flags_ptsz(CUevent event, CUstream stream, unsigned int flags);
+CUresult mf_cuda_memcpy(CUdeviceptr dst, CUdeviceptr src, size_t byte_count);
+CUresult mf_cuda_memcpy_ptds(CUdeviceptr dst, CUdeviceptr src, size_t byte_count);
+CUresult mf_cuda_memcpy_async(CUdeviceptr dst, CUdeviceptr src, size_t byte_count, CUstream stream);
+CUresult mf_cuda_memcpy_async_ptsz(CUdeviceptr dst, CUdeviceptr src, size_t byte_count,
+                                   CUstream stream);
+CUresult mf_cuda_mem_advise(CUdeviceptr dev_ptr, size_t count, int advice, CUdevice device);
+CUresult mf_cuda_mem_prefetch_async(CUdeviceptr dev_ptr, size_t count, CUdevice dst_device,
+                                    CUstream stream);
+CUresult mf_cuda_mem_alloc_async(CUdeviceptr* dptr, size_t bytesize, CUstream stream);
+CUresult mf_cuda_mem_free_async(CUdeviceptr dptr, CUstream stream);
 
 /* CUDA Graph capture, instantiation, replay, and user object helpers (provider_graph.c). */
 void mf_cuda_graph_reset_capture_state(void);

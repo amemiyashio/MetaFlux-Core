@@ -15,6 +15,17 @@
 extern CUresult mf_cuda_stream_create_with_priority(CUstream* stream, unsigned int flags,
                                                     int priority);
 extern CUresult mf_cuda_stream_get_priority(CUstream stream, int* priority);
+extern CUresult mf_cuda_memcpy(CUdeviceptr dst, CUdeviceptr src, size_t byte_count);
+extern CUresult mf_cuda_memcpy_ptds(CUdeviceptr dst, CUdeviceptr src, size_t byte_count);
+extern CUresult mf_cuda_memcpy_async(CUdeviceptr dst, CUdeviceptr src, size_t byte_count,
+                                     CUstream stream);
+extern CUresult mf_cuda_memcpy_async_ptsz(CUdeviceptr dst, CUdeviceptr src, size_t byte_count,
+                                          CUstream stream);
+extern CUresult mf_cuda_mem_advise(CUdeviceptr dev_ptr, size_t count, int advice, CUdevice device);
+extern CUresult mf_cuda_mem_prefetch_async(CUdeviceptr dev_ptr, size_t count, CUdevice dst_device,
+                                           CUstream stream);
+extern CUresult mf_cuda_mem_alloc_async(CUdeviceptr* dptr, size_t bytesize, CUstream stream);
+extern CUresult mf_cuda_mem_free_async(CUdeviceptr dptr, CUstream stream);
 
 static CUresult mf_gap_hit(const char* name) {
   if (getenv("METAFLUX_TRACE_STUBS") != NULL) {
@@ -251,13 +262,7 @@ static CUresult mf_gap_cuLinkCreate(void) { return mf_gap_hit("cuLinkCreate"); }
 
 static CUresult mf_gap_cuLinkDestroy(void) { return mf_gap_hit("cuLinkDestroy"); }
 
-static CUresult mf_gap_cuMemAdvise(void) { return mf_gap_hit("cuMemAdvise"); }
-
-static CUresult mf_gap_cuMemAllocAsync(void) { return mf_gap_hit("cuMemAllocAsync"); }
-
 static CUresult mf_gap_cuMemAllocFromPoolAsync(void) { return mf_gap_hit("cuMemAllocFromPoolAsync"); }
-
-static CUresult mf_gap_cuMemFreeAsync(void) { return mf_gap_hit("cuMemFreeAsync"); }
 
 static CUresult mf_gap_cuMemPoolCreate(void) { return mf_gap_hit("cuMemPoolCreate"); }
 
@@ -281,21 +286,15 @@ static CUresult mf_gap_cuMemPoolSetAttribute(void) { return mf_gap_hit("cuMemPoo
 
 static CUresult mf_gap_cuMemPoolTrimTo(void) { return mf_gap_hit("cuMemPoolTrimTo"); }
 
-static CUresult mf_gap_cuMemPrefetchAsync(void) { return mf_gap_hit("cuMemPrefetchAsync"); }
-
 static CUresult mf_gap_cuMemRangeGetAttribute(void) { return mf_gap_hit("cuMemRangeGetAttribute"); }
 
 static CUresult mf_gap_cuMemRangeGetAttributes(void) { return mf_gap_hit("cuMemRangeGetAttributes"); }
-
-static CUresult mf_gap_cuMemcpy(void) { return mf_gap_hit("cuMemcpy"); }
 
 static CUresult mf_gap_cuMemcpy2DUnaligned(void) { return mf_gap_hit("cuMemcpy2DUnaligned"); }
 
 static CUresult mf_gap_cuMemcpy3DPeer(void) { return mf_gap_hit("cuMemcpy3DPeer"); }
 
 static CUresult mf_gap_cuMemcpy3DPeerAsync(void) { return mf_gap_hit("cuMemcpy3DPeerAsync"); }
-
-static CUresult mf_gap_cuMemcpyAsync(void) { return mf_gap_hit("cuMemcpyAsync"); }
 
 static CUresult mf_gap_cuMipmappedArrayCreate(void) { return mf_gap_hit("cuMipmappedArrayCreate"); }
 
@@ -593,13 +592,7 @@ static const struct {
 
   { "cuLinkDestroy", mf_gap_cuLinkDestroy },
 
-  { "cuMemAdvise", mf_gap_cuMemAdvise },
-
-  { "cuMemAllocAsync", mf_gap_cuMemAllocAsync },
-
   { "cuMemAllocFromPoolAsync", mf_gap_cuMemAllocFromPoolAsync },
-
-  { "cuMemFreeAsync", mf_gap_cuMemFreeAsync },
 
   { "cuMemPoolCreate", mf_gap_cuMemPoolCreate },
 
@@ -623,21 +616,15 @@ static const struct {
 
   { "cuMemPoolTrimTo", mf_gap_cuMemPoolTrimTo },
 
-  { "cuMemPrefetchAsync", mf_gap_cuMemPrefetchAsync },
-
   { "cuMemRangeGetAttribute", mf_gap_cuMemRangeGetAttribute },
 
   { "cuMemRangeGetAttributes", mf_gap_cuMemRangeGetAttributes },
-
-  { "cuMemcpy", mf_gap_cuMemcpy },
 
   { "cuMemcpy2DUnaligned", mf_gap_cuMemcpy2DUnaligned },
 
   { "cuMemcpy3DPeer", mf_gap_cuMemcpy3DPeer },
 
   { "cuMemcpy3DPeerAsync", mf_gap_cuMemcpy3DPeerAsync },
-
-  { "cuMemcpyAsync", mf_gap_cuMemcpyAsync },
 
   { "cuMipmappedArrayCreate", mf_gap_cuMipmappedArrayCreate },
 
@@ -707,6 +694,33 @@ void* mf_cuda_gap_lookup(const char* symbol) {
   }
   if (strcmp(symbol, "cuStreamGetPriority") == 0) {
     return __extension__((void*)(mf_cuda_stream_get_priority));
+  }
+  if (strcmp(symbol, "cuMemcpy") == 0) {
+    return __extension__((void*)(mf_cuda_memcpy));
+  }
+  if (strcmp(symbol, "cuMemcpy_ptds") == 0) {
+    return __extension__((void*)(mf_cuda_memcpy_ptds));
+  }
+  if (strcmp(symbol, "cuMemcpyAsync") == 0) {
+    return __extension__((void*)(mf_cuda_memcpy_async));
+  }
+  if (strcmp(symbol, "cuMemcpyAsync_ptsz") == 0) {
+    return __extension__((void*)(mf_cuda_memcpy_async_ptsz));
+  }
+  if (strcmp(symbol, "cuMemAdvise") == 0) {
+    return __extension__((void*)(mf_cuda_mem_advise));
+  }
+  if (strcmp(symbol, "cuMemPrefetchAsync") == 0 ||
+      strcmp(symbol, "cuMemPrefetchAsync_ptsz") == 0) {
+    return __extension__((void*)(mf_cuda_mem_prefetch_async));
+  }
+  if (strcmp(symbol, "cuMemAllocAsync") == 0 ||
+      strcmp(symbol, "cuMemAllocAsync_ptsz") == 0) {
+    return __extension__((void*)(mf_cuda_mem_alloc_async));
+  }
+  if (strcmp(symbol, "cuMemFreeAsync") == 0 ||
+      strcmp(symbol, "cuMemFreeAsync_ptsz") == 0) {
+    return __extension__((void*)(mf_cuda_mem_free_async));
   }
   for (size_t i = 0; i < sizeof(mf_cuda_gap_table) / sizeof(mf_cuda_gap_table[0]); ++i) {
     if (strcmp(symbol, mf_cuda_gap_table[i].name) == 0) {
