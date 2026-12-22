@@ -732,6 +732,7 @@ private:
     std::uint64_t l3_spills = 0U;
     std::uint64_t l3_clean_evicts = 0U;
     std::uint64_t l1_promotions = 0U;
+    std::uint64_t l2_zc_imports = 0U;
     std::uint64_t host_zc_registrations = 0U;
     std::uint64_t async_launches = 0U;
     std::uint64_t async_flushes = 0U;

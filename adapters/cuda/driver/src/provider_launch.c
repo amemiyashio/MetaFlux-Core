@@ -3366,8 +3366,8 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
           kernel_parameters[0] != (void*)0 && kernel_parameters[1] != (void*)0 &&
           kernel_parameters[2] != (void*)0) ||
          (strstr(kernel_name, "18elementwise_kernel") != (char*)0 &&
-          strstr(kernel_name, "gpu_kernel_impl_nocast") != (char*)0 &&
-          strstr(kernel_name, "OffsetCalculatorILi3E") != (char*)0 &&
+          (strstr(kernel_name, "gpu_kernel_impl_nocast") != (char*)0 ||
+           strstr(kernel_name, "gpu_kernel_implI") != (char*)0) &&
           kernel_parameters[0] != (void*)0 && kernel_parameters[1] != (void*)0))) {
       /* PyTorch threshold / ReLU backward (FP32/FP16/BF16):
          dst[i] = (self[i] > threshold) ? grad[i * grad_stride] : value. */
@@ -3568,8 +3568,8 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
           kernel_parameters[0] != (void*)0 && kernel_parameters[1] != (void*)0 &&
           kernel_parameters[2] != (void*)0) ||
          (strstr(kernel_name, "18elementwise_kernel") != (char*)0 &&
-          strstr(kernel_name, "gpu_kernel_impl_nocast") != (char*)0 &&
-          strstr(kernel_name, "OffsetCalculatorILi4E") != (char*)0 &&
+          (strstr(kernel_name, "gpu_kernel_impl_nocast") != (char*)0 ||
+           strstr(kernel_name, "gpu_kernel_implI") != (char*)0) &&
           kernel_parameters[0] != (void*)0 && kernel_parameters[1] != (void*)0))) {
       /* PyTorch MSE loss backward (FP32/FP16/BF16):
          grad_input[i] = norm * (input[i] - target[i]) * grad_output[i * gout_stride]. */

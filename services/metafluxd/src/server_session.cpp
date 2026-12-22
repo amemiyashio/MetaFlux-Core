@@ -50,6 +50,7 @@ Session::~Session() {
               << " l3_loads=" << tier_stats_.l3_loads << " l3_spills=" << tier_stats_.l3_spills
               << " l3_clean_evicts=" << tier_stats_.l3_clean_evicts
               << " l1_promotions=" << tier_stats_.l1_promotions
+              << " l2_zc_imports=" << tier_stats_.l2_zc_imports
               << " host_zc=" << tier_stats_.host_zc_registrations
               << " async_launches=" << tier_stats_.async_launches
               << " async_flushes=" << tier_stats_.async_flushes << '\n';
@@ -232,6 +233,9 @@ void Session::evict_l1_to_l2(std::uint64_t needed_bytes, std::uint64_t exclude_i
     std::memcpy(slab.data(), victim->device_buffer.mapped_ptr(), static_cast<std::size_t>(sz));
     runtime::DeviceBuffer zc =
         runtime_session_.register_host_buffer(slab.data(), slab.mapped_size());
+    if (zc.valid()) {
+      ++tier_stats_.l2_zc_imports;
+    }
     victim->device_buffer.reset();
     victim->l2_host_slab = std::move(slab);
     victim->device_buffer = std::move(zc);
@@ -346,6 +350,9 @@ mf_shared_status_v1 Session::ensure_object_resident(Object& object, bool for_wri
     }
     runtime::DeviceBuffer zc =
         runtime_session_.register_host_buffer(slab.data(), slab.mapped_size());
+    if (zc.valid()) {
+      ++tier_stats_.l2_zc_imports;
+    }
     object.l2_host_slab = std::move(slab);
     object.device_buffer = std::move(zc);
     object.memory_tier = MemoryTier::kL2ZeroCopy;
@@ -470,6 +477,9 @@ mf_shared_status_v1 Session::add_owned_object(ObjectKind kind, std::uint64_t byt
           }
           runtime::DeviceBuffer zc =
               runtime_session_.register_host_buffer(slab.data(), slab.mapped_size());
+          if (zc.valid()) {
+            ++tier_stats_.l2_zc_imports;
+          }
           object->l2_host_slab = std::move(slab);
           object->device_buffer = std::move(zc);
           object->memory_tier = MemoryTier::kL2ZeroCopy;
