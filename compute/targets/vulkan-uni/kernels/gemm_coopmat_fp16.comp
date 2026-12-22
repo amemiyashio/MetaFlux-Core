@@ -42,6 +42,8 @@ layout(push_constant, std430) uniform Push {
   uint N;
   uint K;
   float alpha;
+  uint ld_d;       // 0 => pc.N, else row stride of output D in floats
+  uint col_offset; // column offset in output D in floats (for out-of-core N-tiled GEMM)
 } pc;
 
 const uint SA_VEC_STRIDE = 5u;  // 4 + 1 uvec4 = 40 halfs (bank-conflict-free)
@@ -53,7 +55,7 @@ shared uvec4 smemB[2u * SB_STAGE_SIZE];          // 17 KiB
 shared float smemEdge[8u * 256u];                // 8 KiB (total 45 KiB <= 48 KiB)
 
 void store_edge_tile(coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> mat,
-                     F32Buf D, uint sg_id, uint lane, uint gr_base, uint gc_base) {
+                     F32Buf D, uint sg_id, uint lane, uint gr_base, uint gc_base, uint d_stride) {
   const uint base = sg_id * 256u;
   coopMatStore(mat, smemEdge, base, 16u, gl_CooperativeMatrixLayoutRowMajor);
   subgroupBarrier();
@@ -63,7 +65,7 @@ void store_edge_tile(coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumu
     const uint gr = gr_base + r;
     const uint gc = gc_base + c;
     if (gr < pc.M && gc < pc.N) {
-      D.data[gr * pc.N + gc] = smemEdge[base + idx];
+      D.data[gr * d_stride + pc.col_offset + gc] = smemEdge[base + idx];
     }
   }
   subgroupBarrier();
@@ -307,24 +309,34 @@ void main() {
   const uint gr0 = tile_row + sg_row;
   const uint gr1 = tile_row + sg_row + 16u;
   const uint gc0 = tile_col + sg_col;
+  const uint d_stride = (pc.ld_d != 0u) ? pc.ld_d : pc.N;
 
   if (tile_row + 128u <= pc.M && tile_col + 128u <= pc.N) {
-    coopMatStore(acc00, D.data, gr0 * pc.N + gc0 + 0u, pc.N, gl_CooperativeMatrixLayoutRowMajor);
-    coopMatStore(acc01, D.data, gr0 * pc.N + gc0 + 16u, pc.N, gl_CooperativeMatrixLayoutRowMajor);
-    coopMatStore(acc02, D.data, gr0 * pc.N + gc0 + 32u, pc.N, gl_CooperativeMatrixLayoutRowMajor);
-    coopMatStore(acc03, D.data, gr0 * pc.N + gc0 + 48u, pc.N, gl_CooperativeMatrixLayoutRowMajor);
-    coopMatStore(acc10, D.data, gr1 * pc.N + gc0 + 0u, pc.N, gl_CooperativeMatrixLayoutRowMajor);
-    coopMatStore(acc11, D.data, gr1 * pc.N + gc0 + 16u, pc.N, gl_CooperativeMatrixLayoutRowMajor);
-    coopMatStore(acc12, D.data, gr1 * pc.N + gc0 + 32u, pc.N, gl_CooperativeMatrixLayoutRowMajor);
-    coopMatStore(acc13, D.data, gr1 * pc.N + gc0 + 48u, pc.N, gl_CooperativeMatrixLayoutRowMajor);
+    const uint dc0 = pc.col_offset + gc0;
+    coopMatStore(acc00, D.data, gr0 * d_stride + dc0 + 0u, d_stride,
+                 gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(acc01, D.data, gr0 * d_stride + dc0 + 16u, d_stride,
+                 gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(acc02, D.data, gr0 * d_stride + dc0 + 32u, d_stride,
+                 gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(acc03, D.data, gr0 * d_stride + dc0 + 48u, d_stride,
+                 gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(acc10, D.data, gr1 * d_stride + dc0 + 0u, d_stride,
+                 gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(acc11, D.data, gr1 * d_stride + dc0 + 16u, d_stride,
+                 gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(acc12, D.data, gr1 * d_stride + dc0 + 32u, d_stride,
+                 gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(acc13, D.data, gr1 * d_stride + dc0 + 48u, d_stride,
+                 gl_CooperativeMatrixLayoutRowMajor);
   } else {
-    store_edge_tile(acc00, D, sg_id, lane, gr0, gc0 + 0u);
-    store_edge_tile(acc01, D, sg_id, lane, gr0, gc0 + 16u);
-    store_edge_tile(acc02, D, sg_id, lane, gr0, gc0 + 32u);
-    store_edge_tile(acc03, D, sg_id, lane, gr0, gc0 + 48u);
-    store_edge_tile(acc10, D, sg_id, lane, gr1, gc0 + 0u);
-    store_edge_tile(acc11, D, sg_id, lane, gr1, gc0 + 16u);
-    store_edge_tile(acc12, D, sg_id, lane, gr1, gc0 + 32u);
-    store_edge_tile(acc13, D, sg_id, lane, gr1, gc0 + 48u);
+    store_edge_tile(acc00, D, sg_id, lane, gr0, gc0 + 0u, d_stride);
+    store_edge_tile(acc01, D, sg_id, lane, gr0, gc0 + 16u, d_stride);
+    store_edge_tile(acc02, D, sg_id, lane, gr0, gc0 + 32u, d_stride);
+    store_edge_tile(acc03, D, sg_id, lane, gr0, gc0 + 48u, d_stride);
+    store_edge_tile(acc10, D, sg_id, lane, gr1, gc0 + 0u, d_stride);
+    store_edge_tile(acc11, D, sg_id, lane, gr1, gc0 + 16u, d_stride);
+    store_edge_tile(acc12, D, sg_id, lane, gr1, gc0 + 32u, d_stride);
+    store_edge_tile(acc13, D, sg_id, lane, gr1, gc0 + 48u, d_stride);
   }
 }

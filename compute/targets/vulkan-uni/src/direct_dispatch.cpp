@@ -194,6 +194,7 @@ enum ShaderId : std::uint32_t {
   SH_PACK_Q6K_W4,
   SH_PACK_Q4K_AFFINE_U4,
   SH_PACK_Q6K_AFFINE_I6B,
+  SH_GEMM_COOPMAT_FP16,
   SH_COUNT
 };
 
@@ -510,6 +511,7 @@ constexpr std::array<ShaderSpec, SH_COUNT> kShaderSpecs = {{
                      {{{0U, 2U}, {}, {}, {}}}),
     make_spec_shader("ggml_pack_q6k_affine_i6b", "ggml_pack_weights", 48U, 1U,
                      {{{0U, 3U}, {}, {}, {}}}),
+    make_shader_spec("gemm_coopmat_fp16", 48U),
 }};
 
 // Exact std430 push-constant layouts matching the validated SPIR-V shaders.
@@ -8459,6 +8461,35 @@ bool mf_vk_event_record(uint64_t event_handle) {
   }
   s.has_pending.store(true, std::memory_order_release);
   return true;
+}
+
+bool mf_vk_direct_gemm_f16_coopmat_ex(uint64_t a_va, uint64_t b_va, uint64_t d_va,
+                                      uint32_t m, uint32_t n, uint32_t k,
+                                      uint32_t ld_d, uint32_t col_offset,
+                                      float alpha, uint32_t flags) {
+  if (!a_va || !b_va || !d_va || !m || !n || !k || !ensure_initialized() || !state().coopmat_fp16) {
+    return false;
+  }
+  struct alignas(8) PcGemmCoopMatFp16 {
+    std::uint64_t a_addr, b_addr, d_addr;
+    std::uint32_t M, N, K;
+    float alpha;
+    std::uint32_t ld_d, col_offset;
+  };
+  static_assert(sizeof(PcGemmCoopMatFp16) == 48U);
+  PcGemmCoopMatFp16 pc{};
+  pc.a_addr = a_va;
+  pc.b_addr = b_va;
+  pc.d_addr = d_va;
+  pc.M = m;
+  pc.N = n;
+  pc.K = k;
+  pc.alpha = alpha;
+  pc.ld_d = (ld_d != 0U) ? ld_d : n;
+  pc.col_offset = col_offset;
+  const bool no_barrier = (flags & 1U) != 0U;
+  return submit_shader(SH_GEMM_COOPMAT_FP16, &pc, sizeof(pc), div_ceil(n, 128U), div_ceil(m, 128U),
+                       1U, no_barrier, false);
 }
 
 bool mf_vk_event_wait_queue(uint64_t event_handle) {

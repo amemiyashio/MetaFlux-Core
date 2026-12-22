@@ -339,7 +339,7 @@ mf_backend_status_v1 VulkanUniDispatcher::gemm_coopmat_fp16(mf_backend_memory_v1
   if (st != MF_BACKEND_SUCCESS) {
     return st;
   }
-  std::array<std::uint8_t, 7U * kPackedArgBytes> args{};
+  std::array<std::uint8_t, 9U * kPackedArgBytes> args{};
   pack_buf_ro(args.data() + 0U * kPackedArgBytes, a_f16);
   pack_buf_ro(args.data() + 1U * kPackedArgBytes, b_f16);
   pack_buf_wo(args.data() + 2U * kPackedArgBytes, d_f32);
@@ -347,6 +347,8 @@ mf_backend_status_v1 VulkanUniDispatcher::gemm_coopmat_fp16(mf_backend_memory_v1
   pack_u32(args.data() + 4U * kPackedArgBytes, n);
   pack_u32(args.data() + 5U * kPackedArgBytes, k);
   pack_f32(args.data() + 6U * kPackedArgBytes, alpha);
+  pack_u32(args.data() + 7U * kPackedArgBytes, n);
+  pack_u32(args.data() + 8U * kPackedArgBytes, 0U);
 
   mf_backend_launch_v1 launch{};
   launch.struct_size = sizeof(launch);
