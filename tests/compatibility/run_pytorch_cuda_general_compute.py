@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
-"""Live stock PyTorch 2.11+cu126 General Compute & 2.0 GiB Oversubscribed NVMe Training/Inference Gate:
+"""Live stock PyTorch 2.11+cu126 General Compute, Diffusion/UNet & 4.0 GiB Oversubscribed NVMe Gate:
 - GPU RNG (Philox4x32-10): torch.rand, torch.randn, torch.randint, uniform_, normal_, bernoulli_, nn.Dropout fwd+bwd
 - Wave32 TopK/Sort/Reduce: torch.topk, torch.sort, torch.argsort, argmax, argmin, max(dim), min(dim) (f32/f16/bf16)
 - 0-Atomic Indexing & Layout: gather, scatter_, scatter_add_, index_select, index_add_, K-way cat/stack, cumsum (f32/f16/bf16/i64)
 - Comparisons, Masks, Elementwise Math & Vision Upsample: ==/!=/</<=/>/>=, bool->numeric cast, masked_fill,
   clamp(lo,hi), log, tanh, F.interpolate (nearest/bilinear 2D fwd+bwd)
+- Unmodified Diffusion/UNet ResBlock & General-Compute Parity: nn.GroupNorm (2D affine/no-affine + 1D, f32/f16/bf16),
+  F.pad (reflect/replicate 1D+2D fwd+bwd), torch.flip (4D multi-axis), torch.where (4D), F.l1_loss,
+  F.binary_cross_entropy_with_logits, F.logsigmoid, sigmoid/tanh bwd, F.leaky_relu fwd+bwd,
+  exp/rsqrt/reciprocal/pow/sign/scalar-sub (f32/f16/bf16), torch.bmm FP16 (all 4 layouts), clip_grad_norm_ + AdamW
 - End-to-End Sparse Top-2 MoE Router + Dropout AdamW training
 - 384 MiB 3-Step Oversubscribed AdamW Training (64x multi-tensor chunk coalescing) +
-  2.0 GiB (128 x 16 MiB) Oversubscribed FP16 NVMe Inference (64x L1 / 16x L2)."""
+  4.0 GiB (256 x 16 MiB) Oversubscribed FP16 NVMe Inference (128x L1 / 32x L2)."""
 
 from __future__ import annotations
 
@@ -395,6 +399,195 @@ def run_application() -> int:
     del moe, moe_opt, xm, tm
     torch.cuda.empty_cache()
 
+    # 4b. Unmodified Diffusion/UNet ResBlock & General-Compute Parity (f32/f16/bf16)
+    diffusion_checked = 0
+    for dt, tol in ((torch.float32, 1e-3), (torch.float16, 3e-2), (torch.bfloat16, 8e-2)):
+        # GroupNorm 2D (affine & non-affine) + 1D fwd+bwd
+        for affine in (True, False):
+            xg_c = torch.randn(2, 16, 8, 8, dtype=dt, requires_grad=True)
+            gn_c = nn.GroupNorm(4, 16, affine=affine).to(dtype=dt)
+            if affine:
+                with torch.no_grad():
+                    gn_c.weight.copy_(torch.randn(16, dtype=dt))
+                    gn_c.bias.copy_(torch.randn(16, dtype=dt))
+            yg_c = gn_c(xg_c)
+            dyg_c = torch.randn_like(yg_c)
+            yg_c.backward(dyg_c)
+            xg_g = xg_c.detach().cuda().requires_grad_(True)
+            gn_g = nn.GroupNorm(4, 16, affine=affine).to(device="cuda", dtype=dt)
+            if affine:
+                with torch.no_grad():
+                    gn_g.weight.copy_(gn_c.weight.cuda())
+                    gn_g.bias.copy_(gn_c.bias.cuda())
+            yg_g = gn_g(xg_g)
+            yg_g.backward(dyg_c.cuda())
+            gn_err = max(
+                float((yg_g.float().cpu() - yg_c.float()).abs().max().item()),
+                float((xg_g.grad.float().cpu() - xg_c.grad.float()).abs().max().item()),
+            )
+            if affine:
+                gn_err = max(
+                    gn_err,
+                    float((gn_g.weight.grad.float().cpu() - gn_c.weight.grad.float()).abs().max().item()),
+                    float((gn_g.bias.grad.float().cpu() - gn_c.bias.grad.float()).abs().max().item()),
+                )
+            if gn_err >= tol:
+                raise AssertionError(f"GroupNorm2d(affine={affine}, {dt}) mismatch: {gn_err}")
+            diffusion_checked += 1
+
+        x1_c = torch.randn(3, 12, dtype=dt, requires_grad=True)
+        gn1_c = nn.GroupNorm(3, 12).to(dtype=dt)
+        y1_c = gn1_c(x1_c)
+        dy1_c = torch.randn_like(y1_c)
+        y1_c.backward(dy1_c)
+        x1_g = x1_c.detach().cuda().requires_grad_(True)
+        gn1_g = nn.GroupNorm(3, 12).to(device="cuda", dtype=dt)
+        y1_g = gn1_g(x1_g)
+        y1_g.backward(dy1_c.cuda())
+        if max(
+            float((y1_g.float().cpu() - y1_c.float()).abs().max().item()),
+            float((x1_g.grad.float().cpu() - x1_c.grad.float()).abs().max().item()),
+        ) >= tol:
+            raise AssertionError(f"GroupNorm1d({dt}) mismatch")
+        diffusion_checked += 1
+
+        # F.pad (reflect & replicate, 1D + 2D fwd+bwd)
+        for pmode in ("reflect", "replicate"):
+            p2_c = torch.randn(2, 4, 6, 7, dtype=dt, requires_grad=True)
+            po2_c = F.pad(p2_c, (2, 1, 1, 3), mode=pmode)
+            dp2_c = torch.randn_like(po2_c)
+            po2_c.backward(dp2_c)
+            p2_g = p2_c.detach().cuda().requires_grad_(True)
+            po2_g = F.pad(p2_g, (2, 1, 1, 3), mode=pmode)
+            po2_g.backward(dp2_c.cuda())
+            if max(
+                float((po2_g.float().cpu() - po2_c.float()).abs().max().item()),
+                float((p2_g.grad.float().cpu() - p2_c.grad.float()).abs().max().item()),
+            ) >= tol:
+                raise AssertionError(f"pad2d({pmode}, {dt}) mismatch")
+            diffusion_checked += 1
+
+            p1_c = torch.randn(2, 5, 9, dtype=dt, requires_grad=True)
+            po1_c = F.pad(p1_c, (2, 3), mode=pmode)
+            dp1_c = torch.randn_like(po1_c)
+            po1_c.backward(dp1_c)
+            p1_g = p1_c.detach().cuda().requires_grad_(True)
+            po1_g = F.pad(p1_g, (2, 3), mode=pmode)
+            po1_g.backward(dp1_c.cuda())
+            if max(
+                float((po1_g.float().cpu() - po1_c.float()).abs().max().item()),
+                float((p1_g.grad.float().cpu() - p1_c.grad.float()).abs().max().item()),
+            ) >= tol:
+                raise AssertionError(f"pad1d({pmode}, {dt}) mismatch")
+            diffusion_checked += 1
+
+        # torch.flip 4D multi-axis + torch.where 4D
+        fl_c = torch.randn(2, 3, 5, 7, dtype=dt)
+        if float((torch.flip(fl_c.cuda(), dims=[1, 3]).float().cpu() - torch.flip(fl_c, dims=[1, 3]).float()).abs().max().item()) != 0.0:
+            raise AssertionError(f"flip4d({dt}) mismatch")
+        c4 = torch.rand(2, 4, 6, 8) > 0.5
+        a4 = torch.randn(2, 4, 6, 8, dtype=dt)
+        b4 = torch.randn(2, 4, 6, 8, dtype=dt)
+        if float((torch.where(c4.cuda(), a4.cuda(), b4.cuda()).float().cpu() - torch.where(c4, a4, b4).float()).abs().max().item()) != 0.0:
+            raise AssertionError(f"where4d({dt}) mismatch")
+        diffusion_checked += 2
+
+        # Activations, losses & unary math (sigmoid/tanh/leaky_relu/l1/bce_logits/logsigmoid fwd+bwd, exp/rsqrt/recip/pow/sign/sub)
+        xm_c = torch.randn(4, 16, dtype=dt)
+        tm_c = torch.rand(4, 16, dtype=dt)
+        for label, loss_fn in (
+            ("sigmoid", lambda x: torch.sigmoid(x).sum()),
+            ("tanh", lambda x: torch.tanh(x).sum()),
+            ("leaky_relu", lambda x: F.leaky_relu(x, 0.2).sum()),
+            ("l1_loss", lambda x: F.l1_loss(x, tm_c.to(x.device))),
+            ("bce_logits", lambda x: F.binary_cross_entropy_with_logits(x, tm_c.to(x.device))),
+            ("logsigmoid", lambda x: F.logsigmoid(x).sum()),
+        ):
+            xc = xm_c.clone().requires_grad_(True)
+            lc = loss_fn(xc)
+            lc.backward()
+            xg = xm_c.cuda().requires_grad_(True)
+            lg = loss_fn(xg)
+            lg.backward()
+            if abs(float(lg.float().cpu().item()) - float(lc.float().item())) >= tol * 2 or float(
+                (xg.grad.float().cpu() - xc.grad.float()).abs().max().item()
+            ) >= tol:
+                raise AssertionError(f"{label}({dt}) mismatch")
+            diffusion_checked += 1
+
+        xp_c = torch.rand(64, dtype=dt) + 0.5
+        for label, ufn in (
+            ("exp", torch.exp),
+            ("rsqrt", torch.rsqrt),
+            ("reciprocal", torch.reciprocal),
+            ("pow", lambda x: torch.pow(x, 1.5)),
+            ("sign_sub", lambda x: torch.sign(x - 1.0)),
+        ):
+            if float((ufn(xp_c.cuda()).float().cpu() - ufn(xp_c).float()).abs().max().item()) >= tol:
+                raise AssertionError(f"{label}({dt}) mismatch")
+            diffusion_checked += 1
+
+    # torch.bmm FP16 all 4 layouts (nn, tn, nt, tt)
+    ba = torch.randn(8, 128, 128, device="cuda", dtype=torch.float16) * 0.05
+    bb = torch.randn(8, 128, 128, device="cuda", dtype=torch.float16) * 0.05
+    for name_b, g_out, c_out in (
+        ("nn", torch.bmm(ba, bb), torch.bmm(ba.float().cpu(), bb.float().cpu())),
+        ("tn", torch.bmm(ba, bb.transpose(1, 2)), torch.bmm(ba.float().cpu(), bb.float().cpu().transpose(1, 2))),
+        ("nt", torch.bmm(ba.transpose(1, 2), bb), torch.bmm(ba.float().cpu().transpose(1, 2), bb.float().cpu())),
+        ("tt", torch.bmm(ba.transpose(1, 2), bb.transpose(1, 2)), torch.bmm(ba.float().cpu().transpose(1, 2), bb.float().cpu().transpose(1, 2))),
+    ):
+        if float((g_out.float().cpu() - c_out).abs().max().item()) > 2e-2:
+            raise AssertionError(f"bmm FP16 {name_b} mismatch")
+        diffusion_checked += 1
+
+    # End-to-End Unmodified Diffusion/UNet ResBlock Training (GroupNorm + SiLU + Conv2d + sinusoidal TimeEmb +
+    # F.interpolate + F.pad(reflect) + torch.flip + 4D where + L1+BCE+MSE + clip_grad_norm_ + AdamW)
+    class DiffusionResBlock(nn.Module):
+        def __init__(self, ch: int = 16, groups: int = 4) -> None:
+            super().__init__()
+            self.norm1 = nn.GroupNorm(groups, ch)
+            self.conv1 = nn.Conv2d(ch, ch, kernel_size=3, padding=0)
+            self.time_proj = nn.Linear(ch, ch)
+            self.norm2 = nn.GroupNorm(groups, ch)
+            self.drop = nn.Dropout(p=0.1)
+            self.conv2 = nn.Conv2d(ch, ch, kernel_size=3, padding=1)
+
+        def forward(self, x: torch.Tensor, t_emb: torch.Tensor) -> torch.Tensor:
+            h = F.silu(self.norm1(x))
+            h = self.conv1(F.pad(h, (1, 1, 1, 1), mode="reflect"))
+            h = h + self.time_proj(F.silu(t_emb))[:, :, None, None]
+            h = self.conv2(self.drop(F.silu(self.norm2(h))))
+            return x + h
+
+    unet_blk = DiffusionResBlock(16, 4).cuda()
+    unet_opt = torch.optim.AdamW(unet_blk.parameters(), lr=3e-3)
+    ux = torch.randn(2, 16, 8, 8, device="cuda") * 0.5
+    freqs = torch.arange(8, device="cuda", dtype=torch.float32) * 0.5
+    t_emb = torch.cat([torch.sin(freqs), torch.cos(freqs)], dim=0).unsqueeze(0).expand(2, -1).contiguous()
+    u_target = torch.flip(ux, dims=[3]).detach()
+    u_mask = (ux > 0.0).detach()
+    unet_losses: list[float] = []
+    for _ in range(4):
+        unet_opt.zero_grad()
+        pred = unet_blk(ux, t_emb)
+        pred_up = F.interpolate(pred, scale_factor=2.0, mode="bilinear", align_corners=False)
+        pred_dn = F.interpolate(pred_up, size=(8, 8), mode="bilinear", align_corners=False)
+        pred_masked = torch.where(u_mask, pred_dn, F.leaky_relu(pred_dn, 0.1))
+        loss = (
+            F.mse_loss(pred_masked, u_target)
+            + 0.25 * F.l1_loss(pred_masked, u_target)
+            + 0.1 * F.binary_cross_entropy_with_logits(pred_masked, torch.sigmoid(u_target))
+        )
+        loss.backward()
+        nn.utils.clip_grad_norm_(unet_blk.parameters(), 1.0)
+        unet_opt.step()
+        torch.cuda.synchronize()
+        unet_losses.append(float(loss.detach().cpu().item()))
+    if not (unet_losses[-1] < unet_losses[0]):
+        raise AssertionError(f"Diffusion/UNet ResBlock loss did not decrease: {unet_losses}")
+    del unet_blk, unet_opt, ux, freqs, t_emb, u_target, u_mask
+    torch.cuda.empty_cache()
+
     # 5. Oversubscribed Multi-Step AdamW Training over 3-Tier L1/L2/NVMe
     #    6 layers x (2048x2048 FP32 = 16 MiB W + 16 MiB dW + 16 MiB m + 16 MiB v = 64 MiB/layer = 384 MiB)
     #    against bounded 32 MiB L1 (12x) + 128 MiB L2 (3x) -> heavy dirty NVMe spills + in-place overwrite!
@@ -430,8 +623,8 @@ def run_application() -> int:
     del mlp, opt, x_tr, t_tr
     torch.cuda.empty_cache()
 
-    # 6. 2.0 GiB Oversubscribed FP16 Inference (128 x 16 MiB = 2048 MiB over 32 MiB L1 [64x] + 128 MiB L2 [16x])
-    num_layers = 128
+    # 6. 4.0 GiB Oversubscribed FP16 Inference (256 x 16 MiB = 4096 MiB over 32 MiB L1 [128x] + 128 MiB L2 [32x])
+    num_layers = 256
     batch_tokens = 256
     in_dim = 4096
     out_dim = 2048
@@ -450,19 +643,19 @@ def run_application() -> int:
         if idx % 2 == 1:
             scale = -scale
         w_cpu = (base_seeds[idx & 3] * scale).to(torch.float16)
-        if idx in (0, 42, 85, 127):
+        if idx in (0, 85, 170, 255):
             sample_refs[idx] = F.linear(x_inf_cpu.float(), w_cpu.float())
         w_gpus.append(w_cpu.cuda())
     del base_seeds
     torch.cuda.synchronize()
 
-    # Warm pass 1 (ensures all 128 layers = 2.0 GiB have streamed cleanly through NVMe)
+    # Warm pass 1 (ensures all 256 layers = 4.0 GiB have streamed cleanly through NVMe)
     with torch.no_grad():
         for i in range(num_layers):
             _ = F.linear(x_inf_gpu, w_gpus[i])
         torch.cuda.synchronize()
 
-        # Timed 2.0 GiB streaming pass 2
+        # Timed 4.0 GiB streaming pass 2
         t_inf0 = time.perf_counter()
         spot_outs: dict[int, torch.Tensor] = {}
         for i in range(num_layers):
@@ -470,15 +663,15 @@ def run_application() -> int:
             if i in sample_refs:
                 spot_outs[i] = y
         torch.cuda.synchronize()
-        inf_2gib_ms = (time.perf_counter() - t_inf0) * 1000.0
+        inf_4gib_ms = (time.perf_counter() - t_inf0) * 1000.0
 
-    max_2gib_err = max(
+    max_4gib_err = max(
         float((spot_outs[i].float().cpu() - sample_refs[i]).abs().max().item()) for i in sample_refs
     )
-    if max_2gib_err > 5e-2:
-        raise AssertionError(f"2.0 GiB oversubscribed inference mismatch: {max_2gib_err}")
-    inf_2gib_gb_s = (num_layers * out_dim * in_dim * 2.0 / 1e9) / (inf_2gib_ms / 1000.0)
-    inf_2gib_tflops = (num_layers * 2.0 * batch_tokens * out_dim * in_dim / 1e12) / (inf_2gib_ms / 1000.0)
+    if max_4gib_err > 5e-2:
+        raise AssertionError(f"4.0 GiB oversubscribed inference mismatch: {max_4gib_err}")
+    inf_4gib_gb_s = (num_layers * out_dim * in_dim * 2.0 / 1e9) / (inf_4gib_ms / 1000.0)
+    inf_4gib_tflops = (num_layers * 2.0 * batch_tokens * out_dim * in_dim / 1e12) / (inf_4gib_ms / 1000.0)
 
     print(
         json.dumps(
@@ -490,19 +683,21 @@ def run_application() -> int:
                 "cat_stack_cumsum_cases": cat_cumsum_checked,
                 "compare_mask_math_cases": cmp_math_checked,
                 "interpolate_fwd_bwd_cases": interp_checked,
+                "diffusion_unet_cases": diffusion_checked,
+                "diffusion_unet_losses": [round(v, 4) for v in unet_losses],
                 "top2_moe_dropout_losses": [round(v, 4) for v in moe_losses],
                 "oversub_adamw_384mib": {
                     "steps": len(train_losses),
                     "total_ms": round(train_ms, 2),
                     "losses": [round(v, 5) for v in train_losses],
                 },
-                "oversub_inference_2gib": {
+                "oversub_inference_4gib": {
                     "layers": num_layers,
                     "weights_mib": num_layers * out_dim * in_dim * 2 // (1024 * 1024),
-                    "pass2_ms": round(inf_2gib_ms, 2),
-                    "weight_gb_s": round(inf_2gib_gb_s, 2),
-                    "tflops": round(inf_2gib_tflops, 2),
-                    "max_err": max_2gib_err,
+                    "pass2_ms": round(inf_4gib_ms, 2),
+                    "weight_gb_s": round(inf_4gib_gb_s, 2),
+                    "tflops": round(inf_4gib_tflops, 2),
+                    "max_err": max_4gib_err,
                 },
             }
         )
