@@ -129,6 +129,8 @@ struct VulkanExecutionRoute::State final {
   std::map<std::uintptr_t, MappedBuffer> buffers_by_addr;
   std::unordered_map<std::uint64_t, std::uintptr_t> addr_by_handle;
   std::atomic<std::uint64_t> timeline_value{1U};
+  std::atomic<std::uint64_t> direct_bindings{0U};
+  std::atomic<std::uint64_t> staged_copies{0U};
 
   [[nodiscard]] bool is_ready() const noexcept { return backend && backend->is_ready(); }
 
@@ -531,6 +533,57 @@ void VulkanExecutionRoute::free_device_buffer(std::uint64_t handle) noexcept {
   b.api->free_memory(b.instance, static_cast<mf_backend_memory_v1>(handle));
 }
 
+bool VulkanExecutionRoute::register_host_buffer(void* host_ptr, std::uint64_t byte_count,
+                                                std::uint64_t& out_handle,
+                                                std::uint64_t& out_device_address) {
+  out_handle = 0U;
+  out_device_address = 0U;
+  if (host_ptr == nullptr || byte_count == 0U || !state_ || !state_->is_ready()) {
+    return false;
+  }
+  auto& b = *state_->backend;
+  auto import_fn = (b.fp != nullptr && b.fp->import_host_memory != nullptr)
+                       ? b.fp->import_host_memory
+                       : (b.uni_ext != nullptr ? b.uni_ext->import_host_memory : nullptr);
+  if (import_fn == nullptr) {
+    return false;
+  }
+  mf_backend_memory_v1 mem = 0U;
+  if (import_fn(b.instance, b.context, host_ptr, byte_count, &mem) != MF_BACKEND_SUCCESS ||
+      mem == 0U) {
+    return false;
+  }
+  void* mapped = nullptr;
+  std::uint64_t bda = 0U;
+  if (b.fp != nullptr && b.fp->get_memory_info != nullptr) {
+    (void)b.fp->get_memory_info(b.instance, mem, &mapped, &bda);
+  } else if (b.uni_ext != nullptr && b.uni_ext->get_memory_info != nullptr) {
+    (void)b.uni_ext->get_memory_info(b.instance, mem, &mapped, &bda);
+  }
+  const auto base_addr = reinterpret_cast<std::uintptr_t>(host_ptr);
+  {
+    std::lock_guard<std::mutex> map_lock(state_->buffer_map_mutex);
+    state_->buffers_by_addr[base_addr] =
+        VulkanExecutionRoute::State::MappedBuffer{mem, base_addr, byte_count};
+    state_->addr_by_handle[mem] = base_addr;
+  }
+  out_handle = mem;
+  out_device_address = bda;
+  return true;
+}
+
+void VulkanExecutionRoute::unregister_host_buffer(std::uint64_t handle) noexcept {
+  free_device_buffer(handle);
+}
+
+std::uint64_t VulkanExecutionRoute::direct_binding_count() const noexcept {
+  return state_ ? state_->direct_bindings.load(std::memory_order_relaxed) : 0U;
+}
+
+std::uint64_t VulkanExecutionRoute::staged_copy_count() const noexcept {
+  return state_ ? state_->staged_copies.load(std::memory_order_relaxed) : 0U;
+}
+
 std::unique_ptr<VulkanLaunch> VulkanExecutionRoute::prepare_launch(
     VulkanKernelModule& module, std::span<const VulkanLaunchBuffer> buffers,
     std::uint32_t element_count, std::string& diagnostic) {
@@ -571,6 +624,7 @@ std::unique_ptr<VulkanLaunch> VulkanExecutionRoute::prepare_launch(
                                           bytes, direct_handle, direct_offset)) {
       frame->direct_binding[binding] = 1U;
       frame->skip_writeback[binding] = 1U;
+      state_->direct_bindings.fetch_add(1U, std::memory_order_relaxed);
       const std::uint32_t access = (roles[binding] == kBindingRoleWrite)
                                        ? MF_BACKEND_ARG_BUFFER_ACCESS_RW
                                        : MF_BACKEND_ARG_BUFFER_ACCESS_RO;
@@ -624,6 +678,7 @@ std::unique_ptr<VulkanLaunch> VulkanExecutionRoute::prepare_launch(
       diagnostic = "vulkan launch: upload copy failed";
       return nullptr;
     }
+    state_->staged_copies.fetch_add(1U, std::memory_order_relaxed);
     const std::uint32_t access = (roles[binding] == kBindingRoleWrite)
                                      ? MF_BACKEND_ARG_BUFFER_ACCESS_WO
                                      : MF_BACKEND_ARG_BUFFER_ACCESS_RO;
@@ -812,6 +867,13 @@ bool VulkanExecutionRoute::allocate_device_buffer(std::uint64_t, std::uint64_t, 
   return false;
 }
 void VulkanExecutionRoute::free_device_buffer(std::uint64_t) noexcept {}
+bool VulkanExecutionRoute::register_host_buffer(void*, std::uint64_t, std::uint64_t&,
+                                                std::uint64_t&) {
+  return false;
+}
+void VulkanExecutionRoute::unregister_host_buffer(std::uint64_t) noexcept {}
+std::uint64_t VulkanExecutionRoute::direct_binding_count() const noexcept { return 0U; }
+std::uint64_t VulkanExecutionRoute::staged_copy_count() const noexcept { return 0U; }
 std::unique_ptr<VulkanLaunch> VulkanExecutionRoute::prepare_launch(
     VulkanKernelModule& module, std::span<const VulkanLaunchBuffer> buffers,
     std::uint32_t element_count, std::string& diagnostic) {

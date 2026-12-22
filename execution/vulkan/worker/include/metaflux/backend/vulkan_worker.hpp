@@ -86,6 +86,15 @@ public:
                                             std::uint64_t& out_device_address);
   void free_device_buffer(std::uint64_t handle) noexcept;
 
+  // Imports an existing page-aligned host allocation via VK_EXT_external_memory_host
+  // so launches touching [host_ptr, host_ptr + byte_count) bind zero-copy (0 B H2D/D2H).
+  [[nodiscard]] bool register_host_buffer(void* host_ptr, std::uint64_t byte_count,
+                                          std::uint64_t& out_handle,
+                                          std::uint64_t& out_device_address);
+  void unregister_host_buffer(std::uint64_t handle) noexcept;
+  [[nodiscard]] std::uint64_t direct_binding_count() const noexcept;
+  [[nodiscard]] std::uint64_t staged_copy_count() const noexcept;
+
   // Uploads buffers and records work; submission and waiting belong to runtime.
   [[nodiscard]] std::unique_ptr<VulkanLaunch> prepare_launch(VulkanKernelModule& module,
                             std::span<const VulkanLaunchBuffer> buffers,

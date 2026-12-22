@@ -376,6 +376,74 @@ int main(int argc,char** argv) {
         assert(std::fabs(dout[i]-want)<=1e-6f*(1.0f+std::fabs(want)));
       }
       assert(dout[63]==-777.5f);
+
+      // Zero-copy VK_EXT_external_memory_host host-buffer import verification (0 B H2D/D2H):
+      // Import 3 page-aligned 64 KiB host arrays and execute fma_f32 across all 16,384 floats.
+      {
+        constexpr std::size_t kHostBytes = 65536U;
+        constexpr std::uint32_t kHostElems = static_cast<std::uint32_t>(kHostBytes / sizeof(float));
+        auto* h_out = static_cast<float*>(std::aligned_alloc(4096U, kHostBytes));
+        auto* h_a = static_cast<float*>(std::aligned_alloc(4096U, kHostBytes));
+        auto* h_b = static_cast<float*>(std::aligned_alloc(4096U, kHostBytes));
+        assert(h_out != nullptr && h_a != nullptr && h_b != nullptr);
+        for (std::uint32_t i = 0U; i < kHostElems; ++i) {
+          h_a[i] = 0.015625f * static_cast<float>((i % 97U) + 1U);
+          h_b[i] = -0.0625f * static_cast<float>(i % 19U) + 1.25f;
+          h_out[i] = -123.5f;
+        }
+        std::uint64_t hh_out = 0U, hh_a = 0U, hh_b = 0U;
+        std::uint64_t bda_out = 0U, bda_a = 0U, bda_b = 0U;
+        const bool imported =
+            route2->register_host_buffer(h_out, kHostBytes, hh_out, bda_out) &&
+            route2->register_host_buffer(h_a, kHostBytes, hh_a, bda_a) &&
+            route2->register_host_buffer(h_b, kHostBytes, hh_b, bda_b);
+        if (imported) {
+          assert(hh_out != 0U && hh_a != 0U && hh_b != 0U);
+          assert(bda_out != 0U && bda_a != 0U && bda_b != 0U);
+          auto parsed_fma = compiler::ptx::parse(ptx_fma_f32_source);
+          assert(parsed_fma.ok());
+          vk::SpirvLoweredModule lw_zc;
+          assert(vk::lower_kernel(*parsed_fma.kernel, route2->profile(), {128, 1, 1}, &lw_zc).status ==
+                 vk::LoweringStatus::success);
+          vk::VulkanProgram prog_zc{lw_zc.entry_point, lw_zc.requirements, lw_zc.reflection,
+                                    lw_zc.spirv_binary};
+          std::string diag_zc;
+          auto mod_zc = route2->prepare(prog_zc, diag_zc);
+          assert(mod_zc && mod_zc->dispatchable());
+          std::uint32_t zc_count = kHostElems;
+          std::array<vk::VulkanLaunchBuffer, 4> zc_views{{
+              {reinterpret_cast<std::byte*>(h_out), kHostBytes, true},
+              {reinterpret_cast<std::byte*>(h_a), kHostBytes, false},
+              {reinterpret_cast<std::byte*>(h_b), kHostBytes, false},
+              {reinterpret_cast<std::byte*>(&zc_count), sizeof(zc_count), false},
+          }};
+          const std::uint64_t direct_before = route2->direct_binding_count();
+          const std::uint64_t staged_before = route2->staged_copy_count();
+          auto frm_zc = route2->prepare_launch(*mod_zc, zc_views, zc_count, diag_zc);
+          assert(frm_zc);
+          assert(route2->direct_binding_count() == direct_before + 3U);
+          assert(route2->staged_copy_count() == staged_before + 1U);
+          mf_runtime_execution ex_zc{};
+          const auto bnd_zc = frm_zc->binding();
+          const auto req_zc = frm_zc->request();
+          assert(mf_runtime_execution_bind(&ex_zc, &bnd_zc) == MF_BACKEND_SUCCESS);
+          assert(mf_runtime_submit(&ex_zc, &req_zc, frm_zc->event()) == MF_BACKEND_SUCCESS);
+          assert(mf_runtime_wait(&ex_zc, frm_zc->event(), UINT64_C(10000000000)) == MF_BACKEND_SUCCESS);
+          assert(frm_zc->complete(diag_zc));
+          for (std::uint32_t i = 0U; i < kHostElems; ++i) {
+            const float want = std::fmaf(h_a[i], h_b[i], h_a[i]);
+            assert(std::fabs(h_out[i] - want) <= 1e-5f);
+          }
+          frm_zc.reset();
+          mod_zc.reset();
+          route2->unregister_host_buffer(hh_out);
+          route2->unregister_host_buffer(hh_a);
+          route2->unregister_host_buffer(hh_b);
+        }
+        std::free(h_out);
+        std::free(h_a);
+        std::free(h_b);
+      }
     }
 #else
     std::cerr<<"mandatory Vulkan compute component absent\n";return 1;

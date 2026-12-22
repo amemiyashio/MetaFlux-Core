@@ -51,7 +51,7 @@ MF_CUDA_SYMBOL(cuCtxGetStreamPriorityRange, 5050, IMPLEMENTED, REGULAR, (int* le
 MF_CUDA_SYMBOL(cuCtxEnablePeerAccess, 4000, TYPED_STUB, REGULAR, (CUcontext peer_context, unsigned int flags), (peer_context, flags))
 MF_CUDA_SYMBOL(cuCtxDisablePeerAccess, 4000, TYPED_STUB, REGULAR, (CUcontext peer_context), (peer_context))
 MF_CUDA_SYMBOL(cuMemGetInfo, 3020, IMPLEMENTED, REGULAR, (size_t* free_bytes, size_t* total_bytes), (free_bytes, total_bytes))
-MF_CUDA_SYMBOL(cuMemAllocManaged, 6000, TYPED_STUB, REGULAR, (CUdeviceptr* dptr, size_t bytesize, unsigned int flags), (dptr, bytesize, flags))
+MF_CUDA_SYMBOL(cuMemAllocManaged, 6000, IMPLEMENTED, REGULAR, (CUdeviceptr* dptr, size_t bytesize, unsigned int flags), (dptr, bytesize, flags))
 MF_CUDA_SYMBOL(cuMemAllocPitch, 3020, TYPED_STUB, REGULAR, (CUdeviceptr* dptr, size_t* pPitch, size_t WidthInBytes, size_t Height, unsigned int ElementSizeBytes), (dptr, pPitch, WidthInBytes, Height, ElementSizeBytes))
 MF_CUDA_SYMBOL(cuMemGetAddressRange, 3020, IMPLEMENTED, REGULAR, (CUdeviceptr* pbase, size_t* psize, CUdeviceptr dptr), (pbase, psize, dptr))
 MF_CUDA_SYMBOL(cuMemFreeHost, 2000, IMPLEMENTED, REGULAR, (void* p), (p))

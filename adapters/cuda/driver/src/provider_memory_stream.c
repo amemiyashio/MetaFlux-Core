@@ -120,6 +120,163 @@ CUresult cuMemFree(CUdeviceptr_v1 device_pointer) {
   return cuMemFree_v2((CUdeviceptr)device_pointer);
 }
 
+CUresult cuMemAllocManaged(CUdeviceptr* dptr, size_t bytesize, unsigned int flags) {
+  CUdeviceptr allocated = (CUdeviceptr)0;
+  mf_cuda_object* memory = (mf_cuda_object*)0;
+  uint64_t offset = UINT64_C(0);
+  CUresult result = CUDA_SUCCESS;
+  if (dptr == (CUdeviceptr*)0 || bytesize == (size_t)0 ||
+      (flags != UINT32_C(1) /* CU_MEM_ATTACH_GLOBAL */ &&
+       flags != UINT32_C(2) /* CU_MEM_ATTACH_HOST */)) {
+    return CUDA_ERROR_INVALID_VALUE;
+  }
+  result = cuMemAlloc_v2(&allocated, bytesize);
+  if (result != CUDA_SUCCESS) {
+    return result;
+  }
+  mf_cuda_lock();
+  if (mf_cuda_memory_locked(allocated, (size_t)0, &memory, &offset) == CUDA_SUCCESS &&
+      memory != (mf_cuda_object*)0 && offset == UINT64_C(0)) {
+    memory->flags = (flags & UINT32_C(0x3)) | MF_CUDA_MEMORY_FLAG_MANAGED;
+  }
+  mf_cuda_unlock();
+  *dptr = allocated;
+  return CUDA_SUCCESS;
+}
+
+CUresult cuMemGetAddressRange(CUdeviceptr* pbase, size_t* psize, CUdeviceptr dptr) {
+  uint32_t context_index = UINT32_C(0);
+  mf_cuda_object* context = (mf_cuda_object*)0;
+  mf_cuda_object* memory = (mf_cuda_object*)0;
+  uint64_t offset = UINT64_C(0);
+  CUresult result = CUDA_SUCCESS;
+  if (dptr == (CUdeviceptr)0) {
+    return CUDA_ERROR_NOT_FOUND;
+  }
+  mf_cuda_lock();
+  result = mf_cuda_require_locked();
+  if (result == CUDA_SUCCESS) {
+    result = mf_cuda_current_locked(&context_index, &context);
+  }
+  if (result == CUDA_SUCCESS) {
+    result = mf_cuda_memory_locked(dptr, (size_t)0, &memory, &offset);
+    if (result != CUDA_SUCCESS || memory == (mf_cuda_object*)0 || offset >= memory->size) {
+      result = CUDA_ERROR_NOT_FOUND;
+    } else if (memory->owner_context != context_index) {
+      result = CUDA_ERROR_NOT_FOUND;
+    } else {
+      if (pbase != (CUdeviceptr*)0) {
+        *pbase = (CUdeviceptr)memory->address;
+      }
+      if (psize != (size_t*)0) {
+        *psize = (size_t)memory->size;
+      }
+    }
+  }
+  mf_cuda_unlock();
+  return result;
+}
+
+CUresult cuPointerGetAttribute(void* data, CUpointer_attribute attribute, CUdeviceptr ptr) {
+  mf_cuda_object* memory = (mf_cuda_object*)0;
+  uint64_t offset = UINT64_C(0);
+  CUresult result = CUDA_SUCCESS;
+  int found_device = 0;
+  if (data == (void*)0) {
+    return CUDA_ERROR_INVALID_VALUE;
+  }
+  mf_cuda_lock();
+  result = mf_cuda_require_locked();
+  if (result == CUDA_SUCCESS && ptr != (CUdeviceptr)0 &&
+      mf_cuda_memory_locked(ptr, (size_t)0, &memory, &offset) == CUDA_SUCCESS &&
+      memory != (mf_cuda_object*)0 && offset < memory->size) {
+    found_device = 1;
+  }
+  if (result == CUDA_SUCCESS) {
+    switch ((int)attribute) {
+      case 1: /* CU_POINTER_ATTRIBUTE_CONTEXT */
+        if (found_device == 0) {
+          result = CUDA_ERROR_INVALID_VALUE;
+        } else {
+          const mf_cuda_object* owner = &mf_cuda_global.contexts[memory->owner_context];
+          *(CUcontext*)data = (CUcontext)(uintptr_t)mf_cuda_token(
+              MF_CUDA_TAG_CONTEXT, memory->owner_context, owner->generation);
+        }
+        break;
+      case 2: /* CU_POINTER_ATTRIBUTE_MEMORY_TYPE */
+        if (found_device != 0) {
+          *(unsigned int*)data = UINT32_C(2); /* CU_MEMORYTYPE_DEVICE */
+        } else if (ptr != (CUdeviceptr)0) {
+          *(unsigned int*)data = UINT32_C(1); /* CU_MEMORYTYPE_HOST */
+        } else {
+          result = CUDA_ERROR_INVALID_VALUE;
+        }
+        break;
+      case 3: /* CU_POINTER_ATTRIBUTE_DEVICE_POINTER */
+        if (found_device == 0) {
+          result = CUDA_ERROR_INVALID_VALUE;
+        } else {
+          *(CUdeviceptr*)data = ptr;
+        }
+        break;
+      case 8: /* CU_POINTER_ATTRIBUTE_IS_MANAGED */
+        *(unsigned int*)data =
+            (found_device != 0 && (memory->flags & MF_CUDA_MEMORY_FLAG_MANAGED) != UINT32_C(0))
+                ? UINT32_C(1)
+                : UINT32_C(0);
+        break;
+      case 9: /* CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL */
+        if (found_device == 0) {
+          result = CUDA_ERROR_INVALID_VALUE;
+        } else {
+          CUdevice visible_device = 0;
+          result = mf_cuda_visible_ordinal_locked(memory->device_index, &visible_device);
+          if (result == CUDA_SUCCESS) {
+            *(int*)data = (int)visible_device;
+          }
+        }
+        break;
+      case 10: /* CU_POINTER_ATTRIBUTE_RANGE_START_ADDR */
+        if (found_device == 0) {
+          result = CUDA_ERROR_INVALID_VALUE;
+        } else {
+          *(CUdeviceptr*)data = (CUdeviceptr)memory->address;
+        }
+        break;
+      case 11: /* CU_POINTER_ATTRIBUTE_RANGE_SIZE */
+        if (found_device == 0) {
+          result = CUDA_ERROR_INVALID_VALUE;
+        } else {
+          *(size_t*)data = (size_t)memory->size;
+        }
+        break;
+      default:
+        result = CUDA_ERROR_NOT_SUPPORTED;
+        break;
+    }
+  }
+  mf_cuda_unlock();
+  return result;
+}
+
+CUresult cuPointerGetAttributes(unsigned int numAttributes, CUpointer_attribute* attributes,
+                                void** data, CUdeviceptr ptr) {
+  unsigned int index = UINT32_C(0);
+  if (numAttributes == UINT32_C(0)) {
+    return CUDA_SUCCESS;
+  }
+  if (attributes == (CUpointer_attribute*)0 || data == (void**)0) {
+    return CUDA_ERROR_INVALID_VALUE;
+  }
+  for (index = UINT32_C(0); index < numAttributes; ++index) {
+    CUresult result = cuPointerGetAttribute(data[index], attributes[index], ptr);
+    if (result != CUDA_SUCCESS) {
+      return result;
+    }
+  }
+  return CUDA_SUCCESS;
+}
+
 static CUresult mf_cuda_copy(uint32_t direction, CUdeviceptr destination_device,
                              void* destination_host, CUdeviceptr source_device,
                              const void* source_host, size_t bytes, CUstream stream,

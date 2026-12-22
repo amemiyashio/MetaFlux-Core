@@ -1705,6 +1705,71 @@ int main(void) {
               (uint32_t)CUDA_SUCCESS &&
           memcmp(copied_values, left_values, sizeof(left_values)) == 0,
       10);
+  /* Verify Unified Memory cuMemAllocManaged, cuMemGetAddressRange, cuPointerGetAttribute(s),
+     and cuFuncSetAttribute dynamic shared memory sizing. */
+  {
+    CUdeviceptr managed_ptr = (CUdeviceptr)0;
+    CUdeviceptr range_base = (CUdeviceptr)0;
+    size_t range_size = (size_t)0;
+    unsigned int mem_type = UINT32_C(0);
+    unsigned int is_managed = UINT32_C(0);
+    int dev_ordinal = -1;
+    CUdeviceptr attr_start = (CUdeviceptr)0;
+    size_t attr_size = (size_t)0;
+    CUcontext attr_ctx = (CUcontext)0;
+    CUpointer_attribute batch_attrs[4] = {
+        (CUpointer_attribute)2,  /* MEMORY_TYPE */
+        (CUpointer_attribute)8,  /* IS_MANAGED */
+        (CUpointer_attribute)10, /* RANGE_START_ADDR */
+        (CUpointer_attribute)11, /* RANGE_SIZE */
+    };
+    void* batch_data[4] = {&mem_type, &is_managed, &attr_start, &attr_size};
+    uint32_t um_in[4] = {11U, 22U, 33U, 44U};
+    uint32_t um_out[4] = {0U, 0U, 0U, 0U};
+
+    MF_TEST_REQUIRE(cuMemAllocManaged(&managed_ptr, 0, UINT32_C(1)) == CUDA_ERROR_INVALID_VALUE &&
+                        cuMemAllocManaged(&managed_ptr, 64, UINT32_C(0)) == CUDA_ERROR_INVALID_VALUE &&
+                        cuMemAllocManaged(&managed_ptr, 64, UINT32_C(4)) == CUDA_ERROR_INVALID_VALUE &&
+                        cuMemAllocManaged(&managed_ptr, sizeof(um_in), UINT32_C(1)) == CUDA_SUCCESS,
+                    108);
+    MF_TEST_REQUIRE(cuMemGetAddressRange(&range_base, &range_size, managed_ptr + 8U) == CUDA_SUCCESS &&
+                        range_base == managed_ptr && range_size == sizeof(um_in) &&
+                        cuMemGetAddressRange(&range_base, &range_size, managed_ptr + sizeof(um_in)) ==
+                            CUDA_ERROR_NOT_FOUND &&
+                        cuMemGetAddressRange(&range_base, &range_size, (CUdeviceptr)0) ==
+                            CUDA_ERROR_NOT_FOUND,
+                    109);
+    MF_TEST_REQUIRE(cuPointerGetAttributes(4U, batch_attrs, batch_data, managed_ptr + 4U) ==
+                            CUDA_SUCCESS &&
+                        mem_type == UINT32_C(2) && is_managed == UINT32_C(1) &&
+                        attr_start == managed_ptr && attr_size == sizeof(um_in) &&
+                        cuPointerGetAttribute(&dev_ordinal, (CUpointer_attribute)9, managed_ptr) ==
+                            CUDA_SUCCESS &&
+                        dev_ordinal == (int)device &&
+                        cuPointerGetAttribute(&attr_ctx, (CUpointer_attribute)1, managed_ptr) ==
+                            CUDA_SUCCESS &&
+                        attr_ctx == context,
+                    110);
+    MF_TEST_REQUIRE(cuPointerGetAttribute(&is_managed, (CUpointer_attribute)8, device_left) ==
+                            CUDA_SUCCESS &&
+                        is_managed == UINT32_C(0) &&
+                        cuMemcpyHtoD_v2(managed_ptr, um_in, sizeof(um_in)) == CUDA_SUCCESS &&
+                        cuMemcpyDtoH_v2(um_out, managed_ptr, sizeof(um_in)) == CUDA_SUCCESS &&
+                        memcmp(um_in, um_out, sizeof(um_in)) == 0 &&
+                        cuMemFree_v2(managed_ptr) == CUDA_SUCCESS,
+                    111);
+    MF_TEST_REQUIRE(cuFuncSetAttribute((CUfunction)0, (CUfunction_attribute)8, 65536) ==
+                            CUDA_ERROR_INVALID_HANDLE &&
+                        cuFuncSetAttribute((CUfunction)(uintptr_t)0x1, (CUfunction_attribute)8,
+                                           98304) == CUDA_SUCCESS &&
+                        cuFuncSetAttribute((CUfunction)(uintptr_t)0x1, (CUfunction_attribute)8,
+                                           200000) == CUDA_ERROR_INVALID_VALUE &&
+                        cuFuncSetAttribute((CUfunction)(uintptr_t)0x1, (CUfunction_attribute)9,
+                                           100) == CUDA_SUCCESS &&
+                        cuFuncSetAttribute((CUfunction)(uintptr_t)0x1, (CUfunction_attribute)99,
+                                           0) == CUDA_ERROR_NOT_SUPPORTED,
+                    112);
+  }
   MF_TEST_REQUIRE(
       cuMemcpyHtoD_v2(device_copy, zero_values, sizeof(zero_values)) == CUDA_SUCCESS &&
           cuMemcpyHtoD_v2(device_output, zero_values, sizeof(zero_values)) == CUDA_SUCCESS &&

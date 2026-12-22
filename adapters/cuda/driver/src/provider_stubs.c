@@ -817,15 +817,6 @@ CUresult cuGetExportTable(const void** ppExportTable, const CUuuid* pExportTable
 }
 
 
-CUresult cuMemAllocManaged(CUdeviceptr* dptr, size_t bytesize, unsigned int flags) {
-  MF_STUB_TRACE;
-  (void)dptr;
-  (void)bytesize;
-  (void)flags;
-
-  return CUDA_ERROR_NOT_SUPPORTED;
-}
-
 CUresult cuMemAllocPitch(CUdeviceptr* dptr, size_t* pPitch, size_t WidthInBytes, size_t Height, unsigned int ElementSizeBytes) {
   MF_STUB_TRACE;
   (void)dptr;
@@ -843,15 +834,6 @@ CUresult cuMemFreeHost(void* p) {
     free(p);
   }
   return CUDA_SUCCESS;
-}
-
-CUresult cuMemGetAddressRange(CUdeviceptr* pbase, size_t* psize, CUdeviceptr dptr) {
-  MF_STUB_TRACE;
-  (void)pbase;
-  (void)psize;
-  (void)dptr;
-
-  return CUDA_ERROR_NOT_SUPPORTED;
 }
 
 CUresult cuMemGetInfo(size_t* free_bytes, size_t* total_bytes) {
@@ -1019,25 +1001,6 @@ CUresult cuOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(int* numBlocks, CU
   *numBlocks = 1;
   return CUDA_SUCCESS;
 
-}
-
-CUresult cuPointerGetAttribute(void* data, CUpointer_attribute attribute, CUdeviceptr ptr) {
-  MF_STUB_TRACE;
-  (void)data;
-  (void)attribute;
-  (void)ptr;
-
-  return CUDA_ERROR_NOT_SUPPORTED;
-}
-
-CUresult cuPointerGetAttributes(unsigned int numAttributes, CUpointer_attribute* attributes, void** data, CUdeviceptr ptr) {
-  MF_STUB_TRACE;
-  (void)numAttributes;
-  (void)attributes;
-  (void)data;
-  (void)ptr;
-
-  return CUDA_ERROR_NOT_SUPPORTED;
 }
 
 CUresult cuProfilerInitialize(const char* configFile, const char* outputFile, unsigned int outputMode) {
