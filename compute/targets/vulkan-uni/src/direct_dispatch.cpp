@@ -7766,8 +7766,9 @@ bool mf_vk_direct_nvme_paged_flash_attn_l2(uint64_t out_va, uint64_t q_va,
                   (num_selected_slots << 16U); // bit6 = IS_NVME_PAGED_SLAB, bit10 = DIRECT_OUT
   if (use_direct_out) {
     const ShaderId direct_sh =
-        (k_q8 && v_q4) ? SH_FLASH_ATTN_GQA128_SPARSE_WMMA_Q8K_Q4V_PAGED_DIRECT
-                       : SH_FLASH_ATTN_GQA128_SPARSE_WMMA;
+        (k_q8 && v_q4 && slab_mask_va == 0U && out_is_f16 == 0U)
+            ? SH_FLASH_ATTN_GQA128_SPARSE_WMMA_Q8K_Q4V_PAGED_DIRECT
+            : SH_FLASH_ATTN_GQA128_SPARSE_WMMA;
     return submit_shader(direct_sh, &spc, sizeof(spc), n_head_kv, 1U, 1U, no_barrier, true, false);
   }
   const ShaderId attn_sh =

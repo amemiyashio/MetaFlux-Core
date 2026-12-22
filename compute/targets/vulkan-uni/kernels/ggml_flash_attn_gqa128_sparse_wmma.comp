@@ -234,8 +234,8 @@ void main() {
   const uint half_id = lane & 1u;            // 0 or 1
   const uint c_base = half_id * 8u;          // 0 or 8 (8 cols per lane in 16x16 tile)
 
-  const bool has_mask = (pc.mask_pass & 1u) != 0u;
-  const bool out_f16 = (pc.mask_pass & 2u) != 0u;
+  const bool has_mask = (SPEC_FAST_Q8K_Q4V == 6u) ? false : ((pc.mask_pass & 1u) != 0u);
+  const bool out_f16 = (SPEC_FAST_Q8K_Q4V == 6u) ? false : ((pc.mask_pass & 2u) != 0u);
   const bool is_paged_spec =
       (SPEC_FAST_Q8K_Q4V == 4u || SPEC_FAST_Q8K_Q4V == 5u || SPEC_FAST_Q8K_Q4V == 6u);
   const bool is_q8k_q4v_spec =
