@@ -970,25 +970,6 @@ CUresult cuMemsetD2D8Async(CUdeviceptr dstDevice, size_t dstPitch, unsigned char
   return CUDA_ERROR_NOT_SUPPORTED;
 }
 
-CUresult cuMemsetD8(CUdeviceptr dstDevice, unsigned char uc, size_t N) {
-  MF_STUB_TRACE;
-  (void)dstDevice;
-  (void)uc;
-  (void)N;
-
-  return CUDA_ERROR_NOT_SUPPORTED;
-}
-
-CUresult cuMemsetD8Async(CUdeviceptr dstDevice, unsigned char uc, size_t N, CUstream hStream) {
-  MF_STUB_TRACE;
-  (void)dstDevice;
-  (void)uc;
-  (void)N;
-  (void)hStream;
-
-  return CUDA_ERROR_NOT_SUPPORTED;
-}
-
 CUresult cuOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(int* numBlocks, CUfunction func, int blockSize, size_t dynamicSMemSize, unsigned int flags) {
   MF_STUB_TRACE;
   (void)func;
@@ -1029,16 +1010,6 @@ CUresult cuStreamAddCallback(CUstream hStream, CUstreamCallback callback, void* 
   (void)hStream;
   (void)callback;
   (void)userData;
-  (void)flags;
-
-  return CUDA_ERROR_NOT_SUPPORTED;
-}
-
-CUresult cuStreamAttachMemAsync(CUstream hStream, CUdeviceptr dptr, size_t length, unsigned int flags) {
-  MF_STUB_TRACE;
-  (void)hStream;
-  (void)dptr;
-  (void)length;
   (void)flags;
 
   return CUDA_ERROR_NOT_SUPPORTED;

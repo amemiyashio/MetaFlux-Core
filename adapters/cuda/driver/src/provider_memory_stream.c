@@ -620,6 +620,120 @@ CUresult cuMemcpyDtoDAsync_v2_ptsz(CUdeviceptr destination, CUdeviceptr source, 
                       stream, UINT32_C(1), UINT32_C(1));
 }
 
+static CUresult mf_cuda_memset_d8(CUdeviceptr dst_device, unsigned char value, size_t count,
+                                  CUstream stream, uint32_t asynchronous) {
+  uint32_t context_index = UINT32_C(0);
+  mf_cuda_object* context = (mf_cuda_object*)0;
+  mf_cuda_object* stream_record = (mf_cuda_object*)0;
+  mf_cuda_object* memory = (mf_cuda_object*)0;
+  uint64_t offset = UINT64_C(0);
+  CUresult result = CUDA_SUCCESS;
+  unsigned char stack_buf[4096];
+  unsigned char* fill_buf = stack_buf;
+  size_t chunk_cap = sizeof(stack_buf);
+  size_t done = (size_t)0;
+
+  if (dst_device == (CUdeviceptr)0) {
+    return CUDA_ERROR_INVALID_VALUE;
+  }
+  mf_cuda_lock();
+  result = mf_cuda_require_locked();
+  if (result == CUDA_SUCCESS) {
+    result = mf_cuda_current_locked(&context_index, &context);
+  }
+  if (result == CUDA_SUCCESS) {
+    result = mf_cuda_stream_locked(stream, context_index, &stream_record);
+  }
+  if (result == CUDA_SUCCESS && stream_record != (mf_cuda_object*)0 &&
+      mf_cuda_graph_stream_is_capturing((uint32_t)(stream_record - mf_cuda_global.streams),
+                                        stream_record->generation) != 0) {
+    result = CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED;
+  }
+  if (result == CUDA_SUCCESS) {
+    result = mf_cuda_memory_locked(dst_device, count, &memory, &offset);
+  }
+  if (result == CUDA_SUCCESS && memory->owner_context != context_index) {
+    result = CUDA_ERROR_INVALID_CONTEXT;
+  }
+  mf_cuda_unlock();
+  if (result != CUDA_SUCCESS || count == (size_t)0) {
+    return result;
+  }
+  if (count > sizeof(stack_buf)) {
+    const size_t wanted = count < (size_t)262144 ? count : (size_t)262144;
+    unsigned char* heap_buf = (unsigned char*)malloc(wanted);
+    if (heap_buf != (unsigned char*)0) {
+      fill_buf = heap_buf;
+      chunk_cap = wanted;
+    }
+  }
+  (void)memset(fill_buf, (int)value, count < chunk_cap ? count : chunk_cap);
+  while (done < count && result == CUDA_SUCCESS) {
+    const size_t rem = count - done;
+    const size_t step = rem < chunk_cap ? rem : chunk_cap;
+    result = mf_cuda_copy(MF_CUDA_COPY_H2D, dst_device + (CUdeviceptr)done, (void*)0,
+                          (CUdeviceptr)0, fill_buf, step, stream, asynchronous, UINT32_C(0));
+    done += step;
+  }
+  if (fill_buf != stack_buf) {
+    free(fill_buf);
+  }
+  return result;
+}
+
+CUresult cuMemsetD8(CUdeviceptr dstDevice, unsigned char uc, size_t N) {
+  return mf_cuda_memset_d8(dstDevice, uc, N, (CUstream)0, UINT32_C(0));
+}
+
+CUresult cuMemsetD8Async(CUdeviceptr dstDevice, unsigned char uc, size_t N, CUstream hStream) {
+  return mf_cuda_memset_d8(dstDevice, uc, N, hStream, UINT32_C(1));
+}
+
+CUresult cuStreamAttachMemAsync(CUstream hStream, CUdeviceptr dptr, size_t length,
+                                unsigned int flags) {
+  uint32_t context_index = UINT32_C(0);
+  mf_cuda_object* context = (mf_cuda_object*)0;
+  mf_cuda_object* stream_record = (mf_cuda_object*)0;
+  mf_cuda_object* memory = (mf_cuda_object*)0;
+  uint64_t offset = UINT64_C(0);
+  CUresult result = CUDA_SUCCESS;
+
+  if (dptr == (CUdeviceptr)0 ||
+      (flags != UINT32_C(1) /* CU_MEM_ATTACH_GLOBAL */ &&
+       flags != UINT32_C(2) /* CU_MEM_ATTACH_HOST */ &&
+       flags != UINT32_C(4) /* CU_MEM_ATTACH_SINGLE */)) {
+    return CUDA_ERROR_INVALID_VALUE;
+  }
+  if (flags == UINT32_C(4) && hStream == (CUstream)0) {
+    return CUDA_ERROR_INVALID_VALUE;
+  }
+  mf_cuda_lock();
+  result = mf_cuda_require_locked();
+  if (result == CUDA_SUCCESS) {
+    result = mf_cuda_current_locked(&context_index, &context);
+  }
+  if (result == CUDA_SUCCESS) {
+    result = mf_cuda_stream_locked(hStream, context_index, &stream_record);
+  }
+  if (result == CUDA_SUCCESS) {
+    result = mf_cuda_memory_locked(dptr, length, &memory, &offset);
+    if (result == CUDA_SUCCESS &&
+        (memory == (mf_cuda_object*)0 || offset >= memory->size ||
+         (memory->flags & MF_CUDA_MEMORY_FLAG_MANAGED) == UINT32_C(0))) {
+      result = CUDA_ERROR_INVALID_VALUE;
+    }
+  }
+  if (result == CUDA_SUCCESS && memory->owner_context != context_index) {
+    result = CUDA_ERROR_INVALID_CONTEXT;
+  }
+  if (result == CUDA_SUCCESS) {
+    /* Coherent UMA: update attachment visibility bits without host/device page migration. */
+    memory->flags = (memory->flags & ~UINT32_C(0x7)) | (flags & UINT32_C(0x7));
+  }
+  mf_cuda_unlock();
+  return result;
+}
+
 CUresult mf_cuda_copy_replay(uint32_t direction, CUdeviceptr destination_device,
                              void* destination_host, CUdeviceptr source_device,
                              const void* source_host, size_t bytes, CUstream stream,

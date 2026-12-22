@@ -1755,9 +1755,54 @@ int main(void) {
                         is_managed == UINT32_C(0) &&
                         cuMemcpyHtoD_v2(managed_ptr, um_in, sizeof(um_in)) == CUDA_SUCCESS &&
                         cuMemcpyDtoH_v2(um_out, managed_ptr, sizeof(um_in)) == CUDA_SUCCESS &&
-                        memcmp(um_in, um_out, sizeof(um_in)) == 0 &&
-                        cuMemFree_v2(managed_ptr) == CUDA_SUCCESS,
+                        memcmp(um_in, um_out, sizeof(um_in)) == 0,
                     111);
+    /* Verify cuStreamAttachMemAsync, cuMemsetD8, and cuMemsetD8Async semantics. */
+    {
+      CUstream attach_stream = (CUstream)0;
+      unsigned char memset_read[16] = {0};
+      unsigned char expected_sync[16] = {
+          0x5AU, 0x5AU, 0x5AU, 0x5AU, 0x5AU, 0x5AU, 0x5AU, 0x5AU,
+          0x5AU, 0x5AU, 0x5AU, 0x5AU, 0x5AU, 0x5AU, 0x5AU, 0x5AU};
+      unsigned char expected_async[16] = {
+          0x5AU, 0x5AU, 0xA5U, 0xA5U, 0xA5U, 0xA5U, 0xA5U, 0xA5U,
+          0xA5U, 0xA5U, 0x5AU, 0x5AU, 0x5AU, 0x5AU, 0x5AU, 0x5AU};
+      MF_TEST_REQUIRE(cuStreamCreate(&attach_stream, CU_STREAM_NON_BLOCKING) == CUDA_SUCCESS &&
+                          cuStreamAttachMemAsync((CUstream)0, (CUdeviceptr)0, 0, UINT32_C(1)) ==
+                              CUDA_ERROR_INVALID_VALUE &&
+                          cuStreamAttachMemAsync((CUstream)0, managed_ptr, 0, UINT32_C(0)) ==
+                              CUDA_ERROR_INVALID_VALUE &&
+                          cuStreamAttachMemAsync((CUstream)0, managed_ptr, 0, UINT32_C(4)) ==
+                              CUDA_ERROR_INVALID_VALUE &&
+                          cuStreamAttachMemAsync(attach_stream, device_left, 0, UINT32_C(1)) ==
+                              CUDA_ERROR_INVALID_VALUE &&
+                          cuStreamAttachMemAsync(attach_stream, managed_ptr, sizeof(um_in) + 1U,
+                                                 UINT32_C(1)) == CUDA_ERROR_INVALID_VALUE &&
+                          cuStreamAttachMemAsync((CUstream)0, managed_ptr, 0, UINT32_C(1)) ==
+                              CUDA_SUCCESS &&
+                          cuStreamAttachMemAsync(attach_stream, managed_ptr, 0, UINT32_C(4)) ==
+                              CUDA_SUCCESS &&
+                          cuStreamAttachMemAsync(attach_stream, managed_ptr, sizeof(um_in),
+                                                 UINT32_C(2)) == CUDA_SUCCESS,
+                      113);
+      MF_TEST_REQUIRE(cuMemsetD8((CUdeviceptr)0, 0x5AU, 4U) == CUDA_ERROR_INVALID_VALUE &&
+                          cuMemsetD8(managed_ptr, 0x5AU, sizeof(um_in) + 1U) ==
+                              CUDA_ERROR_INVALID_VALUE &&
+                          cuMemsetD8(managed_ptr, 0x5AU, 0U) == CUDA_SUCCESS &&
+                          cuMemsetD8(managed_ptr, 0x5AU, sizeof(memset_read)) == CUDA_SUCCESS &&
+                          cuMemcpyDtoH_v2(memset_read, managed_ptr, sizeof(memset_read)) ==
+                              CUDA_SUCCESS &&
+                          memcmp(memset_read, expected_sync, sizeof(expected_sync)) == 0 &&
+                          cuMemsetD8Async(managed_ptr + 2U, 0xA5U, 8U, attach_stream) ==
+                              CUDA_SUCCESS &&
+                          cuStreamSynchronize(attach_stream) == CUDA_SUCCESS &&
+                          cuMemcpyDtoH_v2(memset_read, managed_ptr, sizeof(memset_read)) ==
+                              CUDA_SUCCESS &&
+                          memcmp(memset_read, expected_async, sizeof(expected_async)) == 0 &&
+                          cuStreamDestroy_v2(attach_stream) == CUDA_SUCCESS &&
+                          cuMemFree_v2(managed_ptr) == CUDA_SUCCESS,
+                      114);
+    }
     MF_TEST_REQUIRE(cuFuncSetAttribute((CUfunction)0, (CUfunction_attribute)8, 65536) ==
                             CUDA_ERROR_INVALID_HANDLE &&
                         cuFuncSetAttribute((CUfunction)(uintptr_t)0x1, (CUfunction_attribute)8,
