@@ -239,6 +239,8 @@ typedef struct {
 } mf_kvtier_moe_bucket_t;
 
 static mf_kv_pager_t * g_kv_pager = NULL;
+static void * g_pager_l1_bo_host = NULL;
+static size_t g_pager_l1_bo_bytes = 0U;
 static mf_kv_sparse_router_t * g_kv_router = NULL;
 static mf_moe_tier_t * g_moe_tier = NULL;
 static mf_kvtier_moe_bucket_t g_moe_buckets[MF_KVTIER_MOE_BUCKETS];
@@ -656,6 +658,8 @@ mf_kv_pager_t * metaflux_ggml_kv_pager(void) {
     mf_kv_pager_opts_init_default(&popts, kvtier_resolve_dir());
     popts.explicit_config = cfg;
     popts.gpu_register = kvtier_gpu_register_host;
+    popts.gpu_unregister = kvtier_gpu_unregister_host;
+    popts.l2_gpu_direct = 1U;
     const char * hot_mb_env = getenv("METAFLUX_NVME_HOT_POOL_MB");
     if (hot_mb_env != NULL && hot_mb_env[0] != '\0') {
         unsigned long mb = strtoul(hot_mb_env, NULL, 10);
@@ -1619,6 +1623,13 @@ static bool kvtier_ensure_paged_engine(uint32_t n_head_kv, enum ggml_type k_type
         mf_kv_pager_close(g_kv_pager);
         g_kv_pager = NULL;
     }
+#ifdef METAFLUX_GGML_BACKEND_VULKAN
+    if (g_pager_l1_bo_host != NULL && g_pager_l1_bo_bytes > 0U) {
+        mf_vk_direct_free(g_pager_l1_bo_host, g_pager_l1_bo_bytes);
+        g_pager_l1_bo_host = NULL;
+        g_pager_l1_bo_bytes = 0U;
+    }
+#endif
     g_pager_gpu_va = 0ULL;
     g_pager_l2_gpu_va = 0ULL;
 
@@ -1678,7 +1689,34 @@ static bool kvtier_ensure_paged_engine(uint32_t n_head_kv, enum ggml_type k_type
         }
     }
 
+    void * l1_bo_host = NULL;
+    uint64_t l1_bo_va = 0ULL;
+    size_t l1_bo_bytes = 0U;
+#ifdef METAFLUX_GGML_BACKEND_VULKAN
+    if (popts.l2_gpu_direct && metaflux_bridge_up()) {
+        const size_t try_bytes = (size_t)hot_slots * (size_t)page_bytes;
+        uint32_t promo_thresh = 3U;
+        const char * pr_env = getenv("METAFLUX_NVME_L1_PROMOTE");
+        if (pr_env != NULL && pr_env[0] != '\0') {
+            promo_thresh = (uint32_t)strtoul(pr_env, NULL, 10);
+        }
+        if (try_bytes > 0U && try_bytes <= (64ULL * 1024ULL * 1024ULL) &&
+            mf_vk_direct_alloc_host_cached(try_bytes, &l1_bo_host, &l1_bo_va) == 0 &&
+            l1_bo_host != NULL && l1_bo_va != 0ULL) {
+            l1_bo_bytes = try_bytes;
+            popts.l1_external_host_ptr = l1_bo_host;
+            popts.l1_external_gpu_va = l1_bo_va;
+            popts.l1_promote_threshold = promo_thresh;
+        }
+    }
+#endif
+
     if (mf_kv_pager_open(&popts, &g_kv_pager) != MF_KV_OK || g_kv_pager == NULL) {
+#ifdef METAFLUX_GGML_BACKEND_VULKAN
+        if (l1_bo_host != NULL && l1_bo_bytes > 0U) {
+            mf_vk_direct_free(l1_bo_host, l1_bo_bytes);
+        }
+#endif
         g_kv_pager = NULL;
         return false;
     }
@@ -1687,8 +1725,15 @@ static bool kvtier_ensure_paged_engine(uint32_t n_head_kv, enum ggml_type k_type
     if (pst.base_gpu_va == 0ULL || pst.hot_slot_count < 64U) {
         mf_kv_pager_close(g_kv_pager);
         g_kv_pager = NULL;
+#ifdef METAFLUX_GGML_BACKEND_VULKAN
+        if (l1_bo_host != NULL && l1_bo_bytes > 0U) {
+            mf_vk_direct_free(l1_bo_host, l1_bo_bytes);
+        }
+#endif
         return false;
     }
+    g_pager_l1_bo_host = l1_bo_host;
+    g_pager_l1_bo_bytes = l1_bo_bytes;
     g_pager_gpu_va = pst.base_gpu_va;
     g_pager_l2_gpu_va = pst.l2_gpu_va_registered ? pst.l2_gpu_va : 0ULL;
     g_paged_hot_slot_count = pst.hot_slot_count;
@@ -3311,6 +3356,7 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node,
     uint8_t * zmask = g_paged_slab_mask_zero;
     const uint32_t zslots = g_paged_slab_mask_zero_slots;
     int32_t tmp_ids[MF_SPARSE_MAX_SELECTED];
+    bool all_sel_zero_mask = (n_q == 1U);
     if (n_q == 1U) {
         for (uint32_t i = 0U; i < n_sel; ++i) {
             const uint32_t hslot = slots[i].hot_slot_id;
@@ -3337,6 +3383,7 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node,
                      * all-zero mask -> skip both CPU slab_mask write AND GPU mask DRAM read! */
                     tmp_ids[i] = (int32_t)(hslot | 0x40000000U);
                 } else {
+                    all_sel_zero_mask = false;
                     tmp_ids[i] = (int32_t)hslot;
                     uint16_t * m_dst = g_paged_slab_mask + (size_t)mask_slot * MF_KVTIER_PAGE_TOKENS;
                     kvtier_nt_memcpy(m_dst, m_src + t0,
@@ -3344,6 +3391,7 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node,
                     if (!is_l2 && zmask != NULL && hslot < zslots) zmask[hslot] = 0U;
                 }
             } else {
+                all_sel_zero_mask = false;
                 tmp_ids[i] = (int32_t)hslot;
                 uint16_t * m_dst = g_paged_slab_mask + (size_t)mask_slot * MF_KVTIER_PAGE_TOKENS;
                 uint16_t tmp_m[MF_KVTIER_PAGE_TOKENS];
@@ -3437,9 +3485,10 @@ static bool kvtier_try_nvme_paged_attention(struct ggml_tensor * node,
     const uint32_t out_st_t = (uint32_t)(node->nb[2] / sizeof(float));
 
     const uint32_t kv_flags = kvtier_kv_type_flags(k->type, v->type);
+    const uint64_t eff_slab_mask_va = all_sel_zero_mask ? 0ULL : g_paged_slab_mask_va;
     const bool ok = mf_vk_direct_nvme_paged_flash_attn_l2(
         out_va, q_va, g_pager_gpu_va, g_pager_l2_gpu_va, g_paged_hot_ids_va[bidx],
-        g_paged_slab_mask_va, sinks_va, had_va, had_dim, n_sel, hot_slot_count, n_head,
+        eff_slab_mask_va, sinks_va, had_va, had_dim, n_sel, hot_slot_count, n_head,
         n_head_kv, n_q, q_st_t, q_st_h, out_st_h, out_st_t, dst_is_f16 ? 1U : 0U, scale,
         kv_flags, g_paged_page_bytes);
     if (!ok) {
@@ -4497,7 +4546,7 @@ static void metaflux_kvtier_shutdown(void) {
                 "hot_slots=%u page=%uKiB hot_hits=%llu cold_faults=%llu "
                 "clean_evicts=%llu writebacks=%llu dma_read=%.1fMiB dma_written=%.1fMiB "
                 "spec_overlap=%llu(hit=%.1f%%) tenants=%u(hits=%llu,evicts=%llu) "
-                "l2_hits=%llu(zc=%llu,l2=%.0fMiB,va=0x%llx)\n"
+                "l2_hits=%llu(zc=%llu,l1_promo=%llu,l2=%.0fMiB,va=0x%llx)\n"
                 "MetaFlux NVMe Paged KV profile (us/layer avg): flush=%.0f spec_reap=%.0f "
                 "pack=%.0f route=%.0f delta_io=%.0f dispatch+spec_launch=%.0f\n",
                 (unsigned long long)g_paged_exec_dispatches,
@@ -4517,6 +4566,7 @@ static void metaflux_kvtier_shutdown(void) {
                 (unsigned long long)g_paged_tenant_evicts,
                 (unsigned long long)pst.l2_hits,
                 (unsigned long long)pst.l2_zero_copy_hits,
+                (unsigned long long)pst.l1_promotions,
                 (double)pst.l2_cache_bytes / (1024.0 * 1024.0),
                 (unsigned long long)pst.l2_gpu_va,
                 (double)g_paged_us_flush / (double)g_paged_exec_dispatches,
@@ -4543,9 +4593,15 @@ static void metaflux_kvtier_shutdown(void) {
         fflush(stderr);
     }
     for (int b = 0; b < 2; ++b) {
+        if (g_paged_hot_ids[b] != NULL && g_paged_hot_ids_va[b] != 0ULL) {
+            kvtier_gpu_unregister_host(NULL, g_paged_hot_ids[b], 4096U);
+        }
         free(g_paged_hot_ids[b]);
         g_paged_hot_ids[b] = NULL;
         g_paged_hot_ids_va[b] = 0ULL;
+    }
+    if (g_paged_slab_mask != NULL && g_paged_slab_mask_va != 0ULL) {
+        kvtier_gpu_unregister_host(NULL, g_paged_slab_mask, g_paged_slab_mask_bytes);
     }
     free(g_paged_slab_mask);
     g_paged_slab_mask = NULL;
@@ -4593,6 +4649,13 @@ static void metaflux_kvtier_shutdown(void) {
         mf_kv_pager_close(g_kv_pager);
         g_kv_pager = NULL;
     }
+#ifdef METAFLUX_GGML_BACKEND_VULKAN
+    if (g_pager_l1_bo_host != NULL && g_pager_l1_bo_bytes > 0U) {
+        mf_vk_direct_free(g_pager_l1_bo_host, g_pager_l1_bo_bytes);
+        g_pager_l1_bo_host = NULL;
+        g_pager_l1_bo_bytes = 0U;
+    }
+#endif
     g_pager_gpu_va = 0ULL;
     g_pager_l2_gpu_va = 0ULL;
     for (uint32_t b = 0U; b < g_moe_num_buckets; ++b) {
