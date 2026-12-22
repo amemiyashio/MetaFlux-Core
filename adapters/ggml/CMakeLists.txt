@@ -454,6 +454,23 @@ if(METAFLUX_BUILD_LLAMA_VULKAN_BACKEND)
       PROPERTIES LABELS "vulkan;vulkan-uni;nvme;moe;integration;check:vulkan-moe-q4k-nvme-tier"
                  RESOURCE_LOCK "metaflux-gfx1103" TIMEOUT 180)
 
+    add_executable(metaflux_vulkan_general_ooc_gemm_nvme_test
+      tests/test_vulkan_general_ooc_gemm_nvme.c)
+    target_compile_features(metaflux_vulkan_general_ooc_gemm_nvme_test PRIVATE c_std_17)
+    target_link_libraries(metaflux_vulkan_general_ooc_gemm_nvme_test PRIVATE
+      MetaFlux::ComputeVulkanUniDirect
+      MetaFlux::TransportKvStore
+      MetaFlux::TransportBlockIo
+      m
+      dl
+    )
+    set_target_properties(metaflux_vulkan_general_ooc_gemm_nvme_test PROPERTIES LINKER_LANGUAGE CXX)
+    add_test(NAME metaflux.vulkan-uni.general-ooc-gemm-nvme
+      COMMAND metaflux_vulkan_general_ooc_gemm_nvme_test)
+    set_tests_properties(metaflux.vulkan-uni.general-ooc-gemm-nvme
+      PROPERTIES LABELS "vulkan;vulkan-uni;nvme;integration"
+                 RESOURCE_LOCK "metaflux-gfx1103" TIMEOUT 180)
+
     add_test(NAME metaflux.vulkan-uni.ggml-nvme-integrated
       COMMAND metaflux_adapter_ggml_parity "$<TARGET_FILE:metaflux_adapter_ggml_vulkan>")
     set_tests_properties(metaflux.vulkan-uni.ggml-nvme-integrated

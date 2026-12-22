@@ -82,6 +82,7 @@ struct mf_moe_tier {
   uint64_t l2_gpu_va;
   uint64_t l2_hits;
   uint64_t l2_zero_copy_hits;
+  uint64_t l1_promotions;
   size_t l2_fixed_reg_bytes;
   uint8_t l2_gpu_va_registered;
   uint8_t l2_fixed_buffers_registered;
@@ -720,7 +721,7 @@ int mf_moe_tier_store_experts_batch(mf_moe_tier_t* tier, uint32_t layer_id,
   }
 
   const uint32_t aligned_sz = tier->expert_bytes_aligned;
-  enum { MOE_STAGE_MAX_EXPERTS = 64U, MOE_MAX_COALESCE = 1024U * 1024U };
+  enum { MOE_STAGE_MAX_EXPERTS = 64U, MOE_MAX_COALESCE = 2048U * 1024U };
   uint32_t wave_max = (32U * 1024U * 1024U) / aligned_sz;
   if (wave_max < 1U) wave_max = 1U;
   if (wave_max > MOE_STAGE_MAX_EXPERTS) wave_max = MOE_STAGE_MAX_EXPERTS;
@@ -1048,6 +1049,7 @@ int mf_moe_tier_begin_prefetch(mf_moe_tier_t* tier, uint32_t layer_id,
           l2_copy_hslot[l2_copy_n] = promo_slot;
           l2_copy_gidx[l2_copy_n] = gidx;
           l2_copy_n++;
+          tier->l1_promotions++;
           out_handle->req_slot_id[i] = promo_slot;
           out_handle->req_was_hit[i] = 1U;
           pinned_mask[i] = 1U;
@@ -1504,6 +1506,8 @@ void mf_moe_tier_get_stats(const mf_moe_tier_t* tier,
   out_stats->l2_gpu_va = mut->l2_gpu_va;
   out_stats->l2_hits = mut->l2_hits;
   out_stats->l2_zero_copy_hits = mut->l2_zero_copy_hits;
+  out_stats->l1_promotions = mut->l1_promotions;
+  out_stats->l1_external_backing = mut->slab_external;
 
   mf_blockio_stats_v1 bst;
   mf_blockio_get_stats(mut->cold_io, &bst);

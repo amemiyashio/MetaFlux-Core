@@ -87,6 +87,9 @@ typedef struct mf_moe_tier_stats_s {
   uint64_t l2_gpu_va;
   uint64_t l2_hits;
   uint64_t l2_zero_copy_hits;
+  uint64_t l1_promotions;
+  uint8_t l1_external_backing;
+  uint8_t reserved_stats[7];
 } mf_moe_tier_stats_t;
 
 typedef struct mf_moe_prefetch_handle_s {
