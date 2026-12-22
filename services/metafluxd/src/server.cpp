@@ -27,6 +27,20 @@ Session::Session(UniqueFd peer, ucred credentials, std::shared_ptr<CpuExecutionE
   if (nvme_supervisor_ != nullptr && nvme_supervisor_->active()) {
     nvme_tier_enabled_ = true;
     nvme_policy_ = nvme_supervisor_->policy();
+    const std::uint64_t pool_cap = std::min<std::uint64_t>(
+        nvme_policy_.l2_budget_bytes,
+        UINT64_C(512) * UINT64_C(1024) * UINT64_C(1024));
+    l2_slab_pool_.configure(pool_cap);
+    nvme_prefetch_slots_ = NvmePrefetcher::kMaxSlots;
+    if (const char* pf = std::getenv("METAFLUX_NVME_PREFETCH_SLOTS");
+        pf != nullptr && pf[0] >= '0' && pf[0] <= '9') {
+      char* end = nullptr;
+      const unsigned long parsed = std::strtoul(pf, &end, 10);
+      if (end != pf && end != nullptr && *end == '\0') {
+        nvme_prefetch_slots_ =
+            std::min<std::size_t>(static_cast<std::size_t>(parsed), NvmePrefetcher::kMaxSlots);
+      }
+    }
   }
 }
 

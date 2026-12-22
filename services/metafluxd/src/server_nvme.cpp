@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <string>
 
 namespace metaflux::service {
@@ -201,7 +202,7 @@ bool NvmeTierSupervisor::put_tensor(std::uint64_t incarnation, std::uint64_t ses
         std::min<std::uint64_t>(byte_count - offset, kNvmeTensorChunkBytes));
     const mf_kv_key_v1 key =
         make_tensor_chunk_key(incarnation, session_id, object_id, generation, chunk_idx);
-    if (mf_kvstore_put(store, &key, bytes + offset, chunk_len) != MF_KV_OK) {
+    if (mf_kvstore_put_aligned(store, &key, bytes + offset, chunk_len) != MF_KV_OK) {
       for (std::uint32_t prev = 0U; prev < chunk_idx; ++prev) {
         const mf_kv_key_v1 prev_key =
             make_tensor_chunk_key(incarnation, session_id, object_id, generation, prev);
@@ -217,7 +218,8 @@ bool NvmeTierSupervisor::put_tensor(std::uint64_t incarnation, std::uint64_t ses
 
 bool NvmeTierSupervisor::get_tensor(std::uint64_t incarnation, std::uint64_t session_id,
                                     std::uint64_t object_id, std::uint32_t generation,
-                                    void* out_data, std::uint64_t byte_count) {
+                                    void* out_data, std::uint64_t byte_count,
+                                    std::uint64_t out_buffer_cap) {
   if (!active_ || !engine_ || out_data == nullptr || byte_count == 0U) {
     return false;
   }
@@ -227,15 +229,23 @@ bool NvmeTierSupervisor::get_tensor(std::uint64_t incarnation, std::uint64_t ses
     return false;
   }
   auto* bytes = static_cast<std::uint8_t*>(out_data);
+  const std::uint64_t total_cap =
+      (out_buffer_cap >= byte_count) ? out_buffer_cap : byte_count;
   std::uint64_t offset = 0U;
   std::uint32_t chunk_idx = 0U;
   while (offset < byte_count) {
     const auto chunk_len = static_cast<std::uint32_t>(
         std::min<std::uint64_t>(byte_count - offset, kNvmeTensorChunkBytes));
+    std::uint32_t chunk_cap = chunk_len;
+    if (offset + chunk_len == byte_count && total_cap > offset) {
+      const std::uint64_t rem_cap = total_cap - offset;
+      const std::uint64_t max_u32 = std::numeric_limits<std::uint32_t>::max();
+      chunk_cap = static_cast<std::uint32_t>(std::min<std::uint64_t>(rem_cap, max_u32));
+    }
     const mf_kv_key_v1 key =
         make_tensor_chunk_key(incarnation, session_id, object_id, generation, chunk_idx);
     std::uint32_t got_len = 0U;
-    if (mf_kvstore_get(store, &key, bytes + offset, chunk_len, &got_len) != MF_KV_OK ||
+    if (mf_kvstore_get_aligned(store, &key, bytes + offset, chunk_cap, &got_len) != MF_KV_OK ||
         got_len != chunk_len) {
       return false;
     }

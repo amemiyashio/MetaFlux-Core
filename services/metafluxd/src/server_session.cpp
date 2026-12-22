@@ -2,8 +2,469 @@
 
 namespace metaflux::service::detail {
 
+void L2SlabPool::configure(std::uint64_t max_bytes, std::size_t max_entries) noexcept {
+  max_bytes_ = max_bytes;
+  max_entries_ = max_entries;
+  trim_to_budget(0U);
+}
+
+bool L2SlabPool::acquire(std::uint64_t aligned_bytes, Entry& out) noexcept {
+  auto it = buckets_.find(aligned_bytes);
+  if (it == buckets_.end() || it->second.empty()) {
+    return false;
+  }
+  out = std::move(it->second.back());
+  it->second.pop_back();
+  if (it->second.empty()) {
+    buckets_.erase(it);
+  }
+  cached_bytes_ = (cached_bytes_ >= aligned_bytes) ? (cached_bytes_ - aligned_bytes) : 0U;
+  if (cached_entries_ > 0U) {
+    --cached_entries_;
+  }
+  return true;
+}
+
+bool L2SlabPool::recycle(Entry&& entry) noexcept {
+  if (!entry.slab.valid()) {
+    return false;
+  }
+  const std::uint64_t sz = entry.slab.mapped_size();
+  if (sz == 0U || max_bytes_ == 0U || max_entries_ == 0U || sz > max_bytes_) {
+    return false;
+  }
+  trim_to_budget(sz);
+  try {
+    entry.lru_seq = ++seq_;
+    buckets_[sz].push_back(std::move(entry));
+    cached_bytes_ += sz;
+    ++cached_entries_;
+    return true;
+  } catch (...) {
+    return false;
+  }
+}
+
+void L2SlabPool::clear() noexcept {
+  buckets_.clear();
+  cached_bytes_ = 0U;
+  cached_entries_ = 0U;
+}
+
+void L2SlabPool::trim_to_budget(std::uint64_t incoming_bytes) noexcept {
+  while ((cached_bytes_ + incoming_bytes > max_bytes_ ||
+          (incoming_bytes > 0U && cached_entries_ >= max_entries_)) &&
+         !buckets_.empty()) {
+    auto best_bucket = buckets_.end();
+    std::size_t best_idx = 0U;
+    std::uint64_t best_seq = std::numeric_limits<std::uint64_t>::max();
+    for (auto it = buckets_.begin(); it != buckets_.end(); ++it) {
+      const auto& vec = it->second;
+      for (std::size_t i = 0U; i < vec.size(); ++i) {
+        if (vec[i].lru_seq < best_seq) {
+          best_seq = vec[i].lru_seq;
+          best_bucket = it;
+          best_idx = i;
+        }
+      }
+    }
+    if (best_bucket == buckets_.end()) {
+      break;
+    }
+    const std::uint64_t victim_bytes = best_bucket->first;
+    auto& vec = best_bucket->second;
+    vec.erase(vec.begin() + static_cast<std::ptrdiff_t>(best_idx));
+    if (vec.empty()) {
+      buckets_.erase(best_bucket);
+    }
+    cached_bytes_ = (cached_bytes_ >= victim_bytes) ? (cached_bytes_ - victim_bytes) : 0U;
+    if (cached_entries_ > 0U) {
+      --cached_entries_;
+    }
+  }
+}
+
+void NvmePrefetcher::start(NvmeTierSupervisor* supervisor, std::uint64_t incarnation,
+                           std::uint64_t session_id, std::size_t max_slots) noexcept {
+  if (running_ || supervisor == nullptr || max_slots == 0U) {
+    return;
+  }
+  supervisor_ = supervisor;
+  incarnation_ = incarnation;
+  session_id_ = session_id;
+  max_slots_ = std::min<std::size_t>(max_slots, kMaxSlots);
+  stop_ = false;
+  try {
+    worker_ = std::thread([this]() { worker_loop(); });
+    running_ = true;
+  } catch (...) {
+    running_ = false;
+    max_slots_ = 0U;
+  }
+}
+
+void NvmePrefetcher::shutdown() noexcept {
+  if (worker_.joinable()) {
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      stop_ = true;
+      for (auto& slot : slots_) {
+        if (slot.state == PrefetchState::kQueued || slot.state == PrefetchState::kLoading) {
+          slot.cancelled = true;
+        }
+      }
+    }
+    cv_worker_.notify_all();
+    worker_.join();
+  }
+  // Worker is fully stopped/joined: safe to destroy all slot DeviceBuffers before slabs
+  // on the session thread.
+  for (auto& slot : slots_) {
+    slot.entry.reset();
+    slot.state = PrefetchState::kEmpty;
+    slot.object_id = 0U;
+    slot.object_generation = 0U;
+    slot.logical_bytes = 0U;
+    slot.enqueue_seq = 0U;
+    slot.cancelled = false;
+  }
+  reserved_bytes_ = 0U;
+  active_slots_.store(0U, std::memory_order_release);
+  running_ = false;
+  stop_ = false;
+}
+
+bool NvmePrefetcher::has_object(std::uint64_t object_id, std::uint32_t generation) noexcept {
+  if (active_slots_.load(std::memory_order_acquire) == 0U) {
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(mu_);
+  for (std::size_t i = 0U; i < max_slots_; ++i) {
+    const auto& s = slots_[i];
+    if (s.state != PrefetchState::kEmpty && s.state != PrefetchState::kFailed && !s.cancelled &&
+        s.object_id == object_id && s.object_generation == generation) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool NvmePrefetcher::enqueue(std::uint64_t object_id, std::uint32_t generation,
+                             std::uint64_t logical_bytes, L2SlabPool::Entry& entry) noexcept {
+  if (!running_ || max_slots_ == 0U || !entry.slab.valid() || logical_bytes == 0U) {
+    return false;
+  }
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (stop_) {
+      return false;
+    }
+    std::size_t free_idx = kMaxSlots;
+    for (std::size_t i = 0U; i < max_slots_; ++i) {
+      const auto& s = slots_[i];
+      if (s.state == PrefetchState::kEmpty) {
+        if (free_idx == kMaxSlots) {
+          free_idx = i;
+        }
+      } else if (s.state != PrefetchState::kFailed && !s.cancelled &&
+                 s.object_id == object_id && s.object_generation == generation) {
+        return false;
+      }
+    }
+    if (free_idx >= max_slots_) {
+      return false;
+    }
+    PrefetchSlot& slot = slots_[free_idx];
+    slot.state = PrefetchState::kQueued;
+    slot.object_id = object_id;
+    slot.object_generation = generation;
+    slot.logical_bytes = logical_bytes;
+    slot.enqueue_seq = ++next_seq_;
+    slot.cancelled = false;
+    slot.entry = std::move(entry);
+    reserved_bytes_ += logical_bytes;
+    active_slots_.fetch_add(1U, std::memory_order_release);
+  }
+  cv_worker_.notify_one();
+  return true;
+}
+
+bool NvmePrefetcher::try_claim(std::uint64_t object_id, std::uint32_t generation,
+                               L2SlabPool::Entry& out_entry,
+                               std::array<L2SlabPool::Entry, kMaxSlots>& out_reclaimed,
+                               std::size_t& out_reclaimed_count,
+                               std::uint64_t& out_cancels) noexcept {
+  out_reclaimed_count = 0U;
+  if (active_slots_.load(std::memory_order_acquire) == 0U) {
+    return false;
+  }
+  std::unique_lock<std::mutex> lock(mu_);
+  for (std::size_t i = 0U; i < max_slots_; ++i) {
+    PrefetchSlot& s = slots_[i];
+    if (s.state == PrefetchState::kEmpty || s.object_id != object_id ||
+        s.object_generation != generation) {
+      continue;
+    }
+    if (s.state == PrefetchState::kLoading) {
+      cv_session_.wait(lock, [&]() { return s.state != PrefetchState::kLoading; });
+    }
+    const std::uint64_t bytes = s.logical_bytes;
+    if (s.state == PrefetchState::kReady && !s.cancelled) {
+      out_entry = std::move(s.entry);
+      s.state = PrefetchState::kEmpty;
+      s.object_id = 0U;
+      s.object_generation = 0U;
+      s.logical_bytes = 0U;
+      s.enqueue_seq = 0U;
+      s.cancelled = false;
+      reserved_bytes_ = (reserved_bytes_ >= bytes) ? (reserved_bytes_ - bytes) : 0U;
+      active_slots_.fetch_sub(1U, std::memory_order_release);
+      return true;
+    }
+    if (s.state == PrefetchState::kQueued) {
+      ++out_cancels;
+    }
+    if (out_reclaimed_count < kMaxSlots) {
+      out_reclaimed[out_reclaimed_count++] = std::move(s.entry);
+    } else {
+      s.entry.reset();
+    }
+    s.state = PrefetchState::kEmpty;
+    s.object_id = 0U;
+    s.object_generation = 0U;
+    s.logical_bytes = 0U;
+    s.enqueue_seq = 0U;
+    s.cancelled = false;
+    reserved_bytes_ = (reserved_bytes_ >= bytes) ? (reserved_bytes_ - bytes) : 0U;
+    active_slots_.fetch_sub(1U, std::memory_order_release);
+    return false;
+  }
+  return false;
+}
+
+void NvmePrefetcher::reap_failed(std::array<L2SlabPool::Entry, kMaxSlots>& out_reclaimed,
+                                 std::size_t& out_reclaimed_count) noexcept {
+  out_reclaimed_count = 0U;
+  if (active_slots_.load(std::memory_order_acquire) == 0U) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(mu_);
+  for (std::size_t i = 0U; i < max_slots_; ++i) {
+    PrefetchSlot& s = slots_[i];
+    if (s.state == PrefetchState::kFailed) {
+      const std::uint64_t bytes = s.logical_bytes;
+      if (out_reclaimed_count < kMaxSlots) {
+        out_reclaimed[out_reclaimed_count++] = std::move(s.entry);
+      } else {
+        s.entry.reset();
+      }
+      s.state = PrefetchState::kEmpty;
+      s.object_id = 0U;
+      s.object_generation = 0U;
+      s.logical_bytes = 0U;
+      s.enqueue_seq = 0U;
+      s.cancelled = false;
+      reserved_bytes_ = (reserved_bytes_ >= bytes) ? (reserved_bytes_ - bytes) : 0U;
+      active_slots_.fetch_sub(1U, std::memory_order_release);
+    }
+  }
+}
+
+bool NvmePrefetcher::evict_stale_slot(const std::array<std::uint64_t, kMaxSlots>& keep_ids,
+                                      std::size_t keep_count, L2SlabPool::Entry& out_reclaimed,
+                                      std::uint64_t& out_cancels) noexcept {
+  if (active_slots_.load(std::memory_order_acquire) == 0U) {
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(mu_);
+  std::size_t best = kMaxSlots;
+  std::uint64_t best_seq = std::numeric_limits<std::uint64_t>::max();
+  for (std::size_t i = 0U; i < max_slots_; ++i) {
+    const PrefetchSlot& s = slots_[i];
+    if (s.state != PrefetchState::kReady && s.state != PrefetchState::kQueued &&
+        s.state != PrefetchState::kFailed) {
+      continue;
+    }
+    bool keep = false;
+    for (std::size_t k = 0U; k < keep_count; ++k) {
+      if (s.object_id == keep_ids[k]) {
+        keep = true;
+        break;
+      }
+    }
+    if (!keep && s.enqueue_seq < best_seq) {
+      best_seq = s.enqueue_seq;
+      best = i;
+    }
+  }
+  if (best >= max_slots_) {
+    return false;
+  }
+  PrefetchSlot& s = slots_[best];
+  const std::uint64_t bytes = s.logical_bytes;
+  if (s.state != PrefetchState::kFailed) {
+    ++out_cancels;
+  }
+  out_reclaimed = std::move(s.entry);
+  s.state = PrefetchState::kEmpty;
+  s.object_id = 0U;
+  s.object_generation = 0U;
+  s.logical_bytes = 0U;
+  s.enqueue_seq = 0U;
+  s.cancelled = false;
+  reserved_bytes_ = (reserved_bytes_ >= bytes) ? (reserved_bytes_ - bytes) : 0U;
+  active_slots_.fetch_sub(1U, std::memory_order_release);
+  return true;
+}
+
+void NvmePrefetcher::invalidate(std::uint64_t object_id, std::uint32_t generation,
+                                std::array<L2SlabPool::Entry, kMaxSlots>& out_reclaimed,
+                                std::size_t& out_reclaimed_count,
+                                std::uint64_t& out_cancels) noexcept {
+  out_reclaimed_count = 0U;
+  if (active_slots_.load(std::memory_order_acquire) == 0U) {
+    return;
+  }
+  std::unique_lock<std::mutex> lock(mu_);
+  for (std::size_t i = 0U; i < max_slots_; ++i) {
+    PrefetchSlot& s = slots_[i];
+    if (s.state != PrefetchState::kEmpty && s.state != PrefetchState::kFailed &&
+        s.object_id == object_id && (generation == 0U || s.object_generation == generation)) {
+      s.cancelled = true;
+    }
+  }
+  for (std::size_t i = 0U; i < max_slots_; ++i) {
+    PrefetchSlot& s = slots_[i];
+    if (s.state == PrefetchState::kEmpty || s.object_id != object_id ||
+        (generation != 0U && s.object_generation != generation)) {
+      continue;
+    }
+    if (s.state == PrefetchState::kLoading) {
+      cv_session_.wait(lock, [&]() { return s.state != PrefetchState::kLoading; });
+    }
+    const bool was_cancelled = s.cancelled;
+    const std::uint64_t bytes = s.logical_bytes;
+    if (out_reclaimed_count < kMaxSlots) {
+      out_reclaimed[out_reclaimed_count++] = std::move(s.entry);
+    } else {
+      s.entry.reset();
+    }
+    s.state = PrefetchState::kEmpty;
+    s.object_id = 0U;
+    s.object_generation = 0U;
+    s.logical_bytes = 0U;
+    s.enqueue_seq = 0U;
+    s.cancelled = false;
+    reserved_bytes_ = (reserved_bytes_ >= bytes) ? (reserved_bytes_ - bytes) : 0U;
+    active_slots_.fetch_sub(1U, std::memory_order_release);
+    if (was_cancelled) {
+      ++out_cancels;
+    }
+  }
+}
+
+void NvmePrefetcher::cancel_all(std::array<L2SlabPool::Entry, kMaxSlots>& out_reclaimed,
+                                std::size_t& out_reclaimed_count,
+                                std::uint64_t& out_cancels) noexcept {
+  out_reclaimed_count = 0U;
+  if (active_slots_.load(std::memory_order_acquire) == 0U) {
+    return;
+  }
+  std::unique_lock<std::mutex> lock(mu_);
+  for (std::size_t i = 0U; i < max_slots_; ++i) {
+    if (slots_[i].state != PrefetchState::kEmpty && slots_[i].state != PrefetchState::kFailed) {
+      slots_[i].cancelled = true;
+    }
+  }
+  for (std::size_t i = 0U; i < max_slots_; ++i) {
+    PrefetchSlot& s = slots_[i];
+    if (s.state == PrefetchState::kEmpty) {
+      continue;
+    }
+    if (s.state == PrefetchState::kLoading) {
+      cv_session_.wait(lock, [&]() { return s.state != PrefetchState::kLoading; });
+    }
+    const bool was_cancelled = s.cancelled;
+    const std::uint64_t bytes = s.logical_bytes;
+    if (out_reclaimed_count < kMaxSlots) {
+      out_reclaimed[out_reclaimed_count++] = std::move(s.entry);
+    } else {
+      s.entry.reset();
+    }
+    s.state = PrefetchState::kEmpty;
+    s.object_id = 0U;
+    s.object_generation = 0U;
+    s.logical_bytes = 0U;
+    s.enqueue_seq = 0U;
+    s.cancelled = false;
+    reserved_bytes_ = (reserved_bytes_ >= bytes) ? (reserved_bytes_ - bytes) : 0U;
+    active_slots_.fetch_sub(1U, std::memory_order_release);
+    if (was_cancelled) {
+      ++out_cancels;
+    }
+  }
+}
+
+void NvmePrefetcher::worker_loop() noexcept {
+  for (;;) {
+    std::size_t chosen = kMaxSlots;
+    std::uint64_t obj_id = 0U;
+    std::uint32_t obj_gen = 0U;
+    void* dst_ptr = nullptr;
+    std::uint64_t logical_bytes = 0U;
+    std::uint64_t mapped_cap = 0U;
+    {
+      std::unique_lock<std::mutex> lock(mu_);
+      cv_worker_.wait(lock, [this]() {
+        if (stop_) {
+          return true;
+        }
+        for (std::size_t i = 0U; i < max_slots_; ++i) {
+          if (slots_[i].state == PrefetchState::kQueued && !slots_[i].cancelled) {
+            return true;
+          }
+        }
+        return false;
+      });
+      if (stop_) {
+        return;
+      }
+      std::uint64_t best_seq = std::numeric_limits<std::uint64_t>::max();
+      for (std::size_t i = 0U; i < max_slots_; ++i) {
+        if (slots_[i].state == PrefetchState::kQueued && !slots_[i].cancelled &&
+            slots_[i].enqueue_seq < best_seq) {
+          best_seq = slots_[i].enqueue_seq;
+          chosen = i;
+        }
+      }
+      if (chosen >= max_slots_) {
+        continue;
+      }
+      PrefetchSlot& slot = slots_[chosen];
+      slot.state = PrefetchState::kLoading;
+      obj_id = slot.object_id;
+      obj_gen = slot.object_generation;
+      dst_ptr = slot.entry.slab.data();
+      logical_bytes = slot.logical_bytes;
+      mapped_cap = slot.entry.slab.mapped_size();
+    }
+    // mu_ is strictly UNLOCKED across NVMe DMA (zero lock nesting with kvstore_mutex_ / io_mu).
+    const bool ok =
+        (supervisor_ != nullptr && dst_ptr != nullptr && logical_bytes > 0U) &&
+        supervisor_->get_tensor(incarnation_, session_id_, obj_id, obj_gen, dst_ptr, logical_bytes,
+                                mapped_cap);
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      PrefetchSlot& slot = slots_[chosen];
+      slot.state = (ok && !slot.cancelled) ? PrefetchState::kReady : PrefetchState::kFailed;
+    }
+    cv_session_.notify_all();
+  }
+}
+
 Session::~Session() {
   synchronize_in_flight_launches();
+  shutdown_prefetcher();
   if (process_registered_) {
     process_authority_->unregister_session(process_session_id_);
     process_registered_ = false;
@@ -53,9 +514,16 @@ Session::~Session() {
               << " l2_zc_imports=" << tier_stats_.l2_zc_imports
               << " host_zc=" << tier_stats_.host_zc_registrations
               << " async_launches=" << tier_stats_.async_launches
-              << " async_flushes=" << tier_stats_.async_flushes << '\n';
+              << " async_flushes=" << tier_stats_.async_flushes
+              << " l2_pool_hits=" << tier_stats_.l2_pool_hits
+              << " l2_pool_misses=" << tier_stats_.l2_pool_misses
+              << " l2_pool_recycles=" << tier_stats_.l2_pool_recycles
+              << " l3_prefetch_hits=" << tier_stats_.l3_prefetch_hits
+              << " l3_prefetch_enqueued=" << tier_stats_.l3_prefetch_enqueued
+              << " l3_prefetch_cancels=" << tier_stats_.l3_prefetch_cancels << '\n';
   }
   objects_.clear();
+  l2_slab_pool_.clear();
   device_memory_bytes_ = 0U;
   mapped_memory_bytes_ = 0U;
   l1_used_bytes_ = 0U;
@@ -195,6 +663,261 @@ void Session::account_tier_release(const Object& object) noexcept {
   }
 }
 
+bool Session::acquire_l2_entry(std::uint64_t logical_bytes, L2SlabPool::Entry& out) noexcept {
+  out.reset();
+  if (logical_bytes == 0U ||
+      logical_bytes > std::numeric_limits<std::uint64_t>::max() - UINT64_C(4095)) {
+    return false;
+  }
+  const std::uint64_t aligned = (logical_bytes + UINT64_C(4095)) & ~UINT64_C(4095);
+  if (l2_slab_pool_.acquire(aligned, out)) {
+    ++tier_stats_.l2_pool_hits;
+    if (!out.device_buffer.valid()) {
+      out.device_buffer =
+          runtime_session_.register_host_buffer(out.slab.data(), out.slab.mapped_size());
+      if (out.device_buffer.valid()) {
+        ++tier_stats_.l2_zc_imports;
+      }
+    }
+    return true;
+  }
+  ++tier_stats_.l2_pool_misses;
+  if (!out.slab.allocate(logical_bytes)) {
+    return false;
+  }
+  out.device_buffer =
+      runtime_session_.register_host_buffer(out.slab.data(), out.slab.mapped_size());
+  if (out.device_buffer.valid()) {
+    ++tier_stats_.l2_zc_imports;
+  }
+  return true;
+}
+
+void Session::recycle_l2_entry(L2SlabPool::Entry&& entry) noexcept {
+  if (!entry.slab.valid()) {
+    return;
+  }
+  if (l2_slab_pool_.recycle(std::move(entry))) {
+    ++tier_stats_.l2_pool_recycles;
+  }
+}
+
+void Session::update_l3_stride_detector(std::uint32_t cur_slot_idx) noexcept {
+  if (!has_last_l3_slot_) {
+    has_last_l3_slot_ = true;
+    last_l3_slot_idx_ = cur_slot_idx;
+    last_l3_stride_ = 0;
+    l3_sequential_streak_ = 0U;
+    return;
+  }
+  const std::int64_t diff =
+      static_cast<std::int64_t>(cur_slot_idx) - static_cast<std::int64_t>(last_l3_slot_idx_);
+  last_l3_slot_idx_ = cur_slot_idx;
+  if (diff != 0 && diff >= -16 && diff <= 16) {
+    const auto delta = static_cast<std::int32_t>(diff);
+    if (last_l3_stride_ == 0 || delta == last_l3_stride_) {
+      last_l3_stride_ = delta;
+      if (l3_sequential_streak_ < std::numeric_limits<std::uint32_t>::max()) {
+        ++l3_sequential_streak_;
+      }
+    } else {
+      last_l3_stride_ = delta;
+      l3_sequential_streak_ = 0U;
+    }
+  } else {
+    last_l3_stride_ = 0;
+    l3_sequential_streak_ = 0U;
+  }
+}
+
+void Session::reap_failed_prefetches() noexcept {
+  if (nvme_prefetcher_.active_slot_count() == 0U) {
+    return;
+  }
+  std::array<L2SlabPool::Entry, NvmePrefetcher::kMaxSlots> reclaimed{};
+  std::size_t count = 0U;
+  nvme_prefetcher_.reap_failed(reclaimed, count);
+  for (std::size_t i = 0U; i < count; ++i) {
+    recycle_l2_entry(std::move(reclaimed[i]));
+  }
+}
+
+bool Session::try_claim_prefetch(std::uint64_t object_id, std::uint32_t generation,
+                                 L2SlabPool::Entry& out) noexcept {
+  if (nvme_prefetcher_.active_slot_count() == 0U) {
+    return false;
+  }
+  std::array<L2SlabPool::Entry, NvmePrefetcher::kMaxSlots> reclaimed{};
+  std::size_t reclaimed_count = 0U;
+  std::uint64_t cancels = 0U;
+  const bool hit = nvme_prefetcher_.try_claim(object_id, generation, out, reclaimed,
+                                              reclaimed_count, cancels);
+  tier_stats_.l3_prefetch_cancels += cancels;
+  for (std::size_t i = 0U; i < reclaimed_count; ++i) {
+    recycle_l2_entry(std::move(reclaimed[i]));
+  }
+  return hit;
+}
+
+void Session::maybe_schedule_prefetch(std::uint32_t cur_slot_idx,
+                                      std::uint64_t current_object_id) noexcept {
+  if (!nvme_tier_enabled_ || observer_ || nvme_supervisor_ == nullptr ||
+      nvme_prefetch_slots_ == 0U || l3_sequential_streak_ < 1U || last_l3_stride_ == 0) {
+    return;
+  }
+  reap_failed_prefetches();
+  if (!nvme_prefetcher_.enabled()) {
+    nvme_prefetcher_.start(nvme_supervisor_, view_id_.daemon_incarnation, process_session_id_,
+                           nvme_prefetch_slots_);
+    if (!nvme_prefetcher_.enabled()) {
+      return;
+    }
+  }
+  const std::size_t max_slots = nvme_prefetcher_.max_slots();
+  const auto* raw_entries = objects_.raw_entries();
+  const std::size_t raw_size = objects_.raw_size();
+
+  struct Candidate final {
+    std::uint64_t id = 0U;
+    std::uint32_t generation = 0U;
+    std::uint64_t logical_bytes = 0U;
+  };
+  std::array<Candidate, NvmePrefetcher::kMaxSlots> candidates{};
+  std::array<std::uint64_t, NvmePrefetcher::kMaxSlots> keep_ids{};
+  std::size_t cand_count = 0U;
+  for (std::size_t step = 1U; step <= max_slots; ++step) {
+    const std::int64_t cand_i64 =
+        static_cast<std::int64_t>(cur_slot_idx) +
+        static_cast<std::int64_t>(last_l3_stride_) * static_cast<std::int64_t>(step);
+    if (cand_i64 < 0 || static_cast<std::size_t>(cand_i64) >= raw_size) {
+      break;
+    }
+    const auto& raw = raw_entries[static_cast<std::size_t>(cand_i64)];
+    if (!raw.occupied || raw.value == nullptr) {
+      continue;
+    }
+    const Object& obj = *raw.value;
+    if (!obj.alive || obj.kind != ObjectKind::kDeviceMemory || obj.id == current_object_id ||
+        obj.memory_tier != MemoryTier::kL3Nvme || !obj.nvme_spilled ||
+        obj.logical_byte_size < nvme_policy_.min_tier_bytes ||
+        obj.logical_byte_size > nvme_policy_.l2_budget_bytes) {
+      continue;
+    }
+    candidates[cand_count] = Candidate{
+        .id = obj.id,
+        .generation = static_cast<std::uint32_t>(obj.generation),
+        .logical_bytes = obj.logical_byte_size,
+    };
+    keep_ids[cand_count] = obj.id;
+    ++cand_count;
+  }
+  if (cand_count == 0U) {
+    return;
+  }
+
+  bool evicted_clean_victim = false;
+  for (std::size_t c = 0U; c < cand_count; ++c) {
+    const Candidate& cand = candidates[c];
+    if (nvme_prefetcher_.has_object(cand.id, cand.generation)) {
+      continue;
+    }
+    if (nvme_prefetcher_.active_slot_count() >= max_slots) {
+      L2SlabPool::Entry stale_entry;
+      std::uint64_t cancels = 0U;
+      if (nvme_prefetcher_.evict_stale_slot(keep_ids, cand_count, stale_entry, cancels)) {
+        tier_stats_.l3_prefetch_cancels += cancels;
+        recycle_l2_entry(std::move(stale_entry));
+      } else {
+        break;
+      }
+    }
+    while (l2_used_bytes_ + nvme_prefetcher_.reserved_bytes() + cand.logical_bytes >
+           nvme_policy_.l2_budget_bytes) {
+      L2SlabPool::Entry stale_entry;
+      std::uint64_t cancels = 0U;
+      if (!nvme_prefetcher_.evict_stale_slot(keep_ids, cand_count, stale_entry, cancels)) {
+        break;
+      }
+      tier_stats_.l3_prefetch_cancels += cancels;
+      recycle_l2_entry(std::move(stale_entry));
+    }
+    if (l2_used_bytes_ + nvme_prefetcher_.reserved_bytes() + cand.logical_bytes >
+        nvme_policy_.l2_budget_bytes) {
+      if (!evicted_clean_victim) {
+        Object* clean_victim = nullptr;
+        objects_.for_each([&](std::uint64_t, std::unique_ptr<Object>& obj) {
+          if (obj == nullptr || !obj->alive || obj->kind != ObjectKind::kDeviceMemory ||
+              obj->id == current_object_id || obj->memory_tier != MemoryTier::kL2ZeroCopy ||
+              obj->tier_pin_count != 0U || obj->nvme_dirty || !obj->nvme_spilled ||
+              obj->logical_byte_size < nvme_policy_.min_tier_bytes ||
+              !obj->l2_host_slab.valid()) {
+            return;
+          }
+          if (clean_victim == nullptr || obj->tier_lru_tick < clean_victim->tier_lru_tick) {
+            clean_victim = obj.get();
+          }
+        });
+        if (clean_victim != nullptr) {
+          const std::uint64_t vsz = clean_victim->logical_byte_size;
+          L2SlabPool::Entry recycled;
+          recycled.slab = std::move(clean_victim->l2_host_slab);
+          recycled.device_buffer = std::move(clean_victim->device_buffer);
+          clean_victim->memory_tier = MemoryTier::kL3Nvme;
+          l2_used_bytes_ = (l2_used_bytes_ >= vsz) ? (l2_used_bytes_ - vsz) : 0U;
+          l3_used_bytes_ += vsz;
+          ++tier_stats_.l3_clean_evicts;
+          recycle_l2_entry(std::move(recycled));
+          evicted_clean_victim = true;
+        }
+      }
+      if (l2_used_bytes_ + nvme_prefetcher_.reserved_bytes() + cand.logical_bytes >
+          nvme_policy_.l2_budget_bytes) {
+        break;
+      }
+    }
+    L2SlabPool::Entry entry;
+    if (!acquire_l2_entry(cand.logical_bytes, entry)) {
+      break;
+    }
+    if (nvme_prefetcher_.enqueue(cand.id, cand.generation, cand.logical_bytes, entry)) {
+      ++tier_stats_.l3_prefetch_enqueued;
+    } else {
+      recycle_l2_entry(std::move(entry));
+    }
+  }
+}
+
+void Session::invalidate_object_prefetch(std::uint64_t object_id,
+                                         std::uint32_t generation) noexcept {
+  if (nvme_prefetcher_.active_slot_count() == 0U) {
+    return;
+  }
+  std::array<L2SlabPool::Entry, NvmePrefetcher::kMaxSlots> reclaimed{};
+  std::size_t count = 0U;
+  std::uint64_t cancels = 0U;
+  nvme_prefetcher_.invalidate(object_id, generation, reclaimed, count, cancels);
+  tier_stats_.l3_prefetch_cancels += cancels;
+  for (std::size_t i = 0U; i < count; ++i) {
+    recycle_l2_entry(std::move(reclaimed[i]));
+  }
+}
+
+void Session::cancel_and_reclaim_all_prefetches() noexcept {
+  if (nvme_prefetcher_.active_slot_count() == 0U) {
+    return;
+  }
+  std::array<L2SlabPool::Entry, NvmePrefetcher::kMaxSlots> reclaimed{};
+  std::size_t count = 0U;
+  std::uint64_t cancels = 0U;
+  nvme_prefetcher_.cancel_all(reclaimed, count, cancels);
+  tier_stats_.l3_prefetch_cancels += cancels;
+  for (std::size_t i = 0U; i < count; ++i) {
+    recycle_l2_entry(std::move(reclaimed[i]));
+  }
+}
+
+void Session::shutdown_prefetcher() noexcept { nvme_prefetcher_.shutdown(); }
+
 void Session::evict_l1_to_l2(std::uint64_t needed_bytes, std::uint64_t exclude_id) noexcept {
   if (!nvme_tier_enabled_) {
     return;
@@ -226,19 +949,14 @@ void Session::evict_l1_to_l2(std::uint64_t needed_bytes, std::uint64_t exclude_i
     }
     const std::uint64_t sz = victim->logical_byte_size;
     evict_l2_to_l3(sz, exclude_id);
-    AnonymousHostSlab slab;
-    if (!slab.allocate(sz)) {
+    L2SlabPool::Entry entry;
+    if (!acquire_l2_entry(sz, entry)) {
       break;
     }
-    std::memcpy(slab.data(), victim->device_buffer.mapped_ptr(), static_cast<std::size_t>(sz));
-    runtime::DeviceBuffer zc =
-        runtime_session_.register_host_buffer(slab.data(), slab.mapped_size());
-    if (zc.valid()) {
-      ++tier_stats_.l2_zc_imports;
-    }
+    std::memcpy(entry.slab.data(), victim->device_buffer.mapped_ptr(), static_cast<std::size_t>(sz));
     victim->device_buffer.reset();
-    victim->l2_host_slab = std::move(slab);
-    victim->device_buffer = std::move(zc);
+    victim->l2_host_slab = std::move(entry.slab);
+    victim->device_buffer = std::move(entry.device_buffer);
     victim->memory_tier = MemoryTier::kL2ZeroCopy;
     victim->tier_touch_count = 0U;
     l1_used_bytes_ = (l1_used_bytes_ >= sz) ? (l1_used_bytes_ - sz) : 0U;
@@ -250,13 +968,14 @@ void Session::evict_l2_to_l3(std::uint64_t needed_bytes, std::uint64_t exclude_i
   if (!nvme_tier_enabled_ || nvme_supervisor_ == nullptr) {
     return;
   }
+  reap_failed_prefetches();
   const std::uint64_t l2_budget = nvme_policy_.l2_budget_bytes;
   const std::uint64_t target_used = (needed_bytes < l2_budget) ? (l2_budget - needed_bytes) : 0U;
-  if (l2_used_bytes_ <= target_used) {
+  if (l2_used_bytes_ + nvme_prefetcher_.reserved_bytes() <= target_used) {
     return;
   }
   synchronize_in_flight_launches();
-  while (l2_used_bytes_ > target_used) {
+  while (l2_used_bytes_ + nvme_prefetcher_.reserved_bytes() > target_used) {
     Object* victim = nullptr;
     objects_.for_each([&](std::uint64_t, std::unique_ptr<Object>& obj) {
       if (obj == nullptr || !obj->alive || obj->kind != ObjectKind::kDeviceMemory ||
@@ -270,10 +989,15 @@ void Session::evict_l2_to_l3(std::uint64_t needed_bytes, std::uint64_t exclude_i
       }
     });
     if (victim == nullptr) {
+      if (nvme_prefetcher_.active_slot_count() > 0U) {
+        cancel_and_reclaim_all_prefetches();
+        continue;
+      }
       break;
     }
     const std::uint64_t sz = victim->logical_byte_size;
     if (!victim->nvme_spilled || victim->nvme_dirty) {
+      invalidate_object_prefetch(victim->id, static_cast<std::uint32_t>(victim->generation));
       if (!nvme_supervisor_->put_tensor(view_id_.daemon_incarnation, process_session_id_,
                                         victim->id,
                                         static_cast<std::uint32_t>(victim->generation),
@@ -286,12 +1010,13 @@ void Session::evict_l2_to_l3(std::uint64_t needed_bytes, std::uint64_t exclude_i
     } else {
       ++tier_stats_.l3_clean_evicts;
     }
-    // Unregister VK_EXT_external_memory_host BEFORE munmap() of l2_host_slab!
-    victim->device_buffer.reset();
-    victim->l2_host_slab.reset();
+    L2SlabPool::Entry recycled;
+    recycled.slab = std::move(victim->l2_host_slab);
+    recycled.device_buffer = std::move(victim->device_buffer);
     victim->memory_tier = MemoryTier::kL3Nvme;
     l2_used_bytes_ = (l2_used_bytes_ >= sz) ? (l2_used_bytes_ - sz) : 0U;
     l3_used_bytes_ += sz;
+    recycle_l2_entry(std::move(recycled));
   }
 }
 
@@ -303,6 +1028,7 @@ mf_shared_status_v1 Session::ensure_object_resident(Object& object, bool for_wri
   object.tier_lru_tick = ++tier_clock_;
   if (for_write) {
     object.nvme_dirty = true;
+    invalidate_object_prefetch(object.id, static_cast<std::uint32_t>(object.generation));
   }
   if (object.memory_tier == MemoryTier::kL1Gpu) {
     ++tier_stats_.l1_hits;
@@ -323,12 +1049,16 @@ mf_shared_status_v1 Session::ensure_object_resident(Object& object, bool for_wri
           synchronize_in_flight_launches();
           std::memcpy(l1_buf.mapped_ptr(), object.l2_host_slab.data(),
                       static_cast<std::size_t>(sz));
+          // Move old {l2_host_slab, device_buffer} out BEFORE assigning L1 buffer!
+          L2SlabPool::Entry recycled;
+          recycled.slab = std::move(object.l2_host_slab);
+          recycled.device_buffer = std::move(object.device_buffer);
           object.device_buffer = std::move(l1_buf);
-          object.l2_host_slab.reset();
           object.memory_tier = MemoryTier::kL1Gpu;
           l2_used_bytes_ = (l2_used_bytes_ >= sz) ? (l2_used_bytes_ - sz) : 0U;
           l1_used_bytes_ += sz;
           ++tier_stats_.l1_promotions;
+          recycle_l2_entry(std::move(recycled));
         }
       }
     }
@@ -338,29 +1068,40 @@ mf_shared_status_v1 Session::ensure_object_resident(Object& object, bool for_wri
     if (nvme_supervisor_ == nullptr || !object.nvme_spilled) {
       return MF_SHARED_SYSTEM_ERROR;
     }
-    evict_l2_to_l3(sz, object.id);
-    AnonymousHostSlab slab;
-    if (!slab.allocate(sz)) {
-      return MF_SHARED_RESOURCE_EXHAUSTED;
+    const std::uint32_t cur_slot_idx =
+        metaflux::backend::SlotTable<std::unique_ptr<Object>>::decode_index(object.id);
+    const std::uint32_t obj_gen = static_cast<std::uint32_t>(object.generation);
+    update_l3_stride_detector(cur_slot_idx);
+
+    L2SlabPool::Entry entry;
+    if (!for_write && try_claim_prefetch(object.id, obj_gen, entry)) {
+      ++tier_stats_.l3_prefetch_hits;
+      if (l2_used_bytes_ + nvme_prefetcher_.reserved_bytes() + sz > nvme_policy_.l2_budget_bytes) {
+        evict_l2_to_l3(sz, object.id);
+      }
+    } else {
+      evict_l2_to_l3(sz, object.id);
+      if (!acquire_l2_entry(sz, entry)) {
+        return MF_SHARED_RESOURCE_EXHAUSTED;
+      }
+      if (!nvme_supervisor_->get_tensor(view_id_.daemon_incarnation, process_session_id_, object.id,
+                                        obj_gen, entry.slab.data(), sz, entry.slab.mapped_size())) {
+        recycle_l2_entry(std::move(entry));
+        return MF_SHARED_SYSTEM_ERROR;
+      }
     }
-    if (!nvme_supervisor_->get_tensor(view_id_.daemon_incarnation, process_session_id_, object.id,
-                                      static_cast<std::uint32_t>(object.generation), slab.data(),
-                                      sz)) {
-      return MF_SHARED_SYSTEM_ERROR;
-    }
-    runtime::DeviceBuffer zc =
-        runtime_session_.register_host_buffer(slab.data(), slab.mapped_size());
-    if (zc.valid()) {
-      ++tier_stats_.l2_zc_imports;
-    }
-    object.l2_host_slab = std::move(slab);
-    object.device_buffer = std::move(zc);
+    object.l2_host_slab = std::move(entry.slab);
+    object.device_buffer = std::move(entry.device_buffer);
     object.memory_tier = MemoryTier::kL2ZeroCopy;
     object.tier_touch_count = 1U;
     object.nvme_dirty = for_write;
     l3_used_bytes_ = (l3_used_bytes_ >= sz) ? (l3_used_bytes_ - sz) : 0U;
     l2_used_bytes_ += sz;
     ++tier_stats_.l3_loads;
+
+    if (!for_write) {
+      maybe_schedule_prefetch(cur_slot_idx, object.id);
+    }
     return MF_SHARED_SUCCESS;
   }
   return MF_SHARED_SUCCESS;
@@ -471,17 +1212,12 @@ mf_shared_status_v1 Session::add_owned_object(ObjectKind kind, std::uint64_t byt
         }
         if (!allocated_l1) {
           evict_l2_to_l3(byte_count);
-          AnonymousHostSlab slab;
-          if (!slab.allocate(byte_count)) {
+          L2SlabPool::Entry entry;
+          if (!acquire_l2_entry(byte_count, entry)) {
             return MF_SHARED_RESOURCE_EXHAUSTED;
           }
-          runtime::DeviceBuffer zc =
-              runtime_session_.register_host_buffer(slab.data(), slab.mapped_size());
-          if (zc.valid()) {
-            ++tier_stats_.l2_zc_imports;
-          }
-          object->l2_host_slab = std::move(slab);
-          object->device_buffer = std::move(zc);
+          object->l2_host_slab = std::move(entry.slab);
+          object->device_buffer = std::move(entry.device_buffer);
           object->memory_tier = MemoryTier::kL2ZeroCopy;
           object->tier_lru_tick = ++tier_clock_;
           object->nvme_dirty = true;
@@ -653,8 +1389,16 @@ mf_shared_status_v1 Session::release_object(std::uint64_t id, std::uint64_t gene
     } else {
       device_memory_bytes_ = 0U;
     }
+    invalidate_object_prefetch(object->id, static_cast<std::uint32_t>(object->generation));
     erase_object_nvme(*object);
     account_tier_release(*object);
+    if (nvme_tier_enabled_ && object->memory_tier == MemoryTier::kL2ZeroCopy &&
+        object->l2_host_slab.valid()) {
+      L2SlabPool::Entry recycled;
+      recycled.slab = std::move(object->l2_host_slab);
+      recycled.device_buffer = std::move(object->device_buffer);
+      recycle_l2_entry(std::move(recycled));
+    }
   }
   if (map_bytes != 0U) {
     resource_authority_->release_mapping(static_cast<std::uint32_t>(credentials_.uid), map_bytes);
