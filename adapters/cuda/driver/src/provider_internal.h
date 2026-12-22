@@ -57,16 +57,16 @@ int mf_cuda_entry_trace_enabled(void);
    library intake; each deferred module needs a record. The token index field
    is 16-bit, so 4096 stays well inside the encoding. */
 #define MF_CUDA_MODULE_CAPACITY UINT32_C(4096)
-/* Oversubscribed multi-GiB inference & AdamW training register thousands of
-   device/managed/host buffers simultaneously via CUDACachingAllocator. */
-#define MF_CUDA_MEMORY_CAPACITY UINT32_C(4096)
+/* Oversubscribed multi-GiB (up to 16 GiB) inference & AdamW training register
+   thousands of device/managed/host buffers simultaneously via CUDACachingAllocator. */
+#define MF_CUDA_MEMORY_CAPACITY UINT32_C(8192)
 /* Broad PyTorch workloads resolve hundreds of distinct CUDA kernel symbols
    across modules in a single process. */
 #define MF_CUDA_FUNCTION_CAPACITY UINT32_C(2048)
 
 #define MF_CUDA_CONTEXT_STACK_CAPACITY UINT32_C(16)
 #define MF_CUDA_PENDING_CAPACITY UINT32_C(128)
-#define MF_CUDA_ARGUMENT_CACHE_CAPACITY UINT32_C(2048)
+#define MF_CUDA_ARGUMENT_CACHE_CAPACITY UINT32_C(4096)
 #define MF_CUDA_COPY_CACHE_CAPACITY UINT32_C(64)
 #define MF_CUDA_BASELINE_CACHE_CAPACITY UINT32_C(64)
 #define MF_CUDA_LAUNCH_ARGUMENT_CAPACITY UINT32_C(64)
