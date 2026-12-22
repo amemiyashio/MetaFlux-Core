@@ -465,9 +465,7 @@ int mf_blockio_finish_cb(mf_blockio_t* io, const mf_kv_batch_v1* batch,
           min_wait = (w->inflight <= 64U) ? w->inflight : 64U;
         }
       } else if (w->deadline_ns == 0ULL) {
-        if (w->inflight >= 16U) {
-          min_wait = 8U;
-        } else if (w->inflight >= 4U) {
+        if (w->inflight > 32U) {
           min_wait = 2U;
         }
       }

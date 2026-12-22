@@ -26,7 +26,7 @@
 #define MF_KVSTORE_IO_TIMEOUT_NS (15000ULL * 1000ULL * 1000ULL)
 #define MF_KVSTORE_STRIPE_BYTES (1024U * 1024U) /* 1 MiB parallel io_uring stripe */
 #define MF_KVSTORE_WAVE_MAX_SQES 128U /* 128 MiB stack-fast sliding-window io_uring batch */
-#define MF_KVSTORE_READ_LANES 3U
+#define MF_KVSTORE_READ_LANES 4U
 #define MF_KVSTORE_WRITE_LANES 2U
 
 static uint32_t crc32c_update(uint32_t acc, const void* data, size_t len);
@@ -408,7 +408,7 @@ typedef struct mf_kv_index_file_hdr_s {
 } mf_kv_index_file_hdr_t;
 
 struct mf_kvstore {
-  /* STRICT global lock order: write_io_mu[0..1] -> read_io_mu[0..1] -> mu */
+  /* STRICT global lock order: write_io_mu[0..1] -> read_io_mu[0..3] -> mu */
   pthread_mutex_t write_io_mu[MF_KVSTORE_WRITE_LANES];
   pthread_mutex_t read_io_mu[MF_KVSTORE_READ_LANES];
   pthread_mutex_t mu;          /* fast index/stats/extent-guard lock (microseconds only) */

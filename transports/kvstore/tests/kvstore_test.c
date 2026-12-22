@@ -1258,19 +1258,22 @@ static void test_concurrent_dual_lane_2r_2w_16mib_stress(void) {
 
     disjoint_reader_ctx_t rctx0 = {store, &rkeys[0], &lens[0], &rbufs[0], 2U, 4U, 0};
     disjoint_reader_ctx_t rctx1 = {store, &rkeys[2], &lens[2], &rbufs[2], 2U, 4U, 0};
+    disjoint_reader_ctx_t rctx2 = {store, &rkeys[0], &lens[0], &rbufs[0], 4U, 2U, 0};
     disjoint_writer_ctx_t wctx0 = {store, &wkeys[0], &lens[0], &wbufs[0], 2U, 3U, 0};
     disjoint_writer_ctx_t wctx1 = {store, &wkeys[2], &lens[2], &wbufs[2], 2U, 3U, 0};
 
-    pthread_t rt0, rt1, wt0, wt1;
+    pthread_t rt0, rt1, rt2, wt0, wt1;
     assert(pthread_create(&rt0, NULL, disjoint_reader_thread, &rctx0) == 0);
     assert(pthread_create(&rt1, NULL, disjoint_reader_thread, &rctx1) == 0);
+    assert(pthread_create(&rt2, NULL, disjoint_reader_thread, &rctx2) == 0);
     assert(pthread_create(&wt0, NULL, disjoint_writer_thread, &wctx0) == 0);
     assert(pthread_create(&wt1, NULL, disjoint_writer_thread, &wctx1) == 0);
     assert(pthread_join(rt0, NULL) == 0);
     assert(pthread_join(rt1, NULL) == 0);
+    assert(pthread_join(rt2, NULL) == 0);
     assert(pthread_join(wt0, NULL) == 0);
     assert(pthread_join(wt1, NULL) == 0);
-    assert(rctx0.failed == 0 && rctx1.failed == 0);
+    assert(rctx0.failed == 0 && rctx1.failed == 0 && rctx2.failed == 0);
     assert(wctx0.failed == 0 && wctx1.failed == 0);
 
     mf_kvstore_stats_t st;
