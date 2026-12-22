@@ -45,6 +45,9 @@ typedef struct mf_moe_tier_opts_s {
   uint8_t l2_gpu_direct;            /* 1 => register l2_base via gpu_register for 0B L2 hits */
   uint64_t l2_cache_bytes;          /* 0 => disabled; >0 => 2MiB-THP Host-DRAM L2 cache */
   mf_kv_gpu_unregister_fn gpu_unregister;
+  void* l1_external_host_ptr;       /* optional caller-owned GPU-native HostCached/ReBAR L1 slab */
+  uint64_t l1_external_gpu_va;      /* GPU BDA of l1_external_host_ptr */
+  uint32_t l1_promote_threshold;    /* 0 => off; >=2 => promote Zipfian-hot L2 experts to L1 slab */
 } mf_moe_tier_opts_t;
 
 typedef struct mf_moe_expert_view_s {

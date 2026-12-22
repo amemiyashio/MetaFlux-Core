@@ -302,9 +302,116 @@ static void test_moe_gpu_direct_l2_and_mega_sqe(void) {
   printf("moe_tier 3-Tier GPU-Direct Zero-Copy L2 + 8x->1x 1MiB Mega-SQE Coalescing PASS\n");
 }
 
+static void test_moe_3tier_gpu_native_l1_promotion(void) {
+  char tmpl[256];
+  char* dir = make_temp_dir(tmpl, sizeof(tmpl), "l1promo");
+  assert(dir != NULL);
+
+  mf_nvme_optimal_config_v1 cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.struct_size = (uint32_t)sizeof(cfg);
+  cfg.schema_version = MF_KVTIER_SCHEMA_VERSION;
+  cfg.health_state = MF_NVME_HEALTH_HEALTHY;
+  cfg.effective_tier_mode = MF_NVME_TIER_FULL_TIERED;
+  cfg.io_engine = MF_NVME_ENGINE_IO_URING;
+  cfg.dma_mode = MF_NVME_DMA_IMPORTED_HOST;
+  cfg.chunk_bytes = 65536U;
+  cfg.read_qd = 32U;
+  cfg.write_qd = 8U;
+  cfg.use_o_direct = 1U;
+
+  const uint32_t expert_bytes = 64U * 1024U;
+  const uint32_t l1_slots = 2U;
+  void* ext_l1 = NULL;
+  assert(posix_memalign(&ext_l1, 4096U, (size_t)l1_slots * expert_bytes) == 0 && ext_l1 != NULL);
+  uint64_t mock_va = 0x70000000ULL;
+
+  mf_moe_tier_opts_t opts;
+  mf_moe_tier_opts_init_default(&opts, dir, 1U, 8U, expert_bytes);
+  opts.explicit_config = &cfg;
+  opts.gpu_register = mock_gpu_reg_seq;
+  opts.gpu_register_ctx = &mock_va;
+  opts.hot_expert_slots = l1_slots;
+  opts.l2_cache_bytes = 8ULL * (uint64_t)expert_bytes;
+  opts.l2_gpu_direct = 1U;
+  opts.l1_external_host_ptr = ext_l1;
+  opts.l1_external_gpu_va = 0x90000000ULL;
+  opts.l1_promote_threshold = 2U;
+
+  mf_moe_tier_t* tier = NULL;
+  assert(mf_moe_tier_open(&opts, &tier) == MF_KV_OK && tier != NULL);
+
+  uint32_t* wbuf = (uint32_t*)malloc(8U * (size_t)expert_bytes);
+  assert(wbuf != NULL);
+  for (uint32_t e = 0U; e < 8U; ++e) {
+    uint32_t* ew = wbuf + (size_t)e * (expert_bytes / 4U);
+    for (uint32_t i = 0U; i < expert_bytes / 4U; ++i) ew[i] = 0xA1000000U | (e << 16) | i;
+  }
+  assert(mf_moe_tier_store_experts_batch(tier, 0U, 0U, 8U, wbuf, expert_bytes, expert_bytes) == MF_KV_OK);
+
+  /* Pass 1 (cold): loads experts {0, 1} into Tier-2 GPU-Direct L2. */
+  const uint32_t pair01[2] = {0U, 1U};
+  mf_moe_prefetch_handle_t h;
+  mf_moe_expert_view_t v[2];
+  assert(mf_moe_tier_begin_prefetch(tier, 0U, pair01, 2U, 0ULL, &h) == MF_KV_OK);
+  assert(mf_moe_tier_finish_prefetch(tier, &h, v) == MF_KV_OK);
+  assert((v[0].hot_slot_id & MF_MOE_SLOT_L2_BIT) != 0U);
+  assert((v[1].hot_slot_id & MF_MOE_SLOT_L2_BIT) != 0U);
+  assert(mf_moe_tier_unpin_experts(tier, 0U, pair01, 2U) == MF_KV_OK);
+
+  /* Pass 2 (freq == 2): automatically promotes {0, 1} into Tier-1 GPU-native L1! */
+  assert(mf_moe_tier_begin_prefetch(tier, 0U, pair01, 2U, 0ULL, &h) == MF_KV_OK);
+  assert(h.io_count == 0U);
+  assert(mf_moe_tier_finish_prefetch(tier, &h, v) == MF_KV_OK);
+  assert((v[0].hot_slot_id & MF_MOE_SLOT_L2_BIT) == 0U);
+  assert((v[1].hot_slot_id & MF_MOE_SLOT_L2_BIT) == 0U);
+  assert(v[0].gpu_va == 0x90000000ULL + (uint64_t)v[0].hot_slot_id * expert_bytes);
+  assert(((const uint32_t*)v[0].host_ptr)[0] == 0xA1000000U);
+  assert(((const uint32_t*)v[1].host_ptr)[0] == 0xA1010000U);
+  assert(mf_moe_tier_unpin_experts(tier, 0U, pair01, 2U) == MF_KV_OK);
+
+  /* Pass 3 (freq == 3): serves directly from Tier-1 L1 with 0 B copy & 0 DMA! */
+  mf_moe_tier_stats_t sb, sa;
+  mf_moe_tier_get_stats(tier, &sb);
+  assert(mf_moe_tier_begin_prefetch(tier, 0U, pair01, 2U, 0ULL, &h) == MF_KV_OK);
+  assert(h.io_count == 0U);
+  assert(mf_moe_tier_finish_prefetch(tier, &h, v) == MF_KV_OK);
+  assert((v[0].hot_slot_id & MF_MOE_SLOT_L2_BIT) == 0U);
+  assert(mf_moe_tier_unpin_experts(tier, 0U, pair01, 2U) == MF_KV_OK);
+  mf_moe_tier_get_stats(tier, &sa);
+  assert(sa.hot_hits == sb.hot_hits + 2ULL);
+  assert(sa.bytes_dma_read == sb.bytes_dma_read);
+  assert(sa.resident_experts == 2U && sa.pinned_experts == 0U);
+
+  /* Expert 2 accessed 4x (> freq 3 of {0,1}) displaces one L1 slot, and the displaced
+   * expert seamlessly falls back to Zero-Copy Tier-2 L2 with 0 NVMe re-reads! */
+  const uint32_t e2 = 2U;
+  for (int r = 0; r < 4; ++r) {
+    assert(mf_moe_tier_begin_prefetch(tier, 0U, &e2, 1U, 0ULL, &h) == MF_KV_OK);
+    assert(mf_moe_tier_finish_prefetch(tier, &h, &v[0]) == MF_KV_OK);
+    assert(mf_moe_tier_unpin_experts(tier, 0U, &e2, 1U) == MF_KV_OK);
+  }
+  assert((v[0].hot_slot_id & MF_MOE_SLOT_L2_BIT) == 0U);
+  assert(((const uint32_t*)v[0].host_ptr)[0] == 0xA1020000U);
+  mf_moe_tier_get_stats(tier, &sb);
+  assert(mf_moe_tier_begin_prefetch(tier, 0U, pair01, 2U, 0ULL, &h) == MF_KV_OK);
+  assert(h.io_count == 0U); /* Displaced expert STILL lives in L2 -> 0 NVMe DMA! */
+  assert(mf_moe_tier_finish_prefetch(tier, &h, v) == MF_KV_OK);
+  assert(mf_moe_tier_unpin_experts(tier, 0U, pair01, 2U) == MF_KV_OK);
+  mf_moe_tier_get_stats(tier, &sa);
+  assert(sa.bytes_dma_read == sb.bytes_dma_read && sa.pinned_experts == 0U);
+
+  free(wbuf);
+  mf_moe_tier_close(tier);
+  free(ext_l1);
+  cleanup_dir(dir);
+  printf("moe_tier 3-Tier Active Hierarchy (NVMe <-> GPU-Direct L2 <-> GPU-Native L1 Hot-Promotion) PASS\n");
+}
+
 int main(void) {
   test_moe_zipfian_tiering_and_overlap();
   test_moe_gpu_direct_l2_and_mega_sqe();
+  test_moe_3tier_gpu_native_l1_promotion();
   printf("metaflux.transport.moe-tier.unit: ALL PASSED\n");
   return 0;
 }

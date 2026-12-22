@@ -61,6 +61,8 @@ struct mf_moe_tier {
   uint8_t* store_stage;
   uint64_t base_gpu_va;
   uint8_t gpu_va_registered;
+  uint8_t slab_external;
+  uint32_t l1_promote_threshold;
 
   uint32_t* hot_slot_owner;
   mf_moe_meta_t* experts;
@@ -404,30 +406,41 @@ int mf_moe_tier_open(const mf_moe_tier_opts_t* opts, mf_moe_tier_t** out_tier) {
   }
   t->hot_expert_slots = slots;
   t->slab_bytes = (size_t)slots * (size_t)t->expert_bytes_aligned;
-
-  const size_t slab_align =
-      (t->slab_bytes >= (2U * 1024U * 1024U)) ? (2U * 1024U * 1024U) : MF_MOE_ALIGN;
-  void* slab = NULL;
-  if (posix_memalign(&slab, slab_align, t->slab_bytes) != 0 || slab == NULL) {
-    pthread_mutex_destroy(&t->mu);
-    free(t);
-    return MF_KV_ERR_NOMEM;
-  }
-#if defined(__linux__) && defined(MADV_HUGEPAGE)
-  (void)madvise(slab, t->slab_bytes, MADV_HUGEPAGE);
-#endif
-  memset(slab, 0, t->slab_bytes);
-  t->slab_base = (uint8_t*)slab;
   t->gpu_unregister = opts->gpu_unregister;
   t->gpu_register_ctx = opts->gpu_register_ctx;
+  t->l1_promote_threshold = opts->l1_promote_threshold;
 
-  if (opts->gpu_register != NULL) {
-    uint64_t va = 0ULL;
-    if (opts->gpu_register(opts->gpu_register_ctx, t->slab_base, t->slab_bytes,
-                           &va) == 0 &&
-        va != 0ULL) {
-      t->base_gpu_va = va;
-      t->gpu_va_registered = 1U;
+  if (opts->l1_external_host_ptr != NULL && opts->l1_external_gpu_va != 0ULL) {
+    t->slab_base = (uint8_t*)opts->l1_external_host_ptr;
+    t->base_gpu_va = opts->l1_external_gpu_va;
+    t->gpu_va_registered = 1U;
+    t->slab_external = 1U;
+    if (t->l1_promote_threshold == 0U && opts->l2_gpu_direct != 0U) {
+      t->l1_promote_threshold = 2U;
+    }
+  } else {
+    const size_t slab_align =
+        (t->slab_bytes >= (2U * 1024U * 1024U)) ? (2U * 1024U * 1024U) : MF_MOE_ALIGN;
+    void* slab = NULL;
+    if (posix_memalign(&slab, slab_align, t->slab_bytes) != 0 || slab == NULL) {
+      pthread_mutex_destroy(&t->mu);
+      free(t);
+      return MF_KV_ERR_NOMEM;
+    }
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    (void)madvise(slab, t->slab_bytes, MADV_HUGEPAGE);
+#endif
+    memset(slab, 0, t->slab_bytes);
+    t->slab_base = (uint8_t*)slab;
+
+    if (opts->gpu_register != NULL) {
+      uint64_t va = 0ULL;
+      if (opts->gpu_register(opts->gpu_register_ctx, t->slab_base, t->slab_bytes,
+                             &va) == 0 &&
+          va != 0ULL) {
+        t->base_gpu_va = va;
+        t->gpu_va_registered = 1U;
+      }
     }
   }
 
@@ -436,7 +449,7 @@ int mf_moe_tier_open(const mf_moe_tier_opts_t* opts, mf_moe_tier_t** out_tier) {
   if (t->hot_slot_owner == NULL || t->experts == NULL) {
     free(t->experts);
     free(t->hot_slot_owner);
-    free(t->slab_base);
+    if (!t->slab_external) free(t->slab_base);
     pthread_mutex_destroy(&t->mu);
     free(t);
     return MF_KV_ERR_NOMEM;
@@ -461,7 +474,7 @@ int mf_moe_tier_open(const mf_moe_tier_opts_t* opts, mf_moe_tier_t** out_tier) {
       t->cold_io == NULL) {
     free(t->experts);
     free(t->hot_slot_owner);
-    free(t->slab_base);
+    if (!t->slab_external) free(t->slab_base);
     pthread_mutex_destroy(&t->mu);
     free(t);
     return MF_KV_ERR_IO;
@@ -562,7 +575,8 @@ void mf_moe_tier_close(mf_moe_tier_t* tier) {
       tier->gpu_unregister(tier->gpu_register_ctx, tier->l2_base, tier->l2_bytes);
       tier->l2_gpu_va_registered = 0U;
     }
-    if (tier->gpu_va_registered && tier->slab_base != NULL && tier->slab_bytes > 0U) {
+    if (!tier->slab_external && tier->gpu_va_registered && tier->slab_base != NULL &&
+        tier->slab_bytes > 0U) {
       tier->gpu_unregister(tier->gpu_register_ctx, tier->slab_base, tier->slab_bytes);
       tier->gpu_va_registered = 0U;
     }
@@ -575,7 +589,7 @@ void mf_moe_tier_close(mf_moe_tier_t* tier) {
   free(tier->experts);
   free(tier->hot_slot_owner);
   free(tier->store_stage);
-  free(tier->slab_base);
+  if (!tier->slab_external) free(tier->slab_base);
   tier->l2_pin = NULL;
   tier->l2_ref = NULL;
   tier->l2_owner = NULL;
@@ -982,16 +996,70 @@ int mf_moe_tier_begin_prefetch(mf_moe_tier_t* tier, uint32_t layer_id,
       continue;
     }
 
-    /* Zero-Copy GPU-Direct Host-DRAM L2 Hit: 0 B CPU memcpy, 0 NVMe DMA! */
+    /* Zero-Copy GPU-Direct Host-DRAM L2 Hit (with optional Zipfian hot-promotion
+     * from Tier-2 ImportedHost L2 -> Tier-1 GPU-native HostCached/ReBAR L1 slab!). */
     if (tier->l2_gpu_va_registered && tier->l2_base != NULL &&
         tier->l2_of_expert[gidx] != UINT32_MAX) {
       const uint32_t l2s = tier->l2_of_expert[gidx];
+      const uint32_t next_freq =
+          (m->freq_score < UINT32_MAX - 1U) ? (m->freq_score + 1U) : m->freq_score;
+      if (tier->l1_promote_threshold >= 2U && next_freq >= tier->l1_promote_threshold &&
+          tier->gpu_va_registered && tier->slab_base != NULL && tier->hot_expert_slots > 0U &&
+          m->pin_count == 0U) {
+        /* Find an empty L1 slot first, or an unpinned L1 victim strictly colder than next_freq. */
+        uint32_t promo_slot = UINT32_MAX;
+        uint32_t victim_freq = next_freq;
+        uint64_t victim_tick = UINT64_MAX;
+        for (uint32_t s = 0U; s < tier->hot_expert_slots; ++s) {
+          const uint32_t owner = tier->hot_slot_owner[s];
+          if (owner == UINT32_MAX) {
+            promo_slot = s;
+            break;
+          }
+          const mf_moe_meta_t* om = &tier->experts[owner];
+          if (om->pin_count == 0U && om->state == MF_MOE_RESIDENT &&
+              om->freq_score < next_freq) {
+            if (om->freq_score < victim_freq ||
+                (om->freq_score == victim_freq && om->last_touch < victim_tick)) {
+              victim_freq = om->freq_score;
+              victim_tick = om->last_touch;
+              promo_slot = s;
+            }
+          }
+        }
+        if (promo_slot != UINT32_MAX) {
+          const uint32_t old = tier->hot_slot_owner[promo_slot];
+          if (old != UINT32_MAX) {
+            tier->experts[old].state = MF_MOE_COLD;
+            tier->experts[old].hot_slot = UINT32_MAX;
+            if (tier->resident_experts > 0U) tier->resident_experts--;
+            tier->evictions++;
+          }
+          tier->hot_slot_owner[promo_slot] = gidx;
+          m->hot_slot = promo_slot;
+          m->state = MF_MOE_PREFETCHING;
+          tier->pinned_experts++;
+          m->pin_count = 1U;
+          m->last_touch = ++tier->clock_tick;
+          m->freq_score = next_freq;
+          tier->l2_pin[l2s]++;
+          tier->l2_ref[l2s] = 1U;
+          l2_copy_slot[l2_copy_n] = l2s;
+          l2_copy_hslot[l2_copy_n] = promo_slot;
+          l2_copy_gidx[l2_copy_n] = gidx;
+          l2_copy_n++;
+          out_handle->req_slot_id[i] = promo_slot;
+          out_handle->req_was_hit[i] = 1U;
+          pinned_mask[i] = 1U;
+          continue;
+        }
+      }
       tier->l2_pin[l2s]++;
       tier->l2_ref[l2s] = 1U;
       if (m->pin_count == 0U) tier->pinned_experts++;
       m->pin_count++;
       m->last_touch = ++tier->clock_tick;
-      if (m->freq_score < UINT32_MAX - 1U) m->freq_score++;
+      m->freq_score = next_freq;
       tier->l2_hits++;
       tier->l2_zero_copy_hits++;
       out_handle->req_slot_id[i] = l2s | MF_MOE_SLOT_L2_BIT;
@@ -1389,7 +1457,8 @@ int mf_moe_tier_unpin_experts(mf_moe_tier_t* tier, uint32_t layer_id,
       if (m->pin_count == 0U && tier->pinned_experts > 0U) {
         tier->pinned_experts--;
       }
-      if (tier->l2_gpu_va_registered && tier->l2_base != NULL) {
+      if ((m->hot_slot == UINT32_MAX || (m->hot_slot & MF_MOE_SLOT_L2_BIT) != 0U) &&
+          tier->l2_gpu_va_registered && tier->l2_base != NULL) {
         const uint32_t l2s = tier->l2_of_expert[gidx];
         if (l2s != UINT32_MAX && tier->l2_pin[l2s] > 0U) {
           tier->l2_pin[l2s]--;
