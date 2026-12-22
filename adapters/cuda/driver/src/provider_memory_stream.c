@@ -75,7 +75,7 @@ static CUresult mf_cuda_register_shared_payload_locked(const mf_client_payload_v
 static CUresult mf_cuda_alloc_shared_memfd_locked(uint32_t context_index,
                                                   const mf_cuda_object* context, size_t bytesize,
                                                   uint32_t flags, mf_cuda_object** out_record) {
-  uint32_t memory_index = MF_CUDA_OBJECT_CAPACITY;
+  uint32_t memory_index = MF_CUDA_MEMORY_CAPACITY;
   uint64_t mapped_bytes = UINT64_C(0);
   uint64_t host_id = UINT64_C(0);
   uint64_t host_generation = UINT64_C(0);
@@ -93,8 +93,8 @@ static CUresult mf_cuda_alloc_shared_memfd_locked(uint32_t context_index,
     return CUDA_ERROR_OUT_OF_MEMORY;
   }
   mapped_bytes = ((uint64_t)bytesize + UINT64_C(4095)) & ~UINT64_C(4095);
-  memory_index = mf_cuda_free_slot(mf_cuda_global.memories);
-  if (memory_index == MF_CUDA_OBJECT_CAPACITY) {
+  memory_index = mf_cuda_free_memory_slot();
+  if (memory_index == MF_CUDA_MEMORY_CAPACITY) {
     return CUDA_ERROR_OUT_OF_MEMORY;
   }
   payload_status = mf_client_payload_create_v1((const uint8_t*)0, mapped_bytes,
@@ -209,8 +209,8 @@ CUresult cuMemAlloc_v2(CUdeviceptr* device_pointer, size_t bytes) {
   if (result == CUDA_SUCCESS) {
     result = mf_cuda_current_locked(&context_index, &context);
   }
-  memory_index = mf_cuda_free_slot(mf_cuda_global.memories);
-  if (result == CUDA_SUCCESS && memory_index == MF_CUDA_OBJECT_CAPACITY) {
+  memory_index = mf_cuda_free_memory_slot();
+  if (result == CUDA_SUCCESS && memory_index == MF_CUDA_MEMORY_CAPACITY) {
     result = CUDA_ERROR_OUT_OF_MEMORY;
   }
   if (result == CUDA_SUCCESS &&
@@ -487,7 +487,7 @@ CUresult cuMemHostGetFlags(unsigned int* pFlags, void* p) {
 
 CUresult cuMemHostRegister(void* p, size_t bytesize, unsigned int Flags) {
   uint32_t context_index = UINT32_C(0);
-  uint32_t memory_index = MF_CUDA_OBJECT_CAPACITY;
+  uint32_t memory_index = MF_CUDA_MEMORY_CAPACITY;
   mf_cuda_object* context = (mf_cuda_object*)0;
   mf_cuda_object* existing = (mf_cuda_object*)0;
   uint64_t offset = UINT64_C(0);
@@ -507,8 +507,8 @@ CUresult cuMemHostRegister(void* p, size_t bytesize, unsigned int Flags) {
       mf_cuda_unlock();
       return CUDA_ERROR_INVALID_VALUE;
     }
-    memory_index = mf_cuda_free_slot(mf_cuda_global.memories);
-    if (memory_index < MF_CUDA_OBJECT_CAPACITY) {
+    memory_index = mf_cuda_free_memory_slot();
+    if (memory_index < MF_CUDA_MEMORY_CAPACITY) {
       mf_cuda_object* record = &mf_cuda_global.memories[memory_index];
       result = mf_cuda_activate_locked(record, MF_CUDA_OBJECT_MEMORY, context->device_index,
                                        MF_CUDA_INDEX_NONE);

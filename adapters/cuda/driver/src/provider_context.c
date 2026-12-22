@@ -357,7 +357,7 @@ static CUresult mf_cuda_reset_context_state_locked(uint32_t context_index, mf_cu
   if (result != CUDA_SUCCESS) {
     return result;
   }
-  for (child_index = UINT32_C(0); child_index < MF_CUDA_OBJECT_CAPACITY; ++child_index) {
+  for (child_index = UINT32_C(0); child_index < MF_CUDA_MEMORY_CAPACITY; ++child_index) {
     if (mf_cuda_global.memories[child_index].active != UINT32_C(0) &&
         mf_cuda_global.memories[child_index].owner_context == context_index) {
       result = mf_cuda_release_memory_locked(child_index, &mf_cuda_global.memories[child_index]);

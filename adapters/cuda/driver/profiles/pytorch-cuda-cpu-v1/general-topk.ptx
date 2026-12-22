@@ -1,0 +1,32 @@
+.version 9.0
+.target sm_70
+.address_size 64
+.visible .entry metaflux_general_topk(
+  .param .u64 values_out,
+  .param .u64 indices_out,
+  .param .u64 src,
+  .param .u32 total_rows,
+  .param .u32 flags,
+  .param .u32 dim_n,
+  .param .u32 top_k,
+  .param .u32 inner,
+  .param .u32 src_outer_stride,
+  .param .u32 dst_outer_stride,
+  .param .u32 bitonic_k,
+  .param .u32 bitonic_j,
+  .param .u32 pad0,
+  .param .u32 pad1,
+  .param .u32 pad2,
+  .param .u32 pad3
+)
+{
+  .reg .u32 %r0;
+  .reg .u64 %rd<3>;
+  ld.param.u64 %rd0, [values_out];
+  ld.param.u64 %rd1, [indices_out];
+  ld.param.u64 %rd2, [src];
+  ld.global.u32 %r0, [%rd2];
+  st.global.u32 [%rd0], %r0;
+  st.global.u32 [%rd1], %r0;
+  ret;
+}

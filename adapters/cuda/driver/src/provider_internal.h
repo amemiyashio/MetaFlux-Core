@@ -57,6 +57,9 @@ int mf_cuda_entry_trace_enabled(void);
    library intake; each deferred module needs a record. The token index field
    is 16-bit, so 4096 stays well inside the encoding. */
 #define MF_CUDA_MODULE_CAPACITY UINT32_C(4096)
+/* Oversubscribed multi-GiB inference & AdamW training register thousands of
+   device/managed/host buffers simultaneously via CUDACachingAllocator. */
+#define MF_CUDA_MEMORY_CAPACITY UINT32_C(4096)
 
 #define MF_CUDA_CONTEXT_STACK_CAPACITY UINT32_C(16)
 #define MF_CUDA_PENDING_CAPACITY UINT32_C(128)
@@ -315,7 +318,7 @@ typedef struct mf_cuda_state {
   mf_cuda_object contexts[MF_CUDA_OBJECT_CAPACITY];
   mf_cuda_object modules[MF_CUDA_MODULE_CAPACITY];
   mf_cuda_object functions[MF_CUDA_OBJECT_CAPACITY];
-  mf_cuda_object memories[MF_CUDA_OBJECT_CAPACITY];
+  mf_cuda_object memories[MF_CUDA_MEMORY_CAPACITY];
   mf_cuda_object streams[MF_CUDA_OBJECT_CAPACITY];
   mf_cuda_object events[MF_CUDA_OBJECT_CAPACITY];
   mf_cuda_pending_slot pending[MF_CUDA_PENDING_CAPACITY];
@@ -519,6 +522,7 @@ int mf_cuda_has_pending_stream_locked(uint32_t context_index, uint32_t context_g
                                       uint32_t stream_index, uint32_t stream_generation);
 uint32_t mf_cuda_free_slot(mf_cuda_object* objects);
 uint32_t mf_cuda_free_module_slot(void);
+uint32_t mf_cuda_free_memory_slot(void);
 CUresult mf_cuda_activate_locked(mf_cuda_object* object, uint32_t type, uint32_t device_index,
                                  uint32_t owner_context);
 CUresult mf_cuda_validate_locked(const mf_cuda_object* object, uint32_t generation, uint32_t type);
