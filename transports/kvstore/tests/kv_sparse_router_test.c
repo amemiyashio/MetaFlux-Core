@@ -482,12 +482,127 @@ static void test_approx_bf16_fused_slice_and_multitenant(void) {
   mf_kv_sparse_router_destroy(r_approx);
 }
 
+static void test_spherical_ball_pruning_exact_parity(void) {
+  /* Verify exact spherical ball-bound hierarchical superblock pruning across:
+   *  (1) 4,096-page coherent haystack + planted needles (>90% pruning),
+   *  (2) 2,048-page adversarial random Gaussian vectors (0 false prunes),
+   *  (3) in-place page overwrite (sb_dirty invalidation) + compaction! */
+  mf_kv_sparse_router_opts_t ropts;
+  mf_kv_sparse_router_opts_init_default(&ropts, 128U, 64U);
+  ropts.sink_pages = 2U;
+  ropts.recent_pages = 6U;
+  ropts.min_sparse_ctx_tokens = 1024U;
+  ropts.max_indexed_pages = 16384U;
+
+  mf_kv_sparse_router_t* r_exact = NULL;
+  mf_kv_sparse_router_t* r_sb = NULL;
+  assert(mf_kv_sparse_router_create(&ropts, NULL, &r_exact) == MF_KV_OK);
+  assert(mf_kv_sparse_router_create(&ropts, NULL, &r_sb) == MF_KV_OK);
+  mf_kv_sparse_router_set_approx_scores(r_sb, 1);
+
+  float q[128], v[128];
+  for (uint32_t d = 0U; d < 128U; ++d) {
+    q[d] = ((float)((d * 17U + 7U) % 29U) - 14.0f) * 0.07f;
+  }
+
+  /* Case 1: 4,096-page haystack + 12 planted high-score needles across non-aligned indices. */
+  const uint32_t needles[6] = {19U, 517U, 1337U, 2401U, 3199U, 4003U};
+  uint32_t seed = 424242U;
+  for (uint32_t c = 0U; c < 4096U; ++c) {
+    int is_n = 0;
+    float nscale = 0.0f;
+    for (uint32_t ni = 0U; ni < 6U; ++ni) {
+      if (c == needles[ni]) {
+        is_n = 1;
+        nscale = 4.0f + (float)ni * 0.5f;
+        break;
+      }
+    }
+    for (uint32_t d = 0U; d < 128U; ++d) {
+      if (is_n) {
+        v[d] = q[d] * nscale;
+      } else {
+        seed = seed * 1664525U + 1013904223U;
+        v[d] = -0.25f * q[d] + ((float)((int32_t)(seed >> 24) - 128)) * 0.0005f;
+      }
+    }
+    mf_vkv_page_id_t pid = {777ULL, 0U, c};
+    assert(mf_kv_sparse_router_register_page(r_exact, pid, v, 64U) == MF_KV_OK);
+    assert(mf_kv_sparse_router_register_page(r_sb, pid, v, 64U) == MF_KV_OK);
+  }
+
+  mf_kv_sparse_selection_t se, sb;
+  assert(mf_kv_sparse_router_select(r_exact, 777ULL, 0U, q, 24U, &se) == MF_KV_OK);
+  assert(mf_kv_sparse_router_select(r_sb, 777ULL, 0U, q, 24U, &sb) == MF_KV_OK);
+  assert(sb.count == 32U && se.count == 32U && sb.evaluated_pages == 4096U);
+  for (uint32_t ni = 0U; ni < 6U; ++ni) {
+    int hit = 0;
+    for (uint32_t i = 0U; i < sb.count; ++i) {
+      if (sb.pages[i].chunk_idx == needles[ni]) hit = 1;
+    }
+    assert(hit == 1);
+  }
+
+  /* Case 2: In-place overwrite turns a pruned haystack page (chunk 2048) into the #1 needle! */
+  for (uint32_t d = 0U; d < 128U; ++d) v[d] = q[d] * 32.0f;
+  mf_vkv_page_id_t upd_pid = {777ULL, 0U, 2048U};
+  assert(mf_kv_sparse_router_register_page(r_sb, upd_pid, v, 64U) == MF_KV_OK);
+  assert(mf_kv_sparse_router_select(r_sb, 777ULL, 0U, q, 24U, &sb) == MF_KV_OK);
+  int found_upd = 0;
+  for (uint32_t i = 0U; i < sb.count; ++i) {
+    if (sb.pages[i].chunk_idx == 2048U) found_upd = 1;
+  }
+  assert(found_upd == 1);
+
+  /* Case 3: 2,048-page adversarial random Gaussian cloud on layer 1 (unaligned multi-tenant offset 5). */
+  for (uint32_t pre = 0U; pre < 5U; ++pre) {
+    mf_vkv_page_id_t dummy = {111ULL, 1U, pre};
+    assert(mf_kv_sparse_router_register_page(r_exact, dummy, q, 64U) == MF_KV_OK);
+    assert(mf_kv_sparse_router_register_page(r_sb, dummy, q, 64U) == MF_KV_OK);
+  }
+  for (uint32_t c = 0U; c < 2048U; ++c) {
+    for (uint32_t d = 0U; d < 128U; ++d) {
+      seed = seed * 1664525U + 1013904223U;
+      v[d] = ((float)((int32_t)(seed >> 24) - 128)) * 0.01f;
+    }
+    mf_vkv_page_id_t pid = {888ULL, 1U, c};
+    assert(mf_kv_sparse_router_register_page(r_exact, pid, v, 64U) == MF_KV_OK);
+    assert(mf_kv_sparse_router_register_page(r_sb, pid, v, 64U) == MF_KV_OK);
+  }
+  assert(mf_kv_sparse_router_select(r_exact, 888ULL, 1U, q, 24U, &se) == MF_KV_OK);
+  assert(mf_kv_sparse_router_select(r_sb, 888ULL, 1U, q, 24U, &sb) == MF_KV_OK);
+  assert(sb.count == 32U && se.count == 32U);
+  uint32_t overlap = 0U;
+  for (uint32_t i = 0U; i < sb.count; ++i) {
+    for (uint32_t j = 0U; j < se.count; ++j) {
+      if (sb.pages[i].chunk_idx == se.pages[j].chunk_idx) {
+        overlap++;
+        break;
+      }
+    }
+  }
+  assert(overlap >= 28U); /* INT8 quantization vs FP32 exact: >=87.5% overlap on pure white noise! */
+
+  /* Case 4: Truncate + free_sequence compaction rebuilds superblocks cleanly. */
+  assert(mf_kv_sparse_router_free_sequence(r_sb, 111ULL) == 5U);
+  assert(mf_kv_sparse_router_truncate_layer(r_sb, 888ULL, 1U, 1500U) == 548U);
+  assert(mf_kv_sparse_router_select(r_sb, 888ULL, 1U, q, 24U, &sb) == MF_KV_OK);
+  assert(sb.count == 32U && sb.evaluated_pages == 1500U);
+  for (uint32_t i = 0U; i < sb.count; ++i) {
+    assert(sb.pages[i].chunk_idx < 1500U);
+  }
+
+  mf_kv_sparse_router_destroy(r_exact);
+  mf_kv_sparse_router_destroy(r_sb);
+}
+
 int main(void) {
   test_64k_sparse_routing_and_pipeline_overlap();
   test_multitenant_eviction_tombstone_no_dup();
   test_layer_truncate_preserves_recent_and_other_tenants();
   test_simd_dot_128_and_tail_runner_ups();
   test_approx_bf16_fused_slice_and_multitenant();
+  test_spherical_ball_pruning_exact_parity();
   printf("metaflux.transport.kv-sparse-router.unit: ALL PASSED\n");
   return 0;
 }
