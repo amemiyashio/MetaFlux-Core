@@ -127,6 +127,8 @@ static CUresult mf_cuda_materialize_pytorch_baseline_locked(mf_cuda_object* modu
     materialized_variant = UINT32_C(20);
   } else if (strcmp(operation_name, "general-fmha-fwd-coopmat") == 0) {
     materialized_variant = UINT32_C(21);
+  } else if (strcmp(operation_name, "general-fmha-bwd-coopmat") == 0) {
+    materialized_variant = UINT32_C(22);
   }
   if (module_record->remote_id != UINT64_C(0) && module_record->remote_generation != UINT64_C(0) &&
       mf_module_materialized_operation[module_index] == operation &&
@@ -389,7 +391,9 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
   uint64_t fmha_bwd_arg6[4] = {0, 0, 0, 0};
   uint32_t fmha_bwd_arg6_words[4] = {0, 0, 0, 0};
   uint32_t fmha_bwd_rows[4] = {0, 0, 0, 0};
+  uint32_t fmha_bwd_wgs[4] = {0, 0, 0, 0};
   uint32_t fmha_bwd_flags[4] = {0, 0, 0, 0};
+  int fmha_bwd_use_coopmat = 0;
   mf_cuda_pending pending;
   mf_cuda_command command = {MF_CUDA_COMMAND_LAUNCH, 0, {0, 0, 0, 0}, 0};
   uint64_t request_id = UINT64_C(0);
@@ -1727,17 +1731,35 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
         mt_next_block: {
           if (mt_is_lpnorm == 5) {
             const uint32_t ph = mt_block_idx;
+            if (fmha_bwd_use_coopmat != 0 && ph == UINT32_C(1)) {
+              module_record = &mf_cuda_global.modules[function_record->aux];
+              result = mf_cuda_materialize_pytorch_baseline_locked(
+                  module_record, MF_CLIENT_KERNEL_REQUEST_OPERATION_ELEMENTWISE_ADD_F32_V1,
+                  mf_pytorch_baseline_general_fmha_bwd_coopmat_ptx,
+                  sizeof(mf_pytorch_baseline_general_fmha_bwd_coopmat_ptx) - 1U,
+                  "general-fmha-bwd-coopmat");
+              if (result != CUDA_SUCCESS) {
+                mf_cuda_queue_unlock();
+                return result;
+              }
+            }
             normalized_pointers[0] = (CUdeviceptr)fmha_bwd_dsts[ph];
             normalized_buffer_element_counts[0] = fmha_bwd_dst_words[ph];
             normalized_pointers[6] = (CUdeviceptr)fmha_bwd_arg6[ph];
             normalized_buffer_element_counts[6] = fmha_bwd_arg6_words[ph];
-            normalized_element_count = fmha_bwd_rows[ph];
-            normalized_scalars[8] = (uint64_t)fmha_bwd_rows[ph];
+            if (fmha_bwd_use_coopmat != 0 && ph >= UINT32_C(1)) {
+              normalized_element_count = fmha_bwd_wgs[ph];
+              normalized_scalars[8] = (uint64_t)fmha_bwd_wgs[ph];
+              grid_x = fmha_bwd_wgs[ph];
+            } else {
+              normalized_element_count = fmha_bwd_rows[ph];
+              normalized_scalars[8] = (uint64_t)fmha_bwd_rows[ph];
+              grid_x = (fmha_bwd_rows[ph] + UINT32_C(3)) / UINT32_C(4);
+            }
             normalized_scalars[9] = (uint64_t)fmha_bwd_flags[ph];
             block_x = UINT32_C(128);
             block_y = UINT32_C(1);
             block_z = UINT32_C(1);
-            grid_x = (fmha_bwd_rows[ph] + UINT32_C(3)) / UINT32_C(4);
             grid_y = UINT32_C(1);
             grid_z = UINT32_C(1);
             shared_memory_bytes = UINT32_C(0);
@@ -5150,6 +5172,13 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
       fmha_bwd_rows[1] = B * H * M;
       fmha_bwd_rows[2] = B * H * N;
       fmha_bwd_rows[3] = B * H * N;
+      fmha_bwd_use_coopmat =
+          (fmha_dt == UINT32_C(2) && has_bias == UINT32_C(0) && K == Kv &&
+           (K == UINT32_C(64) || K == UINT32_C(128)) && M >= UINT32_C(16) && N >= UINT32_C(16));
+      fmha_bwd_wgs[0] = UINT32_C(0);
+      fmha_bwd_wgs[1] = B * H * ((M + UINT32_C(63)) / UINT32_C(64));
+      fmha_bwd_wgs[2] = B * H * ((N + UINT32_C(63)) / UINT32_C(64));
+      fmha_bwd_wgs[3] = B * H * ((N + UINT32_C(63)) / UINT32_C(64));
       fmha_bwd_flags[0] = base_flags | (UINT32_C(3) << 5) | (o_bshd << 11);
       fmha_bwd_flags[1] = base_flags | (UINT32_C(0) << 5) | (gq_bshd << 11);
       fmha_bwd_flags[2] = base_flags | (UINT32_C(1) << 5) | (gk_bshd << 11);

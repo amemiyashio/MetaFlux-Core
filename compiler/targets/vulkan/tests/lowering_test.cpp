@@ -1432,7 +1432,8 @@ bool valid_general_structured_lowering() {
          validate_one(make_stub("metaflux_general_reduce_strided", strided_copy_params)) &&
          validate_one(make_stub("metaflux_general_fmha_fwd", fmha_fwd_params)) &&
          validate_one(make_stub("metaflux_general_fmha_fwd_coopmat", fmha_fwd_params)) &&
-         validate_one(make_stub("metaflux_general_fmha_bwd", fmha_bwd_params));
+         validate_one(make_stub("metaflux_general_fmha_bwd", fmha_bwd_params)) &&
+         validate_one(make_stub("metaflux_general_fmha_bwd_coopmat", fmha_bwd_params));
 }
 
 int main() {
