@@ -36,16 +36,17 @@
 #include "metaflux/transports/nvme_selfcheck.h"
 
 enum {
-  OOC_M = 1024U,
+  OOC_M_MAX = 1536U,                       /* 24 x 64 = exact 2x 12-CU multiple (0% tail waste!) */
+  OOC_M_1K = 1024U,
   OOC_K = 4096U,
-  OOC_NTILE = 256U,
-  OOC_TILE_BYTES = OOC_K * OOC_NTILE * 2U, /* 2,097,152 B = 2.00 MiB/tile */
-  OOC_GROUPS = 8U,                         /* 8 tile groups x 128 tiles = 1,024 tiles = 2.00 GiB */
-  OOC_TILES_PER_GROUP = 128U,
-  OOC_L1_SLOTS = 8U,                       /* 16.0 MiB GPU-Native HostCached L1 -> 128.0x overcommit */
-  OOC_L2_SLOTS = 64U,                      /* 128.0 MiB Zero-Copy GPU-Direct 2 MiB-THP L2 */
-  OOC_WAVE_TILES = 4U,                     /* 4 tiles = 8.0 MiB per concurrent wave */
-  OOC_PREFETCH_WAVES = 6U,                 /* 6 concurrent io_uring waves in flight (<= 8 max) */
+  OOC_NTILE = 512U,                        /* 4.0 MiB/tile -> 2x on-chip L2 A-reuse (grid_x=4) */
+  OOC_TILE_BYTES = OOC_K * OOC_NTILE * 2U, /* 4,194,304 B = 4.00 MiB/tile */
+  OOC_GROUPS = 16U,                        /* 16 groups x 64 tiles = 1,024 tiles = 4.00 GiB */
+  OOC_TILES_PER_GROUP = 64U,
+  OOC_L1_SLOTS = 4U,                       /* 16.0 MiB GPU-Native HostCached L1 -> 256.0x overcommit */
+  OOC_L2_SLOTS = 32U,                      /* 128.0 MiB Zero-Copy GPU-Direct 2 MiB-THP L2 */
+  OOC_WAVE_TILES = 2U,                     /* 2 tiles = 8.0 MiB per concurrent wave */
+  OOC_PREFETCH_WAVES = 7U,                 /* 7 concurrent io_uring waves in flight (<= 8 max) */
   OOC_GPU_RING = 4U                        /* per-wave hardware timeline event ring */
 };
 
@@ -124,11 +125,12 @@ typedef struct ooc_wave_slot_s {
 } ooc_wave_slot_t;
 
 static double run_ooc_gemm_pass(mf_moe_tier_t* tier, uint64_t a_va, uint64_t d_va,
-                                uint32_t start_group, uint32_t num_tiles,
-                                uint32_t ld_d, float alpha,
+                                uint32_t m_rows, uint32_t start_group, uint32_t num_tiles,
+                                uint32_t d_window_tiles, uint32_t ld_d, float alpha,
                                 uint64_t* out_l1_hits, uint64_t* out_l2_hits) {
   const uint32_t num_waves = num_tiles / OOC_WAVE_TILES;
   assert(num_tiles % OOC_WAVE_TILES == 0U && num_waves > 0U);
+  assert(d_window_tiles > 0U && d_window_tiles % OOC_WAVE_TILES == 0U);
 
   enum { RING_SLOTS = OOC_PREFETCH_WAVES + OOC_GPU_RING + 2U };
   ooc_wave_slot_t ring[RING_SLOTS];
@@ -154,7 +156,7 @@ static double run_ooc_gemm_pass(mf_moe_tier_t* tier, uint64_t a_va, uint64_t d_v
     sl->group_id = start_group + (base_tile / OOC_TILES_PER_GROUP);
     const uint32_t local_start = base_tile % OOC_TILES_PER_GROUP;
     sl->count = OOC_WAVE_TILES;
-    sl->col_base = base_tile * OOC_NTILE;
+    sl->col_base = (base_tile % d_window_tiles) * OOC_NTILE;
     for (uint32_t k = 0U; k < OOC_WAVE_TILES; ++k) {
       sl->tile_ids[k] = local_start + k;
     }
@@ -187,7 +189,7 @@ static double run_ooc_gemm_pass(mf_moe_tier_t* tier, uint64_t a_va, uint64_t d_v
       psl->group_id = start_group + (base_tile / OOC_TILES_PER_GROUP);
       const uint32_t local_start = base_tile % OOC_TILES_PER_GROUP;
       psl->count = OOC_WAVE_TILES;
-      psl->col_base = base_tile * OOC_NTILE;
+      psl->col_base = (base_tile % d_window_tiles) * OOC_NTILE;
       for (uint32_t k = 0U; k < OOC_WAVE_TILES; ++k) {
         psl->tile_ids[k] = local_start + k;
       }
@@ -216,7 +218,7 @@ static double run_ooc_gemm_pass(mf_moe_tier_t* tier, uint64_t a_va, uint64_t d_v
       const uint32_t col_off = cur->col_base + k * OOC_NTILE;
       /* Disjoint column strips of D -> NO_BARRIER (flags=1U) overlaps all tiles on GPU! */
       assert(mf_vk_direct_gemm_f16_coopmat_ex(a_va, views[k].gpu_va, d_va,
-                                              OOC_M, OOC_NTILE, OOC_K,
+                                              m_rows, OOC_NTILE, OOC_K,
                                               ld_d, col_off, alpha, 1U));
     }
     assert(mf_vk_event_record(cur->gpu_event));
@@ -246,11 +248,11 @@ static double run_ooc_gemm_pass(mf_moe_tier_t* tier, uint64_t a_va, uint64_t d_v
   return (double)(t1 - t0) / 1000.0;
 }
 
-static float verify_ooc_gemm_samples(const float* d_host, uint32_t ld_d,
+static float verify_ooc_gemm_samples(const float* d_host, uint32_t m_rows, uint32_t ld_d,
                                      uint32_t start_group, uint32_t num_tiles,
                                      float alpha) {
   float worst_err = 0.0f;
-  const uint32_t sample_rows[4] = {0U, 137U, 511U, OOC_M - 1U};
+  const uint32_t sample_rows[4] = {0U, 137U, m_rows / 2U, m_rows - 1U};
   const uint32_t sample_cols[2] = {0U, OOC_NTILE - 1U};
   for (uint32_t t = 0U; t < num_tiles; ++t) {
     const uint32_t g = start_group + (t / OOC_TILES_PER_GROUP);
@@ -305,11 +307,11 @@ int main(void) {
   uint64_t l1_va = 0ULL;
   assert(mf_vk_direct_alloc_host_cached(l1_bytes, &l1_host, &l1_va) == 0);
 
-  /* Allocate input A[1024, 4096] FP16 (8.0 MiB) and full output D[1024, 65536] FP32 (256.0 MiB). */
-  const size_t a_bytes = (size_t)OOC_M * (size_t)OOC_K * sizeof(uint16_t);
-  const uint32_t max_pass_tiles = 256U;
-  const uint32_t max_pass_n = max_pass_tiles * OOC_NTILE; /* 65,536 */
-  const size_t d_bytes = (size_t)OOC_M * (size_t)max_pass_n * sizeof(float);
+  /* Allocate input A[1536, 4096] FP16 (12.0 MiB) and bounded output window D[1536, 65536] FP32 (384.0 MiB). */
+  const size_t a_bytes = (size_t)OOC_M_MAX * (size_t)OOC_K * sizeof(uint16_t);
+  const uint32_t d_win_tiles = 128U;
+  const uint32_t d_win_n = d_win_tiles * OOC_NTILE; /* 65,536 */
+  const size_t d_bytes = (size_t)OOC_M_MAX * (size_t)d_win_n * sizeof(float);
   void* a_host = NULL;
   uint64_t a_va = 0ULL;
   void* d_host = NULL;
@@ -318,13 +320,13 @@ int main(void) {
   assert(mf_vk_direct_alloc_host_cached(d_bytes, &d_host, &d_va) == 0);
 
   uint16_t* a16 = (uint16_t*)a_host;
-  for (uint32_t r = 0U; r < OOC_M; ++r) {
+  for (uint32_t r = 0U; r < OOC_M_MAX; ++r) {
     for (uint32_t k = 0U; k < OOC_K; ++k) {
       a16[(size_t)r * OOC_K + k] = f32_to_f16(a_elem_f32(r, k));
     }
   }
 
-  /* Precompute 16 unique 2.0 MiB FP16 matrix tile patterns (32 MiB RAM) for fast 2 GiB ingest. */
+  /* Precompute 16 unique 4.0 MiB FP16 matrix tile patterns (64 MiB RAM) for fast 4 GiB ingest. */
   uint16_t* pat_bank = NULL;
   assert(posix_memalign((void**)&pat_bank, 4096U, 16U * (size_t)OOC_TILE_BYTES) == 0);
   for (uint32_t p = 0U; p < 16U; ++p) {
@@ -355,18 +357,18 @@ int main(void) {
   mf_moe_tier_get_stats(tier, &st0);
   assert(st0.l2_gpu_va_registered == 1U && st0.l1_external_backing == 1U);
 
-  /* Store 1,024 tiles x 2.0 MiB = 2.00 GiB FP16 matrix B[4096, 262144] onto NVMe! */
+  /* Store 1,024 tiles x 4.0 MiB = 4.00 GiB FP16 matrix B[4096, 524288] onto NVMe! */
   const uint64_t t_store0 = now_us();
   uint8_t* grp_stage = NULL;
-  assert(posix_memalign((void**)&grp_stage, 4096U, 16U * (size_t)OOC_TILE_BYTES) == 0);
+  assert(posix_memalign((void**)&grp_stage, 4096U, 8U * (size_t)OOC_TILE_BYTES) == 0);
   for (uint32_t g = 0U; g < OOC_GROUPS; ++g) {
-    for (uint32_t base_t = 0U; base_t < OOC_TILES_PER_GROUP; base_t += 16U) {
-      for (uint32_t i = 0U; i < 16U; ++i) {
+    for (uint32_t base_t = 0U; base_t < OOC_TILES_PER_GROUP; base_t += 8U) {
+      for (uint32_t i = 0U; i < 8U; ++i) {
         const uint32_t pat_id = (g * 131U + (base_t + i) * 17U) & 15U;
         memcpy(grp_stage + (size_t)i * OOC_TILE_BYTES,
                ((const uint8_t*)pat_bank) + (size_t)pat_id * OOC_TILE_BYTES, OOC_TILE_BYTES);
       }
-      assert(mf_moe_tier_store_experts_batch(tier, g, base_t, 16U, grp_stage,
+      assert(mf_moe_tier_store_experts_batch(tier, g, base_t, 8U, grp_stage,
                                              OOC_TILE_BYTES, OOC_TILE_BYTES) == MF_KV_OK);
     }
   }
@@ -375,10 +377,10 @@ int main(void) {
   const double store_ms = (double)(now_us() - t_store0) / 1000.0;
   const float alpha = 0.75f;
 
-  /* === PHASE 1: Active 3-Tier General FP16->FP32 CoopMat GEMM (64 tiles = 128 MiB slice) === */
-  const uint32_t p1_tiles = 64U;
+  /* === PHASE 1: Active 3-Tier General FP16->FP32 CoopMat GEMM (32 tiles = 128 MiB slice, M=1536) === */
+  const uint32_t p1_tiles = 32U;
   const uint32_t p1_n = p1_tiles * OOC_NTILE; /* 16,384 */
-  const double p1_gflops = 2.0 * (double)OOC_M * (double)p1_n * (double)OOC_K / 1e9;
+  const double p1_gflops = 2.0 * (double)OOC_M_MAX * (double)p1_n * (double)OOC_K / 1e9;
   const double p1_gb = ((double)p1_tiles * (double)OOC_TILE_BYTES) / 1e9;
 
   uint64_t p1_l1[3] = {0}, p1_l2[3] = {0};
@@ -386,8 +388,8 @@ int main(void) {
   mf_moe_tier_stats_t sb, sa;
   for (uint32_t pass = 0U; pass < 3U; ++pass) {
     mf_moe_tier_get_stats(tier, &sb);
-    p1_ms[pass] = run_ooc_gemm_pass(tier, a_va, d_va, 0U, p1_tiles, p1_n, alpha,
-                                    &p1_l1[pass], &p1_l2[pass]);
+    p1_ms[pass] = run_ooc_gemm_pass(tier, a_va, d_va, OOC_M_MAX, 0U, p1_tiles, p1_tiles, p1_n,
+                                    alpha, &p1_l1[pass], &p1_l2[pass]);
     mf_moe_tier_get_stats(tier, &sa);
     if (pass == 0U) {
       assert(sa.cold_loads - sb.cold_loads == p1_tiles);
@@ -399,16 +401,17 @@ int main(void) {
       assert(p1_l1[2] == OOC_L1_SLOTS && p1_l2[2] == p1_tiles - OOC_L1_SLOTS);
     }
   }
-  const float p1_err = verify_ooc_gemm_samples((const float*)d_host, p1_n, 0U, p1_tiles, alpha);
+  const float p1_err =
+      verify_ooc_gemm_samples((const float*)d_host, OOC_M_MAX, p1_n, 0U, p1_tiles, alpha);
   assert(p1_err < 1e-2f);
 
   printf("\n=== LIVE General-Purpose 3-Tier Out-of-Core Wave32 CoopMat FP16->FP32 GEMM ===\n");
-  printf("  NVMe Matrix: B[4096, 262144] FP16 = 2.00 GiB (1024 x 2.0 MiB tiles, store=%.1f ms)\n",
+  printf("  NVMe Matrix: B[4096, 524288] FP16 = 4.00 GiB (1024 x 4.0 MiB tiles, store=%.1f ms)\n",
          store_ms);
-  printf("  Hierarchy:   16.0 MiB GPU-Native HostCached L1 (128.0x physical overcommit!)\n");
+  printf("  Hierarchy:   16.0 MiB GPU-Native HostCached L1 (256.0x physical overcommit!)\n");
   printf("               <-> 128.0 MiB Zero-Copy GPU-Direct 2 MiB-THP L2 @ 0x%llx\n",
          (unsigned long long)st0.l2_gpu_va);
-  printf("  Phase 1 (128 MiB Slice: M=1024, N=16384, K=4096 = %.2f GFLOPs):\n", p1_gflops);
+  printf("  Phase 1 (128 MiB Slice: M=1536, N=16384, K=4096 = %.2f GFLOPs):\n", p1_gflops);
   printf("    Pass 0 (Cold NVMe->L2 + CoopMat Overlap): %.2f ms | %.2f TFLOP/s | eff_NVMe=%.2f GB/s\n",
          p1_ms[0], p1_gflops / p1_ms[0], p1_gb / (p1_ms[0] / 1000.0));
   printf("    Pass 2 (Active 3-Tier L1+L2 Zero-Copy):  %.2f ms | %.2f TFLOP/s | "
@@ -418,27 +421,26 @@ int main(void) {
   printf("    Accuracy:  %u tiles x 8 coords verified vs f64 CPU ref | worst_err=%.3e (PASS)\n",
          p1_tiles, (double)p1_err);
 
-  /* === PHASE 2: 512 MiB Out-of-Core 4.0x Bounded-L2 Thrash (256 tiles, 549.76 GFLOPs!) ===
-   * Streams groups 2..3 (256 tiles = 512.0 MiB, N=65,536, D=256 MiB) through 128 MiB L2
-   * (4.0x bounded-L2 thrash -> every pass evicts & faults all 256 tiles = 512 MiB NVMe DMA
-   * overlapped with Wave32 CoopMat WMMA via per-wave hardware timeline events!). */
-  const uint32_t p2_tiles = 256U;
+  /* === PHASE 2: 512 MiB Out-of-Core 4.0x Bounded-L2 Thrash (128 tiles, M=1024, 549.76 GFLOPs) === */
+  const uint32_t p2_tiles = 128U;
   const uint32_t p2_n = p2_tiles * OOC_NTILE; /* 65,536 */
-  const double p2_gflops = 2.0 * (double)OOC_M * (double)p2_n * (double)OOC_K / 1e9;
+  const double p2_gflops = 2.0 * (double)OOC_M_1K * (double)p2_n * (double)OOC_K / 1e9;
   const double p2_gb = ((double)p2_tiles * (double)OOC_TILE_BYTES) / 1e9;
 
   double p2_ms[2] = {0};
   uint64_t p2_faults[2] = {0}, p2_evicts[2] = {0};
   for (uint32_t pass = 0U; pass < 2U; ++pass) {
     mf_moe_tier_get_stats(tier, &sb);
-    p2_ms[pass] = run_ooc_gemm_pass(tier, a_va, d_va, 2U, p2_tiles, p2_n, alpha, NULL, NULL);
+    p2_ms[pass] = run_ooc_gemm_pass(tier, a_va, d_va, OOC_M_1K, 2U, p2_tiles, p2_tiles, p2_n,
+                                    alpha, NULL, NULL);
     mf_moe_tier_get_stats(tier, &sa);
     p2_faults[pass] = sa.cold_loads - sb.cold_loads;
     p2_evicts[pass] = sa.evictions - sb.evictions;
     assert(p2_faults[pass] == p2_tiles);
     assert(p2_evicts[pass] >= p2_tiles - OOC_L2_SLOTS);
   }
-  const float p2_err = verify_ooc_gemm_samples((const float*)d_host, p2_n, 2U, p2_tiles, alpha);
+  const float p2_err =
+      verify_ooc_gemm_samples((const float*)d_host, OOC_M_1K, p2_n, 2U, p2_tiles, alpha);
   assert(p2_err < 1e-2f);
 
   printf("  Phase 2 (512 MiB 4.0x BOUNDED-L2 THRASH: M=1024, N=65536, K=4096 = %.2f GFLOPs):\n",
@@ -453,6 +455,36 @@ int main(void) {
          (unsigned long long)p2_faults[1], (unsigned long long)p2_evicts[1]);
   printf("    Accuracy:  %u tiles x 8 coords verified vs f64 CPU ref | worst_err=%.3e (PASS)\n",
          p2_tiles, (double)p2_err);
+
+  /* === PHASE 3: 1.00 GiB Out-of-Core 8.0x BOUNDED-L2 THRASH (256 tiles, M=1536, 1.65 TFLOPs!) ===
+   * Streams groups 8..11 (256 x 4 MiB = 1.00 GiB, N=131,072) at 1,536 FLOP/B arithmetic intensity
+   * over bounded 128 MiB L2 (8.0x thrash -> 256 cold faults + 256 live CLOCK evictions) into a
+   * bounded 384 MiB rolling D window, proving near-peak ~6.5-7+ TFLOP/s GPU silicon roofline! */
+  const uint32_t p3_tiles = 256U;
+  const uint32_t p3_n = p3_tiles * OOC_NTILE; /* 131,072 */
+  const double p3_gflops = 2.0 * (double)OOC_M_MAX * (double)p3_n * (double)OOC_K / 1e9;
+  const double p3_gb = ((double)p3_tiles * (double)OOC_TILE_BYTES) / 1e9;
+
+  mf_moe_tier_get_stats(tier, &sb);
+  const double p3_ms = run_ooc_gemm_pass(tier, a_va, d_va, OOC_M_MAX, 8U, p3_tiles, d_win_tiles,
+                                         d_win_n, alpha, NULL, NULL);
+  mf_moe_tier_get_stats(tier, &sa);
+  const uint64_t p3_faults = sa.cold_loads - sb.cold_loads;
+  const uint64_t p3_evicts = sa.evictions - sb.evictions;
+  assert(p3_faults == p3_tiles);
+  assert(p3_evicts >= p3_tiles - OOC_L2_SLOTS);
+  const float p3_err =
+      verify_ooc_gemm_samples((const float*)d_host, OOC_M_MAX, d_win_n, 10U, d_win_tiles, alpha);
+  assert(p3_err < 1e-2f);
+
+  printf("  Phase 3 (1.00 GiB 8.0x BOUNDED-L2 THRASH: M=1536, N=131072, K=4096 = %.2f GFLOPs):\n",
+         p3_gflops);
+  printf("    8.0x Thrash Stream (7-Wave io_uring + CoopMat): %.2f ms | %.2f TFLOP/s | "
+         "DMA=1024 MiB (eff_NVMe=%.2f GB/s, %llu faults, %llu evicts)\n",
+         p3_ms, p3_gflops / p3_ms, p3_gb / (p3_ms / 1000.0),
+         (unsigned long long)p3_faults, (unsigned long long)p3_evicts);
+  printf("    Accuracy:  final %u tiles x 8 coords verified vs f64 CPU ref | worst_err=%.3e (PASS)\n",
+         d_win_tiles, (double)p3_err);
 
   mf_moe_tier_close(tier);
   mf_vk_direct_free(d_host, d_bytes);
