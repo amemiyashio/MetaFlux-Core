@@ -73,7 +73,7 @@ MF_CUDA_SYMBOL(cuMemsetD2D8Async, 3020, TYPED_STUB, REGULAR, (CUdeviceptr dstDev
 MF_CUDA_SYMBOL(cuPointerGetAttribute, 4000, IMPLEMENTED, REGULAR, (void* data, CUpointer_attribute attribute, CUdeviceptr ptr), (data, attribute, ptr))
 MF_CUDA_SYMBOL(cuPointerGetAttributes, 7000, IMPLEMENTED, REGULAR, (unsigned int numAttributes, CUpointer_attribute* attributes, void** data, CUdeviceptr ptr), (numAttributes, attributes, data, ptr))
 MF_CUDA_SYMBOL(cuFuncGetAttribute, 2020, IMPLEMENTED, REGULAR, (int* pi, CUfunction_attribute attrib, CUfunction hfunc), (pi, attrib, hfunc))
-MF_CUDA_SYMBOL(cuFuncSetAttribute, 9000, TYPED_STUB, REGULAR, (CUfunction hfunc, CUfunction_attribute attrib, int value), (hfunc, attrib, value))
+MF_CUDA_SYMBOL(cuFuncSetAttribute, 9000, IMPLEMENTED, REGULAR, (CUfunction hfunc, CUfunction_attribute attrib, int value), (hfunc, attrib, value))
 MF_CUDA_SYMBOL(cuFuncSetCacheConfig, 3000, TYPED_STUB, REGULAR, (CUfunction hfunc, CUfunc_cache config), (hfunc, config))
 MF_CUDA_SYMBOL(cuFuncSetSharedMemConfig, 4020, TYPED_STUB, REGULAR, (CUfunction hfunc, CUsharedconfig config), (hfunc, config))
 MF_CUDA_SYMBOL(cuDeviceCanAccessPeer, 4000, IMPLEMENTED, REGULAR, (int* canAccessPeer, CUdevice dev, CUdevice peerDev), (canAccessPeer, dev, peerDev))

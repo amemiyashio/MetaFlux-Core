@@ -15,8 +15,8 @@
     "cuda_api_version": 13030,
     "expected_rows": 200,
     "status_counts": {
-      "IMPLEMENTED": 151,
-      "TYPED_STUB": 49
+      "IMPLEMENTED": 152,
+      "TYPED_STUB": 48
     },
     "route_counts": {
       "INIT": 1,

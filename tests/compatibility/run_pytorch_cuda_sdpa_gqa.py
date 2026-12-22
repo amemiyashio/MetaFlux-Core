@@ -189,6 +189,36 @@ def run_application() -> int:
             )
         sdpa_results[name] = {"out": oe, "dq": qe, "dk": ke, "dv": ve}
 
+    # 2b. Wave32 CoopMat FlashAttention-2 forward + backward parity gate (D=64 rectangular causal
+    #     M<N and D=128 non-causal, exercising general-fmha-fwd-coopmat, FillFunctor<uint8>,
+    #     cuFuncSetAttribute dynamic smem, and zero-trip fmha_bwd guards).
+    for name, m_len, n_len, d_hd, causal in [
+        ("fp16_coopmat_73x97x64_causal", 73, 97, 64, True),
+        ("fp16_coopmat_65x81x128_full", 65, 81, 128, False),
+    ]:
+        torch.manual_seed(11)
+        qc = torch.randn(2, 4, m_len, d_hd, dtype=torch.float16, requires_grad=True)
+        kc = torch.randn(2, 4, n_len, d_hd, dtype=torch.float16, requires_grad=True)
+        vc = torch.randn(2, 4, n_len, d_hd, dtype=torch.float16, requires_grad=True)
+        oc = F.scaled_dot_product_attention(qc, kc, vc, is_causal=causal)
+        oc.sum().backward()
+        qg = qc.detach().cuda().requires_grad_(True)
+        kg = kc.detach().cuda().requires_grad_(True)
+        vg = vc.detach().cuda().requires_grad_(True)
+        og = F.scaled_dot_product_attention(qg, kg, vg, is_causal=causal)
+        og.sum().backward()
+        torch.cuda.synchronize()
+        og_c, dq_c, dk_c, dv_c = og.detach().cpu().float(), qg.grad.cpu().float(), kg.grad.cpu().float(), vg.grad.cpu().float()
+        if any(torch.isnan(t).any().item() for t in (og_c, dq_c, dk_c, dv_c)):
+            raise AssertionError(f"SDPA CoopMat {name} produced NaN")
+        oe = (og_c - oc.detach().float()).abs().max().item()
+        qe = (dq_c - qc.grad.float()).abs().max().item()
+        ke = (dk_c - kc.grad.float()).abs().max().item()
+        ve = (dv_c - vc.grad.float()).abs().max().item()
+        if max(oe, qe, ke, ve) > 2e-2:
+            raise AssertionError(f"SDPA CoopMat {name} failed: out={oe:.3e} dq={qe:.3e} dk={ke:.3e} dv={ve:.3e}")
+        sdpa_results[name] = {"out": oe, "dq": qe, "dk": ke, "dv": ve}
+
     # 3. Full unmodified 2-layer 8Q/2KV (4:1 GQA) Llama-3 Mini-LLM using NATIVE
     #    F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True) with ZERO sdpa_kernel wrapper:
     #    - 3a. 5-step BF16 AMP + clip_grad_norm_(1.0) + default AdamW(foreach=True) training

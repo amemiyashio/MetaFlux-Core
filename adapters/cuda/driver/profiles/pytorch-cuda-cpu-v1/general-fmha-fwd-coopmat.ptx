@@ -1,0 +1,35 @@
+.version 9.0
+.target sm_70
+.address_size 64
+.visible .entry metaflux_general_fmha_fwd_coopmat(
+  .param .u64 dst_o,
+  .param .u64 dst_lse,
+  .param .u64 src_q,
+  .param .u64 src_k,
+  .param .u64 src_v,
+  .param .u64 src_bias,
+  .param .u32 total_wgs,
+  .param .u32 flags,
+  .param .u32 scale_bits,
+  .param .u32 num_heads,
+  .param .u32 num_queries,
+  .param .u32 num_keys,
+  .param .u32 head_dim,
+  .param .u32 head_dim_value,
+  .param .u32 o_stride_m,
+  .param .u32 bias_stride_m
+)
+{
+  .reg .u32 %r0;
+  .reg .u64 %rd<6>;
+  ld.param.u64 %rd0, [dst_o];
+  ld.param.u64 %rd1, [dst_lse];
+  ld.param.u64 %rd2, [src_q];
+  ld.param.u64 %rd3, [src_k];
+  ld.param.u64 %rd4, [src_v];
+  ld.param.u64 %rd5, [src_bias];
+  ld.global.u32 %r0, [%rd2];
+  st.global.u32 [%rd0], %r0;
+  st.global.u32 [%rd1], %r0;
+  ret;
+}

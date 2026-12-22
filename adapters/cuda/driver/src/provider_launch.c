@@ -125,6 +125,8 @@ static CUresult mf_cuda_materialize_pytorch_baseline_locked(mf_cuda_object* modu
     materialized_variant = UINT32_C(19);
   } else if (strcmp(operation_name, "general-fmha-bwd") == 0) {
     materialized_variant = UINT32_C(20);
+  } else if (strcmp(operation_name, "general-fmha-fwd-coopmat") == 0) {
+    materialized_variant = UINT32_C(21);
   }
   if (module_record->remote_id != UINT64_C(0) && module_record->remote_generation != UINT64_C(0) &&
       mf_module_materialized_operation[module_index] == operation &&
@@ -2476,6 +2478,9 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
         strstr(kernel_name, "vectorized_elementwise_kernel") != (char*)0 &&
         strstr(kernel_name, "FillFunctor") != (char*)0 &&
         strstr(kernel_name, "FillFunctorIbE") == (char*)0 &&
+        strstr(kernel_name, "FillFunctorIhE") == (char*)0 &&
+        strstr(kernel_name, "FillFunctorIaE") == (char*)0 &&
+        strstr(kernel_name, "FillFunctorIcE") == (char*)0 &&
         kernel_parameters[0] != (void*)0 && kernel_parameters[1] != (void*)0 &&
         kernel_parameters[2] != (void*)0) {
       /* torch fill (zeros/ones/full/fill_): 4-byte int32/float32 writes directly;
@@ -4894,30 +4899,45 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
       const uint32_t flags = fmha_dt | ((uint32_t)fp.custom_mask_type << 2) | (has_bias << 4) |
                              (write_lse << 5) | (q_bshd << 6) | (k_bshd << 7) | (v_bshd << 8) |
                              (bias_has_b << 9) | (bias_has_h << 10) | (bias_has_m << 11);
+      const int use_fmha_coopmat =
+          (fmha_dt == UINT32_C(2) && has_bias == UINT32_C(0) && K == Kv &&
+           (K == UINT32_C(64) || K == UINT32_C(128)) && M >= UINT32_C(16) && N >= UINT32_C(16) &&
+           ((uint32_t)fp.o_strideM & UINT32_C(7)) == UINT32_C(0));
+      const uint32_t q_tiles = (M + UINT32_C(63)) / UINT32_C(64);
+      const uint32_t total_wgs = B * H * q_tiles;
       const uint32_t fvals[10] = {
-          total_rows, flags, scale_bits, H, M, N, K, Kv, (uint32_t)fp.o_strideM, bias_sm,
+          use_fmha_coopmat ? total_wgs : total_rows,
+          flags, scale_bits, H, M, N, K, Kv, (uint32_t)fp.o_strideM, bias_sm,
       };
       for (uint32_t si = UINT32_C(0); si < UINT32_C(10); ++si) {
         normalized_kinds[UINT32_C(6) + si] = MF_CUDA_NORMALIZED_KIND_U32;
         normalized_scalars[UINT32_C(6) + si] = (uint64_t)fvals[si];
         normalized_parameters[UINT32_C(6) + si] = &normalized_scalars[UINT32_C(6) + si];
       }
-      normalized_element_count = total_rows;
+      normalized_element_count = use_fmha_coopmat ? total_wgs : total_rows;
       normalized_element_count_index = UINT32_C(6);
       normalized_entry_total = UINT32_C(16);
       block_x = UINT32_C(128);
       block_y = UINT32_C(1);
       block_z = UINT32_C(1);
-      /* 1 Wave32 (32 lanes) per query row => 4 query rows per 128-thread workgroup. */
-      grid_x = (total_rows + UINT32_C(3)) / UINT32_C(4);
+      if (use_fmha_coopmat) {
+        /* 64 query rows per 128-thread workgroup (4 Wave32s x 16 rows, 16x16x16 WMMA). */
+        grid_x = total_wgs;
+      } else {
+        /* 1 Wave32 (32 lanes) per query row => 4 query rows per 128-thread workgroup. */
+        grid_x = (total_rows + UINT32_C(3)) / UINT32_C(4);
+      }
       grid_y = UINT32_C(1);
       grid_z = UINT32_C(1);
       shared_memory_bytes = UINT32_C(0);
       module_record = &mf_cuda_global.modules[function_record->aux];
       result = mf_cuda_materialize_pytorch_baseline_locked(
           module_record, MF_CLIENT_KERNEL_REQUEST_OPERATION_ELEMENTWISE_ADD_F32_V1,
-          mf_pytorch_baseline_general_fmha_fwd_ptx,
-          sizeof(mf_pytorch_baseline_general_fmha_fwd_ptx) - 1U, "general-fmha-fwd");
+          use_fmha_coopmat ? mf_pytorch_baseline_general_fmha_fwd_coopmat_ptx
+                           : mf_pytorch_baseline_general_fmha_fwd_ptx,
+          use_fmha_coopmat ? (sizeof(mf_pytorch_baseline_general_fmha_fwd_coopmat_ptx) - 1U)
+                           : (sizeof(mf_pytorch_baseline_general_fmha_fwd_ptx) - 1U),
+          use_fmha_coopmat ? "general-fmha-fwd-coopmat" : "general-fmha-fwd");
       if (result != CUDA_SUCCESS) {
         mf_cuda_queue_unlock();
         return result;
@@ -5315,13 +5335,23 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
            strstr(kernel_name, "isnan_kernel_impl") != (char*)0 ||
            strstr(kernel_name, "isfinite_kernel_impl") != (char*)0 ||
            strstr(kernel_name, "logical_not_kernel_cuda") != (char*)0 ||
-           strstr(kernel_name, "FillFunctorIbE") != (char*)0)) ||
+           strstr(kernel_name, "FillFunctorIbE") != (char*)0 ||
+           strstr(kernel_name, "FillFunctorIhE") != (char*)0 ||
+           strstr(kernel_name, "FillFunctorIaE") != (char*)0 ||
+           strstr(kernel_name, "FillFunctorIcE") != (char*)0)) ||
          (strstr(kernel_name, "unrolled_elementwise_kernel") != (char*)0 &&
-          strstr(kernel_name, "FillFunctorIbE") != (char*)0)) &&
+          (strstr(kernel_name, "FillFunctorIbE") != (char*)0 ||
+           strstr(kernel_name, "FillFunctorIhE") != (char*)0 ||
+           strstr(kernel_name, "FillFunctorIaE") != (char*)0 ||
+           strstr(kernel_name, "FillFunctorIcE") != (char*)0))) &&
         kernel_parameters[0] != (void*)0 && kernel_parameters[2] != (void*)0) {
       /* Float/bool unary predicates (isneginf/isposinf/isinf/isnan/isfinite/logical_not)
-         and bool FillFunctorIbE -> general-mask-cond-u8 mode 2. */
-      const int is_fill_b = (strstr(kernel_name, "FillFunctorIbE") != (char*)0);
+         and 1-byte FillFunctor{bool,uint8,int8,char} -> general-mask-cond-u8 mode 2. */
+      const int is_fill_bool = (strstr(kernel_name, "FillFunctorIbE") != (char*)0);
+      const int is_fill_b =
+          is_fill_bool || strstr(kernel_name, "FillFunctorIhE") != (char*)0 ||
+          strstr(kernel_name, "FillFunctorIaE") != (char*)0 ||
+          strstr(kernel_name, "FillFunctorIcE") != (char*)0;
       const int is_lnot = (strstr(kernel_name, "logical_not_kernel_cuda") != (char*)0);
       uint32_t dtype_tag = UINT32_C(0);
       uint32_t src_eb = UINT32_C(4);
@@ -5342,7 +5372,7 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
         if (kernel_parameters[1] != (void*)0) {
           uint8_t fb = 0;
           (void)memcpy(&fb, kernel_parameters[1], sizeof(fb));
-          fill_byte = fb != 0 ? UINT32_C(1) : UINT32_C(0);
+          fill_byte = is_fill_bool != 0 ? (fb != 0 ? UINT32_C(1) : UINT32_C(0)) : (uint32_t)fb;
         }
       } else if (is_lnot != 0) {
         pred_op = UINT32_C(5);

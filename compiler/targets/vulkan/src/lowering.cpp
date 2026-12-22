@@ -2383,6 +2383,7 @@ enum class GeneralStructuredKind {
   mask_cond_u8,
   reduce_strided,
   fmha_fwd,
+  fmha_fwd_coopmat,
   fmha_bwd,
 };
 
@@ -2728,7 +2729,9 @@ GeneralStructuredKind classify_general_structured_kernel(const compiler::Kernel&
     }
     return GeneralStructuredKind::reduce_strided;
   }
-  if (kernel.name == "metaflux_general_fmha_fwd" && kernel.parameters.size() == 16U) {
+  if ((kernel.name == "metaflux_general_fmha_fwd" ||
+       kernel.name == "metaflux_general_fmha_fwd_coopmat") &&
+      kernel.parameters.size() == 16U) {
     for (std::size_t i = 0U; i < 6U; ++i) {
       if (kernel.parameters[i].kind != ParameterKind::BufferU32) {
         return GeneralStructuredKind::none;
@@ -2739,7 +2742,9 @@ GeneralStructuredKind classify_general_structured_kernel(const compiler::Kernel&
         return GeneralStructuredKind::none;
       }
     }
-    return GeneralStructuredKind::fmha_fwd;
+    return kernel.name == "metaflux_general_fmha_fwd_coopmat"
+               ? GeneralStructuredKind::fmha_fwd_coopmat
+               : GeneralStructuredKind::fmha_fwd;
   }
   if (kernel.name == "metaflux_general_fmha_bwd" && kernel.parameters.size() == 16U) {
     for (std::size_t i = 0U; i < 8U; ++i) {
@@ -5821,6 +5826,7 @@ std::string build_general_structured_mlir(const compiler::Kernel& kernel,
         << "          %l_gt = arith.cmpi ugt, %c1_l, %N : i32\n"
         << "          %n_eff = arith.select %l_gt, %N, %c1_l : i32\n"
         << "          %n_eff_idx = arith.index_cast %n_eff : i32 to index\n"
+        << "          %has_n = arith.cmpi ugt, %n_eff, %c0 : i32\n"
         << "          %dq_sm = arith.select %dst_bshd, %hk, %K : i32\n"
         << "          %dq_sh = arith.select %dst_bshd, %K, %mk : i32\n"
         << "          %dq_sb = arith.muli %H, %mk : i32\n"
@@ -5831,7 +5837,8 @@ std::string build_general_structured_mlir(const compiler::Kernel& kernel,
         << "          %dq_row = arith.addi %dq01, %dq2 : i32\n"
         << "          scf.for %d = %c0_idx to %k_idx step %c1_idx {\n"
         << "            %d32 = arith.index_cast %d : index to i32\n"
-        << "            %dq_acc = scf.for %j = %c0_idx to %n_eff_idx step %c1_idx iter_args(%da = %zero64) -> (f64) {\n"
+        << "            %dq_acc = scf.if %has_n -> (f64) {\n"
+        << "              %dq_loop = scf.for %j = %c0_idx to %n_eff_idx step %c1_idx iter_args(%da = %zero64) -> (f64) {\n"
         << "              %j32 = arith.index_cast %j : index to i32\n"
         << "              %kj = arith.muli %j32, %k_sm : i32\n"
         << "              %k_row = arith.addi %k_bh, %kj : i32\n"
@@ -5889,6 +5896,10 @@ std::string build_general_structured_mlir(const compiler::Kernel& kernel,
         << "                scf.yield %da : f64\n"
         << "              }\n"
         << "              scf.yield %nda : f64\n"
+        << "              }\n"
+        << "              scf.yield %dq_loop : f64\n"
+        << "            } else {\n"
+        << "              scf.yield %zero64 : f64\n"
         << "            }\n"
         << "            %dq_sc = arith.mulf %dq_acc, %scale64 : f64\n"
         << "            %dq32 = arith.truncf %dq_sc : f64 to f32\n"
@@ -5930,6 +5941,7 @@ std::string build_general_structured_mlir(const compiler::Kernel& kernel,
         << "          %m_start = arith.select %ms_gt, %M, %m_st1 : i32\n"
         << "          %m_start_idx = arith.index_cast %m_start : i32 to index\n"
         << "          %m_idx = arith.index_cast %M : i32 to index\n"
+        << "          %has_m = arith.cmpi ult, %m_start, %M : i32\n"
         << "          %is_dk = arith.cmpi eq, %mode, %c1 : i32\n"
         << "          scf.if %is_dk {\n"
         << "            %dk_sm = arith.select %dst_bshd, %hk, %K : i32\n"
@@ -5942,7 +5954,8 @@ std::string build_general_structured_mlir(const compiler::Kernel& kernel,
         << "            %dk_row = arith.addi %dk01, %dk2 : i32\n"
         << "            scf.for %d = %c0_idx to %k_idx step %c1_idx {\n"
         << "              %d32 = arith.index_cast %d : index to i32\n"
-        << "              %dk_acc = scf.for %mi = %m_start_idx to %m_idx step %c1_idx iter_args(%da = %zero64) -> (f64) {\n"
+        << "              %dk_acc = scf.if %has_m -> (f64) {\n"
+        << "                %dk_loop = scf.for %mi = %m_start_idx to %m_idx step %c1_idx iter_args(%da = %zero64) -> (f64) {\n"
         << "                %m32 = arith.index_cast %mi : index to i32\n"
         << "                %qm = arith.muli %m32, %q_sm : i32\n"
         << "                %q_row = arith.addi %q_bh, %qm : i32\n"
@@ -6008,6 +6021,10 @@ std::string build_general_structured_mlir(const compiler::Kernel& kernel,
         << "                  scf.yield %da : f64\n"
         << "                }\n"
         << "                scf.yield %nda : f64\n"
+        << "                }\n"
+        << "                scf.yield %dk_loop : f64\n"
+        << "              } else {\n"
+        << "                scf.yield %zero64 : f64\n"
         << "              }\n"
         << "              %dk_sc = arith.mulf %dk_acc, %scale64 : f64\n"
         << "              %dk32 = arith.truncf %dk_sc : f64 to f32\n"
@@ -6025,7 +6042,8 @@ std::string build_general_structured_mlir(const compiler::Kernel& kernel,
         << "            %dv_row = arith.addi %dv01, %dv2 : i32\n"
         << "            scf.for %dv = %c0_idx to %kv_idx step %c1_idx {\n"
         << "              %dv32 = arith.index_cast %dv : index to i32\n"
-        << "              %dv_acc = scf.for %mi = %m_start_idx to %m_idx step %c1_idx iter_args(%da = %zero64) -> (f64) {\n"
+        << "              %dv_acc = scf.if %has_m -> (f64) {\n"
+        << "                %dv_loop = scf.for %mi = %m_start_idx to %m_idx step %c1_idx iter_args(%da = %zero64) -> (f64) {\n"
         << "                %m32 = arith.index_cast %mi : index to i32\n"
         << "                %qm = arith.muli %m32, %q_sm : i32\n"
         << "                %q_row = arith.addi %q_bh, %qm : i32\n"
@@ -6074,6 +6092,10 @@ std::string build_general_structured_mlir(const compiler::Kernel& kernel,
         << "                  scf.yield %da : f64\n"
         << "                }\n"
         << "                scf.yield %nda : f64\n"
+        << "                }\n"
+        << "                scf.yield %dv_loop : f64\n"
+        << "              } else {\n"
+        << "                scf.yield %zero64 : f64\n"
         << "              }\n"
         << "              %dv32_o = arith.truncf %dv_acc : f64 to f32\n"
         << "              %dv_el = arith.addi %dv_row, %dv32 : i32\n";
@@ -9004,6 +9026,767 @@ std::string build_general_fmha_fwd_wave32_spirv_mlir(const compiler::Kernel& ker
   return out.str();
 }
 
+std::string build_general_fmha_fwd_coopmat_spirv_mlir(const compiler::Kernel& kernel) {
+  // Direct SPIR-V 1.6 Wave32 VK_KHR_cooperative_matrix (16x16x16 FP16->FP32) FlashAttention-2:
+  //   Workgroup: 128 threads = 4 Wave32 subgroups, BR=64 query rows/WG (16 rows/wave), BC=32.
+  //   Total On-Chip LDS = 30.25 KiB <= 32 KiB (2 full WGs/CU on RDNA3):
+  //     @shKV       = 64 * 68 i32  = 17,408 B (Q[64,D] prologue -> K[32,D] + V[32,D] tiles)
+  //     @shS        = 4 * 512 i32  =  8,192 B (S[16,32] f32 + portable O rescale/store scratch)
+  //     @shP        = 4 * 320 i32  =  5,120 B (P[16,32] f16, bank-conflict-free stride 20 i32)
+  //     @shRowScale = 64 f32       =    256 B (per-row lazy rescale / final inv_l)
+  //   Zero vendor-specific fragment layout assumptions; supports D=64/128, BHSD/BSHD,
+  //   NoMask/CausalTopLeft/CausalBottomRight, reverse-Q causal scheduling, FlashMLA 6.0-log2
+  //   skip-scale lazy online softmax, coalesced 128-bit uvec4 loads/stores, and exact LSE output.
+  const std::string fn_sym = mlir_symbol(kernel.name);
+  const char* const cmA = "!spirv.coopmatrix<16x16xf16, Subgroup, MatrixA>";
+  const char* const cmB = "!spirv.coopmatrix<16x16xf16, Subgroup, MatrixB>";
+  const char* const cmC = "!spirv.coopmatrix<16x16xf32, Subgroup, MatrixAcc>";
+  const char* const sbI16 = "!spirv.ptr<!spirv.struct<(!spirv.rtarray<i16, stride=2> [0])>, StorageBuffer>";
+  const char* const sbF32 = "!spirv.ptr<!spirv.struct<(!spirv.rtarray<f32, stride=4> [0])>, StorageBuffer>";
+  const char* const sbV4 = "!spirv.ptr<!spirv.struct<(!spirv.rtarray<vector<4xi32>, stride=16> [0])>, StorageBuffer>";
+  const char* const sbI32 = "!spirv.ptr<!spirv.struct<(i32 [0])>, StorageBuffer>";
+  const char* const wgKV = "!spirv.ptr<!spirv.array<4352 x i32>, Workgroup>";
+  const char* const wgS = "!spirv.ptr<!spirv.array<2048 x i32>, Workgroup>";
+  const char* const wgP = "!spirv.ptr<!spirv.array<1280 x i32>, Workgroup>";
+  const char* const wgRS = "!spirv.ptr<!spirv.array<64 x f32>, Workgroup>";
+  const char* const pWgI32 = "!spirv.ptr<i32, Workgroup>";
+  const char* const pWgF32 = "!spirv.ptr<f32, Workgroup>";
+
+  std::ostringstream out;
+  out << "spirv.module Logical Vulkan requires #spirv.vce<v1.6, ["
+      << "Shader, Float16, Int16, StorageBuffer16BitAccess, "
+      << "GroupNonUniform, GroupNonUniformShuffle, "
+      << "VulkanMemoryModel, VulkanMemoryModelDeviceScope, CooperativeMatrixKHR], ["
+      << "SPV_KHR_storage_buffer_storage_class, SPV_KHR_16bit_storage, "
+      << "SPV_KHR_vulkan_memory_model, SPV_KHR_cooperative_matrix]> {\n"
+      << "  spirv.GlobalVariable @__builtin_var_LocalInvocationId__ built_in(\"LocalInvocationId\") : !spirv.ptr<vector<3xi32>, Input>\n"
+      << "  spirv.GlobalVariable @__builtin_var_WorkgroupId__ built_in(\"WorkgroupId\") : !spirv.ptr<vector<3xi32>, Input>\n"
+      << "  spirv.GlobalVariable @shKV : " << wgKV << "\n"
+      << "  spirv.GlobalVariable @shS : " << wgS << "\n"
+      << "  spirv.GlobalVariable @shP : " << wgP << "\n"
+      << "  spirv.GlobalVariable @shRowScale : " << wgRS << "\n"
+      << "  spirv.GlobalVariable @arg0_v4 bind(0, 0) : " << sbV4 << "\n"
+      << "  spirv.GlobalVariable @arg1_f32 bind(0, 1) : " << sbF32 << "\n"
+      << "  spirv.GlobalVariable @arg2_v4 bind(0, 2) : " << sbV4 << "\n"
+      << "  spirv.GlobalVariable @arg3_v4 bind(0, 3) : " << sbV4 << "\n"
+      << "  spirv.GlobalVariable @arg4_v4 bind(0, 4) : " << sbV4 << "\n";
+  for (std::size_t i = 0U; i < 6U; ++i) {
+    out << "  spirv.GlobalVariable @arg" << i << " bind(0, " << i << ") : " << sbI16 << "\n";
+  }
+  for (std::size_t i = 6U; i < 16U; ++i) {
+    out << "  spirv.GlobalVariable @arg" << i << " bind(0, " << i << ") : " << sbI32 << "\n";
+  }
+
+  out << "  spirv.func " << fn_sym << "() \"None\" {\n";
+  for (int t = 0; t < 8; ++t) {
+    out << "    %v_q" << t << " = spirv.Variable : !spirv.ptr<" << cmA << ", Function>\n"
+        << "    %v_o" << t << " = spirv.Variable : !spirv.ptr<" << cmC << ", Function>\n";
+  }
+  for (int c = 0; c < 16; ++c) {
+    out << "    %v_sc" << c << " = spirv.Variable : !spirv.ptr<f32, Function>\n";
+  }
+  out << "    %v_mmax = spirv.Variable : !spirv.ptr<f32, Function>\n"
+      << "    %v_lsum = spirv.Variable : !spirv.ptr<f32, Function>\n"
+      << "    %v_mhalf = spirv.Variable : !spirv.ptr<f32, Function>\n"
+      << "    %v_lhalf = spirv.Variable : !spirv.ptr<f32, Function>\n"
+      << "    %vs0 = spirv.Variable : !spirv.ptr<" << cmC << ", Function>\n"
+      << "    %vs1 = spirv.Variable : !spirv.ptr<" << cmC << ", Function>\n"
+      << "    %v_idx = spirv.Variable : !spirv.ptr<i32, Function>\n"
+      << "    %v_kv = spirv.Variable : !spirv.ptr<i32, Function>\n"
+      << "    %v_tmpv4 = spirv.Variable : !spirv.ptr<vector<4xi32>, Function>\n"
+      << "    %v_tmpv4b = spirv.Variable : !spirv.ptr<vector<4xi32>, Function>\n"
+      << "    %c0 = spirv.Constant 0 : i32\n"
+      << "    %c1 = spirv.Constant 1 : i32\n"
+      << "    %c2 = spirv.Constant 2 : i32\n"
+      << "    %c3 = spirv.Constant 3 : i32\n"
+      << "    %c4 = spirv.Constant 4 : i32\n"
+      << "    %c5 = spirv.Constant 5 : i32\n"
+      << "    %c6 = spirv.Constant 6 : i32\n"
+      << "    %c7 = spirv.Constant 7 : i32\n"
+      << "    %c8 = spirv.Constant 8 : i32\n"
+      << "    %c15 = spirv.Constant 15 : i32\n"
+      << "    %c16 = spirv.Constant 16 : i32\n"
+      << "    %c20 = spirv.Constant 20 : i32\n"
+      << "    %c24 = spirv.Constant 24 : i32\n"
+      << "    %c31 = spirv.Constant 31 : i32\n"
+      << "    %c32 = spirv.Constant 32 : i32\n"
+      << "    %c40 = spirv.Constant 40 : i32\n"
+      << "    %c48 = spirv.Constant 48 : i32\n"
+      << "    %c56 = spirv.Constant 56 : i32\n"
+      << "    %c63 = spirv.Constant 63 : i32\n"
+      << "    %c64 = spirv.Constant 64 : i32\n"
+      << "    %c68 = spirv.Constant 68 : i32\n"
+      << "    %c128 = spirv.Constant 128 : i32\n"
+      << "    %c320 = spirv.Constant 320 : i32\n"
+      << "    %c512 = spirv.Constant 512 : i32\n"
+      << "    %c1088 = spirv.Constant 1088 : i32\n"
+      << "    %c2176 = spirv.Constant 2176 : i32\n"
+      << "    %c3264 = spirv.Constant 3264 : i32\n"
+      << "    %z_f = spirv.Constant 0.000000e+00 : f32\n"
+      << "    %one_f = spirv.Constant 1.000000e+00 : f32\n"
+      << "    %neg_inf = spirv.Constant -3.40282347e+38 : f32\n"
+      << "    %neg_huge = spirv.Constant -1.000000e+37 : f32\n"
+      << "    %log2e = spirv.Constant 1.44269504e+00 : f32\n"
+      << "    %ln2 = spirv.Constant 6.93147182e-01 : f32\n"
+      << "    %skip_thresh = spirv.Constant 6.000000e+00 : f32\n"
+      << "    %z_v4 = spirv.Constant dense<0> : vector<4xi32>\n"
+      << "    %z_cm = spirv.Constant dense<0.000000e+00> : " << cmC << "\n"
+      << "    %lid_ptr = spirv.mlir.addressof @__builtin_var_LocalInvocationId__ : !spirv.ptr<vector<3xi32>, Input>\n"
+      << "    %wid_ptr = spirv.mlir.addressof @__builtin_var_WorkgroupId__ : !spirv.ptr<vector<3xi32>, Input>\n"
+      << "    %shKV = spirv.mlir.addressof @shKV : " << wgKV << "\n"
+      << "    %shS = spirv.mlir.addressof @shS : " << wgS << "\n"
+      << "    %shP = spirv.mlir.addressof @shP : " << wgP << "\n"
+      << "    %shRS = spirv.mlir.addressof @shRowScale : " << wgRS << "\n"
+      << "    %b0_v4 = spirv.mlir.addressof @arg0_v4 : " << sbV4 << "\n"
+      << "    %b1_f32 = spirv.mlir.addressof @arg1_f32 : " << sbF32 << "\n"
+      << "    %b2_v4 = spirv.mlir.addressof @arg2_v4 : " << sbV4 << "\n"
+      << "    %b3_v4 = spirv.mlir.addressof @arg3_v4 : " << sbV4 << "\n"
+      << "    %b4_v4 = spirv.mlir.addressof @arg4_v4 : " << sbV4 << "\n"
+      << "    %lid_v = spirv.Load \"Input\" %lid_ptr : vector<3xi32>\n"
+      << "    %wid_v = spirv.Load \"Input\" %wid_ptr : vector<3xi32>\n"
+      << "    %tid = spirv.CompositeExtract %lid_v[0 : i32] : vector<3xi32>\n"
+      << "    %wid = spirv.CompositeExtract %wid_v[0 : i32] : vector<3xi32>\n"
+      << "    %sg_id = spirv.ShiftRightLogical %tid, %c5 : i32, i32\n"
+      << "    %lane = spirv.BitwiseAnd %tid, %c31 : i32\n"
+      << "    %row_local = spirv.ShiftRightLogical %lane, %c1 : i32, i32\n"
+      << "    %half_id = spirv.BitwiseAnd %lane, %c1 : i32\n"
+      << "    %is_half0 = spirv.IEqual %half_id, %c0 : i32\n"
+      << "    %c_base = spirv.ShiftLeftLogical %half_id, %c4 : i32, i32\n";
+
+  const char* const s_names[10] = {
+      "total_wgs", "flags", "scale_bits", "H", "M", "N", "K", "Kv", "o_sm", "bias_sm"};
+  for (std::size_t si = 0U; si < 10U; ++si) {
+    const std::size_t ai = 6U + si;
+    out << "    %ps" << si << " = spirv.mlir.addressof @arg" << ai << " : " << sbI32 << "\n"
+        << "    %ps" << si << "_0 = spirv.AccessChain %ps" << si << "[%c0] : " << sbI32 << ", i32 -> !spirv.ptr<i32, StorageBuffer>\n"
+        << "    %" << s_names[si] << " = spirv.Load \"StorageBuffer\" %ps" << si << "_0 : i32\n";
+  }
+
+  auto emit_store_v4_shkv = [&](const std::string& pfx, const std::string& v4_ssa,
+                                const std::string& off_ssa) {
+    const char* const offs[4] = {nullptr, "%c1", "%c2", "%c3"};
+    for (int j = 0; j < 4; ++j) {
+      const std::string jt = pfx + "_" + std::to_string(j);
+      out << "        %ex_" << jt << " = spirv.CompositeExtract " << v4_ssa << "[" << j
+          << " : i32] : vector<4xi32>\n";
+      if (j == 0) {
+        out << "        %kp_" << jt << " = spirv.AccessChain %shKV[" << off_ssa << "] : " << wgKV << ", i32 -> " << pWgI32 << "\n";
+      } else {
+        out << "        %ko_" << jt << " = spirv.IAdd " << off_ssa << ", " << offs[j] << " : i32\n"
+            << "        %kp_" << jt << " = spirv.AccessChain %shKV[%ko_" << jt << "] : " << wgKV << ", i32 -> " << pWgI32 << "\n";
+      }
+      out << "        spirv.Store \"Workgroup\" %kp_" << jt << ", %ex_" << jt << " : i32\n";
+    }
+  };
+
+  auto emit_rescale_pair = [&](const std::string& pfx, int i0, int i1) {
+    out << "          %rm0_" << pfx << " = spirv.Load \"Function\" %v_o" << i0 << " : " << cmC << "\n"
+        << "          %rm1_" << pfx << " = spirv.Load \"Function\" %v_o" << i1 << " : " << cmC << "\n"
+        << "          spirv.KHR.CooperativeMatrixStore %shS_p0, %rm0_" << pfx << ", %c32, <RowMajor> : " << pWgI32 << ", " << cmC << ", i32\n"
+        << "          spirv.KHR.CooperativeMatrixStore %shS_p16, %rm1_" << pfx << ", %c32, <RowMajor> : " << pWgI32 << ", " << cmC << ", i32\n"
+        << "          spirv.ControlBarrier <Subgroup>, <Workgroup>, <AcquireRelease|WorkgroupMemory>\n"
+        << "          %rs_" << pfx << " = spirv.Load \"Workgroup\" %rs_ptr : f32\n";
+    for (int c = 0; c < 16; ++c) {
+      const std::string cs = pfx + "_c" + std::to_string(c);
+      out << "          %rc_" << cs << " = spirv.Constant " << c << " : i32\n"
+          << "          %ri_" << cs << " = spirv.IAdd %row_s_off, %rc_" << cs << " : i32\n"
+          << "          %rp_" << cs << " = spirv.AccessChain %shS[%ri_" << cs << "] : " << wgS << ", i32 -> " << pWgI32 << "\n"
+          << "          %rw_" << cs << " = spirv.Load \"Workgroup\" %rp_" << cs << " : i32\n"
+          << "          %rf_" << cs << " = spirv.Bitcast %rw_" << cs << " : i32 to f32\n"
+          << "          %rsf_" << cs << " = spirv.FMul %rf_" << cs << ", %rs_" << pfx << " : f32\n"
+          << "          %rsw_" << cs << " = spirv.Bitcast %rsf_" << cs << " : f32 to i32\n"
+          << "          spirv.Store \"Workgroup\" %rp_" << cs << ", %rsw_" << cs << " : i32\n";
+    }
+    out << "          spirv.ControlBarrier <Subgroup>, <Workgroup>, <AcquireRelease|WorkgroupMemory>\n"
+        << "          %rn0_" << pfx << " = spirv.KHR.CooperativeMatrixLoad %shS_p0, %c32, <RowMajor> : " << pWgI32 << ", i32 -> " << cmC << "\n"
+        << "          %rn1_" << pfx << " = spirv.KHR.CooperativeMatrixLoad %shS_p16, %c32, <RowMajor> : " << pWgI32 << ", i32 -> " << cmC << "\n"
+        << "          spirv.Store \"Function\" %v_o" << i0 << ", %rn0_" << pfx << " : " << cmC << "\n"
+        << "          spirv.Store \"Function\" %v_o" << i1 << ", %rn1_" << pfx << " : " << cmC << "\n"
+        << "          spirv.ControlBarrier <Subgroup>, <Workgroup>, <AcquireRelease|WorkgroupMemory>\n";
+  };
+
+  auto emit_store_out_pair = [&](const std::string& pfx, int i0, int i1, int d_col_v4_off) {
+    out << "      %om0_" << pfx << " = spirv.Load \"Function\" %v_o" << i0 << " : " << cmC << "\n"
+        << "      %om1_" << pfx << " = spirv.Load \"Function\" %v_o" << i1 << " : " << cmC << "\n"
+        << "      spirv.KHR.CooperativeMatrixStore %shS_p0, %om0_" << pfx << ", %c32, <RowMajor> : " << pWgI32 << ", " << cmC << ", i32\n"
+        << "      spirv.KHR.CooperativeMatrixStore %shS_p16, %om1_" << pfx << ", %c32, <RowMajor> : " << pWgI32 << ", " << cmC << ", i32\n"
+        << "      spirv.ControlBarrier <Subgroup>, <Workgroup>, <AcquireRelease|WorkgroupMemory>\n"
+        << "      spirv.mlir.selection {\n"
+        << "        spirv.BranchConditional %my_q_ok, ^so_w_" << pfx << ", ^so_e_" << pfx << "\n"
+        << "      ^so_w_" << pfx << ":\n"
+        << "        %il_" << pfx << " = spirv.Load \"Workgroup\" %rs_ptr : f32\n"
+        << "        %il4_" << pfx << " = spirv.CompositeConstruct %il_" << pfx << ", %il_" << pfx
+        << ", %il_" << pfx << ", %il_" << pfx << " : (f32, f32, f32, f32) -> vector<4xf32>\n";
+    for (int c = 0; c < 16; ++c) {
+      const std::string cs = pfx + "_c" + std::to_string(c);
+      out << "        %oc_" << cs << " = spirv.Constant " << c << " : i32\n"
+          << "        %oi_" << cs << " = spirv.IAdd %row_s_off, %oc_" << cs << " : i32\n"
+          << "        %op_" << cs << " = spirv.AccessChain %shS[%oi_" << cs << "] : " << wgS << ", i32 -> " << pWgI32 << "\n"
+          << "        %ow_" << cs << " = spirv.Load \"Workgroup\" %op_" << cs << " : i32\n"
+          << "        %of_" << cs << " = spirv.Bitcast %ow_" << cs << " : i32 to f32\n";
+    }
+    for (int g = 0; g < 2; ++g) {
+      const int base = g * 8;
+      const std::string gs = pfx + "_g" + std::to_string(g);
+      out << "        %va_" << gs << " = spirv.CompositeConstruct %of_" << pfx << "_c" << (base + 0)
+          << ", %of_" << pfx << "_c" << (base + 1) << ", %of_" << pfx << "_c" << (base + 2)
+          << ", %of_" << pfx << "_c" << (base + 3) << " : (f32, f32, f32, f32) -> vector<4xf32>\n"
+          << "        %vb_" << gs << " = spirv.CompositeConstruct %of_" << pfx << "_c" << (base + 4)
+          << ", %of_" << pfx << "_c" << (base + 5) << ", %of_" << pfx << "_c" << (base + 6)
+          << ", %of_" << pfx << "_c" << (base + 7) << " : (f32, f32, f32, f32) -> vector<4xf32>\n"
+          << "        %sa_" << gs << " = spirv.FMul %va_" << gs << ", %il4_" << pfx << " : vector<4xf32>\n"
+          << "        %sb_" << gs << " = spirv.FMul %vb_" << gs << ", %il4_" << pfx << " : vector<4xf32>\n"
+          << "        %ha_" << gs << " = spirv.FConvert %sa_" << gs << " : vector<4xf32> to vector<4xf16>\n"
+          << "        %hb_" << gs << " = spirv.FConvert %sb_" << gs << " : vector<4xf32> to vector<4xf16>\n"
+          << "        %ia_" << gs << " = spirv.Bitcast %ha_" << gs << " : vector<4xf16> to vector<2xi32>\n"
+          << "        %ib_" << gs << " = spirv.Bitcast %hb_" << gs << " : vector<4xf16> to vector<2xi32>\n"
+          << "        %w0_" << gs << " = spirv.CompositeExtract %ia_" << gs << "[0 : i32] : vector<2xi32>\n"
+          << "        %w1_" << gs << " = spirv.CompositeExtract %ia_" << gs << "[1 : i32] : vector<2xi32>\n"
+          << "        %w2_" << gs << " = spirv.CompositeExtract %ib_" << gs << "[0 : i32] : vector<2xi32>\n"
+          << "        %w3_" << gs << " = spirv.CompositeExtract %ib_" << gs << "[1 : i32] : vector<2xi32>\n"
+          << "        %pk_" << gs << " = spirv.CompositeConstruct %w0_" << gs << ", %w1_" << gs
+          << ", %w2_" << gs << ", %w3_" << gs << " : (i32, i32, i32, i32) -> vector<4xi32>\n"
+          << "        %dv_" << gs << " = spirv.Constant " << (d_col_v4_off + g) << " : i32\n"
+          << "        %gi_" << gs << " = spirv.IAdd %o_row_v4, %dv_" << gs << " : i32\n"
+          << "        %gp_" << gs << " = spirv.AccessChain %b0_v4[%c0, %gi_" << gs << "] : " << sbV4 << ", i32, i32 -> !spirv.ptr<vector<4xi32>, StorageBuffer>\n"
+          << "        spirv.Store \"StorageBuffer\" %gp_" << gs << ", %pk_" << gs << " : vector<4xi32>\n";
+    }
+    out << "        spirv.Branch ^so_e_" << pfx << "\n"
+        << "      ^so_e_" << pfx << ":\n"
+        << "        spirv.mlir.merge\n"
+        << "      }\n"
+        << "      spirv.ControlBarrier <Subgroup>, <Workgroup>, <AcquireRelease|WorkgroupMemory>\n";
+  };
+
+  out << "    %wg_ok = spirv.ULessThan %wid, %total_wgs : i32\n"
+      << "    spirv.mlir.selection {\n"
+      << "      spirv.BranchConditional %wg_ok, ^active_wg, ^done_wg\n"
+      << "    ^active_wg:\n"
+      << "      %mt_sh = spirv.ShiftRightLogical %flags, %c2 : i32, i32\n"
+      << "      %mt = spirv.BitwiseAnd %mt_sh, %c3 : i32\n"
+      << "      %is_tl = spirv.IEqual %mt, %c1 : i32\n"
+      << "      %is_br = spirv.IEqual %mt, %c2 : i32\n"
+      << "      %has_causal = spirv.INotEqual %mt, %c0 : i32\n"
+      << "      %wl_sh = spirv.ShiftRightLogical %flags, %c5 : i32, i32\n"
+      << "      %wl_b = spirv.BitwiseAnd %wl_sh, %c1 : i32\n"
+      << "      %write_lse = spirv.INotEqual %wl_b, %c0 : i32\n"
+      << "      %qb_sh = spirv.ShiftRightLogical %flags, %c6 : i32, i32\n"
+      << "      %qb_b = spirv.BitwiseAnd %qb_sh, %c1 : i32\n"
+      << "      %q_bshd = spirv.INotEqual %qb_b, %c0 : i32\n"
+      << "      %kb_sh = spirv.ShiftRightLogical %flags, %c7 : i32, i32\n"
+      << "      %kb_b = spirv.BitwiseAnd %kb_sh, %c1 : i32\n"
+      << "      %k_bshd = spirv.INotEqual %kb_b, %c0 : i32\n"
+      << "      %vb_sh = spirv.ShiftRightLogical %flags, %c8 : i32, i32\n"
+      << "      %vb_b = spirv.BitwiseAnd %vb_sh, %c1 : i32\n"
+      << "      %v_bshd = spirv.INotEqual %vb_b, %c0 : i32\n"
+      << "      %d128 = spirv.IEqual %K, %c128 : i32\n"
+      << "      %d_vec = spirv.ShiftRightLogical %K, %c3 : i32, i32\n"
+      << "      %d_shift = spirv.Select %d128, %c4, %c3 : i1, i32\n"
+      << "      %d_mask = spirv.ISub %d_vec, %c1 : i32\n"
+      << "      %mp63 = spirv.IAdd %M, %c63 : i32\n"
+      << "      %q_tiles = spirv.ShiftRightLogical %mp63, %c6 : i32, i32\n"
+      << "      %qt_raw = spirv.UMod %wid, %q_tiles : i32\n"
+      << "      %bh_id = spirv.UDiv %wid, %q_tiles : i32\n"
+      << "      %h_id = spirv.UMod %bh_id, %H : i32\n"
+      << "      %b_id = spirv.UDiv %bh_id, %H : i32\n"
+      << "      %qt_m1 = spirv.ISub %q_tiles, %c1 : i32\n"
+      << "      %qt_rev = spirv.ISub %qt_m1, %qt_raw : i32\n"
+      << "      %q_tile = spirv.Select %has_causal, %qt_rev, %qt_raw : i1, i32\n"
+      << "      %wg_q_base = spirv.ShiftLeftLogical %q_tile, %c6 : i32, i32\n"
+      << "      %sg_q_off = spirv.ShiftLeftLogical %sg_id, %c4 : i32, i32\n"
+      << "      %q_row_base = spirv.IAdd %wg_q_base, %sg_q_off : i32\n"
+      << "      %my_q_row = spirv.IAdd %q_row_base, %row_local : i32\n"
+      << "      %my_q_ok = spirv.ULessThan %my_q_row, %M : i32\n"
+      // Vectorized (16-byte uvec4) strides for Q, K, V, and O.
+      << "      %hd_v = spirv.IMul %H, %d_vec : i32\n"
+      << "      %md_v = spirv.IMul %M, %d_vec : i32\n"
+      << "      %nd_v = spirv.IMul %N, %d_vec : i32\n"
+      << "      %q_sm_v = spirv.Select %q_bshd, %hd_v, %d_vec : i1, i32\n"
+      << "      %q_sh_v = spirv.Select %q_bshd, %d_vec, %md_v : i1, i32\n"
+      << "      %q_sb_v = spirv.IMul %H, %md_v : i32\n"
+      << "      %k_sm_v = spirv.Select %k_bshd, %hd_v, %d_vec : i1, i32\n"
+      << "      %k_sh_v = spirv.Select %k_bshd, %d_vec, %nd_v : i1, i32\n"
+      << "      %k_sb_v = spirv.IMul %H, %nd_v : i32\n"
+      << "      %v_sm_v = spirv.Select %v_bshd, %hd_v, %d_vec : i1, i32\n"
+      << "      %v_sh_v = spirv.Select %v_bshd, %d_vec, %nd_v : i1, i32\n"
+      << "      %v_sb_v = spirv.IMul %H, %nd_v : i32\n"
+      << "      %qb0 = spirv.IMul %b_id, %q_sb_v : i32\n"
+      << "      %qb1 = spirv.IMul %h_id, %q_sh_v : i32\n"
+      << "      %q_bh_v = spirv.IAdd %qb0, %qb1 : i32\n"
+      << "      %kb0 = spirv.IMul %b_id, %k_sb_v : i32\n"
+      << "      %kb1 = spirv.IMul %h_id, %k_sh_v : i32\n"
+      << "      %k_bh_v = spirv.IAdd %kb0, %kb1 : i32\n"
+      << "      %vb0 = spirv.IMul %b_id, %v_sb_v : i32\n"
+      << "      %vb1 = spirv.IMul %h_id, %v_sh_v : i32\n"
+      << "      %v_bh_v = spirv.IAdd %vb0, %vb1 : i32\n"
+      << "      %o_sm_v = spirv.ShiftRightLogical %o_sm, %c3 : i32, i32\n"
+      << "      %ob_m = spirv.IMul %M, %o_sm_v : i32\n"
+      << "      %ob0 = spirv.IMul %b_id, %ob_m : i32\n"
+      << "      %ob1 = spirv.IMul %my_q_row, %o_sm_v : i32\n"
+      << "      %ob2 = spirv.IMul %h_id, %d_vec : i32\n"
+      << "      %ob01 = spirv.IAdd %ob0, %ob1 : i32\n"
+      << "      %ob012 = spirv.IAdd %ob01, %ob2 : i32\n"
+      << "      %half_v4 = spirv.ShiftLeftLogical %half_id, %c1 : i32, i32\n"
+      << "      %o_row_v4 = spirv.IAdd %ob012, %half_v4 : i32\n"
+      // Prologue: cooperatively load Q[64, D] into shKV (128-bit uvec4 loads).
+      << "      %tot_q_v = spirv.ShiftLeftLogical %d_vec, %c6 : i32, i32\n"
+      << "      spirv.Store \"Function\" %v_idx, %tid : i32\n"
+      << "      spirv.mlir.loop {\n"
+      << "        spirv.Branch ^ql_hdr\n"
+      << "      ^ql_hdr:\n"
+      << "        %qi = spirv.Load \"Function\" %v_idx : i32\n"
+      << "        %ql_lt = spirv.ULessThan %qi, %tot_q_v : i32\n"
+      << "        spirv.BranchConditional %ql_lt, ^ql_body, ^ql_exit\n"
+      << "      ^ql_body:\n"
+      << "        %qr = spirv.ShiftRightLogical %qi, %d_shift : i32, i32\n"
+      << "        %qdv = spirv.BitwiseAnd %qi, %d_mask : i32\n"
+      << "        %qgr = spirv.IAdd %wg_q_base, %qr : i32\n"
+      << "        %q_in = spirv.ULessThan %qgr, %M : i32\n"
+      << "        spirv.Store \"Function\" %v_tmpv4, %z_v4 : vector<4xi32>\n"
+      << "        spirv.mlir.selection {\n"
+      << "          spirv.BranchConditional %q_in, ^qld_ok, ^qld_end\n"
+      << "        ^qld_ok:\n"
+      << "          %qgo0 = spirv.IMul %qgr, %q_sm_v : i32\n"
+      << "          %qgo1 = spirv.IAdd %q_bh_v, %qgo0 : i32\n"
+      << "          %qgo = spirv.IAdd %qgo1, %qdv : i32\n"
+      << "          %qp = spirv.AccessChain %b2_v4[%c0, %qgo] : " << sbV4 << ", i32, i32 -> !spirv.ptr<vector<4xi32>, StorageBuffer>\n"
+      << "          %qv4 = spirv.Load \"StorageBuffer\" %qp : vector<4xi32>\n"
+      << "          spirv.Store \"Function\" %v_tmpv4, %qv4 : vector<4xi32>\n"
+      << "          spirv.Branch ^qld_end\n"
+      << "        ^qld_end:\n"
+      << "          spirv.mlir.merge\n"
+      << "        }\n"
+      << "        %qlv4 = spirv.Load \"Function\" %v_tmpv4 : vector<4xi32>\n"
+      << "        %qsr = spirv.IMul %qr, %c68 : i32\n"
+      << "        %qsc = spirv.ShiftLeftLogical %qdv, %c2 : i32, i32\n"
+      << "        %qso = spirv.IAdd %qsr, %qsc : i32\n";
+  emit_store_v4_shkv("ql", "%qlv4", "%qso");
+  out << "        spirv.Branch ^ql_cont\n"
+      << "      ^ql_cont:\n"
+      << "        %qi_n = spirv.IAdd %qi, %c128 : i32\n"
+      << "        spirv.Store \"Function\" %v_idx, %qi_n : i32\n"
+      << "        spirv.Branch ^ql_hdr\n"
+      << "      ^ql_exit:\n"
+      << "        spirv.mlir.merge\n"
+      << "      }\n"
+      << "      spirv.ControlBarrier <Workgroup>, <Workgroup>, <AcquireRelease|WorkgroupMemory>\n"
+      // Load persistent Q CoopMat MatrixA fragments into subgroup VGPRs!
+      << "      %q_sh_row = spirv.IMul %sg_id, %c1088 : i32\n";
+  for (int t = 0; t < 4; ++t) {
+    const std::string ts = std::to_string(t);
+    out << "      %qc_" << ts << " = spirv.Constant " << (t * 8) << " : i32\n"
+        << "      %qo_" << ts << " = spirv.IAdd %q_sh_row, %qc_" << ts << " : i32\n"
+        << "      %qcp_" << ts << " = spirv.AccessChain %shKV[%qo_" << ts << "] : " << wgKV << ", i32 -> " << pWgI32 << "\n"
+        << "      %qcm_" << ts << " = spirv.KHR.CooperativeMatrixLoad %qcp_" << ts << ", %c68, <RowMajor> : " << pWgI32 << ", i32 -> " << cmA << "\n"
+        << "      spirv.Store \"Function\" %v_q" << ts << ", %qcm_" << ts << " : " << cmA << "\n";
+  }
+  out << "      spirv.mlir.selection {\n"
+      << "        spirv.BranchConditional %d128, ^q128_on, ^q128_end\n"
+      << "      ^q128_on:\n";
+  for (int t = 4; t < 8; ++t) {
+    const std::string ts = std::to_string(t);
+    out << "        %qc_" << ts << " = spirv.Constant " << (t * 8) << " : i32\n"
+        << "        %qo_" << ts << " = spirv.IAdd %q_sh_row, %qc_" << ts << " : i32\n"
+        << "        %qcp_" << ts << " = spirv.AccessChain %shKV[%qo_" << ts << "] : " << wgKV << ", i32 -> " << pWgI32 << "\n"
+        << "        %qcm_" << ts << " = spirv.KHR.CooperativeMatrixLoad %qcp_" << ts << ", %c68, <RowMajor> : " << pWgI32 << ", i32 -> " << cmA << "\n"
+        << "        spirv.Store \"Function\" %v_q" << ts << ", %qcm_" << ts << " : " << cmA << "\n";
+  }
+  out << "        spirv.Branch ^q128_end\n"
+      << "      ^q128_end:\n"
+      << "        spirv.mlir.merge\n"
+      << "      }\n"
+      << "      spirv.ControlBarrier <Workgroup>, <Workgroup>, <AcquireRelease|WorkgroupMemory>\n";
+
+  for (int t = 0; t < 8; ++t) {
+    out << "      spirv.Store \"Function\" %v_o" << t << ", %z_cm : " << cmC << "\n";
+  }
+  // Helper: compute causal N-limit for any query row index r_ssa.
+  auto emit_causal_lim = [&](const std::string& pfx, const std::string& r_ssa) {
+    out << "      %tl_" << pfx << " = spirv.IAdd " << r_ssa << ", %c1 : i32\n"
+        << "      %brs_" << pfx << " = spirv.IAdd %tl_" << pfx << ", %n_minus_m : i32\n"
+        << "      %brn_" << pfx << " = spirv.SLessThan %brs_" << pfx << ", %c0 : i32\n"
+        << "      %brl_" << pfx << " = spirv.Select %brn_" << pfx << ", %c0, %brs_" << pfx << " : i1, i32\n"
+        << "      %cl0_" << pfx << " = spirv.Select %is_br, %brl_" << pfx << ", %N : i1, i32\n"
+        << "      %cl1_" << pfx << " = spirv.Select %is_tl, %tl_" << pfx << ", %cl0_" << pfx << " : i1, i32\n"
+        << "      %clg_" << pfx << " = spirv.UGreaterThan %cl1_" << pfx << ", %N : i32\n"
+        << "      %" << pfx << " = spirv.Select %clg_" << pfx << ", %N, %cl1_" << pfx << " : i1, i32\n";
+  };
+
+  out << "      spirv.Store \"Function\" %v_mmax, %neg_inf : f32\n"
+      << "      spirv.Store \"Function\" %v_lsum, %z_f : f32\n"
+      << "      %scale = spirv.Bitcast %scale_bits : i32 to f32\n"
+      << "      %scale_log2 = spirv.FMul %scale, %log2e : f32\n"
+      << "      %n_minus_m = spirv.ISub %N, %M : i32\n"
+      << "      %m_m1 = spirv.ISub %M, %c1 : i32\n"
+      << "      %wg_q_end = spirv.IAdd %wg_q_base, %c63 : i32\n"
+      << "      %wg_q_gt = spirv.UGreaterThan %wg_q_end, %m_m1 : i32\n"
+      << "      %wg_max_q = spirv.Select %wg_q_gt, %m_m1, %wg_q_end : i1, i32\n"
+      << "      %sg_q_end = spirv.IAdd %q_row_base, %c15 : i32\n"
+      << "      %sg_q_gt = spirv.UGreaterThan %sg_q_end, %m_m1 : i32\n"
+      << "      %sg_max_q = spirv.Select %sg_q_gt, %m_m1, %sg_q_end : i1, i32\n";
+  emit_causal_lim("kv_limit", "%wg_max_q");
+  emit_causal_lim("sg_kv_limit", "%sg_max_q");
+  emit_causal_lim("row_n_eff", "%my_q_row");
+
+  out << "      %sg_s_base = spirv.IMul %sg_id, %c512 : i32\n"
+      << "      %sg_s_16 = spirv.IAdd %sg_s_base, %c16 : i32\n"
+      << "      %shS_p0 = spirv.AccessChain %shS[%sg_s_base] : " << wgS << ", i32 -> " << pWgI32 << "\n"
+      << "      %shS_p16 = spirv.AccessChain %shS[%sg_s_16] : " << wgS << ", i32 -> " << pWgI32 << "\n"
+      << "      %rl_32 = spirv.ShiftLeftLogical %row_local, %c5 : i32, i32\n"
+      << "      %rs_o0 = spirv.IAdd %sg_s_base, %rl_32 : i32\n"
+      << "      %row_s_off = spirv.IAdd %rs_o0, %c_base : i32\n"
+      << "      %sg_p_base = spirv.IMul %sg_id, %c320 : i32\n"
+      << "      %sg_p_8 = spirv.IAdd %sg_p_base, %c8 : i32\n"
+      << "      %shP_p0 = spirv.AccessChain %shP[%sg_p_base] : " << wgP << ", i32 -> " << pWgI32 << "\n"
+      << "      %shP_p8 = spirv.AccessChain %shP[%sg_p_8] : " << wgP << ", i32 -> " << pWgI32 << "\n"
+      << "      %rl_20 = spirv.IMul %row_local, %c20 : i32\n"
+      << "      %hf_8 = spirv.ShiftLeftLogical %half_id, %c3 : i32, i32\n"
+      << "      %rp_o0 = spirv.IAdd %sg_p_base, %rl_20 : i32\n"
+      << "      %row_p_off = spirv.IAdd %rp_o0, %hf_8 : i32\n"
+      << "      %rs_idx = spirv.IAdd %sg_q_off, %row_local : i32\n"
+      << "      %rs_ptr = spirv.AccessChain %shRS[%rs_idx] : " << wgRS << ", i32 -> " << pWgF32 << "\n"
+      << "      %tot_kv_v = spirv.ShiftLeftLogical %d_vec, %c5 : i32, i32\n"
+      << "      %sg_q_valid = spirv.ULessThan %q_row_base, %M : i32\n"
+      // Main KV loop: kv_start = 0, 32, 64, ... < kv_limit!
+      << "      spirv.Store \"Function\" %v_kv, %c0 : i32\n"
+      << "      spirv.mlir.loop {\n"
+      << "        spirv.Branch ^kv_hdr\n"
+      << "      ^kv_hdr:\n"
+      << "        %kv_start = spirv.Load \"Function\" %v_kv : i32\n"
+      << "        %kv_lt = spirv.ULessThan %kv_start, %kv_limit : i32\n"
+      << "        spirv.BranchConditional %kv_lt, ^kv_body, ^kv_exit\n"
+      << "      ^kv_body:\n"
+      << "        %kv_rem = spirv.ISub %kv_limit, %kv_start : i32\n"
+      << "        %rem_lt = spirv.ULessThan %kv_rem, %c32 : i32\n"
+      << "        %tile_len = spirv.Select %rem_lt, %kv_rem, %c32 : i1, i32\n"
+      // Cooperatively load K[32, D] into shKV[0..31] and V[32, D] into shKV[32..63].
+      << "        spirv.Store \"Function\" %v_idx, %tid : i32\n"
+      << "        spirv.mlir.loop {\n"
+      << "          spirv.Branch ^kvl_hdr\n"
+      << "        ^kvl_hdr:\n"
+      << "          %kvi = spirv.Load \"Function\" %v_idx : i32\n"
+      << "          %kvl_lt = spirv.ULessThan %kvi, %tot_kv_v : i32\n"
+      << "          spirv.BranchConditional %kvl_lt, ^kvl_body, ^kvl_exit\n"
+      << "        ^kvl_body:\n"
+      << "          %kvj = spirv.ShiftRightLogical %kvi, %d_shift : i32, i32\n"
+      << "          %kvdv = spirv.BitwiseAnd %kvi, %d_mask : i32\n"
+      << "          %kv_in = spirv.ULessThan %kvj, %tile_len : i32\n"
+      << "          spirv.Store \"Function\" %v_tmpv4, %z_v4 : vector<4xi32>\n"
+      << "          spirv.Store \"Function\" %v_tmpv4b, %z_v4 : vector<4xi32>\n"
+      << "          spirv.mlir.selection {\n"
+      << "            spirv.BranchConditional %kv_in, ^kvld_ok, ^kvld_end\n"
+      << "          ^kvld_ok:\n"
+      << "            %gpos = spirv.IAdd %kv_start, %kvj : i32\n"
+      << "            %kgo0 = spirv.IMul %gpos, %k_sm_v : i32\n"
+      << "            %kgo1 = spirv.IAdd %k_bh_v, %kgo0 : i32\n"
+      << "            %kgo = spirv.IAdd %kgo1, %kvdv : i32\n"
+      << "            %kp = spirv.AccessChain %b3_v4[%c0, %kgo] : " << sbV4 << ", i32, i32 -> !spirv.ptr<vector<4xi32>, StorageBuffer>\n"
+      << "            %kv4 = spirv.Load \"StorageBuffer\" %kp : vector<4xi32>\n"
+      << "            spirv.Store \"Function\" %v_tmpv4, %kv4 : vector<4xi32>\n"
+      << "            %vgo0 = spirv.IMul %gpos, %v_sm_v : i32\n"
+      << "            %vgo1 = spirv.IAdd %v_bh_v, %vgo0 : i32\n"
+      << "            %vgo = spirv.IAdd %vgo1, %kvdv : i32\n"
+      << "            %vp = spirv.AccessChain %b4_v4[%c0, %vgo] : " << sbV4 << ", i32, i32 -> !spirv.ptr<vector<4xi32>, StorageBuffer>\n"
+      << "            %vv4 = spirv.Load \"StorageBuffer\" %vp : vector<4xi32>\n"
+      << "            spirv.Store \"Function\" %v_tmpv4b, %vv4 : vector<4xi32>\n"
+      << "            spirv.Branch ^kvld_end\n"
+      << "          ^kvld_end:\n"
+      << "            spirv.mlir.merge\n"
+      << "          }\n"
+      << "          %klv4 = spirv.Load \"Function\" %v_tmpv4 : vector<4xi32>\n"
+      << "          %vlv4 = spirv.Load \"Function\" %v_tmpv4b : vector<4xi32>\n"
+      << "          %ksr = spirv.IMul %kvj, %c68 : i32\n"
+      << "          %ksc = spirv.ShiftLeftLogical %kvdv, %c2 : i32, i32\n"
+      << "          %kso = spirv.IAdd %ksr, %ksc : i32\n"
+      << "          %vso = spirv.IAdd %kso, %c2176 : i32\n";
+  emit_store_v4_shkv("kl", "%klv4", "%kso");
+  emit_store_v4_shkv("vl", "%vlv4", "%vso");
+  out << "          spirv.Branch ^kvl_cont\n"
+      << "        ^kvl_cont:\n"
+      << "          %kvi_n = spirv.IAdd %kvi, %c128 : i32\n"
+      << "          spirv.Store \"Function\" %v_idx, %kvi_n : i32\n"
+      << "          spirv.Branch ^kvl_hdr\n"
+      << "        ^kvl_exit:\n"
+      << "          spirv.mlir.merge\n"
+      << "        }\n"
+      << "        spirv.ControlBarrier <Workgroup>, <Workgroup>, <AcquireRelease|WorkgroupMemory>\n"
+      << "        %sg_kv_ok = spirv.ULessThan %kv_start, %sg_kv_limit : i32\n"
+      << "        %sg_work = spirv.LogicalAnd %sg_q_valid, %sg_kv_ok : i1\n"
+      << "        spirv.mlir.selection {\n"
+      << "          spirv.BranchConditional %sg_work, ^sg_do, ^sg_end\n"
+      << "        ^sg_do:\n"
+      // 1. Hardware CoopMat S[16, 32] = Q[16, D] * K[32, D]^T (zero-transpose ColumnMajor K!).
+      << "          spirv.Store \"Function\" %vs0, %z_cm : " << cmC << "\n"
+      << "          spirv.Store \"Function\" %vs1, %z_cm : " << cmC << "\n";
+  auto emit_qk_step = [&](int t) {
+    const std::string ts = std::to_string(t);
+    out << "          %qk_q" << ts << " = spirv.Load \"Function\" %v_q" << ts << " : " << cmA << "\n"
+        << "          %qk_o0_" << ts << " = spirv.Constant " << (t * 8) << " : i32\n"
+        << "          %qk_o1_" << ts << " = spirv.Constant " << (1088 + t * 8) << " : i32\n"
+        << "          %qk_p0_" << ts << " = spirv.AccessChain %shKV[%qk_o0_" << ts << "] : " << wgKV << ", i32 -> " << pWgI32 << "\n"
+        << "          %qk_p1_" << ts << " = spirv.AccessChain %shKV[%qk_o1_" << ts << "] : " << wgKV << ", i32 -> " << pWgI32 << "\n"
+        << "          %qk_k0_" << ts << " = spirv.KHR.CooperativeMatrixLoad %qk_p0_" << ts << ", %c68, <ColumnMajor> : " << pWgI32 << ", i32 -> " << cmB << "\n"
+        << "          %qk_k1_" << ts << " = spirv.KHR.CooperativeMatrixLoad %qk_p1_" << ts << ", %c68, <ColumnMajor> : " << pWgI32 << ", i32 -> " << cmB << "\n"
+        << "          %qk_a0_" << ts << " = spirv.Load \"Function\" %vs0 : " << cmC << "\n"
+        << "          %qk_a1_" << ts << " = spirv.Load \"Function\" %vs1 : " << cmC << "\n"
+        << "          %qk_m0_" << ts << " = spirv.KHR.CooperativeMatrixMulAdd %qk_q" << ts << ", %qk_k0_" << ts << ", %qk_a0_" << ts << " : " << cmA << ", " << cmB << " -> " << cmC << "\n"
+        << "          %qk_m1_" << ts << " = spirv.KHR.CooperativeMatrixMulAdd %qk_q" << ts << ", %qk_k1_" << ts << ", %qk_a1_" << ts << " : " << cmA << ", " << cmB << " -> " << cmC << "\n"
+        << "          spirv.Store \"Function\" %vs0, %qk_m0_" << ts << " : " << cmC << "\n"
+        << "          spirv.Store \"Function\" %vs1, %qk_m1_" << ts << " : " << cmC << "\n";
+  };
+  for (int t = 0; t < 4; ++t) emit_qk_step(t);
+  out << "          spirv.mlir.selection {\n"
+      << "            spirv.BranchConditional %d128, ^qk128_on, ^qk128_end\n"
+      << "          ^qk128_on:\n";
+  for (int t = 4; t < 8; ++t) emit_qk_step(t);
+  out << "            spirv.Branch ^qk128_end\n"
+      << "          ^qk128_end:\n"
+      << "            spirv.mlir.merge\n"
+      << "          }\n"
+      << "          %s0_fin = spirv.Load \"Function\" %vs0 : " << cmC << "\n"
+      << "          %s1_fin = spirv.Load \"Function\" %vs1 : " << cmC << "\n"
+      << "          spirv.KHR.CooperativeMatrixStore %shS_p0, %s0_fin, %c32, <RowMajor> : " << pWgI32 << ", " << cmC << ", i32\n"
+      << "          spirv.KHR.CooperativeMatrixStore %shS_p16, %s1_fin, %c32, <RowMajor> : " << pWgI32 << ", " << cmC << ", i32\n"
+      << "          spirv.ControlBarrier <Subgroup>, <Workgroup>, <AcquireRelease|WorkgroupMemory>\n";
+
+  // 2. FP32 Lazy Skip-Scale Online Softmax (2 paired lanes per row -> 1-op ShuffleXor!).
+  out << "          spirv.Store \"Function\" %v_mhalf, %neg_inf : f32\n";
+  for (int c = 0; c < 16; ++c) {
+    const std::string cs = std::to_string(c);
+    out << "          %scc_" << cs << " = spirv.Constant " << c << " : i32\n"
+        << "          %sc_col_" << cs << " = spirv.IAdd %c_base, %scc_" << cs << " : i32\n"
+        << "          %sc_pos_" << cs << " = spirv.IAdd %kv_start, %sc_col_" << cs << " : i32\n"
+        << "          %sc_in0_" << cs << " = spirv.ULessThan %sc_pos_" << cs << ", %row_n_eff : i32\n"
+        << "          %sc_in_" << cs << " = spirv.LogicalAnd %sc_in0_" << cs << ", %my_q_ok : i1\n"
+        << "          %sc_si_" << cs << " = spirv.IAdd %row_s_off, %scc_" << cs << " : i32\n"
+        << "          %sc_sp_" << cs << " = spirv.AccessChain %shS[%sc_si_" << cs << "] : " << wgS << ", i32 -> " << pWgI32 << "\n"
+        << "          %sc_sw_" << cs << " = spirv.Load \"Workgroup\" %sc_sp_" << cs << " : i32\n"
+        << "          %sc_sf_" << cs << " = spirv.Bitcast %sc_sw_" << cs << " : i32 to f32\n"
+        << "          %sc_sv_" << cs << " = spirv.FMul %sc_sf_" << cs << ", %scale_log2 : f32\n"
+        << "          %sc_v_" << cs << " = spirv.Select %sc_in_" << cs << ", %sc_sv_" << cs << ", %neg_inf : i1, f32\n"
+        << "          spirv.Store \"Function\" %v_sc" << cs << ", %sc_v_" << cs << " : f32\n"
+        << "          %mh_p_" << cs << " = spirv.Load \"Function\" %v_mhalf : f32\n"
+        << "          %mh_gt_" << cs << " = spirv.FOrdGreaterThan %sc_v_" << cs << ", %mh_p_" << cs << " : f32\n"
+        << "          %mh_n_" << cs << " = spirv.Select %mh_gt_" << cs << ", %sc_v_" << cs << ", %mh_p_" << cs << " : i1, f32\n"
+        << "          spirv.Store \"Function\" %v_mhalf, %mh_n_" << cs << " : f32\n";
+  }
+  out << "          %m_half = spirv.Load \"Function\" %v_mhalf : f32\n"
+      << "          %m_peer = spirv.GroupNonUniformShuffleXor <Subgroup> %m_half, %c1 : f32, i32\n"
+      << "          %m_gt = spirv.FOrdGreaterThan %m_peer, %m_half : f32\n"
+      << "          %m_tile = spirv.Select %m_gt, %m_peer, %m_half : i1, f32\n"
+      << "          %mt_ok = spirv.FOrdGreaterThan %m_tile, %neg_huge : f32\n"
+      << "          %valid_row = spirv.LogicalAnd %mt_ok, %my_q_ok : i1\n"
+      << "          %m_max = spirv.Load \"Function\" %v_mmax : f32\n"
+      << "          %l_sum = spirv.Load \"Function\" %v_lsum : f32\n"
+      << "          %l_is0 = spirv.FOrdEqual %l_sum, %z_f : f32\n"
+      << "          %l_pos = spirv.FOrdGreaterThan %l_sum, %z_f : f32\n"
+      << "          %first_act = spirv.LogicalAnd %valid_row, %l_is0 : i1\n"
+      << "          %m_diff = spirv.FSub %m_tile, %m_max : f32\n"
+      << "          %m_jump = spirv.FOrdGreaterThan %m_diff, %skip_thresh : f32\n"
+      << "          %ex0 = spirv.LogicalAnd %valid_row, %l_pos : i1\n"
+      << "          %ex_skip = spirv.LogicalAnd %ex0, %m_jump : i1\n"
+      // Wave32 OR reduction for subgroupAny(exceeds_skip) using ShuffleXor!
+      << "          %orb0 = spirv.Select %ex_skip, %c1, %c0 : i1, i32\n"
+      << "          %or16 = spirv.GroupNonUniformShuffleXor <Subgroup> %orb0, %c16 : i32, i32\n"
+      << "          %orr16 = spirv.BitwiseOr %orb0, %or16 : i32\n"
+      << "          %or8 = spirv.GroupNonUniformShuffleXor <Subgroup> %orr16, %c8 : i32, i32\n"
+      << "          %orr8 = spirv.BitwiseOr %orr16, %or8 : i32\n"
+      << "          %or4 = spirv.GroupNonUniformShuffleXor <Subgroup> %orr8, %c4 : i32, i32\n"
+      << "          %orr4 = spirv.BitwiseOr %orr8, %or4 : i32\n"
+      << "          %or2 = spirv.GroupNonUniformShuffleXor <Subgroup> %orr4, %c2 : i32, i32\n"
+      << "          %orr2 = spirv.BitwiseOr %orr4, %or2 : i32\n"
+      << "          %or1 = spirv.GroupNonUniformShuffleXor <Subgroup> %orr2, %c1 : i32, i32\n"
+      << "          %orr1 = spirv.BitwiseOr %orr2, %or1 : i32\n"
+      << "          %do_rescale = spirv.INotEqual %orr1, %c0 : i32\n"
+      << "          %mt_gt_mm = spirv.FOrdGreaterThan %m_tile, %m_max : f32\n"
+      << "          %m_comb = spirv.Select %mt_gt_mm, %m_tile, %m_max : i1, f32\n"
+      << "          %do_rs_v = spirv.LogicalAnd %do_rescale, %valid_row : i1\n"
+      << "          %mn0 = spirv.Select %do_rs_v, %m_comb, %m_max : i1, f32\n"
+      << "          %m_new = spirv.Select %first_act, %m_tile, %mn0 : i1, f32\n"
+      << "          %dm_rs = spirv.FSub %m_max, %m_new : f32\n"
+      << "          %rs_exp = spirv.GL.Exp2 %dm_rs : f32\n"
+      << "          %rs_pos = spirv.Select %l_pos, %rs_exp, %one_f : i1, f32\n"
+      << "          %rs0 = spirv.Select %do_rs_v, %rs_pos, %one_f : i1, f32\n"
+      << "          %rescale = spirv.Select %first_act, %z_f, %rs0 : i1, f32\n"
+      << "          %wr_rs = spirv.LogicalAnd %do_rescale, %is_half0 : i1\n"
+      << "          spirv.mlir.selection {\n"
+      << "            spirv.BranchConditional %wr_rs, ^wrs_on, ^wrs_end\n"
+      << "          ^wrs_on:\n"
+      << "            spirv.Store \"Workgroup\" %rs_ptr, %rescale : f32\n"
+      << "            spirv.Branch ^wrs_end\n"
+      << "          ^wrs_end:\n"
+      << "            spirv.mlir.merge\n"
+      << "          }\n"
+      << "          spirv.Store \"Function\" %v_lhalf, %z_f : f32\n";
+  for (int c = 0; c < 16; ++c) {
+    const std::string cs = std::to_string(c);
+    out << "          %psc_" << cs << " = spirv.Load \"Function\" %v_sc" << cs << " : f32\n"
+        << "          %pok0_" << cs << " = spirv.FOrdGreaterThan %psc_" << cs << ", %neg_huge : f32\n"
+        << "          %pok_" << cs << " = spirv.LogicalAnd %valid_row, %pok0_" << cs << " : i1\n"
+        << "          %pds_" << cs << " = spirv.FSub %psc_" << cs << ", %m_new : f32\n"
+        << "          %pex_" << cs << " = spirv.GL.Exp2 %pds_" << cs << " : f32\n"
+        << "          %pv_" << cs << " = spirv.Select %pok_" << cs << ", %pex_" << cs << ", %z_f : i1, f32\n"
+        << "          %lh_p_" << cs << " = spirv.Load \"Function\" %v_lhalf : f32\n"
+        << "          %lh_n_" << cs << " = spirv.FAdd %lh_p_" << cs << ", %pv_" << cs << " : f32\n"
+        << "          spirv.Store \"Function\" %v_lhalf, %lh_n_" << cs << " : f32\n";
+  }
+  out << "          %l_half = spirv.Load \"Function\" %v_lhalf : f32\n"
+      << "          %l_peer = spirv.GroupNonUniformShuffleXor <Subgroup> %l_half, %c1 : f32, i32\n"
+      << "          %l_tile = spirv.FAdd %l_half, %l_peer : f32\n"
+      << "          %ls_new = spirv.GL.Fma %l_sum, %rescale, %l_tile : f32\n"
+      << "          %ls_fin = spirv.Select %valid_row, %ls_new, %l_sum : i1, f32\n"
+      << "          %mm_fin = spirv.Select %valid_row, %m_new, %m_max : i1, f32\n"
+      << "          spirv.Store \"Function\" %v_lsum, %ls_fin : f32\n"
+      << "          spirv.Store \"Function\" %v_mmax, %mm_fin : f32\n";
+  // Pack P[16] f32 -> 8 x i32 (16 f16) into shP!
+  for (int g = 0; g < 4; ++g) {
+    const int base = g * 4;
+    const std::string gs = std::to_string(g);
+    out << "          %pf4_" << gs << " = spirv.CompositeConstruct %pv_" << (base + 0)
+        << ", %pv_" << (base + 1) << ", %pv_" << (base + 2) << ", %pv_" << (base + 3)
+        << " : (f32, f32, f32, f32) -> vector<4xf32>\n"
+        << "          %ph4_" << gs << " = spirv.FConvert %pf4_" << gs << " : vector<4xf32> to vector<4xf16>\n"
+        << "          %pi2_" << gs << " = spirv.Bitcast %ph4_" << gs << " : vector<4xf16> to vector<2xi32>\n"
+        << "          %pw0_" << gs << " = spirv.CompositeExtract %pi2_" << gs << "[0 : i32] : vector<2xi32>\n"
+        << "          %pw1_" << gs << " = spirv.CompositeExtract %pi2_" << gs << "[1 : i32] : vector<2xi32>\n"
+        << "          %pc0_" << gs << " = spirv.Constant " << (g * 2 + 0) << " : i32\n"
+        << "          %pc1_" << gs << " = spirv.Constant " << (g * 2 + 1) << " : i32\n"
+        << "          %po0_" << gs << " = spirv.IAdd %row_p_off, %pc0_" << gs << " : i32\n"
+        << "          %po1_" << gs << " = spirv.IAdd %row_p_off, %pc1_" << gs << " : i32\n"
+        << "          %pp0_" << gs << " = spirv.AccessChain %shP[%po0_" << gs << "] : " << wgP << ", i32 -> " << pWgI32 << "\n"
+        << "          %pp1_" << gs << " = spirv.AccessChain %shP[%po1_" << gs << "] : " << wgP << ", i32 -> " << pWgI32 << "\n"
+        << "          spirv.Store \"Workgroup\" %pp0_" << gs << ", %pw0_" << gs << " : i32\n"
+        << "          spirv.Store \"Workgroup\" %pp1_" << gs << ", %pw1_" << gs << " : i32\n";
+  }
+  out << "          spirv.ControlBarrier <Subgroup>, <Workgroup>, <AcquireRelease|WorkgroupMemory>\n"
+      // 3. Lazy per-row O rescale (skipped ~70-90% of tiles via 6.0-log2 threshold!).
+      << "          spirv.mlir.selection {\n"
+      << "            spirv.BranchConditional %do_rescale, ^rs_do, ^rs_end\n"
+      << "          ^rs_do:\n";
+  emit_rescale_pair("01", 0, 1);
+  emit_rescale_pair("23", 2, 3);
+  out << "            spirv.mlir.selection {\n"
+      << "              spirv.BranchConditional %d128, ^rs128_on, ^rs128_end\n"
+      << "            ^rs128_on:\n";
+  emit_rescale_pair("45", 4, 5);
+  emit_rescale_pair("67", 6, 7);
+  out << "              spirv.Branch ^rs128_end\n"
+      << "            ^rs128_end:\n"
+      << "              spirv.mlir.merge\n"
+      << "            }\n"
+      << "            spirv.Branch ^rs_end\n"
+      << "          ^rs_end:\n"
+      << "            spirv.mlir.merge\n"
+      << "          }\n"
+      // 4. Hardware CoopMat O[16, D] += P[16, 32] * V[32, D]!
+      << "          %p0_cm = spirv.KHR.CooperativeMatrixLoad %shP_p0, %c20, <RowMajor> : " << pWgI32 << ", i32 -> " << cmA << "\n"
+      << "          %p1_cm = spirv.KHR.CooperativeMatrixLoad %shP_p8, %c20, <RowMajor> : " << pWgI32 << ", i32 -> " << cmA << "\n";
+  auto emit_pv_step = [&](int t) {
+    const std::string ts = std::to_string(t);
+    out << "          %pv_o0_" << ts << " = spirv.Constant " << (2176 + t * 8) << " : i32\n"
+        << "          %pv_o1_" << ts << " = spirv.Constant " << (3264 + t * 8) << " : i32\n"
+        << "          %pv_p0_" << ts << " = spirv.AccessChain %shKV[%pv_o0_" << ts << "] : " << wgKV << ", i32 -> " << pWgI32 << "\n"
+        << "          %pv_p1_" << ts << " = spirv.AccessChain %shKV[%pv_o1_" << ts << "] : " << wgKV << ", i32 -> " << pWgI32 << "\n"
+        << "          %pv_v0_" << ts << " = spirv.KHR.CooperativeMatrixLoad %pv_p0_" << ts << ", %c68, <RowMajor> : " << pWgI32 << ", i32 -> " << cmB << "\n"
+        << "          %pv_v1_" << ts << " = spirv.KHR.CooperativeMatrixLoad %pv_p1_" << ts << ", %c68, <RowMajor> : " << pWgI32 << ", i32 -> " << cmB << "\n"
+        << "          %pv_a_" << ts << " = spirv.Load \"Function\" %v_o" << ts << " : " << cmC << "\n"
+        << "          %pv_m0_" << ts << " = spirv.KHR.CooperativeMatrixMulAdd %p0_cm, %pv_v0_" << ts << ", %pv_a_" << ts << " : " << cmA << ", " << cmB << " -> " << cmC << "\n"
+        << "          %pv_m1_" << ts << " = spirv.KHR.CooperativeMatrixMulAdd %p1_cm, %pv_v1_" << ts << ", %pv_m0_" << ts << " : " << cmA << ", " << cmB << " -> " << cmC << "\n"
+        << "          spirv.Store \"Function\" %v_o" << ts << ", %pv_m1_" << ts << " : " << cmC << "\n";
+  };
+  for (int t = 0; t < 4; ++t) emit_pv_step(t);
+  out << "          spirv.mlir.selection {\n"
+      << "            spirv.BranchConditional %d128, ^pv128_on, ^pv128_end\n"
+      << "          ^pv128_on:\n";
+  for (int t = 4; t < 8; ++t) emit_pv_step(t);
+  out << "            spirv.Branch ^pv128_end\n"
+      << "          ^pv128_end:\n"
+      << "            spirv.mlir.merge\n"
+      << "          }\n"
+      << "          spirv.Branch ^sg_end\n"
+      << "        ^sg_end:\n"
+      << "          spirv.mlir.merge\n"
+      << "        }\n"
+      << "        spirv.ControlBarrier <Workgroup>, <Workgroup>, <AcquireRelease|WorkgroupMemory>\n"
+      << "        spirv.Branch ^kv_cont\n"
+      << "      ^kv_cont:\n"
+      << "        %kv_nxt = spirv.IAdd %kv_start, %c32 : i32\n"
+      << "        spirv.Store \"Function\" %v_kv, %kv_nxt : i32\n"
+      << "        spirv.Branch ^kv_hdr\n"
+      << "      ^kv_exit:\n"
+      << "        spirv.mlir.merge\n"
+      << "      }\n"
+      // Final normalization + coalesced 128-bit O writeback + optional exact LSE output!
+      << "      spirv.mlir.selection {\n"
+      << "        spirv.BranchConditional %sg_q_valid, ^ep_do, ^ep_end\n"
+      << "      ^ep_do:\n"
+      << "        spirv.mlir.selection {\n"
+      << "          spirv.BranchConditional %is_half0, ^ep_rs, ^ep_rs_end\n"
+      << "        ^ep_rs:\n"
+      << "          %fin_l = spirv.Load \"Function\" %v_lsum : f32\n"
+      << "          %fin_m = spirv.Load \"Function\" %v_mmax : f32\n"
+      << "          %fin_pos = spirv.FOrdGreaterThan %fin_l, %z_f : f32\n"
+      << "          %fin_ok = spirv.LogicalAnd %fin_pos, %my_q_ok : i1\n"
+      << "          %fin_safe = spirv.Select %fin_ok, %fin_l, %one_f : i1, f32\n"
+      << "          %inv_r = spirv.FDiv %one_f, %fin_safe : f32\n"
+      << "          %inv_l = spirv.Select %fin_ok, %inv_r, %z_f : i1, f32\n"
+      << "          spirv.Store \"Workgroup\" %rs_ptr, %inv_l : f32\n"
+      << "          %do_lse = spirv.LogicalAnd %write_lse, %my_q_ok : i1\n"
+      << "          spirv.mlir.selection {\n"
+      << "            spirv.BranchConditional %do_lse, ^lse_do, ^lse_e\n"
+      << "          ^lse_do:\n"
+      << "            %mp31 = spirv.IAdd %M, %c31 : i32\n"
+      << "            %lse_q = spirv.UDiv %mp31, %c32 : i32\n"
+      << "            %lse_dim = spirv.IMul %lse_q, %c32 : i32\n"
+      << "            %lse_bh = spirv.IMul %bh_id, %lse_dim : i32\n"
+      << "            %lse_el = spirv.IAdd %lse_bh, %my_q_row : i32\n"
+      << "            %m_nat = spirv.FMul %fin_m, %ln2 : f32\n"
+      << "            %log_l = spirv.GL.Log %fin_safe : f32\n"
+      << "            %lse_raw = spirv.FAdd %m_nat, %log_l : f32\n"
+      << "            %lse_v = spirv.Select %fin_ok, %lse_raw, %z_f : i1, f32\n"
+      << "            %lse_p = spirv.AccessChain %b1_f32[%c0, %lse_el] : " << sbF32 << ", i32, i32 -> !spirv.ptr<f32, StorageBuffer>\n"
+      << "            spirv.Store \"StorageBuffer\" %lse_p, %lse_v : f32\n"
+      << "            spirv.Branch ^lse_e\n"
+      << "          ^lse_e:\n"
+      << "            spirv.mlir.merge\n"
+      << "          }\n"
+      << "          spirv.Branch ^ep_rs_end\n"
+      << "        ^ep_rs_end:\n"
+      << "          spirv.mlir.merge\n"
+      << "        }\n"
+      << "        spirv.ControlBarrier <Subgroup>, <Workgroup>, <AcquireRelease|WorkgroupMemory>\n";
+  emit_store_out_pair("01", 0, 1, 0);
+  emit_store_out_pair("23", 2, 3, 4);
+  out << "        spirv.mlir.selection {\n"
+      << "          spirv.BranchConditional %d128, ^so128_on, ^so128_end\n"
+      << "        ^so128_on:\n";
+  emit_store_out_pair("45", 4, 5, 8);
+  emit_store_out_pair("67", 6, 7, 12);
+  out << "          spirv.Branch ^so128_end\n"
+      << "        ^so128_end:\n"
+      << "          spirv.mlir.merge\n"
+      << "        }\n"
+      << "        spirv.Branch ^ep_end\n"
+      << "      ^ep_end:\n"
+      << "        spirv.mlir.merge\n"
+      << "      }\n"
+      << "      spirv.Branch ^done_wg\n"
+      << "    ^done_wg:\n"
+      << "      spirv.mlir.merge\n"
+      << "    }\n"
+      << "    spirv.Return\n"
+      << "  }\n"
+      << "  spirv.EntryPoint \"GLCompute\" " << fn_sym
+      << ", @__builtin_var_LocalInvocationId__, @__builtin_var_WorkgroupId__, "
+      << "@shKV, @shS, @shP, @shRowScale, @arg0_v4, @arg1_f32, @arg2_v4, @arg3_v4, @arg4_v4";
+  for (std::size_t i = 0U; i < 16U; ++i) {
+    out << ", @arg" << i;
+  }
+  out << "\n  spirv.ExecutionMode " << fn_sym << " \"LocalSize\", 128, 1, 1\n"
+      << "}\n";
+  return out.str();
+}
+
 LoweringResult emit_general_structured_spirv(const compiler::Kernel& kernel,
                                              GeneralStructuredKind kind,
                                              const std::array<std::uint32_t, 3>& workgroup_size,
@@ -9025,24 +9808,30 @@ LoweringResult emit_general_structured_spirv(const compiler::Kernel& kernel,
     const bool direct_fmha_fwd =
         kind == GeneralStructuredKind::fmha_fwd &&
         workgroup_size[0] == 128U && workgroup_size[1] == 1U && workgroup_size[2] == 1U;
-    if (direct_coopmat || direct_batched_coopmat || direct_f32_bf16_gemm || direct_fmha_fwd) {
+    const bool direct_fmha_fwd_coopmat =
+        kind == GeneralStructuredKind::fmha_fwd_coopmat &&
+        workgroup_size[0] == 128U && workgroup_size[1] == 1U && workgroup_size[2] == 1U;
+    if (direct_coopmat || direct_batched_coopmat || direct_f32_bf16_gemm || direct_fmha_fwd ||
+        direct_fmha_fwd_coopmat) {
       const auto source =
-          direct_fmha_fwd
-              ? build_general_fmha_fwd_wave32_spirv_mlir(kernel)
-              : (direct_coopmat
-                     ? build_general_gemm_f16_coopmat_spirv_mlir(
-                           kernel, kind == GeneralStructuredKind::gemm_bias_f16)
-                     : (direct_batched_coopmat
-                            ? build_general_batched_gemm_f16_coopmat_spirv_mlir(kernel)
-                            : build_general_gemm_f32_bf16_spirv_mlir(
-                                  kernel,
-                                  kind == GeneralStructuredKind::gemm_bf16 ||
-                                      kind == GeneralStructuredKind::gemm_bias_bf16 ||
-                                      kind == GeneralStructuredKind::batched_gemm_bf16,
-                                  kind == GeneralStructuredKind::gemm_bias_f32 ||
-                                      kind == GeneralStructuredKind::gemm_bias_bf16,
-                                  kind == GeneralStructuredKind::batched_gemm_f32 ||
-                                      kind == GeneralStructuredKind::batched_gemm_bf16)));
+          direct_fmha_fwd_coopmat
+              ? build_general_fmha_fwd_coopmat_spirv_mlir(kernel)
+              : (direct_fmha_fwd
+                     ? build_general_fmha_fwd_wave32_spirv_mlir(kernel)
+                     : (direct_coopmat
+                            ? build_general_gemm_f16_coopmat_spirv_mlir(
+                                  kernel, kind == GeneralStructuredKind::gemm_bias_f16)
+                            : (direct_batched_coopmat
+                                   ? build_general_batched_gemm_f16_coopmat_spirv_mlir(kernel)
+                                   : build_general_gemm_f32_bf16_spirv_mlir(
+                                         kernel,
+                                         kind == GeneralStructuredKind::gemm_bf16 ||
+                                             kind == GeneralStructuredKind::gemm_bias_bf16 ||
+                                             kind == GeneralStructuredKind::batched_gemm_bf16,
+                                         kind == GeneralStructuredKind::gemm_bias_f32 ||
+                                             kind == GeneralStructuredKind::gemm_bias_bf16,
+                                         kind == GeneralStructuredKind::batched_gemm_f32 ||
+                                             kind == GeneralStructuredKind::batched_gemm_bf16))));
       mlir::DialectRegistry registry;
       registry.insert<mlir::spirv::SPIRVDialect>();
       mlir::MLIRContext context(registry);
@@ -9078,7 +9867,7 @@ LoweringResult emit_general_structured_spirv(const compiler::Kernel& kernel,
                                           kReflectionBuiltinWorkgroupId |
                                           kReflectionBuiltinWorkgroupSize;
       apply_general_binding_roles(kernel, *module);
-      if (direct_fmha_fwd) {
+      if (direct_fmha_fwd || direct_fmha_fwd_coopmat) {
         module->reflection.argument_roles[1] = kBindingRoleWrite;
       }
       return {.status = LoweringStatus::success, .diagnostic = {}};
@@ -9394,7 +10183,8 @@ LoweringResult lower_kernel(const compiler::Kernel& kernel,
       structured_kind == GeneralStructuredKind::gemm_bias_bf16 ||
       structured_kind == GeneralStructuredKind::batched_gemm_f32 ||
       structured_kind == GeneralStructuredKind::batched_gemm_f16 ||
-      structured_kind == GeneralStructuredKind::batched_gemm_bf16;
+      structured_kind == GeneralStructuredKind::batched_gemm_bf16 ||
+      structured_kind == GeneralStructuredKind::fmha_fwd_coopmat;
   if (!kernel.shared_allocations.empty() || structured_uses_workgroup) {
     requirements.address_space_flags |= kAddressWorkgroup;
   }
