@@ -14,12 +14,12 @@
 typedef struct {
   uint32_t expected_bs;
   uint32_t fired_count;
-  uint8_t seen[20];
+  uint8_t seen[24];
 } cb_check_ctx_t;
 
 static void check_complete_cb(uint32_t item_idx, uint32_t bytes_transferred, void* arg) {
   cb_check_ctx_t* c = (cb_check_ctx_t*)arg;
-  assert(item_idx < 20U);
+  assert(item_idx < 24U);
   assert(bytes_transferred == c->expected_bs);
   assert(c->seen[item_idx] == 0U);
   c->seen[item_idx] = 1U;
@@ -45,7 +45,7 @@ static void run_batch_roundtrip(mf_nvme_io_engine_t engine) {
   cfg.write_ioprio_low = 1U;
   cfg.use_o_direct = 1U;
 
-  const uint32_t nchunks = 20U; /* Exceeds read_qd/write_qd to exercise multi-wave submit+finish */
+  const uint32_t nchunks = 24U; /* Exceeds read_qd/write_qd to exercise 8-wave submit+finish */
   const uint32_t bs = cfg.chunk_bytes;
   mf_blockio_t* io = NULL;
   assert(mf_blockio_open(tmpl, (uint64_t)nchunks * bs, &cfg, &io) == 0);
@@ -58,8 +58,8 @@ static void run_batch_roundtrip(mf_nvme_io_engine_t engine) {
     memset(rbuf + (size_t)i * bs, 0, bs);
   }
 
-  mf_kv_chunk_req_v1 wreqs[20], rreqs[20];
-  mf_kv_status_v1 statuses[20];
+  mf_kv_chunk_req_v1 wreqs[24], rreqs[24];
+  mf_kv_status_v1 statuses[24];
   for (uint32_t i = 0U; i < nchunks; ++i) {
     wreqs[i] = (mf_kv_chunk_req_v1){(uint64_t)i * bs, wbuf + (size_t)i * bs, bs, 0U, 1000ULL + i};
     rreqs[i] = (mf_kv_chunk_req_v1){(uint64_t)i * bs, rbuf + (size_t)i * bs, bs, 0U, 2000ULL + i};
@@ -92,30 +92,30 @@ static void run_batch_roundtrip(mf_nvme_io_engine_t engine) {
     assert(memcmp(wbuf + (size_t)i * bs, rbuf + (size_t)i * bs, bs) == 0);
   }
 
-  /* Verify 4-wave concurrent multi-batch overlap (depth-4 QD saturation) + 5th wave -EBUSY! */
+  /* Verify 8-wave concurrent multi-batch overlap (depth-8 QD saturation) + 9th wave -EBUSY! */
   {
-    mf_kv_batch_v1 mw[4];
-    mf_kv_status_v1 mstat[4][5];
-    uint32_t mcnt[4] = {5U, 5U, 5U, 5U};
-    cb_check_ctx_t mcb[4];
+    mf_kv_batch_v1 mw[8];
+    mf_kv_status_v1 mstat[8][3];
+    uint32_t mcnt[8] = {3U, 3U, 3U, 3U, 3U, 3U, 3U, 3U};
+    cb_check_ctx_t mcb[8];
     memset(rbuf, 0, (size_t)nchunks * bs);
-    for (uint32_t w = 0U; w < 4U; ++w) {
+    for (uint32_t w = 0U; w < 8U; ++w) {
       memset(&mcb[w], 0, sizeof(mcb[w]));
       mcb[w].expected_bs = bs;
-      mw[w] = (mf_kv_batch_v1){&rreqs[w * 5U], &mcnt[w], 5U, MF_KV_IO_READ, mstat[w],
+      mw[w] = (mf_kv_batch_v1){&rreqs[w * 3U], &mcnt[w], 3U, MF_KV_IO_READ, mstat[w],
                                mf_os_monotonic_ns() + UINT64_C(5000000000)};
       assert(mf_blockio_submit(io, &mw[w]) == 0);
     }
-    /* 5th simultaneous wave must cleanly report -EBUSY. */
+    /* 9th simultaneous wave must cleanly report -EBUSY. */
     uint32_t extra_cnt = 1U;
     mf_kv_status_v1 extra_st;
     mf_kv_batch_v1 extra_b = {rreqs, &extra_cnt, 1U, MF_KV_IO_READ, &extra_st, 0ULL};
     assert(mf_blockio_submit(io, &extra_b) == -EBUSY);
-    for (uint32_t w = 0U; w < 4U; ++w) {
+    for (uint32_t w = 0U; w < 8U; ++w) {
       assert(mf_blockio_finish_cb(io, &mw[w], check_complete_cb, &mcb[w]) == 0);
-      assert(mcb[w].fired_count == 5U);
-      for (uint32_t j = 0U; j < 5U; ++j) {
-        const uint32_t idx = w * 5U + j;
+      assert(mcb[w].fired_count == 3U);
+      for (uint32_t j = 0U; j < 3U; ++j) {
+        const uint32_t idx = w * 3U + j;
         assert(mcb[w].seen[j] == 1U);
         assert(mstat[w][j].code == MF_KV_IO_SUCCESS);
         assert(memcmp(wbuf + (size_t)idx * bs, rbuf + (size_t)idx * bs, bs) == 0);

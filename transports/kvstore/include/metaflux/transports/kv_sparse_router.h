@@ -65,10 +65,10 @@ typedef struct mf_kv_sparse_pipeline_s {
   uint64_t overlap_launches;
 } mf_kv_sparse_pipeline_t;
 
-/* Multi-depth (up to 4 concurrent io_uring waves) lookahead pipeline controller:
+/* Multi-depth (up to 8 concurrent io_uring waves) lookahead pipeline controller:
  * keeps L+1..L+depth concurrently in flight in the NVMe controller so the multi-channel
  * WD_BLACK SN7100 1TB never drains to QD=0 between layers (ideal with GPU-Direct L2!). */
-#define MF_SPARSE_PIPELINE_MAX_DEPTH 4U
+#define MF_SPARSE_PIPELINE_MAX_DEPTH 8U
 
 typedef struct mf_kv_sparse_pipeline_deep_s {
   mf_kv_pager_t* pager;

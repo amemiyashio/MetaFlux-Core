@@ -956,7 +956,7 @@ int main(void) {
        * WMMA (bit 14 = 16384U) + NO_BARRIER (bit 15 = 32768U) eliminates all 28 combine
        * dispatches, all 56 pipeline barriers, and all 28 synchronous host waits! */
       mf_vk_queue_set_graph_async(true);
-      enum { DEEP_DEPTH = 4U };
+      enum { DEEP_DEPTH = 8U };
       mf_kv_sparse_pipeline_deep_t pipe2;
       mf_kv_sparse_pipeline_deep_init(&pipe2, pager2, router2, DEEP_DEPTH);
       uint32_t pushed = 0U;

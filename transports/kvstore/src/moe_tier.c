@@ -447,11 +447,11 @@ int mf_moe_tier_open(const mf_moe_tier_opts_t* opts, mf_moe_tier_t** out_tier) {
     t->experts[i].nvme_offset = (uint64_t)i * (uint64_t)t->expert_bytes_aligned;
   }
 
-  /* Ensure Top-K expert waves submit in a single io_uring wave and avoid
-   * spinning SQPOLL kthread CPU contention unless explicitly opted in. */
+  /* Ensure up to 8 concurrent Top-K expert waves stay in flight without draining
+   * NVMe QD to 0 between layers, and avoid SQPOLL kthread CPU contention by default. */
   mf_nvme_optimal_config_v1 io_cfg = t->config;
-  if (io_cfg.read_qd < 64U) io_cfg.read_qd = 64U;
-  if (io_cfg.write_qd < 32U) io_cfg.write_qd = 32U;
+  if (io_cfg.read_qd < 128U) io_cfg.read_qd = 128U;
+  if (io_cfg.write_qd < 64U) io_cfg.write_qd = 64U;
   const char* sqp_env = getenv("METAFLUX_NVME_SQPOLL");
   if (sqp_env == NULL || strcmp(sqp_env, "1") != 0) {
     io_cfg.use_sqpoll = 0U;

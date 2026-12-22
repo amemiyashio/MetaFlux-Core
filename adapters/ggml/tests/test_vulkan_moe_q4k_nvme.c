@@ -547,23 +547,23 @@ int main(void) {
       const uint64_t t0 = now_us();
 
       /* Keep Vulkan-Uni in graph_async mode across all MoE layers AND keep
-       * depth-3 (up to 24 experts = 20.25 MiB) concurrently in flight in io_uring
-       * so WD_BLACK SN7100 never drains to QD=0 between MoE layers! */
+       * depth-6 (up to 48 experts = 40.5 MiB) concurrently in flight in io_uring
+       * so WD_BLACK SN7100 stays at peak multi-channel saturation! */
       mf_vk_queue_set_graph_async(true);
-      enum { MOE3_DEPTH = 3U };
-      mf_moe_prefetch_handle_t ph3[4];
+      enum { MOE3_DEPTH = 6U };
+      mf_moe_prefetch_handle_t ph3[8];
       uint32_t m_pushed = 0U;
       while (m_pushed < MOE3_DEPTH && m_pushed < moe3_layers) {
         assert(mf_moe_tier_begin_prefetch(tier3, m_pushed, routed3[m_pushed], MOE_TOPK,
-                                          0ULL, &ph3[m_pushed & 3U]) == MF_KV_OK);
+                                          0ULL, &ph3[m_pushed & 7U]) == MF_KV_OK);
         m_pushed++;
       }
       for (uint32_t l = 0U; l < moe3_layers; ++l) {
         mf_moe_expert_view_t views3[MOE_TOPK];
-        assert(mf_moe_tier_finish_prefetch(tier3, &ph3[l & 3U], views3) == MF_KV_OK);
+        assert(mf_moe_tier_finish_prefetch(tier3, &ph3[l & 7U], views3) == MF_KV_OK);
         if (m_pushed < moe3_layers) {
           assert(mf_moe_tier_begin_prefetch(tier3, m_pushed, routed3[m_pushed], MOE_TOPK,
-                                            0ULL, &ph3[m_pushed & 3U]) == MF_KV_OK);
+                                            0ULL, &ph3[m_pushed & 7U]) == MF_KV_OK);
           m_pushed++;
         }
 

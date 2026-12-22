@@ -10,7 +10,7 @@
 #include <unistd.h>
 
 #define MF_BLOCKIO_MAX_REG_BUFS 64U
-#define MF_BLOCKIO_MAX_WAVES 4U
+#define MF_BLOCKIO_MAX_WAVES 8U
 
 typedef struct {
   const mf_kv_batch_v1* batch;
