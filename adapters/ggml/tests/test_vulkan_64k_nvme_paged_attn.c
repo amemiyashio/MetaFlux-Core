@@ -729,14 +729,14 @@ int main(void) {
   rmdir(pager_dir);
 
   /* ============================================================================
-   * Phase 2: EXTREME OVERCOMMIT 256K-Context (262,144 tokens x 28 layers =
-   * 14.00 GiB F16-equiv / 5.69 GiB K=Q8_0, V=Q4_0) streaming through a strictly
-   * bounded 4.0 MiB (76-slot) GPU L1 slab (3,715x F16-equiv / 1,509x physical
-   * virtual overcommit) + 128 MiB Zero-Copy GPU-Direct Host-DRAM L2 BDA!
+   * Phase 2 & 3: EXTREME OVERCOMMIT 256K-Context (14.00 GiB F16-eq -> 3,715x) &
+   * 1M-Context (1,048,576 tokens x 28 layers = 56.00 GiB F16-eq / 22.75 GiB
+   * K=Q8_0, V=Q4_0 -> 14,860x F16-equiv / 6,036x physical virtual overcommit!)
+   * streaming through a strictly bounded 3.86 MiB (76-slot) GPU L1 slab +
+   * 128 MiB Zero-Copy GPU-Direct Host-DRAM L2 BDA!
    * ============================================================================ */
-  {
+  for (int kv_tier_case = 0; kv_tier_case < 2; ++kv_tier_case) {
     enum {
-      V256_VIRTUAL_PAGES = 4096U, /* 262,144 tokens = 256K */
       V256_HOT_SLOTS = 76U,       /* 76 x 52 KiB = 3.86 MiB (< 4.0 MiB GPU L1 slab) */
       V256_K_ROW_BYTES = 136U,    /* 4 x 34 B Q8_0 blocks */
       V256_V_ROW_BYTES = 72U,     /* 4 x 18 B Q4_0 blocks */
@@ -744,9 +744,12 @@ int main(void) {
       V256_V_PAGE_BYTES = N_HEAD_KV * PAGE_TOKENS * V256_V_ROW_BYTES, /* 18,432 B */
       V256_PAGE_BYTES = V256_K_PAGE_BYTES + V256_V_PAGE_BYTES         /* 53,248 B = 52 KiB */
     };
+    const uint32_t v_pages = (kv_tier_case == 0) ? 4096U : 16384U; /* 256K / 1M tokens */
+    const char* ctx_label = (kv_tier_case == 0) ? "256K" : "1M";
 
     char p256_tmpl[512];
-    char* p256_dir = make_temp_dir(p256_tmpl, sizeof(p256_tmpl), "256k_l2zc");
+    char* p256_dir = make_temp_dir(p256_tmpl, sizeof(p256_tmpl),
+                                   (kv_tier_case == 0) ? "256k_l2zc" : "1m_l2zc");
     assert(p256_dir != NULL);
 
     mf_kv_pager_opts_t popts2;
@@ -774,30 +777,31 @@ int main(void) {
     ropts2.sink_pages = SINK_PAGES;
     ropts2.recent_pages = RECENT_PAGES;
     ropts2.min_sparse_ctx_tokens = 8192U;
-    ropts2.max_indexed_pages = 131072U;
+    ropts2.max_indexed_pages = (kv_tier_case == 0) ? 131072U : 1048576U;
     mf_kv_sparse_router_t* router2 = NULL;
     assert(mf_kv_sparse_router_create(&ropts2, pager2, &router2) == MF_KV_OK && router2 != NULL);
     mf_kv_sparse_router_set_approx_scores(router2, 1);
 
-    /* Quantize deterministic 256K KV page into native 52 KiB (K=Q8_0, V=Q4_0) layout. */
-    const uint64_t seq2 = 262144ULL;
+    /* Quantize deterministic 256K / 1M KV page into native 52 KiB (K=Q8_0, V=Q4_0) layout. */
+    const uint64_t seq2 = (uint64_t)v_pages * (uint64_t)PAGE_TOKENS;
     uint8_t* stage2 = NULL;
     assert(posix_memalign((void**)&stage2, 4096U, (size_t)POPULATED_PER_LAYER * V256_PAGE_BYTES) == 0);
-    uint8_t* is_pop2 = (uint8_t*)calloc(V256_VIRTUAL_PAGES, 1U);
+    uint8_t* is_pop2 = (uint8_t*)calloc(v_pages, 1U);
     assert(is_pop2 != NULL);
 
     uint64_t t_setup2 = now_us();
     uint32_t total_pop2 = 0U;
     for (uint32_t l = 0U; l < N_LAYERS; ++l) {
-      memset(is_pop2, 0, V256_VIRTUAL_PAGES);
+      memset(is_pop2, 0, v_pages);
       for (uint32_t c = 0U; c < SINK_PAGES; ++c) is_pop2[c] = 1U;
-      for (uint32_t c = V256_VIRTUAL_PAGES - RECENT_PAGES; c < V256_VIRTUAL_PAGES; ++c) is_pop2[c] = 1U;
-      const uint32_t needle2 = 256U + 120U * l; /* tokens 16,384 .. 223,744 across 256K */
+      for (uint32_t c = v_pages - RECENT_PAGES; c < v_pages; ++c) is_pop2[c] = 1U;
+      const uint32_t needle2 = (kv_tier_case == 0) ? (256U + 120U * l) : (1024U + 500U * l);
       is_pop2[needle2] = 1U;
       uint32_t h_added = 0U;
+      const uint32_t h_stride = (kv_tier_case == 0) ? 72U : 240U;
       for (uint32_t h = 0U; h < 256U && h_added < HAYSTACK_POPULATED; ++h) {
-        uint32_t c = 16U + h * 72U + (l % 7U);
-        if (c < V256_VIRTUAL_PAGES - RECENT_PAGES && !is_pop2[c]) {
+        uint32_t c = 16U + h * h_stride + (l % 7U);
+        if (c < v_pages - RECENT_PAGES && !is_pop2[c]) {
           is_pop2[c] = 1U;
           h_added++;
         }
@@ -811,10 +815,13 @@ int main(void) {
       void* batch_ptrs[POPULATED_PER_LAYER];
       uint32_t bn = 0U;
 
-      for (uint32_t c = 0U; c < V256_VIRTUAL_PAGES; ++c) {
+      float lm2_neg[HEAD_DIM];
+      for (uint32_t d = 0U; d < HEAD_DIM; ++d) lm2_neg[d] = -0.25f * q_dir2[d];
+
+      for (uint32_t c = 0U; c < v_pages; ++c) {
         mf_vkv_page_id_t pid = {seq2, l, c};
-        float lm2[HEAD_DIM];
         if (is_pop2[c]) {
+          float lm2[HEAD_DIM];
           uint8_t* pbuf = stage2 + (size_t)bn * V256_PAGE_BYTES;
           uint8_t* kb = pbuf;
           uint8_t* vb = pbuf + V256_K_PAGE_BYTES;
@@ -885,10 +892,10 @@ int main(void) {
           bn++;
           const float scale_lm = (c == needle2) ? 16.0f : (0.1f + (float)(c & 31U) * 0.01f);
           for (uint32_t d = 0U; d < HEAD_DIM; ++d) lm2[d] = q_dir2[d] * scale_lm;
+          assert(mf_kv_sparse_router_register_page(router2, pid, lm2, PAGE_TOKENS) == MF_KV_OK);
         } else {
-          for (uint32_t d = 0U; d < HEAD_DIM; ++d) lm2[d] = -0.25f * q_dir2[d];
+          assert(mf_kv_sparse_router_register_page(router2, pid, lm2_neg, PAGE_TOKENS) == MF_KV_OK);
         }
-        assert(mf_kv_sparse_router_register_page(router2, pid, lm2, PAGE_TOKENS) == MF_KV_OK);
       }
       assert(bn == POPULATED_PER_LAYER);
       assert(mf_kv_pager_store_cold_batch(pager2, batch_pids, batch_ptrs, bn) == MF_KV_OK);
@@ -970,11 +977,11 @@ int main(void) {
           pushed++;
         }
         assert(cnt2 == SELECTED_PER_LAYER);
-        assert(sel2.total_ctx_tokens == V256_VIRTUAL_PAGES * PAGE_TOKENS);
+        assert(sel2.total_ctx_tokens == v_pages * PAGE_TOKENS);
 
         int32_t* ids = (int32_t*)((uint8_t*)ids2_host + (size_t)l * ids2_stride);
         int found_n = 0;
-        const uint32_t want_n = 256U + 120U * l;
+        const uint32_t want_n = (kv_tier_case == 0) ? (256U + 120U * l) : (1024U + 500U * l);
         for (uint32_t i = 0U; i < cnt2; ++i) {
           assert((slots2[i].hot_slot_id & MF_VKV_SLOT_L2_BIT) != 0U);
           ids[i] = (int32_t)(slots2[i].hot_slot_id | 0x40000000U);
@@ -1036,34 +1043,35 @@ int main(void) {
     assert(isfinite(worst_256k_needle) && worst_256k_needle < 0.25f);
 
     const double v256_f16_gib =
-        ((double)N_LAYERS * V256_VIRTUAL_PAGES * PAGE_BYTES) / (1024.0 * 1024.0 * 1024.0);
+        ((double)N_LAYERS * v_pages * PAGE_BYTES) / (1024.0 * 1024.0 * 1024.0);
     const double v256_phys_gib =
-        ((double)N_LAYERS * V256_VIRTUAL_PAGES * V256_PAGE_BYTES) / (1024.0 * 1024.0 * 1024.0);
+        ((double)N_LAYERS * v_pages * V256_PAGE_BYTES) / (1024.0 * 1024.0 * 1024.0);
     const double l1_mib =
         ((double)V256_HOT_SLOTS * V256_PAGE_BYTES) / (1024.0 * 1024.0);
     const double dma2_gib = (double)p2_dma[0] / (1024.0 * 1024.0 * 1024.0);
     const double f16eq_gib =
         ((double)N_LAYERS * SELECTED_PER_LAYER * PAGE_BYTES) / (1024.0 * 1024.0 * 1024.0);
 
-    printf("\n=== LIVE 256K-Context EXTREME OVERCOMMIT 3-Tier (NVMe <-> GPU-Direct L2 <-> 4 MiB Slab) ===\n");
+    printf("\n=== LIVE %s-Context EXTREME OVERCOMMIT 3-Tier (NVMe <-> GPU-Direct L2 <-> 4 MiB Slab) ===\n",
+           ctx_label);
     printf("  Shape:      Qwen2.5-7B GQA-128 (%u layers, K=Q8_0/V=Q4_0 = %u KiB/page, 2.46x compact)\n",
            N_LAYERS, V256_PAGE_BYTES / 1024U);
-    printf("  Overcommit: 262,144 tok x 28L = %.2f GiB F16-eq (%.2f GiB Q8K/Q4V) over %.2f MiB GPU L1 slab\n"
+    printf("  Overcommit: %u tok x 28L = %.2f GiB F16-eq (%.2f GiB Q8K/Q4V) over %.2f MiB GPU L1 slab\n"
            "              -> %.0fx F16-equiv / %.0fx physical virtual overcommit! (L2 GPU-Direct=128 MiB @ 0x%llx)\n",
-           v256_f16_gib, v256_phys_gib, l1_mib,
+           v_pages * PAGE_TOKENS, v256_f16_gib, v256_phys_gib, l1_mib,
            (v256_f16_gib * 1024.0) / l1_mib, (v256_phys_gib * 1024.0) / l1_mib,
            (unsigned long long)ps2_0.l2_gpu_va);
-    printf("  Cold NVMe:  %u pages = %.1f MiB (setup=%.1f ms, 0 B Slab->L2 copy)\n",
+    printf("  Cold NVMe:  %u pages = %.1f MiB (indexed=%u pages, setup=%.1f ms, 0 B Slab->L2 copy)\n",
            total_pop2, ((double)total_pop2 * V256_PAGE_BYTES) / (1024.0 * 1024.0),
-           (double)setup2_us / 1000.0);
+           N_LAYERS * v_pages, (double)setup2_us / 1000.0);
     printf("  Pass 0 (Cold NVMe->L2 Direct DMA): %.2f ms | DMA=%.1f MiB (%.1f MiB F16-eq) | phys=%.2f GB/s | F16-eq=%.2f GB/s\n",
            p2_ms[0], (double)p2_dma[0] / (1024.0 * 1024.0), f16eq_gib * 1024.0,
            dma2_gib / (p2_ms[0] / 1000.0), f16eq_gib / (p2_ms[0] / 1000.0));
     printf("  Pass 2 (Zero-Copy GPU-Direct L2):  %.2f ms | 0 B CPU copy, 0 B NVMe DMA (%llu zc_hits) | phys=%.2f GB/s | F16-eq=%.2f GB/s\n",
            p2_ms[2], (unsigned long long)p2_l2zc[2],
            dma2_gib / (p2_ms[2] / 1000.0), f16eq_gib / (p2_ms[2] / 1000.0));
-    printf("  Accuracy:   28/28 layers 256K needle recall PASS | worst_q4v_needle_err=%.3e\n",
-           (double)worst_256k_needle);
+    printf("  Accuracy:   28/28 layers %s needle recall PASS | worst_q4v_needle_err=%.3e\n",
+           ctx_label, (double)worst_256k_needle);
 
     mf_vk_direct_free(ids2_host, (size_t)N_LAYERS * ids2_stride);
     mf_vk_direct_free(o2_host, (size_t)N_LAYERS * q_layer_bytes);

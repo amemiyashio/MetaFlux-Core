@@ -468,27 +468,28 @@ int main(void) {
   rmdir(tier_dir);
 
   /* ============================================================================
-   * Phase 2: 3-TIER EXTREME OVERCOMMIT Q4_K MoE (64x physical / 227.6x F16-equiv):
-   *   - 16 layers x 64 Q4_K experts = 1,024 experts = 864.0 MiB physical on NVMe
-   *     (3.00 GiB FP16-equivalent!)
-   *   - Tier-1 GPU L1 slab: 16 slots = 13.5 MiB (64.0x physical / 227.6x F16-eq!)
+   * Phase 2 & 3: 3-TIER EXTREME OVERCOMMIT Q4_K MoE:
+   *   - Case 0: 16 layers x 64 experts = 1,024 experts = 864.0 MiB NVMe (3.00 GiB F16-eq)
+   *             -> 64.0x physical / 227.6x F16-equiv over 13.5 MiB GPU L1 slab!
+   *   - Case 1: 32 layers x 64 experts = 2,048 experts = 1.69 GiB NVMe (6.00 GiB F16-eq)
+   *             -> 128.0x physical / 455.1x F16-equiv over 13.5 MiB GPU L1 slab!
    *   - Tier-2 Zero-Copy GPU-Direct Host-DRAM L2: 256 MiB (303 slots, 0 B copy!)
-   *   - Pass 0: 100% Cold NVMe -> GPU-Direct L2 Direct DMA (128 experts = 108 MiB / 384 MiB F16-eq)
-   *   - Pass 2: 100% Zero-Copy GPU-Direct L2 Hit (0 B CPU copy, 0 B NVMe DMA)
-   *   - Exact float64 CPU Q4_K parity across all 16 x 8 x 768 = 98,304 outputs!
+   *   - Exact float64 CPU Q4_K parity across ALL routed outputs (98,304 + 196,608 floats)!
    * ============================================================================ */
-  {
-    enum { MOE3_LAYERS = 16U };
+  for (int moe_tier_case = 0; moe_tier_case < 2; ++moe_tier_case) {
+    enum { MOE3_MAX_LAYERS = 32U };
+    const uint32_t moe3_layers = (moe_tier_case == 0) ? 16U : 32U;
     char t3_tmpl[512];
-    char* t3_dir = make_temp_dir(t3_tmpl, sizeof(t3_tmpl), "moe64x_l2zc");
+    char* t3_dir = make_temp_dir(t3_tmpl, sizeof(t3_tmpl),
+                                 (moe_tier_case == 0) ? "moe64x_l2zc" : "moe128x_l2zc");
     assert(t3_dir != NULL);
 
     mf_moe_tier_opts_t m3opts;
-    mf_moe_tier_opts_init_default(&m3opts, t3_dir, MOE3_LAYERS, MOE_EXPERTS, EXPERT_BYTES);
+    mf_moe_tier_opts_init_default(&m3opts, t3_dir, moe3_layers, MOE_EXPERTS, EXPERT_BYTES);
     m3opts.explicit_config = &cfg;
     m3opts.gpu_register = vk_gpu_reg;
     m3opts.gpu_unregister = vk_gpu_unreg;
-    m3opts.hot_expert_slots = MOE_HOT_SLOTS; /* 13.5 MiB L1 slab -> 64x physical overcommit */
+    m3opts.hot_expert_slots = MOE_HOT_SLOTS; /* 13.5 MiB L1 slab -> 64x / 128x physical overcommit */
     m3opts.l2_cache_bytes = 256ULL * 1024ULL * 1024ULL; /* 303 slots Zero-Copy GPU-Direct L2 */
     m3opts.l2_gpu_direct = 1U;
 
@@ -498,12 +499,12 @@ int main(void) {
     mf_moe_tier_get_stats(tier3, &ms3_0);
     assert(ms3_0.gpu_va_registered == 1U && ms3_0.base_gpu_va != 0ULL);
     assert(ms3_0.l2_gpu_va_registered == 1U && ms3_0.l2_gpu_va != 0ULL);
-    assert(ms3_0.l2_expert_slots >= MOE3_LAYERS * MOE_TOPK);
+    assert(ms3_0.l2_expert_slots >= moe3_layers * MOE_TOPK);
 
     uint8_t* lbuf3 = (uint8_t*)malloc((size_t)MOE_EXPERTS * (size_t)EXPERT_BYTES);
     assert(lbuf3 != NULL);
     const uint64_t t_st3 = now_us();
-    for (uint32_t l = 0U; l < MOE3_LAYERS; ++l) {
+    for (uint32_t l = 0U; l < moe3_layers; ++l) {
       for (uint32_t e = 0U; e < MOE_EXPERTS; ++e) {
         fill_q4k_expert(l, e, lbuf3 + (size_t)e * (size_t)EXPERT_BYTES);
       }
@@ -523,13 +524,13 @@ int main(void) {
     const size_t id3_stride = 64U; /* >= MOE_TOPK * sizeof(int32_t) = 32 B, cache-line aligned */
     void* o3_host = NULL;
     uint64_t o3_va = 0ULL;
-    assert(mf_vk_direct_alloc((size_t)MOE3_LAYERS * o3_layer_bytes, &o3_host, &o3_va) == 0);
+    assert(mf_vk_direct_alloc((size_t)moe3_layers * o3_layer_bytes, &o3_host, &o3_va) == 0);
     void* id3_host = NULL;
     uint64_t id3_va = 0ULL;
-    assert(mf_vk_direct_alloc((size_t)MOE3_LAYERS * id3_stride, &id3_host, &id3_va) == 0);
+    assert(mf_vk_direct_alloc((size_t)moe3_layers * id3_stride, &id3_host, &id3_va) == 0);
 
-    uint32_t routed3[MOE3_LAYERS][MOE_TOPK];
-    for (uint32_t l = 0U; l < MOE3_LAYERS; ++l) {
+    uint32_t routed3[MOE3_MAX_LAYERS][MOE_TOPK];
+    for (uint32_t l = 0U; l < moe3_layers; ++l) {
       for (uint32_t s = 0U; s < MOE_TOPK; ++s) {
         routed3[l][s] = ((l * 5U + s * 7U + 3U) % MOE_EXPERTS);
       }
@@ -545,22 +546,22 @@ int main(void) {
       mf_moe_tier_get_stats(tier3, &sb);
       const uint64_t t0 = now_us();
 
-      /* Keep Vulkan-Uni in graph_async mode across the 16-layer step AND keep
+      /* Keep Vulkan-Uni in graph_async mode across all MoE layers AND keep
        * depth-3 (up to 24 experts = 20.25 MiB) concurrently in flight in io_uring
        * so WD_BLACK SN7100 never drains to QD=0 between MoE layers! */
       mf_vk_queue_set_graph_async(true);
       enum { MOE3_DEPTH = 3U };
       mf_moe_prefetch_handle_t ph3[4];
       uint32_t m_pushed = 0U;
-      while (m_pushed < MOE3_DEPTH && m_pushed < MOE3_LAYERS) {
+      while (m_pushed < MOE3_DEPTH && m_pushed < moe3_layers) {
         assert(mf_moe_tier_begin_prefetch(tier3, m_pushed, routed3[m_pushed], MOE_TOPK,
                                           0ULL, &ph3[m_pushed & 3U]) == MF_KV_OK);
         m_pushed++;
       }
-      for (uint32_t l = 0U; l < MOE3_LAYERS; ++l) {
+      for (uint32_t l = 0U; l < moe3_layers; ++l) {
         mf_moe_expert_view_t views3[MOE_TOPK];
         assert(mf_moe_tier_finish_prefetch(tier3, &ph3[l & 3U], views3) == MF_KV_OK);
-        if (m_pushed < MOE3_LAYERS) {
+        if (m_pushed < moe3_layers) {
           assert(mf_moe_tier_begin_prefetch(tier3, m_pushed, routed3[m_pushed], MOE_TOPK,
                                             0ULL, &ph3[m_pushed & 3U]) == MF_KV_OK);
           m_pushed++;
@@ -605,7 +606,7 @@ int main(void) {
       }
       assert(mf_vk_queue_flush());
       mf_vk_queue_set_graph_async(false);
-      for (uint32_t l = 0U; l < MOE3_LAYERS; ++l) {
+      for (uint32_t l = 0U; l < moe3_layers; ++l) {
         assert(mf_moe_tier_unpin_experts(tier3, l, routed3[l], MOE_TOPK) == MF_KV_OK);
       }
       const uint64_t dt_us = now_us() - t0;
@@ -620,14 +621,14 @@ int main(void) {
       m3_cold[pass] = sa.cold_loads - sb.cold_loads;
     }
 
-    const uint64_t total_routed3 = (uint64_t)MOE3_LAYERS * MOE_TOPK;
+    const uint64_t total_routed3 = (uint64_t)moe3_layers * MOE_TOPK;
     assert(m3_cold[0] == total_routed3);
     assert(m3_dma[0] == total_routed3 * ms3_0.expert_bytes_aligned);
     assert(m3_dma[1] == 0ULL && m3_l2zc[1] == total_routed3);
     assert(m3_dma[2] == 0ULL && m3_l2zc[2] == total_routed3);
 
     float worst3_err = 0.0f;
-    for (uint32_t l = 0U; l < MOE3_LAYERS; ++l) {
+    for (uint32_t l = 0U; l < moe3_layers; ++l) {
       for (uint32_t s = 0U; s < MOE_TOPK; ++s) {
         fill_q4k_expert(l, routed3[l][s], lbuf3);
         const float* got = (const float*)o3_host + ((size_t)l * MOE_TOPK + s) * MOE_N;
@@ -641,18 +642,19 @@ int main(void) {
     assert(isfinite(worst3_err) && worst3_err < 1e-3f);
 
     const double nvme3_mib =
-        ((double)MOE3_LAYERS * MOE_EXPERTS * EXPERT_BYTES) / (1024.0 * 1024.0);
+        ((double)moe3_layers * MOE_EXPERTS * EXPERT_BYTES) / (1024.0 * 1024.0);
     const double f16_exp_bytes = (double)MOE_K * (double)MOE_N * 2.0; /* 3.0 MiB/expert */
     const double nvme3_f16_gib =
-        ((double)MOE3_LAYERS * MOE_EXPERTS * f16_exp_bytes) / (1024.0 * 1024.0 * 1024.0);
+        ((double)moe3_layers * MOE_EXPERTS * f16_exp_bytes) / (1024.0 * 1024.0 * 1024.0);
     const double active_phys_gib = (double)m3_dma[0] / (1024.0 * 1024.0 * 1024.0);
     const double active_f16_gib =
         ((double)total_routed3 * f16_exp_bytes) / (1024.0 * 1024.0 * 1024.0);
 
-    printf("\n=== LIVE 3-Tier EXTREME OVERCOMMIT Q4_K MoE (NVMe <-> GPU-Direct L2 <-> 13.5 MiB Slab) ===\n");
+    printf("\n=== LIVE 3-Tier EXTREME OVERCOMMIT Q4_K MoE (%uL: NVMe <-> GPU-Direct L2 <-> 13.5 MiB Slab) ===\n",
+           moe3_layers);
     printf("  Overcommit: %uL x %u Q4_K experts = %.1f MiB NVMe (%.2f GiB F16-eq) over %.1f MiB GPU L1 slab\n"
            "              -> %.1fx physical / %.1fx F16-equiv overcommit! (L2 GPU-Direct=256 MiB @ 0x%llx, store=%.1f ms)\n",
-           MOE3_LAYERS, MOE_EXPERTS, nvme3_mib, nvme3_f16_gib, hot_mib,
+           moe3_layers, MOE_EXPERTS, nvme3_mib, nvme3_f16_gib, hot_mib,
            nvme3_mib / hot_mib, (nvme3_f16_gib * 1024.0) / hot_mib,
            (unsigned long long)ms3_0.l2_gpu_va, (double)st3_us / 1000.0);
     printf("  Pass 0 (Cold NVMe->L2 Direct DMA): %.2f ms | DMA=%.1f MiB (%.1f MiB F16-eq) | phys=%.2f GB/s | F16-eq=%.2f GB/s\n",
@@ -662,10 +664,10 @@ int main(void) {
            m3_ms[2], (unsigned long long)m3_l2zc[2],
            active_phys_gib / (m3_ms[2] / 1000.0), active_f16_gib / (m3_ms[2] / 1000.0));
     printf("  Accuracy:   %u floats verified vs f64 Q4_K CPU ref | worst_err=%.3e (PASS)\n",
-           MOE3_LAYERS * MOE_TOPK * MOE_N, (double)worst3_err);
+           moe3_layers * MOE_TOPK * MOE_N, (double)worst3_err);
 
-    mf_vk_direct_free(id3_host, (size_t)MOE3_LAYERS * id3_stride);
-    mf_vk_direct_free(o3_host, (size_t)MOE3_LAYERS * o3_layer_bytes);
+    mf_vk_direct_free(id3_host, (size_t)moe3_layers * id3_stride);
+    mf_vk_direct_free(o3_host, (size_t)moe3_layers * o3_layer_bytes);
     mf_vk_direct_free(x3_host, MOE_K * sizeof(float));
     free(lbuf3);
     mf_moe_tier_close(tier3);
