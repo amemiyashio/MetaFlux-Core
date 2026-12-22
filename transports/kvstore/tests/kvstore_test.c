@@ -5,6 +5,8 @@
 #undef NDEBUG
 #include <assert.h>
 #include <fcntl.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -806,6 +808,332 @@ static void test_aligned_16mib_512k_stripes_and_tail(void) {
   cleanup_dir(dir);
 }
 
+static void fill_gen_pattern(uint8_t* buf, size_t len, uint8_t gen) {
+  for (size_t i = 0U; i < len; ++i) {
+    buf[i] = (uint8_t)(gen ^ ((i * 31U) & 0xFFU));
+  }
+}
+
+static int verify_gen_pattern(const uint8_t* buf, size_t len) {
+  if (len == 0U) return 1;
+  const uint8_t gen = buf[0];
+  for (size_t i = 0U; i < len; ++i) {
+    if (buf[i] != (uint8_t)(gen ^ ((i * 31U) & 0xFFU))) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+typedef struct {
+  mf_kvstore_t* store;
+  const mf_kv_key_v1* keys;
+  const uint32_t* lens;
+  uint8_t* const* expected;
+  uint32_t key_count;
+  uint32_t rounds;
+  int failed;
+} disjoint_reader_ctx_t;
+
+static void* disjoint_reader_thread(void* arg) {
+  disjoint_reader_ctx_t* c = (disjoint_reader_ctx_t*)arg;
+  uint32_t max_len = 0U;
+  for (uint32_t i = 0U; i < c->key_count; ++i) {
+    if (c->lens[i] > max_len) max_len = c->lens[i];
+  }
+  void* dst = NULL;
+  if (posix_memalign(&dst, 4096U, align_up_4k(max_len)) != 0 || dst == NULL) {
+    c->failed = 1;
+    return NULL;
+  }
+  for (uint32_t r = 0U; r < c->rounds && !c->failed; ++r) {
+    for (uint32_t i = 0U; i < c->key_count; ++i) {
+      uint32_t got_len = 0U;
+      int rc = mf_kvstore_get_aligned(c->store, &c->keys[i], dst,
+                                      (uint32_t)align_up_4k(c->lens[i]), &got_len);
+      if (rc != MF_KV_OK || got_len != c->lens[i] ||
+          memcmp(dst, c->expected[i], c->lens[i]) != 0) {
+        c->failed = 1;
+        break;
+      }
+    }
+  }
+  free(dst);
+  return NULL;
+}
+
+typedef struct {
+  mf_kvstore_t* store;
+  const mf_kv_key_v1* keys;
+  const uint32_t* lens;
+  uint8_t* const* bufs;
+  uint32_t key_count;
+  uint32_t rounds;
+  int failed;
+} disjoint_writer_ctx_t;
+
+static void* disjoint_writer_thread(void* arg) {
+  disjoint_writer_ctx_t* c = (disjoint_writer_ctx_t*)arg;
+  for (uint32_t r = 0U; r < c->rounds && !c->failed; ++r) {
+    for (uint32_t i = 0U; i < c->key_count; ++i) {
+      const uint8_t gen = (uint8_t)(0x40U + r * 7U + i);
+      fill_gen_pattern(c->bufs[i], c->lens[i], gen);
+      int rc = mf_kvstore_put_aligned(c->store, &c->keys[i], c->bufs[i], c->lens[i]);
+      if (rc != MF_KV_OK) {
+        c->failed = 1;
+        break;
+      }
+    }
+  }
+  return NULL;
+}
+
+typedef struct {
+  mf_kvstore_t* store;
+  mf_kv_key_v1 k_hot;
+  mf_kv_key_v1 k_alt;
+  uint32_t len_hot;
+  uint32_t len_alt;
+  uint32_t writer_steps;
+  atomic_int stop;
+  atomic_uint read_ok_count;
+  atomic_uint erase_ok_count;
+  atomic_int failed;
+} same_key_stress_ctx_t;
+
+static void* same_key_writer_thread(void* arg) {
+  same_key_stress_ctx_t* c = (same_key_stress_ctx_t*)arg;
+  void* buf_hot = NULL;
+  void* buf_alt = NULL;
+  if (posix_memalign(&buf_hot, 4096U, align_up_4k(c->len_hot)) != 0 ||
+      posix_memalign(&buf_alt, 4096U, align_up_4k(c->len_alt)) != 0) {
+    atomic_store(&c->failed, 1);
+    atomic_store(&c->stop, 1);
+    free(buf_hot);
+    free(buf_alt);
+    return NULL;
+  }
+  for (uint32_t step = 0U; step < c->writer_steps; ++step) {
+    const uint8_t gen_h = (uint8_t)(1U + ((step * 3U) % 250U));
+    const uint8_t gen_a = (uint8_t)(1U + ((step * 5U + 11U) % 250U));
+    fill_gen_pattern((uint8_t*)buf_hot, c->len_hot, gen_h);
+    fill_gen_pattern((uint8_t*)buf_alt, c->len_alt, gen_a);
+    if (mf_kvstore_put_aligned(c->store, &c->k_hot, buf_hot, c->len_hot) != MF_KV_OK ||
+        mf_kvstore_put_aligned(c->store, &c->k_alt, buf_alt, c->len_alt) != MF_KV_OK) {
+      atomic_store(&c->failed, 1);
+      break;
+    }
+  }
+  atomic_store(&c->stop, 1);
+  free(buf_hot);
+  free(buf_alt);
+  return NULL;
+}
+
+static void* same_key_reader_thread(void* arg) {
+  same_key_stress_ctx_t* c = (same_key_stress_ctx_t*)arg;
+  const size_t cap = align_up_4k(c->len_alt > c->len_hot ? c->len_alt : c->len_hot);
+  void* dst = NULL;
+  if (posix_memalign(&dst, 4096U, cap) != 0 || dst == NULL) {
+    atomic_store(&c->failed, 1);
+    return NULL;
+  }
+  while (!atomic_load(&c->stop) && !atomic_load(&c->failed)) {
+    uint32_t got_len = 0U;
+    int rc = mf_kvstore_get_aligned(c->store, &c->k_hot, dst, (uint32_t)cap, &got_len);
+    if (rc == MF_KV_OK) {
+      if (got_len != c->len_hot || !verify_gen_pattern((const uint8_t*)dst, got_len)) {
+        atomic_store(&c->failed, 1);
+        break;
+      }
+      atomic_fetch_add(&c->read_ok_count, 1U);
+    } else if (rc != MF_KV_ERR_NOT_FOUND) {
+      atomic_store(&c->failed, 1);
+      break;
+    }
+
+    got_len = 0U;
+    rc = mf_kvstore_get_aligned(c->store, &c->k_alt, dst, (uint32_t)cap, &got_len);
+    if (rc == MF_KV_OK) {
+      if (got_len != c->len_alt || !verify_gen_pattern((const uint8_t*)dst, got_len)) {
+        atomic_store(&c->failed, 1);
+        break;
+      }
+      atomic_fetch_add(&c->read_ok_count, 1U);
+    } else if (rc != MF_KV_ERR_NOT_FOUND) {
+      atomic_store(&c->failed, 1);
+      break;
+    }
+  }
+  free(dst);
+  return NULL;
+}
+
+static void* same_key_eraser_thread(void* arg) {
+  same_key_stress_ctx_t* c = (same_key_stress_ctx_t*)arg;
+  uint32_t iter = 0U;
+  while (!atomic_load(&c->stop) && !atomic_load(&c->failed)) {
+    uint32_t clen = 0U;
+    if (mf_kvstore_contains(c->store, &c->k_hot, &clen) == 1 && clen != c->len_hot) {
+      atomic_store(&c->failed, 1);
+      break;
+    }
+    if (mf_kvstore_contains(c->store, &c->k_alt, &clen) == 1 && clen != c->len_alt) {
+      atomic_store(&c->failed, 1);
+      break;
+    }
+    if ((iter % 3U) == 0U) {
+      int rc = mf_kvstore_erase(c->store, &c->k_hot);
+      if (rc == MF_KV_OK) {
+        atomic_fetch_add(&c->erase_ok_count, 1U);
+      } else if (rc != MF_KV_ERR_NOT_FOUND) {
+        atomic_store(&c->failed, 1);
+        break;
+      }
+    }
+    ++iter;
+    usleep(500);
+  }
+  return NULL;
+}
+
+static void test_concurrent_full_duplex_dual_ring_and_same_key_stress(void) {
+  /* Phase 1: Simultaneous disjoint 16 MiB + 1 MiB put_aligned & get_aligned (full-duplex QD=64). */
+  {
+    char dir[256];
+    assert(make_temp_dir(dir, sizeof(dir), "duplex") != NULL);
+
+    mf_nvme_optimal_config_v1 cfg =
+        make_test_cfg(MF_NVME_HEALTH_HEALTHY, MF_NVME_TIER_FULL_TIERED);
+    cfg.disk_quota_bytes = 256ULL * 1024ULL * 1024ULL;
+    cfg.daily_write_budget_bytes = 2048ULL * 1024ULL * 1024ULL;
+    mf_kvstore_opts_t opts;
+    mf_kvstore_opts_init_default(&opts, dir);
+    opts.explicit_config = &cfg;
+    opts.override_disk_quota_bytes = 256ULL * 1024ULL * 1024ULL;
+    opts.segment_cap_bytes = 256ULL * 1024ULL * 1024ULL;
+    opts.override_daily_write_budget_bytes = 2048ULL * 1024ULL * 1024ULL;
+
+    mf_kvstore_t* store = NULL;
+    assert(mf_kvstore_open(&opts, &store) == MF_KV_OK);
+
+    const uint32_t lens[4] = {
+        16U * 1024U * 1024U,
+        1U * 1024U * 1024U,
+        16U * 1024U * 1024U,
+        1U * 1024U * 1024U,
+    };
+    mf_kv_key_v1 rkeys[4];
+    mf_kv_key_v1 wkeys[4];
+    uint8_t* rbufs[4] = {NULL, NULL, NULL, NULL};
+    uint8_t* wbufs[4] = {NULL, NULL, NULL, NULL};
+    for (uint32_t i = 0U; i < 4U; ++i) {
+      rkeys[i] = mf_kvstore_make_key(MF_KV_NS_MOE_EXPERT, 0x501ULL, "rkey", 4, i, 0, 0);
+      wkeys[i] = mf_kvstore_make_key(MF_KV_NS_MOE_EXPERT, 0x502ULL, "wkey", 4, i, 0, 0);
+      void* rp = NULL;
+      void* wp = NULL;
+      assert(posix_memalign(&rp, 4096U, lens[i]) == 0 && rp != NULL);
+      assert(posix_memalign(&wp, 4096U, lens[i]) == 0 && wp != NULL);
+      rbufs[i] = (uint8_t*)rp;
+      wbufs[i] = (uint8_t*)wp;
+      fill_gen_pattern(rbufs[i], lens[i], (uint8_t)(0x10U + i));
+      assert(mf_kvstore_put_aligned(store, &rkeys[i], rbufs[i], lens[i]) == MF_KV_OK);
+    }
+
+    disjoint_reader_ctx_t rctx = {store, rkeys, lens, rbufs, 4U, 6U, 0};
+    disjoint_writer_ctx_t wctx = {store, wkeys, lens, wbufs, 4U, 6U, 0};
+    pthread_t rt, wt;
+    assert(pthread_create(&rt, NULL, disjoint_reader_thread, &rctx) == 0);
+    assert(pthread_create(&wt, NULL, disjoint_writer_thread, &wctx) == 0);
+    assert(pthread_join(rt, NULL) == 0);
+    assert(pthread_join(wt, NULL) == 0);
+    assert(rctx.failed == 0);
+    assert(wctx.failed == 0);
+
+    /* Verify every disjoint read-set & write-set key bit-exact after concurrent run. */
+    void* verify_buf = NULL;
+    assert(posix_memalign(&verify_buf, 4096U, 16U * 1024U * 1024U) == 0);
+    for (uint32_t i = 0U; i < 4U; ++i) {
+      uint32_t got_len = 0U;
+      assert(mf_kvstore_get_aligned(store, &rkeys[i], verify_buf, lens[i], &got_len) ==
+             MF_KV_OK);
+      assert(got_len == lens[i] && memcmp(verify_buf, rbufs[i], lens[i]) == 0);
+      got_len = 0U;
+      assert(mf_kvstore_get_aligned(store, &wkeys[i], verify_buf, lens[i], &got_len) ==
+             MF_KV_OK);
+      assert(got_len == lens[i] && memcmp(verify_buf, wbufs[i], lens[i]) == 0);
+    }
+
+    free(verify_buf);
+    for (uint32_t i = 0U; i < 4U; ++i) {
+      free(rbufs[i]);
+      free(wbufs[i]);
+    }
+    mf_kvstore_close(store);
+    cleanup_dir(dir);
+  }
+
+  /* Phase 2: Concurrent same-key overwrite + read + erase + wraparound extent overlap. */
+  {
+    char dir[256];
+    assert(make_temp_dir(dir, sizeof(dir), "samekey") != NULL);
+
+    mf_nvme_optimal_config_v1 cfg =
+        make_test_cfg(MF_NVME_HEALTH_HEALTHY, MF_NVME_TIER_FULL_TIERED);
+    cfg.disk_quota_bytes = 8ULL * 1024ULL * 1024ULL;
+    cfg.daily_write_budget_bytes = 512ULL * 1024ULL * 1024ULL;
+    mf_kvstore_opts_t opts;
+    mf_kvstore_opts_init_default(&opts, dir);
+    opts.explicit_config = &cfg;
+    opts.override_disk_quota_bytes = 8ULL * 1024ULL * 1024ULL;
+    opts.segment_cap_bytes = 8ULL * 1024ULL * 1024ULL;
+    opts.override_daily_write_budget_bytes = 512ULL * 1024ULL * 1024ULL;
+
+    mf_kvstore_t* store = NULL;
+    assert(mf_kvstore_open(&opts, &store) == MF_KV_OK);
+
+    same_key_stress_ctx_t sctx;
+    memset(&sctx, 0, sizeof(sctx));
+    sctx.store = store;
+    sctx.k_hot = mf_kvstore_make_key(MF_KV_NS_MOE_EXPERT, 0x601ULL, "hot", 3, 0, 0, 0);
+    sctx.k_alt = mf_kvstore_make_key(MF_KV_NS_MOE_EXPERT, 0x601ULL, "alt", 3, 1, 0, 0);
+    sctx.len_hot = 1U * 1024U * 1024U;
+    sctx.len_alt = (1U * 1024U * 1024U) + 777U;
+    sctx.writer_steps = 40U;
+    atomic_init(&sctx.stop, 0);
+    atomic_init(&sctx.read_ok_count, 0U);
+    atomic_init(&sctx.erase_ok_count, 0U);
+    atomic_init(&sctx.failed, 0);
+
+    pthread_t wt, rt, et;
+    assert(pthread_create(&wt, NULL, same_key_writer_thread, &sctx) == 0);
+    assert(pthread_create(&rt, NULL, same_key_reader_thread, &sctx) == 0);
+    assert(pthread_create(&et, NULL, same_key_eraser_thread, &sctx) == 0);
+    assert(pthread_join(wt, NULL) == 0);
+    assert(pthread_join(rt, NULL) == 0);
+    assert(pthread_join(et, NULL) == 0);
+    assert(atomic_load(&sctx.failed) == 0);
+    assert(atomic_load(&sctx.read_ok_count) > 0U);
+
+    /* Final index flush + clean reopen + bit-exact verify on k_alt. */
+    assert(mf_kvstore_flush_index(store) == MF_KV_OK);
+    mf_kvstore_close(store);
+    store = NULL;
+
+    assert(mf_kvstore_open(&opts, &store) == MF_KV_OK);
+    void* dst = NULL;
+    assert(posix_memalign(&dst, 4096U, align_up_4k(sctx.len_alt)) == 0);
+    uint32_t got_len = 0U;
+    assert(mf_kvstore_get_aligned(store, &sctx.k_alt, dst,
+                                  (uint32_t)align_up_4k(sctx.len_alt), &got_len) ==
+           MF_KV_OK);
+    assert(got_len == sctx.len_alt && verify_gen_pattern((const uint8_t*)dst, got_len));
+    free(dst);
+    mf_kvstore_close(store);
+    cleanup_dir(dir);
+  }
+}
+
 int main(void) {
   test_roundtrip_and_restart_persistence();
   test_quota_lru_and_tbw_budget_trip();
@@ -817,6 +1145,7 @@ int main(void) {
   test_aligned_corrupt_crc_detection();
   test_aligned_inplace_overwrite_reuse();
   test_aligned_16mib_512k_stripes_and_tail();
+  test_concurrent_full_duplex_dual_ring_and_same_key_stress();
   printf("metaflux.transport.kvstore.unit: ALL PASSED\n");
   return 0;
 }
