@@ -101,7 +101,15 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
   } pin_guard{this, &out_pinned_ids, true};
 
   bool uses_l2_tier = false;
+  std::uint64_t launch_l2_sig = 0U;
+  bool did_l3_load = false;
   if (nvme_tier_enabled_) {
+    constexpr auto splitmix64 = [](std::uint64_t x) noexcept -> std::uint64_t {
+      x += UINT64_C(0x9E3779B97F4A7C15);
+      x = (x ^ (x >> 30U)) * UINT64_C(0xBF58476D1CE4E5B9);
+      x = (x ^ (x >> 27U)) * UINT64_C(0x94D049BB133111EB);
+      return x ^ (x >> 31U);
+    };
     struct UniqueBufRef final {
       Object* object = nullptr;
       bool writable = false;
@@ -140,6 +148,7 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
         unique_refs.push_back(UniqueBufRef{memory, writable});
       }
     }
+    const std::uint64_t l3_loads_before = tier_stats_.l3_loads;
     for (const auto& ref : unique_refs) {
       const mf_shared_status_v1 res = ensure_object_resident(*ref.object, ref.writable);
       if (res != MF_SHARED_SUCCESS) {
@@ -147,9 +156,17 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
       }
       if (ref.object->memory_tier == MemoryTier::kL2ZeroCopy) {
         uses_l2_tier = true;
+        launch_l2_sig ^= splitmix64(ref.object->id);
       }
       ++ref.object->tier_pin_count;
       out_pinned_ids.push_back(ref.object->id);
+    }
+    if (uses_l2_tier && launch_l2_sig == 0U) {
+      launch_l2_sig = 1U;
+    }
+    did_l3_load = (tier_stats_.l3_loads != l3_loads_before);
+    if (uses_l2_tier && unflushed_l2_launches_ > 0U && launch_l2_sig != unflushed_l2_sig_) {
+      flush_gpu_batch_if_dirty();
     }
   }
 
@@ -264,7 +281,11 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
     ++tier_stats_.async_launches;
     pin_guard.active = false;
     if (uses_l2_tier) {
-      pending_l2_flush_ = true;
+      unflushed_l2_sig_ = launch_l2_sig;
+      ++unflushed_l2_launches_;
+      if (did_l3_load || unflushed_l2_launches_ >= kL2FlushBatchLimit) {
+        pending_l2_flush_ = true;
+      }
     }
   }
   if (result.ok() && trace_execution_) {

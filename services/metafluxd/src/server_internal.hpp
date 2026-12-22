@@ -785,6 +785,8 @@ struct Object final {
   std::uint32_t tier_pin_count = 0U;
   std::uint32_t tier_touch_count = 0U;
   std::uint64_t tier_lru_tick = 0U;
+  std::uint64_t l1_demote_tick = 0U;
+  std::uint64_t l3_markov_next_id = 0U;
   bool nvme_spilled = false;
   bool nvme_dirty = false;
   bool nvme_spill_in_flight = false;
@@ -959,6 +961,7 @@ private:
   [[nodiscard]] mf_shared_status_v1 pump_cdev_once() noexcept;
 #endif
   static constexpr std::size_t kMaxInFlightGpuLaunches = 16U;
+  static constexpr std::uint32_t kL2FlushBatchLimit = 8U;
   struct PendingGpuLaunch final {
     mf_ring_descriptor_v1 completion{};
     std::uint64_t async_ticket = 0U;
@@ -1115,6 +1118,8 @@ private:
   std::deque<PendingGpuLaunch> in_flight_launches_;
   bool gpu_batch_dirty_ = false;
   bool pending_l2_flush_ = false;
+  std::uint64_t unflushed_l2_sig_ = 0U;
+  std::uint32_t unflushed_l2_launches_ = 0U;
   bool daemon_async_launch_ = true;
   NvmeTierSupervisor* nvme_supervisor_ = nullptr;
   NvmeTierPolicy nvme_policy_{};
@@ -1123,6 +1128,8 @@ private:
   std::uint64_t l2_used_bytes_ = 0U;
   std::uint64_t l3_used_bytes_ = 0U;
   std::uint64_t tier_clock_ = 0U;
+  std::uint64_t last_l1_promotion_clock_ = 0U;
+  std::uint64_t last_nvme_obj_id_ = 0U;
   TierStats tier_stats_{};
   std::size_t nvme_prefetch_slots_ = 0U;
   bool nvme_async_spill_enabled_ = false;
