@@ -79,6 +79,13 @@ typedef struct mf_kv_pager_opts_s {
    * zero L2<->L1 CPU memcpy and zero L1 hot-slab evictions. */
   uint8_t l2_gpu_direct;
   mf_kv_gpu_unregister_fn gpu_unregister;
+  /* Optional caller-owned Tier-1 GPU-native BO (e.g., HostCached / RebarUnified)
+   * sized >= override_hot_pool_bytes. When set alongside l2_gpu_direct=1, kv_pager
+   * binds Tier-1 directly to it (caller owns allocation lifetime) and auto-promotes
+   * Zipfian-hot L2 pages (hits >= l1_promote_threshold) into Tier-1 L1 with 0 NVMe writeback. */
+  void* l1_external_host_ptr;
+  uint64_t l1_external_gpu_va;
+  uint32_t l1_promote_threshold; /* 0 => disabled; >= 1 => promote on Nth L2 hit */
 } mf_kv_pager_opts_t;
 
 typedef struct mf_kv_pager_stats_s {
@@ -111,6 +118,8 @@ typedef struct mf_kv_pager_stats_s {
   uint64_t l2_gpu_va;             /* GPU BDA of l2_base when l2_gpu_direct active */
   uint64_t l2_zero_copy_hits;     /* L2 hits served directly via l2_gpu_va (0 B copy) */
   uint8_t l2_gpu_va_registered;
+  uint64_t l1_promotions;         /* hot L2 pages promoted to Tier-1 GPU-native L1 */
+  uint8_t l1_external_backing;    /* 1 if Tier-1 uses caller-owned GPU-native L1 BO */
 } mf_kv_pager_stats_t;
 
 /* Caller-allocated opaque-sized handle for a two-stage overlapped Top-K prefetch wave. */

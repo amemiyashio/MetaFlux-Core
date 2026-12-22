@@ -799,11 +799,151 @@ static void test_contiguous_slot_mega_sqe_coalescing(void) {
   printf("kv_pager Contiguous-Slot Mega-SQE Coalescing (L1 + GPU-Direct L2: 8x -> 1x 512KiB SQE) PASS\n");
 }
 
+static void test_kv_pager_3tier_gpu_native_l1_promotion(void) {
+  char tmpl[512];
+  char* dir = make_temp_dir(tmpl, sizeof(tmpl), "l1promo");
+  assert(dir != NULL);
+
+  const uint32_t page_bytes = 65536U;
+  const uint32_t l1_slots = 4U;
+  void* ext_l1 = NULL;
+  assert(posix_memalign(&ext_l1, 4096U, (size_t)l1_slots * page_bytes) == 0 && ext_l1 != NULL);
+  const uint64_t ext_l1_va = 0x70000000ULL;
+  uint64_t mock_l2_va = 0x50000000ULL;
+
+  mf_kv_pager_opts_t opts;
+  mf_kv_pager_opts_init_default(&opts, dir);
+  opts.override_page_bytes = page_bytes;
+  opts.override_hot_pool_bytes = (uint64_t)l1_slots * page_bytes;
+  opts.override_cold_cap_bytes = 16ULL * 1024ULL * 1024ULL;
+  opts.max_virtual_pages = 256U;
+  opts.l2_cache_bytes = 16ULL * page_bytes;
+  opts.l2_gpu_direct = 1U;
+  opts.gpu_register = mock_gpu_register_seq;
+  opts.gpu_register_ctx = &mock_l2_va;
+  opts.l1_external_host_ptr = ext_l1;
+  opts.l1_external_gpu_va = ext_l1_va;
+  opts.l1_promote_threshold = 2U;
+
+  mf_kv_pager_t* pager = NULL;
+  assert(mf_kv_pager_open(&opts, &pager) == MF_KV_OK && pager != NULL);
+
+  mf_kv_pager_stats_t st0;
+  mf_kv_pager_get_stats(pager, &st0);
+  assert(st0.l1_external_backing == 1U);
+  assert(st0.base_gpu_va == ext_l1_va);
+  assert(st0.l2_gpu_va_registered == 1U && st0.l2_gpu_va != 0ULL && st0.l2_gpu_va != ext_l1_va);
+
+  /* Store 12 cold pages directly to NVMe. */
+  const uint64_t seq = 9090ULL;
+  uint8_t* stage = NULL;
+  assert(posix_memalign((void**)&stage, 4096U, 12U * page_bytes) == 0 && stage != NULL);
+  mf_vkv_page_id_t pids[12];
+  void* ptrs[12];
+  for (uint32_t i = 0U; i < 12U; ++i) {
+    pids[i] = (mf_vkv_page_id_t){seq, 0U, i};
+    ptrs[i] = stage + (size_t)i * page_bytes;
+    fill_page_pattern(ptrs[i], page_bytes, 5U, i);
+  }
+  assert(mf_kv_pager_store_cold_batch(pager, pids, ptrs, 12U) == MF_KV_OK);
+
+  /* Pass 0: Cold NVMe -> L2 direct DMA for pages 0..7 (freq becomes 1). */
+  mf_kv_prefetch_handle_t h;
+  mf_vkv_slot_view_t sv[8];
+  assert(mf_kv_pager_begin_prefetch(pager, pids, 8U, 0ULL, &h) == MF_KV_OK);
+  assert(mf_kv_pager_finish_prefetch(pager, &h, sv) == MF_KV_OK);
+  for (uint32_t i = 0U; i < 8U; ++i) {
+    assert((sv[i].hot_slot_id & MF_VKV_SLOT_L2_BIT) != 0U);
+    verify_page_pattern(sv[i].host_ptr, sv[i].byte_len, 5U, i);
+  }
+  assert(mf_kv_pager_release_handle_ephemeral(pager, &h, UINT32_MAX) == MF_KV_OK);
+
+  /* Pass 1: Re-access pages 0..7 -> first 4 fill Tier-1 external L1 BO (freq=2 >= 2),
+   * remaining 4 stay zero-copy in Tier-2 L2 because L1 victims are equally hot (freq=2)! */
+  assert(mf_kv_pager_begin_prefetch(pager, pids, 8U, 0ULL, &h) == MF_KV_OK);
+  assert(mf_kv_pager_finish_prefetch(pager, &h, sv) == MF_KV_OK);
+  for (uint32_t i = 0U; i < 4U; ++i) {
+    assert((sv[i].hot_slot_id & MF_VKV_SLOT_L2_BIT) == 0U);
+    assert(sv[i].gpu_va == ext_l1_va + (uint64_t)sv[i].hot_slot_id * page_bytes);
+    verify_page_pattern(sv[i].host_ptr, sv[i].byte_len, 5U, i);
+  }
+  for (uint32_t i = 4U; i < 8U; ++i) {
+    assert((sv[i].hot_slot_id & MF_VKV_SLOT_L2_BIT) != 0U);
+    verify_page_pattern(sv[i].host_ptr, sv[i].byte_len, 5U, i);
+  }
+  assert(mf_kv_pager_release_handle_ephemeral(pager, &h, UINT32_MAX) == MF_KV_OK);
+
+  /* Pass 2: Access pages 0..7 again -> 0..3 hit Tier-1 L1 (freq=3), 4..7 hit L2 (freq=3 > 2,
+   * but 0..3 are pinned & already freq=3 so 4..7 stay L2); verify 0 NVMe reads & 0 writebacks! */
+  mf_kv_pager_stats_t sb2;
+  mf_kv_pager_get_stats(pager, &sb2);
+  assert(sb2.l1_promotions == 4ULL);
+  assert(sb2.resident_pages == 4U);
+  assert(mf_kv_pager_begin_prefetch(pager, pids, 8U, 0ULL, &h) == MF_KV_OK);
+  assert(mf_kv_pager_finish_prefetch(pager, &h, sv) == MF_KV_OK);
+  for (uint32_t i = 0U; i < 4U; ++i) {
+    assert((sv[i].hot_slot_id & MF_VKV_SLOT_L2_BIT) == 0U);
+    verify_page_pattern(sv[i].host_ptr, sv[i].byte_len, 5U, i);
+  }
+  assert(mf_kv_pager_release_handle_ephemeral(pager, &h, UINT32_MAX) == MF_KV_OK);
+  mf_kv_pager_stats_t sa2;
+  mf_kv_pager_get_stats(pager, &sa2);
+  assert(sa2.bytes_dma_read == sb2.bytes_dma_read);
+  assert(sa2.dirty_writebacks == sb2.dirty_writebacks);
+  assert(sa2.hot_hits == sb2.hot_hits + 4ULL);
+
+  /* Now access page 4 repeatedly until its freq exceeds pages 0..3 (freq=3) -> page 4
+   * cleanly evicts one colder L1 page (0 NVMe writeback!) and promotes into Tier-1 L1,
+   * while the evicted L1 page STILL hits zero-copy in L2 with 0 NVMe DMA! */
+  for (int r = 0; r < 2; ++r) {
+    assert(mf_kv_pager_begin_prefetch(pager, &pids[4], 1U, 0ULL, &h) == MF_KV_OK);
+    assert(mf_kv_pager_finish_prefetch(pager, &h, sv) == MF_KV_OK);
+    verify_page_pattern(sv[0].host_ptr, sv[0].byte_len, 5U, 4U);
+    assert(mf_kv_pager_release_handle_ephemeral(pager, &h, UINT32_MAX) == MF_KV_OK);
+  }
+  mf_kv_pager_stats_t sa3;
+  mf_kv_pager_get_stats(pager, &sa3);
+  assert(sa3.l1_promotions == 5ULL);
+  assert(sa3.clean_evictions_skipped == 1ULL);
+  assert(sa3.dirty_writebacks == sb2.dirty_writebacks);
+  assert(sa3.bytes_dma_read == sb2.bytes_dma_read);
+
+  /* Page 0 (oldest clean L1 victim) must STILL serve zero-copy from L2 with 0 NVMe DMA! */
+  assert(mf_kv_pager_begin_prefetch(pager, &pids[0], 1U, 0ULL, &h) == MF_KV_OK);
+  assert(mf_kv_pager_finish_prefetch(pager, &h, sv) == MF_KV_OK);
+  verify_page_pattern(sv[0].host_ptr, sv[0].byte_len, 5U, 0U);
+  assert(mf_kv_pager_release_handle_ephemeral(pager, &h, UINT32_MAX) == MF_KV_OK);
+  mf_kv_pager_stats_t sa4;
+  mf_kv_pager_get_stats(pager, &sa4);
+  assert(sa4.bytes_dma_read == sb2.bytes_dma_read);
+
+  /* Verify write invalidation of L1-promoted page drops stale L2 copy cleanly. */
+  mf_vkv_slot_view_t wv;
+  assert(mf_kv_pager_acquire_write(pager, pids[4], &wv) == MF_KV_OK);
+  assert((wv.hot_slot_id & MF_VKV_SLOT_L2_BIT) == 0U);
+  fill_page_pattern(wv.host_ptr, wv.byte_len, 88U, 4U);
+  assert(mf_kv_pager_unpin_batch(pager, &pids[4], 1U) == MF_KV_OK);
+  assert(mf_kv_pager_evict_page(pager, pids[4]) == MF_KV_OK);
+  assert(mf_kv_pager_begin_prefetch(pager, &pids[4], 1U, 0ULL, &h) == MF_KV_OK);
+  assert(mf_kv_pager_finish_prefetch(pager, &h, sv) == MF_KV_OK);
+  verify_page_pattern(sv[0].host_ptr, sv[0].byte_len, 88U, 4U);
+  assert(mf_kv_pager_release_handle_ephemeral(pager, &h, UINT32_MAX) == MF_KV_OK);
+
+  assert(mf_kv_pager_free_sequence(pager, seq) == 12U);
+  mf_kv_pager_close(pager);
+  /* Caller still owns ext_l1; freeing it after close proves pager did not free external BO! */
+  free(ext_l1);
+  free(stage);
+  cleanup_dir(dir);
+  printf("kv_pager Active 3-Tier GPU-Native L1 Hot-Promotion (0 writeback + inclusive L2) PASS\n");
+}
+
 int main(void) {
   test_virtual_kv_expansion_and_overlapped_topk_prefetch();
   test_dram_l2_cache_hits_and_invalidation();
   test_gpu_direct_zero_copy_l2();
   test_contiguous_slot_mega_sqe_coalescing();
+  test_kv_pager_3tier_gpu_native_l1_promotion();
   printf("metaflux.transport.kv-pager.unit: ALL PASSED\n");
   return 0;
 }

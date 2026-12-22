@@ -126,7 +126,7 @@ typedef struct mf_vkv_page_entry_s {
   uint8_t state;
   uint8_t dirty;
   uint8_t has_cold_copy;
-  uint8_t reserved;
+  uint8_t l1_freq;
 } mf_vkv_page_entry_t;
 
 typedef struct mf_hot_slot_meta_s {
@@ -134,7 +134,7 @@ typedef struct mf_hot_slot_meta_s {
   uint32_t owner;
   uint16_t pin_count;
   uint8_t state;
-  uint8_t pad;
+  uint8_t freq;
 } mf_hot_slot_meta_t;
 
 struct mf_kv_pager {
@@ -193,12 +193,16 @@ struct mf_kv_pager {
   uint32_t* l2_owner;   /* l2 slot -> cold_slot or UINT32_MAX */
   uint8_t* l2_ref;
   uint16_t* l2_pin;     /* in-flight copy-outs / GPU-Direct L2 active pins */
+  uint8_t* l2_freq;     /* saturating per-L2-slot Zipfian hit counter for L1 promotion */
   uint64_t l2_hits;
   uint64_t l2_gpu_va;
   uint64_t l2_zero_copy_hits;
+  uint64_t l1_promotions;
   size_t l2_fixed_reg_bytes;
+  uint32_t l1_promote_threshold;
   uint8_t l2_gpu_va_registered;
   uint8_t l2_fixed_buffers_registered;
+  uint8_t l1_external_backing;
   mf_kv_gpu_unregister_fn gpu_unregister;
   void* gpu_register_ctx;
 };
@@ -276,6 +280,7 @@ static inline void hot_slot_clear_locked(mf_kv_pager_t* p, uint32_t slot) {
   p->hot_meta[slot].pin_count = 0U;
   p->hot_meta[slot].state = MF_VKV_EMPTY;
   p->hot_meta[slot].last_touch = 0ULL;
+  p->hot_meta[slot].freq = 0U;
 }
 
 static inline void hot_slot_sync_locked(mf_kv_pager_t* p, uint32_t slot,
@@ -286,6 +291,7 @@ static inline void hot_slot_sync_locked(mf_kv_pager_t* p, uint32_t slot,
       (e->pin_count <= UINT16_MAX) ? (uint16_t)e->pin_count : UINT16_MAX;
   p->hot_meta[slot].state = e->state;
   p->hot_meta[slot].last_touch = e->last_touch;
+  p->hot_meta[slot].freq = e->l1_freq;
 }
 
 static void maybe_preallocate_cold_locked(mf_kv_pager_t* p, uint32_t cold_slot) {
@@ -332,6 +338,7 @@ static void l2_invalidate_locked(mf_kv_pager_t* p, uint32_t cold_slot) {
   p->l2_of_cold[cold_slot] = UINT32_MAX;
   p->l2_owner[s] = UINT32_MAX;
   p->l2_ref[s] = 0U;
+  if (p->l2_freq != NULL) p->l2_freq[s] = 0U;
 }
 
 /* Reserve and pin a victim L2 slot under pager->mu so the heavy page memcpy
@@ -366,6 +373,7 @@ static int l2_reserve_prefer_locked(mf_kv_pager_t* p, uint32_t cold_slot,
     p->l2_owner[victim] = UINT32_MAX;
   }
   p->l2_ref[victim] = 0U;
+  if (p->l2_freq != NULL) p->l2_freq[victim] = 0U;
   p->l2_pin[victim]++;
   p->l2_hand = (victim + 1U) % p->l2_slots;
   *out_victim = victim;
@@ -542,6 +550,41 @@ static int acquire_free_hot_slot_locked(mf_kv_pager_t* p, uint32_t* out_slot) {
   return acquire_free_hot_slot_prefer_locked(p, UINT32_MAX, 1U, out_slot);
 }
 
+/* Claim a free or strictly-colder clean unpinned Tier-1 L1 slot for Zipfian
+ * hot-page promotion from Tier-2 L2 (0 NVMe writeback; never thrashes L1). */
+static int try_acquire_l1_promo_slot_locked(mf_kv_pager_t* p, uint8_t cand_freq,
+                                            uint32_t* out_slot) {
+  const uint32_t n = p->hot_slot_count;
+  const mf_hot_slot_meta_t* hm = p->hot_meta;
+  int best = -1;
+  uint8_t best_freq = cand_freq;
+  uint64_t best_tick = UINT64_MAX;
+  for (uint32_t s = 0U; s < n; ++s) {
+    if (hm[s].owner == UINT32_MAX && hm[s].pin_count == 0U) {
+      *out_slot = s;
+      return 1;
+    }
+    if (hm[s].state == MF_VKV_RESIDENT && hm[s].pin_count == 0U &&
+        hm[s].owner != UINT32_MAX && hm[s].freq < cand_freq) {
+      const mf_vkv_page_entry_t* ve = &p->pages[hm[s].owner];
+      if (!ve->dirty && ve->has_cold_copy) {
+        if (best < 0 || hm[s].freq < best_freq ||
+            (hm[s].freq == best_freq && hm[s].last_touch < best_tick)) {
+          best = (int)s;
+          best_freq = hm[s].freq;
+          best_tick = hm[s].last_touch;
+        }
+      }
+    }
+  }
+  if (best < 0) return 0;
+  if (evict_entry_to_cold_locked(p, hm[best].owner) != MF_KV_OK) {
+    return 0;
+  }
+  *out_slot = (uint32_t)best;
+  return 1;
+}
+
 void mf_kv_pager_opts_init_default(mf_kv_pager_opts_t* out_opts,
                                    const char* pager_dir) {
   if (out_opts == NULL) return;
@@ -643,29 +686,39 @@ int mf_kv_pager_open(const mf_kv_pager_opts_t* opts,
           ? (p->max_virtual_pages - 1U)
           : 0U;
 
-  const size_t slab_align =
-      (p->slab_bytes >= (2U * 1024U * 1024U)) ? (2U * 1024U * 1024U) : MF_VKV_ALIGN;
-  void* slab = NULL;
-  if (posix_memalign(&slab, slab_align, p->slab_bytes) != 0 || slab == NULL) {
-    pthread_mutex_destroy(&p->mu);
-    free(p);
-    return MF_KV_ERR_NOMEM;
-  }
-#if defined(__linux__) && defined(MADV_HUGEPAGE)
-  (void)madvise(slab, p->slab_bytes, MADV_HUGEPAGE);
-#endif
-  memset(slab, 0, p->slab_bytes);
-  p->slab_base = (uint8_t*)slab;
   p->gpu_unregister = opts->gpu_unregister;
   p->gpu_register_ctx = opts->gpu_register_ctx;
+  p->l1_promote_threshold = opts->l1_promote_threshold;
 
-  if (opts->gpu_register != NULL) {
-    uint64_t gpu_va = 0ULL;
-    if (opts->gpu_register(opts->gpu_register_ctx, p->slab_base, p->slab_bytes,
-                           &gpu_va) == 0 &&
-        gpu_va != 0ULL) {
-      p->base_gpu_va = gpu_va;
-      p->gpu_va_registered = 1U;
+  if (opts->l1_external_host_ptr != NULL && opts->l1_external_gpu_va != 0ULL) {
+    p->slab_base = (uint8_t*)opts->l1_external_host_ptr;
+    p->base_gpu_va = opts->l1_external_gpu_va;
+    p->gpu_va_registered = 1U;
+    p->l1_external_backing = 1U;
+    memset(p->slab_base, 0, p->slab_bytes);
+  } else {
+    const size_t slab_align =
+        (p->slab_bytes >= (2U * 1024U * 1024U)) ? (2U * 1024U * 1024U) : MF_VKV_ALIGN;
+    void* slab = NULL;
+    if (posix_memalign(&slab, slab_align, p->slab_bytes) != 0 || slab == NULL) {
+      pthread_mutex_destroy(&p->mu);
+      free(p);
+      return MF_KV_ERR_NOMEM;
+    }
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    (void)madvise(slab, p->slab_bytes, MADV_HUGEPAGE);
+#endif
+    memset(slab, 0, p->slab_bytes);
+    p->slab_base = (uint8_t*)slab;
+
+    if (opts->gpu_register != NULL) {
+      uint64_t gpu_va = 0ULL;
+      if (opts->gpu_register(opts->gpu_register_ctx, p->slab_base, p->slab_bytes,
+                             &gpu_va) == 0 &&
+          gpu_va != 0ULL) {
+        p->base_gpu_va = gpu_va;
+        p->gpu_va_registered = 1U;
+      }
     }
   }
 
@@ -684,7 +737,8 @@ int mf_kv_pager_open(const mf_kv_pager_opts_t* opts,
         p->l2_owner = (uint32_t*)malloc((size_t)l2n * sizeof(uint32_t));
         p->l2_ref = (uint8_t*)calloc((size_t)l2n, sizeof(uint8_t));
         p->l2_pin = (uint16_t*)calloc((size_t)l2n, sizeof(uint16_t));
-        if (p->l2_of_cold && p->l2_owner && p->l2_ref && p->l2_pin) {
+        p->l2_freq = (uint8_t*)calloc((size_t)l2n, sizeof(uint8_t));
+        if (p->l2_of_cold && p->l2_owner && p->l2_ref && p->l2_pin && p->l2_freq) {
           memset(p->l2_of_cold, 0xFF, (size_t)p->cold_slot_count * sizeof(uint32_t));
           memset(p->l2_owner, 0xFF, (size_t)l2n * sizeof(uint32_t));
           p->l2_base = (uint8_t*)l2;
@@ -705,10 +759,12 @@ int mf_kv_pager_open(const mf_kv_pager_opts_t* opts,
           free(p->l2_owner);
           free(p->l2_ref);
           free(p->l2_pin);
+          free(p->l2_freq);
           p->l2_of_cold = NULL;
           p->l2_owner = NULL;
           p->l2_ref = NULL;
           p->l2_pin = NULL;
+          p->l2_freq = NULL;
         }
       }
     }
@@ -720,12 +776,7 @@ int mf_kv_pager_open(const mf_kv_pager_opts_t* opts,
   p->pages = (mf_vkv_page_entry_t*)calloc(p->max_virtual_pages,
                                           sizeof(mf_vkv_page_entry_t));
   if (!p->hot_meta || !p->cold_slot_used || !p->pages) {
-    free(p->pages);
-    free(p->cold_slot_used);
-    free(p->hot_meta);
-    free(p->slab_base);
-    pthread_mutex_destroy(&p->mu);
-    free(p);
+    mf_kv_pager_close(p);
     return MF_KV_ERR_NOMEM;
   }
   for (uint32_t s = 0; s < hot_slots; ++s) {
@@ -744,12 +795,7 @@ int mf_kv_pager_open(const mf_kv_pager_opts_t* opts,
 
   if (mf_blockio_open(p->cold_path, 0ULL, &io_cfg, &p->cold_io) != 0 ||
       p->cold_io == NULL) {
-    free(p->pages);
-    free(p->cold_slot_used);
-    free(p->hot_meta);
-    free(p->slab_base);
-    pthread_mutex_destroy(&p->mu);
-    free(p);
+    mf_kv_pager_close(p);
     return MF_KV_ERR_IO;
   }
 
@@ -797,7 +843,8 @@ void mf_kv_pager_close(mf_kv_pager_t* pager) {
       pager->gpu_unregister(pager->gpu_register_ctx, pager->l2_base, pager->l2_bytes);
       pager->l2_gpu_va_registered = 0U;
     }
-    if (pager->gpu_va_registered && pager->slab_base != NULL && pager->slab_bytes > 0U) {
+    if (!pager->l1_external_backing && pager->gpu_va_registered &&
+        pager->slab_base != NULL && pager->slab_bytes > 0U) {
       pager->gpu_unregister(pager->gpu_register_ctx, pager->slab_base, pager->slab_bytes);
       pager->gpu_va_registered = 0U;
     }
@@ -805,13 +852,17 @@ void mf_kv_pager_close(mf_kv_pager_t* pager) {
   free(pager->pages);
   free(pager->cold_slot_used);
   free(pager->hot_meta);
-  free(pager->slab_base);
+  if (!pager->l1_external_backing) {
+    free(pager->slab_base);
+  }
   free(pager->l2_base);
   free(pager->l2_of_cold);
   free(pager->l2_owner);
   free(pager->l2_ref);
   free(pager->l2_pin);
+  free(pager->l2_freq);
   pager->l2_base = NULL;
+  pager->l2_freq = NULL;
   pager->pages = NULL;
   pager->cold_slot_used = NULL;
   pager->hot_meta = NULL;
@@ -840,6 +891,9 @@ int mf_kv_pager_acquire_write(mf_kv_pager_t* pager, mf_vkv_page_id_t page_id,
   if (e->state == MF_VKV_RESIDENT) {
     was_hit = 1U;
     pager->hot_hits++;
+    if (e->cold_slot != UINT32_MAX) {
+      l2_invalidate_locked(pager, e->cold_slot);
+    }
   } else if (e->state == MF_VKV_PREFETCHING) {
     pthread_mutex_unlock(&pager->mu);
     return MF_KV_ERR_INVALID_ARG;
@@ -1156,6 +1210,7 @@ uint32_t mf_kv_pager_seed_l2_batch(mf_kv_pager_t* pager,
       pager->l2_owner[vslot] = cslot;
       pager->l2_of_cold[cslot] = vslot;
       pager->l2_ref[vslot] = 1U;
+      if (pager->l2_freq != NULL) pager->l2_freq[vslot] = 1U;
       seeded++;
     }
     if (pager->l2_pin[vslot] > 0U) pager->l2_pin[vslot]--;
@@ -1218,6 +1273,7 @@ int mf_kv_pager_begin_prefetch(mf_kv_pager_t* pager,
   uint32_t l2_slot[MF_VKV_MAX_PREFETCH_BATCH];
   uint32_t l2_eidx[MF_VKV_MAX_PREFETCH_BATCH];
   uint32_t l2_hslot[MF_VKV_MAX_PREFETCH_BATCH];
+  uint8_t l2_is_promo[MF_VKV_MAX_PREFETCH_BATCH];
   uint32_t l2n = 0U;
   uint32_t io_pages = 0U;
   uint8_t pinned_mask[MF_VKV_MAX_PREFETCH_BATCH];
@@ -1277,6 +1333,9 @@ int mf_kv_pager_begin_prefetch(mf_kv_pager_t* pager,
       if (e->pin_count == 0U) pager->pinned_pages++;
       e->pin_count++;
       e->last_touch = ++pager->clock_tick;
+      if (e->state == MF_VKV_RESIDENT && e->l1_freq < 255U) {
+        e->l1_freq++;
+      }
       if ((e->hot_slot & MF_VKV_SLOT_L2_BIT) != 0U) {
         const uint32_t l2s = e->hot_slot & ~MF_VKV_SLOT_L2_BIT;
         if (l2s < pager->l2_slots) pager->l2_pin[l2s]++;
@@ -1294,6 +1353,36 @@ int mf_kv_pager_begin_prefetch(mf_kv_pager_t* pager,
         e->has_cold_copy && e->cold_slot < pager->cold_slot_count) {
       const uint32_t l2s_hit = pager->l2_of_cold[e->cold_slot];
       if (l2s_hit != UINT32_MAX) {
+        uint8_t cur_freq = 1U;
+        if (pager->l2_freq != NULL) {
+          if (pager->l2_freq[l2s_hit] < 255U) pager->l2_freq[l2s_hit]++;
+          cur_freq = pager->l2_freq[l2s_hit];
+        }
+        uint32_t promo_hslot = UINT32_MAX;
+        if (pager->l1_promote_threshold > 0U &&
+            cur_freq >= pager->l1_promote_threshold &&
+            e->pin_count == 0U &&
+            try_acquire_l1_promo_slot_locked(pager, cur_freq, &promo_hslot)) {
+          e->hot_slot = promo_hslot;
+          e->state = MF_VKV_PREFETCHING;
+          e->l1_freq = cur_freq;
+          e->pin_count = 1U;
+          pager->pinned_pages++;
+          e->last_touch = ++pager->clock_tick;
+          if (pager->cold_pages > 0U) pager->cold_pages--;
+          hot_slot_sync_locked(pager, promo_hslot, (uint32_t)eidx, e);
+          pager->l2_pin[l2s_hit]++;
+          pager->l2_ref[l2s_hit] = 1U;
+          l2_slot[l2n] = l2s_hit;
+          l2_eidx[l2n] = (uint32_t)eidx;
+          l2_hslot[l2n] = promo_hslot;
+          l2_is_promo[l2n] = 1U;
+          l2n++;
+          out_handle->req_slot_id[i] = promo_hslot;
+          out_handle->req_was_hit[i] = 1U;
+          pinned_mask[i] = 1U;
+          continue;
+        }
         pager->l2_pin[l2s_hit]++;
         pager->l2_ref[l2s_hit] = 1U;
         if (e->pin_count == 0U) pager->pinned_pages++;
@@ -1475,6 +1564,7 @@ int mf_kv_pager_begin_prefetch(mf_kv_pager_t* pager,
       l2_slot[l2n] = s;
       l2_eidx[l2n] = eidx;
       l2_hslot[l2n] = hslot;
+      l2_is_promo[l2n] = 0U;
       l2n++;
       continue;
     }
@@ -1558,6 +1648,7 @@ int mf_kv_pager_begin_prefetch(mf_kv_pager_t* pager,
       hot_slot_sync_locked(pager, e->hot_slot, l2_eidx[k], e);
       pager->resident_pages++;
       pager->l2_hits++;
+      if (l2_is_promo[k]) pager->l1_promotions++;
       if (pager->l2_pin[l2_slot[k]] > 0U) pager->l2_pin[l2_slot[k]]--;
     }
     pthread_mutex_unlock(&pager->mu);
@@ -1670,6 +1761,7 @@ static int kv_pager_finish_prefetch_impl(mf_kv_pager_t* pager,
             pager->l2_owner[direct_l2s] = e->cold_slot;
             pager->l2_of_cold[e->cold_slot] = direct_l2s;
             pager->l2_ref[direct_l2s] = 1U;
+            if (pager->l2_freq != NULL) pager->l2_freq[direct_l2s] = 1U;
           }
           e->hot_slot = UINT32_MAX;
           e->state = MF_VKV_COLD;
@@ -1790,6 +1882,7 @@ void mf_kv_pager_complete_l2_insert(mf_kv_pager_t* pager,
       pager->l2_owner[vslot] = cslot;
       pager->l2_of_cold[cslot] = vslot;
       pager->l2_ref[vslot] = 1U;
+      if (pager->l2_freq != NULL) pager->l2_freq[vslot] = 1U;
     }
     if (pager->l2_pin[vslot] > 0U) pager->l2_pin[vslot]--;
     const uint32_t eidx = batch->entry_idx[i];
@@ -2204,6 +2297,8 @@ void mf_kv_pager_get_stats(const mf_kv_pager_t* pager,
   out_stats->l2_gpu_va = mut->l2_gpu_va;
   out_stats->l2_zero_copy_hits = mut->l2_zero_copy_hits;
   out_stats->l2_gpu_va_registered = mut->l2_gpu_va_registered;
+  out_stats->l1_promotions = mut->l1_promotions;
+  out_stats->l1_external_backing = mut->l1_external_backing;
 
   mf_blockio_stats_v1 bst;
   mf_blockio_get_stats(mut->cold_io, &bst);
