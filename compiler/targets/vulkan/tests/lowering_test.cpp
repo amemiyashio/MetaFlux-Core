@@ -1376,6 +1376,12 @@ bool valid_general_structured_lowering() {
   for (int i = 0; i < 8; ++i) {
     fmha_bwd_params.push_back(Parameter{.kind = ParameterKind::ScalarU32});
   }
+  std::vector<Parameter> im2col_col2im_params;
+  im2col_col2im_params.push_back(Parameter{.kind = ParameterKind::BufferU32});
+  im2col_col2im_params.push_back(Parameter{.kind = ParameterKind::BufferU32});
+  for (int i = 0; i < 14; ++i) {
+    im2col_col2im_params.push_back(Parameter{.kind = ParameterKind::ScalarU32});
+  }
   return validate_one(make_stub("metaflux_general_gemm_f32", gemm_params)) &&
          validate_one(make_stub("metaflux_general_gemm_bias_f32", gemm_bias_params)) &&
          validate_one(make_stub("metaflux_general_gemm_f16", gemm_params)) &&
@@ -1433,7 +1439,8 @@ bool valid_general_structured_lowering() {
          validate_one(make_stub("metaflux_general_fmha_fwd", fmha_fwd_params)) &&
          validate_one(make_stub("metaflux_general_fmha_fwd_coopmat", fmha_fwd_params)) &&
          validate_one(make_stub("metaflux_general_fmha_bwd", fmha_bwd_params)) &&
-         validate_one(make_stub("metaflux_general_fmha_bwd_coopmat", fmha_bwd_params));
+         validate_one(make_stub("metaflux_general_fmha_bwd_coopmat", fmha_bwd_params)) &&
+         validate_one(make_stub("metaflux_general_im2col_col2im", im2col_col2im_params));
 }
 
 int main() {

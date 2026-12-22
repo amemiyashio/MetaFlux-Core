@@ -129,6 +129,8 @@ static CUresult mf_cuda_materialize_pytorch_baseline_locked(mf_cuda_object* modu
     materialized_variant = UINT32_C(21);
   } else if (strcmp(operation_name, "general-fmha-bwd-coopmat") == 0) {
     materialized_variant = UINT32_C(22);
+  } else if (strcmp(operation_name, "general-im2col-col2im") == 0) {
+    materialized_variant = UINT32_C(23);
   }
   if (module_record->remote_id != UINT64_C(0) && module_record->remote_generation != UINT64_C(0) &&
       mf_module_materialized_operation[module_index] == operation &&
@@ -5213,6 +5215,153 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
       mt_block_total = UINT32_C(4);
       mt_block_idx = UINT32_C(0);
       goto mt_next_block;
+    }
+
+    if (kernel_name[0] != '\0' &&
+        (strstr(kernel_name, "im2col_kernel") != (char*)0 ||
+         strstr(kernel_name, "col2im_kernel") != (char*)0 ||
+         strstr(kernel_name, "col2im_batched_kernel") != (char*)0) &&
+        kernel_parameters[0] != (void*)0 && kernel_parameters[1] != (void*)0) {
+      /* Stock PyTorch nn.Conv2d / nn.Conv1d / F.unfold / F.fold forward & backward
+         im2col_kernel / col2im_kernel / col2im_batched_kernel (FP32 / BF16 / FP16)
+         -> general-im2col-col2im direct SPIR-V 1.6 kernel feeding CoopMat GEMM. */
+      const int is_batched = (strstr(kernel_name, "col2im_batched_kernel") != (char*)0);
+      const int is_col2im = is_batched || (strstr(kernel_name, "col2im_kernel") != (char*)0);
+      const uint32_t req_params = is_batched ? UINT32_C(18) : UINT32_C(15);
+      int params_ok = 1;
+      for (uint32_t pi = UINT32_C(0); pi < req_params; ++pi) {
+        if (kernel_parameters[pi] == (void*)0) {
+          params_ok = 0;
+          break;
+        }
+      }
+      uint32_t ic_dt = UINT32_C(0); /* 0 = f32, 1 = bf16, 2 = f16 */
+      if (strstr(kernel_name, "8BFloat16") != (char*)0) {
+        ic_dt = UINT32_C(1);
+      } else if (strstr(kernel_name, "4Half") != (char*)0) {
+        ic_dt = UINT32_C(2);
+      } else if (strstr(kernel_name, "IfE") == (char*)0 &&
+                 strstr(kernel_name, "IffE") == (char*)0) {
+        params_ok = 0;
+      }
+      if (params_ok == 0) {
+        mf_cuda_queue_unlock();
+        return CUDA_ERROR_NOT_SUPPORTED;
+      }
+      const int64_t n_slice = *(const int64_t*)kernel_parameters[0];
+      const uint64_t src_ptr = *(const uint64_t*)kernel_parameters[1];
+      int64_t col_bstride = 0;
+      int64_t nbatch = 1;
+      uint32_t dim_base = UINT32_C(2);
+      if (is_batched) {
+        col_bstride = *(const int64_t*)kernel_parameters[2];
+        nbatch = *(const int64_t*)kernel_parameters[3];
+        dim_base = UINT32_C(4);
+      }
+      const int64_t ic_h = *(const int64_t*)kernel_parameters[dim_base + 0U];
+      const int64_t ic_w = *(const int64_t*)kernel_parameters[dim_base + 1U];
+      const int64_t ic_kh = *(const int64_t*)kernel_parameters[dim_base + 2U];
+      const int64_t ic_kw = *(const int64_t*)kernel_parameters[dim_base + 3U];
+      const int64_t ic_ph = *(const int64_t*)kernel_parameters[dim_base + 4U];
+      const int64_t ic_pw = *(const int64_t*)kernel_parameters[dim_base + 5U];
+      const int64_t ic_sh = *(const int64_t*)kernel_parameters[dim_base + 6U];
+      const int64_t ic_sw = *(const int64_t*)kernel_parameters[dim_base + 7U];
+      const int64_t ic_dh = *(const int64_t*)kernel_parameters[dim_base + 8U];
+      const int64_t ic_dw = *(const int64_t*)kernel_parameters[dim_base + 9U];
+      const int64_t ic_oh = *(const int64_t*)kernel_parameters[dim_base + 10U];
+      const int64_t ic_ow = *(const int64_t*)kernel_parameters[dim_base + 11U];
+      const uint64_t dst_ptr = *(const uint64_t*)kernel_parameters[dim_base + 12U];
+      const int64_t im_bstride = is_batched ? *(const int64_t*)kernel_parameters[17] : 0;
+      const uint64_t total_items_u64 = (n_slice > 0 && nbatch > 0)
+                                           ? ((uint64_t)n_slice * (uint64_t)nbatch)
+                                           : UINT64_C(0);
+      if (n_slice <= 0 || nbatch <= 0 || src_ptr == UINT64_C(0) || dst_ptr == UINT64_C(0) ||
+          ic_h <= 0 || ic_w <= 0 || ic_oh <= 0 || ic_ow <= 0 || ic_kh <= 0 || ic_kw <= 0 ||
+          ic_ph < 0 || ic_pw < 0 || ic_sh <= 0 || ic_sw <= 0 || ic_dh <= 0 || ic_dw <= 0 ||
+          ic_kh >= 65536 || ic_kw >= 65536 || ic_ph >= 65536 || ic_pw >= 65536 ||
+          ic_sh >= 65536 || ic_sw >= 65536 || ic_dh >= 65536 || ic_dw >= 65536 ||
+          col_bstride < 0 || im_bstride < 0 || total_items_u64 == UINT64_C(0) ||
+          total_items_u64 >= (uint64_t)UINT32_MAX ||
+          (uint64_t)col_bstride >= (uint64_t)UINT32_MAX ||
+          (uint64_t)im_bstride >= (uint64_t)UINT32_MAX) {
+        mf_cuda_queue_unlock();
+        return CUDA_ERROR_NOT_SUPPORTED;
+      }
+      const uint64_t hw = (uint64_t)ic_h * (uint64_t)ic_w;
+      const uint64_t ohw = (uint64_t)ic_oh * (uint64_t)ic_ow;
+      const uint64_t denom = is_col2im ? hw : ohw;
+      if (denom == UINT64_C(0) || ((uint64_t)n_slice % denom) != UINT64_C(0)) {
+        mf_cuda_queue_unlock();
+        return CUDA_ERROR_NOT_SUPPORTED;
+      }
+      const uint64_t channels = (uint64_t)n_slice / denom;
+      const uint64_t im_elems_one = channels * hw;
+      const uint64_t col_elems_one = channels * (uint64_t)ic_kh * (uint64_t)ic_kw * ohw;
+      const uint64_t dst_elems =
+          is_col2im ? ((uint64_t)(nbatch - 1) * (uint64_t)im_bstride + im_elems_one) : col_elems_one;
+      const uint64_t src_elems =
+          is_col2im ? ((uint64_t)(nbatch - 1) * (uint64_t)col_bstride + col_elems_one) : im_elems_one;
+      const uint32_t words_per_el = (ic_dt == UINT32_C(0)) ? UINT32_C(2) : UINT32_C(1);
+      if (dst_elems == UINT64_C(0) || src_elems == UINT64_C(0) ||
+          dst_elems * (uint64_t)words_per_el > (uint64_t)UINT32_MAX ||
+          src_elems * (uint64_t)words_per_el > (uint64_t)UINT32_MAX) {
+        mf_cuda_queue_unlock();
+        return CUDA_ERROR_NOT_SUPPORTED;
+      }
+      normalized_pointers[0] = (CUdeviceptr)dst_ptr;
+      normalized_pointers[1] = (CUdeviceptr)src_ptr;
+      normalized_parameters[0] = &normalized_pointers[0];
+      normalized_parameters[1] = &normalized_pointers[1];
+      normalized_buffer_count = UINT32_C(2);
+      normalized_write_mask = UINT32_C(1);
+      normalized_output_read = UINT32_C(0);
+      normalized_output_element_size = UINT32_C(2);
+      normalized_input_element_size = UINT32_C(2);
+      normalized_buffer_element_counts[0] = (uint32_t)(dst_elems * (uint64_t)words_per_el);
+      normalized_buffer_element_counts[1] = (uint32_t)(src_elems * (uint64_t)words_per_el);
+      const uint32_t ic_flags = ic_dt | (is_col2im ? UINT32_C(4) : UINT32_C(0));
+      const uint32_t ic_vals[14] = {
+          (uint32_t)total_items_u64,
+          ic_flags,
+          (uint32_t)ic_h,
+          (uint32_t)ic_w,
+          (uint32_t)ic_oh,
+          (uint32_t)ic_ow,
+          ((uint32_t)ic_kh & UINT32_C(0xFFFF)) | (((uint32_t)ic_kw & UINT32_C(0xFFFF)) << 16),
+          ((uint32_t)ic_ph & UINT32_C(0xFFFF)) | (((uint32_t)ic_pw & UINT32_C(0xFFFF)) << 16),
+          ((uint32_t)ic_sh & UINT32_C(0xFFFF)) | (((uint32_t)ic_sw & UINT32_C(0xFFFF)) << 16),
+          ((uint32_t)ic_dh & UINT32_C(0xFFFF)) | (((uint32_t)ic_dw & UINT32_C(0xFFFF)) << 16),
+          (uint32_t)n_slice,
+          (uint32_t)col_bstride,
+          (uint32_t)im_bstride,
+          UINT32_C(0),
+      };
+      for (uint32_t si = UINT32_C(0); si < UINT32_C(14); ++si) {
+        normalized_kinds[UINT32_C(2) + si] = MF_CUDA_NORMALIZED_KIND_U32;
+        normalized_scalars[UINT32_C(2) + si] = (uint64_t)ic_vals[si];
+        normalized_parameters[UINT32_C(2) + si] = &normalized_scalars[UINT32_C(2) + si];
+      }
+      normalized_element_count = (uint32_t)total_items_u64;
+      normalized_element_count_index = UINT32_C(2);
+      normalized_entry_total = UINT32_C(16);
+      block_x = UINT32_C(128);
+      block_y = UINT32_C(1);
+      block_z = UINT32_C(1);
+      grid_x = ((uint32_t)total_items_u64 + UINT32_C(127)) / UINT32_C(128);
+      grid_y = UINT32_C(1);
+      grid_z = UINT32_C(1);
+      shared_memory_bytes = UINT32_C(0);
+      module_record = &mf_cuda_global.modules[function_record->aux];
+      result = mf_cuda_materialize_pytorch_baseline_locked(
+          module_record, MF_CLIENT_KERNEL_REQUEST_OPERATION_ELEMENTWISE_ADD_F32_V1,
+          mf_pytorch_baseline_general_im2col_col2im_ptx,
+          sizeof(mf_pytorch_baseline_general_im2col_col2im_ptx) - 1U, "general-im2col-col2im");
+      if (result != CUDA_SUCCESS) {
+        mf_cuda_queue_unlock();
+        return result;
+      }
+      kernel_parameters = normalized_parameters;
+      goto daemon_launch;
     }
 
     if (kernel_name[0] != '\0' && strstr(kernel_name, "elementwise_kernel") != (char*)0 &&
