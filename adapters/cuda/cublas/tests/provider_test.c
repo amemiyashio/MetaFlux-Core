@@ -20,6 +20,20 @@ MF_CUBLAS_ABI_API cublasStatus_t cublasSgemmStridedBatched(
     const float* alpha, const float* a, int lda, long long int strideA, const float* b, int ldb,
     long long int strideB, const float* beta, float* c, int ldc, long long int strideC,
     int batchCount);
+MF_CUBLAS_ABI_API cublasStatus_t cublasSgemmBatched(
+    cublasHandle_t handle, cublasOperation_t transa, cublasOperation_t transb, int m, int n, int k,
+    const float* alpha, const float* const A[], int lda, const float* const B[], int ldb,
+    const float* beta, float* const C[], int ldc, int batchCount);
+MF_CUBLAS_ABI_API cublasStatus_t cublasSasum_v2(cublasHandle_t handle, int n, const float* x,
+                                                int incx, float* result);
+MF_CUBLAS_ABI_API cublasStatus_t cublasSaxpy_v2(cublasHandle_t handle, int n, const float* alpha,
+                                                const float* x, int incx, float* y, int incy);
+MF_CUBLAS_ABI_API cublasStatus_t cublasScopy_v2(cublasHandle_t handle, int n, const float* x,
+                                                int incx, float* y, int incy);
+MF_CUBLAS_ABI_API cublasStatus_t cublasSnrm2_v2(cublasHandle_t handle, int n, const float* x,
+                                                int incx, float* result);
+MF_CUBLAS_ABI_API cublasStatus_t cublasSscal_v2(cublasHandle_t handle, int n, const float* alpha,
+                                                float* x, int incx);
 
 int main(void) {
   cublasHandle_t handle = NULL;
@@ -265,6 +279,75 @@ int main(void) {
                        lt_output_layout, &lt_result.algo, NULL, 0U, stream) !=
             CUBLAS_STATUS_SUCCESS) {
       return 12;
+    }
+  }
+  /* Batch 118: cublasSgemmBatched (stack & heap >64 batches, HOST + DEVICE pointer modes,
+     batchCount==0, invalid args) + Level-1 BLAS (Saxpy, Scopy, Sscal, Snrm2, Sasum). */
+  {
+    const float* const* dev_a_arr = (const float* const*)(uintptr_t)UINT64_C(0x40000000);
+    const float* const* dev_b_arr = (const float* const*)(uintptr_t)UINT64_C(0x40001000);
+    float* const* dev_c_arr = (float* const*)(uintptr_t)UINT64_C(0x40002000);
+    const float* dev_alpha = (const float*)(uintptr_t)UINT64_C(0x30000000);
+    const float* dev_beta = (const float*)(uintptr_t)UINT64_C(0x30000004);
+    const float* dev_scale = (const float*)(uintptr_t)UINT64_C(0x30000008);
+    float h_alpha = 1.5F;
+    float h_beta = 0.5F;
+    float h_zero = 0.0F;
+    float h_one = 1.0F;
+    float res_nrm2 = -1.0F;
+    float res_asum = -1.0F;
+    if (cublasSetPointerMode_v2(handle, CUBLAS_POINTER_MODE_HOST) != CUBLAS_STATUS_SUCCESS ||
+        cublasSgemmBatched(handle, CUBLAS_OP_N, CUBLAS_OP_N, 4, 4, 4, &h_alpha, dev_a_arr, 4,
+                           dev_b_arr, 4, &h_beta, dev_c_arr, 4, 3) != CUBLAS_STATUS_SUCCESS ||
+        cublasSgemmBatched(handle, CUBLAS_OP_T, CUBLAS_OP_N, 4, 4, 4, &h_alpha, dev_a_arr, 4,
+                           dev_b_arr, 4, &h_beta, dev_c_arr, 4, 70) != CUBLAS_STATUS_SUCCESS ||
+        cublasSgemmBatched(handle, CUBLAS_OP_N, CUBLAS_OP_N, 4, 4, 4, &h_alpha, NULL, 4, NULL, 4,
+                           &h_beta, NULL, 4, 0) != CUBLAS_STATUS_SUCCESS ||
+        cublasSgemmBatched(handle, CUBLAS_OP_N, CUBLAS_OP_N, 4, 4, 4, &h_alpha, dev_a_arr, 4,
+                           dev_b_arr, 4, &h_beta, dev_c_arr, 4, -1) !=
+            CUBLAS_STATUS_INVALID_VALUE ||
+        cublasSgemmBatched(NULL, CUBLAS_OP_N, CUBLAS_OP_N, 4, 4, 4, &h_alpha, dev_a_arr, 4,
+                           dev_b_arr, 4, &h_beta, dev_c_arr, 4, 2) !=
+            CUBLAS_STATUS_NOT_INITIALIZED ||
+        cublasSetPointerMode_v2(handle, CUBLAS_POINTER_MODE_DEVICE) != CUBLAS_STATUS_SUCCESS ||
+        cublasSgemmBatched(handle, CUBLAS_OP_N, CUBLAS_OP_N, 4, 4, 4, dev_alpha, dev_a_arr, 4,
+                           dev_b_arr, 4, dev_beta, dev_c_arr, 4, 2) != CUBLAS_STATUS_SUCCESS) {
+      return 13;
+    }
+    if (cublasSetPointerMode_v2(handle, CUBLAS_POINTER_MODE_HOST) != CUBLAS_STATUS_SUCCESS ||
+        cublasSaxpy_v2(handle, 8, &h_alpha, left, 1, output, 1) != CUBLAS_STATUS_SUCCESS ||
+        cublasSaxpy_v2(handle, 6, &h_alpha, left, 2, output, 3) != CUBLAS_STATUS_SUCCESS ||
+        cublasSaxpy_v2(handle, 8, &h_zero, left, 1, output, 1) != CUBLAS_STATUS_SUCCESS ||
+        cublasSaxpy_v2(handle, 0, &h_alpha, NULL, 1, NULL, 1) != CUBLAS_STATUS_SUCCESS ||
+        cublasSaxpy_v2(handle, 8, &h_alpha, left, 0, output, 1) != CUBLAS_STATUS_INVALID_VALUE ||
+        cublasScopy_v2(handle, 8, left, 1, output, 1) != CUBLAS_STATUS_SUCCESS ||
+        cublasScopy_v2(handle, 5, left, 2, output, 3) != CUBLAS_STATUS_SUCCESS ||
+        cublasScopy_v2(handle, 0, NULL, 1, NULL, 1) != CUBLAS_STATUS_SUCCESS ||
+        cublasScopy_v2(handle, 5, left, 1, output, 0) != CUBLAS_STATUS_INVALID_VALUE ||
+        cublasSscal_v2(handle, 8, &h_alpha, output, 1) != CUBLAS_STATUS_SUCCESS ||
+        cublasSscal_v2(handle, 5, &h_alpha, output, 2) != CUBLAS_STATUS_SUCCESS ||
+        cublasSscal_v2(handle, 8, &h_one, output, 1) != CUBLAS_STATUS_SUCCESS ||
+        cublasSscal_v2(handle, 0, &h_alpha, NULL, 1) != CUBLAS_STATUS_SUCCESS ||
+        cublasSscal_v2(handle, 5, &h_alpha, output, 0) != CUBLAS_STATUS_INVALID_VALUE ||
+        cublasSnrm2_v2(handle, 12, left, 2, &res_nrm2) != CUBLAS_STATUS_SUCCESS ||
+        res_nrm2 != 12.25F ||
+        cublasSnrm2_v2(handle, 0, NULL, 1, &res_nrm2) != CUBLAS_STATUS_SUCCESS ||
+        res_nrm2 != 0.0F ||
+        cublasSnrm2_v2(handle, 4, left, 0, &res_nrm2) != CUBLAS_STATUS_INVALID_VALUE ||
+        cublasSasum_v2(handle, 10, left, 1, &res_asum) != CUBLAS_STATUS_SUCCESS ||
+        res_asum != 10.75F ||
+        cublasSasum_v2(handle, 0, NULL, 1, &res_asum) != CUBLAS_STATUS_SUCCESS ||
+        res_asum != 0.0F ||
+        cublasSasum_v2(handle, 4, left, 0, &res_asum) != CUBLAS_STATUS_INVALID_VALUE ||
+        cublasSetPointerMode_v2(handle, CUBLAS_POINTER_MODE_DEVICE) != CUBLAS_STATUS_SUCCESS ||
+        cublasSaxpy_v2(handle, 8, dev_scale, left, 1, output, 1) != CUBLAS_STATUS_SUCCESS ||
+        cublasSscal_v2(handle, 8, dev_scale, output, 2) != CUBLAS_STATUS_SUCCESS ||
+        cublasSnrm2_v2(handle, 8, left, 1, output) != CUBLAS_STATUS_SUCCESS ||
+        cublasSnrm2_v2(handle, 0, NULL, 1, output) != CUBLAS_STATUS_SUCCESS ||
+        cublasSasum_v2(handle, 8, left, 2, output) != CUBLAS_STATUS_SUCCESS ||
+        cublasSasum_v2(handle, 0, NULL, 1, output) != CUBLAS_STATUS_SUCCESS ||
+        cublasSetPointerMode_v2(handle, CUBLAS_POINTER_MODE_HOST) != CUBLAS_STATUS_SUCCESS) {
+      return 14;
     }
   }
   if (cublasLtMatmulPreferenceDestroy(lt_preference) != CUBLAS_STATUS_SUCCESS ||
