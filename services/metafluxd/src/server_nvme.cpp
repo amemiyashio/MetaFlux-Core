@@ -7,6 +7,10 @@
 #include <limits>
 #include <string>
 
+namespace metaflux::kvd {
+void set_next_initialize_ephemeral_no_crc(bool enable) noexcept;
+}  // namespace metaflux::kvd
+
 namespace metaflux::service {
 
 namespace {
@@ -81,6 +85,11 @@ bool NvmeTierSupervisor::start_from_environment() {
                             std::strcmp(std::getenv("METAFLUX_NVME_CALIBRATE"), "0") == 0);
 
   engine_ = std::make_unique<metaflux::kvd::KvDaemonEngine>();
+  /* Pure session-incarnation tensor tiering (!has_http) uses ephemeral keys in
+   * MF_KV_NS_MOE_EXPERT that are never persisted across daemon restarts: enable
+   * headerless/no-CRC fast-spill mode. Keep full v2 headers + CRC whenever HTTP
+   * persistent prefix cache is enabled! */
+  metaflux::kvd::set_next_initialize_ephemeral_no_crc(!has_http);
   int rc = engine_->initialize(dopts);
   if (rc != MF_KV_OK) {
     std::cerr << "metafluxd: NVMe KV tier disabled (rc=" << rc << ")\n";
@@ -189,7 +198,10 @@ std::uint64_t NvmeTierSupervisor::virtual_memory_capacity_bytes(
       (st.segment_cap_bytes > UINT64_C(0))
           ? std::min<std::uint64_t>(st.segment_cap_bytes, st.disk_quota_bytes)
           : opt.disk_quota_bytes;
-  const std::uint64_t header_reserve = raw_backing / UINT64_C(256);
+  const bool ephemeral_no_crc =
+      (mf_kvstore_is_ephemeral(engine_->raw_store()) != 0);
+  const std::uint64_t header_reserve =
+      ephemeral_no_crc ? UINT64_C(0) : (raw_backing / UINT64_C(256));
   const std::uint64_t effective_backing =
       (raw_backing > header_reserve) ? (raw_backing - header_reserve) : UINT64_C(0);
   constexpr std::uint64_t kMaxVirtualCap =

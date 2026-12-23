@@ -191,6 +191,9 @@ public:
     bool use_process_vm = false;
     bool is_local_copy = false;
     bool is_local_zero = false;
+    bool is_local_zero_check = false;
+    bool stripe_all_zero = true;
+    std::atomic<bool>* zero_check_abort = nullptr;
     mf_shared_status_v1 status = MF_SHARED_SUCCESS;
   };
 
@@ -202,6 +205,7 @@ public:
   [[nodiscard]] mf_shared_status_v1 execute(std::span<StripeTask> tasks) noexcept;
   void copy_local(void* dst, const void* src, std::size_t byte_count) noexcept;
   void zero_local(void* dst, std::size_t byte_count) noexcept;
+  [[nodiscard]] bool is_all_zero(const void* src, std::size_t byte_count) noexcept;
   void shutdown() noexcept;
 
 private:
@@ -1265,6 +1269,7 @@ private:
     std::uint64_t object_id = 0U;
     std::int64_t stride = 0;
     std::uint32_t streak = 0U;
+    std::uint8_t arg_slot = 0U;
     bool allow_markov = true;
     bool valid = false;
   };
@@ -1275,6 +1280,7 @@ private:
   };
   struct PendingPostLaunchPrefetch final {
     std::array<std::uint64_t, LaunchGroupMarkov::kMaxTargets> cur_targets{};
+    std::array<std::uint8_t, LaunchGroupMarkov::kMaxTargets> cur_target_arg_slots{};
     std::size_t cur_target_count = 0U;
     std::uint32_t prev_anchor = 0U;
     std::uint32_t cur_anchor = 0U;

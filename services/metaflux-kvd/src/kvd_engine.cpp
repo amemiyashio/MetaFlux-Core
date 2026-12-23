@@ -8,6 +8,15 @@
 
 namespace metaflux::kvd {
 
+namespace {
+thread_local bool g_next_init_ephemeral_no_crc = false;
+}  // namespace
+
+void set_next_initialize_ephemeral_no_crc(bool enable) noexcept;
+void set_next_initialize_ephemeral_no_crc(bool enable) noexcept {
+  g_next_init_ephemeral_no_crc = enable;
+}
+
 KvDaemonEngine::~KvDaemonEngine() { shutdown(); }
 
 mf_kv_key_v1 KvDaemonEngine::build_key(std::string_view model_id,
@@ -19,6 +28,8 @@ mf_kv_key_v1 KvDaemonEngine::build_key(std::string_view model_id,
 }
 
 int KvDaemonEngine::initialize(const KvDaemonOptions& opts) {
+  const bool ephemeral_no_crc = g_next_init_ephemeral_no_crc;
+  g_next_init_ephemeral_no_crc = false;
   shutdown();
   if (opts.store_dir.empty()) {
     return MF_KV_ERR_INVALID_ARG;
@@ -36,7 +47,8 @@ int KvDaemonEngine::initialize(const KvDaemonOptions& opts) {
   c_opts.quick_calibrate = opts.quick_calibrate ? 1U : 0U;
   c_opts.skip_calibration = opts.skip_calibration ? 1U : 0U;
   c_opts.allow_read_only = opts.allow_read_only ? 1U : 0U;
-  c_opts.auto_flush_index_on_close = 1U;
+  c_opts.auto_flush_index_on_close = ephemeral_no_crc ? 0U : 1U;
+  c_opts.ephemeral_no_crc = ephemeral_no_crc ? 1U : 0U;
 
   return mf_kvstore_open(&c_opts, &store_);
 }

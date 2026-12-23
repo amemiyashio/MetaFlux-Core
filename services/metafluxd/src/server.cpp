@@ -27,29 +27,29 @@ Session::Session(UniqueFd peer, ucred credentials, std::shared_ptr<CpuExecutionE
   if (nvme_supervisor_ != nullptr && nvme_supervisor_->active()) {
     nvme_tier_enabled_ = true;
     nvme_policy_ = nvme_supervisor_->policy();
-    const std::uint64_t quad_l2 =
+    const std::uint64_t sext_l2 =
         (nvme_policy_.l2_budget_bytes >
-         std::numeric_limits<std::uint64_t>::max() / UINT64_C(4))
+         std::numeric_limits<std::uint64_t>::max() / UINT64_C(6))
             ? std::numeric_limits<std::uint64_t>::max()
-            : (nvme_policy_.l2_budget_bytes * UINT64_C(4));
+            : (nvme_policy_.l2_budget_bytes * UINT64_C(6));
     const std::uint64_t pool_cap = std::clamp<std::uint64_t>(
-        quad_l2,
+        sext_l2,
         UINT64_C(128) * UINT64_C(1024) * UINT64_C(1024),
-        UINT64_C(512) * UINT64_C(1024) * UINT64_C(1024));
-    l2_slab_pool_.configure(pool_cap);
+        UINT64_C(768) * UINT64_C(1024) * UINT64_C(1024));
+    l2_slab_pool_.configure(pool_cap, std::size_t{96U});
     l1_resident_objects_.reserve(64U);
     l2_resident_objects_.reserve(64U);
     pending_post_launch_prefetch_.deferred_refs.reserve(8U);
     constexpr std::uint64_t kSmallL2ThresholdBytes =
         UINT64_C(64) * UINT64_C(1024) * UINT64_C(1024);
     constexpr std::uint64_t kPrefetchSlotUnitBytes =
-        UINT64_C(24) * UINT64_C(1024) * UINT64_C(1024);
+        UINT64_C(20) * UINT64_C(1024) * UINT64_C(1024);
     nvme_prefetch_slots_ =
         (nvme_policy_.l2_budget_bytes <= kSmallL2ThresholdBytes)
             ? std::size_t{2U}
             : std::clamp<std::size_t>(
                   static_cast<std::size_t>(nvme_policy_.l2_budget_bytes / kPrefetchSlotUnitBytes),
-                  std::size_t{5U}, NvmePrefetcher::kMaxSlots);
+                  std::size_t{6U}, NvmePrefetcher::kMaxSlots);
     if (const char* pf = std::getenv("METAFLUX_NVME_PREFETCH_SLOTS");
         pf != nullptr && pf[0] >= '0' && pf[0] <= '9') {
       char* end = nullptr;
@@ -184,12 +184,12 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
              ref.object->logical_byte_size >= markov_min_bytes);
         if (l2_or_l3_candidate &&
             pending_post_launch_prefetch_.cur_target_count < LaunchGroupMarkov::kMaxTargets) {
+          const std::size_t tidx = pending_post_launch_prefetch_.cur_target_count++;
           if (ref.writable) {
-            launch_group_write_mask |=
-                (UINT32_C(1) << pending_post_launch_prefetch_.cur_target_count);
+            launch_group_write_mask |= (UINT32_C(1) << tidx);
           }
-          pending_post_launch_prefetch_.cur_targets[pending_post_launch_prefetch_.cur_target_count++] =
-              ref.object->id;
+          pending_post_launch_prefetch_.cur_targets[tidx] = ref.object->id;
+          pending_post_launch_prefetch_.cur_target_arg_slots[tidx] = ref.arg_slot;
         }
       }
     }

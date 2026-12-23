@@ -97,7 +97,67 @@ namespace {
   return true;
 }
 
-[[nodiscard]] mf_shared_status_v1 run_stripe_task(const PeerCopyPool::StripeTask& task) noexcept {
+[[nodiscard]] bool is_range_all_zero(const std::uint8_t* p, std::size_t bytes,
+                                     std::atomic<bool>* abort_flag) noexcept {
+  std::size_t i = 0U;
+  std::size_t check_countdown = 2048U; /* 64 KiB between abort polls */
+  while (i + 32U <= bytes) {
+    if (abort_flag != nullptr && --check_countdown == 0U) {
+      check_countdown = 2048U;
+      if (abort_flag->load(std::memory_order_relaxed)) {
+        return false;
+      }
+    }
+    std::uint64_t w0 = 0U;
+    std::uint64_t w1 = 0U;
+    std::uint64_t w2 = 0U;
+    std::uint64_t w3 = 0U;
+    std::memcpy(&w0, p + i, 8U);
+    std::memcpy(&w1, p + i + 8U, 8U);
+    std::memcpy(&w2, p + i + 16U, 8U);
+    std::memcpy(&w3, p + i + 24U, 8U);
+    if ((w0 | w1 | w2 | w3) != 0U) {
+      if (abort_flag != nullptr) {
+        abort_flag->store(true, std::memory_order_relaxed);
+      }
+      return false;
+    }
+    i += 32U;
+  }
+  while (i + 8U <= bytes) {
+    std::uint64_t w = 0U;
+    std::memcpy(&w, p + i, 8U);
+    if (w != 0U) {
+      if (abort_flag != nullptr) {
+        abort_flag->store(true, std::memory_order_relaxed);
+      }
+      return false;
+    }
+    i += 8U;
+  }
+  while (i < bytes) {
+    if (p[i] != 0U) {
+      if (abort_flag != nullptr) {
+        abort_flag->store(true, std::memory_order_relaxed);
+      }
+      return false;
+    }
+    ++i;
+  }
+  return true;
+}
+
+[[nodiscard]] mf_shared_status_v1 run_stripe_task(PeerCopyPool::StripeTask& task) noexcept {
+  if (task.is_local_zero_check) {
+    if (task.local_src == nullptr) {
+      task.stripe_all_zero = false;
+      return MF_SHARED_INVALID_ARGUMENT;
+    }
+    task.stripe_all_zero =
+        is_range_all_zero(task.local_src, static_cast<std::size_t>(task.byte_count),
+                          task.zero_check_abort);
+    return MF_SHARED_SUCCESS;
+  }
   if (task.is_local_zero) {
     if (task.bytes == nullptr) {
       return MF_SHARED_INVALID_ARGUMENT;
@@ -336,6 +396,73 @@ void PeerCopyPool::zero_local(void* dst, std::size_t byte_count) noexcept {
     off += len;
   }
   (void)execute(tasks);
+}
+
+bool PeerCopyPool::is_all_zero(const void* src, std::size_t byte_count) noexcept {
+  if (src == nullptr || byte_count == 0U) {
+    return false;
+  }
+  const auto* p = static_cast<const std::uint8_t*>(src);
+  // <5 ns early-exit probe on head, midpoint, and tail 64-bit words for non-zero tensors.
+  if (byte_count >= sizeof(std::uint64_t)) {
+    std::uint64_t w = 0U;
+    std::memcpy(&w, p, sizeof(w));
+    if (w != 0U) {
+      return false;
+    }
+    std::memcpy(&w, p + (byte_count - sizeof(w)), sizeof(w));
+    if (w != 0U) {
+      return false;
+    }
+    if (byte_count >= sizeof(std::uint64_t) * 3U) {
+      std::memcpy(&w, p + (byte_count / 2U), sizeof(w));
+      if (w != 0U) {
+        return false;
+      }
+    }
+  }
+  constexpr std::size_t kParallelZeroCheckMinBytes = 2U * 1024U * 1024U;
+  constexpr std::size_t kStripeAlign = 4096U;
+  if (byte_count < kParallelZeroCheckMinBytes) {
+    return is_range_all_zero(p, byte_count, nullptr);
+  }
+  const std::size_t raw_stripe = byte_count / kTotalStripes;
+  const std::size_t aligned_stripe = (raw_stripe / kStripeAlign) * kStripeAlign;
+  if (aligned_stripe == 0U) {
+    return is_range_all_zero(p, byte_count, nullptr);
+  }
+  std::atomic<bool> found_nonzero{false};
+  std::array<StripeTask, kTotalStripes> tasks{};
+  std::size_t off = 0U;
+  for (std::size_t i = 0U; i < kTotalStripes; ++i) {
+    const std::size_t len = (i + 1U == kTotalStripes) ? (byte_count - off) : aligned_stripe;
+    tasks[i] = StripeTask{
+        .fd = -1,
+        .peer_pid = 0,
+        .address = 0U,
+        .bytes = nullptr,
+        .local_src = p + off,
+        .byte_count = static_cast<std::uint64_t>(len),
+        .read_from_peer = false,
+        .use_process_vm = false,
+        .is_local_copy = false,
+        .is_local_zero = false,
+        .is_local_zero_check = true,
+        .stripe_all_zero = true,
+        .zero_check_abort = &found_nonzero,
+        .status = MF_SHARED_SUCCESS,
+    };
+    off += len;
+  }
+  if (execute(tasks) != MF_SHARED_SUCCESS) {
+    return false;
+  }
+  for (const StripeTask& task : tasks) {
+    if (!task.stripe_all_zero) {
+      return false;
+    }
+  }
+  return true;
 }
 
 [[nodiscard]] mf_shared_status_v1 copy_peer_memory_fast(

@@ -1048,15 +1048,17 @@ static void test_virtual_capacity_128gib_bounding(const std::string& daemon_bin,
   struct QuotaCase {
     const char* tag;
     const char* quota_gb_env;
+    bool with_http;
     uint64_t expected_bytes;
   };
   const QuotaCase cases[] = {
-      /* 160 GiB quota -> kvstore max_default caps segment_cap at 128 GiB -> 128 GiB - 128 GiB/256 */
-      {"cap160", "160", (UINT64_C(128) * kGiB) - ((UINT64_C(128) * kGiB) / UINT64_C(256))},
-      /* 80 GiB quota -> unblocked past old 64 GiB cap -> 80 GiB - 80 GiB/256 */
-      {"cap80", "80", (UINT64_C(80) * kGiB) - ((UINT64_C(80) * kGiB) / UINT64_C(256))},
+      /* Ephemeral mode (!has_http): header reserve reclaimed -> full 128 GiB & 80 GiB! */
+      {"cap160", "160", false, UINT64_C(128) * kGiB},
+      {"cap80", "80", false, UINT64_C(80) * kGiB},
+      /* Persistent HTTP prefix cache mode (has_http): retains 1/256 v2 header reserve! */
+      {"cap80_http", "80", true, (UINT64_C(80) * kGiB) - ((UINT64_C(80) * kGiB) / UINT64_C(256))},
       /* 4 GiB quota -> floored at default_capacity (16 GiB) */
-      {"cap4", "4", UINT64_C(16) * kGiB},
+      {"cap4", "4", false, UINT64_C(16) * kGiB},
   };
 
   for (const QuotaCase& tc : cases) {
@@ -1065,6 +1067,7 @@ static void test_virtual_capacity_128gib_bounding(const std::string& daemon_bin,
         "/tmp/mf_nvme_vcap_" + std::string(tc.tag) + "_" +
         std::to_string(static_cast<long>(getpid())) + ".sock";
     unlink(sock.c_str());
+    const uint16_t hport = tc.with_http ? pick_free_port() : 0U;
 
     pid_t pid = fork();
     assert(pid >= 0);
@@ -1073,9 +1076,16 @@ static void test_virtual_capacity_128gib_bounding(const std::string& daemon_bin,
       unsetenv("METAFLUX_NVME_TIER_QUOTA_MIB");
       setenv("METAFLUX_NVME_QUOTA_GB", tc.quota_gb_env, 1);
       setenv("METAFLUX_NVME_CALIBRATE", "0", 1);
-      execl(daemon_bin.c_str(), daemon_bin.c_str(), "--socket", sock.c_str(),
-            "--nvme-auto", "--nvme-dir", store.c_str(), "--nvme-cache-dir", cache.c_str(),
-            static_cast<char*>(nullptr));
+      if (tc.with_http) {
+        std::string port_str = std::to_string(hport);
+        execl(daemon_bin.c_str(), daemon_bin.c_str(), "--socket", sock.c_str(),
+              "--nvme-auto", "--nvme-dir", store.c_str(), "--nvme-cache-dir", cache.c_str(),
+              "--nvme-http-port", port_str.c_str(), static_cast<char*>(nullptr));
+      } else {
+        execl(daemon_bin.c_str(), daemon_bin.c_str(), "--socket", sock.c_str(),
+              "--nvme-auto", "--nvme-dir", store.c_str(), "--nvme-cache-dir", cache.c_str(),
+              static_cast<char*>(nullptr));
+      }
       _exit(127);
     }
 
@@ -1659,7 +1669,7 @@ static void test_l1_small_segment_retention_and_prefetch_slot_sizing(
     }
   }
 
-  /* Subtest B: l2 = 128 MiB adaptive prefetch slot sizing -> clamp(128/24, 5, 8) == 5. */
+  /* Subtest B: l2 = 128 MiB adaptive prefetch slot sizing -> clamp(128/20, 6, 8) == 6. */
   {
     const std::string store = dir + "/pf128_store";
     const std::string sock =
@@ -1702,7 +1712,7 @@ static void test_l1_small_segment_retention_and_prefetch_slot_sizing(
     unlink(sock.c_str());
 
     const std::string log_text = read_file_text(log_path);
-    assert(sum_log_metric(log_text, "pf_slots=") == 5U);
+    assert(sum_log_metric(log_text, "pf_slots=") == 6U);
   }
 
   /* Subtest C: LaunchGroupMarkov small-segment de-pollution: a 256 KiB non-spilled L2 dst
@@ -1849,6 +1859,287 @@ static void test_l1_small_segment_retention_and_prefetch_slot_sizing(
   }
 }
 
+static void test_adamw_small_pool_eviction_and_parallel_zero_check(
+    const std::string& daemon_bin, const std::string& dir, const std::string& cache) {
+  /* Subtest 1: Evicting > 4 (10 x 2 MiB = 20 MiB) cold small-pool blocks in ONE prefetch
+   * candidate pass to admit a 16 MiB candidate (AdamW scenario on 64 MiB L2), plus
+   * bit-exact retention of all cold small blocks and prefetched 16 MiB slabs! */
+  {
+    static const char kAddU32Ptx3[] =
+        ".version 9.0\n"
+        ".target sm_70\n"
+        ".address_size 64\n"
+        ".visible .entry add_u32(\n"
+        "  .param .u64 destination,\n"
+        "  .param .u64 left,\n"
+        "  .param .u64 right,\n"
+        "  .param .u32 count\n"
+        ")\n"
+        "{\n"
+        "  .reg .pred %p;\n"
+        "  .reg .b32 %r<10>;\n"
+        "  .reg .b64 %rd<10>;\n"
+        "  ld.param.u64 %rd0, [destination];\n"
+        "  ld.param.u64 %rd1, [left];\n"
+        "  ld.param.u64 %rd2, [right];\n"
+        "  ld.param.u32 %r0, [count];\n"
+        "  mov.u32 %r1, %tid.x;\n"
+        "  mov.u32 %r2, %ctaid.x;\n"
+        "  mov.u32 %r3, %ntid.x;\n"
+        "  mad.lo.u32 %r4, %r2, %r3, %r1;\n"
+        "  setp.ge.u32 %p, %r4, %r0;\n"
+        "  @%p bra done;\n"
+        "  mul.wide.u32 %rd3, %r4, 4;\n"
+        "  add.u64 %rd4, %rd0, %rd3;\n"
+        "  add.u64 %rd5, %rd1, %rd3;\n"
+        "  add.u64 %rd6, %rd2, %rd3;\n"
+        "  ld.global.u32 %r5, [%rd5];\n"
+        "  ld.global.u32 %r6, [%rd6];\n"
+        "  add.u32 %r7, %r5, %r6;\n"
+        "  st.global.u32 [%rd4], %r7;\n"
+        "done:\n"
+        "  ret;\n"
+        "}\n";
+
+    const std::string store = dir + "/adamw_sm_store";
+    const std::string sock =
+        "/tmp/mf_nvme_adamw_sm_" + std::to_string(static_cast<long>(getpid())) + ".sock";
+    const std::string log_path = dir + "/daemon_adamw_sm.log";
+    unlink(sock.c_str());
+
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+      (void)prctl(PR_SET_PDEATHSIG, SIGTERM);
+      int lfd = open(log_path.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644);
+      if (lfd >= 0) {
+        dup2(lfd, STDERR_FILENO);
+        close(lfd);
+      }
+      setenv("METAFLUX_CPU_EXECUTION_MODE", "interpreter", 1);
+      setenv("METAFLUX_NVME_TIER_L1_MIB", "4", 1);
+      setenv("METAFLUX_NVME_TIER_L2_MIB", "64", 1);
+      setenv("METAFLUX_NVME_TIER_MIN_KIB", "64", 1);
+      setenv("METAFLUX_NVME_PREFETCH_SLOTS", "4", 1);
+      setenv("METAFLUX_NVME_CALIBRATE", "0", 1);
+      execl(daemon_bin.c_str(), daemon_bin.c_str(), "--socket", sock.c_str(),
+            "--nvme-auto", "--nvme-dir", store.c_str(), "--nvme-cache-dir", cache.c_str(),
+            static_cast<char*>(nullptr));
+      _exit(127);
+    }
+
+#ifdef PR_SET_PTRACER
+    (void)prctl(PR_SET_PTRACER, static_cast<unsigned long>(pid), 0, 0, 0);
+#endif
+
+    constexpr size_t kTwoMiB = 2U * 1024U * 1024U;
+    constexpr size_t kSixteenMiB = 16U * 1024U * 1024U;
+    constexpr size_t kSmallBlocks = 10U; /* 10 x 2 MiB = 20 MiB (> old evict_iter=4 cap!) */
+    constexpr size_t kLayers = 6U;       /* 6 x 16 MiB = 96 MiB */
+    constexpr uint32_t kElemCount = 16U;
+
+    {
+      WireClient client;
+      client.connect_and_register(sock);
+      auto art = client.register_ptx_artifact(kAddU32Ptx3, sizeof(kAddU32Ptx3) - 1U);
+      auto mod = client.load_module(art.first, art.second);
+      auto l1_filler = client.alloc_device(4U * 1024U * 1024U);
+      auto scratch = client.alloc_device(4096U);
+
+      std::vector<uint8_t> big_buf(kSixteenMiB, 0U);
+      std::vector<uint8_t> small_buf(kTwoMiB, 0U);
+      fill_tensor_pattern(small_buf.data(), kTwoMiB, 0x05U);
+      assert(client.direct_copy(l1_filler.first, l1_filler.second,
+                                reinterpret_cast<uintptr_t>(big_buf.data()), 0U,
+                                4U * 1024U * 1024U, true) == kStatusSuccess);
+
+      std::vector<std::pair<uint64_t, uint64_t>> weights(kLayers);
+      std::vector<std::pair<uint64_t, uint64_t>> args(kLayers);
+      for (size_t i = 0U; i < kLayers; ++i) {
+        weights[i] = client.alloc_device(kSixteenMiB);
+        fill_tensor_pattern(big_buf.data(), kSixteenMiB, static_cast<uint8_t>(0x30U + i));
+        auto* u32 = reinterpret_cast<uint32_t*>(big_buf.data());
+        for (uint32_t e = 0U; e < kElemCount; ++e) u32[e] = static_cast<uint32_t>(10U + i);
+        assert(client.direct_copy(weights[i].first, weights[i].second,
+                                  reinterpret_cast<uintptr_t>(big_buf.data()), 0U, kSixteenMiB,
+                                  true) == kStatusSuccess);
+        args[i] = client.register_add_arg_block(scratch, weights[i], weights[i], kElemCount);
+      }
+
+      /* Populate 10 x 2 MiB = 20 MiB cold dirty small-pool blocks in L2 (< L2/16 = 4 MiB). */
+      std::vector<std::pair<uint64_t, uint64_t>> smalls(kSmallBlocks);
+      for (size_t s = 0U; s < kSmallBlocks; ++s) {
+        smalls[s] = client.alloc_device(kTwoMiB);
+        fill_tensor_pattern(small_buf.data(), kTwoMiB, static_cast<uint8_t>(0x80U + s));
+        assert(client.direct_copy(smalls[s].first, smalls[s].second,
+                                  reinterpret_cast<uintptr_t>(small_buf.data()), 0U, kTwoMiB,
+                                  true) == kStatusSuccess);
+      }
+
+      /* Sweep 3 epochs over W[0..5]: prefetching 3-4 x 16 MiB = 48-64 MiB forces evicting
+       * ALL 10 x 2 MiB cold small-pool blocks (> 4) in ONE prefetch candidate pass! */
+      for (int epoch = 0; epoch < 3; ++epoch) {
+        for (size_t i = 0U; i < kLayers; ++i) {
+          client.launch_kernel(mod, args[i]);
+        }
+      }
+
+      /* Verify scratch output and every single small-pool block is bit-exact! */
+      uint32_t out_u32[kElemCount]{};
+      assert(client.direct_copy(scratch.first, scratch.second,
+                                reinterpret_cast<uintptr_t>(out_u32), 0U, sizeof(out_u32),
+                                false) == kStatusSuccess);
+      for (uint32_t e = 0U; e < kElemCount; ++e) {
+        assert(out_u32[e] == static_cast<uint32_t>((10U + (kLayers - 1U)) * 2U));
+      }
+      for (size_t s = 0U; s < kSmallBlocks; ++s) {
+        std::fill(small_buf.begin(), small_buf.end(), 0U);
+        assert(client.direct_copy(smalls[s].first, smalls[s].second,
+                                  reinterpret_cast<uintptr_t>(small_buf.data()), 0U, kTwoMiB,
+                                  false) == kStatusSuccess);
+        verify_tensor_pattern(small_buf.data(), kTwoMiB, static_cast<uint8_t>(0x80U + s),
+                              "adamw_small_block");
+      }
+
+      for (size_t s = 0U; s < kSmallBlocks; ++s) client.free_device(smalls[s].first, smalls[s].second);
+      for (size_t i = 0U; i < kLayers; ++i) {
+        client.release_arg_block(args[i].first, args[i].second);
+        client.free_device(weights[i].first, weights[i].second);
+      }
+      client.free_device(scratch.first, scratch.second);
+      client.free_device(l1_filler.first, l1_filler.second);
+      client.unload_module(mod.first, mod.second);
+      client.release_artifact(art.first, art.second);
+      client.close_all();
+    }
+
+    kill(pid, SIGTERM);
+    int st = 0;
+    assert(waitpid(pid, &st, 0) == pid);
+    assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    unlink(sock.c_str());
+
+    const std::string log_text = read_file_text(log_path);
+    const uint64_t pf_hits = sum_log_metric(log_text, "l3_prefetch_hits=");
+    assert(pf_hits >= 4U);
+  }
+
+  /* Subtest 2: Parallel PeerCopyPool::is_all_zero correctness across all-zero and
+   * single non-zero byte markers at start, post-head, chunk boundary, midpoint,
+   * post-mid, pre-tail, end, and odd tail bytes! */
+  {
+    const std::string store = dir + "/pzero_store";
+    const std::string sock =
+        "/tmp/mf_nvme_pzero_" + std::to_string(static_cast<long>(getpid())) + ".sock";
+    const std::string log_path = dir + "/daemon_pzero.log";
+    unlink(sock.c_str());
+
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+      (void)prctl(PR_SET_PDEATHSIG, SIGTERM);
+      int lfd = open(log_path.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644);
+      if (lfd >= 0) {
+        dup2(lfd, STDERR_FILENO);
+        close(lfd);
+      }
+      setenv("METAFLUX_NVME_TIER_L1_MIB", "1", 1);
+      setenv("METAFLUX_NVME_TIER_L2_MIB", "8", 1);
+      setenv("METAFLUX_NVME_TIER_MIN_KIB", "64", 1);
+      setenv("METAFLUX_NVME_CALIBRATE", "0", 1);
+      execl(daemon_bin.c_str(), daemon_bin.c_str(), "--socket", sock.c_str(),
+            "--nvme-auto", "--nvme-dir", store.c_str(), "--nvme-cache-dir", cache.c_str(),
+            static_cast<char*>(nullptr));
+      _exit(127);
+    }
+
+    constexpr size_t kFourMiB = 4U * 1024U * 1024U;
+    constexpr size_t kOddFourMiB = kFourMiB + 137U;
+    /* 4 MiB split across 8 stripes = 512 KiB per stripe. */
+    struct MarkerCase {
+      size_t size;
+      size_t nz_offset; /* SIZE_MAX => pure all-zero */
+    };
+    const MarkerCase cases[] = {
+        {kFourMiB, SIZE_MAX},                        /* pure all-zero */
+        {kFourMiB, 0U},                              /* start (head probe) */
+        {kFourMiB, 8U},                              /* post-head (stripe 0) */
+        {kFourMiB, (512U * 1024U) - 1U},             /* end of stripe 0 */
+        {kFourMiB, 512U * 1024U},                    /* start of stripe 1 */
+        {kFourMiB, 2U * 1024U * 1024U},              /* exact midpoint (mid probe) */
+        {kFourMiB, (2U * 1024U * 1024U) + 17U},      /* post-mid (stripe 4) */
+        {kFourMiB, kFourMiB - 9U},                   /* pre-tail (stripe 7) */
+        {kFourMiB, kFourMiB - 1U},                   /* very last byte (tail probe) */
+        {kOddFourMiB, kFourMiB + 120U},              /* odd trailing byte past aligned stripe */
+    };
+
+    std::vector<uint8_t> buf(kOddFourMiB, 0U);
+    std::vector<uint8_t> readback(kOddFourMiB, 0U);
+
+    {
+      WireClient client;
+      client.connect_and_register(sock);
+
+      std::vector<std::pair<uint64_t, uint64_t>> objs;
+      objs.reserve(sizeof(cases) / sizeof(cases[0]));
+      for (const MarkerCase& mc : cases) {
+        auto ref = client.alloc_device(mc.size);
+        std::fill(buf.begin(), buf.begin() + static_cast<std::ptrdiff_t>(mc.size), 0U);
+        if (mc.nz_offset != SIZE_MAX) {
+          buf[mc.nz_offset] = 0x5AU;
+        }
+        assert(client.direct_copy(ref.first, ref.second, reinterpret_cast<uintptr_t>(buf.data()),
+                                  0U, mc.size, true) == kStatusSuccess);
+        objs.push_back(ref);
+      }
+
+      /* Push 3 x 4 MiB fillers (> L2 = 8 MiB) so EVERY test object evicts to L3! */
+      std::vector<std::pair<uint64_t, uint64_t>> fillers;
+      fill_tensor_pattern(buf.data(), kFourMiB, 0xE1U);
+      for (size_t f = 0U; f < 3U; ++f) {
+        auto fref = client.alloc_device(kFourMiB);
+        assert(client.direct_copy(fref.first, fref.second, reinterpret_cast<uintptr_t>(buf.data()),
+                                  0U, kFourMiB, true) == kStatusSuccess);
+        fillers.push_back(fref);
+      }
+
+      /* Read back every test object from L3 and verify exact byte preservation! */
+      for (size_t idx = 0U; idx < objs.size(); ++idx) {
+        const MarkerCase& mc = cases[idx];
+        std::fill(readback.begin(), readback.begin() + static_cast<std::ptrdiff_t>(mc.size), 0xCCU);
+        assert(client.direct_copy(objs[idx].first, objs[idx].second,
+                                  reinterpret_cast<uintptr_t>(readback.data()), 0U, mc.size,
+                                  false) == kStatusSuccess);
+        if (mc.nz_offset == SIZE_MAX) {
+          verify_all_zero(readback.data(), mc.size, "pzero_all_zero");
+        } else {
+          assert(readback[mc.nz_offset] == 0x5AU);
+          readback[mc.nz_offset] = 0U;
+          verify_all_zero(readback.data(), mc.size, "pzero_single_marker_rest");
+        }
+      }
+
+      for (const auto& f : fillers) client.free_device(f.first, f.second);
+      for (const auto& o : objs) client.free_device(o.first, o.second);
+      client.close_all();
+    }
+
+    kill(pid, SIGTERM);
+    int st = 0;
+    assert(waitpid(pid, &st, 0) == pid);
+    assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    unlink(sock.c_str());
+
+    const std::string log_text = read_file_text(log_path);
+    /* Exactly 1 pure all-zero buffer -> >= 1 zero-elided write & read;
+     * 9 single-byte non-zero buffers MUST NOT be zero-elided -> >= 9 real L3 spills/loads! */
+    assert(sum_log_metric(log_text, "zero_elided_writes=") >= 1U);
+    assert(sum_log_metric(log_text, "zero_elided_reads=") >= 1U);
+    assert(sum_log_metric(log_text, "l3_spills=") >= 9U);
+    assert(sum_log_metric(log_text, "l3_loads=") >= 9U);
+  }
+}
+
 int main(int argc, char** argv) {
   assert(argc >= 2);
   const std::string daemon_bin = argv[1];
@@ -1926,8 +2217,12 @@ int main(int argc, char** argv) {
   test_zero_elision_full_lifecycle_and_parallel_zero_local(daemon_bin, dir, cache);
 
   /* 8. Verify O(1) L1 small-segment retention, LaunchGroupMarkov small-segment filtering,
-   *    and l2 <= 64 MiB (2) vs l2 >= 128 MiB (5) adaptive prefetch slot sizing. */
+   *    and l2 <= 64 MiB (2) vs l2 >= 128 MiB (6) adaptive prefetch slot sizing. */
   test_l1_small_segment_retention_and_prefetch_slot_sizing(daemon_bin, dir, cache);
+
+  /* 9. Verify > 4 cold small-pool block eviction in one prefetch pass (AdamW scenario)
+   *    and parallel PeerCopyPool::is_all_zero correctness across chunk boundaries. */
+  test_adamw_small_pool_eviction_and_parallel_zero_check(daemon_bin, dir, cache);
 
   std::error_code ec;
   fs::remove_all(dir, ec);
