@@ -942,8 +942,14 @@ CUresult mf_cuda_argument_cache_acquire_locked(
     entry->module_generation = module_generation;
     for (memory_index = UINT32_C(0); memory_index < MF_CUDA_LAUNCH_BUFFER_CAPACITY;
          ++memory_index) {
-      entry->memory_indices[memory_index] = memory_indices[memory_index];
-      entry->memory_generations[memory_index] = memory_generations[memory_index];
+      if (memory_index < block->header.entry_count &&
+          block->entries[memory_index].kind == MF_ARGUMENT_KIND_BUFFER) {
+        entry->memory_indices[memory_index] = memory_indices[memory_index];
+        entry->memory_generations[memory_index] = memory_generations[memory_index];
+      } else {
+        entry->memory_indices[memory_index] = MF_CUDA_INDEX_NONE;
+        entry->memory_generations[memory_index] = UINT32_C(0);
+      }
     }
     mf_cuda_raise_bound(&mf_cuda_global.argument_cache_bound, claimed_index + UINT32_C(1));
     mf_cuda_gate_lock(&mf_cuda_global.argument_cache_gate);
@@ -1286,6 +1292,7 @@ void mf_cuda_close_locked(void) {
   mf_cuda_memory_addr_hash_clear_locked();
   mf_cuda_global.argument_cache_clock = UINT32_C(0);
   atomic_store_explicit(&mf_cuda_global.pending_bound, UINT32_C(0), memory_order_release);
+  atomic_store_explicit(&mf_cuda_global.pending_slot_hint, UINT32_C(0), memory_order_release);
   atomic_store_explicit(&mf_cuda_global.argument_cache_bound, UINT32_C(0), memory_order_release);
   atomic_store_explicit(&mf_cuda_global.copy_cache_bound, UINT32_C(0), memory_order_release);
   mf_cuda_global.visible_devices = (uint32_t*)0;

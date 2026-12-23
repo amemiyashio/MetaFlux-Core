@@ -360,6 +360,7 @@ typedef struct mf_cuda_state {
   uint32_t pending_count;
   uint32_t argument_cache_clock;
   _Atomic(uint32_t) pending_bound;
+  _Atomic(uint32_t) pending_slot_hint;
   _Atomic(uint32_t) argument_cache_bound;
   _Atomic(uint32_t) copy_cache_bound;
   _Atomic(uint32_t) async_error_count;
@@ -462,6 +463,21 @@ typedef struct mf_cuda_baseline_cache_entry {
   uint32_t reserved;
 } mf_cuda_baseline_cache_entry;
 
+typedef struct mf_cuda_function_route_cache_entry {
+  uint8_t is_vec_ew_grid; /* 0 = unknown, 1 = no, 2 = yes */
+  uint8_t reserved[3];
+} mf_cuda_function_route_cache_entry;
+
+typedef struct mf_cuda_module_mat_cache_entry {
+  const char* last_op_name;
+  uint64_t remote_id;
+  uint64_t remote_generation;
+  uint32_t operation;
+  uint32_t variant;
+  uint8_t vec_kind;
+  uint8_t reserved[7];
+} mf_cuda_module_mat_cache_entry;
+
 /* Shared module/function metadata tables (defined in provider_module.c). */
 extern uint8_t mf_module_deferred[MF_CUDA_MODULE_CAPACITY];
 extern uint8_t mf_module_jiterator_flags[MF_CUDA_MODULE_CAPACITY];
@@ -470,7 +486,10 @@ extern mf_cuda_baseline_cache_entry mf_cuda_baseline_cache[MF_CUDA_BASELINE_CACH
 extern uint32_t mf_module_kernel_operation[MF_CUDA_MODULE_CAPACITY];
 extern uint32_t mf_module_materialized_operation[MF_CUDA_MODULE_CAPACITY];
 extern uint32_t mf_module_materialized_variant[MF_CUDA_MODULE_CAPACITY];
+extern mf_cuda_module_mat_cache_entry mf_module_mat_cache[MF_CUDA_MODULE_CAPACITY];
 extern char mf_function_names[MF_CUDA_FUNCTION_CAPACITY][512];
+extern mf_cuda_function_route_cache_entry
+    mf_function_route_cache[MF_CUDA_FUNCTION_CAPACITY];
 extern const unsigned char* mf_module_blob[MF_CUDA_MODULE_CAPACITY];
 extern size_t mf_module_blob_size[MF_CUDA_MODULE_CAPACITY];
 extern uint32_t mf_kernel_entry_parsed[MF_CUDA_MODULE_CAPACITY];
@@ -573,6 +592,10 @@ CUresult mf_cuda_stream_locked(CUstream token, uint32_t owner_context, mf_cuda_o
 CUresult mf_cuda_event_locked(CUevent token, mf_cuda_object** event);
 CUresult mf_cuda_memory_locked(CUdeviceptr pointer, size_t bytes, mf_cuda_object** memory,
                                uint64_t* offset);
+CUresult mf_cuda_memory_batch_locked(uint32_t count, const uint32_t* kinds,
+                                     void* const* kernel_parameters, uint32_t context_index,
+                                     CUdeviceptr* pointers, mf_cuda_object** memories,
+                                     uint64_t* offsets);
 size_t mf_cuda_string_length(const char* text, size_t limit);
 
 /* Context resource release helpers (provider_context.c). */

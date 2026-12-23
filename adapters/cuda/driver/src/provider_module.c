@@ -7,7 +7,9 @@ mf_cuda_baseline_cache_entry mf_cuda_baseline_cache[MF_CUDA_BASELINE_CACHE_CAPAC
 uint32_t mf_module_kernel_operation[MF_CUDA_MODULE_CAPACITY];
 uint32_t mf_module_materialized_operation[MF_CUDA_MODULE_CAPACITY];
 uint32_t mf_module_materialized_variant[MF_CUDA_MODULE_CAPACITY];
+mf_cuda_module_mat_cache_entry mf_module_mat_cache[MF_CUDA_MODULE_CAPACITY];
 char mf_function_names[MF_CUDA_FUNCTION_CAPACITY][512];
+mf_cuda_function_route_cache_entry mf_function_route_cache[MF_CUDA_FUNCTION_CAPACITY];
 const unsigned char* mf_module_blob[MF_CUDA_MODULE_CAPACITY];
 size_t mf_module_blob_size[MF_CUDA_MODULE_CAPACITY];
 uint32_t mf_kernel_entry_parsed[MF_CUDA_MODULE_CAPACITY];
@@ -31,6 +33,8 @@ void mf_cuda_module_reset_test_state_locked(void) {
   (void)memset(mf_module_kernel_operation, 0, sizeof(mf_module_kernel_operation));
   (void)memset(mf_module_materialized_operation, 0, sizeof(mf_module_materialized_operation));
   (void)memset(mf_module_materialized_variant, 0, sizeof(mf_module_materialized_variant));
+  (void)memset(mf_module_mat_cache, 0, sizeof(mf_module_mat_cache));
+  (void)memset(mf_function_route_cache, 0, sizeof(mf_function_route_cache));
   (void)memset(mf_module_blob, 0, sizeof(mf_module_blob));
   (void)memset(mf_module_blob_size, 0, sizeof(mf_module_blob_size));
   (void)memset(mf_kernel_entries, 0, sizeof(mf_kernel_entries));
@@ -417,6 +421,8 @@ CUresult cuModuleLoadData(CUmodule* module, const void* image) {
           mf_module_kernel_operation[module_index] = UINT32_C(0);
           mf_module_materialized_operation[module_index] = UINT32_C(0);
           mf_module_materialized_variant[module_index] = UINT32_C(0);
+          (void)memset(&mf_module_mat_cache[module_index], 0,
+                       sizeof(mf_module_mat_cache[module_index]));
           mf_module_blob[module_index] = (const unsigned char*)0;
           mf_module_blob_size[module_index] = (size_t)0;
           mf_kernel_entry_parsed[module_index] = UINT32_C(0);
@@ -603,6 +609,8 @@ CUresult cuModuleGetFunction(CUfunction* function, CUmodule module, const char* 
     record->aux = module_index;
     record->size = UINT64_C(4);
     record->reserved = UINT32_C(0);
+    (void)memset(&mf_function_route_cache[function_index], 0,
+                 sizeof(mf_function_route_cache[function_index]));
     if (mf_cuda_entry_trace_enabled() != 0) {
       fprintf(stderr, "MGF name=%s deferred=%u midx=%u\n", name,
               (unsigned)mf_module_deferred[module_index], module_index);
