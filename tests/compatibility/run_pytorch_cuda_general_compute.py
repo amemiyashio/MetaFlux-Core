@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Live stock PyTorch 2.11+cu126 General Compute, Diffusion/UNet, RNN/Vision/Jiterator, Fused AdamW & 32.0 GiB Oversubscribed NVMe Gate:
+"""Live stock PyTorch 2.11+cu126 General Compute, Diffusion/UNet, RNN/Vision/Jiterator, Fused AdamW & 80.0 GiB Oversubscribed NVMe Gate:
 - GPU RNG (Philox4x32-10): torch.rand, torch.randn, torch.randint, uniform_, normal_, bernoulli_, exponential_, F.gumbel_softmax, nn.Dropout fwd+bwd
 - Wave32 TopK/Sort/Reduce: torch.topk, torch.sort, torch.argsort, kthvalue, median, nanmedian, argmax, argmin, max(dim), min(dim), var/std/vector_norm (f32/f16/bf16)
 - 0-Atomic Indexing & Layout: gather, scatter_, scatter_add_, scatter_reduce_, index_select, index_add_, index_put_, tensor[bool_mask]/tensor[idx], torch.nonzero, nn.EmbeddingBag, K-way cat/stack, cumsum, cumprod, searchsorted/bucketize, roll, pixel_shuffle/pixel_unshuffle (f32/f16/bf16/i64)
@@ -14,9 +14,9 @@
   exp/rsqrt/reciprocal/pow/sign/scalar-sub/floor/ceil/round/trunc/log1p/expm1/log2/log10/frac/erf/atan/asin/acos/atan2/xlogy/tan/sinh/cosh/asinh/acosh/atanh/hypot/copysign/fmod/remainder/lerp/addcmul/addcdiv/maximum/minimum/fmax/fmin/cosine_similarity (f32/f16/bf16),
   torch.bmm (FP16/FP32/BF16 all 4 layouts), Multi-WG clip_grad_norm_, ALL PyTorch optimizers (SGD/Adam/AdamW fused+foreach+AMSGrad+maximize+GradScaler/Adamax/RMSprop/Adagrad/NAdam/RAdam)
 - End-to-End Sparse Top-2 MoE Router + Dropout AdamW training
-- 384 MiB (foreach+fused), 768 MiB (24x L1 / 6x L2), & 1.5 GiB (48x L1 / 12x L2 fused=True) 3-Step Oversubscribed AdamW Training
-  (with MF_ARGUMENT_BUFFER_DISCARD_V1 l3_load_skips > 0) +
-  32.0 GiB (2048 x 16 MiB) Oversubscribed FP16 NVMe Inference (1024x L1 / 256x L2, 16B-parameter FP16 scale exceeding physical RAM)."""
+- 384 MiB (foreach+fused), 768 MiB, 1.5 GiB, 3.0 GiB, 4.5 GiB, & 6.0 GiB (192x L1 / 48x L2 fused=True) 3-Step Oversubscribed AdamW Training
+  (with MF_ARGUMENT_BUFFER_DISCARD_V1 l3_load_skips > 0 and L3 zero-elision zero_elided_writes/reads > 0) +
+  80.0 GiB (5120 x 16 MiB) Oversubscribed FP16 NVMe Inference (2560x L1 / 640x L2, 40B-parameter FP16 scale = 2.5x physical RAM)."""
 
 from __future__ import annotations
 
@@ -46,6 +46,9 @@ TIER_LOG_RE = re.compile(
     r"\s+async_spills=(?P<async_spills>\d+)\s+async_spill_reclaims=(?P<async_spill_reclaims>\d+)"
     r"\s+zero_sync_evicts=(?P<zero_sync_evicts>\d+)"
     r"(?:\s+l3_load_skips=(?P<l3_load_skips>\d+))?"
+    r"(?:\s+zero_elided_writes=(?P<zero_elided_writes>\d+))?"
+    r"(?:\s+zero_elided_reads=(?P<zero_elided_reads>\d+))?"
+    r"(?:\s+pf_slots=(?P<pf_slots>\d+))?"
 )
 LOADED_MODULES_RE = re.compile(r"loaded-modules=(?P<count>\d+)")
 
@@ -1454,6 +1457,216 @@ def run_application() -> int:
     del txc, txg, tx_tr, tx_x, tx_xin, tx_yout
     torch.cuda.empty_cache()
 
+    # 4g. Batch 118 Op Closure: adaptive_max_pool2d fwd+bwd, affine_grid + grid_sample bwd,
+    #     cdist bwd (p=2/1/3/inf), histc, cummax/cummin, diag/diagflat/kron/outer/einsum/tensordot,
+    #     unique/unique_consecutive (incl. uint8 + empty), kl_div bwd, losses/diff/isin/matrix_norm,
+    #     FP16 CoopMat SDPA additive mask + GQA/MQA, MultiheadAttention + TransformerDecoderLayer,
+    #     & TransformerEncoderLayer eval fast-path (f32/bf16/f16 relu/gelu)
+    b118_checked = 0
+
+    def _b118_close(tag: str, got: torch.Tensor, ref: torch.Tensor, tol: float) -> None:
+        nonlocal b118_checked
+        torch.cuda.synchronize()
+        g_f, r_f = got.detach().float().cpu(), ref.detach().float()
+        err = float((g_f - r_f).abs().max().item()) if g_f.numel() > 0 else 0.0
+        scale = float(r_f.abs().max().item()) if r_f.numel() > 0 else 0.0
+        if torch.isnan(g_f).any() or err > tol + tol * scale:
+            raise AssertionError(f"b118 {tag} err={err:.6g} > {tol + tol * scale:.6g}")
+        b118_checked += 1
+
+    def _b118_eq(tag: str, got: torch.Tensor, ref: torch.Tensor) -> None:
+        nonlocal b118_checked
+        torch.cuda.synchronize()
+        if not torch.equal(got.detach().cpu(), ref.detach().cpu()):
+            raise AssertionError(f"b118 {tag} exact mismatch")
+        b118_checked += 1
+
+    for dt, tol in ((torch.float32, 1e-4), (torch.bfloat16, 2e-2), (torch.float16, 1e-2)):
+        ax_c = torch.randn(2, 4, 11, 13, dtype=dt, requires_grad=True)
+        ax_g = ax_c.detach().cuda().requires_grad_(True)
+        ay_c, ai_c = F.adaptive_max_pool2d(ax_c, (5, 4), return_indices=True)
+        ay_g, ai_g = F.adaptive_max_pool2d(ax_g, (5, 4), return_indices=True)
+        _b118_close(f"amp2d_fwd_{dt}", ay_g, ay_c, tol)
+        _b118_eq(f"amp2d_idx_{dt}", ai_g, ai_c)
+        ag_out = torch.randn_like(ay_c)
+        ay_c.backward(ag_out); ay_g.backward(ag_out.cuda())
+        _b118_close(f"amp2d_bwd_{dt}", ax_g.grad, ax_c.grad, tol)
+
+    for gmode in ("bilinear", "nearest"):
+        for gpad in ("zeros", "border", "reflection"):
+            for gac in (False, True):
+                gx_c = torch.randn(2, 3, 7, 9, dtype=torch.float32, requires_grad=True)
+                gth_c = torch.tensor(
+                    [[[0.85, 0.1, 0.05], [-0.1, 0.9, -0.04]], [[1.1, -0.08, 0.02], [0.06, 0.95, 0.03]]],
+                    dtype=torch.float32,
+                    requires_grad=True,
+                )
+                ggrd_c = F.affine_grid(gth_c, gx_c.size(), align_corners=gac)
+                gy_c = F.grid_sample(gx_c, ggrd_c, mode=gmode, padding_mode=gpad, align_corners=gac)
+                ggy = torch.randn_like(gy_c); gy_c.backward(ggy)
+                gx_g = gx_c.detach().cuda().requires_grad_(True)
+                gth_g = gth_c.detach().cuda().requires_grad_(True)
+                ggrd_g = F.affine_grid(gth_g, gx_g.size(), align_corners=gac)
+                gy_g = F.grid_sample(gx_g, ggrd_g, mode=gmode, padding_mode=gpad, align_corners=gac)
+                gy_g.backward(ggy.cuda())
+                _b118_close(f"gsb_y_{gmode}_{gpad}_{int(gac)}", gy_g, gy_c, 2e-3)
+                _b118_close(f"gsb_gx_{gmode}_{gpad}_{int(gac)}", gx_g.grad, gx_c.grad, 3e-3)
+                _b118_close(f"gsb_gth_{gmode}_{gpad}_{int(gac)}", gth_g.grad, gth_c.grad, 3e-3)
+
+    for p_ord in (2.0, 1.0, 3.0, float("inf")):
+        cd1_c = torch.randn(2, 7, 5, requires_grad=True)
+        cd2_c = torch.randn(2, 9, 5, requires_grad=True)
+        cdd_c = torch.cdist(cd1_c, cd2_c, p=p_ord, compute_mode="donot_use_mm_for_euclid_dist")
+        cdg = torch.randn_like(cdd_c); cdd_c.backward(cdg)
+        cd1_g = cd1_c.detach().cuda().requires_grad_(True)
+        cd2_g = cd2_c.detach().cuda().requires_grad_(True)
+        cdd_g = torch.cdist(cd1_g, cd2_g, p=p_ord, compute_mode="donot_use_mm_for_euclid_dist")
+        cdd_g.backward(cdg.cuda())
+        _b118_close(f"cdist_bwd_gx1_p{p_ord}", cd1_g.grad, cd1_c.grad, 5e-3)
+        _b118_close(f"cdist_bwd_gx2_p{p_ord}", cd2_g.grad, cd2_c.grad, 5e-3)
+
+    hc_x = torch.randn(2048, dtype=torch.float32) * 3.0
+    for hlo, hhi in ((0.0, 0.0), (-4.0, 4.0)):
+        _b118_close(f"histc_{hlo}_{hhi}", torch.histc(hc_x.cuda(), bins=32, min=hlo, max=hhi), torch.histc(hc_x, bins=32, min=hlo, max=hhi), 1e-4)
+    hc_const = torch.full((64,), 2.5, dtype=torch.float32)
+    _b118_close("histc_const", torch.histc(hc_const.cuda(), bins=8), torch.histc(hc_const, bins=8), 1e-4)
+
+    for dt in (torch.float32, torch.bfloat16, torch.int64, torch.int32):
+        cmx = torch.randn(3, 17, 13, dtype=dt) if dt.is_floating_point else torch.randint(-50, 50, (3, 17, 13), dtype=dt)
+        for cdim in (0, 1, 2):
+            for cfn in (torch.cummax, torch.cummin):
+                cvc, cic = cfn(cmx, dim=cdim)
+                cvg, cig = cfn(cmx.cuda(), dim=cdim)
+                _b118_eq(f"{cfn.__name__}_v_{dt}_{cdim}", cvg, cvc)
+                _b118_eq(f"{cfn.__name__}_i_{dt}_{cdim}", cig, cic)
+
+    for dt in (torch.float32, torch.bfloat16, torch.int64, torch.int32):
+        dv = torch.arange(1, 9, dtype=dt)
+        dm = torch.arange(1, 25, dtype=dt).reshape(4, 6)
+        for dk in (0, 2, -2):
+            _b118_eq(f"diag_1d_{dt}_{dk}", torch.diag(dv.cuda(), diagonal=dk), torch.diag(dv, diagonal=dk))
+            _b118_eq(f"diag_2d_{dt}_{dk}", torch.diag(dm.cuda(), diagonal=dk), torch.diag(dm, diagonal=dk))
+        _b118_eq(f"diagflat_{dt}", torch.diagflat(dv.cuda(), offset=1), torch.diagflat(dv, offset=1))
+    ka, kb = torch.randn(3, 4), torch.randn(2, 5)
+    _b118_close("kron", torch.kron(ka.cuda(), kb.cuda()), torch.kron(ka, kb), 1e-4)
+    ou, ow = torch.randn(16), torch.randn(12)
+    _b118_close("outer", torch.outer(ou.cuda(), ow.cuda()), torch.outer(ou, ow), 1e-4)
+    ep, eq = torch.randn(2, 4, 8), torch.randn(2, 8, 6)
+    _b118_close("einsum", torch.einsum("bij,bjk->bik", ep.cuda(), eq.cuda()), torch.einsum("bij,bjk->bik", ep, eq), 1e-4)
+    _b118_close("tensordot", torch.tensordot(ep.cuda(), eq.cuda(), dims=([2], [1])), torch.tensordot(ep, eq, dims=([2], [1])), 1e-4)
+
+    for dt in (torch.int64, torch.int32, torch.float32, torch.uint8):
+        ux = (
+            torch.tensor([3.0, 1.0, 2.0, 1.0, 3.0, 3.0, 0.5, 2.0], dtype=dt)
+            if dt.is_floating_point
+            else torch.tensor([5, 2, 7, 2, 5, 5, 1, 7, 7, 2], dtype=dt)
+        )
+        uuc, uic, ucc = torch.unique(ux, sorted=True, return_inverse=True, return_counts=True)
+        uug, uig, ucg = torch.unique(ux.cuda(), sorted=True, return_inverse=True, return_counts=True)
+        _b118_eq(f"unique_u_{dt}", uug, uuc)
+        _b118_eq(f"unique_inv_{dt}", uig, uic)
+        _b118_eq(f"unique_cnt_{dt}", ucg, ucc)
+        cuc, cic, ccc = torch.unique_consecutive(ux, return_inverse=True, return_counts=True)
+        cug, cig, ccg = torch.unique_consecutive(ux.cuda(), return_inverse=True, return_counts=True)
+        _b118_eq(f"uconsec_u_{dt}", cug, cuc)
+        _b118_eq(f"uconsec_inv_{dt}", cig, cic)
+        _b118_eq(f"uconsec_cnt_{dt}", ccg, ccc)
+    if torch.unique(torch.empty(0, dtype=torch.int64, device="cuda")).numel() != 0:
+        raise AssertionError("b118 unique empty returned non-empty")
+    b118_checked += 1
+
+    for dt, tol in ((torch.float32, 1e-4), (torch.bfloat16, 2e-2), (torch.float16, 1e-2)):
+        for lt in (False, True):
+            kli_c = F.log_softmax(torch.randn(8, 16, dtype=dt), dim=-1).detach().requires_grad_(True)
+            klt_c = F.log_softmax(torch.randn(8, 16, dtype=dt), dim=-1) if lt else F.softmax(torch.randn(8, 16, dtype=dt), dim=-1)
+            kll_c = F.kl_div(kli_c, klt_c, reduction="batchmean", log_target=lt); kll_c.backward()
+            kli_g = kli_c.detach().cuda().requires_grad_(True)
+            kll_g = F.kl_div(kli_g, klt_c.cuda(), reduction="batchmean", log_target=lt); kll_g.backward()
+            _b118_close(f"kl_bwd_{dt}_{int(lt)}", kli_g.grad, kli_c.grad, tol)
+
+    la, lp, ln = torch.randn(8, 16, requires_grad=True), torch.randn(8, 16, requires_grad=True), torch.randn(8, 16, requires_grad=True)
+    tl_c = F.triplet_margin_loss(la, lp, ln); tl_c.backward()
+    lag, lpg, lng = la.detach().cuda().requires_grad_(True), lp.detach().cuda().requires_grad_(True), ln.detach().cuda().requires_grad_(True)
+    tl_g = F.triplet_margin_loss(lag, lpg, lng); tl_g.backward()
+    _b118_close("triplet_loss", tl_g, tl_c, 1e-3)
+    _b118_close("triplet_ga", lag.grad, la.grad, 1e-3)
+    ly = torch.tensor([1.0, -1.0, 1.0, 1.0, -1.0, 1.0, -1.0, 1.0])
+    _b118_close("cosine_emb", F.cosine_embedding_loss(la.detach().cuda(), lp.detach().cuda(), ly.cuda()), F.cosine_embedding_loss(la.detach(), lp.detach(), ly), 1e-3)
+    _b118_close("margin_rank", F.margin_ranking_loss(la.detach().cuda()[:, 0], lp.detach().cuda()[:, 0], ly.cuda()), F.margin_ranking_loss(la.detach()[:, 0], lp.detach()[:, 0], ly), 1e-3)
+    dx = torch.randn(4, 16)
+    _b118_close("diff", torch.diff(dx.cuda(), n=2, dim=-1), torch.diff(dx, n=2, dim=-1), 1e-4)
+    _b118_eq("isin", torch.isin(torch.tensor([1, 2, 3, 4, 5, 6], device="cuda"), torch.tensor([2, 4, 6, 8], device="cuda")), torch.isin(torch.tensor([1, 2, 3, 4, 5, 6]), torch.tensor([2, 4, 6, 8])))
+    mn_t = torch.randn(3, 8, 6)
+    for m_ord in ("fro", 1, -1, float("inf"), -float("inf")):
+        _b118_close(f"matnorm_{m_ord}", torch.linalg.matrix_norm(mn_t.cuda(), ord=m_ord), torch.linalg.matrix_norm(mn_t, ord=m_ord), 1e-3)
+
+    # FP16 CoopMat SDPA additive mask (D=64 & D=128) + GQA/MQA
+    for hd in (64, 128):
+        sq_c = torch.randn(2, 4, 64, hd, dtype=torch.float16, requires_grad=True)
+        sk_c = torch.randn(2, 4, 64, hd, dtype=torch.float16, requires_grad=True)
+        sv_c = torch.randn(2, 4, 64, hd, dtype=torch.float16, requires_grad=True)
+        sm_c = torch.zeros(2, 4, 64, 64, dtype=torch.float16)
+        sm_c[:, :, :, 48:] = float("-inf"); sm_c[:, :, :16, :16] += 0.25
+        so_c = F.scaled_dot_product_attention(sq_c.float(), sk_c.float(), sv_c.float(), attn_mask=sm_c.float())
+        sq_g, sk_g, sv_g = sq_c.detach().cuda().requires_grad_(True), sk_c.detach().cuda().requires_grad_(True), sv_c.detach().cuda().requires_grad_(True)
+        so_g = F.scaled_dot_product_attention(sq_g, sk_g, sv_g, attn_mask=sm_c.cuda())
+        _b118_close(f"sdpa_mask_D{hd}", so_g, so_c, 2e-2)
+        sgo = torch.randn_like(so_g); so_g.backward(sgo); so_c.backward(sgo.float().cpu())
+        _b118_close(f"sdpa_mask_gq_D{hd}", sq_g.grad, sq_c.grad, 5e-2)
+    gq_c = torch.randn(2, 8, 64, 64, dtype=torch.float16)
+    gk_c = torch.randn(2, 2, 64, 64, dtype=torch.float16)
+    gv_c = torch.randn(2, 2, 64, 64, dtype=torch.float16)
+    _b118_close("sdpa_gqa_f16", F.scaled_dot_product_attention(gq_c.cuda(), gk_c.cuda(), gv_c.cuda(), enable_gqa=True), F.scaled_dot_product_attention(gq_c.float(), gk_c.float(), gv_c.float(), enable_gqa=True), 2e-2)
+    mk1, mv1 = torch.randn(2, 1, 64, 64, dtype=torch.float16), torch.randn(2, 1, 64, 64, dtype=torch.float16)
+    _b118_close("sdpa_mqa_expand_f16", F.scaled_dot_product_attention(gq_c.cuda(), mk1.cuda().expand(2, 8, 64, 64), mv1.cuda().expand(2, 8, 64, 64)), F.scaled_dot_product_attention(gq_c.float(), mk1.expand(2, 8, 64, 64).float(), mv1.expand(2, 8, 64, 64).float()), 2e-2)
+
+    # MultiheadAttention (attn_mask + key_padding_mask) + TransformerDecoderLayer + TransformerEncoderLayer (f32/bf16/f16)
+    mha_c = nn.MultiheadAttention(64, 4, dropout=0.0, batch_first=True)
+    mha_g = nn.MultiheadAttention(64, 4, dropout=0.0, batch_first=True).cuda()
+    mha_g.load_state_dict({k: v.cuda() for k, v in mha_c.state_dict().items()})
+    mx_c = torch.randn(2, 16, 64, requires_grad=True)
+    mam = torch.triu(torch.full((16, 16), float("-inf")), diagonal=1)
+    mkpm = torch.zeros(2, 16, dtype=torch.bool); mkpm[0, 12:] = True; mkpm[1, 14:] = True
+    for nw in (False, True):
+        moc, _ = mha_c(mx_c, mx_c, mx_c, key_padding_mask=mkpm, attn_mask=mam, need_weights=nw)
+        mxg = mx_c.detach().cuda().requires_grad_(True)
+        mog, _ = mha_g(mxg, mxg, mxg, key_padding_mask=mkpm.cuda(), attn_mask=mam.cuda(), need_weights=nw)
+        _b118_close(f"mha_nw{int(nw)}", mog, moc, 3e-3)
+        mg0 = torch.randn_like(moc); moc.backward(mg0); mog.backward(mg0.cuda())
+        _b118_close(f"mha_bwd_nw{int(nw)}", mxg.grad, mx_c.grad, 5e-3)
+        mx_c.grad = None; mha_c.zero_grad(); mha_g.zero_grad()
+
+    dec_c = nn.TransformerDecoderLayer(d_model=64, nhead=4, dim_feedforward=128, dropout=0.0, batch_first=True).eval()
+    dec_g = nn.TransformerDecoderLayer(d_model=64, nhead=4, dim_feedforward=128, dropout=0.0, batch_first=True).eval().cuda()
+    dec_g.load_state_dict({k: v.cuda() for k, v in dec_c.state_dict().items()})
+    dtgt_c, dmem_c = torch.randn(2, 12, 64, requires_grad=True), torch.randn(2, 16, 64, requires_grad=True)
+    dmask = nn.Transformer.generate_square_subsequent_mask(12)
+    dyc = dec_c(dtgt_c, dmem_c, tgt_mask=dmask)
+    dtgt_g, dmem_g = dtgt_c.detach().cuda().requires_grad_(True), dmem_c.detach().cuda().requires_grad_(True)
+    dyg = dec_g(dtgt_g, dmem_g, tgt_mask=dmask.cuda())
+    _b118_close("decoder_eval", dyg, dyc, 3e-3)
+    dg0 = torch.randn_like(dyc); dyc.backward(dg0); dyg.backward(dg0.cuda())
+    _b118_close("decoder_gtgt", dtgt_g.grad, dtgt_c.grad, 5e-3)
+    _b118_close("decoder_gmem", dmem_g.grad, dmem_c.grad, 5e-3)
+
+    for act in ("relu", "gelu"):
+        for dt, tol in ((torch.float32, 2e-3), (torch.bfloat16, 4e-2), (torch.float16, 2e-2)):
+            ec_c = nn.TransformerEncoderLayer(d_model=128, nhead=4, dim_feedforward=256, dropout=0.0, activation=act, batch_first=True).to(dt).eval()
+            ec_g = nn.TransformerEncoderLayer(d_model=128, nhead=4, dim_feedforward=256, dropout=0.0, activation=act, batch_first=True).to(dt).cuda().eval()
+            ec_g.load_state_dict({k: v.cuda() for k, v in ec_c.state_dict().items()})
+            ex = torch.randn(2, 16, 128, dtype=dt)
+            with torch.no_grad():
+                if dt == torch.float16:
+                    ec_cf = nn.TransformerEncoderLayer(d_model=128, nhead=4, dim_feedforward=256, dropout=0.0, activation=act, batch_first=True).eval()
+                    ec_cf.load_state_dict({k: v.float() for k, v in ec_c.state_dict().items()})
+                    eyc = ec_cf(ex.float())
+                else:
+                    eyc = ec_c(ex)
+                eyg = ec_g(ex.cuda())
+            _b118_close(f"enc_{act}_{dt}", eyg, eyc, tol)
+    del mha_c, mha_g, dec_c, dec_g, ec_c, ec_g
+    torch.cuda.empty_cache()
+
     # 5. Oversubscribed Multi-Step AdamW Training over 3-Tier L1/L2/NVMe (384 MiB, 768 MiB, 1.5 GiB, & 3.0 GiB fused)
     #    6 layers = 384 MiB (12x L1 / 3x L2); 12 layers = 768 MiB (24x L1 / 6x L2);
     #    24 layers = 1.5 GiB (48x L1 / 12x L2); 48 layers = 3.0 GiB (96x L1 / 24x L2) -> heavy dirty NVMe spills + DISCARD_V1 load-skips!
@@ -1505,9 +1718,11 @@ def run_application() -> int:
     train_768m_ms, train_768m_losses = run_oversub_adamw(True, depth=12)
     train_1536m_ms, train_1536m_losses = run_oversub_adamw(True, depth=24)
     train_3072m_ms, train_3072m_losses = run_oversub_adamw(True, depth=48)
+    train_4608m_ms, train_4608m_losses = run_oversub_adamw(True, depth=72)
+    train_6144m_ms, train_6144m_losses = run_oversub_adamw(True, depth=96)
 
-    # 6. 64.0 GiB Oversubscribed FP16 Inference (4096 x 16 MiB = 65536 MiB over 32 MiB L1 [2048x] + 128 MiB L2 [512x], 32B-parameter FP16 scale = 2x physical 32 GiB RAM)
-    num_layers = 4096
+    # 6. 80.0 GiB Oversubscribed FP16 Inference (5120 x 16 MiB = 81920 MiB over 32 MiB L1 [2560x] + 128 MiB L2 [640x], 40B-parameter FP16 scale = 2.5x physical 32 GiB RAM)
+    num_layers = 5120
     batch_tokens = 256
     in_dim = 4096
     out_dim = 2048
@@ -1527,21 +1742,21 @@ def run_application() -> int:
         if idx % 2 == 1:
             scale = -scale
         w_cpu = (base_seeds[idx & 3] * scale).to(torch.float16)
-        if idx in (0, 1365, 2730, 4095):
+        if idx in (0, 1706, 3413, 5119):
             sample_refs[idx] = F.linear(x_inf_cpu.float(), w_cpu.float())
         w_gpus.append(w_cpu.cuda())
     del base_seeds
     torch.cuda.synchronize()
-    inf_64gib_load_ms = (time.perf_counter() - t_load0) * 1000.0
-    inf_64gib_load_gb_s = (num_layers * out_dim * in_dim * 2.0 / 1e9) / (inf_64gib_load_ms / 1000.0)
+    inf_80gib_load_ms = (time.perf_counter() - t_load0) * 1000.0
+    inf_80gib_load_gb_s = (num_layers * out_dim * in_dim * 2.0 / 1e9) / (inf_80gib_load_ms / 1000.0)
 
-    # Warm pass 1 (ensures all 4096 layers = 64.0 GiB have streamed cleanly through NVMe)
+    # Warm pass 1 (ensures all 5120 layers = 80.0 GiB have streamed cleanly through NVMe)
     with torch.no_grad():
         for i in range(num_layers):
             _ = F.linear(x_inf_gpu, w_gpus[i])
         torch.cuda.synchronize()
 
-        # Timed 64.0 GiB streaming pass 2
+        # Timed 80.0 GiB streaming pass 2
         t_inf0 = time.perf_counter()
         spot_outs: dict[int, torch.Tensor] = {}
         for i in range(num_layers):
@@ -1549,15 +1764,15 @@ def run_application() -> int:
             if i in sample_refs:
                 spot_outs[i] = y
         torch.cuda.synchronize()
-        inf_64gib_ms = (time.perf_counter() - t_inf0) * 1000.0
+        inf_80gib_ms = (time.perf_counter() - t_inf0) * 1000.0
 
-    max_64gib_err = max(
+    max_80gib_err = max(
         float((spot_outs[i].float().cpu() - sample_refs[i]).abs().max().item()) for i in sample_refs
     )
-    if max_64gib_err > 5e-2:
-        raise AssertionError(f"64.0 GiB oversubscribed inference mismatch: {max_64gib_err}")
-    inf_64gib_gb_s = (num_layers * out_dim * in_dim * 2.0 / 1e9) / (inf_64gib_ms / 1000.0)
-    inf_64gib_tflops = (num_layers * 2.0 * batch_tokens * out_dim * in_dim / 1e12) / (inf_64gib_ms / 1000.0)
+    if max_80gib_err > 5e-2:
+        raise AssertionError(f"80.0 GiB oversubscribed inference mismatch: {max_80gib_err}")
+    inf_80gib_gb_s = (num_layers * out_dim * in_dim * 2.0 / 1e9) / (inf_80gib_ms / 1000.0)
+    inf_80gib_tflops = (num_layers * 2.0 * batch_tokens * out_dim * in_dim / 1e12) / (inf_80gib_ms / 1000.0)
 
     print(
         json.dumps(
@@ -1574,6 +1789,7 @@ def run_application() -> int:
                 "b115_general_compute_cases": b115_checked,
                 "b116_general_compute_cases": b116_checked,
                 "b117_general_compute_cases": b117_checked,
+                "b118_general_compute_cases": b118_checked,
                 "diffusion_unet_losses": [round(v, 4) for v in unet_losses],
                 "top2_moe_dropout_losses": [round(v, 4) for v in moe_losses],
                 "oversub_adamw_384mib": {
@@ -1597,15 +1813,25 @@ def run_application() -> int:
                     "fused_total_ms": round(train_3072m_ms, 2),
                     "losses": [round(v, 5) for v in train_3072m_losses],
                 },
-                "oversub_inference_64gib": {
+                "oversub_adamw_4608mib": {
+                    "steps": len(train_4608m_losses),
+                    "fused_total_ms": round(train_4608m_ms, 2),
+                    "losses": [round(v, 5) for v in train_4608m_losses],
+                },
+                "oversub_adamw_6144mib": {
+                    "steps": len(train_6144m_losses),
+                    "fused_total_ms": round(train_6144m_ms, 2),
+                    "losses": [round(v, 5) for v in train_6144m_losses],
+                },
+                "oversub_inference_80gib": {
                     "layers": num_layers,
                     "weights_mib": num_layers * out_dim * in_dim * 2 // (1024 * 1024),
-                    "load_ms": round(inf_64gib_load_ms, 2),
-                    "load_gb_s": round(inf_64gib_load_gb_s, 2),
-                    "pass2_ms": round(inf_64gib_ms, 2),
-                    "weight_gb_s": round(inf_64gib_gb_s, 2),
-                    "tflops": round(inf_64gib_tflops, 2),
-                    "max_err": max_64gib_err,
+                    "load_ms": round(inf_80gib_load_ms, 2),
+                    "load_gb_s": round(inf_80gib_load_gb_s, 2),
+                    "pass2_ms": round(inf_80gib_ms, 2),
+                    "weight_gb_s": round(inf_80gib_gb_s, 2),
+                    "tflops": round(inf_80gib_tflops, 2),
+                    "max_err": max_80gib_err,
                 },
             }
         )
@@ -1708,6 +1934,8 @@ def run_harness(args: argparse.Namespace) -> int:
             raise RuntimeError(f"expected l3_prefetch_hits > 0, observed {tier_stats}")
         if tier_stats.get("l3_load_skips", 0) <= 0:
             raise RuntimeError(f"expected DISCARD_V1 l3_load_skips > 0 under oversub AdamW, observed {tier_stats}")
+        if tier_stats.get("zero_elided_writes", 0) <= 0 or tier_stats.get("zero_elided_reads", 0) <= 0:
+            raise RuntimeError(f"expected L3 zero-elision counters > 0 under oversub AdamW, observed {tier_stats}")
 
         payload["vulkan_dispatches"] = vk_hits
         payload["cpu_fallbacks"] = cpu_hits
