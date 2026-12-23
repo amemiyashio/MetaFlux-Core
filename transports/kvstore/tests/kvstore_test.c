@@ -2046,6 +2046,201 @@ static void test_concurrent_4r_4w_and_4stripe_defer(void) {
   }
 }
 
+static void test_2mib_stripe_pipelined_write_and_recovery(void) {
+  /* Phase 1: Multi-lane 2 MiB stripe + single-batch small (<= 256 KiB) + pipelined large
+   * (> 256 KiB, up to 20 MiB) writes across io_uring AND pread/pwrite fallback, followed by
+   * close/reopen persistence recovery & bit-exact verification. */
+  const uint32_t engines[2] = {MF_NVME_ENGINE_IO_URING, MF_NVME_ENGINE_PREAD};
+  for (uint32_t eidx = 0U; eidx < 2U; ++eidx) {
+    char dir[256];
+    assert(make_temp_dir(dir, sizeof(dir), eidx == 0U ? "s2m_ur" : "s2m_pr") != NULL);
+
+    mf_nvme_optimal_config_v1 cfg =
+        make_test_cfg(MF_NVME_HEALTH_HEALTHY, MF_NVME_TIER_FULL_TIERED);
+    cfg.io_engine = engines[eidx];
+    cfg.disk_quota_bytes = 256ULL * 1024ULL * 1024ULL;
+    cfg.daily_write_budget_bytes = 2048ULL * 1024ULL * 1024ULL;
+    mf_kvstore_opts_t opts;
+    mf_kvstore_opts_init_default(&opts, dir);
+    opts.explicit_config = &cfg;
+    opts.override_disk_quota_bytes = 256ULL * 1024ULL * 1024ULL;
+    opts.segment_cap_bytes = 256ULL * 1024ULL * 1024ULL;
+    opts.override_daily_write_budget_bytes = 2048ULL * 1024ULL * 1024ULL;
+
+    mf_kvstore_t* store = NULL;
+    assert(mf_kvstore_open(&opts, &store) == MF_KV_OK);
+
+    const uint32_t lens[8] = {
+        4096U,                          /* single-batch small exact 4K */
+        (64U * 1024U) + 333U,           /* single-batch small with partial tail */
+        256U * 1024U,                   /* single-batch exact 256 KiB boundary */
+        2U * 1024U * 1024U,             /* exact 1x 2 MiB stripe */
+        (2U * 1024U * 1024U) + 137U,    /* 1x 2 MiB stripe + partial tail */
+        6U * 1024U * 1024U,             /* 3x 2 MiB stripes (2 streamed + 1 deferred) */
+        (16U * 1024U * 1024U) + 911U,   /* 8x 2 MiB stripes + partial tail */
+        20U * 1024U * 1024U,            /* 10x 2 MiB stripes (batch completion >= 8 inflight) */
+    };
+    mf_kv_key_v1 keys[8];
+    uint8_t* bufs[8] = {NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
+    for (uint32_t i = 0U; i < 8U; ++i) {
+      keys[i] = mf_kvstore_make_key(MF_KV_NS_MOE_EXPERT, 0xD100ULL + eidx, "s2mib", 5, i, 0, 0);
+      void* p = NULL;
+      assert(posix_memalign(&p, 4096U, align_up_4k(lens[i])) == 0 && p != NULL);
+      bufs[i] = (uint8_t*)p;
+    }
+
+    /* Write concurrently across all 4 write lanes (2 keys per thread, 2 rounds -> in-place reuse). */
+    disjoint_writer_ctx_t wctx[4] = {
+        {store, &keys[0], &lens[0], &bufs[0], 2U, 2U, 0},
+        {store, &keys[2], &lens[2], &bufs[2], 2U, 2U, 0},
+        {store, &keys[4], &lens[4], &bufs[4], 2U, 2U, 0},
+        {store, &keys[6], &lens[6], &bufs[6], 2U, 2U, 0},
+    };
+    pthread_t wt[4];
+    for (uint32_t i = 0U; i < 4U; ++i) {
+      assert(pthread_create(&wt[i], NULL, disjoint_writer_thread, &wctx[i]) == 0);
+    }
+    for (uint32_t i = 0U; i < 4U; ++i) {
+      assert(pthread_join(wt[i], NULL) == 0);
+      assert(wctx[i].failed == 0);
+    }
+
+    /* Flush index, close store, and reopen to verify durable v2 persistence & CRC integrity! */
+    assert(mf_kvstore_flush_index(store) == MF_KV_OK);
+    mf_kvstore_close(store);
+    store = NULL;
+
+    assert(mf_kvstore_open(&opts, &store) == MF_KV_OK);
+    disjoint_reader_ctx_t rctx[4] = {
+        {store, &keys[0], &lens[0], &bufs[0], 2U, 2U, 0},
+        {store, &keys[2], &lens[2], &bufs[2], 2U, 2U, 0},
+        {store, &keys[4], &lens[4], &bufs[4], 2U, 2U, 0},
+        {store, &keys[6], &lens[6], &bufs[6], 2U, 2U, 0},
+    };
+    pthread_t rt[4];
+    for (uint32_t i = 0U; i < 4U; ++i) {
+      assert(pthread_create(&rt[i], NULL, disjoint_reader_thread, &rctx[i]) == 0);
+    }
+    for (uint32_t i = 0U; i < 4U; ++i) {
+      assert(pthread_join(rt[i], NULL) == 0);
+      assert(rctx[i].failed == 0);
+    }
+
+    for (uint32_t i = 0U; i < 8U; ++i) free(bufs[i]);
+    mf_kvstore_close(store);
+    cleanup_dir(dir);
+  }
+
+  /* Phase 2: Corrupt-byte detection in BOTH leading streamed 2 MiB stripe AND trailing
+   * 1-stripe (2 MiB) deferred CRC32C tail, plus single-batch <= 256 KiB write. */
+  {
+    char dir[256];
+    assert(make_temp_dir(dir, sizeof(dir), "s2mcrc") != NULL);
+
+    mf_nvme_optimal_config_v1 cfg =
+        make_test_cfg(MF_NVME_HEALTH_HEALTHY, MF_NVME_TIER_FULL_TIERED);
+    cfg.disk_quota_bytes = 32ULL * 1024ULL * 1024ULL;
+    cfg.daily_write_budget_bytes = 256ULL * 1024ULL * 1024ULL;
+    mf_kvstore_opts_t opts;
+    mf_kvstore_opts_init_default(&opts, dir);
+    opts.explicit_config = &cfg;
+    opts.override_disk_quota_bytes = 32ULL * 1024ULL * 1024ULL;
+    opts.segment_cap_bytes = 32ULL * 1024ULL * 1024ULL;
+    opts.override_daily_write_budget_bytes = 256ULL * 1024ULL * 1024ULL;
+
+    mf_kvstore_t* store = NULL;
+    assert(mf_kvstore_open(&opts, &store) == MF_KV_OK);
+
+    const uint32_t len_sm = (64U * 1024U) + 333U; /* offset 0, aligned = 4K hdr + 68K = 72K */
+    const uint32_t len6m = 6U * 1024U * 1024U;    /* offset 72K, aligned = 4K hdr + 6 MiB */
+    const uint64_t off_k2 = 4096ULL + align_up_4k(len_sm);
+    const uint64_t off_k3 = off_k2 + 4096ULL + len6m;
+
+    void* src = NULL;
+    void* dst = NULL;
+    assert(posix_memalign(&src, 4096U, len6m) == 0 && src != NULL);
+    assert(posix_memalign(&dst, 4096U, len6m) == 0 && dst != NULL);
+    fill_gen_pattern((uint8_t*)src, len6m, 0x73U);
+
+    mf_kv_key_v1 k_sm = mf_kvstore_make_key(MF_KV_NS_MOE_EXPERT, 0xD201ULL, "sm", 2, 0, 0, 0);
+    mf_kv_key_v1 k_lead = mf_kvstore_make_key(MF_KV_NS_MOE_EXPERT, 0xD201ULL, "lead", 4, 1, 0, 0);
+    mf_kv_key_v1 k_tail = mf_kvstore_make_key(MF_KV_NS_MOE_EXPERT, 0xD201ULL, "tail", 4, 2, 0, 0);
+    assert(mf_kvstore_put_aligned(store, &k_sm, src, len_sm) == MF_KV_OK);
+    assert(mf_kvstore_put_aligned(store, &k_lead, src, len6m) == MF_KV_OK);
+    assert(mf_kvstore_put_aligned(store, &k_tail, src, len6m) == MF_KV_OK);
+    mf_kvstore_close(store);
+    store = NULL;
+
+    char seg_path[512];
+    snprintf(seg_path, sizeof(seg_path), "%s/kvstore.seg", dir);
+    int sfd = open(seg_path, O_RDWR);
+    assert(sfd >= 0);
+    const off_t flips[3] = {
+        (off_t)(4096ULL + 64ULL * 1024ULL + 100ULL),             /* small tail byte */
+        (off_t)(off_k2 + 4096ULL + (1U * 1024U * 1024U) + 19U),  /* leading 2 MiB stripe */
+        (off_t)(off_k3 + 4096ULL + (5U * 1024U * 1024U) + 77U),  /* deferred final 2 MiB stripe */
+    };
+    for (int i = 0; i < 3; ++i) {
+      uint8_t b = 0U;
+      assert(pread(sfd, &b, 1, flips[i]) == 1);
+      b ^= 0xFFU;
+      assert(pwrite(sfd, &b, 1, flips[i]) == 1);
+    }
+    assert(fsync(sfd) == 0);
+    close(sfd);
+
+    assert(mf_kvstore_open(&opts, &store) == MF_KV_OK);
+    uint32_t got_len = 0U;
+    assert(mf_kvstore_get_aligned(store, &k_sm, dst, (uint32_t)align_up_4k(len_sm), &got_len) ==
+           MF_KV_ERR_CORRUPT);
+    assert(mf_kvstore_get_aligned(store, &k_lead, dst, len6m, &got_len) == MF_KV_ERR_CORRUPT);
+    assert(mf_kvstore_get_aligned(store, &k_tail, dst, len6m, &got_len) == MF_KV_ERR_CORRUPT);
+
+    free(src);
+    free(dst);
+    mf_kvstore_close(store);
+    cleanup_dir(dir);
+  }
+}
+
+static void test_64gib_reserve_cap_unlocks_128gib_quota(void) {
+  const uint64_t kGiB = 1024ULL * 1024ULL * 1024ULL;
+  mf_nvme_device_info_v1 info;
+  memset(&info, 0, sizeof(info));
+  info.struct_size = (uint32_t)sizeof(info);
+  info.schema_version = MF_KVTIER_SCHEMA_VERSION;
+  info.is_nvme = 1U;
+  info.controller_live = 1U;
+  info.io_uring_enabled = 1U;
+  info.o_direct_supported = 1U;
+  info.fs_total_bytes = 950ULL * kGiB;
+  info.fs_avail_bytes = 254ULL * kGiB;
+  info.host_mem_avail_bytes = 16ULL * kGiB;
+
+  mf_nvme_policy_bounds_v1 bounds;
+  mf_nvme_policy_bounds_init_default(&bounds);
+  mf_nvme_optimal_config_v1 cfg;
+  mf_nvme_analyze_optimal_config(&info, NULL, MF_NVME_HEALTH_HEALTHY, 0ULL, &bounds, &cfg);
+  /* reserve = max(32 GiB, min(15% * 950 GiB, 64 GiB)) = 64 GiB;
+   * usable = 254 - 64 = 190 GiB; 75% * 190 = 142.5 GiB -> capped at 128 GiB! */
+  assert(cfg.disk_quota_bytes == 128ULL * kGiB);
+
+  /* Smaller drive (200 GiB total, 100 GiB free): 15% = 30 GiB < 32 GiB floor -> reserve = 32 GiB,
+   * usable = 68 GiB -> 75% * 68 = 51 GiB. */
+  info.fs_total_bytes = 200ULL * kGiB;
+  info.fs_avail_bytes = 100ULL * kGiB;
+  mf_nvme_analyze_optimal_config(&info, NULL, MF_NVME_HEALTH_HEALTHY, 0ULL, &bounds, &cfg);
+  assert(cfg.disk_quota_bytes == 51ULL * kGiB);
+
+  /* Explicit min_free_disk_bytes > 64 GiB (e.g. 100 GiB) MUST still be honored! */
+  info.fs_total_bytes = 950ULL * kGiB;
+  info.fs_avail_bytes = 254ULL * kGiB;
+  bounds.min_free_disk_bytes = 100ULL * kGiB;
+  mf_nvme_analyze_optimal_config(&info, NULL, MF_NVME_HEALTH_HEALTHY, 0ULL, &bounds, &cfg);
+  /* usable = 254 - 100 = 154 GiB; 75% * 154 = 115.5 GiB */
+  assert(cfg.disk_quota_bytes == (154ULL * kGiB / 4ULL) * 3ULL);
+}
+
 int main(void) {
   test_roundtrip_and_restart_persistence();
   test_quota_lru_and_tbw_budget_trip();
@@ -2062,6 +2257,8 @@ int main(void) {
   test_concurrent_4r_3w_and_large_cap();
   test_concurrent_4r_4w_and_4stripe_defer();
   test_hash_index_churn_and_scale();
+  test_2mib_stripe_pipelined_write_and_recovery();
+  test_64gib_reserve_cap_unlocks_128gib_quota();
   printf("metaflux.transport.kvstore.unit: ALL PASSED\n");
   return 0;
 }

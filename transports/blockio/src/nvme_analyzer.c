@@ -257,7 +257,11 @@ void mf_nvme_analyze_optimal_config(const mf_nvme_device_info_v1* info,
     out_cfg->disk_quota_bytes = 0ULL;
     out_cfg->daily_write_budget_bytes = 0ULL;
   } else {
+    const uint64_t max_pct_reserve = UINT64_C(64) * 1024ULL * 1024ULL * 1024ULL;
     uint64_t pct_floor = (info->fs_total_bytes / 100ULL) * (uint64_t)b.min_free_disk_pct;
+    if (pct_floor > max_pct_reserve) {
+      pct_floor = max_pct_reserve;
+    }
     uint64_t reserve = (b.min_free_disk_bytes > pct_floor) ? b.min_free_disk_bytes : pct_floor;
     uint64_t usable = (info->fs_avail_bytes > reserve) ? (info->fs_avail_bytes - reserve) : 0ULL;
     /* Cap at 75% of remaining usable headroom and max_disk_quota_bytes. */

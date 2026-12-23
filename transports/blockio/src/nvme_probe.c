@@ -307,7 +307,11 @@ int mf_nvme_probe_status(const mf_nvme_probe_opts_t* opts,
     uint64_t min_bytes = bounds.min_free_disk_bytes ? bounds.min_free_disk_bytes
                                                     : (UINT64_C(32) * 1024ULL * 1024ULL * 1024ULL);
     uint32_t min_pct = bounds.min_free_disk_pct ? bounds.min_free_disk_pct : 15U;
+    const uint64_t max_pct_reserve = UINT64_C(64) * 1024ULL * 1024ULL * 1024ULL;
     uint64_t pct_floor = (out_info->fs_total_bytes / 100ULL) * (uint64_t)min_pct;
+    if (pct_floor > max_pct_reserve) {
+      pct_floor = max_pct_reserve;
+    }
     uint64_t floor = (min_bytes < pct_floor) ? min_bytes : pct_floor;
     if (out_info->fs_avail_bytes < floor / 2ULL) {
       reasons |= MF_NVME_REASON_LOW_DISK_SPACE;

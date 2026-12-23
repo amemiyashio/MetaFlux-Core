@@ -24,8 +24,8 @@
 #define MF_KVSTORE_DEFAULT_MAX_ENTRIES 65536U
 #define MF_KVSTORE_DEFAULT_SEG_CAP (64ULL * 1024ULL * 1024ULL)
 #define MF_KVSTORE_IO_TIMEOUT_NS (15000ULL * 1000ULL * 1000ULL)
-#define MF_KVSTORE_STRIPE_BYTES (1024U * 1024U) /* 1 MiB parallel io_uring stripe */
-#define MF_KVSTORE_WAVE_MAX_SQES 128U /* 128 MiB stack-fast sliding-window io_uring batch */
+#define MF_KVSTORE_STRIPE_BYTES (2U * 1024U * 1024U) /* 2 MiB parallel io_uring stripe */
+#define MF_KVSTORE_WAVE_MAX_SQES 128U /* 256 MiB stack-fast sliding-window io_uring batch */
 #define MF_KVSTORE_READ_LANES 4U
 #define MF_KVSTORE_WRITE_LANES 4U
 
@@ -968,7 +968,7 @@ static void kv_maybe_preallocate_seg(mf_kvstore_t* s, uint32_t wlane,
   }
   const uint64_t chunk =
       (s->segment_cap_bytes >= 32ULL * 1024ULL * 1024ULL * 1024ULL)
-          ? (4ULL * 1024ULL * 1024ULL * 1024ULL)
+          ? (16ULL * 1024ULL * 1024ULL * 1024ULL)
           : ((s->segment_cap_bytes >= 8ULL * 1024ULL * 1024ULL * 1024ULL)
                  ? (2ULL * 1024ULL * 1024ULL * 1024ULL)
                  : (1024ULL * 1024ULL * 1024ULL));
@@ -2331,7 +2331,7 @@ int mf_kvstore_get_to_mapped_fd(mf_kvstore_t* store, const mf_kv_key_v1* key,
       size_t tail_len = 0U;
       int io_rc = bio_read_parallel_crc32c_ex(
           rbio, offset, hdr_blk, offset + MF_KVSTORE_HDR_STRIDE, map_ptr,
-          payload_aligned, expected_len, 8U, &crc_acc, &tail_off, &tail_len);
+          payload_aligned, expected_len, 1U, &crc_acc, &tail_off, &tail_len);
       if (io_rc != 0) {
         if (!persist_map) munmap(map_ptr, map_len);
         kv_end_read_dma(store, rlane);
@@ -2637,6 +2637,71 @@ int mf_kvstore_put_aligned(mf_kvstore_t* store, const mf_kv_key_v1* key,
     io_rc = mf_blockio_rw_sync(wbio, MF_KV_IO_WRITE, write_off,
                                whdr_blk, MF_KVSTORE_HDR_STRIDE,
                                MF_KVSTORE_IO_TIMEOUT_NS);
+  } else if (len <= 262144U) {
+    /* Small aligned write (<= 256 KiB): compute CRC32C up front (~5 us) and submit
+     * header + payload (+ optional 4 KiB tail) in ONE single io_uring batch! */
+    const uint64_t full_blocks = align_down_u64((uint64_t)len, MF_KVSTORE_ALIGN);
+    const uint32_t tail_bytes = (uint32_t)((uint64_t)len - full_blocks);
+    uint8_t* pay_base = (uint8_t*)(uintptr_t)aligned_data;
+    payload_crc = crc32c_compute(aligned_data, (size_t)len);
+
+    mf_kv_record_hdr_t hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.magic = MF_KVSTORE_REC_MAGIC;
+    hdr.version = 2U;
+    hdr.payload_len = len;
+    hdr.payload_crc32 = payload_crc;
+    hdr.key = *key;
+    hdr.created_ns = now_ns;
+    memset(whdr_blk, 0, MF_KVSTORE_HDR_STRIDE);
+    memcpy(whdr_blk, &hdr, sizeof(hdr));
+
+    mf_kv_chunk_req_v1 sreqs[3];
+    mf_kv_status_v1 sstat[3];
+    uint32_t sn = 0U;
+    sreqs[sn].file_offset = write_off;
+    sreqs[sn].buffer = whdr_blk;
+    sreqs[sn].byte_len = MF_KVSTORE_HDR_STRIDE;
+    sreqs[sn].flags = 0U;
+    sreqs[sn].user_tag = sn;
+    sn++;
+    if (full_blocks > 0ULL) {
+      sreqs[sn].file_offset = write_off + MF_KVSTORE_HDR_STRIDE;
+      sreqs[sn].buffer = pay_base;
+      sreqs[sn].byte_len = (uint32_t)full_blocks;
+      sreqs[sn].flags = 0U;
+      sreqs[sn].user_tag = sn;
+      sn++;
+    }
+    if (tail_bytes > 0U) {
+      memcpy(wtail_blk, pay_base + full_blocks, tail_bytes);
+      memset((uint8_t*)wtail_blk + tail_bytes, 0, MF_KVSTORE_ALIGN - tail_bytes);
+      sreqs[sn].file_offset = write_off + MF_KVSTORE_HDR_STRIDE + full_blocks;
+      sreqs[sn].buffer = wtail_blk;
+      sreqs[sn].byte_len = MF_KVSTORE_ALIGN;
+      sreqs[sn].flags = 0U;
+      sreqs[sn].user_tag = sn;
+      sn++;
+    }
+    memset(sstat, 0, (size_t)sn * sizeof(sstat[0]));
+    mf_kv_batch_v1 sbatch;
+    sbatch.items = sreqs;
+    sbatch.count_ptr = &sn;
+    sbatch.capacity = sn;
+    sbatch.op = (uint32_t)MF_KV_IO_WRITE;
+    sbatch.results = sstat;
+    sbatch.deadline_ns = 0ULL;
+    if (mf_blockio_submit(wbio, &sbatch) != 0 || mf_blockio_finish(wbio, &sbatch) != 0) {
+      io_rc = -1;
+    } else {
+      for (uint32_t i = 0U; i < sn; ++i) {
+        if (sstat[i].code != MF_KV_IO_SUCCESS ||
+            sstat[i].bytes_transferred != sreqs[i].byte_len) {
+          io_rc = -1;
+          break;
+        }
+      }
+    }
   } else {
     const uint64_t full_blocks = align_down_u64((uint64_t)len, MF_KVSTORE_ALIGN);
     const uint32_t tail_bytes = (uint32_t)((uint64_t)len - full_blocks);
@@ -2891,7 +2956,7 @@ int mf_kvstore_get_aligned(mf_kvstore_t* store, const mf_kv_key_v1* key,
 
   /* v2 zero-bounce fast path: piggybacks 4 KiB header read as SQE #0, overlaps
    * hardware CRC32C inside io_uring DMA for leading stripes, and defers up to the
-   * final 4 stripes (4 MiB) until AFTER read_io_mu[rlane] is unlocked so another
+   * final 1 stripe (2 MiB) until AFTER read_io_mu[rlane] is unlocked so another
    * thread can immediately submit the next NVMe read I/O! */
   if (e_snap.payload_len > 0U &&
       (uint64_t)MF_KVSTORE_HDR_STRIDE + payload_aligned <=
@@ -2905,7 +2970,7 @@ int mf_kvstore_get_aligned(mf_kvstore_t* store, const mf_kv_key_v1* key,
       int io_rc = bio_read_parallel_crc32c_ex(
           rbio, e_snap.offset, hdr_blk,
           e_snap.offset + MF_KVSTORE_HDR_STRIDE, aligned_out_buf,
-          payload_aligned, e_snap.payload_len, 4U, &crc_acc, &tail_off,
+          payload_aligned, e_snap.payload_len, 1U, &crc_acc, &tail_off,
           &tail_len);
       if (io_rc != 0) {
         kv_end_read_dma(store, rlane);

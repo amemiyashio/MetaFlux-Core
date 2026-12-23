@@ -355,7 +355,11 @@ int mf_nvme_resolve_runtime_config(const mf_nvme_resolve_opts_t* opts,
         rep.config.disk_quota_bytes = 0ULL;
         rep.config.daily_write_budget_bytes = 0ULL;
       } else {
+        const uint64_t max_pct_reserve = UINT64_C(64) * 1024ULL * 1024ULL * 1024ULL;
         uint64_t pct_floor = (rep.device.fs_total_bytes / 100ULL) * (uint64_t)b.min_free_disk_pct;
+        if (pct_floor > max_pct_reserve) {
+          pct_floor = max_pct_reserve;
+        }
         uint64_t reserve = (b.min_free_disk_bytes > pct_floor) ? b.min_free_disk_bytes : pct_floor;
         uint64_t usable =
             (rep.device.fs_avail_bytes > reserve) ? (rep.device.fs_avail_bytes - reserve) : 0ULL;
