@@ -42,6 +42,7 @@ typedef struct mf_kvstore_opts_s {
   uint8_t skip_calibration;                   /* 1 => static probe only */
   uint8_t allow_read_only;                    /* 1 => allow READ_ONLY_ONLY */
   uint8_t auto_flush_index_on_close;          /* 1 => flush index on close */
+  uint32_t ephemeral_no_crc;                  /* 1 => headerless/no-CRC ephemeral spill mode */
 } mf_kvstore_opts_t;
 
 typedef struct mf_kvstore_stats_s {
@@ -143,6 +144,9 @@ int mf_kvstore_hotpool_lookup(const mf_kvstore_t* store,
 
 void mf_kvstore_get_stats(const mf_kvstore_t* store,
                           mf_kvstore_stats_t* out_stats);
+
+/* Returns 1 when store was opened with ephemeral_no_crc != 0, else 0. */
+int mf_kvstore_is_ephemeral(const mf_kvstore_t* store);
 
 const mf_nvme_optimal_config_v1* mf_kvstore_get_config(
     const mf_kvstore_t* store);

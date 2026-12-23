@@ -49,6 +49,9 @@ int mf_blockio_register_buffers(mf_blockio_t* io, void* const* bases,
 /* Grow backing file to at least total_bytes with contiguous extent preallocation. */
 int mf_blockio_preallocate(mf_blockio_t* io, uint64_t total_bytes);
 
+/* Incrementally preallocate extent range [offset, offset + len) without rescanning from 0. */
+int mf_blockio_preallocate_range(mf_blockio_t* io, uint64_t offset, uint64_t len);
+
 /* Optional per-item completion callback fired as each chunk succeeds inside mf_blockio_finish_cb. */
 typedef void (*mf_blockio_complete_fn)(uint32_t item_idx, uint32_t bytes_transferred, void* ctx);
 

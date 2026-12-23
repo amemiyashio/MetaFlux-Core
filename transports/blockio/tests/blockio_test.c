@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 typedef struct {
@@ -48,7 +49,15 @@ static void run_batch_roundtrip(mf_nvme_io_engine_t engine) {
   const uint32_t nchunks = 24U; /* Exceeds read_qd/write_qd to exercise 8-wave submit+finish */
   const uint32_t bs = cfg.chunk_bytes;
   mf_blockio_t* io = NULL;
-  assert(mf_blockio_open(tmpl, (uint64_t)nchunks * bs, &cfg, &io) == 0);
+  assert(mf_blockio_open(tmpl, (uint64_t)(nchunks / 2U) * bs, &cfg, &io) == 0);
+  /* Verify incremental range preallocation grows from half to full without rescanning 0. */
+  assert(mf_blockio_preallocate_range(io, (uint64_t)(nchunks / 2U) * bs,
+                                      (uint64_t)(nchunks - (nchunks / 2U)) * bs) == 0);
+  assert(mf_blockio_preallocate_range(io, 0ULL, 0ULL) == -EINVAL);
+  {
+    struct stat st_grow;
+    assert(stat(tmpl, &st_grow) == 0 && (uint64_t)st_grow.st_size >= (uint64_t)nchunks * bs);
+  }
 
   uint8_t* wbuf = (uint8_t*)mf_os_aligned_alloc(4096U, (size_t)nchunks * bs);
   uint8_t* rbuf = (uint8_t*)mf_os_aligned_alloc(4096U, (size_t)nchunks * bs);
