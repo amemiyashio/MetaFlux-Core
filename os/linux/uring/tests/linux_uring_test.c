@@ -144,6 +144,12 @@ static void test_uring_rw_roundtrip(void) {
 
   const uint32_t chunk = 65536U;
   assert(mf_os_preallocate(fd, (uint64_t)chunk * 2ULL) == 0);
+  /* Incremental range extension without rescanning from offset 0. */
+  assert(mf_os_preallocate_range(fd, (uint64_t)chunk * 2ULL, (uint64_t)chunk * 2ULL) == 0);
+  struct stat st_range;
+  assert(fstat(fd, &st_range) == 0 && (uint64_t)st_range.st_size >= (uint64_t)chunk * 4ULL);
+  assert(mf_os_preallocate_range(-1, 0ULL, chunk) == -EINVAL);
+  assert(mf_os_preallocate_range(fd, 0ULL, 0ULL) == -EINVAL);
 
   mf_os_uring_t* ring = NULL;
   assert(mf_os_uring_create(16U, 0U, 0U, &ring) == 0);

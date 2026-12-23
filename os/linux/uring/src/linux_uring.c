@@ -9,6 +9,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <time.h>
@@ -498,6 +499,29 @@ int mf_os_preallocate(int fd, uint64_t byte_len) {
   }
   if (errno == EOPNOTSUPP || errno == ENOSYS) {
     if (ftruncate(fd, (off_t)byte_len) == 0) {
+      return 0;
+    }
+  }
+  return -errno;
+}
+
+int mf_os_preallocate_range(int fd, uint64_t offset, uint64_t len) {
+  if (fd < 0 || len == 0U) {
+    return -EINVAL;
+  }
+  if (offset > (uint64_t)INT64_MAX || len > (uint64_t)INT64_MAX - offset) {
+    return -EOVERFLOW;
+  }
+  if (fallocate(fd, 0, (off_t)offset, (off_t)len) == 0) {
+    return 0;
+  }
+  if (errno == EOPNOTSUPP || errno == ENOSYS) {
+    const off_t end_off = (off_t)(offset + len);
+    struct stat st;
+    if (fstat(fd, &st) == 0 && st.st_size >= end_off) {
+      return 0;
+    }
+    if (ftruncate(fd, end_off) == 0) {
       return 0;
     }
   }
