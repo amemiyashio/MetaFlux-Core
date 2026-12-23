@@ -1602,6 +1602,263 @@ static void test_concurrent_4r_3w_and_large_cap(void) {
   }
 }
 
+static void test_hash_index_churn_and_scale(void) {
+  /* Phase 1: 2,560+ key scale, mixed put/put_aligned/put_from_fd, backward-shift
+   * deletion churn, in-place overwrite (no duplicate hash entries), reopen rebuild,
+   * and full erase -> empty-store write_head reset. */
+  {
+    char dir[256];
+    assert(make_temp_dir(dir, sizeof(dir), "hash") != NULL);
+
+    const uint32_t kTotal = 2560U;
+    mf_nvme_optimal_config_v1 cfg =
+        make_test_cfg(MF_NVME_HEALTH_HEALTHY, MF_NVME_TIER_FULL_TIERED);
+    cfg.disk_quota_bytes = 64ULL * 1024ULL * 1024ULL;
+    cfg.daily_write_budget_bytes = 512ULL * 1024ULL * 1024ULL;
+    mf_kvstore_opts_t opts;
+    mf_kvstore_opts_init_default(&opts, dir);
+    opts.explicit_config = &cfg;
+    opts.max_entries = 4096U;
+    opts.override_disk_quota_bytes = 64ULL * 1024ULL * 1024ULL;
+    opts.segment_cap_bytes = 64ULL * 1024ULL * 1024ULL;
+    opts.override_daily_write_budget_bytes = 512ULL * 1024ULL * 1024ULL;
+
+    mf_kvstore_t* store = NULL;
+    assert(mf_kvstore_open(&opts, &store) == MF_KV_OK);
+
+    mf_kv_key_v1* keys = (mf_kv_key_v1*)calloc(kTotal, sizeof(*keys));
+    assert(keys != NULL);
+    void* buf = NULL;
+    void* out = NULL;
+    assert(posix_memalign(&buf, 4096U, 4096U) == 0 && buf != NULL);
+    assert(posix_memalign(&out, 4096U, 4096U) == 0 && out != NULL);
+
+    /* 1. Insert 2,560 keys (mix of v1 put and v2 put_aligned). */
+    for (uint32_t i = 0U; i < kTotal; ++i) {
+      keys[i] = mf_kvstore_make_key(MF_KV_NS_MOE_EXPERT, 0xA100ULL + (uint64_t)(i / 64U),
+                                    "scale", 5, i, i & 7U, 0U);
+      const uint8_t tag = (uint8_t)((i * 37U + 11U) & 0xFFU);
+      if ((i & 3U) == 0U) {
+        fill_gen_pattern((uint8_t*)buf, 128U, tag);
+        assert(mf_kvstore_put(store, &keys[i], buf, 128U) == MF_KV_OK);
+      } else {
+        fill_gen_pattern((uint8_t*)buf, 4096U, tag);
+        assert(mf_kvstore_put_aligned(store, &keys[i], buf, 4096U) == MF_KV_OK);
+      }
+    }
+
+    mf_kvstore_stats_t st;
+    mf_kvstore_get_stats(store, &st);
+    assert(st.entry_count == kTotal);
+    assert(st.eviction_count == 0U);
+
+    /* Lookup all 2,560 keys and verify lengths + sampled data. */
+    for (uint32_t i = 0U; i < kTotal; ++i) {
+      uint32_t clen = 0U;
+      const uint32_t expect_len = ((i & 3U) == 0U) ? 128U : 4096U;
+      assert(mf_kvstore_contains(store, &keys[i], &clen) == 1);
+      assert(clen == expect_len);
+      if ((i % 31U) == 0U || i == kTotal - 1U) {
+        uint32_t got = 0U;
+        assert(mf_kvstore_get_aligned(store, &keys[i], out, 4096U, &got) == MF_KV_OK);
+        assert(got == expect_len);
+        const uint8_t tag = (uint8_t)((i * 37U + 11U) & 0xFFU);
+        fill_gen_pattern((uint8_t*)buf, expect_len, tag);
+        assert(memcmp(out, buf, expect_len) == 0);
+      }
+    }
+
+    /* 2. Erase all 1,280 odd keys (stresses backward-shift deletion across clusters). */
+    for (uint32_t i = 1U; i < kTotal; i += 2U) {
+      assert(mf_kvstore_erase(store, &keys[i]) == MF_KV_OK);
+      assert(mf_kvstore_erase(store, &keys[i]) == MF_KV_ERR_NOT_FOUND);
+    }
+    mf_kvstore_get_stats(store, &st);
+    assert(st.entry_count == kTotal / 2U);
+    for (uint32_t i = 0U; i < kTotal; ++i) {
+      uint32_t clen = 0U;
+      if ((i & 1U) != 0U) {
+        assert(mf_kvstore_contains(store, &keys[i], NULL) == 0);
+      } else {
+        const uint32_t expect_len = ((i & 3U) == 0U) ? 128U : 4096U;
+        assert(mf_kvstore_contains(store, &keys[i], &clen) == 1);
+        assert(clen == expect_len);
+      }
+    }
+
+    /* 3. Overwrite all even put_aligned keys (i % 4 == 2) in-place; verify zero double-insert! */
+    const uint64_t evicts_before_inplace = st.eviction_count;
+    for (uint32_t i = 2U; i < kTotal; i += 4U) {
+      const uint8_t new_tag = (uint8_t)(((i * 37U + 11U) ^ 0x5AU) & 0xFFU);
+      fill_gen_pattern((uint8_t*)buf, 4096U, new_tag);
+      assert(mf_kvstore_put_aligned(store, &keys[i], buf, 4096U) == MF_KV_OK);
+    }
+    mf_kvstore_get_stats(store, &st);
+    assert(st.entry_count == kTotal / 2U);
+    assert(st.eviction_count == evicts_before_inplace);
+
+    /* Erase 100 in-place-overwritten keys: if double-inserted, contains() would still return 1! */
+    for (uint32_t k = 0U; k < 100U; ++k) {
+      const uint32_t idx = 2U + k * 4U;
+      assert(mf_kvstore_erase(store, &keys[idx]) == MF_KV_OK);
+      assert(mf_kvstore_contains(store, &keys[idx], NULL) == 0);
+    }
+    /* Re-insert those 100 keys + first 640 odd keys (stresses free_slot_hint reuse). */
+    for (uint32_t k = 0U; k < 100U; ++k) {
+      const uint32_t idx = 2U + k * 4U;
+      const uint8_t new_tag = (uint8_t)(((idx * 37U + 11U) ^ 0x5AU) & 0xFFU);
+      fill_gen_pattern((uint8_t*)buf, 4096U, new_tag);
+      assert(mf_kvstore_put_aligned(store, &keys[idx], buf, 4096U) == MF_KV_OK);
+    }
+    for (uint32_t k = 0U; k < 640U; ++k) {
+      const uint32_t idx = 1U + k * 2U;
+      const uint8_t tag = (uint8_t)((idx * 53U + 7U) & 0xFFU);
+      fill_gen_pattern((uint8_t*)buf, 4096U, tag);
+      assert(mf_kvstore_put_aligned(store, &keys[idx], buf, 4096U) == MF_KV_OK);
+    }
+    mf_kvstore_get_stats(store, &st);
+    assert(st.entry_count == (kTotal / 2U) + 640U);
+
+    /* 4. Close and reopen: verify hash table + max_extent_end rebuild from index file. */
+    mf_kvstore_close(store);
+    store = NULL;
+    assert(mf_kvstore_open(&opts, &store) == MF_KV_OK);
+    mf_kvstore_get_stats(store, &st);
+    assert(st.entry_count == (kTotal / 2U) + 640U);
+    for (uint32_t i = 0U; i < kTotal; ++i) {
+      const int should_exist = ((i & 1U) == 0U) || (i < 1280U);
+      uint32_t clen = 0U;
+      assert(mf_kvstore_contains(store, &keys[i], &clen) == should_exist);
+      if (should_exist && ((i % 29U) == 0U || i == 2U || i == 1279U)) {
+        const uint32_t expect_len = ((i & 3U) == 0U) ? 128U : 4096U;
+        assert(clen == expect_len);
+        uint32_t got = 0U;
+        assert(mf_kvstore_get_aligned(store, &keys[i], out, 4096U, &got) == MF_KV_OK);
+        assert(got == expect_len);
+        uint8_t expect_tag = 0U;
+        if ((i & 1U) != 0U) {
+          expect_tag = (uint8_t)((i * 53U + 7U) & 0xFFU);
+        } else if ((i & 3U) == 2U) {
+          expect_tag = (uint8_t)(((i * 37U + 11U) ^ 0x5AU) & 0xFFU);
+        } else {
+          expect_tag = (uint8_t)((i * 37U + 11U) & 0xFFU);
+        }
+        fill_gen_pattern((uint8_t*)buf, expect_len, expect_tag);
+        assert(memcmp(out, buf, expect_len) == 0);
+      }
+    }
+
+    /* 5. Verify put_from_fd inserts cleanly into hash table and erases cleanly. */
+    {
+      int mfd = memfd_create("kv_hash_mfd", 0U);
+      assert(mfd >= 0);
+      fill_gen_pattern((uint8_t*)buf, 4096U, 0xC3U);
+      assert(write(mfd, buf, 4096U) == 4096);
+      assert(lseek(mfd, 0, SEEK_SET) == 0);
+      mf_kv_key_v1 k_mfd =
+          mf_kvstore_make_key(MF_KV_NS_KV_PREFIX, 0xFEEDULL, "mfdhash", 7, 0, 0, 1U);
+      assert(mf_kvstore_put_from_fd(store, &k_mfd, mfd) == MF_KV_OK);
+      uint32_t got = 0U;
+      assert(mf_kvstore_get_aligned(store, &k_mfd, out, 4096U, &got) == MF_KV_OK);
+      assert(got == 4096U && memcmp(out, buf, 4096U) == 0);
+      assert(mf_kvstore_erase(store, &k_mfd) == MF_KV_OK);
+      assert(mf_kvstore_contains(store, &k_mfd, NULL) == 0);
+      close(mfd);
+    }
+
+    /* 6. Erase every remaining key and verify empty-store state. */
+    for (uint32_t i = 0U; i < kTotal; ++i) {
+      const int should_exist = ((i & 1U) == 0U) || (i < 1280U);
+      int rc = mf_kvstore_erase(store, &keys[i]);
+      assert(rc == (should_exist ? MF_KV_OK : MF_KV_ERR_NOT_FOUND));
+    }
+    mf_kvstore_get_stats(store, &st);
+    assert(st.entry_count == 0U);
+    assert(st.live_bytes == 0ULL);
+
+    free(out);
+    free(buf);
+    free(keys);
+    mf_kvstore_close(store);
+    cleanup_dir(dir);
+  }
+
+  /* Phase 2: Tight-cap wraparound overlap eviction & empty-store write_head reset verification. */
+  {
+    char dir[256];
+    assert(make_temp_dir(dir, sizeof(dir), "wraprst") != NULL);
+
+    mf_nvme_optimal_config_v1 cfg =
+        make_test_cfg(MF_NVME_HEALTH_HEALTHY, MF_NVME_TIER_FULL_TIERED);
+    cfg.disk_quota_bytes = 2ULL * 1024ULL * 1024ULL;
+    cfg.daily_write_budget_bytes = 128ULL * 1024ULL * 1024ULL;
+    mf_kvstore_opts_t opts;
+    mf_kvstore_opts_init_default(&opts, dir);
+    opts.explicit_config = &cfg;
+    opts.max_entries = 128U;
+    opts.override_disk_quota_bytes = 2ULL * 1024ULL * 1024ULL;
+    opts.segment_cap_bytes = 2ULL * 1024ULL * 1024ULL;
+    opts.override_daily_write_budget_bytes = 128ULL * 1024ULL * 1024ULL;
+
+    mf_kvstore_t* store = NULL;
+    assert(mf_kvstore_open(&opts, &store) == MF_KV_OK);
+
+    const uint32_t blob_len = 256U * 1024U; /* 260 KiB aligned with 4 KiB header */
+    void* src = NULL;
+    void* dst = NULL;
+    assert(posix_memalign(&src, 4096U, blob_len) == 0 && src != NULL);
+    assert(posix_memalign(&dst, 4096U, blob_len) == 0 && dst != NULL);
+
+    mf_kv_key_v1 wkeys[8];
+    for (uint32_t i = 0U; i < 8U; ++i) {
+      wkeys[i] = mf_kvstore_make_key(MF_KV_NS_MOE_EXPERT, 0xB200ULL, "wrap", 4, i, 0, 0U);
+      fill_gen_pattern((uint8_t*)src, blob_len, (uint8_t)(0x10U + i));
+      assert(mf_kvstore_put_aligned(store, &wkeys[i], src, blob_len) == MF_KV_OK);
+    }
+    /* 7 * 260 KiB = 1820 KiB <= 2048 KiB; 8th key wraps to offset 0 and MUST evict key 0! */
+    assert(mf_kvstore_contains(store, &wkeys[0], NULL) == 0);
+    for (uint32_t i = 1U; i < 8U; ++i) {
+      uint32_t got = 0U;
+      assert(mf_kvstore_get_aligned(store, &wkeys[i], dst, blob_len, &got) == MF_KV_OK);
+      assert(got == blob_len);
+      fill_gen_pattern((uint8_t*)src, blob_len, (uint8_t)(0x10U + i));
+      assert(memcmp(dst, src, blob_len) == 0);
+    }
+
+    /* Erase all live keys -> triggers empty-store write_head = 0 & max_extent_end = 0 reset! */
+    for (uint32_t i = 1U; i < 8U; ++i) {
+      assert(mf_kvstore_erase(store, &wkeys[i]) == MF_KV_OK);
+    }
+    mf_kvstore_stats_t st_empty;
+    mf_kvstore_get_stats(store, &st_empty);
+    assert(st_empty.entry_count == 0U);
+
+    /* Now insert 7 fresh 256 KiB keys: because write_head reset to 0, ZERO wraparound
+     * evictions occur across all 7 inserts! */
+    const uint64_t evicts_at_empty = st_empty.eviction_count;
+    for (uint32_t i = 0U; i < 7U; ++i) {
+      fill_gen_pattern((uint8_t*)src, blob_len, (uint8_t)(0x80U + i));
+      assert(mf_kvstore_put_aligned(store, &wkeys[i], src, blob_len) == MF_KV_OK);
+    }
+    mf_kvstore_stats_t st_after;
+    mf_kvstore_get_stats(store, &st_after);
+    assert(st_after.entry_count == 7U);
+    assert(st_after.eviction_count == evicts_at_empty);
+    for (uint32_t i = 0U; i < 7U; ++i) {
+      uint32_t got = 0U;
+      assert(mf_kvstore_get_aligned(store, &wkeys[i], dst, blob_len, &got) == MF_KV_OK);
+      assert(got == blob_len);
+      fill_gen_pattern((uint8_t*)src, blob_len, (uint8_t)(0x80U + i));
+      assert(memcmp(dst, src, blob_len) == 0);
+    }
+
+    free(dst);
+    free(src);
+    mf_kvstore_close(store);
+    cleanup_dir(dir);
+  }
+}
+
 int main(void) {
   test_roundtrip_and_restart_persistence();
   test_quota_lru_and_tbw_budget_trip();
@@ -1616,6 +1873,7 @@ int main(void) {
   test_concurrent_full_duplex_dual_ring_and_same_key_stress();
   test_concurrent_dual_lane_2r_2w_16mib_stress();
   test_concurrent_4r_3w_and_large_cap();
+  test_hash_index_churn_and_scale();
   printf("metaflux.transport.kvstore.unit: ALL PASSED\n");
   return 0;
 }

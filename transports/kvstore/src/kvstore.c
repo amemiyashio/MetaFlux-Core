@@ -434,6 +434,7 @@ struct mf_kvstore {
   uint64_t disk_quota_bytes;
   uint64_t daily_write_budget_bytes;
   uint64_t write_head;
+  uint64_t max_extent_end;
   uint64_t live_bytes;
   uint64_t inflight_write_bytes;
   uint64_t inflight_new_live_bytes;
@@ -451,7 +452,10 @@ struct mf_kvstore {
   uint32_t max_entries;
   uint32_t entry_count;
   uint32_t high_water_idx;
+  uint32_t free_slot_hint;
   mf_kv_index_entry_t* entries;
+  int32_t* hash_slots;
+  uint32_t hash_cap;
 
   void* read_hdr_blk[MF_KVSTORE_READ_LANES];
   void* write_hdr_blk[MF_KVSTORE_WRITE_LANES];
@@ -545,6 +549,13 @@ static int kv_any_write_active_locked(const mf_kvstore_t* s) {
   return 0;
 }
 
+static int kv_any_read_active_locked(const mf_kvstore_t* s) {
+  for (uint32_t r = 0U; r < MF_KVSTORE_READ_LANES; ++r) {
+    if (s->read_active[r]) return 1;
+  }
+  return 0;
+}
+
 static int kv_is_slot_write_active_locked(const mf_kvstore_t* s, int slot) {
   for (uint32_t w = 0U; w < MF_KVSTORE_WRITE_LANES; ++w) {
     if (s->write_active[w] && s->write_active_slot[w] == slot) return 1;
@@ -621,12 +632,19 @@ static void kv_begin_write_dma_locked(mf_kvstore_t* s, uint32_t wlane,
   s->write_active_slot[wlane] = slot;
   s->inflight_write_bytes += aligned_len;
   s->inflight_new_live_bytes += new_live_bytes;
+  if (write_off + aligned_len > s->max_extent_end) {
+    s->max_extent_end = write_off + aligned_len;
+  }
   if ((uint32_t)slot + 1U > s->high_water_idx) {
     s->high_water_idx = (uint32_t)slot + 1U;
+  }
+  if ((uint32_t)slot == s->free_slot_hint && s->free_slot_hint < s->max_entries) {
+    s->free_slot_hint = (uint32_t)slot + 1U;
   }
 }
 
 static void kv_end_write_dma_locked(mf_kvstore_t* s, uint32_t wlane) {
+  const int done_slot = s->write_active_slot[wlane];
   if (s->write_active[wlane]) {
     const uint64_t wlen = s->write_active_len[wlane];
     const uint64_t nlive = s->write_active_new_live[wlane];
@@ -644,6 +662,19 @@ static void kv_end_write_dma_locked(mf_kvstore_t* s, uint32_t wlane) {
   while (s->high_water_idx > 0U && !s->entries[s->high_water_idx - 1U].occupied &&
          !kv_is_slot_write_active_locked(s, (int)(s->high_water_idx - 1U))) {
     s->high_water_idx--;
+  }
+  if (done_slot >= 0 && (uint32_t)done_slot < s->max_entries &&
+      !s->entries[done_slot].occupied && (uint32_t)done_slot < s->free_slot_hint) {
+    s->free_slot_hint = (uint32_t)done_slot;
+  }
+  if (s->free_slot_hint > s->high_water_idx) {
+    s->free_slot_hint = s->high_water_idx;
+  }
+  if (s->entry_count == 0U && !kv_any_write_active_locked(s) &&
+      !kv_any_read_active_locked(s)) {
+    s->write_head = 0ULL;
+    s->max_extent_end = 0ULL;
+    s->free_slot_hint = 0U;
   }
   if (s->write_waiters > 0U) {
     pthread_cond_broadcast(&s->write_drain_cv);
@@ -935,7 +966,10 @@ static void kv_maybe_preallocate_seg(mf_kvstore_t* s, uint32_t wlane,
     pthread_mutex_unlock(&s->prealloc_mu);
     return;
   }
-  const uint64_t chunk = 1024ULL * 1024ULL * 1024ULL;
+  const uint64_t chunk =
+      (s->segment_cap_bytes >= 8ULL * 1024ULL * 1024ULL * 1024ULL)
+          ? (2ULL * 1024ULL * 1024ULL * 1024ULL)
+          : (1024ULL * 1024ULL * 1024ULL);
   uint64_t target = (end_off > UINT64_MAX - (chunk - 1ULL))
                         ? s->segment_cap_bytes
                         : align_up_u64(end_off, chunk);
@@ -966,9 +1000,78 @@ static int ensure_dir_exists(const char* path) {
   return -errno;
 }
 
+static uint32_t kv_key_hash32(const mf_kv_key_v1* k) {
+  uint64_t h = splitmix64(k->model_hash ^ (k->prefix_hash * 0x9E3779B97F4A7C15ULL));
+  uint64_t lo = ((uint64_t)k->layer_id << 32) | (uint64_t)k->chunk_index;
+  uint64_t hi = ((uint64_t)k->kv_dtype << 16) | (uint64_t)k->namespace_id;
+  h ^= splitmix64(lo ^ (hi * 0xBF58476D1CE4E5B9ULL));
+  return (uint32_t)(h ^ (h >> 32));
+}
+
+static void kv_hash_clear_locked(mf_kvstore_t* s) {
+  if (s->hash_slots == NULL || s->hash_cap == 0U) return;
+  for (uint32_t i = 0U; i < s->hash_cap; ++i) {
+    s->hash_slots[i] = -1;
+  }
+}
+
+static void kv_hash_insert_locked(mf_kvstore_t* s, uint32_t entry_idx) {
+  if (s->hash_slots == NULL || s->hash_cap == 0U) return;
+  const uint32_t mask = s->hash_cap - 1U;
+  uint32_t b = kv_key_hash32(&s->entries[entry_idx].key) & mask;
+  for (uint32_t probe = 0U; probe < s->hash_cap; ++probe) {
+    const int32_t cur = s->hash_slots[b];
+    if (cur < 0) {
+      s->hash_slots[b] = (int32_t)entry_idx;
+      return;
+    }
+    if ((uint32_t)cur == entry_idx) {
+      return;
+    }
+    b = (b + 1U) & mask;
+  }
+}
+
+static void kv_hash_remove_locked(mf_kvstore_t* s, uint32_t entry_idx) {
+  if (s->hash_slots == NULL || s->hash_cap == 0U) return;
+  const uint32_t mask = s->hash_cap - 1U;
+  uint32_t b = kv_key_hash32(&s->entries[entry_idx].key) & mask;
+  uint32_t pos = s->hash_cap;
+  for (uint32_t probe = 0U; probe < s->hash_cap; ++probe) {
+    const int32_t cur = s->hash_slots[b];
+    if (cur < 0) {
+      return;
+    }
+    if ((uint32_t)cur == entry_idx) {
+      pos = b;
+      break;
+    }
+    b = (b + 1U) & mask;
+  }
+  if (pos >= s->hash_cap) return;
+
+  /* Backward-shift deletion: zero tombstones, O(1) expected probe length preserved. */
+  uint32_t hole = pos;
+  uint32_t cur = (hole + 1U) & mask;
+  for (;;) {
+    const int32_t cur_slot = s->hash_slots[cur];
+    if (cur_slot < 0) {
+      s->hash_slots[hole] = -1;
+      return;
+    }
+    const uint32_t home = kv_key_hash32(&s->entries[cur_slot].key) & mask;
+    if (((hole - home) & mask) < ((cur - home) & mask)) {
+      s->hash_slots[hole] = cur_slot;
+      hole = cur;
+    }
+    cur = (cur + 1U) & mask;
+  }
+}
+
 static void evict_entry_locked(mf_kvstore_t* s, uint32_t idx) {
   mf_kv_index_entry_t* e = &s->entries[idx];
   if (!e->occupied) return;
+  kv_hash_remove_locked(s, idx);
   if (s->live_bytes >= e->aligned_len) {
     s->live_bytes -= e->aligned_len;
   } else {
@@ -990,26 +1093,60 @@ static void evict_entry_locked(mf_kvstore_t* s, uint32_t idx) {
          !kv_is_slot_write_active_locked(s, (int)(s->high_water_idx - 1U))) {
     s->high_water_idx--;
   }
+  if (idx < s->free_slot_hint) {
+    s->free_slot_hint = idx;
+  }
+  if (s->free_slot_hint > s->high_water_idx) {
+    s->free_slot_hint = s->high_water_idx;
+  }
+  if (s->entry_count == 0U && !kv_any_write_active_locked(s) &&
+      !kv_any_read_active_locked(s)) {
+    s->write_head = 0ULL;
+    s->max_extent_end = 0ULL;
+    s->free_slot_hint = 0U;
+  }
   s->eviction_count++;
 }
 
 static int find_entry_locked(const mf_kvstore_t* s, const mf_kv_key_v1* key) {
-  for (uint32_t i = 0; i < s->high_water_idx; ++i) {
-    if (s->entries[i].occupied && kv_key_equal(&s->entries[i].key, key)) {
-      return (int)i;
+  if (s->entry_count == 0U || s->hash_slots == NULL || s->hash_cap == 0U) {
+    return -1;
+  }
+  const uint32_t mask = s->hash_cap - 1U;
+  uint32_t b = kv_key_hash32(key) & mask;
+  for (uint32_t probe = 0U; probe < s->hash_cap; ++probe) {
+    const int32_t slot = s->hash_slots[b];
+    if (slot < 0) {
+      return -1;
     }
+    if (s->entries[slot].occupied && kv_key_equal(&s->entries[slot].key, key)) {
+      return (int)slot;
+    }
+    b = (b + 1U) & mask;
   }
   return -1;
 }
 
-static int find_free_slot_locked(const mf_kvstore_t* s) {
-  for (uint32_t i = 0; i < s->high_water_idx; ++i) {
+static int find_free_slot_locked(mf_kvstore_t* s) {
+  uint32_t start = s->free_slot_hint;
+  if (start > s->high_water_idx) {
+    start = s->high_water_idx;
+  }
+  for (uint32_t i = start; i < s->high_water_idx; ++i) {
     if (!s->entries[i].occupied && !kv_is_slot_write_active_locked(s, (int)i)) {
+      s->free_slot_hint = i;
       return (int)i;
     }
   }
   if (s->high_water_idx < s->max_entries) {
+    s->free_slot_hint = s->high_water_idx;
     return (int)s->high_water_idx;
+  }
+  for (uint32_t i = 0U; i < start; ++i) {
+    if (!s->entries[i].occupied && !kv_is_slot_write_active_locked(s, (int)i)) {
+      s->free_slot_hint = i;
+      return (int)i;
+    }
   }
   return -1;
 }
@@ -1080,22 +1217,33 @@ static int load_index_locked(mf_kvstore_t* s) {
   close(fd);
 
   memset(s->entries, 0, (size_t)s->max_entries * sizeof(mf_kv_index_entry_t));
+  kv_hash_clear_locked(s);
   s->entry_count = 0;
   s->high_water_idx = 0U;
+  s->free_slot_hint = 0U;
+  s->max_extent_end = 0ULL;
   s->live_bytes = 0;
   s->hotpool_used_bytes = 0;
   s->hotpool_resident_count = 0;
   for (uint32_t i = 0; i < hdr.entry_count; ++i) {
     if (!tmp[i].occupied) continue;
     if (tmp[i].offset + tmp[i].aligned_len > s->segment_cap_bytes) continue;
-    s->entries[s->entry_count] = tmp[i];
-    s->entries[s->entry_count].hot_resident = 0;
-    s->entries[s->entry_count].hot_slot_id = 0;
-    s->entries[s->entry_count].hot_byte_len = 0;
+    if (find_entry_locked(s, &tmp[i].key) >= 0) continue;
+    const uint32_t dst_idx = s->entry_count;
+    s->entries[dst_idx] = tmp[i];
+    s->entries[dst_idx].hot_resident = 0;
+    s->entries[dst_idx].hot_slot_id = 0;
+    s->entries[dst_idx].hot_byte_len = 0;
     s->live_bytes += tmp[i].aligned_len;
     s->entry_count++;
+    kv_hash_insert_locked(s, dst_idx);
+    const uint64_t extent_end = tmp[i].offset + (uint64_t)tmp[i].aligned_len;
+    if (extent_end > s->max_extent_end) {
+      s->max_extent_end = extent_end;
+    }
   }
   s->high_water_idx = s->entry_count;
+  s->free_slot_hint = s->entry_count;
   free(tmp);
 
   if (hdr.write_head < s->segment_cap_bytes) {
@@ -1210,6 +1358,9 @@ static void kv_open_cleanup(mf_kvstore_t* s) {
     free(s->write_tail_blk[i]);
     s->write_tail_blk[i] = NULL;
   }
+  free(s->hash_slots);
+  s->hash_slots = NULL;
+  s->hash_cap = 0U;
   free(s->entries);
   pthread_cond_destroy(&s->write_drain_cv);
   pthread_cond_destroy(&s->read_drain_cv);
@@ -1325,6 +1476,25 @@ int mf_kvstore_open(const mf_kvstore_opts_t* opts, mf_kvstore_t** out_store) {
   if (s->entries == NULL) {
     kv_open_cleanup(s);
     return MF_KV_ERR_NOMEM;
+  }
+  {
+    uint32_t hcap = 64U;
+    uint64_t min_hcap = (uint64_t)s->max_entries * 2ULL;
+    if (min_hcap < 64ULL) min_hcap = 64ULL;
+    while ((uint64_t)hcap < min_hcap && hcap < (1U << 31)) {
+      hcap <<= 1U;
+    }
+    if ((uint64_t)hcap < min_hcap) {
+      kv_open_cleanup(s);
+      return MF_KV_ERR_NOMEM;
+    }
+    s->hash_slots = (int32_t*)malloc((size_t)hcap * sizeof(int32_t));
+    if (s->hash_slots == NULL) {
+      kv_open_cleanup(s);
+      return MF_KV_ERR_NOMEM;
+    }
+    s->hash_cap = hcap;
+    kv_hash_clear_locked(s);
   }
 
   for (uint32_t i = 0U; i < MF_KVSTORE_READ_LANES; ++i) {
@@ -1463,6 +1633,9 @@ void mf_kvstore_close(mf_kvstore_t* store) {
     free(store->write_tail_blk[i]);
     store->write_tail_blk[i] = NULL;
   }
+  free(store->hash_slots);
+  store->hash_slots = NULL;
+  store->hash_cap = 0U;
   free(store->entries);
   store->entries = NULL;
   pthread_mutex_unlock(&store->mu);
@@ -1619,7 +1792,9 @@ int mf_kvstore_put(mf_kvstore_t* store, const mf_kv_key_v1* key,
   if (existing >= 0) {
     evict_entry_locked(store, (uint32_t)existing);
   }
-  evict_overlapping_locked(store, write_off, aligned_len);
+  if (write_off < store->max_extent_end) {
+    evict_overlapping_locked(store, write_off, aligned_len);
+  }
 
   while (store->live_bytes + store->inflight_new_live_bytes + aligned_len >
          store->disk_quota_bytes) {
@@ -1675,6 +1850,7 @@ int mf_kvstore_put(mf_kvstore_t* store, const mf_kv_key_v1* key,
   }
 
   store->entry_count++;
+  kv_hash_insert_locked(store, (uint32_t)slot);
   store->live_bytes += aligned_len;
   store->bytes_written_today += aligned_len;
   store->put_count++;
@@ -1933,7 +2109,9 @@ int mf_kvstore_put_from_fd(mf_kvstore_t* store, const mf_kv_key_v1* key,
 
   int existing = find_entry_locked(store, key);
   if (existing >= 0) evict_entry_locked(store, (uint32_t)existing);
-  evict_overlapping_locked(store, write_off, aligned_len);
+  if (write_off < store->max_extent_end) {
+    evict_overlapping_locked(store, write_off, aligned_len);
+  }
   while (store->live_bytes + store->inflight_new_live_bytes + aligned_len >
          store->disk_quota_bytes) {
     int lru = find_lru_entry_locked(store);
@@ -2033,6 +2211,7 @@ int mf_kvstore_put_from_fd(mf_kvstore_t* store, const mf_kv_key_v1* key,
   }
 
   store->entry_count++;
+  kv_hash_insert_locked(store, (uint32_t)slot);
   store->live_bytes += aligned_len;
   store->bytes_written_today += aligned_len;
   store->put_count++;
@@ -2406,7 +2585,9 @@ int mf_kvstore_put_aligned(mf_kvstore_t* store, const mf_kv_key_v1* key,
     slot = existing;
   } else {
     if (existing >= 0) evict_entry_locked(store, (uint32_t)existing);
-    evict_overlapping_locked(store, write_off, aligned_len);
+    if (write_off < store->max_extent_end) {
+      evict_overlapping_locked(store, write_off, aligned_len);
+    }
     while (store->live_bytes + store->inflight_new_live_bytes + aligned_len >
            store->disk_quota_bytes) {
       int lru = find_lru_entry_locked(store);
@@ -2632,9 +2813,11 @@ int mf_kvstore_put_aligned(mf_kvstore_t* store, const mf_kv_key_v1* key,
 
   if (!reuse_in_place) {
     store->entry_count++;
+    kv_hash_insert_locked(store, (uint32_t)slot);
     store->live_bytes += aligned_len;
   } else if (!was_occupied) {
     store->entry_count++;
+    kv_hash_insert_locked(store, (uint32_t)slot);
     store->live_bytes += aligned_len;
   }
   store->bytes_written_today += aligned_len;
