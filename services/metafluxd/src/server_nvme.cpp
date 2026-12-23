@@ -184,9 +184,17 @@ std::uint64_t NvmeTierSupervisor::virtual_memory_capacity_bytes(
     return quota_mib * UINT64_C(1024) * UINT64_C(1024);
   }
   const mf_nvme_optimal_config_v1 opt = engine_->optimal_config();
+  const mf_kvstore_stats_t st = engine_->stats();
+  const std::uint64_t raw_backing =
+      (st.segment_cap_bytes > UINT64_C(0))
+          ? std::min<std::uint64_t>(st.segment_cap_bytes, st.disk_quota_bytes)
+          : opt.disk_quota_bytes;
+  const std::uint64_t header_reserve = raw_backing / UINT64_C(256);
+  const std::uint64_t effective_backing =
+      (raw_backing > header_reserve) ? (raw_backing - header_reserve) : UINT64_C(0);
   constexpr std::uint64_t kMaxVirtualCap =
-      UINT64_C(64) * UINT64_C(1024) * UINT64_C(1024) * UINT64_C(1024);
-  const std::uint64_t cold_cap = std::min<std::uint64_t>(opt.disk_quota_bytes, kMaxVirtualCap);
+      UINT64_C(128) * UINT64_C(1024) * UINT64_C(1024) * UINT64_C(1024);
+  const std::uint64_t cold_cap = std::min<std::uint64_t>(effective_backing, kMaxVirtualCap);
   return std::max<std::uint64_t>(default_capacity, cold_cap);
 }
 

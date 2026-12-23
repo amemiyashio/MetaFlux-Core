@@ -685,7 +685,7 @@ bool NvmeSpiller::enqueue(std::uint64_t object_id, std::uint32_t generation,
     slot.entry = std::move(entry);
     new_active = active_slots_.fetch_add(1U, std::memory_order_release) + 1U;
   }
-  if (new_active >= 3U) {
+  if (new_active >= 2U) {
     cv_worker_.notify_all();
   } else {
     cv_worker_.notify_one();
@@ -730,7 +730,7 @@ bool NvmeSpiller::enqueue_writeback(std::uint64_t object_id, std::uint32_t gener
     slot.entry.reset();
     new_active = active_slots_.fetch_add(1U, std::memory_order_release) + 1U;
   }
-  if (new_active >= 3U) {
+  if (new_active >= 2U) {
     cv_worker_.notify_all();
   } else {
     cv_worker_.notify_one();
@@ -1036,9 +1036,9 @@ void NvmeSpiller::worker_loop() noexcept {
         // ramp smoothly 1 -> 2 -> kWorkerCount writers as spill backlog builds so heavy
         // AdamW dirty writebacks sustain full bandwidth without starving light read latency.
         const std::size_t allowed_writers =
-            (queued >= 3U || (writing + queued) >= 5U)
+            (queued >= 3U || (writing + queued) >= 4U)
                 ? kWorkerCount
-                : ((queued >= 2U || (writing + queued) >= 3U) ? std::size_t{2U}
+                : ((queued >= 2U || (writing + queued) >= 2U) ? std::size_t{2U}
                                                               : std::size_t{1U});
         if (writing >= allowed_writers && last_read_ns_ != nullptr) {
           const std::uint64_t lr = last_read_ns_->load(std::memory_order_relaxed);
@@ -1741,11 +1741,26 @@ void Session::collect_ref_prefetch_candidates(
     ++cand_count;
   };
 
+  // Skip forward per-object l3_markov_next_id when active unit-stride is moving in the
+  // opposite direction (e.g. reverse Backward pass); step 2 stride lookahead still runs.
+  bool skip_markov_opposite_dir = false;
+  if (has_clean_markov && active_streak >= 1U && (active_stride == 1 || active_stride == -1)) {
+    const std::uint32_t markov_next_slot =
+        metaflux::backend::SlotTable<std::unique_ptr<Object>>::decode_index(
+            cur_obj->l3_markov_next_id);
+    const std::int64_t markov_delta =
+        static_cast<std::int64_t>(markov_next_slot) - static_cast<std::int64_t>(cur_slot_idx);
+    if (markov_delta * active_stride < 0) {
+      skip_markov_opposite_dir = true;
+    }
+  }
+
   // Detect newly-spilled unit-stride continuation (e.g. final layer spilled mid-pass while
   // previous pass wrapped Markov directly to layer 0): prefer the unvisited unit-stride tail
   // over a stale wraparound Markov jump.
   bool skip_markov_for_tail = false;
-  if (has_clean_markov && active_streak >= 2U && (active_stride == 1 || active_stride == -1)) {
+  if (has_clean_markov && !skip_markov_opposite_dir && active_streak >= 2U &&
+      (active_stride == 1 || active_stride == -1)) {
     const std::int64_t next_i64 = static_cast<std::int64_t>(cur_slot_idx) + active_stride;
     if (next_i64 >= 0 && static_cast<std::size_t>(next_i64) < raw_size) {
       const auto& raw = raw_entries[static_cast<std::size_t>(next_i64)];
@@ -1767,7 +1782,7 @@ void Session::collect_ref_prefetch_candidates(
 
   // 1. Walk clean-tensor Markov correlation chain FIRST when available (immune to SlotTable
   //    fragmentation and avoids spurious stride blocking valid Markov chains).
-  if (has_clean_markov && !skip_markov_for_tail) {
+  if (has_clean_markov && !skip_markov_for_tail && !skip_markov_opposite_dir) {
     constexpr std::size_t kMaxMarkovHops = 16U;
     std::array<std::uint64_t, kMaxMarkovHops> visited{};
     std::size_t visited_count = 0U;
@@ -1912,7 +1927,7 @@ void Session::collect_ref_prefetch_candidates(
         !cur_obj->nvme_mutated_after_spill) {
       std::int64_t head_i64 = static_cast<std::int64_t>(cur_slot_idx);
       std::size_t run_len = 1U;
-      constexpr std::size_t kMaxRunWalk = 4096U;
+      constexpr std::size_t kMaxRunWalk = 8192U;
       for (std::size_t walk = 0U; walk < kMaxRunWalk; ++walk) {
         const std::int64_t prev_i64 = head_i64 - active_stride;
         if (prev_i64 < 0 || static_cast<std::size_t>(prev_i64) >= raw_size) {
@@ -2443,20 +2458,23 @@ void Session::run_post_launch_prefetch(bool just_launched_async) noexcept {
       pending_post_launch_prefetch_.deferred_refs[0].valid &&
       pending_post_launch_prefetch_.deferred_refs[0].allow_markov) {
     const DeferredPrefetch& dp = pending_post_launch_prefetch_.deferred_refs[0];
-    const Object* cur_obj = find(dp.object_id);
-    const bool clean_immutable =
-        cur_obj != nullptr && cur_obj->alive && !cur_obj->nvme_dirty &&
-        !cur_obj->nvme_mutated_after_spill;
-    const bool has_clean_chain = clean_immutable && cur_obj->l3_markov_next_id != 0U;
-    const bool has_unit_stride =
-        clean_immutable && dp.streak >= 1U && (dp.stride == 1 || dp.stride == -1);
-    prefer_clean_seq_markov = has_clean_chain || has_unit_stride;
+    if (!(dp.streak >= 1U && dp.stride < 0)) {
+      const Object* cur_obj = find(dp.object_id);
+      const bool clean_immutable =
+          cur_obj != nullptr && cur_obj->alive && !cur_obj->nvme_dirty &&
+          !cur_obj->nvme_mutated_after_spill;
+      const bool has_clean_chain = clean_immutable && cur_obj->l3_markov_next_id != 0U;
+      const bool has_unit_stride =
+          clean_immutable && dp.streak >= 1U && (dp.stride == 1 || dp.stride == -1);
+      prefer_clean_seq_markov = has_clean_chain || has_unit_stride;
+    }
   }
 
   bool group_markov_matched = false;
+  bool matched_order2 = false;
   bool matched_next_has_writes = false;
   if (!prefer_clean_seq_markov && pending_post_launch_prefetch_.cur_anchor != 0U) {
-    constexpr std::size_t kMaxGroupHops = 8U;
+    constexpr std::size_t kMaxGroupHops = 12U;
     std::array<std::uint64_t, kMaxGroupHops> visited_states{};
     std::size_t visited_count = 0U;
     std::uint32_t walk_prev = pending_post_launch_prefetch_.prev_anchor;
@@ -2465,13 +2483,15 @@ void Session::run_post_launch_prefetch(bool just_launched_async) noexcept {
     const std::uint64_t root_state =
         (static_cast<std::uint64_t>(walk_cur) << 32U) | static_cast<std::uint64_t>(walk_sig);
     for (std::size_t hop = 0U; hop < kMaxGroupHops && cand_count < max_slots; ++hop) {
-      const LaunchGroupMarkov::Entry* entry =
+      const LaunchGroupMarkov::LookupResult lookup =
           launch_group_markov_.lookup(walk_prev, walk_cur, walk_sig);
+      const LaunchGroupMarkov::Entry* entry = lookup.entry;
       if (entry == nullptr || entry->target_count == 0U) {
         break;
       }
       if (hop == 0U) {
         group_markov_matched = true;
+        matched_order2 = lookup.is_order2;
       }
       if ((entry->next_group_sig >> 8U) != 0U) {
         matched_next_has_writes = true;
@@ -2499,9 +2519,12 @@ void Session::run_post_launch_prefetch(bool just_launched_async) noexcept {
         }
         ++cand_count;
       }
-      const bool next_is_heavy_write =
-          ((entry->next_group_sig >> 8U) != 0U) || (entry->target_count >= 3U);
-      const std::size_t hop_limit = next_is_heavy_write ? std::size_t{1U} : max_slots;
+      const std::uint32_t next_write_mask = (entry->next_group_sig >> 8U);
+      const bool next_is_multi_write =
+          (next_write_mask != 0U && (next_write_mask & (next_write_mask - 1U)) != 0U);
+      const bool next_is_heavy_write = next_is_multi_write || (entry->target_count >= 3U);
+      const std::size_t hop_limit =
+          (next_is_heavy_write && cand_count > 0U) ? std::size_t{1U} : max_slots;
       if (hop + 1U >= hop_limit) {
         break;
       }
@@ -2544,7 +2567,8 @@ void Session::run_post_launch_prefetch(bool just_launched_async) noexcept {
   //    isolated multi-stream stride lookahead ONLY when LaunchGroupMarkov did not match a
   //    recorded transition (avoids appending conflicting stride candidates at phase switches).
   const bool skip_stride_topup =
-      group_markov_matched && (cur_group_has_writes || matched_next_has_writes) && cand_count > 0U;
+      group_markov_matched && cand_count > 0U &&
+      (matched_order2 || cur_group_has_writes || matched_next_has_writes);
   if (!skip_stride_topup && cand_count < max_slots &&
       !pending_post_launch_prefetch_.deferred_refs.empty()) {
     const std::size_t eff_streams = (active_stream_count > 0U) ? active_stream_count : 1U;
@@ -3062,8 +3086,14 @@ void Session::proactive_writeback_cold_dirty_l2(std::span<const std::uint64_t> e
   };
 
   std::uint64_t unpinned_dirty_bytes = 0U;
-  std::array<Object*, 2U> coldest{nullptr, nullptr};
-  auto is_colder = [](const Object* a, const Object* b) noexcept -> bool {
+  std::array<Object*, 3U> coldest{nullptr, nullptr, nullptr};
+  const std::uint64_t large_slab_threshold = l2_budget / UINT64_C(16);
+  auto is_colder = [large_slab_threshold](const Object* a, const Object* b) noexcept -> bool {
+    const bool a_large = (a->logical_byte_size >= large_slab_threshold);
+    const bool b_large = (b->logical_byte_size >= large_slab_threshold);
+    if (a_large != b_large) {
+      return a_large;
+    }
     if (a->tier_lru_tick != b->tier_lru_tick) {
       return a->tier_lru_tick < b->tier_lru_tick;
     }
@@ -3084,11 +3114,14 @@ void Session::proactive_writeback_cold_dirty_l2(std::span<const std::uint64_t> e
         (tier_clock_ - obj->tier_last_touch_tick) < UINT64_C(2)) {
       continue;
     }
-    if (coldest[0] == nullptr || is_colder(obj, coldest[0])) {
-      coldest[1] = coldest[0];
-      coldest[0] = obj;
-    } else if (coldest[1] == nullptr || is_colder(obj, coldest[1])) {
-      coldest[1] = obj;
+    for (std::size_t pos = 0U; pos < coldest.size(); ++pos) {
+      if (coldest[pos] == nullptr || is_colder(obj, coldest[pos])) {
+        for (std::size_t shift = coldest.size() - 1U; shift > pos; --shift) {
+          coldest[shift] = coldest[shift - 1U];
+        }
+        coldest[pos] = obj;
+        break;
+      }
     }
   }
   if (unpinned_dirty_bytes < (l2_budget / UINT64_C(4)) || coldest[0] == nullptr) {
@@ -4537,9 +4570,24 @@ mf_shared_status_v1 Session::process_command(const mf_ring_descriptor_v1& comman
       return MF_SHARED_INVALID_ARGUMENT;
     }
     if (destination->mutable_data() != nullptr && source->data() != nullptr) {
-      std::memmove(destination->mutable_data() + static_cast<std::size_t>(destination_offset),
-                   source->data() + static_cast<std::size_t>(source_offset),
-                   static_cast<std::size_t>(byte_count));
+      std::uint8_t* dst_ptr =
+          destination->mutable_data() + static_cast<std::size_t>(destination_offset);
+      const std::uint8_t* src_ptr =
+          source->data() + static_cast<std::size_t>(source_offset);
+      constexpr std::uint64_t kParallelLocalCopyMinBytes =
+          UINT64_C(2) * UINT64_C(1024) * UINT64_C(1024);
+      const auto dst_addr = reinterpret_cast<std::uintptr_t>(dst_ptr);
+      const auto src_addr = reinterpret_cast<std::uintptr_t>(src_ptr);
+      const bool disjoint_ptrs =
+          (dst_addr >= src_addr ? (dst_addr - src_addr) >= byte_count
+                                : (src_addr - dst_addr) >= byte_count);
+      if (destination->kind == ObjectKind::kDeviceMemory &&
+          source->kind == ObjectKind::kDeviceMemory &&
+          byte_count >= kParallelLocalCopyMinBytes && disjoint_ptrs) {
+        peer_copy_pool_.copy_local(dst_ptr, src_ptr, static_cast<std::size_t>(byte_count));
+      } else {
+        std::memmove(dst_ptr, src_ptr, static_cast<std::size_t>(byte_count));
+      }
     } else if (destination->has_device_buffer() && source->data() != nullptr) {
       const mf_shared_status_v1 st = destination->device_buffer.upload(
           source->data() + static_cast<std::size_t>(source_offset), byte_count, destination_offset);

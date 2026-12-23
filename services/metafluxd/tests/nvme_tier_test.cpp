@@ -2,6 +2,7 @@
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <linux/futex.h>
+#include <linux/memfd.h>
 #include <netinet/in.h>
 #include <signal.h>
 #include <sys/mman.h>
@@ -13,6 +14,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <cerrno>
@@ -38,10 +40,15 @@ constexpr uint16_t kMsgNegotiateReq = 1U;
 constexpr uint16_t kMsgNegotiateResp = 2U;
 constexpr uint16_t kMsgControlReq = 3U;
 constexpr uint16_t kMsgControlResp = 4U;
+constexpr uint16_t kControlArtifactReg = 5U;
+constexpr uint16_t kControlArtifactRel = 7U;
+constexpr uint16_t kControlArgBlockReg = 8U;
+constexpr uint16_t kControlArgBlockRel = 9U;
 constexpr uint16_t kControlHostAddrSpaceReg = 15U;
 constexpr uint16_t kControlFlagPayloadFd = 1U << 0U;
 constexpr uint16_t kControlFlagRead = 1U << 1U;
 constexpr uint16_t kControlFlagWrite = 1U << 2U;
+constexpr uint16_t kControlFlagPtx = 1U << 3U;
 constexpr uint64_t kCapSharedDevice = UINT64_C(1) << 0U;
 constexpr uint64_t kCapMemfdRing = UINT64_C(1) << 1U;
 constexpr uint64_t kCapFutexDoorbell = UINT64_C(1) << 2U;
@@ -49,11 +56,113 @@ constexpr uint64_t kCapLiveCtx = UINT64_C(1) << 6U;
 constexpr uint64_t kCapDirectHostCopy = UINT64_C(1) << 9U;
 constexpr uint32_t kRingOpcodeAlloc = 2U;
 constexpr uint32_t kRingOpcodeFree = 3U;
+constexpr uint32_t kRingOpcodeModuleLoad = 4U;
+constexpr uint32_t kRingOpcodeModuleUnload = 5U;
 constexpr uint32_t kRingOpcodeCopy = 6U;
+constexpr uint32_t kRingOpcodeLaunch = 7U;
 constexpr uint32_t kCopyFlagDirectHostSrc = 2U;
 constexpr uint32_t kCopyFlagDirectHostDst = 4U;
+constexpr uint32_t kRegistryMagic = 0x3152464dU;
+constexpr uint32_t kArgBlockMagic = 0x3141464dU;
+constexpr uint32_t kArgKindU32 = 1U;
+constexpr uint32_t kArgKindBuffer = 2U;
+constexpr uint32_t kArgBufRead = 1U;
+constexpr uint32_t kArgBufWrite = 2U;
 constexpr int32_t kStatusSuccess = 0;
 constexpr int32_t kStatusInvalidArg = 8;
+
+struct alignas(64) RegistryHeaderWire {
+  uint32_t magic;
+  uint32_t abi_version;
+  uint32_t header_size;
+  uint32_t flags;
+  uint64_t total_size;
+  uint64_t daemon_incarnation;
+  uint64_t view_serial;
+  uint64_t process_view_revision;
+  uint32_t device_count;
+  uint32_t telemetry_row_count;
+  uint64_t view_admission_offset;
+  uint64_t view_control_offset;
+  uint64_t identities_offset;
+  uint64_t device_admission_offset;
+  uint64_t lifecycle_fences_offset;
+  uint64_t telemetry_control_offset;
+  uint64_t telemetry_bank0_offset;
+  uint64_t telemetry_bank1_offset;
+};
+
+struct alignas(64) LifecycleFenceWire {
+  uint64_t fence_latch_sequence;
+  uint64_t identity_record_id;
+  uint64_t lifecycle_sequence;
+  uint64_t epoch;
+  uint64_t effective_quota_bytes;
+  uint64_t policy_bits;
+  uint32_t device_state;
+  uint32_t reserved_word;
+  uint64_t reserved;
+};
+
+struct alignas(64) TelemetryRowWire {
+  uint64_t identity_record_id;
+  uint64_t observed_lifecycle_sequence;
+  uint64_t committed_work_items;
+  uint64_t completed_work_items;
+  uint64_t active_time_ns;
+  uint64_t memory_used_bytes;
+  uint64_t memory_capacity_bytes;
+  uint64_t sample_time_ns;
+  uint64_t memory_active_time_ns;
+  uint64_t reserved[7];
+};
+
+struct alignas(64) ArgBlockHeaderWire {
+  uint32_t magic;
+  uint32_t abi_version;
+  uint32_t header_size;
+  uint32_t entry_size;
+  uint32_t entry_count;
+  uint32_t flags;
+  uint64_t total_size;
+  uint64_t reserved[4];
+};
+
+struct ArgEntryWire {
+  uint32_t kind;
+  uint32_t flags;
+  uint64_t object_id;
+  uint64_t object_generation;
+  uint64_t value;
+};
+
+struct AddArgBlockWire {
+  ArgBlockHeaderWire header;
+  ArgEntryWire entries[4];
+};
+
+static_assert(offsetof(RegistryHeaderWire, lifecycle_fences_offset) == 88U);
+static_assert(offsetof(RegistryHeaderWire, telemetry_bank0_offset) == 104U);
+static_assert(offsetof(LifecycleFenceWire, effective_quota_bytes) == 32U);
+static_assert(offsetof(TelemetryRowWire, memory_capacity_bytes) == 48U);
+static_assert(sizeof(ArgBlockHeaderWire) == 64U);
+static_assert(sizeof(ArgEntryWire) == 32U);
+static_assert(sizeof(AddArgBlockWire) == 192U);
+
+int make_sealed_memfd(const void* data, size_t len) {
+  const long raw_fd =
+      syscall(SYS_memfd_create, "mf_nvme_test_payload", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+  assert(raw_fd >= 0 && raw_fd <= std::numeric_limits<int>::max());
+  const int fd = static_cast<int>(raw_fd);
+  size_t written = 0U;
+  while (written < len) {
+    const ssize_t n = write(fd, static_cast<const uint8_t*>(data) + written, len - written);
+    assert(n > 0);
+    written += static_cast<size_t>(n);
+  }
+  assert(fcntl(fd, F_ADD_SEALS, F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_WRITE | F_SEAL_SEAL) == 0);
+  return fd;
+}
 
 struct alignas(64) RingMetadata {
   uint32_t magic;
@@ -401,6 +510,152 @@ struct WireClient {
     return static_cast<int32_t>(c.arguments[0]);
   }
 
+  int32_t device_to_device_copy(uint64_t dst_id, uint64_t dst_gen, uint64_t src_id,
+                                uint64_t src_gen, uint64_t bytes) {
+    RingDescriptor d{};
+    d.opcode = kRingOpcodeCopy;
+    d.flags = 0U;
+    d.request_id = next_req_id++;
+    d.target_id = dst_id;
+    d.arguments[0] = dst_gen;
+    d.arguments[1] = src_id;
+    d.arguments[2] = src_gen;
+    d.arguments[3] = bytes;
+    sub.submit(d);
+    RingDescriptor c = comp.consume();
+    assert(c.request_id == d.request_id);
+    return static_cast<int32_t>(c.arguments[0]);
+  }
+
+  std::pair<uint64_t, uint64_t> send_control_with_fd(uint16_t opcode, uint16_t flags,
+                                                     uint64_t object_id, uint64_t argument,
+                                                     int payload_fd) {
+    uint8_t creq[kWireSize]{};
+    store_le32(creq + 0, kProtoMagic);
+    store_le16(creq + 4, kMsgControlReq);
+    store_le16(creq + 6, static_cast<uint16_t>(kWireSize));
+    store_le32(creq + 8, kWireSize);
+    store_le16(creq + 12, opcode);
+    store_le16(creq + 14, flags);
+    store_le64(creq + 24, next_req_id++);
+    store_le64(creq + 32, incarnation);
+    store_le64(creq + 40, view_serial);
+    store_le64(creq + 48, object_id);
+    store_le64(creq + 56, argument);
+    assert(send_wire(sock_fd, creq, payload_fd));
+
+    uint8_t cresp[kWireSize]{};
+    int rfds[3]{-1, -1, -1};
+    uint32_t rfd_count = 0U;
+    assert(recv_wire(sock_fd, cresp, rfds, rfd_count));
+    for (uint32_t i = 0U; i < rfd_count; ++i) {
+      if (rfds[i] >= 0) close(rfds[i]);
+    }
+    assert(load_le16(cresp + 4) == kMsgControlResp);
+    assert(load_le32(cresp + 12) == 0U);
+    return {load_le64(cresp + 48), load_le64(cresp + 56)};
+  }
+
+  std::pair<uint64_t, uint64_t> register_ptx_artifact(const char* ptx, size_t len) {
+    int fd = make_sealed_memfd(ptx, len);
+    auto ref = send_control_with_fd(kControlArtifactReg,
+                                    static_cast<uint16_t>(kControlFlagPayloadFd | kControlFlagPtx),
+                                    1U, static_cast<uint64_t>(len), fd);
+    close(fd);
+    return ref;
+  }
+
+  void release_artifact(uint64_t id, uint64_t gen) {
+    (void)send_control_with_fd(kControlArtifactRel, 0U, id, gen, -1);
+  }
+
+  std::pair<uint64_t, uint64_t> load_module(uint64_t art_id, uint64_t art_gen) {
+    RingDescriptor d{};
+    d.opcode = kRingOpcodeModuleLoad;
+    d.request_id = next_req_id++;
+    d.target_id = art_id;
+    d.arguments[0] = art_gen;
+    sub.submit(d);
+    RingDescriptor c = comp.consume();
+    assert(c.request_id == d.request_id);
+    assert(static_cast<int32_t>(c.arguments[0]) == kStatusSuccess);
+    return {c.target_id, c.arguments[1]};
+  }
+
+  void unload_module(uint64_t mod_id, uint64_t mod_gen) {
+    RingDescriptor d{};
+    d.opcode = kRingOpcodeModuleUnload;
+    d.request_id = next_req_id++;
+    d.target_id = mod_id;
+    d.arguments[0] = mod_gen;
+    sub.submit(d);
+    RingDescriptor c = comp.consume();
+    assert(c.request_id == d.request_id);
+    assert(static_cast<int32_t>(c.arguments[0]) == kStatusSuccess);
+  }
+
+  std::pair<uint64_t, uint64_t> register_add_arg_block(std::pair<uint64_t, uint64_t> dst,
+                                                       std::pair<uint64_t, uint64_t> left,
+                                                       std::pair<uint64_t, uint64_t> right,
+                                                       uint32_t count) {
+    AddArgBlockWire blk{};
+    blk.header.magic = kArgBlockMagic;
+    blk.header.abi_version = 1U;
+    blk.header.header_size = static_cast<uint32_t>(sizeof(blk.header));
+    blk.header.entry_size = static_cast<uint32_t>(sizeof(blk.entries[0]));
+    blk.header.entry_count = 4U;
+    blk.header.flags = 0U;
+    blk.header.total_size = sizeof(blk);
+    blk.entries[0] = {kArgKindBuffer, kArgBufWrite, dst.first, dst.second, 0U};
+    blk.entries[1] = {kArgKindBuffer, kArgBufRead, left.first, left.second, 0U};
+    blk.entries[2] = {kArgKindBuffer, kArgBufRead, right.first, right.second, 0U};
+    blk.entries[3] = {kArgKindU32, 0U, 0U, 0U, count};
+    int fd = make_sealed_memfd(&blk, sizeof(blk));
+    auto ref = send_control_with_fd(kControlArgBlockReg, kControlFlagPayloadFd, 1U, sizeof(blk), fd);
+    close(fd);
+    return ref;
+  }
+
+  void release_arg_block(uint64_t id, uint64_t gen) {
+    (void)send_control_with_fd(kControlArgBlockRel, 0U, id, gen, -1);
+  }
+
+  void launch_kernel(std::pair<uint64_t, uint64_t> mod, std::pair<uint64_t, uint64_t> arg) {
+    RingDescriptor d{};
+    d.opcode = kRingOpcodeLaunch;
+    d.request_id = next_req_id++;
+    d.target_id = mod.first;
+    d.arguments[0] = mod.second;
+    d.arguments[1] = 1U;
+    d.arguments[2] = arg.first;
+    d.arguments[3] = arg.second;
+    sub.submit(d);
+    RingDescriptor c = comp.consume();
+    assert(c.request_id == d.request_id);
+    assert(static_cast<int32_t>(c.arguments[0]) == kStatusSuccess);
+  }
+
+  std::pair<uint64_t, uint64_t> read_registry_capacity_bytes() const {
+    struct stat st{};
+    assert(fstat(reg_fd, &st) == 0 && st.st_size >= static_cast<off_t>(sizeof(RegistryHeaderWire)));
+    const size_t sz = static_cast<size_t>(st.st_size);
+    void* raw = mmap(nullptr, sz, PROT_READ, MAP_SHARED, reg_fd, 0);
+    assert(raw != MAP_FAILED);
+    const auto* base = static_cast<const uint8_t*>(raw);
+    const auto* hdr = reinterpret_cast<const RegistryHeaderWire*>(base);
+    assert(hdr->magic == kRegistryMagic);
+    assert(hdr->lifecycle_fences_offset + sizeof(LifecycleFenceWire) <= sz);
+    assert(hdr->telemetry_bank0_offset + sizeof(TelemetryRowWire) <= sz);
+    const auto* fence =
+        reinterpret_cast<const LifecycleFenceWire*>(base + hdr->lifecycle_fences_offset);
+    const auto* telem =
+        reinterpret_cast<const TelemetryRowWire*>(base + hdr->telemetry_bank0_offset);
+    const uint64_t fence_cap = fence->effective_quota_bytes;
+    const uint64_t telem_cap = telem->memory_capacity_bytes;
+    (void)munmap(raw, sz);
+    return {fence_cap, telem_cap};
+  }
+
   void close_all() {
     if (sock_fd >= 0) {
       close(sock_fd);
@@ -560,6 +815,53 @@ static void test_peer_copy_fast_and_proactive_writeback(const std::string& daemo
     /* Unmapped peer VA must propagate MF_SHARED_INVALID_ARGUMENT without crashing daemon. */
     assert(client.direct_copy(id, gen, UINT64_C(0x1000), 0U, kFourMiB, true) == kStatusInvalidArg);
     client.free_device(id, gen);
+
+    /* Local Device-to-Device parallel 8-stripe PeerCopyPool::copy_local (>= 2 MiB):
+     * test 10 MiB aligned, 4 MiB + 137 B non-page-multiple tail, and overlapping self-copy. */
+    {
+      constexpr size_t kTenMiB = 10U * 1024U * 1024U;
+      constexpr size_t kOddLen = (4U * 1024U * 1024U) + 137U;
+      std::vector<uint8_t> d2d_src(kTenMiB, 0U);
+      std::vector<uint8_t> d2d_dst(kTenMiB, 0U);
+      fill_tensor_pattern(d2d_src.data(), kTenMiB, 0x63U);
+
+      auto [src10_id, src10_gen] = client.alloc_device(kTenMiB);
+      auto [dst10_id, dst10_gen] = client.alloc_device(kTenMiB);
+      assert(client.direct_copy(src10_id, src10_gen, reinterpret_cast<uintptr_t>(d2d_src.data()),
+                                0U, kTenMiB, true) == kStatusSuccess);
+      assert(client.device_to_device_copy(dst10_id, dst10_gen, src10_id, src10_gen, kTenMiB) ==
+             kStatusSuccess);
+      assert(client.direct_copy(dst10_id, dst10_gen, reinterpret_cast<uintptr_t>(d2d_dst.data()),
+                                0U, kTenMiB, false) == kStatusSuccess);
+      verify_tensor_pattern(d2d_dst.data(), kTenMiB, 0x63U, "d2d_parallel_10mib");
+
+      /* Self-copy (dst == src): must safely take memmove path and preserve bytes intact. */
+      assert(client.device_to_device_copy(dst10_id, dst10_gen, dst10_id, dst10_gen, kTenMiB) ==
+             kStatusSuccess);
+      std::memset(d2d_dst.data(), 0, kTenMiB);
+      assert(client.direct_copy(dst10_id, dst10_gen, reinterpret_cast<uintptr_t>(d2d_dst.data()),
+                                0U, kTenMiB, false) == kStatusSuccess);
+      verify_tensor_pattern(d2d_dst.data(), kTenMiB, 0x63U, "d2d_self_10mib");
+      client.free_device(dst10_id, dst10_gen);
+      client.free_device(src10_id, src10_gen);
+
+      fill_tensor_pattern(d2d_src.data(), kOddLen, 0x79U);
+      auto [src_odd_id, src_odd_gen] = client.alloc_device(kOddLen);
+      auto [dst_odd_id, dst_odd_gen] = client.alloc_device(kOddLen);
+      assert(client.direct_copy(src_odd_id, src_odd_gen,
+                                reinterpret_cast<uintptr_t>(d2d_src.data()), 0U, kOddLen,
+                                true) == kStatusSuccess);
+      assert(client.device_to_device_copy(dst_odd_id, dst_odd_gen, src_odd_id, src_odd_gen,
+                                          kOddLen) == kStatusSuccess);
+      std::memset(d2d_dst.data(), 0, kOddLen);
+      assert(client.direct_copy(dst_odd_id, dst_odd_gen,
+                                reinterpret_cast<uintptr_t>(d2d_dst.data()), 0U, kOddLen,
+                                false) == kStatusSuccess);
+      verify_tensor_pattern(d2d_dst.data(), kOddLen, 0x79U, "d2d_parallel_odd_tail");
+      client.free_device(dst_odd_id, dst_odd_gen);
+      client.free_device(src_odd_id, src_odd_gen);
+    }
+
     client.close_all();
   }
 
@@ -604,6 +906,23 @@ static void test_peer_copy_fast_and_proactive_writeback(const std::string& daemo
                                 false) == kStatusSuccess);
       verify_tensor_pattern(aligned_dst, kFourMiB, expect_seed,
                             ("s2_tensor_" + std::to_string(i)).c_str());
+    }
+
+    /* Verify 10 MiB (>= 8 MiB) 8-stripe parallel process_vm_readv/writev roundtrip! */
+    {
+      constexpr size_t kTenMiB = 10U * 1024U * 1024U;
+      std::vector<uint8_t> vm_src(kTenMiB + 64U, 0U);
+      std::vector<uint8_t> vm_dst(kTenMiB + 64U, 0U);
+      uint8_t* vm_src_ptr = vm_src.data() + 17U;
+      uint8_t* vm_dst_ptr = vm_dst.data() + 23U;
+      fill_tensor_pattern(vm_src_ptr, kTenMiB, 0xB4U);
+      auto [big_id, big_gen] = client.alloc_device(kTenMiB);
+      assert(client.direct_copy(big_id, big_gen, reinterpret_cast<uintptr_t>(vm_src_ptr), 0U,
+                                kTenMiB, true) == kStatusSuccess);
+      assert(client.direct_copy(big_id, big_gen, reinterpret_cast<uintptr_t>(vm_dst_ptr), 0U,
+                                kTenMiB, false) == kStatusSuccess);
+      verify_tensor_pattern(vm_dst_ptr, kTenMiB, 0xB4U, "s2_vm_8stripe_10mib");
+      client.free_device(big_id, big_gen);
     }
 
     /* Verify invalid address under Tier 1 process_vm_readv also returns MF_SHARED_INVALID_ARGUMENT. */
@@ -722,6 +1041,240 @@ static void test_write_failure_zero_data_loss(const std::string& daemon_bin,
   unlink(sock.c_str());
 }
 
+static void test_virtual_capacity_128gib_bounding(const std::string& daemon_bin,
+                                                  const std::string& dir,
+                                                  const std::string& cache) {
+  constexpr uint64_t kGiB = UINT64_C(1024) * UINT64_C(1024) * UINT64_C(1024);
+  struct QuotaCase {
+    const char* tag;
+    const char* quota_gb_env;
+    uint64_t expected_bytes;
+  };
+  const QuotaCase cases[] = {
+      /* 160 GiB quota -> kvstore max_default caps segment_cap at 128 GiB -> 128 GiB - 128 GiB/256 */
+      {"cap160", "160", (UINT64_C(128) * kGiB) - ((UINT64_C(128) * kGiB) / UINT64_C(256))},
+      /* 80 GiB quota -> unblocked past old 64 GiB cap -> 80 GiB - 80 GiB/256 */
+      {"cap80", "80", (UINT64_C(80) * kGiB) - ((UINT64_C(80) * kGiB) / UINT64_C(256))},
+      /* 4 GiB quota -> floored at default_capacity (16 GiB) */
+      {"cap4", "4", UINT64_C(16) * kGiB},
+  };
+
+  for (const QuotaCase& tc : cases) {
+    const std::string store = dir + "/vcap_" + tc.tag;
+    const std::string sock =
+        "/tmp/mf_nvme_vcap_" + std::string(tc.tag) + "_" +
+        std::to_string(static_cast<long>(getpid())) + ".sock";
+    unlink(sock.c_str());
+
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+      (void)prctl(PR_SET_PDEATHSIG, SIGTERM);
+      unsetenv("METAFLUX_NVME_TIER_QUOTA_MIB");
+      setenv("METAFLUX_NVME_QUOTA_GB", tc.quota_gb_env, 1);
+      setenv("METAFLUX_NVME_CALIBRATE", "0", 1);
+      execl(daemon_bin.c_str(), daemon_bin.c_str(), "--socket", sock.c_str(),
+            "--nvme-auto", "--nvme-dir", store.c_str(), "--nvme-cache-dir", cache.c_str(),
+            static_cast<char*>(nullptr));
+      _exit(127);
+    }
+
+    {
+      WireClient client;
+      client.connect_and_register(sock);
+      const auto [fence_cap, telem_cap] = client.read_registry_capacity_bytes();
+      assert(fence_cap == tc.expected_bytes);
+      assert(telem_cap == tc.expected_bytes);
+      client.close_all();
+    }
+
+    kill(pid, SIGTERM);
+    int st = 0;
+    assert(waitpid(pid, &st, 0) == pid);
+    assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    unlink(sock.c_str());
+  }
+}
+
+static void test_launch_group_markov_directional_reversal_and_non_clobber(
+    const std::string& daemon_bin, const std::string& dir, const std::string& cache) {
+  static const char kAddU32Ptx[] =
+      ".version 9.0\n"
+      ".target sm_70\n"
+      ".address_size 64\n"
+      ".visible .entry add_u32(\n"
+      "  .param .u64 destination,\n"
+      "  .param .u64 left,\n"
+      "  .param .u64 right,\n"
+      "  .param .u32 count\n"
+      ")\n"
+      "{\n"
+      "  .reg .pred %p;\n"
+      "  .reg .b32 %r<10>;\n"
+      "  .reg .b64 %rd<10>;\n"
+      "  ld.param.u64 %rd0, [destination];\n"
+      "  ld.param.u64 %rd1, [left];\n"
+      "  ld.param.u64 %rd2, [right];\n"
+      "  ld.param.u32 %r0, [count];\n"
+      "  mov.u32 %r1, %tid.x;\n"
+      "  mov.u32 %r2, %ctaid.x;\n"
+      "  mov.u32 %r3, %ntid.x;\n"
+      "  mad.lo.u32 %r4, %r2, %r3, %r1;\n"
+      "  setp.ge.u32 %p, %r4, %r0;\n"
+      "  @%p bra done;\n"
+      "  mul.wide.u32 %rd3, %r4, 4;\n"
+      "  add.u64 %rd4, %rd0, %rd3;\n"
+      "  add.u64 %rd5, %rd1, %rd3;\n"
+      "  add.u64 %rd6, %rd2, %rd3;\n"
+      "  ld.global.u32 %r5, [%rd5];\n"
+      "  ld.global.u32 %r6, [%rd6];\n"
+      "  add.u32 %r7, %r5, %r6;\n"
+      "  st.global.u32 [%rd4], %r7;\n"
+      "done:\n"
+      "  ret;\n"
+      "}\n";
+
+  const std::string store = dir + "/markov_store";
+  const std::string sock =
+      "/tmp/mf_nvme_markov_" + std::to_string(static_cast<long>(getpid())) + ".sock";
+  const std::string log_path = dir + "/daemon_markov.log";
+  unlink(sock.c_str());
+
+  pid_t pid = fork();
+  assert(pid >= 0);
+  if (pid == 0) {
+    (void)prctl(PR_SET_PDEATHSIG, SIGTERM);
+    int lfd = open(log_path.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    if (lfd >= 0) {
+      dup2(lfd, STDERR_FILENO);
+      close(lfd);
+    }
+    setenv("METAFLUX_CPU_EXECUTION_MODE", "interpreter", 1);
+    setenv("METAFLUX_NVME_TIER_L1_MIB", "1", 1);
+    setenv("METAFLUX_NVME_TIER_L2_MIB", "16", 1);
+    setenv("METAFLUX_NVME_TIER_MIN_KIB", "64", 1);
+    setenv("METAFLUX_NVME_PREFETCH_SLOTS", "4", 1);
+    setenv("METAFLUX_NVME_CALIBRATE", "0", 1);
+    execl(daemon_bin.c_str(), daemon_bin.c_str(), "--socket", sock.c_str(),
+          "--nvme-auto", "--nvme-dir", store.c_str(), "--nvme-cache-dir", cache.c_str(),
+          static_cast<char*>(nullptr));
+    _exit(127);
+  }
+
+#ifdef PR_SET_PTRACER
+  (void)prctl(PR_SET_PTRACER, static_cast<unsigned long>(pid), 0, 0, 0);
+#endif
+
+  {
+    WireClient client;
+    client.connect_and_register(sock);
+
+    auto art = client.register_ptx_artifact(kAddU32Ptx, sizeof(kAddU32Ptx) - 1U);
+    auto mod = client.load_module(art.first, art.second);
+
+    constexpr size_t kLayers = 12U;
+    constexpr size_t kTwoMiB = 2U * 1024U * 1024U;
+    constexpr uint32_t kElemCount = 16U;
+    auto tmp_buf = client.alloc_device(4096U); /* < 64 KiB min_tier: never tiered */
+
+    std::vector<uint32_t> host_buf(kTwoMiB / sizeof(uint32_t), 0U);
+    std::vector<std::pair<uint64_t, uint64_t>> weights(kLayers);
+    std::vector<std::pair<uint64_t, uint64_t>> states(kLayers);
+    for (size_t i = 0U; i < kLayers; ++i) {
+      weights[i] = client.alloc_device(kTwoMiB);
+      std::fill(host_buf.begin(), host_buf.begin() + kElemCount,
+                static_cast<uint32_t>(100U + i));
+      assert(client.direct_copy(weights[i].first, weights[i].second,
+                                reinterpret_cast<uintptr_t>(host_buf.data()), 0U, kTwoMiB,
+                                true) == kStatusSuccess);
+    }
+    for (size_t i = 0U; i < kLayers; ++i) {
+      states[i] = client.alloc_device(kTwoMiB);
+      std::fill(host_buf.begin(), host_buf.begin() + kElemCount, static_cast<uint32_t>(1U));
+      assert(client.direct_copy(states[i].first, states[i].second,
+                                reinterpret_cast<uintptr_t>(host_buf.data()), 0U, kTwoMiB,
+                                true) == kStatusSuccess);
+    }
+
+    std::vector<std::pair<uint64_t, uint64_t>> fwd_args(kLayers);
+    std::vector<std::pair<uint64_t, uint64_t>> opt_args(kLayers);
+    for (size_t i = 0U; i < kLayers; ++i) {
+      /* Read-only tiered target W[i] (S_fwd = 1 | (0 << 8)) */
+      fwd_args[i] = client.register_add_arg_block(tmp_buf, weights[i], weights[i], kElemCount);
+      /* AdamW-like write target (W[i] READ|WRITE, M[i] READ -> S_opt = 2 | (1 << 8) != S_fwd) */
+      opt_args[i] = client.register_add_arg_block(weights[i], weights[i], states[i], kElemCount);
+    }
+
+    /* Run 3 epochs of Forward (0..N-1) -> Backward (N-1..0 reverse!) -> Opt (0..N-1).
+     * Exercises split 8192+8192 order-1/order-2 LaunchGroupMarkov directional reversal,
+     * non-clobbering of order-1 (0, W[0], S_fwd)->W[1] when Backward W[0]->Opt(W[0],M[0]),
+     * and reverse stride suppression of forward l3_markov_next_id. */
+    constexpr uint32_t kEpochs = 3U;
+    for (uint32_t epoch = 0U; epoch < kEpochs; ++epoch) {
+      for (size_t i = 0U; i < kLayers; ++i) {
+        client.launch_kernel(mod, fwd_args[i]);
+      }
+      for (size_t rev = kLayers; rev > 0U; --rev) {
+        client.launch_kernel(mod, fwd_args[rev - 1U]);
+      }
+      for (size_t i = 0U; i < kLayers; ++i) {
+        client.launch_kernel(mod, opt_args[i]);
+      }
+    }
+
+    /* Verify every weight tensor reflects all 3 optimizer increments bit-exact. */
+    for (size_t i = 0U; i < kLayers; ++i) {
+      std::fill(host_buf.begin(), host_buf.begin() + kElemCount, 0U);
+      assert(client.direct_copy(weights[i].first, weights[i].second,
+                                reinterpret_cast<uintptr_t>(host_buf.data()), 0U, kTwoMiB,
+                                false) == kStatusSuccess);
+      const uint32_t expected = static_cast<uint32_t>(100U + i + kEpochs);
+      for (uint32_t e = 0U; e < kElemCount; ++e) {
+        assert(host_buf[e] == expected);
+      }
+    }
+
+    for (size_t i = 0U; i < kLayers; ++i) {
+      client.release_arg_block(opt_args[i].first, opt_args[i].second);
+      client.release_arg_block(fwd_args[i].first, fwd_args[i].second);
+      client.free_device(states[i].first, states[i].second);
+      client.free_device(weights[i].first, weights[i].second);
+    }
+    client.free_device(tmp_buf.first, tmp_buf.second);
+    client.unload_module(mod.first, mod.second);
+    client.release_artifact(art.first, art.second);
+    client.close_all();
+  }
+
+  kill(pid, SIGTERM);
+  int st = 0;
+  assert(waitpid(pid, &st, 0) == pid);
+  assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+  unlink(sock.c_str());
+
+  std::ifstream log_in(log_path);
+  std::stringstream ss;
+  ss << log_in.rdbuf();
+  const std::string log_text = ss.str();
+  auto sum_metric = [&](const std::string& key) -> uint64_t {
+    uint64_t total = 0U;
+    size_t pos = 0U;
+    while ((pos = log_text.find(key, pos)) != std::string::npos) {
+      pos += key.size();
+      total += std::strtoull(log_text.c_str() + pos, nullptr, 10);
+    }
+    return total;
+  };
+  const uint64_t l3_loads = sum_metric("l3_loads=");
+  const uint64_t l3_spills = sum_metric("l3_spills=");
+  const uint64_t pf_hits = sum_metric("l3_prefetch_hits=");
+  const uint64_t pf_cancels = sum_metric("l3_prefetch_cancels=");
+  assert(l3_loads > 0U);
+  assert(l3_spills > 0U);
+  assert(pf_hits > 0U);
+  assert(pf_hits > pf_cancels);
+}
+
 int main(int argc, char** argv) {
   assert(argc >= 2);
   const std::string daemon_bin = argv[1];
@@ -788,6 +1341,12 @@ int main(int argc, char** argv) {
 
   /* 4. Verify deterministic NVMe write-failure safety (zero data loss!). */
   test_write_failure_zero_data_loss(daemon_bin, dir, cache);
+
+  /* 5. Verify 128 GiB virtual memory capacity bounding (with header reserve & 16 GiB floor). */
+  test_virtual_capacity_128gib_bounding(daemon_bin, dir, cache);
+
+  /* 6. Verify split order-1/order-2 LaunchGroupMarkov directional reversal & non-clobbering. */
+  test_launch_group_markov_directional_reversal_and_non_clobber(daemon_bin, dir, cache);
 
   std::error_code ec;
   fs::remove_all(dir, ec);

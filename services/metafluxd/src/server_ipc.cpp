@@ -64,6 +64,71 @@ void signal_handler(int signal_number) {
   return MF_SHARED_SUCCESS;
 }
 
+namespace {
+
+[[nodiscard]] bool copy_peer_vm_range(pid_t peer_pid, std::uint64_t address, std::uint8_t* bytes,
+                                      std::uint64_t byte_count, bool read_from_peer,
+                                      std::uint64_t& out_completed, int& out_errno) noexcept {
+  out_completed = 0U;
+  out_errno = 0;
+  while (out_completed < byte_count) {
+    const std::size_t chunk = static_cast<std::size_t>(
+        std::min<std::uint64_t>(byte_count - out_completed, UINT64_C(1) << 30U));
+    iovec local_iov{};
+    local_iov.iov_base = bytes + static_cast<std::size_t>(out_completed);
+    local_iov.iov_len = chunk;
+    iovec remote_iov{};
+    remote_iov.iov_base =
+        reinterpret_cast<void*>(static_cast<std::uintptr_t>(address + out_completed));
+    remote_iov.iov_len = chunk;
+    ssize_t transferred = -1;
+    do {
+      transferred = read_from_peer
+                        ? process_vm_readv(peer_pid, &local_iov, 1UL, &remote_iov, 1UL, 0UL)
+                        : process_vm_writev(peer_pid, &local_iov, 1UL, &remote_iov, 1UL, 0UL);
+    } while (transferred < 0 && errno == EINTR);
+    if (transferred > 0) {
+      out_completed += static_cast<std::uint64_t>(transferred);
+      continue;
+    }
+    out_errno = (transferred < 0) ? errno : 0;
+    return false;
+  }
+  return true;
+}
+
+[[nodiscard]] mf_shared_status_v1 run_stripe_task(const PeerCopyPool::StripeTask& task) noexcept {
+  if (task.is_local_copy) {
+    if (task.bytes == nullptr || task.local_src == nullptr) {
+      return MF_SHARED_INVALID_ARGUMENT;
+    }
+    if (task.byte_count > 0U) {
+      std::memcpy(task.bytes, task.local_src, static_cast<std::size_t>(task.byte_count));
+    }
+    return MF_SHARED_SUCCESS;
+  }
+  if (task.use_process_vm) {
+    std::uint64_t completed = 0U;
+    int err = 0;
+    if (copy_peer_vm_range(task.peer_pid, task.address, task.bytes, task.byte_count,
+                           task.read_from_peer, completed, err)) {
+      return MF_SHARED_SUCCESS;
+    }
+    if (err == EFAULT) {
+      return MF_SHARED_INVALID_ARGUMENT;
+    }
+    if (task.fd >= 0) {
+      return copy_peer_memory(task.fd, task.address + completed,
+                              task.bytes + static_cast<std::size_t>(completed),
+                              task.byte_count - completed, task.read_from_peer);
+    }
+    return MF_SHARED_INVALID_ARGUMENT;
+  }
+  return copy_peer_memory(task.fd, task.address, task.bytes, task.byte_count, task.read_from_peer);
+}
+
+} // namespace
+
 bool PeerCopyPool::ensure_started() noexcept {
   if (started_) {
     return true;
@@ -134,8 +199,7 @@ void PeerCopyPool::worker_loop(std::size_t worker_idx) noexcept {
       seen_gen = batch_gen_;
       task = &current_tasks_[worker_idx + 1U];
     }
-    task->status = copy_peer_memory(task->fd, task->address, task->bytes, task->byte_count,
-                                    task->read_from_peer);
+    task->status = run_stripe_task(*task);
     {
       std::lock_guard<std::mutex> lock(mu_);
       if (remaining_workers_ > 0U) {
@@ -154,8 +218,7 @@ mf_shared_status_v1 PeerCopyPool::execute(std::span<StripeTask> tasks) noexcept 
   }
   if (tasks.size() == 1U || tasks.size() > kTotalStripes || !ensure_started()) {
     for (StripeTask& task : tasks) {
-      task.status = copy_peer_memory(task.fd, task.address, task.bytes, task.byte_count,
-                                     task.read_from_peer);
+      task.status = run_stripe_task(task);
       if (task.status != MF_SHARED_SUCCESS) {
         return task.status;
       }
@@ -173,8 +236,7 @@ mf_shared_status_v1 PeerCopyPool::execute(std::span<StripeTask> tasks) noexcept 
   }
   cv_worker_.notify_all();
 
-  tasks[0].status = copy_peer_memory(tasks[0].fd, tasks[0].address, tasks[0].bytes,
-                                     tasks[0].byte_count, tasks[0].read_from_peer);
+  tasks[0].status = run_stripe_task(tasks[0]);
 
   {
     std::unique_lock<std::mutex> lock(mu_);
@@ -191,6 +253,45 @@ mf_shared_status_v1 PeerCopyPool::execute(std::span<StripeTask> tasks) noexcept 
   return MF_SHARED_SUCCESS;
 }
 
+void PeerCopyPool::copy_local(void* dst, const void* src, std::size_t byte_count) noexcept {
+  if (dst == nullptr || src == nullptr || byte_count == 0U) {
+    return;
+  }
+  constexpr std::size_t kParallelLocalMinBytes = 2U * 1024U * 1024U;
+  constexpr std::size_t kStripeAlign = 4096U;
+  if (byte_count < kParallelLocalMinBytes) {
+    std::memcpy(dst, src, byte_count);
+    return;
+  }
+  const std::size_t raw_stripe = byte_count / kTotalStripes;
+  const std::size_t aligned_stripe = (raw_stripe / kStripeAlign) * kStripeAlign;
+  if (aligned_stripe == 0U) {
+    std::memcpy(dst, src, byte_count);
+    return;
+  }
+  auto* dst_u8 = static_cast<std::uint8_t*>(dst);
+  const auto* src_u8 = static_cast<const std::uint8_t*>(src);
+  std::array<StripeTask, kTotalStripes> tasks{};
+  std::size_t off = 0U;
+  for (std::size_t i = 0U; i < kTotalStripes; ++i) {
+    const std::size_t len = (i + 1U == kTotalStripes) ? (byte_count - off) : aligned_stripe;
+    tasks[i] = StripeTask{
+        .fd = -1,
+        .peer_pid = 0,
+        .address = 0U,
+        .bytes = dst_u8 + off,
+        .local_src = src_u8 + off,
+        .byte_count = static_cast<std::uint64_t>(len),
+        .read_from_peer = false,
+        .use_process_vm = false,
+        .is_local_copy = true,
+        .status = MF_SHARED_SUCCESS,
+    };
+    off += len;
+  }
+  (void)execute(tasks);
+}
+
 [[nodiscard]] mf_shared_status_v1 copy_peer_memory_fast(
     int fd, pid_t peer_pid, std::uint64_t address, std::uint8_t* bytes, std::uint64_t byte_count,
     bool read_from_peer, std::atomic<int>& peer_vm_io_state, PeerCopyPool& copy_pool) noexcept {
@@ -200,80 +301,141 @@ mf_shared_status_v1 PeerCopyPool::execute(std::span<StripeTask> tasks) noexcept 
     return MF_SHARED_INVALID_ARGUMENT;
   }
 
-  // Tier 1: Direct cross-process VM copy (>= 64 KiB) via process_vm_readv / process_vm_writev.
   constexpr std::uint64_t kProcessVmMinBytes = UINT64_C(64) * UINT64_C(1024);
-  if (byte_count >= kProcessVmMinBytes && peer_pid > 0 &&
-      peer_vm_io_state.load(std::memory_order_acquire) >= 0) {
+  constexpr std::uint64_t kParallelStripeMinBytes = UINT64_C(2) * UINT64_C(1024) * UINT64_C(1024);
+  constexpr std::uint64_t kEightStripeMinBytes = UINT64_C(8) * UINT64_C(1024) * UINT64_C(1024);
+  constexpr std::uint64_t kPageBytes = UINT64_C(4096);
+  constexpr std::size_t kPreadFallbackStripes = 4U;
+
+  const std::uint64_t orig_byte_count = byte_count;
+  int vm_state = peer_vm_io_state.load(std::memory_order_acquire);
+
+  // Tier 1 probe: on first call >= 64 KiB, probe process_vm_readv/writev with a small
+  // page-aligned prefix (or full transfer if < 2 MiB) to latch 1 (supported) or -1 (fallback).
+  if (vm_state == 0 && byte_count >= kProcessVmMinBytes && peer_pid > 0) {
+    std::uint64_t probe_bytes = byte_count;
+    if (byte_count >= kParallelStripeMinBytes) {
+      const std::uint64_t misalign = address & (kPageBytes - UINT64_C(1));
+      probe_bytes = (misalign == 0U) ? kProcessVmMinBytes : (kProcessVmMinBytes - misalign);
+    }
     std::uint64_t completed = 0U;
-    bool fall_through = false;
-    while (completed < byte_count) {
-      const std::size_t chunk = static_cast<std::size_t>(
-          std::min<std::uint64_t>(byte_count - completed, UINT64_C(1) << 30U));
-      iovec local_iov{};
-      local_iov.iov_base = bytes + static_cast<std::size_t>(completed);
-      local_iov.iov_len = chunk;
-      iovec remote_iov{};
-      remote_iov.iov_base =
-          reinterpret_cast<void*>(static_cast<std::uintptr_t>(address + completed));
-      remote_iov.iov_len = chunk;
-      ssize_t transferred = -1;
-      do {
-        transferred = read_from_peer
-                          ? process_vm_readv(peer_pid, &local_iov, 1UL, &remote_iov, 1UL, 0UL)
-                          : process_vm_writev(peer_pid, &local_iov, 1UL, &remote_iov, 1UL, 0UL);
-      } while (transferred < 0 && errno == EINTR);
-      if (transferred > 0) {
-        completed += static_cast<std::uint64_t>(transferred);
-        continue;
-      }
-      const int err = (transferred < 0) ? errno : 0;
-      if (err == EPERM || err == ENOSYS) {
-        peer_vm_io_state.store(-1, std::memory_order_release);
-        fall_through = true;
-        break;
-      }
-      if (err == EFAULT) {
-        return MF_SHARED_INVALID_ARGUMENT;
-      }
-      fall_through = true;
-      break;
-    }
-    if (!fall_through) {
-      if (peer_vm_io_state.load(std::memory_order_relaxed) == 0) {
-        peer_vm_io_state.store(1, std::memory_order_release);
-      }
-      return MF_SHARED_SUCCESS;
-    }
-    if (completed > 0U) {
+    int err = 0;
+    if (copy_peer_vm_range(peer_pid, address, bytes, probe_bytes, read_from_peer, completed, err)) {
+      peer_vm_io_state.store(1, std::memory_order_release);
+      vm_state = 1;
       address += completed;
       bytes += static_cast<std::size_t>(completed);
       byte_count -= completed;
+      if (byte_count == 0U) {
+        return MF_SHARED_SUCCESS;
+      }
+    } else {
+      if (err == EPERM || err == ENOSYS) {
+        peer_vm_io_state.store(-1, std::memory_order_release);
+        vm_state = -1;
+      } else if (err == EFAULT) {
+        return MF_SHARED_INVALID_ARGUMENT;
+      } else {
+        vm_state = -1;
+      }
+      if (completed > 0U) {
+        address += completed;
+        bytes += static_cast<std::size_t>(completed);
+        byte_count -= completed;
+        if (byte_count == 0U) {
+          return MF_SHARED_SUCCESS;
+        }
+      }
     }
   }
 
-  // Tier 2: 4-stripe page-aligned parallel pread / pwrite (>= 2 MiB) via PeerCopyPool.
-  constexpr std::uint64_t kParallelStripeMinBytes = UINT64_C(2) * UINT64_C(1024) * UINT64_C(1024);
+  // Tier 1: Direct cross-process VM copy via process_vm_readv / process_vm_writev.
+  // For >= 2 MiB, stripe across PeerCopyPool (8 stripes >= 8 MiB, 4 stripes 2-8 MiB).
+  if (vm_state == 1 && peer_pid > 0) {
+    if (orig_byte_count >= kParallelStripeMinBytes &&
+        byte_count >= UINT64_C(1024) * UINT64_C(1024)) {
+      const std::size_t stripe_count =
+          (orig_byte_count >= kEightStripeMinBytes) ? PeerCopyPool::kTotalStripes
+                                                    : std::size_t{4U};
+      const std::uint64_t raw_stripe =
+          byte_count / static_cast<std::uint64_t>(stripe_count);
+      const std::uint64_t aligned_stripe = (raw_stripe / kPageBytes) * kPageBytes;
+      const std::uint64_t misalignment = address & (kPageBytes - UINT64_C(1));
+      const std::uint64_t first_stripe =
+          (aligned_stripe > misalignment) ? (aligned_stripe - misalignment) : aligned_stripe;
+      std::array<PeerCopyPool::StripeTask, PeerCopyPool::kTotalStripes> tasks{};
+      std::uint64_t off = 0U;
+      for (std::size_t i = 0U; i < stripe_count; ++i) {
+        const std::uint64_t len = (i == 0U)
+                                      ? first_stripe
+                                      : ((i + 1U == stripe_count) ? (byte_count - off)
+                                                                  : aligned_stripe);
+        tasks[i] = PeerCopyPool::StripeTask{
+            .fd = fd,
+            .peer_pid = peer_pid,
+            .address = address + off,
+            .bytes = bytes + static_cast<std::size_t>(off),
+            .local_src = nullptr,
+            .byte_count = len,
+            .read_from_peer = read_from_peer,
+            .use_process_vm = true,
+            .is_local_copy = false,
+            .status = MF_SHARED_SUCCESS,
+        };
+        off += len;
+      }
+      return copy_pool.execute(std::span<PeerCopyPool::StripeTask>(tasks.data(), stripe_count));
+    }
+    if (byte_count >= kProcessVmMinBytes) {
+      std::uint64_t completed = 0U;
+      int err = 0;
+      if (copy_peer_vm_range(peer_pid, address, bytes, byte_count, read_from_peer, completed,
+                             err)) {
+        return MF_SHARED_SUCCESS;
+      }
+      if (err == EPERM || err == ENOSYS) {
+        peer_vm_io_state.store(-1, std::memory_order_release);
+      } else if (err == EFAULT) {
+        return MF_SHARED_INVALID_ARGUMENT;
+      }
+      if (completed > 0U) {
+        address += completed;
+        bytes += static_cast<std::size_t>(completed);
+        byte_count -= completed;
+        if (byte_count == 0U) {
+          return MF_SHARED_SUCCESS;
+        }
+      }
+    }
+  }
+
+  // Tier 2: 4-stripe page-aligned parallel pread / pwrite (>= 2 MiB) via PeerCopyPool
+  // (capped at 4 stripes to avoid /proc/<pid>/mem mmap_lock contention).
   if (byte_count >= kParallelStripeMinBytes) {
-    constexpr std::uint64_t kPageBytes = UINT64_C(4096);
-    const std::uint64_t raw_stripe = byte_count / static_cast<std::uint64_t>(PeerCopyPool::kTotalStripes);
+    const std::uint64_t raw_stripe =
+        byte_count / static_cast<std::uint64_t>(kPreadFallbackStripes);
     const std::uint64_t aligned_stripe = (raw_stripe / kPageBytes) * kPageBytes;
     const std::uint64_t misalignment = address & (kPageBytes - UINT64_C(1));
     const std::uint64_t first_stripe =
         (aligned_stripe > misalignment) ? (aligned_stripe - misalignment) : aligned_stripe;
-    std::array<PeerCopyPool::StripeTask, PeerCopyPool::kTotalStripes> tasks{};
+    std::array<PeerCopyPool::StripeTask, kPreadFallbackStripes> tasks{};
     std::uint64_t off = 0U;
-    for (std::size_t i = 0U; i < PeerCopyPool::kTotalStripes; ++i) {
+    for (std::size_t i = 0U; i < kPreadFallbackStripes; ++i) {
       const std::uint64_t len = (i == 0U)
                                     ? first_stripe
-                                    : ((i + 1U == PeerCopyPool::kTotalStripes)
+                                    : ((i + 1U == kPreadFallbackStripes)
                                            ? (byte_count - off)
                                            : aligned_stripe);
       tasks[i] = PeerCopyPool::StripeTask{
           .fd = fd,
+          .peer_pid = 0,
           .address = address + off,
           .bytes = bytes + static_cast<std::size_t>(off),
+          .local_src = nullptr,
           .byte_count = len,
           .read_from_peer = read_from_peer,
+          .use_process_vm = false,
+          .is_local_copy = false,
           .status = MF_SHARED_SUCCESS,
       };
       off += len;

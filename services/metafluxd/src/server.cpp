@@ -27,13 +27,13 @@ Session::Session(UniqueFd peer, ucred credentials, std::shared_ptr<CpuExecutionE
   if (nvme_supervisor_ != nullptr && nvme_supervisor_->active()) {
     nvme_tier_enabled_ = true;
     nvme_policy_ = nvme_supervisor_->policy();
-    const std::uint64_t tripled_l2 =
+    const std::uint64_t quad_l2 =
         (nvme_policy_.l2_budget_bytes >
-         std::numeric_limits<std::uint64_t>::max() / UINT64_C(3))
+         std::numeric_limits<std::uint64_t>::max() / UINT64_C(4))
             ? std::numeric_limits<std::uint64_t>::max()
-            : (nvme_policy_.l2_budget_bytes * UINT64_C(3));
+            : (nvme_policy_.l2_budget_bytes * UINT64_C(4));
     const std::uint64_t pool_cap = std::clamp<std::uint64_t>(
-        tripled_l2,
+        quad_l2,
         UINT64_C(128) * UINT64_C(1024) * UINT64_C(1024),
         UINT64_C(512) * UINT64_C(1024) * UINT64_C(1024));
     l2_slab_pool_.configure(pool_cap);
@@ -363,14 +363,17 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
         const std::span<const std::uint64_t> cur_span(
             pending_post_launch_prefetch_.cur_targets.data(),
             pending_post_launch_prefetch_.cur_target_count);
-        launch_group_markov_.record(
-            LaunchGroupKey{0U, last_launch_anchor_id_, last_launch_group_sig_}, cur_span,
-            group_sig);
         if (prev_launch_anchor_id_ != 0U) {
           launch_group_markov_.record(
               LaunchGroupKey{prev_launch_anchor_id_, last_launch_anchor_id_,
                              last_launch_group_sig_},
               cur_span, group_sig);
+        }
+        if (group_sig == last_launch_group_sig_ ||
+            !launch_group_markov_.has_order1(last_launch_anchor_id_, last_launch_group_sig_)) {
+          launch_group_markov_.record(
+              LaunchGroupKey{0U, last_launch_anchor_id_, last_launch_group_sig_}, cur_span,
+              group_sig);
         }
         prev_launch_anchor_id_ = last_launch_anchor_id_;
         last_launch_anchor_id_ = cur_anchor;

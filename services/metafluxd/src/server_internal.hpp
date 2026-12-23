@@ -177,15 +177,19 @@ private:
 
 class PeerCopyPool final {
 public:
-  static constexpr std::size_t kWorkerCount = 3U;
+  static constexpr std::size_t kWorkerCount = 7U;
   static constexpr std::size_t kTotalStripes = kWorkerCount + 1U;
 
   struct StripeTask final {
     int fd = -1;
+    pid_t peer_pid = 0;
     std::uint64_t address = 0U;
     std::uint8_t* bytes = nullptr;
+    const std::uint8_t* local_src = nullptr;
     std::uint64_t byte_count = 0U;
     bool read_from_peer = false;
+    bool use_process_vm = false;
+    bool is_local_copy = false;
     mf_shared_status_v1 status = MF_SHARED_SUCCESS;
   };
 
@@ -195,6 +199,7 @@ public:
   PeerCopyPool& operator=(const PeerCopyPool&) = delete;
 
   [[nodiscard]] mf_shared_status_v1 execute(std::span<StripeTask> tasks) noexcept;
+  void copy_local(void* dst, const void* src, std::size_t byte_count) noexcept;
   void shutdown() noexcept;
 
 private:
@@ -753,8 +758,8 @@ struct CompletedSpill final {
 // BEFORE calling NvmeTierSupervisor::put_tensor(); zero lock nesting with NvmePrefetcher::mu_.
 class NvmeSpiller final {
 public:
-  static constexpr std::size_t kMaxSlots = 12U;
-  static constexpr std::size_t kWorkerCount = 3U;
+  static constexpr std::size_t kMaxSlots = 16U;
+  static constexpr std::size_t kWorkerCount = 4U;
 
   NvmeSpiller() = default;
   ~NvmeSpiller() { shutdown(); }
@@ -843,14 +848,17 @@ struct LaunchGroupKey final {
   [[nodiscard]] bool operator==(const LaunchGroupKey&) const noexcept = default;
 };
 
-// Compact 2nd-order context-tagged launch-group Markov predictor (with 1st-order fallback)
+// Split 2nd-order + 1st-order context-tagged launch-group Markov predictor
 // mapping (prev_anchor, cur_anchor, group_sig) -> up to 6 target object IDs.
+// Lazily heap-allocated (0 B heap when NVMe tiering is unused).
 class LaunchGroupMarkov final {
 public:
   static constexpr std::size_t kMaxTargets = 6U;
-  static constexpr std::size_t kCapacity = 1024U;
-  static constexpr std::size_t kWays = 4U;
-  static constexpr std::size_t kSets = kCapacity / kWays;
+  static constexpr std::size_t kWays = 8U;
+  static constexpr std::size_t kOrder1Sets = 1024U;
+  static constexpr std::size_t kOrder2Sets = 1024U;
+  static constexpr std::size_t kOrder1Capacity = kOrder1Sets * kWays;
+  static constexpr std::size_t kOrder2Capacity = kOrder2Sets * kWays;
 
   struct Entry final {
     LaunchGroupKey key{};
@@ -859,6 +867,11 @@ public:
     std::uint32_t lru_tick = 0U;
     std::uint8_t target_count = 0U;
     bool valid = false;
+  };
+
+  struct LookupResult final {
+    const Entry* entry = nullptr;
+    bool is_order2 = false;
   };
 
   [[nodiscard]] static constexpr std::uint32_t encode_anchor(std::uint64_t object_id) noexcept {
@@ -871,18 +884,39 @@ public:
     return mixed != 0U ? mixed : 1U;
   }
 
+  [[nodiscard]] bool has_order1(std::uint32_t cur_anchor, std::uint32_t group_sig) const noexcept {
+    if (cur_anchor == 0U || order1_entries_ == nullptr) {
+      return false;
+    }
+    const LaunchGroupKey key{0U, cur_anchor, group_sig};
+    const std::size_t base = set_index(key, kOrder1Sets) * kWays;
+    for (std::size_t w = 0U; w < kWays; ++w) {
+      const Entry& e = order1_entries_[base + w];
+      if (e.valid && e.key == key) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   void record(const LaunchGroupKey& key, std::span<const std::uint64_t> targets,
               std::uint32_t next_group_sig) noexcept {
     if (key.cur_anchor == 0U || targets.empty()) {
       return;
     }
-    const std::size_t base = set_index(key) * kWays;
+    const bool is_order2 = (key.prev_anchor != 0U);
+    Entry* table = is_order2 ? ensure_order2_table() : ensure_order1_table();
+    if (table == nullptr) {
+      return;
+    }
+    const std::size_t num_sets = is_order2 ? kOrder2Sets : kOrder1Sets;
+    const std::size_t base = set_index(key, num_sets) * kWays;
     const std::uint32_t tick = ++clock_;
     std::size_t victim = base;
     bool found_empty = false;
     std::uint32_t oldest = std::numeric_limits<std::uint32_t>::max();
     for (std::size_t w = 0U; w < kWays; ++w) {
-      Entry& e = entries_[base + w];
+      Entry& e = table[base + w];
       if (e.valid && e.key == key) {
         victim = base + w;
         break;
@@ -897,7 +931,7 @@ public:
         victim = base + w;
       }
     }
-    Entry& dst = entries_[victim];
+    Entry& dst = table[victim];
     dst.key = key;
     dst.next_group_sig = next_group_sig;
     const std::size_t count = std::min<std::size_t>(targets.size(), kMaxTargets);
@@ -912,40 +946,61 @@ public:
     dst.valid = true;
   }
 
-  [[nodiscard]] const Entry* lookup(std::uint32_t prev_anchor, std::uint32_t cur_anchor,
+  [[nodiscard]] LookupResult lookup(std::uint32_t prev_anchor, std::uint32_t cur_anchor,
                                     std::uint32_t group_sig) noexcept {
     if (cur_anchor == 0U) {
-      return nullptr;
+      return LookupResult{};
     }
-    if (prev_anchor != 0U) {
-      if (Entry* hit = find_exact(LaunchGroupKey{prev_anchor, cur_anchor, group_sig});
+    if (prev_anchor != 0U && order2_entries_ != nullptr) {
+      if (Entry* hit = find_exact(order2_entries_.get(), kOrder2Sets,
+                                  LaunchGroupKey{prev_anchor, cur_anchor, group_sig});
           hit != nullptr) {
         hit->lru_tick = ++clock_;
-        return hit;
+        return LookupResult{hit, true};
       }
     }
-    if (Entry* hit = find_exact(LaunchGroupKey{0U, cur_anchor, group_sig}); hit != nullptr) {
-      hit->lru_tick = ++clock_;
-      return hit;
+    if (order1_entries_ != nullptr) {
+      if (Entry* hit = find_exact(order1_entries_.get(), kOrder1Sets,
+                                  LaunchGroupKey{0U, cur_anchor, group_sig});
+          hit != nullptr) {
+        hit->lru_tick = ++clock_;
+        return LookupResult{hit, false};
+      }
     }
-    return nullptr;
+    return LookupResult{};
   }
 
 private:
-  [[nodiscard]] static std::size_t set_index(const LaunchGroupKey& key) noexcept {
+  [[nodiscard]] static std::size_t set_index(const LaunchGroupKey& key,
+                                             std::size_t num_sets) noexcept {
     std::uint64_t h = static_cast<std::uint64_t>(key.prev_anchor) * UINT64_C(0x9E3779B97F4A7C15);
     h ^= static_cast<std::uint64_t>(key.cur_anchor) * UINT64_C(0xBF58476D1CE4E5B9);
     h ^= static_cast<std::uint64_t>(key.group_sig) * UINT64_C(0x94D049BB133111EB);
     h ^= h >> 30U;
     h *= UINT64_C(0xBF58476D1CE4E5B9);
     h ^= h >> 27U;
-    return static_cast<std::size_t>(h & (kSets - 1U));
+    return static_cast<std::size_t>(h & static_cast<std::uint64_t>(num_sets - 1U));
   }
 
-  [[nodiscard]] Entry* find_exact(const LaunchGroupKey& key) noexcept {
-    const std::size_t base = set_index(key) * kWays;
+  [[nodiscard]] Entry* ensure_order1_table() noexcept {
+    if (order1_entries_ == nullptr) {
+      order1_entries_.reset(new (std::nothrow) Entry[kOrder1Capacity]{});
+    }
+    return order1_entries_.get();
+  }
+
+  [[nodiscard]] Entry* ensure_order2_table() noexcept {
+    if (order2_entries_ == nullptr) {
+      order2_entries_.reset(new (std::nothrow) Entry[kOrder2Capacity]{});
+    }
+    return order2_entries_.get();
+  }
+
+  [[nodiscard]] static Entry* find_exact(Entry* table, std::size_t num_sets,
+                                         const LaunchGroupKey& key) noexcept {
+    const std::size_t base = set_index(key, num_sets) * kWays;
     for (std::size_t w = 0U; w < kWays; ++w) {
-      Entry& e = entries_[base + w];
+      Entry& e = table[base + w];
       if (e.valid && e.key == key) {
         return &e;
       }
@@ -953,7 +1008,8 @@ private:
     return nullptr;
   }
 
-  std::array<Entry, kCapacity> entries_{};
+  std::unique_ptr<Entry[]> order1_entries_;
+  std::unique_ptr<Entry[]> order2_entries_;
   std::uint32_t clock_ = 0U;
 };
 
