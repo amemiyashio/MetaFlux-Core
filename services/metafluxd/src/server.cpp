@@ -37,18 +37,19 @@ Session::Session(UniqueFd peer, ucred credentials, std::shared_ptr<CpuExecutionE
         UINT64_C(128) * UINT64_C(1024) * UINT64_C(1024),
         UINT64_C(512) * UINT64_C(1024) * UINT64_C(1024));
     l2_slab_pool_.configure(pool_cap);
+    l1_resident_objects_.reserve(64U);
     l2_resident_objects_.reserve(64U);
     pending_post_launch_prefetch_.deferred_refs.reserve(8U);
     constexpr std::uint64_t kSmallL2ThresholdBytes =
         UINT64_C(64) * UINT64_C(1024) * UINT64_C(1024);
     constexpr std::uint64_t kPrefetchSlotUnitBytes =
-        UINT64_C(32) * UINT64_C(1024) * UINT64_C(1024);
+        UINT64_C(24) * UINT64_C(1024) * UINT64_C(1024);
     nvme_prefetch_slots_ =
         (nvme_policy_.l2_budget_bytes <= kSmallL2ThresholdBytes)
             ? std::size_t{2U}
             : std::clamp<std::size_t>(
                   static_cast<std::size_t>(nvme_policy_.l2_budget_bytes / kPrefetchSlotUnitBytes),
-                  std::size_t{4U}, NvmePrefetcher::kMaxSlots);
+                  std::size_t{5U}, NvmePrefetcher::kMaxSlots);
     if (const char* pf = std::getenv("METAFLUX_NVME_PREFETCH_SLOTS");
         pf != nullptr && pf[0] >= '0' && pf[0] <= '9') {
       char* end = nullptr;
@@ -170,12 +171,17 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
       }
     }
     std::size_t tiered_non_discard_count = 0U;
+    const std::uint64_t markov_min_bytes =
+        std::max<std::uint64_t>(nvme_policy_.min_tier_bytes,
+                                nvme_policy_.l2_budget_bytes / UINT64_C(16));
     for (const auto& ref : unique_refs) {
       if (!ref.discard_ok && ref.object->memory_tier != MemoryTier::kNone &&
           ref.object->logical_byte_size >= nvme_policy_.min_tier_bytes) {
         ++tiered_non_discard_count;
         const bool l2_or_l3_candidate =
-            (ref.object->memory_tier != MemoryTier::kL1Gpu) || ref.object->nvme_spilled;
+            ((ref.object->memory_tier != MemoryTier::kL1Gpu) || ref.object->nvme_spilled) &&
+            (ref.object->memory_tier == MemoryTier::kL3Nvme || ref.object->nvme_spilled ||
+             ref.object->logical_byte_size >= markov_min_bytes);
         if (l2_or_l3_candidate &&
             pending_post_launch_prefetch_.cur_target_count < LaunchGroupMarkov::kMaxTargets) {
           if (ref.writable) {
@@ -398,8 +404,15 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
     if (uses_l2_tier) {
       ++unflushed_l2_launches_;
       unflushed_l2_pinned_bytes_ += launch_l2_pinned_bytes;
-      if (unflushed_l2_launches_ >= kL2FlushBatchLimit ||
-          unflushed_l2_pinned_bytes_ >= nvme_policy_.l2_budget_bytes / UINT64_C(2)) {
+      constexpr std::uint64_t kSmallL2ThresholdBytes =
+          UINT64_C(64) * UINT64_C(1024) * UINT64_C(1024);
+      const bool large_l2 = (nvme_policy_.l2_budget_bytes > kSmallL2ThresholdBytes);
+      const std::uint32_t l2_launch_limit = large_l2 ? UINT32_C(2) : kL2FlushBatchLimit;
+      const std::uint64_t l2_byte_limit =
+          large_l2 ? (nvme_policy_.l2_budget_bytes / UINT64_C(4))
+                   : (nvme_policy_.l2_budget_bytes / UINT64_C(2));
+      if (unflushed_l2_launches_ >= l2_launch_limit ||
+          unflushed_l2_pinned_bytes_ >= l2_byte_limit) {
         pending_l2_flush_ = true;
       }
     }

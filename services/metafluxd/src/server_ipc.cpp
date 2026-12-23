@@ -98,6 +98,15 @@ namespace {
 }
 
 [[nodiscard]] mf_shared_status_v1 run_stripe_task(const PeerCopyPool::StripeTask& task) noexcept {
+  if (task.is_local_zero) {
+    if (task.bytes == nullptr) {
+      return MF_SHARED_INVALID_ARGUMENT;
+    }
+    if (task.byte_count > 0U) {
+      std::memset(task.bytes, 0, static_cast<std::size_t>(task.byte_count));
+    }
+    return MF_SHARED_SUCCESS;
+  }
   if (task.is_local_copy) {
     if (task.bytes == nullptr || task.local_src == nullptr) {
       return MF_SHARED_INVALID_ARGUMENT;
@@ -181,7 +190,7 @@ void PeerCopyPool::shutdown() noexcept {
   stop_ = false;
   current_tasks_ = nullptr;
   active_workers_ = 0U;
-  remaining_workers_ = 0U;
+  remaining_workers_.store(0U, std::memory_order_release);
 }
 
 void PeerCopyPool::worker_loop(std::size_t worker_idx) noexcept {
@@ -200,14 +209,9 @@ void PeerCopyPool::worker_loop(std::size_t worker_idx) noexcept {
       task = &current_tasks_[worker_idx + 1U];
     }
     task->status = run_stripe_task(*task);
-    {
+    if (remaining_workers_.fetch_sub(1U, std::memory_order_acq_rel) == 1U) {
       std::lock_guard<std::mutex> lock(mu_);
-      if (remaining_workers_ > 0U) {
-        --remaining_workers_;
-      }
-      if (remaining_workers_ == 0U) {
-        cv_done_.notify_one();
-      }
+      cv_done_.notify_one();
     }
   }
 }
@@ -231,16 +235,18 @@ mf_shared_status_v1 PeerCopyPool::execute(std::span<StripeTask> tasks) noexcept 
     std::lock_guard<std::mutex> lock(mu_);
     current_tasks_ = tasks.data();
     active_workers_ = worker_tasks;
-    remaining_workers_ = worker_tasks;
+    remaining_workers_.store(worker_tasks, std::memory_order_release);
     ++batch_gen_;
   }
   cv_worker_.notify_all();
 
   tasks[0].status = run_stripe_task(tasks[0]);
 
-  {
+  if (remaining_workers_.load(std::memory_order_acquire) != 0U) {
     std::unique_lock<std::mutex> lock(mu_);
-    cv_done_.wait(lock, [&]() { return remaining_workers_ == 0U; });
+    cv_done_.wait(lock, [&]() {
+      return remaining_workers_.load(std::memory_order_acquire) == 0U;
+    });
     current_tasks_ = nullptr;
     active_workers_ = 0U;
   }
@@ -285,6 +291,46 @@ void PeerCopyPool::copy_local(void* dst, const void* src, std::size_t byte_count
         .read_from_peer = false,
         .use_process_vm = false,
         .is_local_copy = true,
+        .is_local_zero = false,
+        .status = MF_SHARED_SUCCESS,
+    };
+    off += len;
+  }
+  (void)execute(tasks);
+}
+
+void PeerCopyPool::zero_local(void* dst, std::size_t byte_count) noexcept {
+  if (dst == nullptr || byte_count == 0U) {
+    return;
+  }
+  constexpr std::size_t kParallelLocalMinBytes = 2U * 1024U * 1024U;
+  constexpr std::size_t kStripeAlign = 4096U;
+  if (byte_count < kParallelLocalMinBytes) {
+    std::memset(dst, 0, byte_count);
+    return;
+  }
+  const std::size_t raw_stripe = byte_count / kTotalStripes;
+  const std::size_t aligned_stripe = (raw_stripe / kStripeAlign) * kStripeAlign;
+  if (aligned_stripe == 0U) {
+    std::memset(dst, 0, byte_count);
+    return;
+  }
+  auto* dst_u8 = static_cast<std::uint8_t*>(dst);
+  std::array<StripeTask, kTotalStripes> tasks{};
+  std::size_t off = 0U;
+  for (std::size_t i = 0U; i < kTotalStripes; ++i) {
+    const std::size_t len = (i + 1U == kTotalStripes) ? (byte_count - off) : aligned_stripe;
+    tasks[i] = StripeTask{
+        .fd = -1,
+        .peer_pid = 0,
+        .address = 0U,
+        .bytes = dst_u8 + off,
+        .local_src = nullptr,
+        .byte_count = static_cast<std::uint64_t>(len),
+        .read_from_peer = false,
+        .use_process_vm = false,
+        .is_local_copy = false,
+        .is_local_zero = true,
         .status = MF_SHARED_SUCCESS,
     };
     off += len;
@@ -380,6 +426,7 @@ void PeerCopyPool::copy_local(void* dst, const void* src, std::size_t byte_count
             .read_from_peer = read_from_peer,
             .use_process_vm = true,
             .is_local_copy = false,
+            .is_local_zero = false,
             .status = MF_SHARED_SUCCESS,
         };
         off += len;
@@ -436,6 +483,7 @@ void PeerCopyPool::copy_local(void* dst, const void* src, std::size_t byte_count
           .read_from_peer = read_from_peer,
           .use_process_vm = false,
           .is_local_copy = false,
+          .is_local_zero = false,
           .status = MF_SHARED_SUCCESS,
       };
       off += len;

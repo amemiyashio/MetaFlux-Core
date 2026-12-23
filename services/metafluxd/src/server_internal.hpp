@@ -190,6 +190,7 @@ public:
     bool read_from_peer = false;
     bool use_process_vm = false;
     bool is_local_copy = false;
+    bool is_local_zero = false;
     mf_shared_status_v1 status = MF_SHARED_SUCCESS;
   };
 
@@ -200,6 +201,7 @@ public:
 
   [[nodiscard]] mf_shared_status_v1 execute(std::span<StripeTask> tasks) noexcept;
   void copy_local(void* dst, const void* src, std::size_t byte_count) noexcept;
+  void zero_local(void* dst, std::size_t byte_count) noexcept;
   void shutdown() noexcept;
 
 private:
@@ -213,7 +215,7 @@ private:
   bool stop_ = false;
   std::uint64_t batch_gen_ = 0U;
   std::size_t active_workers_ = 0U;
-  std::size_t remaining_workers_ = 0U;
+  std::atomic<std::size_t> remaining_workers_{0U};
   StripeTask* current_tasks_ = nullptr;
   std::array<std::thread, kWorkerCount> workers_{};
 };
@@ -651,14 +653,14 @@ struct PrefetchSlot final {
   L2SlabPool::Entry entry;
 };
 
-// Safe 2-6 slot background lookahead async NVMe prefetcher.
+// Safe 2-8 slot background lookahead async NVMe prefetcher.
 // Thread-safety invariant: worker_ NEVER touches Session::objects_, runtime_session_,
 // L2SlabPool, DeviceBuffer::reset(), or AnonymousHostSlab::reset(), and drops mu_
 // BEFORE calling NvmeTierSupervisor::get_tensor().
 class NvmePrefetcher final {
 public:
-  static constexpr std::size_t kMaxSlots = 6U;
-  static constexpr std::size_t kWorkerCount = 3U;
+  static constexpr std::size_t kMaxSlots = 8U;
+  static constexpr std::size_t kWorkerCount = 4U;
 
   NvmePrefetcher() = default;
   ~NvmePrefetcher() { shutdown(); }
@@ -758,7 +760,7 @@ struct CompletedSpill final {
 // BEFORE calling NvmeTierSupervisor::put_tensor(); zero lock nesting with NvmePrefetcher::mu_.
 class NvmeSpiller final {
 public:
-  static constexpr std::size_t kMaxSlots = 16U;
+  static constexpr std::size_t kMaxSlots = 24U;
   static constexpr std::size_t kWorkerCount = 4U;
 
   NvmeSpiller() = default;
@@ -855,8 +857,8 @@ class LaunchGroupMarkov final {
 public:
   static constexpr std::size_t kMaxTargets = 6U;
   static constexpr std::size_t kWays = 8U;
-  static constexpr std::size_t kOrder1Sets = 1024U;
-  static constexpr std::size_t kOrder2Sets = 1024U;
+  static constexpr std::size_t kOrder1Sets = 2048U;
+  static constexpr std::size_t kOrder2Sets = 2048U;
   static constexpr std::size_t kOrder1Capacity = kOrder1Sets * kWays;
   static constexpr std::size_t kOrder2Capacity = kOrder2Sets * kWays;
 
@@ -1037,6 +1039,7 @@ struct Object final {
   std::int16_t l3_confirmed_stride = 0;
   bool nvme_spilled = false;
   bool nvme_dirty = false;
+  bool nvme_zero_backed = false;
   bool nvme_spill_in_flight = false;
   bool nvme_mutated_after_spill = false;
   bool l3_first_spill_recorded = false;
@@ -1241,6 +1244,8 @@ private:
     std::uint64_t async_spill_reclaims = 0U;
     std::uint64_t zero_sync_evicts = 0U;
     std::uint64_t l3_load_skips = 0U;
+    std::uint64_t nvme_zero_elided_writes = 0U;
+    std::uint64_t nvme_zero_elided_reads = 0U;
   };
   static constexpr std::size_t kStrideStreamCount = 8U;
   struct StrideStream final {
@@ -1322,6 +1327,8 @@ private:
   void evict_l2_to_l3(std::uint64_t needed_bytes, std::uint64_t exclude_id = 0U) noexcept;
   void proactive_writeback_cold_dirty_l2(std::span<const std::uint64_t> exclude_ids = {},
                                          bool bulk_cold_load = false) noexcept;
+  void track_l1_enter(Object* obj) noexcept;
+  void track_l1_exit(Object* obj) noexcept;
   void track_l2_enter(Object* obj) noexcept;
   void track_l2_exit(Object* obj) noexcept;
   [[nodiscard]] mf_shared_status_v1 ensure_object_resident(
@@ -1432,6 +1439,7 @@ private:
   std::uint64_t l1_used_bytes_ = 0U;
   std::uint64_t l2_used_bytes_ = 0U;
   std::uint64_t l3_used_bytes_ = 0U;
+  std::vector<Object*> l1_resident_objects_;
   std::vector<Object*> l2_resident_objects_;
   std::uint64_t tier_clock_ = 0U;
   std::uint64_t last_l1_promotion_clock_ = 0U;

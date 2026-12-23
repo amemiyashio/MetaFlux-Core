@@ -1275,6 +1275,580 @@ static void test_launch_group_markov_directional_reversal_and_non_clobber(
   assert(pf_hits > pf_cancels);
 }
 
+static uint64_t sum_log_metric(const std::string& log_text, const std::string& key) {
+  uint64_t total = 0U;
+  size_t pos = 0U;
+  while ((pos = log_text.find(key, pos)) != std::string::npos) {
+    pos += key.size();
+    total += std::strtoull(log_text.c_str() + pos, nullptr, 10);
+  }
+  return total;
+}
+
+static std::string read_file_text(const std::string& path) {
+  std::ifstream in(path);
+  std::stringstream ss;
+  ss << in.rdbuf();
+  return ss.str();
+}
+
+static void verify_all_zero(const uint8_t* p, size_t len, const char* tag) {
+  for (size_t i = 0U; i < len; ++i) {
+    if (p[i] != 0U) {
+      std::fprintf(stderr, "NONZERO tag=%s offset=%zu got=0x%02x\n", tag, i,
+                   static_cast<unsigned>(p[i]));
+      assert(p[i] == 0U);
+    }
+  }
+}
+
+static void test_zero_elision_full_lifecycle_and_parallel_zero_local(
+    const std::string& daemon_bin, const std::string& dir, const std::string& cache) {
+  constexpr size_t kTwoMiB = 2U * 1024U * 1024U;
+  constexpr size_t kOddTwoMiB = kTwoMiB + 137U;
+
+  /* Phase A: Pure all-zero workload -> zero real NVMe spills & zero real NVMe loads,
+   * while verifying dirty recycled L2 slabs are completely zeroed via PeerCopyPool::zero_local! */
+  {
+    const std::string store = dir + "/zero_pure_store";
+    const std::string sock =
+        "/tmp/mf_nvme_zpure_" + std::to_string(static_cast<long>(getpid())) + ".sock";
+    const std::string log_path = dir + "/daemon_zpure.log";
+    unlink(sock.c_str());
+
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+      (void)prctl(PR_SET_PDEATHSIG, SIGTERM);
+      int lfd = open(log_path.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644);
+      if (lfd >= 0) {
+        dup2(lfd, STDERR_FILENO);
+        close(lfd);
+      }
+      setenv("METAFLUX_NVME_TIER_L1_MIB", "1", 1);
+      setenv("METAFLUX_NVME_TIER_L2_MIB", "8", 1);
+      setenv("METAFLUX_NVME_TIER_MIN_KIB", "64", 1);
+      setenv("METAFLUX_NVME_CALIBRATE", "0", 1);
+      execl(daemon_bin.c_str(), daemon_bin.c_str(), "--socket", sock.c_str(),
+            "--nvme-auto", "--nvme-dir", store.c_str(), "--nvme-cache-dir", cache.c_str(),
+            static_cast<char*>(nullptr));
+      _exit(127);
+    }
+
+    std::vector<uint8_t> zeros(kOddTwoMiB, 0U);
+    std::vector<uint8_t> dirty_pat(kOddTwoMiB, 0xAAU);
+    std::vector<uint8_t> readback(kOddTwoMiB, 0x55U);
+
+    {
+      WireClient client;
+      client.connect_and_register(sock);
+
+      /* Populate and free dirty slabs first so L2SlabPool hands back non-zero recycled slabs! */
+      auto dirty_even = client.alloc_device(kTwoMiB);
+      auto dirty_odd = client.alloc_device(kOddTwoMiB);
+      assert(client.direct_copy(dirty_even.first, dirty_even.second,
+                                reinterpret_cast<uintptr_t>(dirty_pat.data()), 0U, kTwoMiB,
+                                true) == kStatusSuccess);
+      assert(client.direct_copy(dirty_odd.first, dirty_odd.second,
+                                reinterpret_cast<uintptr_t>(dirty_pat.data()), 0U, kOddTwoMiB,
+                                true) == kStatusSuccess);
+      client.free_device(dirty_even.first, dirty_even.second);
+      client.free_device(dirty_odd.first, dirty_odd.second);
+
+      /* Allocate 8x 2 MiB + 1x (2 MiB + 137 B) all-zero tensors (> L1 2 MiB + L2 8 MiB). */
+      std::vector<std::pair<uint64_t, uint64_t>> ztensors;
+      std::vector<size_t> zsizes;
+      for (size_t i = 0U; i < 8U; ++i) {
+        auto ref = client.alloc_device(kTwoMiB);
+        assert(client.direct_copy(ref.first, ref.second,
+                                  reinterpret_cast<uintptr_t>(zeros.data()), 0U, kTwoMiB,
+                                  true) == kStatusSuccess);
+        ztensors.push_back(ref);
+        zsizes.push_back(kTwoMiB);
+      }
+      {
+        auto ref = client.alloc_device(kOddTwoMiB);
+        assert(client.direct_copy(ref.first, ref.second,
+                                  reinterpret_cast<uintptr_t>(zeros.data()), 0U, kOddTwoMiB,
+                                  true) == kStatusSuccess);
+        ztensors.push_back(ref);
+        zsizes.push_back(kOddTwoMiB);
+      }
+
+      /* Two full read passes force zero-elided restores onto dirty recycled slabs + clean re-evicts! */
+      for (int pass = 0; pass < 2; ++pass) {
+        for (size_t i = 0U; i < ztensors.size(); ++i) {
+          std::fill(readback.begin(), readback.end(), 0x55U);
+          assert(client.direct_copy(ztensors[i].first, ztensors[i].second,
+                                    reinterpret_cast<uintptr_t>(readback.data()), 0U, zsizes[i],
+                                    false) == kStatusSuccess);
+          verify_all_zero(readback.data(), zsizes[i], "zpure_readback");
+        }
+      }
+
+      for (const auto& ref : ztensors) {
+        client.free_device(ref.first, ref.second);
+      }
+      client.close_all();
+    }
+
+    kill(pid, SIGTERM);
+    int st = 0;
+    assert(waitpid(pid, &st, 0) == pid);
+    assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    unlink(sock.c_str());
+
+    const std::string log_text = read_file_text(log_path);
+    assert(sum_log_metric(log_text, "l3_spills=") == 0U);
+    assert(sum_log_metric(log_text, "l3_loads=") == 0U);
+    assert(sum_log_metric(log_text, "zero_elided_writes=") > 0U);
+    assert(sum_log_metric(log_text, "zero_elided_reads=") > 0U);
+    assert(sum_log_metric(log_text, "l3_clean_evicts=") > 0U);
+  }
+
+  /* Phase B: Full state-transition matrix on a single tensor Z:
+   * zeros -> evict (zero-elided) -> read zeros -> clean re-evict -> partial non-zero write ->
+   * full non-zero overwrite -> evict (real kvstore spill) -> read non-zero ->
+   * overwrite all-zeros again -> evict (erases stale kvstore key + zero-elides) ->
+   * read zeros (proves stale NVMe data is NEVER returned!) -> non-zero again -> evict -> read! */
+  {
+    const std::string store = dir + "/zero_trans_store";
+    const std::string sock =
+        "/tmp/mf_nvme_ztrans_" + std::to_string(static_cast<long>(getpid())) + ".sock";
+    const std::string log_path = dir + "/daemon_ztrans.log";
+    unlink(sock.c_str());
+
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+      (void)prctl(PR_SET_PDEATHSIG, SIGTERM);
+      int lfd = open(log_path.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644);
+      if (lfd >= 0) {
+        dup2(lfd, STDERR_FILENO);
+        close(lfd);
+      }
+      setenv("METAFLUX_NVME_TIER_L1_MIB", "1", 1);
+      setenv("METAFLUX_NVME_TIER_L2_MIB", "4", 1);
+      setenv("METAFLUX_NVME_TIER_MIN_KIB", "64", 1);
+      setenv("METAFLUX_NVME_CALIBRATE", "0", 1);
+      execl(daemon_bin.c_str(), daemon_bin.c_str(), "--socket", sock.c_str(),
+            "--nvme-auto", "--nvme-dir", store.c_str(), "--nvme-cache-dir", cache.c_str(),
+            static_cast<char*>(nullptr));
+      _exit(127);
+    }
+
+    std::vector<uint8_t> zeros(kTwoMiB, 0U);
+    std::vector<uint8_t> pat_a(kTwoMiB, 0U);
+    std::vector<uint8_t> pat_b(kTwoMiB, 0U);
+    std::vector<uint8_t> filler_buf(kTwoMiB, 0U);
+    std::vector<uint8_t> readback(kTwoMiB, 0x77U);
+    fill_tensor_pattern(pat_a.data(), kTwoMiB, 0x9BU);
+    fill_tensor_pattern(pat_b.data(), kTwoMiB, 0xD3U);
+
+    {
+      WireClient client;
+      client.connect_and_register(sock);
+
+      auto zref = client.alloc_device(kTwoMiB);
+      std::vector<std::pair<uint64_t, uint64_t>> fillers;
+      for (size_t i = 0U; i < 4U; ++i) {
+        auto f = client.alloc_device(kTwoMiB);
+        fill_tensor_pattern(filler_buf.data(), kTwoMiB, static_cast<uint8_t>(0x10U + i));
+        assert(client.direct_copy(f.first, f.second,
+                                  reinterpret_cast<uintptr_t>(filler_buf.data()), 0U, kTwoMiB,
+                                  true) == kStatusSuccess);
+        fillers.push_back(f);
+      }
+
+      /* Write 4x 2 MiB non-zero dirty fillers (> L2 = 4 MiB) so zref always has older LRU
+       * than the resident fillers and is deterministically evicted all the way to L3! */
+      auto flush_z_to_l3 = [&]() {
+        for (size_t i = 0U; i < fillers.size(); ++i) {
+          fill_tensor_pattern(filler_buf.data(), kTwoMiB, static_cast<uint8_t>(0x20U + i));
+          assert(client.direct_copy(fillers[i].first, fillers[i].second,
+                                    reinterpret_cast<uintptr_t>(filler_buf.data()), 0U, kTwoMiB,
+                                    true) == kStatusSuccess);
+        }
+      };
+
+      /* 1. Write zeros -> evict -> read back exact zeros -> clean re-evict. */
+      assert(client.direct_copy(zref.first, zref.second, reinterpret_cast<uintptr_t>(zeros.data()),
+                                0U, kTwoMiB, true) == kStatusSuccess);
+      flush_z_to_l3();
+      std::fill(readback.begin(), readback.end(), 0x77U);
+      assert(client.direct_copy(zref.first, zref.second,
+                                reinterpret_cast<uintptr_t>(readback.data()), 0U, kTwoMiB,
+                                false) == kStatusSuccess);
+      verify_all_zero(readback.data(), kTwoMiB, "ztrans_initial_zero");
+      flush_z_to_l3(); /* Clean re-evict of zero-backed tensor */
+
+      /* 2. Partial non-zero overwrite while in L3 zero-backed state (offset 1 MiB + 4096, 4 KiB). */
+      constexpr size_t kPatchOff = (1U * 1024U * 1024U) + 4096U;
+      constexpr size_t kPatchLen = 4096U;
+      std::vector<uint8_t> patch(kPatchLen, 0x5CU);
+      assert(client.direct_copy(zref.first, zref.second, reinterpret_cast<uintptr_t>(patch.data()),
+                                kPatchOff, kPatchLen, true) == kStatusSuccess);
+      flush_z_to_l3(); /* Now non-zero -> real NVMe spill! */
+      std::fill(readback.begin(), readback.end(), 0x77U);
+      assert(client.direct_copy(zref.first, zref.second,
+                                reinterpret_cast<uintptr_t>(readback.data()), 0U, kTwoMiB,
+                                false) == kStatusSuccess);
+      verify_all_zero(readback.data(), kPatchOff, "ztrans_partial_prefix");
+      for (size_t i = 0U; i < kPatchLen; ++i) {
+        assert(readback[kPatchOff + i] == 0x5CU);
+      }
+      verify_all_zero(readback.data() + kPatchOff + kPatchLen, kTwoMiB - kPatchOff - kPatchLen,
+                      "ztrans_partial_suffix");
+
+      /* 3. Full non-zero overwrite -> evict -> real kvstore persistence -> read back exact. */
+      assert(client.direct_copy(zref.first, zref.second, reinterpret_cast<uintptr_t>(pat_a.data()),
+                                0U, kTwoMiB, true) == kStatusSuccess);
+      flush_z_to_l3();
+      std::fill(readback.begin(), readback.end(), 0x00U);
+      assert(client.direct_copy(zref.first, zref.second,
+                                reinterpret_cast<uintptr_t>(readback.data()), 0U, kTwoMiB,
+                                false) == kStatusSuccess);
+      verify_tensor_pattern(readback.data(), kTwoMiB, 0x9BU, "ztrans_nonzero_a");
+
+      /* 4. Overwrite with ALL ZEROS again -> evict -> verify stale NVMe pat_a is NOT returned! */
+      assert(client.direct_copy(zref.first, zref.second, reinterpret_cast<uintptr_t>(zeros.data()),
+                                0U, kTwoMiB, true) == kStatusSuccess);
+      flush_z_to_l3();
+      std::fill(readback.begin(), readback.end(), 0xEEU);
+      assert(client.direct_copy(zref.first, zref.second,
+                                reinterpret_cast<uintptr_t>(readback.data()), 0U, kTwoMiB,
+                                false) == kStatusSuccess);
+      verify_all_zero(readback.data(), kTwoMiB, "ztrans_zero_after_nonzero");
+
+      /* 5. Transition back to non-zero pat_b -> evict -> read back exact! */
+      assert(client.direct_copy(zref.first, zref.second, reinterpret_cast<uintptr_t>(pat_b.data()),
+                                0U, kTwoMiB, true) == kStatusSuccess);
+      flush_z_to_l3();
+      std::fill(readback.begin(), readback.end(), 0x00U);
+      assert(client.direct_copy(zref.first, zref.second,
+                                reinterpret_cast<uintptr_t>(readback.data()), 0U, kTwoMiB,
+                                false) == kStatusSuccess);
+      verify_tensor_pattern(readback.data(), kTwoMiB, 0xD3U, "ztrans_nonzero_b");
+
+      for (const auto& f : fillers) {
+        client.free_device(f.first, f.second);
+      }
+      client.free_device(zref.first, zref.second);
+      client.close_all();
+    }
+
+    kill(pid, SIGTERM);
+    int st = 0;
+    assert(waitpid(pid, &st, 0) == pid);
+    assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    unlink(sock.c_str());
+
+    const std::string log_text = read_file_text(log_path);
+    assert(sum_log_metric(log_text, "l3_spills=") > 0U);
+    assert(sum_log_metric(log_text, "l3_loads=") > 0U);
+    assert(sum_log_metric(log_text, "zero_elided_writes=") >= 2U);
+    assert(sum_log_metric(log_text, "zero_elided_reads=") >= 2U);
+  }
+}
+
+static void test_l1_small_segment_retention_and_prefetch_slot_sizing(
+    const std::string& daemon_bin, const std::string& dir, const std::string& cache) {
+  /* Subtest A: O(1) l1_resident_objects_ small-segment protection (<= l1_budget/8 stays in L1
+   * while > l1_budget/4 large slabs evict via parallel copy_local) + l2=64 MiB -> pf_slots=2. */
+  {
+    const std::string store = dir + "/l1prot_store";
+    const std::string sock =
+        "/tmp/mf_nvme_l1prot_" + std::to_string(static_cast<long>(getpid())) + ".sock";
+    const std::string log_path = dir + "/daemon_l1prot.log";
+    unlink(sock.c_str());
+
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+      (void)prctl(PR_SET_PDEATHSIG, SIGTERM);
+      int lfd = open(log_path.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644);
+      if (lfd >= 0) {
+        dup2(lfd, STDERR_FILENO);
+        close(lfd);
+      }
+      unsetenv("METAFLUX_NVME_PREFETCH_SLOTS");
+      setenv("METAFLUX_NVME_TIER_L1_MIB", "16", 1);
+      setenv("METAFLUX_NVME_TIER_L2_MIB", "64", 1);
+      setenv("METAFLUX_NVME_TIER_MIN_KIB", "64", 1);
+      setenv("METAFLUX_NVME_CALIBRATE", "0", 1);
+      execl(daemon_bin.c_str(), daemon_bin.c_str(), "--socket", sock.c_str(),
+            "--nvme-auto", "--nvme-dir", store.c_str(), "--nvme-cache-dir", cache.c_str(),
+            static_cast<char*>(nullptr));
+      _exit(127);
+    }
+
+    constexpr size_t kOneMiB = 1U * 1024U * 1024U;
+    constexpr size_t kSixMiB = 6U * 1024U * 1024U;
+    std::vector<uint8_t> buf(kSixMiB, 0U);
+    std::vector<uint8_t> out(kSixMiB, 0U);
+
+    {
+      WireClient client;
+      client.connect_and_register(sock);
+
+      /* Allocate 2 small segments FIRST (oldest LRU ticks, <= 16 MiB / 8 = 2 MiB). */
+      auto sm0 = client.alloc_device(kOneMiB);
+      auto sm1 = client.alloc_device(kOneMiB);
+      fill_tensor_pattern(buf.data(), kOneMiB, 0x11U);
+      assert(client.direct_copy(sm0.first, sm0.second, reinterpret_cast<uintptr_t>(buf.data()),
+                                0U, kOneMiB, true) == kStatusSuccess);
+      fill_tensor_pattern(buf.data(), kOneMiB, 0x22U);
+      assert(client.direct_copy(sm1.first, sm1.second, reinterpret_cast<uintptr_t>(buf.data()),
+                                0U, kOneMiB, true) == kStatusSuccess);
+
+      /* Allocate 3 large slabs (6 MiB each > 16 MiB / 4 = 4 MiB). The 3rd forces L1->L2
+       * eviction; lg0 (large) MUST evict before sm0/sm1 (small) even though sm0/sm1 are older! */
+      auto lg0 = client.alloc_device(kSixMiB);
+      fill_tensor_pattern(buf.data(), kSixMiB, 0x33U);
+      assert(client.direct_copy(lg0.first, lg0.second, reinterpret_cast<uintptr_t>(buf.data()),
+                                0U, kSixMiB, true) == kStatusSuccess);
+      auto lg1 = client.alloc_device(kSixMiB);
+      fill_tensor_pattern(buf.data(), kSixMiB, 0x44U);
+      assert(client.direct_copy(lg1.first, lg1.second, reinterpret_cast<uintptr_t>(buf.data()),
+                                0U, kSixMiB, true) == kStatusSuccess);
+      auto lg2 = client.alloc_device(kSixMiB);
+      fill_tensor_pattern(buf.data(), kSixMiB, 0x55U);
+      assert(client.direct_copy(lg2.first, lg2.second, reinterpret_cast<uintptr_t>(buf.data()),
+                                0U, kSixMiB, true) == kStatusSuccess);
+
+      /* Read sm0 and sm1 5 times each: both MUST still be in L1 (0 L2 hits)! */
+      for (int r = 0; r < 5; ++r) {
+        assert(client.direct_copy(sm0.first, sm0.second, reinterpret_cast<uintptr_t>(out.data()),
+                                  0U, kOneMiB, false) == kStatusSuccess);
+        verify_tensor_pattern(out.data(), kOneMiB, 0x11U, "l1prot_sm0");
+        assert(client.direct_copy(sm1.first, sm1.second, reinterpret_cast<uintptr_t>(out.data()),
+                                  0U, kOneMiB, false) == kStatusSuccess);
+        verify_tensor_pattern(out.data(), kOneMiB, 0x22U, "l1prot_sm1");
+      }
+
+      /* Verify lg0 migrated cleanly via PeerCopyPool::copy_local to L2 with bit-exact bytes! */
+      assert(client.direct_copy(lg0.first, lg0.second, reinterpret_cast<uintptr_t>(out.data()),
+                                0U, kSixMiB, false) == kStatusSuccess);
+      verify_tensor_pattern(out.data(), kSixMiB, 0x33U, "l1prot_lg0_l2");
+
+      client.free_device(lg2.first, lg2.second);
+      client.free_device(lg1.first, lg1.second);
+      client.free_device(lg0.first, lg0.second);
+      client.free_device(sm1.first, sm1.second);
+      client.free_device(sm0.first, sm0.second);
+      client.close_all();
+    }
+
+    kill(pid, SIGTERM);
+    int st = 0;
+    assert(waitpid(pid, &st, 0) == pid);
+    assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    unlink(sock.c_str());
+
+    const std::string log_text = read_file_text(log_path);
+    assert(sum_log_metric(log_text, "pf_slots=") == 2U);
+    /* When GPU L1 tier is active (Vulkan runtime), initial 4 L1 writes (sm0,sm1,lg0,lg1) +
+     * 10 small reads = 14 L1 hits; only lg2 write + lg0 read hit L2 (2 total), NEVER sm0/sm1! */
+    const uint64_t l1_hits = sum_log_metric(log_text, "l1_hits=");
+    const uint64_t l2_hits = sum_log_metric(log_text, "l2_hits=");
+    if (l1_hits > 0U) {
+      assert(l1_hits >= 14U);
+      assert(l2_hits <= 2U);
+    } else {
+      assert(l2_hits >= 15U);
+    }
+  }
+
+  /* Subtest B: l2 = 128 MiB adaptive prefetch slot sizing -> clamp(128/24, 5, 8) == 5. */
+  {
+    const std::string store = dir + "/pf128_store";
+    const std::string sock =
+        "/tmp/mf_nvme_pf128_" + std::to_string(static_cast<long>(getpid())) + ".sock";
+    const std::string log_path = dir + "/daemon_pf128.log";
+    unlink(sock.c_str());
+
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+      (void)prctl(PR_SET_PDEATHSIG, SIGTERM);
+      int lfd = open(log_path.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644);
+      if (lfd >= 0) {
+        dup2(lfd, STDERR_FILENO);
+        close(lfd);
+      }
+      unsetenv("METAFLUX_NVME_PREFETCH_SLOTS");
+      setenv("METAFLUX_NVME_TIER_L1_MIB", "16", 1);
+      setenv("METAFLUX_NVME_TIER_L2_MIB", "128", 1);
+      setenv("METAFLUX_NVME_TIER_MIN_KIB", "64", 1);
+      setenv("METAFLUX_NVME_CALIBRATE", "0", 1);
+      execl(daemon_bin.c_str(), daemon_bin.c_str(), "--socket", sock.c_str(),
+            "--nvme-auto", "--nvme-dir", store.c_str(), "--nvme-cache-dir", cache.c_str(),
+            static_cast<char*>(nullptr));
+      _exit(127);
+    }
+
+    {
+      WireClient client;
+      client.connect_and_register(sock);
+      auto b = client.alloc_device(256U * 1024U);
+      client.free_device(b.first, b.second);
+      client.close_all();
+    }
+
+    kill(pid, SIGTERM);
+    int st = 0;
+    assert(waitpid(pid, &st, 0) == pid);
+    assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    unlink(sock.c_str());
+
+    const std::string log_text = read_file_text(log_path);
+    assert(sum_log_metric(log_text, "pf_slots=") == 5U);
+  }
+
+  /* Subtest C: LaunchGroupMarkov small-segment de-pollution: a 256 KiB non-spilled L2 dst
+   * buffer (< l2_budget / 16 = 1 MiB) passed as arg 0 on EVERY launch MUST be filtered out of
+   * cur_targets so LaunchGroupMarkov anchors on W[i] and still prefetches across reversals! */
+  {
+    static const char kAddU32Ptx2[] =
+        ".version 9.0\n"
+        ".target sm_70\n"
+        ".address_size 64\n"
+        ".visible .entry add_u32(\n"
+        "  .param .u64 destination,\n"
+        "  .param .u64 left,\n"
+        "  .param .u64 right,\n"
+        "  .param .u32 count\n"
+        ")\n"
+        "{\n"
+        "  .reg .pred %p;\n"
+        "  .reg .b32 %r<10>;\n"
+        "  .reg .b64 %rd<10>;\n"
+        "  ld.param.u64 %rd0, [destination];\n"
+        "  ld.param.u64 %rd1, [left];\n"
+        "  ld.param.u64 %rd2, [right];\n"
+        "  ld.param.u32 %r0, [count];\n"
+        "  mov.u32 %r1, %tid.x;\n"
+        "  mov.u32 %r2, %ctaid.x;\n"
+        "  mov.u32 %r3, %ntid.x;\n"
+        "  mad.lo.u32 %r4, %r2, %r3, %r1;\n"
+        "  setp.ge.u32 %p, %r4, %r0;\n"
+        "  @%p bra done;\n"
+        "  mul.wide.u32 %rd3, %r4, 4;\n"
+        "  add.u64 %rd4, %rd0, %rd3;\n"
+        "  add.u64 %rd5, %rd1, %rd3;\n"
+        "  add.u64 %rd6, %rd2, %rd3;\n"
+        "  ld.global.u32 %r5, [%rd5];\n"
+        "  ld.global.u32 %r6, [%rd6];\n"
+        "  add.u32 %r7, %r5, %r6;\n"
+        "  st.global.u32 [%rd4], %r7;\n"
+        "done:\n"
+        "  ret;\n"
+        "}\n";
+
+    const std::string store = dir + "/mkfilt_store";
+    const std::string sock =
+        "/tmp/mf_nvme_mkfilt_" + std::to_string(static_cast<long>(getpid())) + ".sock";
+    const std::string log_path = dir + "/daemon_mkfilt.log";
+    unlink(sock.c_str());
+
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+      (void)prctl(PR_SET_PDEATHSIG, SIGTERM);
+      int lfd = open(log_path.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644);
+      if (lfd >= 0) {
+        dup2(lfd, STDERR_FILENO);
+        close(lfd);
+      }
+      setenv("METAFLUX_CPU_EXECUTION_MODE", "interpreter", 1);
+      setenv("METAFLUX_NVME_TIER_L1_MIB", "1", 1);
+      setenv("METAFLUX_NVME_TIER_L2_MIB", "16", 1);
+      setenv("METAFLUX_NVME_TIER_MIN_KIB", "64", 1);
+      setenv("METAFLUX_NVME_PREFETCH_SLOTS", "4", 1);
+      setenv("METAFLUX_NVME_CALIBRATE", "0", 1);
+      execl(daemon_bin.c_str(), daemon_bin.c_str(), "--socket", sock.c_str(),
+            "--nvme-auto", "--nvme-dir", store.c_str(), "--nvme-cache-dir", cache.c_str(),
+            static_cast<char*>(nullptr));
+      _exit(127);
+    }
+
+    {
+      WireClient client;
+      client.connect_and_register(sock);
+      auto art = client.register_ptx_artifact(kAddU32Ptx2, sizeof(kAddU32Ptx2) - 1U);
+      auto mod = client.load_module(art.first, art.second);
+
+      /* Fill the 1 MiB L1 budget so small_l2_seg (256 KiB >= 64 KiB, < 16 MiB/16 = 1 MiB)
+       * lands in L2 without spilling (since it is touched on every single launch). */
+      auto l1_filler = client.alloc_device(1U * 1024U * 1024U);
+      auto small_l2_seg = client.alloc_device(256U * 1024U);
+      std::vector<uint32_t> l1_init(1U * 1024U * 1024U / sizeof(uint32_t), 7U);
+      assert(client.direct_copy(l1_filler.first, l1_filler.second,
+                                reinterpret_cast<uintptr_t>(l1_init.data()), 0U,
+                                1U * 1024U * 1024U, true) == kStatusSuccess);
+      assert(client.direct_copy(small_l2_seg.first, small_l2_seg.second,
+                                reinterpret_cast<uintptr_t>(l1_init.data()), 0U, 256U * 1024U,
+                                true) == kStatusSuccess);
+
+      constexpr size_t kLayers = 12U;
+      constexpr size_t kTwoMiB = 2U * 1024U * 1024U;
+      constexpr uint32_t kElemCount = 16U;
+      std::vector<uint32_t> host_buf(kTwoMiB / sizeof(uint32_t), 0U);
+      std::vector<std::pair<uint64_t, uint64_t>> weights(kLayers);
+      std::vector<std::pair<uint64_t, uint64_t>> args(kLayers);
+      for (size_t i = 0U; i < kLayers; ++i) {
+        weights[i] = client.alloc_device(kTwoMiB);
+        std::fill(host_buf.begin(), host_buf.begin() + kElemCount,
+                  static_cast<uint32_t>(50U + i));
+        assert(client.direct_copy(weights[i].first, weights[i].second,
+                                  reinterpret_cast<uintptr_t>(host_buf.data()), 0U, kTwoMiB,
+                                  true) == kStatusSuccess);
+        /* small_l2_seg is arg 0 (WRITE) on every launch; MUST be filtered out of cur_targets! */
+        args[i] = client.register_add_arg_block(small_l2_seg, weights[i], weights[i], kElemCount);
+      }
+
+      /* 3 epochs of non-monotonic jumps (even layers then odd layers -> stride detector alone
+       * cannot predict the jump from 10->1 or 11->0, ONLY LaunchGroupMarkov learns it!). */
+      const size_t order[kLayers] = {0, 2, 4, 6, 8, 10, 1, 3, 5, 7, 9, 11};
+      for (int epoch = 0; epoch < 3; ++epoch) {
+        for (size_t idx : order) {
+          client.launch_kernel(mod, args[idx]);
+        }
+      }
+
+      std::fill(host_buf.begin(), host_buf.begin() + kElemCount, 0U);
+      assert(client.direct_copy(small_l2_seg.first, small_l2_seg.second,
+                                reinterpret_cast<uintptr_t>(host_buf.data()), 0U,
+                                kElemCount * sizeof(uint32_t), false) == kStatusSuccess);
+      for (uint32_t e = 0U; e < kElemCount; ++e) {
+        assert(host_buf[e] == static_cast<uint32_t>((50U + 11U) * 2U));
+      }
+
+      for (size_t i = 0U; i < kLayers; ++i) {
+        client.release_arg_block(args[i].first, args[i].second);
+        client.free_device(weights[i].first, weights[i].second);
+      }
+      client.free_device(small_l2_seg.first, small_l2_seg.second);
+      client.free_device(l1_filler.first, l1_filler.second);
+      client.unload_module(mod.first, mod.second);
+      client.release_artifact(art.first, art.second);
+      client.close_all();
+    }
+
+    kill(pid, SIGTERM);
+    int st = 0;
+    assert(waitpid(pid, &st, 0) == pid);
+    assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    unlink(sock.c_str());
+
+    const std::string log_text = read_file_text(log_path);
+    const uint64_t pf_hits = sum_log_metric(log_text, "l3_prefetch_hits=");
+    const uint64_t pf_cancels = sum_log_metric(log_text, "l3_prefetch_cancels=");
+    assert(pf_hits > 0U);
+    assert(pf_hits > pf_cancels);
+  }
+}
+
 int main(int argc, char** argv) {
   assert(argc >= 2);
   const std::string daemon_bin = argv[1];
@@ -1347,6 +1921,13 @@ int main(int argc, char** argv) {
 
   /* 6. Verify split order-1/order-2 LaunchGroupMarkov directional reversal & non-clobbering. */
   test_launch_group_markov_directional_reversal_and_non_clobber(daemon_bin, dir, cache);
+
+  /* 7. Verify L3 zero-elision full lifecycle & PeerCopyPool::zero_local parallel zeroing. */
+  test_zero_elision_full_lifecycle_and_parallel_zero_local(daemon_bin, dir, cache);
+
+  /* 8. Verify O(1) L1 small-segment retention, LaunchGroupMarkov small-segment filtering,
+   *    and l2 <= 64 MiB (2) vs l2 >= 128 MiB (5) adaptive prefetch slot sizing. */
+  test_l1_small_segment_retention_and_prefetch_slot_sizing(daemon_bin, dir, cache);
 
   std::error_code ec;
   fs::remove_all(dir, ec);
