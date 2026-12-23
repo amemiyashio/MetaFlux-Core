@@ -602,6 +602,7 @@ CUresult cuModuleGetFunction(CUfunction* function, CUmodule module, const char* 
     record->remote_id = mf_cuda_global.transport.runtime_add_kernel_id;
     record->aux = module_index;
     record->size = UINT64_C(4);
+    record->reserved = UINT32_C(0);
     if (mf_cuda_entry_trace_enabled() != 0) {
       fprintf(stderr, "MGF name=%s deferred=%u midx=%u\n", name,
               (unsigned)mf_module_deferred[module_index], module_index);

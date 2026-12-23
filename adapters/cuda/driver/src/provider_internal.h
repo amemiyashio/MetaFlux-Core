@@ -57,18 +57,19 @@ int mf_cuda_entry_trace_enabled(void);
    library intake; each deferred module needs a record. The token index field
    is 16-bit, so 4096 stays well inside the encoding. */
 #define MF_CUDA_MODULE_CAPACITY UINT32_C(4096)
-/* Oversubscribed multi-GiB (up to 64 GiB) inference & AdamW training register
+/* Oversubscribed multi-GiB (up to 96 GiB) inference & AdamW training register
    thousands of device/managed/host buffers simultaneously via CUDACachingAllocator. */
-#define MF_CUDA_MEMORY_CAPACITY UINT32_C(16384)
+#define MF_CUDA_MEMORY_CAPACITY UINT32_C(24576)
 /* Broad PyTorch workloads resolve thousands of distinct CUDA kernel symbols
    across modules in a single process (<= MF_CUDA_MODULE_CAPACITY for token decoding). */
 #define MF_CUDA_FUNCTION_CAPACITY UINT32_C(4096)
 
 #define MF_CUDA_CONTEXT_STACK_CAPACITY UINT32_C(16)
 #define MF_CUDA_PENDING_CAPACITY UINT32_C(128)
-#define MF_CUDA_ARGUMENT_CACHE_CAPACITY UINT32_C(8192)
-#define MF_CUDA_ARGUMENT_CACHE_HASH_CAPACITY UINT32_C(16384)
-#define MF_CUDA_MEMORY_ADDR_HASH_CAPACITY UINT32_C(32768)
+#define MF_CUDA_ARGUMENT_CACHE_CAPACITY UINT32_C(16384)
+#define MF_CUDA_ARGUMENT_CACHE_HASH_CAPACITY UINT32_C(32768)
+#define MF_CUDA_MEMORY_ADDR_HASH_CAPACITY UINT32_C(65536)
+#define MF_CUDA_MEMORY_MRU_CAPACITY UINT32_C(4)
 #define MF_CUDA_COPY_CACHE_CAPACITY UINT32_C(64)
 #define MF_CUDA_BASELINE_CACHE_CAPACITY UINT32_C(64)
 #define MF_CUDA_LAUNCH_ARGUMENT_CAPACITY UINT32_C(64)
@@ -306,6 +307,13 @@ typedef struct mf_cuda_transport {
   uint32_t configured;
 } mf_cuda_transport;
 
+typedef struct mf_cuda_memory_range {
+  uint64_t addr;
+  uint64_t size;
+  uint32_t slot;
+  uint32_t reserved;
+} mf_cuda_memory_range;
+
 typedef struct mf_cuda_state {
   atomic_flag lock;
   atomic_uint active_waiters;
@@ -333,6 +341,11 @@ typedef struct mf_cuda_state {
   mf_cuda_copy_cache_entry copy_cache[MF_CUDA_COPY_CACHE_CAPACITY];
   int32_t argument_cache_hash[MF_CUDA_ARGUMENT_CACHE_HASH_CAPACITY];
   int32_t memory_addr_hash[MF_CUDA_MEMORY_ADDR_HASH_CAPACITY];
+  mf_cuda_memory_range memory_ranges[MF_CUDA_MEMORY_CAPACITY];
+  mf_cuda_memory_range memory_mru[MF_CUDA_MEMORY_MRU_CAPACITY];
+  uint32_t memory_range_count;
+  uint32_t memory_mru_count;
+  uint32_t memory_ranges_has_overlap;
   uint32_t memory_free_hint;
   uint32_t argument_cache_free_hint;
   uint32_t argument_cache_hash_ready;

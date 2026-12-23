@@ -941,6 +941,9 @@ static uint64_t mf_cuda_memory_addr_hash_key(uint64_t address) {
 static void mf_cuda_memory_addr_hash_ensure_nolock(void) {
   if (mf_cuda_global.memory_addr_hash_ready == UINT32_C(0)) {
     (void)memset(mf_cuda_global.memory_addr_hash, 0xff, sizeof(mf_cuda_global.memory_addr_hash));
+    mf_cuda_global.memory_range_count = UINT32_C(0);
+    mf_cuda_global.memory_mru_count = UINT32_C(0);
+    mf_cuda_global.memory_ranges_has_overlap = UINT32_C(0);
     mf_cuda_global.memory_free_hint = UINT32_C(0);
     mf_cuda_global.memory_addr_hash_ready = UINT32_C(1);
   }
@@ -949,9 +952,150 @@ static void mf_cuda_memory_addr_hash_ensure_nolock(void) {
 void mf_cuda_memory_addr_hash_clear_locked(void) {
   mf_cuda_gate_lock(&mf_cuda_global.memory_hash_gate);
   (void)memset(mf_cuda_global.memory_addr_hash, 0xff, sizeof(mf_cuda_global.memory_addr_hash));
+  mf_cuda_global.memory_range_count = UINT32_C(0);
+  mf_cuda_global.memory_mru_count = UINT32_C(0);
+  mf_cuda_global.memory_ranges_has_overlap = UINT32_C(0);
   mf_cuda_global.memory_free_hint = UINT32_C(0);
   mf_cuda_global.memory_addr_hash_ready = UINT32_C(1);
   mf_cuda_gate_unlock(&mf_cuda_global.memory_hash_gate);
+}
+
+static void mf_cuda_memory_ranges_insert_nolock(uint32_t memory_index, uint64_t address,
+                                                uint64_t size) {
+  uint32_t count = mf_cuda_global.memory_range_count;
+  uint32_t lo = UINT32_C(0);
+  uint32_t hi = count;
+  if (count >= MF_CUDA_MEMORY_CAPACITY) {
+    return;
+  }
+  while (lo < hi) {
+    const uint32_t mid = lo + ((hi - lo) >> 1U);
+    if (mf_cuda_global.memory_ranges[mid].addr < address ||
+        (mf_cuda_global.memory_ranges[mid].addr == address &&
+         mf_cuda_global.memory_ranges[mid].slot < memory_index)) {
+      lo = mid + UINT32_C(1);
+    } else {
+      hi = mid;
+    }
+  }
+  if (lo < count && mf_cuda_global.memory_ranges[lo].addr == address &&
+      mf_cuda_global.memory_ranges[lo].slot == memory_index) {
+    mf_cuda_global.memory_ranges[lo].size = size;
+  } else {
+    if (lo < count) {
+      (void)memmove(&mf_cuda_global.memory_ranges[lo + UINT32_C(1)],
+                    &mf_cuda_global.memory_ranges[lo],
+                    (size_t)(count - lo) * sizeof(mf_cuda_global.memory_ranges[0]));
+    }
+    mf_cuda_global.memory_ranges[lo].addr = address;
+    mf_cuda_global.memory_ranges[lo].size = size;
+    mf_cuda_global.memory_ranges[lo].slot = memory_index;
+    mf_cuda_global.memory_ranges[lo].reserved = UINT32_C(0);
+    count += UINT32_C(1);
+    mf_cuda_global.memory_range_count = count;
+  }
+  if ((lo > UINT32_C(0) &&
+       address - mf_cuda_global.memory_ranges[lo - UINT32_C(1)].addr <
+           mf_cuda_global.memory_ranges[lo - UINT32_C(1)].size) ||
+      (lo + UINT32_C(1) < count &&
+       mf_cuda_global.memory_ranges[lo + UINT32_C(1)].addr - address < size)) {
+    mf_cuda_global.memory_ranges_has_overlap = UINT32_C(1);
+  }
+}
+
+static void mf_cuda_memory_ranges_remove_nolock(uint32_t memory_index, uint64_t address) {
+  const uint32_t count = mf_cuda_global.memory_range_count;
+  uint32_t mru_i = UINT32_C(0);
+  while (mru_i < mf_cuda_global.memory_mru_count) {
+    if (mf_cuda_global.memory_mru[mru_i].slot == memory_index) {
+      const uint32_t rem = mf_cuda_global.memory_mru_count - mru_i - UINT32_C(1);
+      if (rem > UINT32_C(0)) {
+        (void)memmove(&mf_cuda_global.memory_mru[mru_i],
+                      &mf_cuda_global.memory_mru[mru_i + UINT32_C(1)],
+                      (size_t)rem * sizeof(mf_cuda_global.memory_mru[0]));
+      }
+      mf_cuda_global.memory_mru_count -= UINT32_C(1);
+    } else {
+      ++mru_i;
+    }
+  }
+  if (count == UINT32_C(0)) {
+    return;
+  }
+  uint32_t found = count;
+  if (address != UINT64_C(0)) {
+    uint32_t lo = UINT32_C(0);
+    uint32_t hi = count;
+    while (lo < hi) {
+      const uint32_t mid = lo + ((hi - lo) >> 1U);
+      if (mf_cuda_global.memory_ranges[mid].addr < address) {
+        lo = mid + UINT32_C(1);
+      } else {
+        hi = mid;
+      }
+    }
+    for (uint32_t scan = lo; scan < count && mf_cuda_global.memory_ranges[scan].addr == address;
+         ++scan) {
+      if (mf_cuda_global.memory_ranges[scan].slot == memory_index) {
+        found = scan;
+        break;
+      }
+    }
+  }
+  if (found == count) {
+    for (uint32_t scan = UINT32_C(0); scan < count; ++scan) {
+      if (mf_cuda_global.memory_ranges[scan].slot == memory_index) {
+        found = scan;
+        break;
+      }
+    }
+  }
+  if (found < count) {
+    const uint32_t rem = count - found - UINT32_C(1);
+    if (rem > UINT32_C(0)) {
+      (void)memmove(&mf_cuda_global.memory_ranges[found],
+                    &mf_cuda_global.memory_ranges[found + UINT32_C(1)],
+                    (size_t)rem * sizeof(mf_cuda_global.memory_ranges[0]));
+    }
+    mf_cuda_global.memory_range_count = count - UINT32_C(1);
+    if (mf_cuda_global.memory_range_count == UINT32_C(0)) {
+      mf_cuda_global.memory_ranges_has_overlap = UINT32_C(0);
+    }
+  }
+}
+
+static void mf_cuda_memory_mru_promote_nolock(uint64_t addr, uint64_t size, uint32_t slot) {
+  uint32_t count = mf_cuda_global.memory_mru_count;
+  uint32_t hit_idx = count;
+  for (uint32_t i = UINT32_C(0); i < count; ++i) {
+    if (mf_cuda_global.memory_mru[i].slot == slot) {
+      hit_idx = i;
+      break;
+    }
+  }
+  if (hit_idx == UINT32_C(0) && count > UINT32_C(0)) {
+    mf_cuda_global.memory_mru[0].addr = addr;
+    mf_cuda_global.memory_mru[0].size = size;
+    return;
+  }
+  if (hit_idx < count) {
+    (void)memmove(&mf_cuda_global.memory_mru[1], &mf_cuda_global.memory_mru[0],
+                  (size_t)hit_idx * sizeof(mf_cuda_global.memory_mru[0]));
+  } else {
+    const uint32_t shift =
+        (count < MF_CUDA_MEMORY_MRU_CAPACITY) ? count : (MF_CUDA_MEMORY_MRU_CAPACITY - UINT32_C(1));
+    if (shift > UINT32_C(0)) {
+      (void)memmove(&mf_cuda_global.memory_mru[1], &mf_cuda_global.memory_mru[0],
+                    (size_t)shift * sizeof(mf_cuda_global.memory_mru[0]));
+    }
+    if (count < MF_CUDA_MEMORY_MRU_CAPACITY) {
+      mf_cuda_global.memory_mru_count = count + UINT32_C(1);
+    }
+  }
+  mf_cuda_global.memory_mru[0].addr = addr;
+  mf_cuda_global.memory_mru[0].size = size;
+  mf_cuda_global.memory_mru[0].slot = slot;
+  mf_cuda_global.memory_mru[0].reserved = UINT32_C(0);
 }
 
 void mf_cuda_memory_addr_hash_insert_locked(uint32_t memory_index, uint64_t address) {
@@ -971,6 +1115,8 @@ void mf_cuda_memory_addr_hash_insert_locked(uint32_t memory_index, uint64_t addr
     }
     pos = (pos + UINT32_C(1)) & mask;
   }
+  mf_cuda_memory_ranges_insert_nolock(memory_index, address,
+                                      mf_cuda_global.memories[memory_index].size);
   mf_cuda_gate_unlock(&mf_cuda_global.memory_hash_gate);
 }
 
@@ -1017,6 +1163,7 @@ void mf_cuda_memory_addr_hash_remove_locked(uint32_t memory_index, uint64_t addr
     }
     mf_cuda_global.memory_addr_hash[hole] = -1;
   }
+  mf_cuda_memory_ranges_remove_nolock(memory_index, address);
   if (memory_index < mf_cuda_global.memory_free_hint ||
       mf_cuda_global.memory_free_hint >= MF_CUDA_MEMORY_CAPACITY) {
     mf_cuda_global.memory_free_hint = memory_index;
@@ -1025,13 +1172,22 @@ void mf_cuda_memory_addr_hash_remove_locked(uint32_t memory_index, uint64_t addr
 }
 
 uint32_t mf_cuda_free_memory_slot(void) {
-  const uint32_t mask = MF_CUDA_MEMORY_CAPACITY - UINT32_C(1);
-  uint32_t start = mf_cuda_global.memory_free_hint & mask;
+  uint32_t start = mf_cuda_global.memory_free_hint;
   uint32_t probe = UINT32_C(0);
+  if (start >= MF_CUDA_MEMORY_CAPACITY) {
+    start = UINT32_C(0);
+  }
   for (probe = UINT32_C(0); probe < MF_CUDA_MEMORY_CAPACITY; ++probe) {
-    const uint32_t index = (start + probe) & mask;
+    uint32_t index = start + probe;
+    if (index >= MF_CUDA_MEMORY_CAPACITY) {
+      index -= MF_CUDA_MEMORY_CAPACITY;
+    }
     if (mf_cuda_global.memories[index].active == UINT32_C(0)) {
-      mf_cuda_global.memory_free_hint = (index + UINT32_C(1)) & mask;
+      uint32_t next_hint = index + UINT32_C(1);
+      if (next_hint >= MF_CUDA_MEMORY_CAPACITY) {
+        next_hint = UINT32_C(0);
+      }
+      mf_cuda_global.memory_free_hint = next_hint;
       return index;
     }
   }
@@ -1047,6 +1203,7 @@ CUresult mf_cuda_activate_locked(mf_cuda_object* object, uint32_t type,
   object->device_index = device_index;
   object->owner_context = owner_context;
   object->active = UINT32_C(1);
+  object->reserved = UINT32_C(0);
   object->last_request = UINT64_C(0);
   object->default_stream_last_request = UINT64_C(0);
   object->record_stream_index = MF_CUDA_INDEX_NONE;
@@ -1196,15 +1353,18 @@ CUresult mf_cuda_memory_locked(CUdeviceptr pointer, size_t bytes, mf_cuda_object
                                uint64_t* offset) {
   const uint64_t address = (uint64_t)pointer;
   const uint64_t count = (uint64_t)bytes;
-  const uint32_t bound = mf_cuda_global.memory_bound;
-  uint32_t index = 0;
-  if (address != UINT64_C(0)) {
+  if (address == UINT64_C(0)) {
+    return CUDA_ERROR_INVALID_VALUE;
+  }
+  {
     const uint32_t mask = MF_CUDA_MEMORY_ADDR_HASH_CAPACITY - UINT32_C(1);
     uint32_t pos = (uint32_t)(mf_cuda_memory_addr_hash_key(address) & (uint64_t)mask);
     uint32_t probe = UINT32_C(0);
     mf_cuda_object* hit = (mf_cuda_object*)0;
+    uint64_t hit_offset = UINT64_C(0);
     mf_cuda_gate_lock(&mf_cuda_global.memory_hash_gate);
     mf_cuda_memory_addr_hash_ensure_nolock();
+    /* 1. O(1) exact-base lookup for offset == 0 allocations. */
     for (probe = UINT32_C(0); probe < MF_CUDA_MEMORY_ADDR_HASH_CAPACITY; ++probe) {
       const int32_t slot = mf_cuda_global.memory_addr_hash[pos];
       if (slot < 0) {
@@ -1215,10 +1375,68 @@ CUresult mf_cuda_memory_locked(CUdeviceptr pointer, size_t bytes, mf_cuda_object
         if (candidate->active != UINT32_C(0) && candidate->address == address &&
             count <= candidate->size) {
           hit = candidate;
+          hit_offset = UINT64_C(0);
           break;
         }
       }
       pos = (pos + UINT32_C(1)) & mask;
+    }
+    /* 2. 4-slot MRU cache for hot CUDACachingAllocator sub-allocations (offset > 0). */
+    if (hit == (mf_cuda_object*)0) {
+      const uint32_t mru_n = mf_cuda_global.memory_mru_count;
+      for (uint32_t mi = UINT32_C(0); mi < mru_n; ++mi) {
+        const mf_cuda_memory_range* r = &mf_cuda_global.memory_mru[mi];
+        if (address >= r->addr) {
+          const uint64_t off = address - r->addr;
+          if (off <= r->size && count <= r->size - off && r->slot < MF_CUDA_MEMORY_CAPACITY) {
+            mf_cuda_object* candidate = &mf_cuda_global.memories[r->slot];
+            if (candidate->active != UINT32_C(0) && candidate->address == r->addr &&
+                candidate->size == r->size) {
+              hit = candidate;
+              hit_offset = off;
+              if (mi > UINT32_C(0)) {
+                mf_cuda_memory_mru_promote_nolock(r->addr, r->size, r->slot);
+              }
+              break;
+            }
+          }
+        }
+      }
+    }
+    /* 3. O(log N) binary search over sorted active ranges. */
+    if (hit == (mf_cuda_object*)0 && mf_cuda_global.memory_range_count > UINT32_C(0)) {
+      const uint32_t rcount = mf_cuda_global.memory_range_count;
+      uint32_t lo = UINT32_C(0);
+      uint32_t hi = rcount;
+      while (lo < hi) {
+        const uint32_t mid = lo + ((hi - lo) >> 1U);
+        if (mf_cuda_global.memory_ranges[mid].addr <= address) {
+          lo = mid + UINT32_C(1);
+        } else {
+          hi = mid;
+        }
+      }
+      if (lo > UINT32_C(0)) {
+        uint32_t idx = lo - UINT32_C(1);
+        for (;;) {
+          const mf_cuda_memory_range* r = &mf_cuda_global.memory_ranges[idx];
+          const uint64_t off = address - r->addr;
+          if (off <= r->size && count <= r->size - off && r->slot < MF_CUDA_MEMORY_CAPACITY) {
+            mf_cuda_object* candidate = &mf_cuda_global.memories[r->slot];
+            if (candidate->active != UINT32_C(0) && candidate->address == r->addr &&
+                candidate->size == r->size) {
+              hit = candidate;
+              hit_offset = off;
+              mf_cuda_memory_mru_promote_nolock(r->addr, r->size, r->slot);
+              break;
+            }
+          }
+          if (mf_cuda_global.memory_ranges_has_overlap == UINT32_C(0) || idx == UINT32_C(0)) {
+            break;
+          }
+          idx -= UINT32_C(1);
+        }
+      }
     }
     mf_cuda_gate_unlock(&mf_cuda_global.memory_hash_gate);
     if (hit != (mf_cuda_object*)0) {
@@ -1227,27 +1445,10 @@ CUresult mf_cuda_memory_locked(CUdeviceptr pointer, size_t bytes, mf_cuda_object
       if (result != CUDA_SUCCESS) {
         return result;
       }
-      *offset = UINT64_C(0);
+      *offset = hit_offset;
       *memory = hit;
       return CUDA_SUCCESS;
     }
-  }
-  for (index = 0; index < bound; ++index) {
-    mf_cuda_object* candidate = &mf_cuda_global.memories[index];
-    CUresult result = CUDA_SUCCESS;
-    if (candidate->active == UINT32_C(0) || address < candidate->address) {
-      continue;
-    }
-    *offset = address - candidate->address;
-    if (*offset > candidate->size || count > candidate->size - *offset) {
-      continue;
-    }
-    result = mf_cuda_validate_locked(candidate, candidate->generation, MF_CUDA_OBJECT_MEMORY);
-    if (result != CUDA_SUCCESS) {
-      return result;
-    }
-    *memory = candidate;
-    return CUDA_SUCCESS;
   }
   return CUDA_ERROR_INVALID_VALUE;
 }

@@ -4,6 +4,19 @@
 
 #include "provider_internal.h"
 
+_Static_assert(MF_CUDA_ARGUMENT_CACHE_CAPACITY == UINT32_C(16384),
+               "Batch 118 requires 16K argument cache capacity");
+_Static_assert(MF_CUDA_ARGUMENT_CACHE_HASH_CAPACITY == UINT32_C(32768) &&
+                   (MF_CUDA_ARGUMENT_CACHE_HASH_CAPACITY &
+                    (MF_CUDA_ARGUMENT_CACHE_HASH_CAPACITY - UINT32_C(1))) == UINT32_C(0),
+               "Batch 118 requires 32K power-of-2 argument cache hash capacity");
+_Static_assert(MF_CUDA_MEMORY_CAPACITY == UINT32_C(24576),
+               "Batch 118 requires 24K memory slot capacity");
+_Static_assert(MF_CUDA_MEMORY_ADDR_HASH_CAPACITY == UINT32_C(65536) &&
+                   (MF_CUDA_MEMORY_ADDR_HASH_CAPACITY &
+                    (MF_CUDA_MEMORY_ADDR_HASH_CAPACITY - UINT32_C(1))) == UINT32_C(0),
+               "Batch 118 requires 64K power-of-2 memory address hash capacity");
+
 #include <sys/prctl.h>
 #include <sys/socket.h>
 
