@@ -57,16 +57,18 @@ int mf_cuda_entry_trace_enabled(void);
    library intake; each deferred module needs a record. The token index field
    is 16-bit, so 4096 stays well inside the encoding. */
 #define MF_CUDA_MODULE_CAPACITY UINT32_C(4096)
-/* Oversubscribed multi-GiB (up to 16 GiB) inference & AdamW training register
+/* Oversubscribed multi-GiB (up to 64 GiB) inference & AdamW training register
    thousands of device/managed/host buffers simultaneously via CUDACachingAllocator. */
-#define MF_CUDA_MEMORY_CAPACITY UINT32_C(8192)
-/* Broad PyTorch workloads resolve hundreds of distinct CUDA kernel symbols
-   across modules in a single process. */
-#define MF_CUDA_FUNCTION_CAPACITY UINT32_C(2048)
+#define MF_CUDA_MEMORY_CAPACITY UINT32_C(16384)
+/* Broad PyTorch workloads resolve thousands of distinct CUDA kernel symbols
+   across modules in a single process (<= MF_CUDA_MODULE_CAPACITY for token decoding). */
+#define MF_CUDA_FUNCTION_CAPACITY UINT32_C(4096)
 
 #define MF_CUDA_CONTEXT_STACK_CAPACITY UINT32_C(16)
 #define MF_CUDA_PENDING_CAPACITY UINT32_C(128)
-#define MF_CUDA_ARGUMENT_CACHE_CAPACITY UINT32_C(4096)
+#define MF_CUDA_ARGUMENT_CACHE_CAPACITY UINT32_C(8192)
+#define MF_CUDA_ARGUMENT_CACHE_HASH_CAPACITY UINT32_C(16384)
+#define MF_CUDA_MEMORY_ADDR_HASH_CAPACITY UINT32_C(32768)
 #define MF_CUDA_COPY_CACHE_CAPACITY UINT32_C(64)
 #define MF_CUDA_BASELINE_CACHE_CAPACITY UINT32_C(64)
 #define MF_CUDA_LAUNCH_ARGUMENT_CAPACITY UINT32_C(64)
@@ -248,6 +250,7 @@ typedef struct mf_cuda_copy_argument_block {
 
 typedef struct mf_cuda_argument_cache_entry {
   mf_cuda_add_argument_block block;
+  uint64_t key_hash;
   uint64_t id;
   uint64_t generation;
   uint32_t context_index;
@@ -328,6 +331,14 @@ typedef struct mf_cuda_state {
   mf_cuda_async_error async_errors[MF_CUDA_PENDING_CAPACITY];
   mf_cuda_argument_cache_entry argument_cache[MF_CUDA_ARGUMENT_CACHE_CAPACITY];
   mf_cuda_copy_cache_entry copy_cache[MF_CUDA_COPY_CACHE_CAPACITY];
+  int32_t argument_cache_hash[MF_CUDA_ARGUMENT_CACHE_HASH_CAPACITY];
+  int32_t memory_addr_hash[MF_CUDA_MEMORY_ADDR_HASH_CAPACITY];
+  uint32_t memory_free_hint;
+  uint32_t argument_cache_free_hint;
+  uint32_t argument_cache_hash_ready;
+  uint32_t memory_addr_hash_ready;
+  uint32_t argument_cache_gate;
+  uint32_t memory_hash_gate;
   uint64_t next_id;
   uint64_t next_request;
   uint64_t next_address;
@@ -454,6 +465,7 @@ extern uint32_t mf_kernel_entry_parsed[MF_CUDA_MODULE_CAPACITY];
 /* Core state, locking, control channel, caches, and transport (provider_state.c). */
 mf_cuda_tls_state* mf_cuda_thread_state(uint32_t create);
 void mf_cuda_gate_lock(uint32_t* gate);
+void mf_cuda_gate_unlock(uint32_t* gate);
 CUresult mf_cuda_queue_lock(uint32_t create_thread_state);
 void mf_cuda_queue_unlock(void);
 void mf_cuda_lock(void);
@@ -482,6 +494,7 @@ mf_client_ring_v1* mf_cuda_submission_ring_locked(const mf_cuda_command* command
 mf_client_ring_v1* mf_cuda_completion_ring_for_transport_locked(uint32_t transport);
 void mf_cuda_pending_initialize(mf_cuda_pending* pending);
 void mf_cuda_raise_bound(_Atomic(uint32_t)* bound, uint32_t needed);
+void mf_cuda_argument_cache_hash_clear_locked(void);
 CUresult mf_cuda_argument_cache_release_locked(mf_cuda_argument_cache_scope scope, uint32_t index,
                                                uint32_t generation);
 int mf_cuda_argument_cache_is_empty_locked(void);
@@ -528,6 +541,9 @@ uint32_t mf_cuda_free_slot(mf_cuda_object* objects);
 uint32_t mf_cuda_free_module_slot(void);
 uint32_t mf_cuda_free_function_slot(void);
 uint32_t mf_cuda_free_memory_slot(void);
+void mf_cuda_memory_addr_hash_clear_locked(void);
+void mf_cuda_memory_addr_hash_insert_locked(uint32_t memory_index, uint64_t address);
+void mf_cuda_memory_addr_hash_remove_locked(uint32_t memory_index, uint64_t address);
 CUresult mf_cuda_activate_locked(mf_cuda_object* object, uint32_t type, uint32_t device_index,
                                  uint32_t owner_context);
 CUresult mf_cuda_validate_locked(const mf_cuda_object* object, uint32_t generation, uint32_t type);

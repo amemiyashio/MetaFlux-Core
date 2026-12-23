@@ -928,10 +928,110 @@ uint32_t mf_cuda_free_function_slot(void) {
   return MF_CUDA_FUNCTION_CAPACITY;
 }
 
+static uint64_t mf_cuda_memory_addr_hash_key(uint64_t address) {
+  uint64_t x = address;
+  x ^= x >> 30U;
+  x *= UINT64_C(0xbf58476d1ce4e5b9);
+  x ^= x >> 27U;
+  x *= UINT64_C(0x94d049bb133111eb);
+  x ^= x >> 31U;
+  return x;
+}
+
+static void mf_cuda_memory_addr_hash_ensure_nolock(void) {
+  if (mf_cuda_global.memory_addr_hash_ready == UINT32_C(0)) {
+    (void)memset(mf_cuda_global.memory_addr_hash, 0xff, sizeof(mf_cuda_global.memory_addr_hash));
+    mf_cuda_global.memory_free_hint = UINT32_C(0);
+    mf_cuda_global.memory_addr_hash_ready = UINT32_C(1);
+  }
+}
+
+void mf_cuda_memory_addr_hash_clear_locked(void) {
+  mf_cuda_gate_lock(&mf_cuda_global.memory_hash_gate);
+  (void)memset(mf_cuda_global.memory_addr_hash, 0xff, sizeof(mf_cuda_global.memory_addr_hash));
+  mf_cuda_global.memory_free_hint = UINT32_C(0);
+  mf_cuda_global.memory_addr_hash_ready = UINT32_C(1);
+  mf_cuda_gate_unlock(&mf_cuda_global.memory_hash_gate);
+}
+
+void mf_cuda_memory_addr_hash_insert_locked(uint32_t memory_index, uint64_t address) {
+  const uint32_t mask = MF_CUDA_MEMORY_ADDR_HASH_CAPACITY - UINT32_C(1);
+  uint32_t pos = (uint32_t)(mf_cuda_memory_addr_hash_key(address) & (uint64_t)mask);
+  uint32_t probe = UINT32_C(0);
+  if (memory_index >= MF_CUDA_MEMORY_CAPACITY || address == UINT64_C(0)) {
+    return;
+  }
+  mf_cuda_gate_lock(&mf_cuda_global.memory_hash_gate);
+  mf_cuda_memory_addr_hash_ensure_nolock();
+  for (probe = UINT32_C(0); probe < MF_CUDA_MEMORY_ADDR_HASH_CAPACITY; ++probe) {
+    const int32_t cur = mf_cuda_global.memory_addr_hash[pos];
+    if (cur < 0 || (uint32_t)cur == memory_index) {
+      mf_cuda_global.memory_addr_hash[pos] = (int32_t)memory_index;
+      break;
+    }
+    pos = (pos + UINT32_C(1)) & mask;
+  }
+  mf_cuda_gate_unlock(&mf_cuda_global.memory_hash_gate);
+}
+
+void mf_cuda_memory_addr_hash_remove_locked(uint32_t memory_index, uint64_t address) {
+  const uint32_t mask = MF_CUDA_MEMORY_ADDR_HASH_CAPACITY - UINT32_C(1);
+  uint32_t pos = UINT32_C(0);
+  uint32_t probe = UINT32_C(0);
+  uint32_t hole = MF_CUDA_MEMORY_ADDR_HASH_CAPACITY;
+  if (memory_index >= MF_CUDA_MEMORY_CAPACITY) {
+    return;
+  }
+  mf_cuda_gate_lock(&mf_cuda_global.memory_hash_gate);
+  mf_cuda_memory_addr_hash_ensure_nolock();
+  if (address != UINT64_C(0)) {
+    pos = (uint32_t)(mf_cuda_memory_addr_hash_key(address) & (uint64_t)mask);
+    for (probe = UINT32_C(0); probe < MF_CUDA_MEMORY_ADDR_HASH_CAPACITY; ++probe) {
+      const int32_t cur = mf_cuda_global.memory_addr_hash[pos];
+      if (cur < 0) {
+        break;
+      }
+      if ((uint32_t)cur == memory_index) {
+        hole = pos;
+        break;
+      }
+      pos = (pos + UINT32_C(1)) & mask;
+    }
+  }
+  if (hole < MF_CUDA_MEMORY_ADDR_HASH_CAPACITY) {
+    pos = (hole + UINT32_C(1)) & mask;
+    for (probe = UINT32_C(0); probe < MF_CUDA_MEMORY_ADDR_HASH_CAPACITY; ++probe) {
+      const int32_t cur = mf_cuda_global.memory_addr_hash[pos];
+      uint32_t home = UINT32_C(0);
+      if (cur < 0) {
+        break;
+      }
+      home = (uint32_t)(mf_cuda_memory_addr_hash_key(
+                            mf_cuda_global.memories[(uint32_t)cur].address) &
+                        (uint64_t)mask);
+      if (((hole - home) & mask) < ((pos - home) & mask)) {
+        mf_cuda_global.memory_addr_hash[hole] = cur;
+        hole = pos;
+      }
+      pos = (pos + UINT32_C(1)) & mask;
+    }
+    mf_cuda_global.memory_addr_hash[hole] = -1;
+  }
+  if (memory_index < mf_cuda_global.memory_free_hint ||
+      mf_cuda_global.memory_free_hint >= MF_CUDA_MEMORY_CAPACITY) {
+    mf_cuda_global.memory_free_hint = memory_index;
+  }
+  mf_cuda_gate_unlock(&mf_cuda_global.memory_hash_gate);
+}
+
 uint32_t mf_cuda_free_memory_slot(void) {
-  uint32_t index = 0;
-  for (index = 0; index < MF_CUDA_MEMORY_CAPACITY; ++index) {
+  const uint32_t mask = MF_CUDA_MEMORY_CAPACITY - UINT32_C(1);
+  uint32_t start = mf_cuda_global.memory_free_hint & mask;
+  uint32_t probe = UINT32_C(0);
+  for (probe = UINT32_C(0); probe < MF_CUDA_MEMORY_CAPACITY; ++probe) {
+    const uint32_t index = (start + probe) & mask;
     if (mf_cuda_global.memories[index].active == UINT32_C(0)) {
+      mf_cuda_global.memory_free_hint = (index + UINT32_C(1)) & mask;
       return index;
     }
   }
@@ -1093,11 +1193,45 @@ CUresult mf_cuda_event_locked(CUevent token, mf_cuda_object** event) {
 }
 
 CUresult mf_cuda_memory_locked(CUdeviceptr pointer, size_t bytes, mf_cuda_object** memory,
-                                      uint64_t* offset) {
+                               uint64_t* offset) {
   const uint64_t address = (uint64_t)pointer;
   const uint64_t count = (uint64_t)bytes;
   const uint32_t bound = mf_cuda_global.memory_bound;
   uint32_t index = 0;
+  if (address != UINT64_C(0)) {
+    const uint32_t mask = MF_CUDA_MEMORY_ADDR_HASH_CAPACITY - UINT32_C(1);
+    uint32_t pos = (uint32_t)(mf_cuda_memory_addr_hash_key(address) & (uint64_t)mask);
+    uint32_t probe = UINT32_C(0);
+    mf_cuda_object* hit = (mf_cuda_object*)0;
+    mf_cuda_gate_lock(&mf_cuda_global.memory_hash_gate);
+    mf_cuda_memory_addr_hash_ensure_nolock();
+    for (probe = UINT32_C(0); probe < MF_CUDA_MEMORY_ADDR_HASH_CAPACITY; ++probe) {
+      const int32_t slot = mf_cuda_global.memory_addr_hash[pos];
+      if (slot < 0) {
+        break;
+      }
+      if ((uint32_t)slot < MF_CUDA_MEMORY_CAPACITY) {
+        mf_cuda_object* candidate = &mf_cuda_global.memories[(uint32_t)slot];
+        if (candidate->active != UINT32_C(0) && candidate->address == address &&
+            count <= candidate->size) {
+          hit = candidate;
+          break;
+        }
+      }
+      pos = (pos + UINT32_C(1)) & mask;
+    }
+    mf_cuda_gate_unlock(&mf_cuda_global.memory_hash_gate);
+    if (hit != (mf_cuda_object*)0) {
+      const CUresult result =
+          mf_cuda_validate_locked(hit, hit->generation, MF_CUDA_OBJECT_MEMORY);
+      if (result != CUDA_SUCCESS) {
+        return result;
+      }
+      *offset = UINT64_C(0);
+      *memory = hit;
+      return CUDA_SUCCESS;
+    }
+  }
   for (index = 0; index < bound; ++index) {
     mf_cuda_object* candidate = &mf_cuda_global.memories[index];
     CUresult result = CUDA_SUCCESS;
@@ -1314,11 +1448,14 @@ void mf_cuda_provider_test_reset_managed_v1(void) {
   mf_cuda_module_reset_test_state_locked();
   (void)memset(mf_cuda_global.memories, 0, sizeof(mf_cuda_global.memories));
   mf_cuda_global.memory_bound = UINT32_C(0);
+  mf_cuda_memory_addr_hash_clear_locked();
   (void)memset(mf_cuda_global.streams, 0, sizeof(mf_cuda_global.streams));
   (void)memset(mf_cuda_global.events, 0, sizeof(mf_cuda_global.events));
   (void)memset(mf_cuda_global.pending, 0, sizeof(mf_cuda_global.pending));
   (void)memset(mf_cuda_global.async_errors, 0, sizeof(mf_cuda_global.async_errors));
   (void)memset(mf_cuda_global.argument_cache, 0, sizeof(mf_cuda_global.argument_cache));
+  mf_cuda_argument_cache_hash_clear_locked();
+  mf_cuda_global.argument_cache_clock = UINT32_C(0);
   (void)memset(mf_cuda_global.copy_cache, 0, sizeof(mf_cuda_global.copy_cache));
   atomic_store_explicit(&mf_cuda_global.pending_bound, UINT32_C(0), memory_order_release);
   atomic_store_explicit(&mf_cuda_global.argument_cache_bound, UINT32_C(0), memory_order_release);

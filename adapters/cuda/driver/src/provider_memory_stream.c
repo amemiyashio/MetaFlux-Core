@@ -136,6 +136,7 @@ static CUresult mf_cuda_alloc_shared_memfd_locked(uint32_t context_index,
       if (memory_index + UINT32_C(1) > mf_cuda_global.memory_bound) {
         mf_cuda_global.memory_bound = memory_index + UINT32_C(1);
       }
+      mf_cuda_memory_addr_hash_insert_locked(memory_index, record->address);
       *out_record = record;
     }
   }
@@ -171,6 +172,7 @@ static CUresult mf_cuda_release_host_memory_locked(uint32_t memory_index, mf_cud
                                     UINT64_C(0), (uint64_t*)0, (uint64_t*)0);
   }
   if (result == CUDA_SUCCESS) {
+    mf_cuda_memory_addr_hash_remove_locked(memory_index, record->address);
     if (is_memfd_backed != UINT32_C(0)) {
       mf_client_payload_close_v1(&record->host_payload);
     }
@@ -246,6 +248,7 @@ CUresult cuMemAlloc_v2(CUdeviceptr* device_pointer, size_t bytes) {
       if (memory_index + UINT32_C(1) > mf_cuda_global.memory_bound) {
         mf_cuda_global.memory_bound = memory_index + UINT32_C(1);
       }
+      mf_cuda_memory_addr_hash_insert_locked(memory_index, record->address);
       *device_pointer = (CUdeviceptr)record->address;
     }
   }
@@ -527,6 +530,7 @@ CUresult cuMemHostRegister(void* p, size_t bytesize, unsigned int Flags) {
         if (memory_index + UINT32_C(1) > mf_cuda_global.memory_bound) {
           mf_cuda_global.memory_bound = memory_index + UINT32_C(1);
         }
+        mf_cuda_memory_addr_hash_insert_locked(memory_index, record->address);
       }
     }
   }

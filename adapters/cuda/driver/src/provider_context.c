@@ -314,16 +314,22 @@ CUresult mf_cuda_release_memory_locked(uint32_t memory_index, mf_cuda_object* re
   command.arguments[0] = record->remote_generation;
   result = mf_cuda_submit_locked(&command, &completion);
   if (result == CUDA_SUCCESS) {
+    mf_cuda_memory_addr_hash_remove_locked(memory_index, record->address);
     record->active = UINT32_C(0);
   }
   return result;
 }
 
 static void mf_cuda_invalidate_local_children_locked(uint32_t context_index) {
-  mf_cuda_object* groups[] = {mf_cuda_global.functions, mf_cuda_global.streams,
-                              mf_cuda_global.events};
+  mf_cuda_object* groups[] = {mf_cuda_global.streams, mf_cuda_global.events};
   size_t group = 0;
   uint32_t index = 0;
+  for (index = 0; index < MF_CUDA_FUNCTION_CAPACITY; ++index) {
+    if (mf_cuda_global.functions[index].active != UINT32_C(0) &&
+        mf_cuda_global.functions[index].owner_context == context_index) {
+      mf_cuda_global.functions[index].active = UINT32_C(0);
+    }
+  }
   for (group = 0; group < sizeof(groups) / sizeof(groups[0]); ++group) {
     for (index = 0; index < MF_CUDA_OBJECT_CAPACITY; ++index) {
       if (groups[group][index].active != UINT32_C(0) &&
