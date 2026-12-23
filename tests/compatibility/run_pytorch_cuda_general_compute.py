@@ -1667,6 +1667,262 @@ def run_application() -> int:
     del mha_c, mha_g, dec_c, dec_g, ec_c, ec_g
     torch.cuda.empty_cache()
 
+    # 4h. Batch 119 Op Closure: Conv3d (f32/bf16/f16 fwd+bwd), pad_replicate 1D/2D bwd,
+    #     gather bwd, nansum/nanmean (incl. all-NaN), aminmax, max_pool3d (f32/bf16/f16 fwd+bwd),
+    #     avg_pool3d (count_include_pad True/False fwd+bwd), upsample_trilinear/nearest3d fwd+bwd,
+    #     pdist (p=2/1/inf fwd+bwd), max_unpool2d fwd+bwd, renorm, 4D spatial segmentation
+    #     F.cross_entropy/softmax/log_softmax (f32/bf16/f16 fwd+bwd), quantile (scalar+vector),
+    #     mode (i64+f32), addr (beta=0/1/1.5), depthwise Conv2d fused bias + Conv1d/col2im vec,
+    #     3D UNet mini-block, cuBLAS baddbmm arbitrary alpha/beta, & masked CoopMat FMHA D64/D128
+    b119_checked = 0
+
+    def _b119_close(tag: str, got: torch.Tensor, ref: torch.Tensor, tol: float) -> None:
+        nonlocal b119_checked
+        torch.cuda.synchronize()
+        g_f, r_f = got.detach().float().cpu(), ref.detach().float()
+        if torch.isnan(r_f).any():
+            if not torch.equal(torch.isnan(g_f), torch.isnan(r_f)):
+                raise AssertionError(f"b119 {tag} NaN mask mismatch")
+            fin = ~torch.isnan(r_f)
+            err = float((g_f[fin] - r_f[fin]).abs().max().item()) if fin.any() else 0.0
+            scale = float(r_f[fin].abs().max().item()) if fin.any() else 0.0
+        else:
+            err = float((g_f - r_f).abs().max().item()) if g_f.numel() > 0 else 0.0
+            scale = float(r_f.abs().max().item()) if r_f.numel() > 0 else 0.0
+            if torch.isnan(g_f).any():
+                raise AssertionError(f"b119 {tag} unexpected NaN")
+        if err > tol + tol * scale:
+            raise AssertionError(f"b119 {tag} err={err:.6g} > {tol + tol * scale:.6g}")
+        b119_checked += 1
+
+    def _b119_eq(tag: str, got: torch.Tensor, ref: torch.Tensor) -> None:
+        nonlocal b119_checked
+        torch.cuda.synchronize()
+        if not torch.equal(got.detach().cpu(), ref.detach().cpu()):
+            raise AssertionError(f"b119 {tag} exact mismatch")
+        b119_checked += 1
+
+    # 1. Conv3d fwd + bwd (f32 / bf16 / f16)
+    for dt, tol in ((torch.float32, 2e-4), (torch.bfloat16, 3e-2), (torch.float16, 1e-2)):
+        c3_c = nn.Conv3d(4, 6, kernel_size=(3, 3, 3), stride=(1, 2, 1), padding=(1, 1, 1), bias=True).to(dt)
+        c3_g = nn.Conv3d(4, 6, kernel_size=(3, 3, 3), stride=(1, 2, 1), padding=(1, 1, 1), bias=True).to(dt).cuda()
+        c3_g.load_state_dict({k: v.cuda() for k, v in c3_c.state_dict().items()})
+        x3_0 = torch.randn(2, 4, 4, 6, 6, dtype=dt)
+        x3_c = x3_0.clone().requires_grad_(True)
+        y3_c = c3_c(x3_c)
+        g3 = torch.randn_like(y3_c)
+        y3_c.backward(g3)
+        x3_g = x3_0.cuda().requires_grad_(True)
+        y3_g = c3_g(x3_g)
+        y3_g.backward(g3.cuda())
+        _b119_close(f"conv3d_y_{dt}", y3_g, y3_c, tol)
+        _b119_close(f"conv3d_gx_{dt}", x3_g.grad, x3_c.grad, tol)
+        _b119_close(f"conv3d_gw_{dt}", c3_g.weight.grad, c3_c.weight.grad, tol)
+        _b119_close(f"conv3d_gb_{dt}", c3_g.bias.grad, c3_c.bias.grad, tol)
+
+    # 2. pad_replicate 1D/2D bwd & gather bwd
+    for shape, pad in (((2, 4, 9), (2, 3)), ((2, 3, 6, 7), (1, 2, 2, 1))):
+        pr0 = torch.randn(*shape)
+        prc = pr0.clone().requires_grad_(True)
+        pyc = F.pad(prc, pad, mode="replicate")
+        pg = torch.randn_like(pyc)
+        pyc.backward(pg)
+        prg = pr0.cuda().requires_grad_(True)
+        pyg = F.pad(prg, pad, mode="replicate")
+        pyg.backward(pg.cuda())
+        _b119_close(f"pad_rep_y_{len(shape)}d", pyg, pyc, 1e-5)
+        _b119_close(f"pad_rep_gx_{len(shape)}d", prg.grad, prc.grad, 1e-5)
+    ga0 = torch.randn(4, 8, 6)
+    gidx = torch.randint(0, 8, (4, 5, 6), dtype=torch.int64)
+    gac = ga0.clone().requires_grad_(True)
+    gyc = torch.gather(gac, 1, gidx)
+    gg = torch.randn_like(gyc)
+    gyc.backward(gg)
+    gag = ga0.cuda().requires_grad_(True)
+    gyg = torch.gather(gag, 1, gidx.cuda())
+    gyg.backward(gg.cuda())
+    _b119_close("gather_y", gyg, gyc, 1e-5)
+    _b119_close("gather_gx", gag.grad, gac.grad, 1e-5)
+
+    # 3. nansum / nanmean (f32/bf16/f16 + all-NaN) & aminmax (f32/bf16)
+    for dt, tol in ((torch.float32, 1e-4), (torch.bfloat16, 2e-2), (torch.float16, 5e-3)):
+        nx = torch.randn(4, 16, dtype=dt)
+        nx[0, 3] = float("nan")
+        nx[1, :] = float("nan")
+        nx[2, 7] = float("nan")
+        _b119_close(f"nansum_full_{dt}", torch.nansum(nx.cuda()), torch.nansum(nx), tol)
+        _b119_close(f"nansum_dim_{dt}", torch.nansum(nx.cuda(), dim=1), torch.nansum(nx, dim=1), tol)
+        _b119_close(f"nanmean_full_{dt}", torch.nanmean(nx.cuda()), torch.nanmean(nx), tol)
+        _b119_close(f"nanmean_dim_{dt}", torch.nanmean(nx.cuda(), dim=1), torch.nanmean(nx, dim=1), tol)
+    for dt, tol in ((torch.float32, 1e-5), (torch.bfloat16, 2e-2)):
+        amx = torch.randn(4, 17, 9, dtype=dt)
+        amn_c, amx_c = torch.aminmax(amx, dim=1)
+        amn_g, amx_g = torch.aminmax(amx.cuda(), dim=1)
+        _b119_close(f"aminmax_min_{dt}", amn_g, amn_c, tol)
+        _b119_close(f"aminmax_max_{dt}", amx_g, amx_c, tol)
+        amn0_c, amx0_c = torch.aminmax(amx)
+        amn0_g, amx0_g = torch.aminmax(amx.cuda())
+        _b119_close(f"aminmax_full_min_{dt}", amn0_g, amn0_c, tol)
+        _b119_close(f"aminmax_full_max_{dt}", amx0_g, amx0_c, tol)
+
+    # 4. max_pool3d (f32/bf16/f16 fwd+bwd) & avg_pool3d (count_include_pad True/False fwd+bwd)
+    for dt, tol in ((torch.float32, 1e-5), (torch.bfloat16, 5e-2), (torch.float16, 1e-2)):
+        mp0 = torch.randn(2, 3, 5, 7, 11, dtype=dt)
+        mpc = mp0.clone().requires_grad_(True)
+        myc, mic = F.max_pool3d(
+            mpc, kernel_size=(2, 3, 2), stride=(1, 2, 3), padding=(0, 1, 0), dilation=(1, 2, 1), return_indices=True
+        )
+        mg = torch.randn_like(myc)
+        myc.backward(mg)
+        mpg = mp0.cuda().requires_grad_(True)
+        myg, mig = F.max_pool3d(
+            mpg, kernel_size=(2, 3, 2), stride=(1, 2, 3), padding=(0, 1, 0), dilation=(1, 2, 1), return_indices=True
+        )
+        myg.backward(mg.cuda())
+        _b119_close(f"max_pool3d_y_{dt}", myg, myc, tol)
+        _b119_eq(f"max_pool3d_idx_{dt}", mig, mic)
+        _b119_close(f"max_pool3d_gx_{dt}", mpg.grad, mpc.grad, tol)
+    for cip in (True, False):
+        ap0 = torch.randn(2, 3, 5, 6, 7)
+        apc = ap0.clone().requires_grad_(True)
+        ayc = F.avg_pool3d(apc, kernel_size=(2, 3, 2), stride=(1, 2, 2), padding=(0, 1, 0), count_include_pad=cip)
+        ag = torch.randn_like(ayc)
+        ayc.backward(ag)
+        apg = ap0.cuda().requires_grad_(True)
+        ayg = F.avg_pool3d(apg, kernel_size=(2, 3, 2), stride=(1, 2, 2), padding=(0, 1, 0), count_include_pad=cip)
+        ayg.backward(ag.cuda())
+        _b119_close(f"avg_pool3d_y_{int(cip)}", ayg, ayc, 1e-4)
+        _b119_close(f"avg_pool3d_gx_{int(cip)}", apg.grad, apc.grad, 1e-4)
+
+    # 5. upsample_trilinear3d & upsample_nearest3d fwd + bwd
+    u30 = torch.randn(2, 3, 3, 4, 5)
+    for ac in (False, True):
+        u3c = u30.clone().requires_grad_(True)
+        uyc = F.interpolate(u3c, size=(6, 7, 9), mode="trilinear", align_corners=ac)
+        ug = torch.randn_like(uyc)
+        uyc.backward(ug)
+        u3g = u30.cuda().requires_grad_(True)
+        uyg = F.interpolate(u3g, size=(6, 7, 9), mode="trilinear", align_corners=ac)
+        uyg.backward(ug.cuda())
+        _b119_close(f"trilinear3d_y_{int(ac)}", uyg, uyc, 1e-4)
+        _b119_close(f"trilinear3d_gx_{int(ac)}", u3g.grad, u3c.grad, 1e-4)
+    u3nc = u30.clone().requires_grad_(True)
+    uync = F.interpolate(u3nc, size=(6, 8, 10), mode="nearest")
+    ung = torch.randn_like(uync)
+    uync.backward(ung)
+    u3ng = u30.cuda().requires_grad_(True)
+    uyng = F.interpolate(u3ng, size=(6, 8, 10), mode="nearest")
+    uyng.backward(ung.cuda())
+    _b119_close("nearest3d_y", uyng, uync, 1e-5)
+    _b119_close("nearest3d_gx", u3ng.grad, u3nc.grad, 1e-5)
+
+    # 6. pdist (p=2/1/inf fwd+bwd), max_unpool2d fwd+bwd, renorm
+    for p_ord in (2.0, 1.0, float("inf")):
+        pd0 = torch.randn(10, 7)
+        pdc = pd0.clone().requires_grad_(True)
+        pdyc = F.pdist(pdc, p=p_ord)
+        pdg0 = torch.randn_like(pdyc)
+        pdyc.backward(pdg0)
+        pdg = pd0.cuda().requires_grad_(True)
+        pdyg = F.pdist(pdg, p=p_ord)
+        pdyg.backward(pdg0.cuda())
+        _b119_close(f"pdist_y_p{p_ord}", pdyg, pdyc, 2e-4)
+        _b119_close(f"pdist_gx_p{p_ord}", pdg.grad, pdc.grad, 5e-4)
+    mu0 = torch.randn(2, 3, 8, 8)
+    mup_c, mui_c = F.max_pool2d(mu0, 2, stride=2, return_indices=True)
+    mupc = mup_c.detach().clone().requires_grad_(True)
+    muyc = F.max_unpool2d(mupc, mui_c, 2, stride=2)
+    mug = torch.randn_like(muyc)
+    muyc.backward(mug)
+    mupg = mup_c.detach().cuda().requires_grad_(True)
+    muyg = F.max_unpool2d(mupg, mui_c.cuda(), 2, stride=2)
+    muyg.backward(mug.cuda())
+    _b119_close("max_unpool2d_y", muyg, muyc, 1e-5)
+    _b119_close("max_unpool2d_gx", mupg.grad, mupc.grad, 1e-5)
+    rn0 = torch.randn(4, 8, 6) * 2.0
+    _b119_close("renorm_dim1", torch.renorm(rn0.cuda(), 2.0, 1, 1.0), torch.renorm(rn0, 2.0, 1, 1.0), 1e-4)
+
+    # 7. 4D spatial segmentation F.cross_entropy / softmax / log_softmax (f32/bf16/f16 fwd+bwd)
+    for dt, tol in ((torch.float32, 2e-4), (torch.bfloat16, 3e-2), (torch.float16, 1e-2)):
+        sx0 = torch.randn(2, 7, 8, 9, dtype=dt)
+        st0 = torch.randint(0, 7, (2, 8, 9), dtype=torch.int64)
+        sxc = sx0.clone().requires_grad_(True)
+        smc = F.softmax(sxc, dim=1)
+        lsmc = F.log_softmax(sxc, dim=1)
+        slc = F.cross_entropy(sxc, st0)
+        slc.backward()
+        sxg = sx0.cuda().requires_grad_(True)
+        smg = F.softmax(sxg, dim=1)
+        lsmg = F.log_softmax(sxg, dim=1)
+        slg = F.cross_entropy(sxg, st0.cuda())
+        slg.backward()
+        _b119_close(f"spatial4d_sm_{dt}", smg, smc, tol)
+        _b119_close(f"spatial4d_lsm_{dt}", lsmg, lsmc, tol)
+        _b119_close(f"spatial4d_ce_{dt}", slg, slc, tol)
+        _b119_close(f"spatial4d_gx_{dt}", sxg.grad, sxc.grad, tol)
+
+    # 8. quantile (scalar+vector), mode (i64+f32), addr (beta=0/1/1.5), baddbmm arbitrary alpha/beta
+    qx0 = torch.randn(4, 32)
+    qqv = torch.tensor([0.25, 0.5, 0.75])
+    _b119_close("quantile_s", torch.quantile(qx0.cuda(), 0.5, dim=1), torch.quantile(qx0, 0.5, dim=1), 1e-5)
+    _b119_close("quantile_v", torch.quantile(qx0.cuda(), qqv.cuda(), dim=1), torch.quantile(qx0, qqv, dim=1), 1e-5)
+    mxi = torch.randint(0, 5, (4, 32), dtype=torch.int64)
+    mxf = torch.randint(-3, 4, (4, 32), dtype=torch.int64).float()
+    _b119_eq("mode_i64", torch.mode(mxi.cuda(), dim=1).values, torch.mode(mxi, dim=1).values)
+    _b119_close("mode_f32", torch.mode(mxf.cuda(), dim=1).values, torch.mode(mxf, dim=1).values, 1e-5)
+    am0, av1, av2 = torch.randn(8, 6), torch.randn(8), torch.randn(6)
+    for b_v, a_v in ((1.0, 1.0), (1.5, 0.25), (0.0, -2.0)):
+        _b119_close(
+            f"addr_{b_v}_{a_v}",
+            torch.addr(am0.cuda(), av1.cuda(), av2.cuda(), beta=b_v, alpha=a_v),
+            torch.addr(am0, av1, av2, beta=b_v, alpha=a_v),
+            1e-5,
+        )
+    bm_in, bm_1, bm_2 = torch.randn(4, 16, 24), torch.randn(4, 16, 32), torch.randn(4, 32, 24)
+    _b119_close(
+        "baddbmm_alpha_beta",
+        torch.baddbmm(bm_in.cuda(), bm_1.cuda(), bm_2.cuda(), beta=0.75, alpha=1.25),
+        torch.baddbmm(bm_in, bm_1, bm_2, beta=0.75, alpha=1.25),
+        1e-3,
+    )
+
+    # 9. Depthwise Conv2d fused bias + Conv1d vec + col2im vec + 3D UNet mini-block
+    dw_c = nn.Conv2d(16, 16, 3, padding=1, groups=16, bias=True)
+    dw_g = nn.Conv2d(16, 16, 3, padding=1, groups=16, bias=True).cuda()
+    dw_g.load_state_dict({k: v.cuda() for k, v in dw_c.state_dict().items()})
+    dwx0 = torch.randn(2, 16, 16, 16)
+    dwxc = dwx0.clone().requires_grad_(True); dwyc = dw_c(dwxc); dwg0 = torch.randn_like(dwyc); dwyc.backward(dwg0)
+    dwxg = dwx0.cuda().requires_grad_(True); dwyg = dw_g(dwxg); dwyg.backward(dwg0.cuda())
+    _b119_close("dwconv_bias_y", dwyg, dwyc, 3e-4)
+    _b119_close("dwconv_bias_gx", dwxg.grad, dwxc.grad, 3e-4)
+    _b119_close("dwconv_bias_gb", dw_g.bias.grad, dw_c.bias.grad, 3e-4)
+
+    c1d_c = nn.Conv1d(8, 16, 3, padding=1)
+    c1d_g = nn.Conv1d(8, 16, 3, padding=1).cuda()
+    c1d_g.load_state_dict({k: v.cuda() for k, v in c1d_c.state_dict().items()})
+    x1d0 = torch.randn(2, 8, 32)
+    x1dc = x1d0.clone().requires_grad_(True); y1dc = c1d_c(x1dc); g1d0 = torch.randn_like(y1dc); y1dc.backward(g1d0)
+    x1dg = x1d0.cuda().requires_grad_(True); y1dg = c1d_g(x1dg); y1dg.backward(g1d0.cuda())
+    _b119_close("conv1d_vec_y", y1dg, y1dc, 3e-4)
+    _b119_close("conv1d_vec_gx", x1dg.grad, x1dc.grad, 3e-4)
+
+    u_c1_c, u_c2_c = nn.Conv3d(4, 8, 3, padding=1), nn.Conv3d(8, 4, 3, padding=1)
+    u_c1_g, u_c2_g = nn.Conv3d(4, 8, 3, padding=1).cuda(), nn.Conv3d(8, 4, 3, padding=1).cuda()
+    u_c1_g.load_state_dict({k: v.cuda() for k, v in u_c1_c.state_dict().items()})
+    u_c2_g.load_state_dict({k: v.cuda() for k, v in u_c2_c.state_dict().items()})
+    ux0 = torch.randn(2, 4, 4, 8, 8)
+    uxc = ux0.clone().requires_grad_(True)
+    uoc = u_c2_c(F.interpolate(F.max_pool3d(F.silu(u_c1_c(uxc)), 2), scale_factor=2, mode="trilinear", align_corners=False))
+    uoc.pow(2).mean().backward()
+    uxg = ux0.cuda().requires_grad_(True)
+    uog = u_c2_g(F.interpolate(F.max_pool3d(F.silu(u_c1_g(uxg)), 2), scale_factor=2, mode="trilinear", align_corners=False))
+    uog.pow(2).mean().backward()
+    _b119_close("unet3d_out", uog, uoc, 2e-4)
+    _b119_close("unet3d_gx", uxg.grad, uxc.grad, 2e-4)
+    _b119_close("unet3d_gw1", u_c1_g.weight.grad, u_c1_c.weight.grad, 2e-4)
+    del dw_c, dw_g, c1d_c, c1d_g, u_c1_c, u_c2_c, u_c1_g, u_c2_g
+    torch.cuda.empty_cache()
+
     # 5. Oversubscribed Multi-Step AdamW Training over 3-Tier L1/L2/NVMe (384 MiB, 768 MiB, 1.5 GiB, & 3.0 GiB fused)
     #    6 layers = 384 MiB (12x L1 / 3x L2); 12 layers = 768 MiB (24x L1 / 6x L2);
     #    24 layers = 1.5 GiB (48x L1 / 12x L2); 48 layers = 3.0 GiB (96x L1 / 24x L2) -> heavy dirty NVMe spills + DISCARD_V1 load-skips!
@@ -1790,6 +2046,7 @@ def run_application() -> int:
                 "b116_general_compute_cases": b116_checked,
                 "b117_general_compute_cases": b117_checked,
                 "b118_general_compute_cases": b118_checked,
+                "b119_general_compute_cases": b119_checked,
                 "diffusion_unet_losses": [round(v, 4) for v in unet_losses],
                 "top2_moe_dropout_losses": [round(v, 4) for v in moe_losses],
                 "oversub_adamw_384mib": {
@@ -1936,6 +2193,8 @@ def run_harness(args: argparse.Namespace) -> int:
             raise RuntimeError(f"expected DISCARD_V1 l3_load_skips > 0 under oversub AdamW, observed {tier_stats}")
         if tier_stats.get("zero_elided_writes", 0) <= 0 or tier_stats.get("zero_elided_reads", 0) <= 0:
             raise RuntimeError(f"expected L3 zero-elision counters > 0 under oversub AdamW, observed {tier_stats}")
+        if tier_stats.get("pf_slots", 0) < 6:
+            raise RuntimeError(f"expected adaptive pf_slots >= 6 on 128 MiB L2, observed {tier_stats}")
 
         payload["vulkan_dispatches"] = vk_hits
         payload["cpu_fallbacks"] = cpu_hits
