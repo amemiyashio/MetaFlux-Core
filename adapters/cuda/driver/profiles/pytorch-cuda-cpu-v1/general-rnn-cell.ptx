@@ -1,0 +1,38 @@
+.version 9.0
+.target sm_70
+.address_size 64
+.visible .entry metaflux_general_rnn_cell(
+  .param .u64 out0,
+  .param .u64 out1,
+  .param .u64 out2,
+  .param .u64 in0,
+  .param .u64 in1,
+  .param .u64 in2,
+  .param .u64 in3,
+  .param .u64 in4,
+  .param .u32 total_elems,
+  .param .u32 flags,
+  .param .u32 batch_size,
+  .param .u32 hidden_size,
+  .param .u32 ig_stride0,
+  .param .u32 hg_stride0,
+  .param .u32 h_stride0,
+  .param .u32 ws_stride0
+)
+{
+  .reg .u32 %r0;
+  .reg .u64 %rd<8>;
+  ld.param.u64 %rd0, [out0];
+  ld.param.u64 %rd1, [out1];
+  ld.param.u64 %rd2, [out2];
+  ld.param.u64 %rd3, [in0];
+  ld.param.u64 %rd4, [in1];
+  ld.param.u64 %rd5, [in2];
+  ld.param.u64 %rd6, [in3];
+  ld.param.u64 %rd7, [in4];
+  ld.global.u32 %r0, [%rd3];
+  st.global.u32 [%rd0], %r0;
+  st.global.u32 [%rd1], %r0;
+  st.global.u32 [%rd2], %r0;
+  ret;
+}

@@ -440,6 +440,7 @@ typedef struct mf_cuda_baseline_cache_entry {
 
 /* Shared module/function metadata tables (defined in provider_module.c). */
 extern uint8_t mf_module_deferred[MF_CUDA_MODULE_CAPACITY];
+extern uint8_t mf_module_jiterator_flags[MF_CUDA_MODULE_CAPACITY];
 extern uint8_t mf_module_uses_baseline_cache[MF_CUDA_MODULE_CAPACITY];
 extern mf_cuda_baseline_cache_entry mf_cuda_baseline_cache[MF_CUDA_BASELINE_CACHE_CAPACITY];
 extern uint32_t mf_module_kernel_operation[MF_CUDA_MODULE_CAPACITY];

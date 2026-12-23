@@ -1,6 +1,7 @@
 #include "provider_internal.h"
 
 uint8_t mf_module_deferred[MF_CUDA_MODULE_CAPACITY];
+uint8_t mf_module_jiterator_flags[MF_CUDA_MODULE_CAPACITY];
 uint8_t mf_module_uses_baseline_cache[MF_CUDA_MODULE_CAPACITY];
 mf_cuda_baseline_cache_entry mf_cuda_baseline_cache[MF_CUDA_BASELINE_CACHE_CAPACITY];
 uint32_t mf_module_kernel_operation[MF_CUDA_MODULE_CAPACITY];
@@ -24,6 +25,7 @@ static size_t mf_kernel_arena_used;
 #if defined(METAFLUX_PROVIDER_TESTING)
 void mf_cuda_module_reset_test_state_locked(void) {
   (void)memset(mf_module_deferred, 0, sizeof(mf_module_deferred));
+  (void)memset(mf_module_jiterator_flags, 0, sizeof(mf_module_jiterator_flags));
   (void)memset(mf_module_uses_baseline_cache, 0, sizeof(mf_module_uses_baseline_cache));
   (void)memset(mf_cuda_baseline_cache, 0, sizeof(mf_cuda_baseline_cache));
   (void)memset(mf_module_kernel_operation, 0, sizeof(mf_module_kernel_operation));
@@ -227,6 +229,111 @@ static uint32_t mf_cuda_transformer_entry_operation(const char* image) {
   return UINT32_C(0);
 }
 
+static int mf_module_parse_jiterator_elf64(const unsigned char* bytes, uint8_t* out_flags) {
+  if (bytes == (const unsigned char*)0 || out_flags == (uint8_t*)0 || bytes[5] != UINT8_C(1)) {
+    return 0;
+  }
+  const uint64_t e_shoff = mf_fatbin_read_u64(bytes, (size_t)0x28);
+  const uint32_t e_shentsize = mf_fatbin_read_u16(bytes, (size_t)0x3a);
+  const uint32_t e_shnum = mf_fatbin_read_u16(bytes, (size_t)0x3c);
+  const uint32_t e_shstrndx = mf_fatbin_read_u16(bytes, (size_t)0x3e);
+  if (e_shoff < UINT64_C(64) || e_shoff > (UINT64_C(1) << 26U) || e_shentsize < UINT32_C(64) ||
+      e_shentsize > UINT32_C(256) || e_shnum == UINT32_C(0) || e_shnum > UINT32_C(4096) ||
+      e_shstrndx >= e_shnum) {
+    return 0;
+  }
+  const uint64_t shstr_hdr = e_shoff + (uint64_t)e_shstrndx * (uint64_t)e_shentsize;
+  const uint64_t shstr_off = mf_fatbin_read_u64(bytes, (size_t)shstr_hdr + (size_t)24);
+  const uint64_t shstr_sz = mf_fatbin_read_u64(bytes, (size_t)shstr_hdr + (size_t)32);
+  if (shstr_off < UINT64_C(64) || shstr_off > (UINT64_C(1) << 26U) || shstr_sz == UINT64_C(0) ||
+      shstr_sz > (UINT64_C(1) << 22U)) {
+    return 0;
+  }
+  uint8_t has_f2f = UINT8_C(0);
+  uint8_t has_dfp = UINT8_C(0);
+  uint8_t param2_trivial = UINT8_C(0);
+  uint8_t stg_code = UINT8_C(0);
+  uint8_t has_16bit_mem = UINT8_C(0);
+  for (uint32_t si = UINT32_C(0); si < e_shnum; ++si) {
+    const size_t sh_hdr = (size_t)(e_shoff + (uint64_t)si * (uint64_t)e_shentsize);
+    const uint32_t sh_name = mf_fatbin_read_u32(bytes, sh_hdr);
+    const uint32_t sh_type = mf_fatbin_read_u32(bytes, sh_hdr + (size_t)4);
+    const uint64_t sh_off = mf_fatbin_read_u64(bytes, sh_hdr + (size_t)24);
+    const uint64_t sh_sz = mf_fatbin_read_u64(bytes, sh_hdr + (size_t)32);
+    if (sh_type == UINT32_C(8) || sh_sz == UINT64_C(0) || sh_off < UINT64_C(64) ||
+        sh_off > (UINT64_C(1) << 26U) || sh_sz > (UINT64_C(1) << 25U) ||
+        (uint64_t)sh_name >= shstr_sz) {
+      continue;
+    }
+    const char* sname = (const char*)(bytes + (size_t)shstr_off + (size_t)sh_name);
+    const size_t rem_name = (size_t)(shstr_sz - (uint64_t)sh_name);
+    if (rem_name >= (size_t)6 && memcmp(sname, ".text.", (size_t)6) == 0) {
+      for (uint64_t pos = UINT64_C(0); pos + UINT64_C(16) <= sh_sz; pos += UINT64_C(16)) {
+        const uint64_t lo = mf_fatbin_read_u64(bytes, (size_t)(sh_off + pos));
+        const uint64_t hi = mf_fatbin_read_u64(bytes, (size_t)(sh_off + pos + UINT64_C(8)));
+        const uint32_t op = (uint32_t)(lo & UINT64_C(0xfff));
+        const uint32_t w = (uint32_t)((hi >> 8U) & UINT64_C(0xf));
+        if (op == UINT32_C(0x304)) {
+          has_f2f = UINT8_C(1);
+        }
+        if (op == UINT32_C(0x229) || op == UINT32_C(0x22a) || op == UINT32_C(0x429) ||
+            op == UINT32_C(0x42a) || op == UINT32_C(0x829)) {
+          has_dfp = UINT8_C(1);
+        }
+        if (op == UINT32_C(0x386) || op == UINT32_C(0x385) || op == UINT32_C(0x986)) {
+          uint8_t code = UINT8_C(0);
+          if (w == UINT32_C(0x5)) {
+            code = UINT8_C(1);
+            has_16bit_mem = UINT8_C(1);
+          } else if (w == UINT32_C(0x9)) {
+            code = UINT8_C(2);
+          } else if (w == UINT32_C(0xb)) {
+            code = UINT8_C(3);
+          } else if (w == UINT32_C(0xd)) {
+            code = UINT8_C(4);
+          }
+          if (code > stg_code) {
+            stg_code = code;
+          }
+        }
+        if ((op == UINT32_C(0x381) || op == UINT32_C(0x981)) && w == UINT32_C(0x5)) {
+          has_16bit_mem = UINT8_C(1);
+        }
+      }
+    } else if (rem_name >= (size_t)9 && memcmp(sname, ".nv.info.", (size_t)9) == 0) {
+      const unsigned char* nv = bytes + (size_t)sh_off;
+      uint64_t pos = UINT64_C(0);
+      while (pos + UINT64_C(4) <= sh_sz) {
+        const uint8_t fmt = nv[pos];
+        const uint8_t attr = nv[pos + UINT64_C(1)];
+        if (fmt == UINT8_C(0x01) || fmt == UINT8_C(0x02) || fmt == UINT8_C(0x03)) {
+          pos += UINT64_C(4);
+        } else if (fmt == UINT8_C(0x04)) {
+          const uint32_t plen = mf_fatbin_read_u16(nv, (size_t)pos + (size_t)2);
+          if (pos + UINT64_C(4) + (uint64_t)plen > sh_sz) {
+            break;
+          }
+          if (attr == UINT8_C(0x17) && plen >= UINT32_C(12)) {
+            const uint32_t ord = mf_fatbin_read_u16(nv, (size_t)pos + (size_t)8);
+            const uint32_t size_hi = mf_fatbin_read_u32(nv, (size_t)pos + (size_t)12);
+            if (ord == UINT32_C(2) && (size_hi >> 18U) <= UINT32_C(4)) {
+              param2_trivial = UINT8_C(1);
+            }
+          }
+          pos += UINT64_C(4) + (uint64_t)plen;
+        } else {
+          break;
+        }
+      }
+    }
+  }
+  *out_flags = (uint8_t)(UINT8_C(1) | (uint8_t)(has_f2f << 1U) | (uint8_t)(has_dfp << 2U) |
+                         (uint8_t)(param2_trivial << 3U) |
+                         (uint8_t)((stg_code & UINT8_C(7)) << 4U) |
+                         (uint8_t)(has_16bit_mem << 7U));
+  return 1;
+}
+
 CUresult cuModuleLoadData(CUmodule* module, const void* image) {
   uint32_t context_index = 0;
   uint32_t module_index = 0;
@@ -281,6 +388,44 @@ CUresult cuModuleLoadData(CUmodule* module, const void* image) {
         control_opcode = MF_CLIENT_CONTROL_KERNEL_REQUEST_REGISTER_V1;
         control_flags = MF_CLIENT_CONTROL_FLAG_PAYLOAD_FD;
       }
+    } else if (((const unsigned char*)image)[0] == UINT8_C(0x7f) &&
+               ((const unsigned char*)image)[1] == (unsigned char)'E' &&
+               ((const unsigned char*)image)[2] == (unsigned char)'L' &&
+               ((const unsigned char*)image)[3] == (unsigned char)'F' &&
+               ((const unsigned char*)image)[4] == UINT8_C(2)) {
+      uint8_t jit_flags = UINT8_C(0);
+      if (mf_module_parse_jiterator_elf64((const unsigned char*)image, &jit_flags) == 0) {
+        result = CUDA_ERROR_INVALID_IMAGE;
+      } else {
+        module_index = mf_cuda_free_module_slot();
+        if (module_index == MF_CUDA_MODULE_CAPACITY) {
+          result = CUDA_ERROR_OUT_OF_MEMORY;
+        } else {
+          result = mf_cuda_activate_locked(&mf_cuda_global.modules[module_index],
+                                           MF_CUDA_OBJECT_MODULE, context->device_index,
+                                           context_index);
+        }
+        if (result == CUDA_SUCCESS) {
+          mf_cuda_object* rec = &mf_cuda_global.modules[module_index];
+          rec->remote_id = UINT64_C(0);
+          rec->remote_generation = UINT64_C(0);
+          rec->materialized_id = UINT64_C(0);
+          rec->materialized_generation = UINT64_C(0);
+          mf_module_deferred[module_index] = UINT8_C(1);
+          mf_module_uses_baseline_cache[module_index] = UINT8_C(1);
+          mf_module_jiterator_flags[module_index] = jit_flags;
+          mf_module_kernel_operation[module_index] = UINT32_C(0);
+          mf_module_materialized_operation[module_index] = UINT32_C(0);
+          mf_module_materialized_variant[module_index] = UINT32_C(0);
+          mf_module_blob[module_index] = (const unsigned char*)0;
+          mf_module_blob_size[module_index] = (size_t)0;
+          mf_kernel_entry_parsed[module_index] = UINT32_C(0);
+          *module = (CUmodule)(uintptr_t)mf_cuda_token(MF_CUDA_TAG_MODULE, module_index,
+                                                       rec->generation);
+        }
+      }
+      mf_cuda_unlock();
+      return result;
     } else {
       image_size = mf_cuda_string_length((const char*)image, (size_t)(1U << 20U));
       if (image_size == (size_t)0 || image_size == (size_t)(1U << 20U)) {
@@ -325,6 +470,7 @@ CUresult cuModuleLoadData(CUmodule* module, const void* image) {
     mf_cuda_global.modules[module_index].remote_generation = completion.result_generation;
     mf_cuda_global.modules[module_index].materialized_id = artifact_id;
     mf_cuda_global.modules[module_index].materialized_generation = artifact_generation;
+    mf_module_jiterator_flags[module_index] = UINT8_C(0);
     mf_module_kernel_operation[module_index] = kernel_operation;
     if ((kernel_operation == MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F32_V1 ||
          kernel_operation == MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F16_V1 ||
@@ -368,6 +514,9 @@ CUresult cuModuleUnload(CUmodule module) {
   }
   if (result == CUDA_SUCCESS) {
     result = mf_cuda_release_module_locked(module_index, record);
+    if (result == CUDA_SUCCESS) {
+      mf_module_jiterator_flags[module_index] = UINT8_C(0);
+    }
   }
   mf_cuda_unlock();
   return result;
@@ -567,6 +716,7 @@ CUresult cuLibraryLoadData(CUlibrary* library, const void* code, CUjit_option* j
     /* Deferred intake: no daemon ARTIFACT_REGISTER or MODULE_LOAD. The
        blob tracks the fatbin pointer locally. */
     mf_module_deferred[module_index] = 1;
+    mf_module_jiterator_flags[module_index] = UINT8_C(0);
     mf_module_blob[module_index] = fatbin_data;
     mf_module_blob_size[module_index] = image_size;
     record->remote_id = UINT64_C(0);

@@ -1,0 +1,32 @@
+.version 9.0
+.target sm_70
+.address_size 64
+.visible .entry metaflux_general_cdist(
+  .param .u64 dst,
+  .param .u64 x1,
+  .param .u64 x2,
+  .param .u64 dummy_in,
+  .param .u32 total_elems,
+  .param .u32 flags,
+  .param .u32 p_rows,
+  .param .u32 r_rows,
+  .param .u32 m_cols,
+  .param .u32 p_bits,
+  .param .u32 inv_p_bits,
+  .param .u32 pad0,
+  .param .u32 pad1,
+  .param .u32 pad2,
+  .param .u32 pad3,
+  .param .u32 pad4
+)
+{
+  .reg .u32 %r0;
+  .reg .u64 %rd<4>;
+  ld.param.u64 %rd0, [dst];
+  ld.param.u64 %rd1, [x1];
+  ld.param.u64 %rd2, [x2];
+  ld.param.u64 %rd3, [dummy_in];
+  ld.global.u32 %r0, [%rd1];
+  st.global.u32 [%rd0], %r0;
+  ret;
+}

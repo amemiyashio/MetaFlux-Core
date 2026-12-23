@@ -193,6 +193,8 @@ metaflux_embed_pytorch_cpu_kernel(mf_pytorch_baseline_general_rng_ptx general-rn
 metaflux_embed_pytorch_cpu_kernel(mf_pytorch_baseline_general_index_ptx general-index.ptx)
 metaflux_embed_pytorch_cpu_kernel(mf_pytorch_baseline_general_topk_ptx general-topk.ptx)
 metaflux_embed_pytorch_cpu_kernel(mf_pytorch_baseline_general_fused_adam_ptx general-fused-adam.ptx)
+metaflux_embed_pytorch_cpu_kernel(mf_pytorch_baseline_general_rnn_cell_ptx general-rnn-cell.ptx)
+metaflux_embed_pytorch_cpu_kernel(mf_pytorch_baseline_general_cdist_ptx general-cdist.ptx)
 string(APPEND cuda_pytorch_cpu_kernels_content "#if defined(__clang__)\n")
 string(APPEND cuda_pytorch_cpu_kernels_content "#pragma clang diagnostic pop\n")
 string(APPEND cuda_pytorch_cpu_kernels_content "#elif defined(__GNUC__)\n")
