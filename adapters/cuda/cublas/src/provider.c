@@ -1059,6 +1059,173 @@ static int mf_cublas_float_is_finite(float value) {
   return (bits & UINT32_C(0x7f800000)) != UINT32_C(0x7f800000);
 }
 
+static uint32_t mf_cublas_f16_bits_to_f32_bits(uint16_t h) {
+  const uint32_t sign = ((uint32_t)(h & UINT16_C(0x8000))) << 16U;
+  const uint32_t exp = (uint32_t)((h >> 10U) & UINT16_C(0x1f));
+  const uint32_t frac = (uint32_t)(h & UINT16_C(0x03ff));
+  if (exp == UINT32_C(0)) {
+    if (frac == UINT32_C(0)) {
+      return sign;
+    }
+    uint32_t f = frac;
+    uint32_t e = UINT32_C(127) - UINT32_C(14);
+    while ((f & UINT32_C(0x0400)) == UINT32_C(0)) {
+      f <<= 1U;
+      e -= UINT32_C(1);
+    }
+    f &= UINT32_C(0x03ff);
+    return sign | (e << 23U) | (f << 13U);
+  }
+  if (exp == UINT32_C(31)) {
+    return sign | UINT32_C(0x7f800000) | (frac << 13U);
+  }
+  return sign | ((exp + (UINT32_C(127) - UINT32_C(15))) << 23U) | (frac << 13U);
+}
+
+static cublasStatus_t mf_cublas_copy_dtoh_locked(struct cublasContext* current, void* host_dst,
+                                                 mf_cu_device_pointer dev_src, size_t bytes) {
+  mf_cu_result res = 0;
+  if (current->stream != NULL && current->driver.memcpy_dtoh_async != NULL &&
+      current->driver.stream_synchronize != NULL) {
+    res = current->driver.memcpy_dtoh_async(host_dst, dev_src, bytes, current->stream);
+    if (res == 0) {
+      res = current->driver.stream_synchronize(current->stream);
+    }
+    return mf_cublas_map_driver_status(res);
+  }
+  if (current->driver.memcpy_dtoh != NULL) {
+    if (current->stream != NULL && current->driver.stream_synchronize != NULL) {
+      res = current->driver.stream_synchronize(current->stream);
+      if (res != 0) {
+        return mf_cublas_map_driver_status(res);
+      }
+    }
+    res = current->driver.memcpy_dtoh(host_dst, dev_src, bytes);
+    return mf_cublas_map_driver_status(res);
+  }
+  return CUBLAS_STATUS_NOT_SUPPORTED;
+}
+
+static cublasStatus_t mf_cublas_read_f32_scalar_locked(struct cublasContext* current,
+                                                       const float* scalar, float* out_val) {
+  if (scalar == NULL || out_val == NULL) {
+    return CUBLAS_STATUS_INVALID_VALUE;
+  }
+  if (current->pointer_mode == CUBLAS_POINTER_MODE_HOST) {
+    *out_val = *scalar;
+  } else {
+    const cublasStatus_t st = mf_cublas_copy_dtoh_locked(
+        current, out_val, (mf_cu_device_pointer)(uintptr_t)scalar, sizeof(float));
+    if (st != CUBLAS_STATUS_SUCCESS) {
+      return st;
+    }
+  }
+  return mf_cublas_float_is_finite(*out_val) ? CUBLAS_STATUS_SUCCESS : CUBLAS_STATUS_INVALID_VALUE;
+}
+
+static cublasStatus_t mf_cublas_read_scalar_f32_bits_locked(struct cublasContext* current,
+                                                            const void* scalar, int is_f16_scalar,
+                                                            uint32_t* out_f32_bits) {
+  uint32_t f32_bits = UINT32_C(0);
+  if (scalar == NULL || out_f32_bits == NULL) {
+    return CUBLAS_STATUS_INVALID_VALUE;
+  }
+  if (is_f16_scalar != 0) {
+    uint16_t h16 = UINT16_C(0);
+    if (current->pointer_mode == CUBLAS_POINTER_MODE_HOST) {
+      (void)memcpy(&h16, scalar, sizeof(h16));
+    } else {
+      const cublasStatus_t st = mf_cublas_copy_dtoh_locked(
+          current, &h16, (mf_cu_device_pointer)(uintptr_t)scalar, sizeof(h16));
+      if (st != CUBLAS_STATUS_SUCCESS) {
+        return st;
+      }
+    }
+    f32_bits = mf_cublas_f16_bits_to_f32_bits(h16);
+  } else {
+    if (current->pointer_mode == CUBLAS_POINTER_MODE_HOST) {
+      (void)memcpy(&f32_bits, scalar, sizeof(f32_bits));
+    } else {
+      const cublasStatus_t st = mf_cublas_copy_dtoh_locked(
+          current, &f32_bits, (mf_cu_device_pointer)(uintptr_t)scalar, sizeof(f32_bits));
+      if (st != CUBLAS_STATUS_SUCCESS) {
+        return st;
+      }
+    }
+  }
+  if ((f32_bits & UINT32_C(0x7f800000)) == UINT32_C(0x7f800000)) {
+    return CUBLAS_STATUS_INVALID_VALUE;
+  }
+  if ((f32_bits & UINT32_C(0x7fffffff)) == UINT32_C(0)) {
+    f32_bits = UINT32_C(0);
+  }
+  *out_f32_bits = f32_bits;
+  return CUBLAS_STATUS_SUCCESS;
+}
+
+static cublasStatus_t mf_cublas_strided_batched_launch_locked(
+    struct cublasContext* current, cudaDataType_t dtype, uint32_t trans_left, uint32_t trans_right,
+    uint32_t m, uint32_t n, uint32_t k, uint32_t lda, uint32_t ldb, uint32_t ldc, uint32_t stride_a,
+    uint32_t stride_b, uint32_t stride_c, uint32_t batch_count, uint32_t alpha_bits, const void* a,
+    const void* b, void* c, cudaStream_t stream) {
+  const int is_f16 = (dtype == CUDA_R_16F);
+  const int is_bf16 = (dtype == MF_CUDA_R_16BF);
+  cublasStatus_t st = CUBLAS_STATUS_SUCCESS;
+  mf_cu_device_pointer ptrs[3];
+  uint32_t vals[13];
+  void* params[16];
+  if (is_bf16) {
+    st = mf_cublas_prepare_custom_locked(
+        current, &current->batched_bf16_module, &current->batched_bf16_function,
+        MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_BF16_V1, mf_cublas_batched_bf16_ptx,
+        sizeof(mf_cublas_batched_bf16_ptx) - 1U, "metaflux_cublas_strided_batched_hgemm_bf16");
+  } else if (is_f16) {
+    st = mf_cublas_prepare_custom_locked(
+        current, &current->batched_hgemm_module, &current->batched_hgemm_function,
+        MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F16_V1, mf_cublas_batched_hgemm_ptx,
+        sizeof(mf_cublas_batched_hgemm_ptx) - 1U, "metaflux_cublas_strided_batched_hgemm_f16");
+  } else {
+    st = mf_cublas_prepare_custom_locked(
+        current, &current->batched_sgemm_module, &current->batched_sgemm_function,
+        MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F32_V1, mf_cublas_batched_sgemm_ptx,
+        sizeof(mf_cublas_batched_sgemm_ptx) - 1U, "metaflux_cublas_strided_batched_sgemm_f32");
+  }
+  if (st != CUBLAS_STATUS_SUCCESS) {
+    return st;
+  }
+  ptrs[0] = (mf_cu_device_pointer)(uintptr_t)c;
+  ptrs[1] = (mf_cu_device_pointer)(uintptr_t)a;
+  ptrs[2] = (mf_cu_device_pointer)(uintptr_t)b;
+  vals[0] = batch_count * m * n;
+  vals[1] = trans_left;
+  vals[2] = trans_right;
+  vals[3] = m;
+  vals[4] = n;
+  vals[5] = k;
+  vals[6] = lda;
+  vals[7] = ldb;
+  vals[8] = ldc;
+  vals[9] = stride_a;
+  vals[10] = stride_b;
+  vals[11] = stride_c;
+  vals[12] = alpha_bits;
+  for (uint32_t pi = 0U; pi < 3U; ++pi) {
+    params[pi] = &ptrs[pi];
+  }
+  for (uint32_t pi = 0U; pi < 13U; ++pi) {
+    params[3U + pi] = &vals[pi];
+  }
+  {
+    const unsigned int bx = 128U;
+    const unsigned int gx = (vals[0] + bx - 1U) / bx;
+    const mf_cu_result lres = current->driver.launch_kernel(
+        is_bf16 ? current->batched_bf16_function
+                : (is_f16 ? current->batched_hgemm_function : current->batched_sgemm_function),
+        gx, 1U, 1U, bx, 1U, 1U, 0U, stream, params, NULL);
+    return mf_cublas_map_driver_status(lres);
+  }
+}
+
 static cublasStatus_t mf_cublas_sgemm_submit_locked(
     struct cublasContext* current, cublasOperation_t transa, cublasOperation_t transb, int m, int n,
     int k, const float* alpha, const float* a, int lda, const float* b, int ldb, const float* beta,
@@ -1151,65 +1318,45 @@ static cublasStatus_t mf_cublas_sgemm_submit_locked(
   return status;
 }
 
-static cublasStatus_t mf_cublas_sgemm_submit(cublasHandle_t handle, cublasOperation_t transa,
-                                             cublasOperation_t transb, int m, int n, int k,
-                                             const float* alpha, const float* a, int lda,
-                                             const float* b, int ldb, const float* beta, float* c,
-                                             int ldc) {
-  struct cublasContext* current = NULL;
-  cublasStatus_t status = CUBLAS_STATUS_NOT_INITIALIZED;
-
-  (void)pthread_mutex_lock(&mf_cublas_mutex);
-  current = mf_cublas_find_locked(handle);
-  if (current == NULL) {
-    goto done;
-  }
-  if (current->pointer_mode != CUBLAS_POINTER_MODE_HOST) {
-    status = CUBLAS_STATUS_NOT_SUPPORTED;
-    goto done;
-  }
-  if (!mf_cublas_operation_supported(transa) || !mf_cublas_operation_supported(transb) || m <= 0 ||
-      n <= 0 || k <= 0 || alpha == NULL || beta == NULL || a == NULL || b == NULL || c == NULL ||
-      !mf_cublas_float_is_finite(*alpha) || !mf_cublas_float_is_finite(*beta)) {
-    status = CUBLAS_STATUS_INVALID_VALUE;
-    goto done;
-  }
-  status = mf_cublas_sgemm_submit_locked(current, transa, transb, m, n, k, alpha, a, lda, b, ldb,
-                                         beta, c, ldc);
-
-done:
-  (void)pthread_mutex_unlock(&mf_cublas_mutex);
-  return status;
-}
-
 cublasStatus_t cublasSgemm_v2(cublasHandle_t handle, cublasOperation_t transa,
                               cublasOperation_t transb, int m, int n, int k, const float* alpha,
                               const float* a, int lda, const float* b, int ldb, const float* beta,
                               float* c, int ldc) {
   struct cublasContext* current = NULL;
   cublasStatus_t status = CUBLAS_STATUS_NOT_INITIALIZED;
+  float alpha_val = 0.0F;
+  float beta_val = 0.0F;
 
   (void)pthread_mutex_lock(&mf_cublas_mutex);
   current = mf_cublas_find_locked(handle);
   if (current == NULL) {
     goto done;
   }
-  if (current->pointer_mode != CUBLAS_POINTER_MODE_HOST) {
-    status = CUBLAS_STATUS_NOT_SUPPORTED;
-    goto done;
-  }
   if (!mf_cublas_operation_supported(transa) || !mf_cublas_operation_supported(transb) || m <= 0 ||
-      n <= 0 || k <= 0 || alpha == NULL || beta == NULL || a == NULL || b == NULL || c == NULL ||
-      !mf_cublas_float_is_finite(*alpha) || !mf_cublas_float_is_finite(*beta)) {
+      n <= 0 || k <= 0 || alpha == NULL || beta == NULL || a == NULL || b == NULL || c == NULL) {
     status = CUBLAS_STATUS_NOT_SUPPORTED;
     goto done;
   }
-  if (m < 4 && n < 4 && k < 4 && (*alpha != 1.0F || (*beta != 0.0F && *beta != 1.0F))) {
+  status = mf_cublas_read_f32_scalar_locked(current, alpha, &alpha_val);
+  if (status != CUBLAS_STATUS_SUCCESS) {
+    if (status == CUBLAS_STATUS_INVALID_VALUE && current->pointer_mode == CUBLAS_POINTER_MODE_HOST) {
+      status = CUBLAS_STATUS_NOT_SUPPORTED;
+    }
+    goto done;
+  }
+  status = mf_cublas_read_f32_scalar_locked(current, beta, &beta_val);
+  if (status != CUBLAS_STATUS_SUCCESS) {
+    if (status == CUBLAS_STATUS_INVALID_VALUE && current->pointer_mode == CUBLAS_POINTER_MODE_HOST) {
+      status = CUBLAS_STATUS_NOT_SUPPORTED;
+    }
+    goto done;
+  }
+  if (m < 4 && n < 4 && k < 4 && (alpha_val != 1.0F || (beta_val != 0.0F && beta_val != 1.0F))) {
     status = CUBLAS_STATUS_NOT_SUPPORTED;
     goto done;
   }
-  status = mf_cublas_sgemm_submit_locked(current, transa, transb, m, n, k, alpha, a, lda, b, ldb,
-                                         beta, c, ldc);
+  status = mf_cublas_sgemm_submit_locked(current, transa, transb, m, n, k, &alpha_val, a, lda, b,
+                                         ldb, &beta_val, c, ldc);
 
 done:
   (void)pthread_mutex_unlock(&mf_cublas_mutex);
@@ -1323,16 +1470,16 @@ cublasStatus_t cublasLtMatrixLayoutCreate(cublasLtMatrixLayout_t* layout,
                                            cudaDataType_t type, uint64_t rows,
                                            uint64_t columns, int64_t leading) {
   struct mf_cublas_lt_matrix_layout* created = NULL;
-  uint32_t span = UINT32_C(0);
+  uint64_t min_dim = UINT64_C(0);
   if (layout == NULL) {
     return CUBLAS_STATUS_INVALID_VALUE;
   }
   *layout = NULL;
+  min_dim = rows < columns ? rows : columns;
   if ((type != CUDA_R_32F && type != CUDA_R_16F && type != MF_CUDA_R_16BF) ||
+      rows == UINT64_C(0) || columns == UINT64_C(0) ||
       rows > UINT32_MAX || columns > UINT32_MAX ||
-      leading < 0 || (uint64_t)leading > UINT32_MAX ||
-      !mf_cublas_matrix_span((uint32_t)rows, (uint32_t)columns,
-                             (uint32_t)leading, &span)) {
+      leading <= 0 || (uint64_t)leading > UINT32_MAX || (uint64_t)leading < min_dim) {
     return (type == CUDA_R_32F || type == CUDA_R_16F || type == MF_CUDA_R_16BF)
                ? CUBLAS_STATUS_INVALID_VALUE
                : CUBLAS_STATUS_NOT_SUPPORTED;
@@ -1389,7 +1536,7 @@ cublasStatus_t cublasLtMatrixLayoutSetAttribute(
       size == sizeof(current->order)) {
     cublasLtOrder_t order = CUBLASLT_ORDER_COL;
     (void)memcpy(&order, buffer, size);
-    if (order == CUBLASLT_ORDER_COL) {
+    if (order == CUBLASLT_ORDER_COL || order == CUBLASLT_ORDER_ROW) {
       current->order = order;
       status = CUBLAS_STATUS_SUCCESS;
     } else {
@@ -1399,21 +1546,21 @@ cublasStatus_t cublasLtMatrixLayoutSetAttribute(
              size == sizeof(current->batch_count)) {
     int32_t batch_count = 0;
     (void)memcpy(&batch_count, buffer, size);
-    if (batch_count == 1) {
+    if (batch_count >= 1) {
       current->batch_count = batch_count;
       status = CUBLAS_STATUS_SUCCESS;
     } else {
-      status = CUBLAS_STATUS_NOT_SUPPORTED;
+      status = CUBLAS_STATUS_INVALID_VALUE;
     }
   } else if (attribute == CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET &&
              size == sizeof(current->batch_stride)) {
     int64_t batch_stride = 0;
     (void)memcpy(&batch_stride, buffer, size);
-    if (batch_stride == 0) {
+    if (batch_stride >= 0) {
       current->batch_stride = batch_stride;
       status = CUBLAS_STATUS_SUCCESS;
     } else {
-      status = CUBLAS_STATUS_NOT_SUPPORTED;
+      status = CUBLAS_STATUS_INVALID_VALUE;
     }
   } else {
     status = CUBLAS_STATUS_NOT_SUPPORTED;
@@ -1506,6 +1653,19 @@ done:
   return status;
 }
 
+static int mf_cublas_lt_layout_span(const struct mf_cublas_lt_matrix_layout* layout,
+                                    uint32_t* out_span) {
+  if (layout == NULL || out_span == NULL) {
+    return 0;
+  }
+  if (layout->order == CUBLASLT_ORDER_ROW) {
+    return mf_cublas_matrix_span((uint32_t)layout->columns, (uint32_t)layout->rows,
+                                 (uint32_t)layout->leading, out_span);
+  }
+  return mf_cublas_matrix_span((uint32_t)layout->rows, (uint32_t)layout->columns,
+                               (uint32_t)layout->leading, out_span);
+}
+
 static int mf_cublas_lt_configuration_locked(
     struct mf_cublas_lt_matmul_desc* operation,
     struct mf_cublas_lt_matrix_layout* a,
@@ -1517,6 +1677,7 @@ static int mf_cublas_lt_configuration_locked(
   uint64_t output_columns = UINT64_C(0);
   uint64_t left_inner = UINT64_C(0);
   uint64_t right_inner = UINT64_C(0);
+  uint32_t tmp_span = UINT32_C(0);
   if (operation == NULL || a == NULL || b == NULL || c == NULL || d == NULL ||
       rows == NULL || columns == NULL || inner == NULL ||
       (operation->compute_type != CUBLAS_COMPUTE_32F && operation->compute_type != CUBLAS_COMPUTE_16F) ||
@@ -1535,12 +1696,19 @@ static int mf_cublas_lt_configuration_locked(
       (b->type != CUDA_R_32F && b->type != CUDA_R_16F && b->type != MF_CUDA_R_16BF) ||
       (c->type != CUDA_R_32F && c->type != CUDA_R_16F && c->type != MF_CUDA_R_16BF) ||
       (d->type != CUDA_R_32F && d->type != CUDA_R_16F && d->type != MF_CUDA_R_16BF) ||
-      a->order != CUBLASLT_ORDER_COL ||
-      b->order != CUBLASLT_ORDER_COL || c->order != CUBLASLT_ORDER_COL ||
-      d->order != CUBLASLT_ORDER_COL || a->batch_count != 1 ||
-      b->batch_count != 1 || c->batch_count != 1 || d->batch_count != 1 ||
-      a->batch_stride != INT64_C(0) || b->batch_stride != INT64_C(0) ||
-      c->batch_stride != INT64_C(0) || d->batch_stride != INT64_C(0)) {
+      (a->order != CUBLASLT_ORDER_COL && a->order != CUBLASLT_ORDER_ROW) ||
+      (b->order != CUBLASLT_ORDER_COL && b->order != CUBLASLT_ORDER_ROW) ||
+      (c->order != CUBLASLT_ORDER_COL && c->order != CUBLASLT_ORDER_ROW) ||
+      (d->order != CUBLASLT_ORDER_COL && d->order != CUBLASLT_ORDER_ROW) ||
+      c->order != d->order ||
+      (d->order == CUBLASLT_ORDER_ROW &&
+       (((uint32_t)operation->epilogue & UINT32_C(4)) != UINT32_C(0))) ||
+      d->batch_count < 1 ||
+      (a->batch_count != d->batch_count && a->batch_count != 1) ||
+      (b->batch_count != d->batch_count && b->batch_count != 1) ||
+      c->batch_count != d->batch_count ||
+      a->batch_stride < INT64_C(0) || b->batch_stride < INT64_C(0) ||
+      c->batch_stride < INT64_C(0) || d->batch_stride < INT64_C(0)) {
     return 0;
   }
   output_rows = operation->transa == CUBLAS_OP_T ? a->columns : a->rows;
@@ -1550,7 +1718,11 @@ static int mf_cublas_lt_configuration_locked(
   if (left_inner != right_inner || c->rows != output_rows ||
       c->columns != output_columns || d->rows != output_rows ||
       d->columns != output_columns || output_rows > UINT32_MAX ||
-      output_columns > UINT32_MAX || left_inner > UINT32_MAX) {
+      output_columns > UINT32_MAX || left_inner > UINT32_MAX ||
+      !mf_cublas_lt_layout_span(a, &tmp_span) ||
+      !mf_cublas_lt_layout_span(b, &tmp_span) ||
+      !mf_cublas_lt_layout_span(c, &tmp_span) ||
+      !mf_cublas_lt_layout_span(d, &tmp_span)) {
     return 0;
   }
   if (a->type != b->type || a->type != c->type || a->type != d->type) {
@@ -1632,6 +1804,18 @@ cublasStatus_t cublasLtMatmul(
   uint32_t rows = UINT32_C(0);
   uint32_t columns = UINT32_C(0);
   uint32_t inner = UINT32_C(0);
+  uint32_t eff_m = UINT32_C(0);
+  uint32_t eff_n = UINT32_C(0);
+  uint32_t eff_transa = UINT32_C(0);
+  uint32_t eff_transb = UINT32_C(0);
+  uint32_t eff_lda = UINT32_C(0);
+  uint32_t eff_ldb = UINT32_C(0);
+  uint32_t eff_ldd = UINT32_C(0);
+  int64_t eff_stride_left = INT64_C(0);
+  int64_t eff_stride_right = INT64_C(0);
+  int64_t eff_stride_out = INT64_C(0);
+  const void* eff_left_ptr = NULL;
+  const void* eff_right_ptr = NULL;
   uint32_t left_span = UINT32_C(0);
   uint32_t right_span = UINT32_C(0);
   uint32_t output_span = UINT32_C(0);
@@ -1651,8 +1835,6 @@ cublasStatus_t cublasLtMatmul(
     }
     return CUBLAS_STATUS_INVALID_VALUE;
   }
-  (void)memcpy(&alpha_bits, alpha, sizeof(alpha_bits));
-  (void)memcpy(&beta_bits, beta, sizeof(beta_bits));
   (void)pthread_mutex_lock(&mf_cublas_mutex);
   current = mf_cublas_find_locked((cublasHandle_t)(void*)handle);
   operation = mf_cublas_lt_find_descriptor_locked(descriptor);
@@ -1667,39 +1849,18 @@ cublasStatus_t cublasLtMatmul(
     status = CUBLAS_STATUS_NOT_INITIALIZED;
     goto done;
   }
-  if (operation == NULL || a == NULL || b == NULL || c == NULL || d == NULL ||
-      current->pointer_mode != CUBLAS_POINTER_MODE_HOST) {
+  if (operation == NULL || a == NULL || b == NULL || c == NULL || d == NULL) {
     if (mf_cublas_trace_enabled() != 0) {
       fprintf(stderr,
-              "MF_CUBLAS_REJECT operation=lt-matmul-bias-f32 reason=objects-or-pointer-mode "
-              "descriptor=%u a=%u b=%u c=%u d=%u pointer-mode=%d\n",
-              operation != NULL, a != NULL, b != NULL, c != NULL, d != NULL,
-              (int)current->pointer_mode);
+              "MF_CUBLAS_REJECT operation=lt-matmul-bias-f32 reason=objects "
+              "descriptor=%u a=%u b=%u c=%u d=%u\n",
+              operation != NULL, a != NULL, b != NULL, c != NULL, d != NULL);
     }
     status = CUBLAS_STATUS_INVALID_VALUE;
     goto done;
   }
   if (!mf_cublas_lt_configuration_locked(operation, a, b, c, d, &rows,
                                           &columns, &inner)) {
-    status = CUBLAS_STATUS_NOT_SUPPORTED;
-    goto done;
-  }
-  if (operation->scale_type == CUDA_R_16F) {
-    uint16_t a16 = 0U, b16 = 0U;
-    (void)memcpy(&a16, alpha, sizeof(a16));
-    (void)memcpy(&b16, beta, sizeof(b16));
-    alpha_bits = (uint32_t)a16;
-    beta_bits = (uint32_t)b16;
-  }
-  if ((alpha_bits != UINT32_C(0x3f800000) && alpha_bits != UINT32_C(0x3c00)) ||
-      beta_bits != UINT32_C(0) ||
-      c_pointer != d_pointer || c_layout != d_layout) {
-    if (mf_cublas_trace_enabled() != 0) {
-      fprintf(stderr,
-              "MF_CUBLAS_REJECT operation=lt-matmul-bias-f32 reason=configuration "
-              "alpha-bits=%08x beta-bits=%08x same-output=%u same-layout=%u\n",
-              alpha_bits, beta_bits, c_pointer == d_pointer, c_layout == d_layout);
-    }
     status = CUBLAS_STATUS_NOT_SUPPORTED;
     goto done;
   }
@@ -1710,86 +1871,177 @@ cublasStatus_t cublasLtMatmul(
     status = CUBLAS_STATUS_INVALID_VALUE;
     goto done;
   }
-  if (!mf_cublas_matrix_span((uint32_t)a->rows, (uint32_t)a->columns,
-                             (uint32_t)a->leading, &left_span) ||
-      !mf_cublas_matrix_span((uint32_t)b->rows, (uint32_t)b->columns,
-                             (uint32_t)b->leading, &right_span) ||
-      !mf_cublas_matrix_span(rows, columns, (uint32_t)d->leading,
-                             &output_span)) {
+  status = mf_cublas_read_scalar_f32_bits_locked(
+      current, alpha, operation->scale_type == CUDA_R_16F ? 1 : 0, &alpha_bits);
+  if (status != CUBLAS_STATUS_SUCCESS) {
+    goto done;
+  }
+  status = mf_cublas_read_scalar_f32_bits_locked(
+      current, beta, operation->scale_type == CUDA_R_16F ? 1 : 0, &beta_bits);
+  if (status != CUBLAS_STATUS_SUCCESS) {
+    goto done;
+  }
+  if (beta_bits != UINT32_C(0) &&
+      (c_pointer != d_pointer || c->leading != d->leading ||
+       c->batch_stride != d->batch_stride)) {
+    if (mf_cublas_trace_enabled() != 0) {
+      fprintf(stderr,
+              "MF_CUBLAS_REJECT operation=lt-matmul-bias-f32 reason=out-of-place-beta "
+              "beta-bits=%08x same-output=%u\n",
+              beta_bits, c_pointer == d_pointer);
+    }
+    status = CUBLAS_STATUS_NOT_SUPPORTED;
+    goto done;
+  }
+  {
+    const uint32_t ta = (operation->transa == CUBLAS_OP_T) ? UINT32_C(1) : UINT32_C(0);
+    const uint32_t tb = (operation->transb == CUBLAS_OP_T) ? UINT32_C(1) : UINT32_C(0);
+    if (d->order == CUBLASLT_ORDER_ROW) {
+      /* Row-major D[M,N] = opA(A) @ opB(B) <=> Col-major D^T[N,M] = opB(B)^T @ opA(A)^T. */
+      eff_m = columns;
+      eff_n = rows;
+      eff_left_ptr = b_pointer;
+      eff_right_ptr = a_pointer;
+      eff_transa = (b->order == CUBLASLT_ORDER_ROW) ? tb : (tb ^ UINT32_C(1));
+      eff_transb = (a->order == CUBLASLT_ORDER_ROW) ? ta : (ta ^ UINT32_C(1));
+      eff_lda = (uint32_t)b->leading;
+      eff_ldb = (uint32_t)a->leading;
+      eff_ldd = (uint32_t)d->leading;
+      eff_stride_left = (b->batch_count > 1) ? b->batch_stride : INT64_C(0);
+      eff_stride_right = (a->batch_count > 1) ? a->batch_stride : INT64_C(0);
+      eff_stride_out = (d->batch_count > 1) ? d->batch_stride : INT64_C(0);
+    } else {
+      eff_m = rows;
+      eff_n = columns;
+      eff_left_ptr = a_pointer;
+      eff_right_ptr = b_pointer;
+      eff_transa = (a->order == CUBLASLT_ORDER_ROW) ? (ta ^ UINT32_C(1)) : ta;
+      eff_transb = (b->order == CUBLASLT_ORDER_ROW) ? (tb ^ UINT32_C(1)) : tb;
+      eff_lda = (uint32_t)a->leading;
+      eff_ldb = (uint32_t)b->leading;
+      eff_ldd = (uint32_t)d->leading;
+      eff_stride_left = (a->batch_count > 1) ? a->batch_stride : INT64_C(0);
+      eff_stride_right = (b->batch_count > 1) ? b->batch_stride : INT64_C(0);
+      eff_stride_out = (d->batch_count > 1) ? d->batch_stride : INT64_C(0);
+    }
+  }
+  if (eff_m < UINT32_C(4) && eff_n < UINT32_C(4) && inner < UINT32_C(4) &&
+      eff_m != UINT32_C(1) && eff_n != UINT32_C(1) &&
+      (alpha_bits != UINT32_C(0x3f800000) || beta_bits != UINT32_C(0))) {
+    status = CUBLAS_STATUS_NOT_SUPPORTED;
+    goto done;
+  }
+  if (!mf_cublas_matrix_span(eff_transa == UINT32_C(0) ? eff_m : inner,
+                             eff_transa == UINT32_C(0) ? inner : eff_m, eff_lda, &left_span) ||
+      !mf_cublas_matrix_span(eff_transb == UINT32_C(0) ? inner : eff_n,
+                             eff_transb == UINT32_C(0) ? eff_n : inner, eff_ldb, &right_span) ||
+      !mf_cublas_matrix_span(eff_m, eff_n, eff_ldd, &output_span) ||
+      (uint64_t)eff_m * (uint64_t)eff_n > UINT32_MAX) {
     if (mf_cublas_trace_enabled() != 0) {
       fprintf(stderr, "MF_CUBLAS_REJECT operation=lt-matmul-bias-f32 reason=layout-span\n");
     }
     status = CUBLAS_STATUS_INVALID_VALUE;
     goto done;
   }
-  const int is_lt_f16 = (a->type == CUDA_R_16F);
-  const int is_lt_bf16 = (a->type == MF_CUDA_R_16BF);
-  if (is_lt_bf16) {
-    status = mf_cublas_prepare_custom_locked(
-        current, &current->lt_bias_bf16_module, &current->lt_bias_bf16_function,
-        MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_BF16_V1, mf_cublas_lt_bias_bf16_ptx,
-        sizeof(mf_cublas_lt_bias_bf16_ptx) - 1U, "metaflux_cublas_lt_matmul_bias_bf16");
-  } else if (is_lt_f16) {
-    status = mf_cublas_prepare_custom_locked(
-        current, &current->lt_bias_f16_module, &current->lt_bias_f16_function,
-        MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F16_V1, mf_cublas_lt_bias_f16_ptx,
-        sizeof(mf_cublas_lt_bias_f16_ptx) - 1U, "metaflux_cublas_lt_matmul_bias_f16");
-  } else {
-    status = mf_cublas_prepare_lt_bias_locked(current);
-  }
-  if (status != CUBLAS_STATUS_SUCCESS) {
-    goto done;
-  }
-  pointers[0] = (mf_cu_device_pointer)(uintptr_t)d_pointer;
-  pointers[1] = (mf_cu_device_pointer)(uintptr_t)a_pointer;
-  pointers[2] = (mf_cu_device_pointer)(uintptr_t)b_pointer;
-  pointers[3] = (mf_cu_device_pointer)(uintptr_t)(operation->bias != NULL ? operation->bias : d_pointer);
-  values[0] = rows * columns;
-  values[1] = operation->transa == CUBLAS_OP_T ? UINT32_C(1) : UINT32_C(0);
-  values[2] = operation->transb == CUBLAS_OP_T ? UINT32_C(1) : UINT32_C(0);
-  values[3] = rows;
-  values[4] = columns;
-  values[5] = inner;
-  values[6] = (uint32_t)a->leading;
-  values[7] = (uint32_t)b->leading;
-  values[8] = (uint32_t)d->leading;
-  values[9] = alpha_bits;
-  values[10] = beta_bits;
-  values[11] = (uint32_t)operation->epilogue;
-  for (uint32_t index = UINT32_C(0); index < UINT32_C(4); ++index) {
-    parameters[index] = &pointers[index];
-  }
-  for (uint32_t index = UINT32_C(0); index < UINT32_C(12); ++index) {
-    parameters[index + UINT32_C(4)] = &values[index];
-  }
-  mf_gemm_descriptor_t lt_op_desc;
-  mf_cublas_populate_gemm_descriptor(&lt_op_desc, (uint64_t)rows, (uint64_t)columns, (uint64_t)inner,
-                                     a_pointer, b_pointer, c_pointer, d_pointer,
-                                     1.0f, 0.0f, is_lt_f16 ? MF_OPERATOR_DTYPE_F16 : MF_OPERATOR_DTYPE_F32);
-  if (operation->bias != NULL) {
-    lt_op_desc.epilogue_op_id = (uint64_t)MF_EPILOGUE_KIND_BIAS;
-    lt_op_desc.epilogue_aux_address = (uint64_t)(uintptr_t)operation->bias;
-  }
-  (void)lt_op_desc;
-
-  grid_x = (rows + block_x - UINT32_C(1)) / block_x;
-  grid_y = (columns + block_y - UINT32_C(1)) / block_y;
-  result = current->driver.launch_kernel(
-      is_lt_bf16 ? current->lt_bias_bf16_function
-                 : (is_lt_f16 ? current->lt_bias_f16_function : current->lt_bias_function),
-      grid_x, grid_y, UINT32_C(1), block_x,
-      block_y, UINT32_C(1), UINT32_C(0), stream, parameters, NULL);
-  status = mf_cublas_map_driver_status(result);
-  if (status == CUBLAS_STATUS_SUCCESS && mf_cublas_trace_enabled() != 0) {
-    fprintf(stderr,
-            "MF_CUBLAS_REQUEST operation=lt-matmul-bias-f32 "
-            "transa=1 transb=0 m=%u n=%u k=%u lda=%u ldb=%u ldc=%u "
-            "alpha-bits=%08x beta-bits=%08x epilogue=%u "
-            "left-span=%u right-span=%u bias-span=%u output-span=%u\n",
-            rows, columns, inner, (uint32_t)a->leading,
-            (uint32_t)b->leading, (uint32_t)d->leading, alpha_bits,
-            beta_bits, (uint32_t)CUBLASLT_EPILOGUE_BIAS, left_span,
-            right_span, rows, output_span);
+  {
+    const int is_lt_f16 = (a->type == CUDA_R_16F);
+    const int is_lt_bf16 = (a->type == MF_CUDA_R_16BF);
+    const size_t elem_bytes = (is_lt_f16 || is_lt_bf16) ? 2U : 4U;
+    if (d->batch_count > 1 &&
+        (uint32_t)operation->epilogue == (uint32_t)CUBLASLT_EPILOGUE_DEFAULT &&
+        beta_bits == UINT32_C(0) && alpha_bits != UINT32_C(0) &&
+        (eff_m >= UINT32_C(4) || eff_n >= UINT32_C(4) || inner >= UINT32_C(4)) &&
+        eff_stride_left <= (int64_t)UINT32_MAX && eff_stride_right <= (int64_t)UINT32_MAX &&
+        eff_stride_out <= (int64_t)UINT32_MAX &&
+        (uint64_t)(uint32_t)d->batch_count * (uint64_t)eff_m * (uint64_t)eff_n <= UINT32_MAX) {
+      status = mf_cublas_strided_batched_launch_locked(
+          current, a->type, eff_transa, eff_transb, eff_m, eff_n, inner, eff_lda, eff_ldb, eff_ldd,
+          (uint32_t)eff_stride_left, (uint32_t)eff_stride_right, (uint32_t)eff_stride_out,
+          (uint32_t)d->batch_count, alpha_bits, eff_left_ptr, eff_right_ptr, d_pointer, stream);
+      goto done;
+    }
+    if (is_lt_bf16) {
+      status = mf_cublas_prepare_custom_locked(
+          current, &current->lt_bias_bf16_module, &current->lt_bias_bf16_function,
+          MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_BF16_V1, mf_cublas_lt_bias_bf16_ptx,
+          sizeof(mf_cublas_lt_bias_bf16_ptx) - 1U, "metaflux_cublas_lt_matmul_bias_bf16");
+    } else if (is_lt_f16) {
+      status = mf_cublas_prepare_custom_locked(
+          current, &current->lt_bias_f16_module, &current->lt_bias_f16_function,
+          MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F16_V1, mf_cublas_lt_bias_f16_ptx,
+          sizeof(mf_cublas_lt_bias_f16_ptx) - 1U, "metaflux_cublas_lt_matmul_bias_f16");
+    } else {
+      status = mf_cublas_prepare_lt_bias_locked(current);
+    }
+    if (status != CUBLAS_STATUS_SUCCESS) {
+      goto done;
+    }
+    values[0] = eff_m * eff_n;
+    values[1] = eff_transa;
+    values[2] = eff_transb;
+    values[3] = eff_m;
+    values[4] = eff_n;
+    values[5] = inner;
+    values[6] = eff_lda;
+    values[7] = eff_ldb;
+    values[8] = eff_ldd;
+    values[9] = alpha_bits;
+    values[10] = beta_bits;
+    values[11] = (uint32_t)operation->epilogue;
+    for (uint32_t index = UINT32_C(0); index < UINT32_C(4); ++index) {
+      parameters[index] = &pointers[index];
+    }
+    for (uint32_t index = UINT32_C(0); index < UINT32_C(12); ++index) {
+      parameters[index + UINT32_C(4)] = &values[index];
+    }
+    {
+      float alpha_f = 0.0F;
+      float beta_f = 0.0F;
+      mf_gemm_descriptor_t lt_op_desc;
+      (void)memcpy(&alpha_f, &alpha_bits, sizeof(alpha_f));
+      (void)memcpy(&beta_f, &beta_bits, sizeof(beta_f));
+      mf_cublas_populate_gemm_descriptor(&lt_op_desc, (uint64_t)eff_m, (uint64_t)eff_n,
+                                         (uint64_t)inner, eff_left_ptr, eff_right_ptr, c_pointer,
+                                         d_pointer, alpha_f, beta_f,
+                                         is_lt_f16 ? MF_OPERATOR_DTYPE_F16 : MF_OPERATOR_DTYPE_F32);
+      if (operation->bias != NULL) {
+        lt_op_desc.epilogue_op_id = (uint64_t)MF_EPILOGUE_KIND_BIAS;
+        lt_op_desc.epilogue_aux_address = (uint64_t)(uintptr_t)operation->bias;
+      }
+      (void)lt_op_desc;
+    }
+    grid_x = (eff_m + block_x - UINT32_C(1)) / block_x;
+    grid_y = (eff_n + block_y - UINT32_C(1)) / block_y;
+    for (int32_t bi = 0; bi < d->batch_count; ++bi) {
+      const char* cur_left =
+          (const char*)eff_left_ptr + (size_t)bi * (size_t)eff_stride_left * elem_bytes;
+      const char* cur_right =
+          (const char*)eff_right_ptr + (size_t)bi * (size_t)eff_stride_right * elem_bytes;
+      char* cur_out = (char*)d_pointer + (size_t)bi * (size_t)eff_stride_out * elem_bytes;
+      pointers[0] = (mf_cu_device_pointer)(uintptr_t)cur_out;
+      pointers[1] = (mf_cu_device_pointer)(uintptr_t)cur_left;
+      pointers[2] = (mf_cu_device_pointer)(uintptr_t)cur_right;
+      pointers[3] = (mf_cu_device_pointer)(uintptr_t)(operation->bias != NULL ? operation->bias
+                                                                              : (void*)cur_out);
+      result = current->driver.launch_kernel(
+          is_lt_bf16 ? current->lt_bias_bf16_function
+                     : (is_lt_f16 ? current->lt_bias_f16_function : current->lt_bias_function),
+          grid_x, grid_y, UINT32_C(1), block_x, block_y, UINT32_C(1), UINT32_C(0), stream,
+          parameters, NULL);
+      status = mf_cublas_map_driver_status(result);
+      if (status != CUBLAS_STATUS_SUCCESS) {
+        break;
+      }
+    }
+    if (status == CUBLAS_STATUS_SUCCESS && mf_cublas_trace_enabled() != 0) {
+      fprintf(stderr,
+              "MF_CUBLAS_REQUEST operation=lt-matmul-bias-f32 "
+              "transa=%u transb=%u m=%u n=%u k=%u lda=%u ldb=%u ldc=%u "
+              "alpha-bits=%08x beta-bits=%08x epilogue=%u "
+              "left-span=%u right-span=%u bias-span=%u output-span=%u\n",
+              eff_transa, eff_transb, eff_m, eff_n, inner, eff_lda, eff_ldb, eff_ldd, alpha_bits,
+              beta_bits, (uint32_t)operation->epilogue, left_span, right_span, eff_m, output_span);
+    }
   }
 
 done:
@@ -1797,12 +2049,11 @@ done:
   return status;
 }
 
-static cublasStatus_t mf_cublas_hgemm_internal(
-    cublasHandle_t handle, cublasOperation_t transa, cublasOperation_t transb, int m, int n, int k,
-    const void* alpha, const void* a, int lda, const void* b, int ldb, const void* beta, void* c,
-    int ldc, int scalars_are_f32) {
-  struct cublasContext* current = NULL;
-  cublasStatus_t status = CUBLAS_STATUS_NOT_INITIALIZED;
+static cublasStatus_t mf_cublas_hgemm_submit_locked(
+    struct cublasContext* current, cublasOperation_t transa, cublasOperation_t transb, int m, int n,
+    int k, uint32_t alpha_bits, const void* a, int lda, const void* b, int ldb, uint32_t beta_bits,
+    void* c, int ldc) {
+  cublasStatus_t status = CUBLAS_STATUS_SUCCESS;
   uint32_t output_span = 0U;
   uint32_t left_span = 0U;
   uint32_t right_span = 0U;
@@ -1818,20 +2069,6 @@ static cublasStatus_t mf_cublas_hgemm_internal(
   const unsigned int block_x = 8U;
   const unsigned int block_y = 8U;
 
-  (void)pthread_mutex_lock(&mf_cublas_mutex);
-  current = mf_cublas_find_locked(handle);
-  if (current == NULL) {
-    goto done;
-  }
-  if (current->pointer_mode != CUBLAS_POINTER_MODE_HOST) {
-    status = CUBLAS_STATUS_NOT_SUPPORTED;
-    goto done;
-  }
-  if (!mf_cublas_operation_supported(transa) || !mf_cublas_operation_supported(transb) || m <= 0 ||
-      n <= 0 || k <= 0 || alpha == NULL || beta == NULL || a == NULL || b == NULL || c == NULL) {
-    status = CUBLAS_STATUS_NOT_SUPPORTED;
-    goto done;
-  }
   transpose_left = transa == CUBLAS_OP_N ? UINT32_C(0) : UINT32_C(1);
   transpose_right = transb == CUBLAS_OP_N ? UINT32_C(0) : UINT32_C(1);
   if (!mf_cublas_matrix_span(transpose_left == 0U ? (uint32_t)m : (uint32_t)k,
@@ -1842,13 +2079,12 @@ static cublasStatus_t mf_cublas_hgemm_internal(
                              &right_span) ||
       !mf_cublas_matrix_span((uint32_t)m, (uint32_t)n, (uint32_t)ldc, &output_span) ||
       (uint64_t)(uint32_t)m * (uint64_t)(uint32_t)n > UINT32_MAX) {
-    status = CUBLAS_STATUS_INVALID_VALUE;
-    goto done;
+    return CUBLAS_STATUS_INVALID_VALUE;
   }
   status = mf_cublas_prepare_hgemm_locked(current);
   if (status != CUBLAS_STATUS_SUCCESS) {
     fprintf(stderr, "cublasHgemm_v2: prepare failed with %d\n", (int)status);
-    goto done;
+    return status;
   }
 
   element_count = (uint32_t)m * (uint32_t)n;
@@ -1864,38 +2100,8 @@ static cublasStatus_t mf_cublas_hgemm_internal(
   values[6] = (uint32_t)lda;
   values[7] = (uint32_t)ldb;
   values[8] = (uint32_t)ldc;
-  values[9] = UINT32_C(0x3c00);
-  values[10] = UINT32_C(0);
-  if (alpha != NULL) {
-    if (scalars_are_f32 != 0) {
-      (void)memcpy(&values[9], alpha, sizeof(values[9]));
-    } else {
-      uint32_t u32_a = 0;
-      (void)memcpy(&u32_a, alpha, sizeof(u32_a));
-      if (u32_a == UINT32_C(0x3f800000) || u32_a == UINT32_C(0x3c00)) {
-        values[9] = u32_a;
-      } else {
-        uint16_t u16_a = 0;
-        (void)memcpy(&u16_a, alpha, sizeof(u16_a));
-        values[9] = (u16_a != 0) ? (uint32_t)u16_a : UINT32_C(0x3c00);
-      }
-    }
-  }
-  if (beta != NULL) {
-    if (scalars_are_f32 != 0) {
-      (void)memcpy(&values[10], beta, sizeof(values[10]));
-    } else {
-      uint32_t u32_b = 0;
-      (void)memcpy(&u32_b, beta, sizeof(u32_b));
-      if (u32_b == 0 || u32_b == UINT32_C(0x3f800000) || u32_b == UINT32_C(0x3c00)) {
-        values[10] = u32_b;
-      } else {
-        uint16_t u16_b = 0;
-        (void)memcpy(&u16_b, beta, sizeof(u16_b));
-        values[10] = u16_b;
-      }
-    }
-  }
+  values[9] = alpha_bits;
+  values[10] = beta_bits;
   parameters[0] = &pointers[0];
   parameters[1] = &pointers[1];
   parameters[2] = &pointers[2];
@@ -1913,12 +2119,46 @@ static cublasStatus_t mf_cublas_hgemm_internal(
 
   grid_x = ((unsigned int)m + block_x - 1U) / block_x;
   grid_y = ((unsigned int)n + block_y - 1U) / block_y;
-  result = current->driver.launch_kernel(current->hgemm_function, grid_x, grid_y, 1U, block_x, block_y,
-                                         1U, 0U, current->stream, parameters, NULL);
+  result = current->driver.launch_kernel(current->hgemm_function, grid_x, grid_y, 1U, block_x,
+                                         block_y, 1U, 0U, current->stream, parameters, NULL);
   status = mf_cublas_map_driver_status(result);
   if (mf_cublas_trace_enabled() != 0) {
     fprintf(stderr, "cublasHgemm_v2: launch result=%d status=%d\n", (int)result, (int)status);
   }
+  return status;
+}
+
+static cublasStatus_t mf_cublas_hgemm_internal(
+    cublasHandle_t handle, cublasOperation_t transa, cublasOperation_t transb, int m, int n, int k,
+    const void* alpha, const void* a, int lda, const void* b, int ldb, const void* beta, void* c,
+    int ldc, int scalars_are_f32) {
+  struct cublasContext* current = NULL;
+  cublasStatus_t status = CUBLAS_STATUS_NOT_INITIALIZED;
+  uint32_t alpha_bits = UINT32_C(0);
+  uint32_t beta_bits = UINT32_C(0);
+
+  (void)pthread_mutex_lock(&mf_cublas_mutex);
+  current = mf_cublas_find_locked(handle);
+  if (current == NULL) {
+    goto done;
+  }
+  if (!mf_cublas_operation_supported(transa) || !mf_cublas_operation_supported(transb) || m <= 0 ||
+      n <= 0 || k <= 0 || alpha == NULL || beta == NULL || a == NULL || b == NULL || c == NULL) {
+    status = CUBLAS_STATUS_NOT_SUPPORTED;
+    goto done;
+  }
+  status = mf_cublas_read_scalar_f32_bits_locked(current, alpha, scalars_are_f32 == 0 ? 1 : 0,
+                                                 &alpha_bits);
+  if (status != CUBLAS_STATUS_SUCCESS) {
+    goto done;
+  }
+  status = mf_cublas_read_scalar_f32_bits_locked(current, beta, scalars_are_f32 == 0 ? 1 : 0,
+                                                 &beta_bits);
+  if (status != CUBLAS_STATUS_SUCCESS) {
+    goto done;
+  }
+  status = mf_cublas_hgemm_submit_locked(current, transa, transb, m, n, k, alpha_bits, a, lda, b,
+                                         ldb, beta_bits, c, ldc);
 
 done:
   (void)pthread_mutex_unlock(&mf_cublas_mutex);
@@ -1951,13 +2191,11 @@ cublasStatus_t cublasLtDestroy(cublasLtHandle_t lightHandle) {
   return cublasDestroy_v2((cublasHandle_t)lightHandle);
 }
 
-static cublasStatus_t mf_cublas_bf16_gemm(cublasHandle_t handle, cublasOperation_t transa,
-                                          cublasOperation_t transb, int m, int n, int k,
-                                          const void* alpha, const void* a, int lda,
-                                          const void* b, int ldb, const void* beta,
-                                          void* c, int ldc) {
-  struct cublasContext* current = NULL;
-  cublasStatus_t status = CUBLAS_STATUS_NOT_INITIALIZED;
+static cublasStatus_t mf_cublas_bf16_gemm_submit_locked(
+    struct cublasContext* current, cublasOperation_t transa, cublasOperation_t transb, int m, int n,
+    int k, uint32_t alpha_bits, const void* a, int lda, const void* b, int ldb, uint32_t beta_bits,
+    void* c, int ldc) {
+  cublasStatus_t status = CUBLAS_STATUS_SUCCESS;
   uint32_t output_span = 0U, left_span = 0U, right_span = 0U;
   uint32_t values[11];
   mf_cu_device_pointer pointers[3];
@@ -1965,18 +2203,6 @@ static cublasStatus_t mf_cublas_bf16_gemm(cublasHandle_t handle, cublasOperation
   mf_cu_result result = 0;
   uint32_t transpose_left = 0U, transpose_right = 0U, element_count = 0U;
   const unsigned int block_x = 8U, block_y = 8U;
-  (void)pthread_mutex_lock(&mf_cublas_mutex);
-  current = mf_cublas_find_locked(handle);
-  if (current == NULL) {
-    goto done;
-  }
-  if (current->pointer_mode != CUBLAS_POINTER_MODE_HOST ||
-      !mf_cublas_operation_supported(transa) || !mf_cublas_operation_supported(transb) ||
-      m <= 0 || n <= 0 || k <= 0 || alpha == NULL || beta == NULL ||
-      a == NULL || b == NULL || c == NULL) {
-    status = CUBLAS_STATUS_NOT_SUPPORTED;
-    goto done;
-  }
   transpose_left = transa == CUBLAS_OP_N ? UINT32_C(0) : UINT32_C(1);
   transpose_right = transb == CUBLAS_OP_N ? UINT32_C(0) : UINT32_C(1);
   if (!mf_cublas_matrix_span(transpose_left == 0U ? (uint32_t)m : (uint32_t)k,
@@ -1987,15 +2213,14 @@ static cublasStatus_t mf_cublas_bf16_gemm(cublasHandle_t handle, cublasOperation
                              &right_span) ||
       !mf_cublas_matrix_span((uint32_t)m, (uint32_t)n, (uint32_t)ldc, &output_span) ||
       (uint64_t)(uint32_t)m * (uint64_t)(uint32_t)n > UINT32_MAX) {
-    status = CUBLAS_STATUS_INVALID_VALUE;
-    goto done;
+    return CUBLAS_STATUS_INVALID_VALUE;
   }
   status = mf_cublas_prepare_custom_locked(
       current, &current->bf16_gemm_module, &current->bf16_gemm_function,
       MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_BF16_V1, mf_cublas_bf16_gemm_ptx,
       sizeof(mf_cublas_bf16_gemm_ptx) - 1U, "metaflux_cublas_hgemm_bf16");
   if (status != CUBLAS_STATUS_SUCCESS) {
-    goto done;
+    return status;
   }
   element_count = (uint32_t)m * (uint32_t)n;
   pointers[0] = (mf_cu_device_pointer)(uintptr_t)c;
@@ -2010,8 +2235,8 @@ static cublasStatus_t mf_cublas_bf16_gemm(cublasHandle_t handle, cublasOperation
   values[6] = (uint32_t)lda;
   values[7] = (uint32_t)ldb;
   values[8] = (uint32_t)ldc;
-  (void)memcpy(&values[9], alpha, sizeof(values[9]));
-  (void)memcpy(&values[10], beta, sizeof(values[10]));
+  values[9] = alpha_bits;
+  values[10] = beta_bits;
   for (uint32_t i = 0U; i < 3U; ++i) {
     parameters[i] = &pointers[i];
   }
@@ -2019,11 +2244,42 @@ static cublasStatus_t mf_cublas_bf16_gemm(cublasHandle_t handle, cublasOperation
     parameters[3U + i] = &values[i];
   }
   result = current->driver.launch_kernel(
-      current->bf16_gemm_function,
-      ((unsigned int)m + block_x - 1U) / block_x,
-      ((unsigned int)n + block_y - 1U) / block_y,
-      1U, block_x, block_y, 1U, 0U, current->stream, parameters, NULL);
-  status = mf_cublas_map_driver_status(result);
+      current->bf16_gemm_function, ((unsigned int)m + block_x - 1U) / block_x,
+      ((unsigned int)n + block_y - 1U) / block_y, 1U, block_x, block_y, 1U, 0U, current->stream,
+      parameters, NULL);
+  return mf_cublas_map_driver_status(result);
+}
+
+static cublasStatus_t mf_cublas_bf16_gemm(cublasHandle_t handle, cublasOperation_t transa,
+                                          cublasOperation_t transb, int m, int n, int k,
+                                          const void* alpha, const void* a, int lda,
+                                          const void* b, int ldb, const void* beta,
+                                          void* c, int ldc) {
+  struct cublasContext* current = NULL;
+  cublasStatus_t status = CUBLAS_STATUS_NOT_INITIALIZED;
+  uint32_t alpha_bits = UINT32_C(0);
+  uint32_t beta_bits = UINT32_C(0);
+  (void)pthread_mutex_lock(&mf_cublas_mutex);
+  current = mf_cublas_find_locked(handle);
+  if (current == NULL) {
+    goto done;
+  }
+  if (!mf_cublas_operation_supported(transa) || !mf_cublas_operation_supported(transb) ||
+      m <= 0 || n <= 0 || k <= 0 || alpha == NULL || beta == NULL ||
+      a == NULL || b == NULL || c == NULL) {
+    status = CUBLAS_STATUS_NOT_SUPPORTED;
+    goto done;
+  }
+  status = mf_cublas_read_scalar_f32_bits_locked(current, alpha, 0, &alpha_bits);
+  if (status != CUBLAS_STATUS_SUCCESS) {
+    goto done;
+  }
+  status = mf_cublas_read_scalar_f32_bits_locked(current, beta, 0, &beta_bits);
+  if (status != CUBLAS_STATUS_SUCCESS) {
+    goto done;
+  }
+  status = mf_cublas_bf16_gemm_submit_locked(current, transa, transb, m, n, k, alpha_bits, a, lda,
+                                             b, ldb, beta_bits, c, ldc);
 done:
   (void)pthread_mutex_unlock(&mf_cublas_mutex);
   return status;
@@ -2072,119 +2328,83 @@ cublasStatus_t cublasGemmStridedBatchedEx(
     long long int strideB, const void* beta, void* c, cudaDataType_t c_type,
     int ldc, long long int strideC, int batchCount,
     cublasComputeType_t compute_type, cublasLtMatmulAlgo_t algo) {
-  if (batchCount > 1 && m > 0 && n > 0 && k > 0 &&
-      (m >= 4 || n >= 4 || k >= 4) &&
-      (a_type == CUDA_R_32F || a_type == CUDA_R_16F || a_type == MF_CUDA_R_16BF) &&
-      a_type == b_type && a_type == c_type &&
-      strideA >= 0 && strideB >= 0 && strideC >= 0 &&
-      strideA <= (long long int)UINT32_MAX &&
-      strideB <= (long long int)UINT32_MAX &&
+  struct cublasContext* current = NULL;
+  cublasStatus_t status = CUBLAS_STATUS_NOT_INITIALIZED;
+  uint32_t alpha_bits = UINT32_C(0);
+  uint32_t beta_bits = UINT32_C(0);
+  float alpha_f = 0.0F;
+  float beta_f = 0.0F;
+  int is_f16_scalar = 0;
+  (void)algo;
+  if (batchCount < 0) {
+    return CUBLAS_STATUS_INVALID_VALUE;
+  }
+  if (batchCount == 0) {
+    return CUBLAS_STATUS_SUCCESS;
+  }
+  if ((a_type != CUDA_R_32F && a_type != CUDA_R_16F && a_type != MF_CUDA_R_16BF) ||
+      a_type != b_type || a_type != c_type || !mf_cublas_operation_supported(transa) ||
+      !mf_cublas_operation_supported(transb) || m <= 0 || n <= 0 || k <= 0 ||
+      alpha == NULL || beta == NULL || a == NULL || b == NULL || c == NULL) {
+    return CUBLAS_STATUS_INVALID_VALUE;
+  }
+  is_f16_scalar = (a_type == CUDA_R_16F && compute_type == CUBLAS_COMPUTE_16F) ? 1 : 0;
+  (void)pthread_mutex_lock(&mf_cublas_mutex);
+  current = mf_cublas_find_locked(handle);
+  if (current == NULL) {
+    goto done;
+  }
+  status = mf_cublas_read_scalar_f32_bits_locked(current, alpha, is_f16_scalar, &alpha_bits);
+  if (status != CUBLAS_STATUS_SUCCESS) {
+    goto done;
+  }
+  status = mf_cublas_read_scalar_f32_bits_locked(current, beta, is_f16_scalar, &beta_bits);
+  if (status != CUBLAS_STATUS_SUCCESS) {
+    goto done;
+  }
+  (void)memcpy(&alpha_f, &alpha_bits, sizeof(alpha_f));
+  (void)memcpy(&beta_f, &beta_bits, sizeof(beta_f));
+  if (batchCount > 1 && beta_bits == UINT32_C(0) && alpha_bits != UINT32_C(0) &&
+      (m >= 4 || n >= 4 || k >= 4) && strideA >= 0 && strideB >= 0 && strideC >= 0 &&
+      strideA <= (long long int)UINT32_MAX && strideB <= (long long int)UINT32_MAX &&
       strideC <= (long long int)UINT32_MAX &&
-      alpha != NULL && beta != NULL && a != NULL && b != NULL && c != NULL &&
-      mf_cublas_operation_supported(transa) && mf_cublas_operation_supported(transb) &&
-      (uint64_t)(uint32_t)batchCount * (uint64_t)(uint32_t)m * (uint64_t)(uint32_t)n <= UINT32_MAX) {
-    uint32_t alpha_bits = UINT32_C(0);
-    uint32_t beta_bits = UINT32_C(0);
-    if (a_type == CUDA_R_16F && compute_type == CUBLAS_COMPUTE_16F) {
-      uint16_t a16 = 0U, b16 = 0U;
-      (void)memcpy(&a16, alpha, sizeof(a16));
-      (void)memcpy(&b16, beta, sizeof(b16));
-      alpha_bits = (a16 == UINT16_C(0x3c00)) ? UINT32_C(0x3f800000) : UINT32_C(0);
-      beta_bits = (uint32_t)b16;
-    } else {
-      (void)memcpy(&alpha_bits, alpha, sizeof(alpha_bits));
-      (void)memcpy(&beta_bits, beta, sizeof(beta_bits));
-      if (a_type == CUDA_R_16F && alpha_bits == UINT32_C(0x3c00)) {
-        alpha_bits = UINT32_C(0x3f800000);
-      }
+      (uint64_t)(uint32_t)batchCount * (uint64_t)(uint32_t)m * (uint64_t)(uint32_t)n <=
+          UINT32_MAX) {
+    status = mf_cublas_strided_batched_launch_locked(
+        current, a_type, transa == CUBLAS_OP_T ? UINT32_C(1) : UINT32_C(0),
+        transb == CUBLAS_OP_T ? UINT32_C(1) : UINT32_C(0), (uint32_t)m, (uint32_t)n, (uint32_t)k,
+        (uint32_t)lda, (uint32_t)ldb, (uint32_t)ldc, (uint32_t)strideA, (uint32_t)strideB,
+        (uint32_t)strideC, (uint32_t)batchCount, alpha_bits, a, b, c, current->stream);
+    if (status == CUBLAS_STATUS_SUCCESS) {
+      goto done;
     }
-    if (beta_bits == UINT32_C(0) && alpha_bits != UINT32_C(0)) {
-      struct cublasContext* current = NULL;
-      cublasStatus_t st = CUBLAS_STATUS_NOT_INITIALIZED;
-      (void)pthread_mutex_lock(&mf_cublas_mutex);
-      current = mf_cublas_find_locked(handle);
-      if (current != NULL && current->pointer_mode == CUBLAS_POINTER_MODE_HOST) {
-        const int is_f16 = (a_type == CUDA_R_16F);
-        const int is_bf16 = (a_type == MF_CUDA_R_16BF);
-        if (is_bf16) {
-          st = mf_cublas_prepare_custom_locked(
-              current, &current->batched_bf16_module, &current->batched_bf16_function,
-              MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_BF16_V1, mf_cublas_batched_bf16_ptx,
-              sizeof(mf_cublas_batched_bf16_ptx) - 1U,
-              "metaflux_cublas_strided_batched_hgemm_bf16");
-        } else if (is_f16) {
-          st = mf_cublas_prepare_custom_locked(
-              current, &current->batched_hgemm_module, &current->batched_hgemm_function,
-              MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F16_V1, mf_cublas_batched_hgemm_ptx,
-              sizeof(mf_cublas_batched_hgemm_ptx) - 1U,
-              "metaflux_cublas_strided_batched_hgemm_f16");
-        } else {
-          st = mf_cublas_prepare_custom_locked(
-              current, &current->batched_sgemm_module, &current->batched_sgemm_function,
-              MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F32_V1, mf_cublas_batched_sgemm_ptx,
-              sizeof(mf_cublas_batched_sgemm_ptx) - 1U,
-              "metaflux_cublas_strided_batched_sgemm_f32");
-        }
-        if (st == CUBLAS_STATUS_SUCCESS) {
-          mf_cu_device_pointer ptrs[3];
-          uint32_t vals[13];
-          void* params[16];
-          ptrs[0] = (mf_cu_device_pointer)(uintptr_t)c;
-          ptrs[1] = (mf_cu_device_pointer)(uintptr_t)a;
-          ptrs[2] = (mf_cu_device_pointer)(uintptr_t)b;
-          vals[0] = (uint32_t)batchCount * (uint32_t)m * (uint32_t)n;
-          vals[1] = transa == CUBLAS_OP_T ? UINT32_C(1) : UINT32_C(0);
-          vals[2] = transb == CUBLAS_OP_T ? UINT32_C(1) : UINT32_C(0);
-          vals[3] = (uint32_t)m;
-          vals[4] = (uint32_t)n;
-          vals[5] = (uint32_t)k;
-          vals[6] = (uint32_t)lda;
-          vals[7] = (uint32_t)ldb;
-          vals[8] = (uint32_t)ldc;
-          vals[9] = (uint32_t)strideA;
-          vals[10] = (uint32_t)strideB;
-          vals[11] = (uint32_t)strideC;
-          vals[12] = alpha_bits;
-          for (uint32_t pi = 0U; pi < 3U; ++pi) {
-            params[pi] = &ptrs[pi];
-          }
-          for (uint32_t pi = 0U; pi < 13U; ++pi) {
-            params[3U + pi] = &vals[pi];
-          }
-          const unsigned int bx = 128U;
-          const unsigned int gx = (vals[0] + bx - 1U) / bx;
-          const mf_cu_result lres = current->driver.launch_kernel(
-              is_bf16 ? current->batched_bf16_function
-                      : (is_f16 ? current->batched_hgemm_function : current->batched_sgemm_function),
-              gx, 1U, 1U, bx, 1U, 1U, 0U, current->stream, params, NULL);
-          st = mf_cublas_map_driver_status(lres);
-        }
+  }
+  {
+    const size_t elem_size = (a_type == CUDA_R_16F || a_type == MF_CUDA_R_16BF) ? 2U : 4U;
+    status = CUBLAS_STATUS_SUCCESS;
+    for (int i = 0; i < batchCount; ++i) {
+      const void* cur_a = (const char*)a + (ptrdiff_t)i * (ptrdiff_t)strideA * (ptrdiff_t)elem_size;
+      const void* cur_b = (const char*)b + (ptrdiff_t)i * (ptrdiff_t)strideB * (ptrdiff_t)elem_size;
+      void* cur_c = (char*)c + (ptrdiff_t)i * (ptrdiff_t)strideC * (ptrdiff_t)elem_size;
+      if (a_type == MF_CUDA_R_16BF) {
+        status = mf_cublas_bf16_gemm_submit_locked(current, transa, transb, m, n, k, alpha_bits,
+                                                   cur_a, lda, cur_b, ldb, beta_bits, cur_c, ldc);
+      } else if (a_type == CUDA_R_16F) {
+        status = mf_cublas_hgemm_submit_locked(current, transa, transb, m, n, k, alpha_bits, cur_a,
+                                               lda, cur_b, ldb, beta_bits, cur_c, ldc);
+      } else {
+        status = mf_cublas_sgemm_submit_locked(current, transa, transb, m, n, k, &alpha_f,
+                                               (const float*)cur_a, lda, (const float*)cur_b, ldb,
+                                               &beta_f, (float*)cur_c, ldc);
       }
-      (void)pthread_mutex_unlock(&mf_cublas_mutex);
-      if (st == CUBLAS_STATUS_SUCCESS) {
-        return CUBLAS_STATUS_SUCCESS;
+      if (status != CUBLAS_STATUS_SUCCESS) {
+        break;
       }
     }
   }
-  size_t elem_size_a = (a_type == CUDA_R_16F || a_type == MF_CUDA_R_16BF) ? 2U : 4U;
-  size_t elem_size_b = (b_type == CUDA_R_16F || b_type == MF_CUDA_R_16BF) ? 2U : 4U;
-  size_t elem_size_c = (c_type == CUDA_R_16F || c_type == MF_CUDA_R_16BF) ? 2U : 4U;
-  for (int i = 0; i < batchCount; ++i) {
-    const void* cur_a = (const char*)a + (size_t)i * (size_t)strideA * elem_size_a;
-    const void* cur_b = (const char*)b + (size_t)i * (size_t)strideB * elem_size_b;
-    void* cur_c = (char*)c + (size_t)i * (size_t)strideC * elem_size_c;
-    cublasStatus_t st = CUBLAS_STATUS_SUCCESS;
-    if (a_type == CUDA_R_32F && b_type == CUDA_R_32F && c_type == CUDA_R_32F) {
-      st = mf_cublas_sgemm_submit(handle, transa, transb, m, n, k, (const float*)alpha,
-                                  (const float*)cur_a, lda, (const float*)cur_b, ldb,
-                                  (const float*)beta, (float*)cur_c, ldc);
-    } else {
-      st = cublasGemmEx(handle, transa, transb, m, n, k, alpha, cur_a, a_type, lda, cur_b, b_type,
-                        ldb, beta, cur_c, c_type, ldc, compute_type, algo);
-    }
-    if (st != CUBLAS_STATUS_SUCCESS) return st;
-  }
-  return CUBLAS_STATUS_SUCCESS;
+done:
+  (void)pthread_mutex_unlock(&mf_cublas_mutex);
+  return status;
 }
 
 MF_CUBLAS_ABI_API cublasStatus_t cublasSgemv_v2(cublasHandle_t handle, cublasOperation_t trans,
@@ -2192,42 +2412,51 @@ MF_CUBLAS_ABI_API cublasStatus_t cublasSgemv_v2(cublasHandle_t handle, cublasOpe
                                                 int lda, const float* x, int incx,
                                                 const float* beta, float* y, int incy) {
   struct cublasContext* current = NULL;
-  cublasPointerMode_t pointer_mode = CUBLAS_POINTER_MODE_HOST;
+  cublasStatus_t status = CUBLAS_STATUS_NOT_INITIALIZED;
+  float alpha_val = 0.0F;
+  float beta_val = 0.0F;
   int rows_y = 0;
   int cols_x = 0;
 
   (void)pthread_mutex_lock(&mf_cublas_mutex);
   current = mf_cublas_find_locked(handle);
-  if (current != NULL) {
-    pointer_mode = current->pointer_mode;
-  }
-  (void)pthread_mutex_unlock(&mf_cublas_mutex);
   if (current == NULL) {
-    return CUBLAS_STATUS_NOT_INITIALIZED;
-  }
-  if (pointer_mode != CUBLAS_POINTER_MODE_HOST) {
-    return CUBLAS_STATUS_NOT_SUPPORTED;
+    goto done;
   }
   if (!mf_cublas_operation_supported(trans) || m < 0 || n < 0 || lda < (m > 0 ? m : 1) ||
-      incx <= 0 || incy <= 0 || alpha == NULL || beta == NULL ||
-      !mf_cublas_float_is_finite(*alpha) || !mf_cublas_float_is_finite(*beta)) {
-    return CUBLAS_STATUS_INVALID_VALUE;
+      incx <= 0 || incy <= 0 || alpha == NULL || beta == NULL) {
+    status = CUBLAS_STATUS_INVALID_VALUE;
+    goto done;
+  }
+  status = mf_cublas_read_f32_scalar_locked(current, alpha, &alpha_val);
+  if (status != CUBLAS_STATUS_SUCCESS) {
+    goto done;
+  }
+  status = mf_cublas_read_f32_scalar_locked(current, beta, &beta_val);
+  if (status != CUBLAS_STATUS_SUCCESS) {
+    goto done;
   }
   if (m == 0 || n == 0) {
-    return CUBLAS_STATUS_SUCCESS;
+    status = CUBLAS_STATUS_SUCCESS;
+    goto done;
   }
   if (a == NULL || x == NULL || y == NULL) {
-    return CUBLAS_STATUS_INVALID_VALUE;
+    status = CUBLAS_STATUS_INVALID_VALUE;
+    goto done;
   }
   rows_y = (trans == CUBLAS_OP_N) ? m : n;
   cols_x = (trans == CUBLAS_OP_N) ? n : m;
   if (incx == 1 && incy == 1) {
-    return mf_cublas_sgemm_submit(handle, trans, CUBLAS_OP_N, rows_y, 1, cols_x, alpha, a, lda, x,
-                                  cols_x, beta, y, rows_y);
+    status = mf_cublas_sgemm_submit_locked(current, trans, CUBLAS_OP_N, rows_y, 1, cols_x,
+                                           &alpha_val, a, lda, x, cols_x, &beta_val, y, rows_y);
+  } else {
+    status = mf_cublas_sgemm_submit_locked(
+        current, CUBLAS_OP_N, (trans == CUBLAS_OP_N) ? CUBLAS_OP_T : CUBLAS_OP_N, 1, rows_y, cols_x,
+        &alpha_val, x, incx, a, lda, &beta_val, y, incy);
   }
-  return mf_cublas_sgemm_submit(handle, CUBLAS_OP_N,
-                                (trans == CUBLAS_OP_N) ? CUBLAS_OP_T : CUBLAS_OP_N, 1, rows_y,
-                                cols_x, alpha, x, incx, a, lda, beta, y, incy);
+done:
+  (void)pthread_mutex_unlock(&mf_cublas_mutex);
+  return status;
 }
 MF_CUBLAS_ABI_API cublasStatus_t cublasDgemm_v2(cublasHandle_t handle, cublasOperation_t transa, cublasOperation_t transb, int m, int n, int k, const double* alpha, const double* a, int lda, const double* b, int ldb, const double* beta, double* c, int ldc) { (void)handle; (void)transa; (void)transb; (void)m; (void)n; (void)k; (void)alpha; (void)a; (void)lda; (void)b; (void)ldb; (void)beta; (void)c; (void)ldc; return CUBLAS_STATUS_NOT_SUPPORTED; }
 MF_CUBLAS_ABI_API cublasStatus_t cublasCgemm_v2(cublasHandle_t handle, cublasOperation_t transa, cublasOperation_t transb, int m, int n, int k, const void* alpha, const void* a, int lda, const void* b, int ldb, const void* beta, void* c, int ldc) { (void)handle; (void)transa; (void)transb; (void)m; (void)n; (void)k; (void)alpha; (void)a; (void)lda; (void)b; (void)ldb; (void)beta; (void)c; (void)ldc; return CUBLAS_STATUS_NOT_SUPPORTED; }
@@ -2472,78 +2701,15 @@ MF_CUBLAS_ABI_API cublasStatus_t cublasSgemmStridedBatched(
     const float* alpha, const float* a, int lda, long long int strideA, const float* b, int ldb,
     long long int strideB, const float* beta, float* c, int ldc, long long int strideC,
     int batchCount) {
-  if (batchCount < 0 || alpha == NULL || beta == NULL || !mf_cublas_float_is_finite(*alpha) ||
-      !mf_cublas_float_is_finite(*beta)) {
-    return CUBLAS_STATUS_INVALID_VALUE;
-  }
-  if (batchCount == 0) {
-    return CUBLAS_STATUS_SUCCESS;
-  }
-  if (*beta == 0.0F && *alpha == 1.0F) {
-    cublasLtMatmulAlgo_t algo;
-    (void)memset(&algo, 0, sizeof(algo));
-    return cublasGemmStridedBatchedEx(handle, transa, transb, m, n, k, alpha, a, CUDA_R_32F, lda,
-                                      strideA, b, CUDA_R_32F, ldb, strideB, beta, c, CUDA_R_32F,
-                                      ldc, strideC, batchCount, CUBLAS_COMPUTE_32F, algo);
-  }
-  if (a == NULL || b == NULL || c == NULL) {
-    return CUBLAS_STATUS_INVALID_VALUE;
-  }
-  for (int i = 0; i < batchCount; ++i) {
-    const float* cur_a = a + (ptrdiff_t)i * (ptrdiff_t)strideA;
-    const float* cur_b = b + (ptrdiff_t)i * (ptrdiff_t)strideB;
-    float* cur_c = c + (ptrdiff_t)i * (ptrdiff_t)strideC;
-    const cublasStatus_t st = mf_cublas_sgemm_submit(handle, transa, transb, m, n, k, alpha, cur_a,
-                                                     lda, cur_b, ldb, beta, cur_c, ldc);
-    if (st != CUBLAS_STATUS_SUCCESS) {
-      return st;
-    }
-  }
-  return CUBLAS_STATUS_SUCCESS;
+  cublasLtMatmulAlgo_t algo;
+  (void)memset(&algo, 0, sizeof(algo));
+  return cublasGemmStridedBatchedEx(handle, transa, transb, m, n, k, alpha, a, CUDA_R_32F, lda,
+                                    strideA, b, CUDA_R_32F, ldb, strideB, beta, c, CUDA_R_32F, ldc,
+                                    strideC, batchCount, CUBLAS_COMPUTE_32F, algo);
 }
 MF_CUBLAS_ABI_API cublasStatus_t cublasDgemmStridedBatched(cublasHandle_t handle, cublasOperation_t transa, cublasOperation_t transb, int m, int n, int k, const double* alpha, const double* a, int lda, long long int strideA, const double* b, int ldb, long long int strideB, const double* beta, double* c, int ldc, long long int strideC, int batchCount) { (void)handle; (void)transa; (void)transb; (void)m; (void)n; (void)k; (void)alpha; (void)a; (void)lda; (void)strideA; (void)b; (void)ldb; (void)strideB; (void)beta; (void)c; (void)ldc; (void)strideC; (void)batchCount; return CUBLAS_STATUS_NOT_SUPPORTED; }
 MF_CUBLAS_ABI_API cublasStatus_t cublasCgemmStridedBatched(cublasHandle_t handle, cublasOperation_t transa, cublasOperation_t transb, int m, int n, int k, const void* alpha, const void* a, int lda, long long int strideA, const void* b, int ldb, long long int strideB, const void* beta, void* c, int ldc, long long int strideC, int batchCount) { (void)handle; (void)transa; (void)transb; (void)m; (void)n; (void)k; (void)alpha; (void)a; (void)lda; (void)strideA; (void)b; (void)ldb; (void)strideB; (void)beta; (void)c; (void)ldc; (void)strideC; (void)batchCount; return CUBLAS_STATUS_NOT_SUPPORTED; }
 MF_CUBLAS_ABI_API cublasStatus_t cublasZgemmStridedBatched(cublasHandle_t handle, cublasOperation_t transa, cublasOperation_t transb, int m, int n, int k, const void* alpha, const void* a, int lda, long long int strideA, const void* b, int ldb, long long int strideB, const void* beta, void* c, int ldc, long long int strideC, int batchCount) { (void)handle; (void)transa; (void)transb; (void)m; (void)n; (void)k; (void)alpha; (void)a; (void)lda; (void)strideA; (void)b; (void)ldb; (void)strideB; (void)beta; (void)c; (void)ldc; (void)strideC; (void)batchCount; return CUBLAS_STATUS_NOT_SUPPORTED; }
-static cublasStatus_t mf_cublas_copy_dtoh_locked(struct cublasContext* current, void* host_dst,
-                                                 mf_cu_device_pointer dev_src, size_t bytes) {
-  mf_cu_result res = 0;
-  if (current->stream != NULL && current->driver.memcpy_dtoh_async != NULL &&
-      current->driver.stream_synchronize != NULL) {
-    res = current->driver.memcpy_dtoh_async(host_dst, dev_src, bytes, current->stream);
-    if (res == 0) {
-      res = current->driver.stream_synchronize(current->stream);
-    }
-    return mf_cublas_map_driver_status(res);
-  }
-  if (current->driver.memcpy_dtoh != NULL) {
-    if (current->stream != NULL && current->driver.stream_synchronize != NULL) {
-      res = current->driver.stream_synchronize(current->stream);
-      if (res != 0) {
-        return mf_cublas_map_driver_status(res);
-      }
-    }
-    res = current->driver.memcpy_dtoh(host_dst, dev_src, bytes);
-    return mf_cublas_map_driver_status(res);
-  }
-  return CUBLAS_STATUS_NOT_SUPPORTED;
-}
-
-static cublasStatus_t mf_cublas_read_f32_scalar_locked(struct cublasContext* current,
-                                                       const float* scalar, float* out_val) {
-  if (scalar == NULL || out_val == NULL) {
-    return CUBLAS_STATUS_INVALID_VALUE;
-  }
-  if (current->pointer_mode == CUBLAS_POINTER_MODE_HOST) {
-    *out_val = *scalar;
-  } else {
-    const cublasStatus_t st = mf_cublas_copy_dtoh_locked(
-        current, out_val, (mf_cu_device_pointer)(uintptr_t)scalar, sizeof(float));
-    if (st != CUBLAS_STATUS_SUCCESS) {
-      return st;
-    }
-  }
-  return mf_cublas_float_is_finite(*out_val) ? CUBLAS_STATUS_SUCCESS : CUBLAS_STATUS_INVALID_VALUE;
-}
 
 static cublasStatus_t mf_cublas_level1_launch_locked(struct cublasContext* current,
                                                      mf_cu_device_pointer dst_ptr,

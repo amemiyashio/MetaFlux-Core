@@ -94,8 +94,12 @@ int main(void) {
       cublasSgemm_v2(handle, CUBLAS_OP_N, CUBLAS_OP_N, 2, 2, 2, &alpha, left, 2, right, 2,
                      &unsupported_beta, output, 2) != CUBLAS_STATUS_NOT_SUPPORTED ||
       cublasSetPointerMode_v2(handle, CUBLAS_POINTER_MODE_DEVICE) != CUBLAS_STATUS_SUCCESS ||
+      cublasSgemm_v2(handle, CUBLAS_OP_N, CUBLAS_OP_N, 2, 2, 2,
+                     (const float*)(uintptr_t)UINT64_C(0x30000014), left, 2, right, 2,
+                     (const float*)(uintptr_t)UINT64_C(0x3000000c), output, 2) !=
+          CUBLAS_STATUS_SUCCESS ||
       cublasSgemm_v2(handle, CUBLAS_OP_N, CUBLAS_OP_N, 2, 2, 2, &alpha, left, 2, right, 2, &beta,
-                     output, 2) != CUBLAS_STATUS_NOT_SUPPORTED ||
+                     output, 2) != CUBLAS_STATUS_INVALID_VALUE ||
       cublasDestroy_v2(handle) != CUBLAS_STATUS_SUCCESS ||
       cublasDestroy_v2(handle) != CUBLAS_STATUS_NOT_INITIALIZED ||
       cublasGetVersion_v2(handle, &version) != CUBLAS_STATUS_NOT_INITIALIZED) {
@@ -178,7 +182,8 @@ int main(void) {
                                      &lt_transpose, 1U) != CUBLAS_STATUS_INVALID_VALUE ||
       cublasLtMatrixLayoutSetAttribute(lt_left_layout,
                                        CUBLASLT_MATRIX_LAYOUT_ORDER,
-                                       &lt_row_order, sizeof(lt_row_order)) !=
+                                       &(cublasLtOrder_t){(cublasLtOrder_t)99},
+                                       sizeof(lt_row_order)) !=
           CUBLAS_STATUS_NOT_SUPPORTED ||
       cublasLtMatmulPreferenceSetAttribute(
           lt_preference, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES,
@@ -348,6 +353,134 @@ int main(void) {
         cublasSasum_v2(handle, 0, NULL, 1, output) != CUBLAS_STATUS_SUCCESS ||
         cublasSetPointerMode_v2(handle, CUBLAS_POINTER_MODE_HOST) != CUBLAS_STATUS_SUCCESS) {
       return 14;
+    }
+  }
+  /* Batch 119: strided batched arbitrary alpha (single-launch), LtMatmul ORDER_ROW + C!=D +
+     batch_count>1 + arbitrary alpha/beta, and DEVICE pointer mode across GEMM/GEMV/LtMatmul. */
+  {
+    const float* dev_alpha_f32 = (const float*)(uintptr_t)UINT64_C(0x30000000); /* 1.5f */
+    const float* dev_beta_f32 = (const float*)(uintptr_t)UINT64_C(0x30000004);  /* 0.5f */
+    const float* dev_zero_f32 = (const float*)(uintptr_t)UINT64_C(0x3000000c);  /* 0.0f */
+    const void* dev_alpha_f16 = (const void*)(uintptr_t)UINT64_C(0x30000010);   /* 1.5h */
+    const void* dev_beta_f16 = (const void*)(uintptr_t)UINT64_C(0x30000012);    /* 0.5h */
+    const void* dev_zero_f16 = (const void*)(uintptr_t)UINT64_C(0x30000018);    /* 0.0h */
+    float arb_alpha = 2.5F;
+    float arb_beta = 0.25F;
+    float zero_beta = 0.0F;
+    uint16_t h16_alpha = UINT16_C(0x4100); /* 2.5h */
+    uint16_t h16_zero = UINT16_C(0x0000);
+    cublasLtMatmulAlgo_t dummy_algo;
+    (void)memset(&dummy_algo, 0, sizeof(dummy_algo));
+    /* Single-launch strided batched with arbitrary alpha != 1.0 (f32 and f16). */
+    if (cublasSetPointerMode_v2(handle, CUBLAS_POINTER_MODE_HOST) != CUBLAS_STATUS_SUCCESS ||
+        cublasSgemmStridedBatched(handle, CUBLAS_OP_N, CUBLAS_OP_N, 4, 4, 4, &arb_alpha, left, 4,
+                                  16, right, 4, 16, &zero_beta, output, 4, 16, 3) !=
+            CUBLAS_STATUS_SUCCESS ||
+        cublasGemmStridedBatchedEx(handle, CUBLAS_OP_N, CUBLAS_OP_T, 4, 4, 4, &h16_alpha, left,
+                                   CUDA_R_16F, 4, 16, right, CUDA_R_16F, 4, 16, &h16_zero, output,
+                                   CUDA_R_16F, 4, 16, 3, CUBLAS_COMPUTE_16F, dummy_algo) !=
+            CUBLAS_STATUS_SUCCESS) {
+      return 15;
+    }
+    /* CUBLAS_POINTER_MODE_DEVICE across Sgemm_v2, Hgemm, GemmEx, Sgemv_v2, StridedBatched. */
+    if (cublasSetPointerMode_v2(handle, CUBLAS_POINTER_MODE_DEVICE) != CUBLAS_STATUS_SUCCESS ||
+        cublasSgemm_v2(handle, CUBLAS_OP_N, CUBLAS_OP_N, 4, 4, 4, dev_alpha_f32, left, 4, right, 4,
+                       dev_beta_f32, output, 4) != CUBLAS_STATUS_SUCCESS ||
+        cublasHgemm(handle, CUBLAS_OP_N, CUBLAS_OP_N, 4, 4, 4, dev_alpha_f16, left, 4, right, 4,
+                    dev_beta_f16, output, 4) != CUBLAS_STATUS_SUCCESS ||
+        cublasGemmEx(handle, CUBLAS_OP_N, CUBLAS_OP_N, 4, 4, 4, dev_alpha_f32, left, CUDA_R_16F, 4,
+                     right, CUDA_R_16F, 4, dev_beta_f32, output, CUDA_R_16F, 4, CUBLAS_COMPUTE_32F,
+                     dummy_algo) != CUBLAS_STATUS_SUCCESS ||
+        cublasSgemv_v2(handle, CUBLAS_OP_N, 4, 4, dev_alpha_f32, left, 4, right, 1, dev_beta_f32,
+                       output, 1) != CUBLAS_STATUS_SUCCESS ||
+        cublasSgemmStridedBatched(handle, CUBLAS_OP_N, CUBLAS_OP_N, 4, 4, 4, dev_alpha_f32, left, 4,
+                                  16, right, 4, 16, dev_zero_f32, output, 4, 16, 2) !=
+            CUBLAS_STATUS_SUCCESS ||
+        cublasGemmStridedBatchedEx(handle, CUBLAS_OP_N, CUBLAS_OP_N, 4, 4, 4, dev_alpha_f16, left,
+                                   CUDA_R_16F, 4, 16, right, CUDA_R_16F, 4, 16, dev_zero_f16,
+                                   output, CUDA_R_16F, 4, 16, 2, CUBLAS_COMPUTE_16F, dummy_algo) !=
+            CUBLAS_STATUS_SUCCESS) {
+      return 16;
+    }
+    /* cublasLtMatmul: ORDER_ROW, C != D when beta == 0, batch_count > 1, arbitrary alpha/beta,
+       and DEVICE pointer mode. */
+    {
+      cublasLtMatmulDesc_t row_desc = NULL;
+      cublasLtMatrixLayout_t row_a = NULL;
+      cublasLtMatrixLayout_t row_b = NULL;
+      cublasLtMatrixLayout_t row_c = NULL;
+      cublasLtMatrixLayout_t row_d = NULL;
+      cublasLtMatmulHeuristicResult_t row_heur;
+      int row_heur_count = 0;
+      int32_t batch3 = 3;
+      int64_t stride24 = 24;
+      int64_t stride32 = 32;
+      int64_t stride48 = 48;
+      cublasLtEpilogue_t ep_def = CUBLASLT_EPILOGUE_DEFAULT;
+      float* alt_c = (float*)(uintptr_t)UINT64_C(0x10000900);
+      if (cublasLtMatmulDescCreate(&row_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) !=
+              CUBLAS_STATUS_SUCCESS ||
+          cublasLtMatmulDescSetAttribute(row_desc, CUBLASLT_MATMUL_DESC_EPILOGUE, &ep_def,
+                                         sizeof(ep_def)) != CUBLAS_STATUS_SUCCESS ||
+          cublasLtMatrixLayoutCreate(&row_a, CUDA_R_32F, 6U, 4U, 4) != CUBLAS_STATUS_SUCCESS ||
+          cublasLtMatrixLayoutCreate(&row_b, CUDA_R_32F, 4U, 8U, 8) != CUBLAS_STATUS_SUCCESS ||
+          cublasLtMatrixLayoutCreate(&row_c, CUDA_R_32F, 6U, 8U, 8) != CUBLAS_STATUS_SUCCESS ||
+          cublasLtMatrixLayoutCreate(&row_d, CUDA_R_32F, 6U, 8U, 8) != CUBLAS_STATUS_SUCCESS ||
+          cublasLtMatrixLayoutSetAttribute(row_a, CUBLASLT_MATRIX_LAYOUT_ORDER, &lt_row_order,
+                                           sizeof(lt_row_order)) != CUBLAS_STATUS_SUCCESS ||
+          cublasLtMatrixLayoutSetAttribute(row_b, CUBLASLT_MATRIX_LAYOUT_ORDER, &lt_row_order,
+                                           sizeof(lt_row_order)) != CUBLAS_STATUS_SUCCESS ||
+          cublasLtMatrixLayoutSetAttribute(row_c, CUBLASLT_MATRIX_LAYOUT_ORDER, &lt_row_order,
+                                           sizeof(lt_row_order)) != CUBLAS_STATUS_SUCCESS ||
+          cublasLtMatrixLayoutSetAttribute(row_d, CUBLASLT_MATRIX_LAYOUT_ORDER, &lt_row_order,
+                                           sizeof(lt_row_order)) != CUBLAS_STATUS_SUCCESS ||
+          cublasLtMatmulAlgoGetHeuristic((cublasLtHandle_t)(void*)handle, row_desc, row_a, row_b,
+                                         row_c, row_d, lt_preference, 1, &row_heur,
+                                         &row_heur_count) != CUBLAS_STATUS_SUCCESS ||
+          row_heur_count != 1 ||
+          /* DEVICE pointer mode + ORDER_ROW + C != D (beta == 0). */
+          cublasLtMatmul((cublasLtHandle_t)(void*)handle, row_desc, dev_alpha_f32, left, row_a,
+                         right, row_b, dev_zero_f32, alt_c, row_c, output, row_d, &row_heur.algo,
+                         NULL, 0U, stream) != CUBLAS_STATUS_SUCCESS ||
+          /* HOST pointer mode + ORDER_ROW + C == D + arbitrary beta != 0. */
+          cublasSetPointerMode_v2(handle, CUBLAS_POINTER_MODE_HOST) != CUBLAS_STATUS_SUCCESS ||
+          cublasLtMatmul((cublasLtHandle_t)(void*)handle, row_desc, &arb_alpha, left, row_a, right,
+                         row_b, &arb_beta, output, row_c, output, row_d, &row_heur.algo, NULL, 0U,
+                         stream) != CUBLAS_STATUS_SUCCESS ||
+          /* C != D with beta != 0 rejected cleanly. */
+          cublasLtMatmul((cublasLtHandle_t)(void*)handle, row_desc, &arb_alpha, left, row_a, right,
+                         row_b, &arb_beta, alt_c, row_c, output, row_d, &row_heur.algo, NULL, 0U,
+                         stream) != CUBLAS_STATUS_NOT_SUPPORTED ||
+          /* Strided batched LtMatmul (batch_count = 3, single-launch beta == 0 & loop beta != 0). */
+          cublasLtMatrixLayoutSetAttribute(row_a, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch3,
+                                           sizeof(batch3)) != CUBLAS_STATUS_SUCCESS ||
+          cublasLtMatrixLayoutSetAttribute(row_a, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET,
+                                           &stride24, sizeof(stride24)) != CUBLAS_STATUS_SUCCESS ||
+          cublasLtMatrixLayoutSetAttribute(row_b, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch3,
+                                           sizeof(batch3)) != CUBLAS_STATUS_SUCCESS ||
+          cublasLtMatrixLayoutSetAttribute(row_b, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET,
+                                           &stride32, sizeof(stride32)) != CUBLAS_STATUS_SUCCESS ||
+          cublasLtMatrixLayoutSetAttribute(row_c, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch3,
+                                           sizeof(batch3)) != CUBLAS_STATUS_SUCCESS ||
+          cublasLtMatrixLayoutSetAttribute(row_c, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET,
+                                           &stride48, sizeof(stride48)) != CUBLAS_STATUS_SUCCESS ||
+          cublasLtMatrixLayoutSetAttribute(row_d, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch3,
+                                           sizeof(batch3)) != CUBLAS_STATUS_SUCCESS ||
+          cublasLtMatrixLayoutSetAttribute(row_d, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET,
+                                           &stride48, sizeof(stride48)) != CUBLAS_STATUS_SUCCESS ||
+          cublasLtMatmul((cublasLtHandle_t)(void*)handle, row_desc, &arb_alpha, left, row_a, right,
+                         row_b, &zero_beta, alt_c, row_c, output, row_d, &row_heur.algo, NULL, 0U,
+                         stream) != CUBLAS_STATUS_SUCCESS ||
+          cublasLtMatmul((cublasLtHandle_t)(void*)handle, row_desc, &arb_alpha, left, row_a, right,
+                         row_b, &arb_beta, output, row_c, output, row_d, &row_heur.algo, NULL, 0U,
+                         stream) != CUBLAS_STATUS_SUCCESS ||
+          cublasLtMatrixLayoutDestroy(row_a) != CUBLAS_STATUS_SUCCESS ||
+          cublasLtMatrixLayoutDestroy(row_b) != CUBLAS_STATUS_SUCCESS ||
+          cublasLtMatrixLayoutDestroy(row_c) != CUBLAS_STATUS_SUCCESS ||
+          cublasLtMatrixLayoutDestroy(row_d) != CUBLAS_STATUS_SUCCESS ||
+          cublasLtMatmulDescDestroy(row_desc) != CUBLAS_STATUS_SUCCESS) {
+        return 17;
+      }
     }
   }
   if (cublasLtMatmulPreferenceDestroy(lt_preference) != CUBLAS_STATUS_SUCCESS ||
