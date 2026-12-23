@@ -8,6 +8,18 @@ MF_CUBLAS_ABI_API cublasStatus_t cublasSgemv_v2(cublasHandle_t handle, cublasOpe
                                                 int m, int n, const float* alpha, const float* a,
                                                 int lda, const float* x, int incx,
                                                 const float* beta, float* y, int incy);
+MF_CUBLAS_ABI_API cublasStatus_t cublasSdot_v2(cublasHandle_t handle, int n, const float* x,
+                                               int incx, const float* y, int incy, float* result);
+MF_CUBLAS_ABI_API cublasStatus_t cublasDotEx(cublasHandle_t handle, int n, const void* x,
+                                             cudaDataType_t xType, int incx, const void* y,
+                                             cudaDataType_t yType, int incy, void* result,
+                                             cudaDataType_t resultType,
+                                             cudaDataType_t executionType);
+MF_CUBLAS_ABI_API cublasStatus_t cublasSgemmStridedBatched(
+    cublasHandle_t handle, cublasOperation_t transa, cublasOperation_t transb, int m, int n, int k,
+    const float* alpha, const float* a, int lda, long long int strideA, const float* b, int ldb,
+    long long int strideB, const float* beta, float* c, int ldc, long long int strideC,
+    int batchCount);
 
 int main(void) {
   cublasHandle_t handle = NULL;
@@ -195,6 +207,64 @@ int main(void) {
         cublasSgemv_v2(NULL, CUBLAS_OP_N, 3, 4, &gemv_alpha, left, 3, right, 1, &gemv_beta, output,
                        1) != CUBLAS_STATUS_NOT_INITIALIZED) {
       return 10;
+    }
+  }
+  /* Batch 117: cublasSdot_v2 (HOST + DEVICE modes, n <= 0, strided), cublasDotEx,
+     cublasSgemm_v2 (m >= 4 with finite alpha/beta), cublasSgemmStridedBatched (baddbmm). */
+  {
+    float dot_host_res = -1.0F;
+    float sgemm_alpha = 1.5F;
+    float sgemm_beta = 0.5F;
+    if (cublasSetPointerMode_v2(handle, CUBLAS_POINTER_MODE_HOST) != CUBLAS_STATUS_SUCCESS ||
+        cublasSdot_v2(handle, 8, left, 1, right, 1, &dot_host_res) != CUBLAS_STATUS_SUCCESS ||
+        dot_host_res != 8.5F ||
+        cublasSdot_v2(handle, 5, left, 2, right, 3, &dot_host_res) != CUBLAS_STATUS_SUCCESS ||
+        dot_host_res != 5.5F ||
+        cublasSdot_v2(handle, 0, NULL, 1, NULL, 1, &dot_host_res) != CUBLAS_STATUS_SUCCESS ||
+        dot_host_res != 0.0F ||
+        cublasDotEx(handle, 6, left, CUDA_R_32F, 1, right, CUDA_R_32F, 1, &dot_host_res,
+                    CUDA_R_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS ||
+        dot_host_res != 6.5F ||
+        cublasSdot_v2(handle, 4, left, 0, right, 1, &dot_host_res) != CUBLAS_STATUS_INVALID_VALUE ||
+        cublasSetPointerMode_v2(handle, CUBLAS_POINTER_MODE_DEVICE) != CUBLAS_STATUS_SUCCESS ||
+        cublasSdot_v2(handle, 8, left, 1, right, 1, output) != CUBLAS_STATUS_SUCCESS ||
+        cublasSdot_v2(handle, 0, NULL, 1, NULL, 1, output) != CUBLAS_STATUS_SUCCESS ||
+        cublasDotEx(handle, 8, left, CUDA_R_32F, 1, right, CUDA_R_32F, 1, output, CUDA_R_32F,
+                    CUDA_R_32F) != CUBLAS_STATUS_SUCCESS ||
+        cublasSetPointerMode_v2(handle, CUBLAS_POINTER_MODE_HOST) != CUBLAS_STATUS_SUCCESS ||
+        cublasSgemm_v2(handle, CUBLAS_OP_N, CUBLAS_OP_N, 4, 4, 4, &sgemm_alpha, left, 4, right, 4,
+                       &sgemm_beta, output, 4) != CUBLAS_STATUS_SUCCESS ||
+        cublasSgemmStridedBatched(handle, CUBLAS_OP_N, CUBLAS_OP_N, 4, 4, 4, &sgemm_alpha, left, 4,
+                                  16, right, 4, 16, &sgemm_beta, output, 4, 16, 2) !=
+            CUBLAS_STATUS_SUCCESS ||
+        cublasSgemmStridedBatched(handle, CUBLAS_OP_N, CUBLAS_OP_N, 4, 4, 4, &sgemm_alpha, left, 4,
+                                  16, right, 4, 16, &sgemm_beta, output, 4, 16, 0) !=
+            CUBLAS_STATUS_SUCCESS ||
+        cublasSgemmStridedBatched(handle, CUBLAS_OP_N, CUBLAS_OP_N, 4, 4, 4, &sgemm_alpha, left, 4,
+                                  16, right, 4, 16, &sgemm_beta, output, 4, 16, -1) !=
+            CUBLAS_STATUS_INVALID_VALUE ||
+        cublasGemmEx(handle, CUBLAS_OP_N, CUBLAS_OP_N, 4, 4, 4, &sgemm_alpha, left, CUDA_R_16F, 4,
+                     right, CUDA_R_16F, 4, &sgemm_beta, output, CUDA_R_16F, 4, CUBLAS_COMPUTE_32F,
+                     invalid_algorithm) != CUBLAS_STATUS_SUCCESS) {
+      return 11;
+    }
+    cublasLtEpilogue_t ep_relu_bias = CUBLASLT_EPILOGUE_RELU_BIAS;
+    cublasLtEpilogue_t ep_gelu_bias = (cublasLtEpilogue_t)36;
+    if (cublasLtMatmulDescSetAttribute(lt_descriptor, CUBLASLT_MATMUL_DESC_EPILOGUE,
+                                       &ep_relu_bias, sizeof(ep_relu_bias)) !=
+            CUBLAS_STATUS_SUCCESS ||
+        cublasLtMatmul((cublasLtHandle_t)handle, lt_descriptor, &alpha, left, lt_left_layout, right,
+                       lt_right_layout, &beta, output, lt_output_layout, output,
+                       lt_output_layout, &lt_result.algo, NULL, 0U, stream) !=
+            CUBLAS_STATUS_SUCCESS ||
+        cublasLtMatmulDescSetAttribute(lt_descriptor, CUBLASLT_MATMUL_DESC_EPILOGUE,
+                                       &ep_gelu_bias, sizeof(ep_gelu_bias)) !=
+            CUBLAS_STATUS_SUCCESS ||
+        cublasLtMatmul((cublasLtHandle_t)handle, lt_descriptor, &alpha, left, lt_left_layout, right,
+                       lt_right_layout, &beta, output, lt_output_layout, output,
+                       lt_output_layout, &lt_result.algo, NULL, 0U, stream) !=
+            CUBLAS_STATUS_SUCCESS) {
+      return 12;
     }
   }
   if (cublasLtMatmulPreferenceDestroy(lt_preference) != CUBLAS_STATUS_SUCCESS ||

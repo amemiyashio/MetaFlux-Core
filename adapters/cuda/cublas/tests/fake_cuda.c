@@ -20,10 +20,13 @@ int cuModuleLoadData(void** module, const void* image) {
     return 1;
   }
   size = mf_client_load_le64_v1(request->bytes + 8);
-  if (mf_client_kernel_request_validate_v1((const uint8_t*)image, size) != MF_CLIENT_CONTROL_OK ||
-      mf_client_load_le32_v1(request->bytes + 20) !=
-          MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F32_V1) {
-    return 200;
+  {
+    const uint32_t op = mf_client_load_le32_v1(request->bytes + 20);
+    if (mf_client_kernel_request_validate_v1((const uint8_t*)image, size) != MF_CLIENT_CONTROL_OK ||
+        (op != MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F32_V1 &&
+         op != MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F16_V1)) {
+      return 200;
+    }
   }
   *module = (void*)(uintptr_t)UINT64_C(0x4d4f4401);
   return 0;
@@ -37,9 +40,69 @@ int cuModuleGetFunction(void** function, void* module, const char* name) {
     *function = (void*)(uintptr_t)UINT64_C(0x46554e01);
   } else if (strcmp(name, "metaflux_cublas_lt_matmul_bias_f32") == 0) {
     *function = (void*)(uintptr_t)UINT64_C(0x46554e02);
+  } else if (strcmp(name, "metaflux_cublas_hgemm_f16") == 0) {
+    *function = (void*)(uintptr_t)UINT64_C(0x46554e03);
   } else {
     return 1;
   }
+  return 0;
+}
+
+static float mf_fake_dot_scratch = 0.0F;
+static int mf_fake_dot_scratch_live = 0;
+
+int cuMemAlloc_v2(unsigned long long* dptr, size_t bytesize) {
+  if (dptr == NULL || bytesize == (size_t)0) {
+    return 1;
+  }
+  mf_fake_dot_scratch = 0.0F;
+  mf_fake_dot_scratch_live = 1;
+  *dptr = (unsigned long long)UINT64_C(0x20000000);
+  return 0;
+}
+
+int cuMemFree_v2(unsigned long long dptr) {
+  if (dptr != (unsigned long long)UINT64_C(0x20000000) || mf_fake_dot_scratch_live == 0) {
+    return 1;
+  }
+  mf_fake_dot_scratch_live = 0;
+  return 0;
+}
+
+int cuMemcpyDtoH_v2(void* dst_host, unsigned long long src_device, size_t byte_count) {
+  if (dst_host == NULL || src_device != (unsigned long long)UINT64_C(0x20000000) ||
+      byte_count > sizeof(mf_fake_dot_scratch)) {
+    return 1;
+  }
+  (void)memcpy(dst_host, &mf_fake_dot_scratch, byte_count);
+  return 0;
+}
+
+int cuMemcpyDtoHAsync_v2(void* dst_host, unsigned long long src_device, size_t byte_count,
+                         void* stream) {
+  (void)stream;
+  return cuMemcpyDtoH_v2(dst_host, src_device, byte_count);
+}
+
+int cuMemcpyHtoD_v2(unsigned long long dst_device, const void* src_host, size_t byte_count) {
+  if (src_host == NULL || dst_device == (unsigned long long)0 ||
+      byte_count > sizeof(mf_fake_dot_scratch)) {
+    return 1;
+  }
+  if (dst_device == (unsigned long long)UINT64_C(0x20000000)) {
+    (void)memcpy(&mf_fake_dot_scratch, src_host, byte_count);
+  }
+  return 0;
+}
+
+int cuMemcpyHtoDAsync_v2(unsigned long long dst_device, const void* src_host, size_t byte_count,
+                         void* stream) {
+  (void)stream;
+  return cuMemcpyHtoD_v2(dst_device, src_host, byte_count);
+}
+
+int cuStreamSynchronize(void* stream) {
+  (void)stream;
   return 0;
 }
 
@@ -56,7 +119,8 @@ int cuLaunchKernel(void* function, unsigned int grid_x, unsigned int grid_y, uns
   uint32_t scalar_offset = 0U;
   uint32_t epilogue = UINT32_C(0);
   (void)stream;
-  if (function == (void*)(uintptr_t)UINT64_C(0x46554e01)) {
+  if (function == (void*)(uintptr_t)UINT64_C(0x46554e01) ||
+      function == (void*)(uintptr_t)UINT64_C(0x46554e03)) {
     argument_count = UINT32_C(14);
     scalar_offset = UINT32_C(3);
   } else if (function == (void*)(uintptr_t)UINT64_C(0x46554e02)) {
@@ -92,23 +156,37 @@ int cuLaunchKernel(void* function, unsigned int grid_x, unsigned int grid_y, uns
         grid_y != (cols + block_y - 1U) / block_y) {
       return 1;
     }
-    if (epilogue == UINT32_C(0) && (rows == 1U || cols == 1U)) {
+    if (epilogue == UINT32_C(0) &&
+        (rows == 1U || cols == 1U || rows >= 4U || cols >= 4U || inner >= 4U)) {
       const uint32_t min_lda = (transa == 0U) ? rows : inner;
       const uint32_t min_ldb = (transb == 0U) ? inner : cols;
-      return elem_count == rows * cols && transa <= 1U && transb <= 1U && lda >= min_lda &&
-                     ldb >= min_ldb && ldc >= rows &&
+      const unsigned long long dst_addr = *(const unsigned long long*)parameters[0];
+      const int ok = elem_count == rows * cols && transa <= 1U && transb <= 1U &&
+                     lda >= min_lda && ldb >= min_ldb && ldc >= rows &&
                      (alpha_bits & UINT32_C(0x7f800000)) != UINT32_C(0x7f800000) &&
-                     (beta_bits & UINT32_C(0x7f800000)) != UINT32_C(0x7f800000)
+                     (beta_bits & UINT32_C(0x7f800000)) != UINT32_C(0x7f800000) &&
+                     (function != (void*)(uintptr_t)UINT64_C(0x46554e03) ||
+                      (alpha_bits == UINT32_C(0x3fc00000) && beta_bits == UINT32_C(0x3f000000)));
+      if (ok != 0 && rows == 1U && cols == 1U &&
+          dst_addr == (unsigned long long)UINT64_C(0x20000000)) {
+        mf_fake_dot_scratch = (float)inner + 0.5F;
+      }
+      return ok != 0 ? 0 : 1;
+    }
+    {
+      const uint32_t ep_val =
+          epilogue != UINT32_C(0) ? *(const uint32_t*)parameters[scalar_offset + 11U] : UINT32_C(0);
+      const int ep_ok =
+          (epilogue == UINT32_C(0)) ||
+          (ep_val == UINT32_C(1) || ep_val == UINT32_C(2) || ep_val == UINT32_C(4) ||
+           ep_val == UINT32_C(6) || ep_val == UINT32_C(32) || ep_val == UINT32_C(36));
+      return elem_count == 4U && rows == 2U && cols == 2U && inner == 2U &&
+                     alpha_bits == UINT32_C(0x3f800000) &&
+                     (beta_bits == UINT32_C(0) ||
+                      (epilogue == UINT32_C(0) && beta_bits == UINT32_C(0x3f800000))) &&
+                     ep_ok != 0
                  ? 0
                  : 1;
     }
-    return elem_count == 4U && rows == 2U && cols == 2U && inner == 2U &&
-                   alpha_bits == UINT32_C(0x3f800000) &&
-                   (beta_bits == UINT32_C(0) ||
-                    (epilogue == UINT32_C(0) && beta_bits == UINT32_C(0x3f800000))) &&
-                   (epilogue == UINT32_C(0) ||
-                    *(const uint32_t*)parameters[scalar_offset + 11U] == epilogue)
-               ? 0
-               : 1;
   }
 }
