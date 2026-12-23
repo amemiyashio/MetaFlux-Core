@@ -2,6 +2,12 @@
 #include "metaflux/cublas/provider.h"
 
 #include <stdint.h>
+#include <string.h>
+
+MF_CUBLAS_ABI_API cublasStatus_t cublasSgemv_v2(cublasHandle_t handle, cublasOperation_t trans,
+                                                int m, int n, const float* alpha, const float* a,
+                                                int lda, const float* x, int incx,
+                                                const float* beta, float* y, int incy);
 
 int main(void) {
   cublasHandle_t handle = NULL;
@@ -157,6 +163,39 @@ int main(void) {
           lt_right_layout, lt_output_layout, lt_output_layout, lt_preference,
           0, &lt_result, &lt_result_count) != CUBLAS_STATUS_INVALID_VALUE) {
     return 8;
+  }
+  {
+    float gemv_alpha = 2.5F;
+    float gemv_beta = 0.5F;
+    uint32_t nan_bits = UINT32_C(0x7fc00000);
+    float nan_val = 0.0F;
+    (void)memcpy(&nan_val, &nan_bits, sizeof(nan_val));
+    if (cublasSgemv_v2(handle, CUBLAS_OP_N, 3, 4, &alpha, left, 3, right, 1, &beta, output, 1) !=
+            CUBLAS_STATUS_SUCCESS ||
+        cublasSgemv_v2(handle, CUBLAS_OP_T, 3, 4, &gemv_alpha, left, 3, right, 1, &gemv_beta,
+                       output, 1) != CUBLAS_STATUS_SUCCESS ||
+        cublasSgemv_v2(handle, CUBLAS_OP_C, 3, 4, &gemv_alpha, left, 4, right, 1, &gemv_beta,
+                       output, 1) != CUBLAS_STATUS_SUCCESS ||
+        cublasSgemv_v2(handle, CUBLAS_OP_N, 3, 4, &gemv_alpha, left, 3, right, 2, &gemv_beta,
+                       output, 1) != CUBLAS_STATUS_SUCCESS ||
+        cublasSgemv_v2(handle, CUBLAS_OP_T, 3, 4, &gemv_alpha, left, 3, right, 2, &gemv_beta,
+                       output, 2) != CUBLAS_STATUS_SUCCESS ||
+        cublasSgemv_v2(handle, CUBLAS_OP_N, 0, 4, &gemv_alpha, NULL, 1, NULL, 1, &gemv_beta, NULL,
+                       1) != CUBLAS_STATUS_SUCCESS ||
+        cublasSgemv_v2(handle, CUBLAS_OP_N, 3, 0, &gemv_alpha, NULL, 3, NULL, 1, &gemv_beta, NULL,
+                       1) != CUBLAS_STATUS_SUCCESS ||
+        cublasSgemv_v2(handle, CUBLAS_OP_N, -1, 4, &gemv_alpha, left, 1, right, 1, &gemv_beta,
+                       output, 1) != CUBLAS_STATUS_INVALID_VALUE ||
+        cublasSgemv_v2(handle, CUBLAS_OP_N, 3, 4, &gemv_alpha, left, 2, right, 1, &gemv_beta,
+                       output, 1) != CUBLAS_STATUS_INVALID_VALUE ||
+        cublasSgemv_v2(handle, CUBLAS_OP_N, 3, 4, &gemv_alpha, left, 3, right, 0, &gemv_beta,
+                       output, 1) != CUBLAS_STATUS_INVALID_VALUE ||
+        cublasSgemv_v2(handle, CUBLAS_OP_N, 3, 4, &nan_val, left, 3, right, 1, &gemv_beta, output,
+                       1) != CUBLAS_STATUS_INVALID_VALUE ||
+        cublasSgemv_v2(NULL, CUBLAS_OP_N, 3, 4, &gemv_alpha, left, 3, right, 1, &gemv_beta, output,
+                       1) != CUBLAS_STATUS_NOT_INITIALIZED) {
+      return 10;
+    }
   }
   if (cublasLtMatmulPreferenceDestroy(lt_preference) != CUBLAS_STATUS_SUCCESS ||
       cublasLtMatmulPreferenceDestroy(lt_preference) != CUBLAS_STATUS_INVALID_VALUE ||

@@ -66,9 +66,8 @@ int cuLaunchKernel(void* function, unsigned int grid_x, unsigned int grid_y, uns
   } else {
     return 1;
   }
-  if (grid_x != 1U || grid_y != 1U || grid_z != 1U || block_x != 8U ||
-      block_y != 8U || block_z != 1U || shared_memory_bytes != 0U ||
-      parameters == NULL || extra != NULL) {
+  if (grid_z != 1U || block_x != 8U || block_y != 8U || block_z != 1U ||
+      shared_memory_bytes != 0U || parameters == NULL || extra != NULL) {
     return 1;
   }
   for (index = 0U; index < argument_count; ++index) {
@@ -76,18 +75,40 @@ int cuLaunchKernel(void* function, unsigned int grid_x, unsigned int grid_y, uns
       return 1;
     }
   }
-  return *(const uint32_t*)parameters[scalar_offset] == 4U &&
-                 *(const uint32_t*)parameters[scalar_offset + 3U] == 2U &&
-                 *(const uint32_t*)parameters[scalar_offset + 4U] == 2U &&
-                 *(const uint32_t*)parameters[scalar_offset + 5U] == 2U &&
-                 *(const uint32_t*)parameters[scalar_offset + 9U] ==
-                     UINT32_C(0x3f800000) &&
-                 (*(const uint32_t*)parameters[scalar_offset + 10U] == UINT32_C(0) ||
-                  (epilogue == UINT32_C(0) &&
-                   *(const uint32_t*)parameters[scalar_offset + 10U] ==
-                       UINT32_C(0x3f800000))) &&
-                 (epilogue == UINT32_C(0) ||
-                  *(const uint32_t*)parameters[scalar_offset + 11U] == epilogue)
-             ? 0
-             : 1;
+  {
+    const uint32_t elem_count = *(const uint32_t*)parameters[scalar_offset];
+    const uint32_t transa = *(const uint32_t*)parameters[scalar_offset + 1U];
+    const uint32_t transb = *(const uint32_t*)parameters[scalar_offset + 2U];
+    const uint32_t rows = *(const uint32_t*)parameters[scalar_offset + 3U];
+    const uint32_t cols = *(const uint32_t*)parameters[scalar_offset + 4U];
+    const uint32_t inner = *(const uint32_t*)parameters[scalar_offset + 5U];
+    const uint32_t lda = *(const uint32_t*)parameters[scalar_offset + 6U];
+    const uint32_t ldb = *(const uint32_t*)parameters[scalar_offset + 7U];
+    const uint32_t ldc = *(const uint32_t*)parameters[scalar_offset + 8U];
+    const uint32_t alpha_bits = *(const uint32_t*)parameters[scalar_offset + 9U];
+    const uint32_t beta_bits = *(const uint32_t*)parameters[scalar_offset + 10U];
+    if (rows == 0U || cols == 0U || inner == 0U ||
+        grid_x != (rows + block_x - 1U) / block_x ||
+        grid_y != (cols + block_y - 1U) / block_y) {
+      return 1;
+    }
+    if (epilogue == UINT32_C(0) && (rows == 1U || cols == 1U)) {
+      const uint32_t min_lda = (transa == 0U) ? rows : inner;
+      const uint32_t min_ldb = (transb == 0U) ? inner : cols;
+      return elem_count == rows * cols && transa <= 1U && transb <= 1U && lda >= min_lda &&
+                     ldb >= min_ldb && ldc >= rows &&
+                     (alpha_bits & UINT32_C(0x7f800000)) != UINT32_C(0x7f800000) &&
+                     (beta_bits & UINT32_C(0x7f800000)) != UINT32_C(0x7f800000)
+                 ? 0
+                 : 1;
+    }
+    return elem_count == 4U && rows == 2U && cols == 2U && inner == 2U &&
+                   alpha_bits == UINT32_C(0x3f800000) &&
+                   (beta_bits == UINT32_C(0) ||
+                    (epilogue == UINT32_C(0) && beta_bits == UINT32_C(0x3f800000))) &&
+                   (epilogue == UINT32_C(0) ||
+                    *(const uint32_t*)parameters[scalar_offset + 11U] == epilogue)
+               ? 0
+               : 1;
+  }
 }
