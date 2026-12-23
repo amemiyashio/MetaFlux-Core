@@ -48,7 +48,7 @@ Session::Session(UniqueFd peer, ucred credentials, std::shared_ptr<CpuExecutionE
             ? std::size_t{2U}
             : std::clamp<std::size_t>(
                   static_cast<std::size_t>(nvme_policy_.l2_budget_bytes / kPrefetchSlotUnitBytes),
-                  2U, NvmePrefetcher::kMaxSlots);
+                  std::size_t{4U}, NvmePrefetcher::kMaxSlots);
     if (const char* pf = std::getenv("METAFLUX_NVME_PREFETCH_SLOTS");
         pf != nullptr && pf[0] >= '0' && pf[0] <= '9') {
       char* end = nullptr;

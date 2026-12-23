@@ -175,6 +175,48 @@ private:
                                                    std::uint8_t* bytes, std::uint64_t byte_count,
                                                    bool read_from_peer) noexcept;
 
+class PeerCopyPool final {
+public:
+  static constexpr std::size_t kWorkerCount = 3U;
+  static constexpr std::size_t kTotalStripes = kWorkerCount + 1U;
+
+  struct StripeTask final {
+    int fd = -1;
+    std::uint64_t address = 0U;
+    std::uint8_t* bytes = nullptr;
+    std::uint64_t byte_count = 0U;
+    bool read_from_peer = false;
+    mf_shared_status_v1 status = MF_SHARED_SUCCESS;
+  };
+
+  PeerCopyPool() = default;
+  ~PeerCopyPool() { shutdown(); }
+  PeerCopyPool(const PeerCopyPool&) = delete;
+  PeerCopyPool& operator=(const PeerCopyPool&) = delete;
+
+  [[nodiscard]] mf_shared_status_v1 execute(std::span<StripeTask> tasks) noexcept;
+  void shutdown() noexcept;
+
+private:
+  [[nodiscard]] bool ensure_started() noexcept;
+  void worker_loop(std::size_t worker_idx) noexcept;
+
+  std::mutex mu_;
+  std::condition_variable cv_worker_;
+  std::condition_variable cv_done_;
+  bool started_ = false;
+  bool stop_ = false;
+  std::uint64_t batch_gen_ = 0U;
+  std::size_t active_workers_ = 0U;
+  std::size_t remaining_workers_ = 0U;
+  StripeTask* current_tasks_ = nullptr;
+  std::array<std::thread, kWorkerCount> workers_{};
+};
+
+[[nodiscard]] mf_shared_status_v1 copy_peer_memory_fast(
+    int fd, pid_t peer_pid, std::uint64_t address, std::uint8_t* bytes, std::uint64_t byte_count,
+    bool read_from_peer, std::atomic<int>& peer_vm_io_state, PeerCopyPool& copy_pool) noexcept;
+
 enum class PacketStatus { kOk, kEof, kSystemError, kMalformed };
 
 struct ReceivedPacket final {
@@ -692,6 +734,7 @@ struct SpillSlot final {
   std::uint64_t logical_bytes = 0U;
   std::uint64_t enqueue_seq = 0U;
   bool borrowed = false;
+  const void* raw_src_ptr = nullptr;
   L2SlabPool::Entry entry;
 };
 
@@ -710,7 +753,7 @@ struct CompletedSpill final {
 // BEFORE calling NvmeTierSupervisor::put_tensor(); zero lock nesting with NvmePrefetcher::mu_.
 class NvmeSpiller final {
 public:
-  static constexpr std::size_t kMaxSlots = 8U;
+  static constexpr std::size_t kMaxSlots = 12U;
   static constexpr std::size_t kWorkerCount = 3U;
 
   NvmeSpiller() = default;
@@ -742,6 +785,12 @@ public:
 
   [[nodiscard]] bool enqueue(std::uint64_t object_id, std::uint32_t generation,
                              std::uint64_t logical_bytes, L2SlabPool::Entry& entry) noexcept;
+  [[nodiscard]] bool enqueue_writeback(std::uint64_t object_id, std::uint32_t generation,
+                                       std::uint64_t logical_bytes,
+                                       const void* raw_src_ptr) noexcept;
+  [[nodiscard]] bool promote_borrowed_to_evict(std::uint64_t object_id, std::uint32_t generation,
+                                               L2SlabPool::Entry& entry, bool& out_already_done,
+                                               bool& out_wrote_ok) noexcept;
   void reap_completed(std::array<CompletedSpill, kMaxSlots>& out_completed,
                       std::size_t& out_count) noexcept;
   [[nodiscard]] bool wait_one_completed(CompletedSpill& out_completed,
@@ -799,7 +848,7 @@ struct LaunchGroupKey final {
 class LaunchGroupMarkov final {
 public:
   static constexpr std::size_t kMaxTargets = 6U;
-  static constexpr std::size_t kCapacity = 512U;
+  static constexpr std::size_t kCapacity = 1024U;
   static constexpr std::size_t kWays = 4U;
   static constexpr std::size_t kSets = kCapacity / kWays;
 
@@ -926,6 +975,7 @@ struct Object final {
   std::uint32_t tier_pin_count = 0U;
   std::uint32_t tier_touch_count = 0U;
   std::uint64_t tier_lru_tick = 0U;
+  std::uint64_t tier_last_touch_tick = 0U;
   std::uint64_t l1_demote_tick = 0U;
   std::uint64_t l3_markov_next_id = 0U;
   std::int16_t l3_confirmed_stride = 0;
@@ -933,6 +983,7 @@ struct Object final {
   bool nvme_dirty = false;
   bool nvme_spill_in_flight = false;
   bool nvme_mutated_after_spill = false;
+  bool l3_first_spill_recorded = false;
   std::shared_ptr<PreparedModule> prepared_module;
   std::unique_ptr<runtime::Kernel> runtime_kernel;
   uint32_t kernel_operation = 0U;
@@ -1213,6 +1264,8 @@ private:
   void shutdown_spiller() noexcept;
   void evict_l1_to_l2(std::uint64_t needed_bytes, std::uint64_t exclude_id = 0U) noexcept;
   void evict_l2_to_l3(std::uint64_t needed_bytes, std::uint64_t exclude_id = 0U) noexcept;
+  void proactive_writeback_cold_dirty_l2(std::span<const std::uint64_t> exclude_ids = {},
+                                         bool bulk_cold_load = false) noexcept;
   void track_l2_enter(Object* obj) noexcept;
   void track_l2_exit(Object* obj) noexcept;
   [[nodiscard]] mf_shared_status_v1 ensure_object_resident(
@@ -1299,6 +1352,10 @@ private:
   bool terminate_after_response_ = false;
   std::uint64_t negotiated_capabilities_ = 0;
   UniqueFd host_address_space_;
+  // Declared strictly AFTER host_address_space_ so reverse destruction joins copy workers
+  // before closing the /proc/<pid>/mem descriptor.
+  std::atomic<int> peer_vm_io_state_{0};
+  PeerCopyPool peer_copy_pool_;
   mf_client_ring_v1 submission_{};
   mf_client_ring_v1 completion_{};
   metaflux::backend::SlotTable<std::unique_ptr<Object>> objects_;
