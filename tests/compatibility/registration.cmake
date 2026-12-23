@@ -573,7 +573,7 @@ if(BUILD_TESTING AND METAFLUX_BUILD_TESTS)
           metaflux.compatibility.pytorch-cuda-general-compute.vulkan
           PROPERTIES
             LABELS "compatibility;integration;cuda;pytorch;vulkan;nvme"
-            TIMEOUT 300
+            TIMEOUT 480
             WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
         )
       endif()

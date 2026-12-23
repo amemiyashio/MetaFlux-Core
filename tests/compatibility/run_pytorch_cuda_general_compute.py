@@ -1277,9 +1277,186 @@ def run_application() -> int:
     _b116_eq("index_put_2d", ip_base.cuda().index_put_((ip_ia.cuda(), ip_ib.cuda()), ip_v2.cuda()), ip_base.clone().index_put_((ip_ia, ip_ib), ip_v2))
     torch.cuda.empty_cache()
 
-    # 5. Oversubscribed Multi-Step AdamW Training over 3-Tier L1/L2/NVMe (384 MiB, 768 MiB, & 1.5 GiB fused)
+    # 4f. Batch 117 Op Closure: dot/baddbmm/addbmm, multinomial, masked_select/scatter_,
+    #     index_put_(accumulate=True)/index_copy_/index_fill_/take/put_, non-bool+ND nonzero, bincount,
+    #     int64 topk/sort/min/max + Embedding(max_norm) + one_hot, BatchNorm1d/3d/InstanceNorm1d,
+    #     linear interpolate, linalg.cross, int64/int32 remainder/fmod, & TransformerEncoderLayer eval+train
+    b117_checked = 0
+
+    def _b117_close(tag: str, got: torch.Tensor, ref: torch.Tensor, tol: float) -> None:
+        nonlocal b117_checked
+        torch.cuda.synchronize()
+        g_f, r_f = got.detach().float().cpu(), ref.detach().float()
+        if torch.isnan(g_f).any() or float((g_f - r_f).abs().max().item()) >= tol:
+            raise AssertionError(f"b117 {tag} err={float((g_f - r_f).abs().max().item()):.6g} >= {tol}")
+        b117_checked += 1
+
+    def _b117_eq(tag: str, got: torch.Tensor, ref: torch.Tensor) -> None:
+        nonlocal b117_checked
+        torch.cuda.synchronize()
+        if not torch.equal(got.detach().cpu(), ref.detach().cpu()):
+            raise AssertionError(f"b117 {tag} exact mismatch")
+        b117_checked += 1
+
+    # cuBLAS dot / baddbmm / addbmm (f32/f16/bf16)
+    for dt, tol in ((torch.float32, 1e-3), (torch.float16, 1e-1), (torch.bfloat16, 3e-1)):
+        da = (torch.randn(1024) * 0.2).to(dt)
+        db = (torch.randn(1024) * 0.2).to(dt)
+        _b117_close(f"dot_{dt}", torch.dot(da.cuda(), db.cuda()), torch.dot(da.float(), db.float()), tol)
+        bm0 = (torch.randn(4, 16, 20) * 0.2).to(dt)
+        bm1 = (torch.randn(4, 16, 12) * 0.2).to(dt)
+        bm2 = (torch.randn(4, 12, 20) * 0.2).to(dt)
+        _b117_close(f"baddbmm_{dt}", torch.baddbmm(bm0.cuda(), bm1.cuda(), bm2.cuda(), beta=0.5, alpha=1.5), torch.baddbmm(bm0.float(), bm1.float(), bm2.float(), beta=0.5, alpha=1.5), tol)
+        am0 = (torch.randn(16, 20) * 0.2).to(dt)
+        _b117_close(f"addbmm_{dt}", torch.addbmm(am0.cuda(), bm1.cuda(), bm2.cuda(), beta=0.5, alpha=1.5), torch.addbmm(am0.float(), bm1.float(), bm2.float(), beta=0.5, alpha=1.5), tol)
+
+    # multinomial (1D/2D, replacement=True/False)
+    mp1 = torch.tensor([0.0, 0.2, 0.0, 0.8, 0.0], device="cuda", dtype=torch.float32)
+    ms1 = torch.multinomial(mp1, 2000, replacement=True).cpu()
+    if not ((ms1 == 1) | (ms1 == 3)).all() or not (0.72 <= float((ms1 == 3).float().mean().item()) <= 0.88):
+        raise AssertionError("b117 multinomial 1D replacement stats invalid")
+    mp2 = torch.tensor([[0.1, 0.2, 0.3, 0.4, 0.0, 0.5], [0.0, 0.5, 0.5, 0.1, 0.2, 0.3]], device="cuda")
+    ms2_r = torch.multinomial(mp2, 8, replacement=True).cpu()
+    ms2_n = torch.multinomial(mp2, 4, replacement=False).cpu()
+    if ms2_r.shape != (2, 8) or (ms2_r[0] == 4).any() or (ms2_r[1] == 0).any():
+        raise AssertionError("b117 multinomial 2D replacement invalid")
+    if ms2_n.shape != (2, 4) or len(ms2_n[0].unique()) != 4 or len(ms2_n[1].unique()) != 4 or (ms2_n[0] == 4).any() or (ms2_n[1] == 0).any():
+        raise AssertionError("b117 multinomial 2D without-replacement invalid")
+    b117_checked += 3
+
+    # masked_select & masked_scatter_ (f32/f16/bf16/i64, small + 8192 multi-block)
+    for dt in (torch.float32, torch.float16, torch.bfloat16, torch.int64):
+        for n_ms in (64, 8192):
+            mx = torch.arange(n_ms, dtype=torch.int64) if dt == torch.int64 else torch.randn(n_ms).to(dt)
+            mm = (torch.arange(n_ms) % 3 == 0)
+            _b117_eq(f"masked_select_{dt}_{n_ms}", torch.masked_select(mx.cuda(), mm.cuda()), torch.masked_select(mx, mm))
+            msrc = (torch.arange(n_ms, dtype=torch.int64) + 1000) if dt == torch.int64 else torch.randn(n_ms).to(dt)
+            _b117_eq(f"masked_scatter_{dt}_{n_ms}", mx.cuda().masked_scatter(mm.cuda(), msrc.cuda()), mx.masked_scatter(mm, msrc))
+
+    # index_put_(accumulate=True) 1D/2D (f32/bf16/i64), index_copy_, index_fill_, take, put_
+    for dt, tol in ((torch.float32, 1e-4), (torch.bfloat16, 1e-1), (torch.int64, 0.5)):
+        ib_base = torch.arange(48, dtype=torch.int64).view(8, 6) if dt == torch.int64 else torch.randn(8, 6).to(dt)
+        ii0 = torch.tensor([1, 1, 4, 1, 6], dtype=torch.int64)
+        iv1 = torch.arange(30, dtype=torch.int64).view(5, 6) if dt == torch.int64 else torch.randn(5, 6).to(dt)
+        _b117_close(f"index_put_acc1d_{dt}", ib_base.cuda().index_put_((ii0.cuda(),), iv1.cuda(), accumulate=True), ib_base.clone().index_put_((ii0,), iv1, accumulate=True), tol)
+        iia = torch.tensor([0, 2, 2, 7, 2], dtype=torch.int64)
+        iib = torch.tensor([1, 3, 3, 5, 3], dtype=torch.int64)
+        iv2 = torch.tensor([10, 20, 30, 40, 50], dtype=torch.int64) if dt == torch.int64 else torch.randn(5).to(dt)
+        _b117_close(f"index_put_acc2d_{dt}", ib_base.cuda().index_put_((iia.cuda(), iib.cuda()), iv2.cuda(), accumulate=True), ib_base.clone().index_put_((iia, iib), iv2, accumulate=True), tol)
+    bx_ic = torch.randn(6, 8)
+    ic_idx = torch.tensor([0, 3, 5], dtype=torch.int64)
+    ic_src = torch.randn(3, 8)
+    _b117_eq("index_copy_", bx_ic.cuda().index_copy_(0, ic_idx.cuda(), ic_src.cuda()), bx_ic.clone().index_copy_(0, ic_idx, ic_src))
+    _b117_eq("index_fill_", bx_ic.cuda().index_fill_(0, ic_idx.cuda(), -9.5), bx_ic.clone().index_fill_(0, ic_idx, -9.5))
+    tk_idx = torch.tensor([0, 7, 15, 47, 3], dtype=torch.int64)
+    _b117_eq("take", torch.take(bx_ic.cuda(), tk_idx.cuda()), torch.take(bx_ic, tk_idx))
+    pv_put = torch.randn(5)
+    _b117_eq("put_", bx_ic.cuda().put_(tk_idx.cuda(), pv_put.cuda(), accumulate=False), bx_ic.clone().put_(tk_idx, pv_put, accumulate=False))
+    tk_dup = torch.tensor([2, 2, 9, 2, 9], dtype=torch.int64)
+    _b117_close("put_acc", bx_ic.cuda().put_(tk_dup.cuda(), pv_put.cuda(), accumulate=True), bx_ic.clone().put_(tk_dup, pv_put, accumulate=True), 1e-4)
+
+    # Non-bool & ND nonzero + bincount (unweighted/minlength/weighted/i32)
+    for tag, nzt in (
+        ("f32_2d", torch.tensor([[0.0, -0.0, 1.5], [-2.0, 0.0, 3.0]], dtype=torch.float32)),
+        ("f16_2d", torch.tensor([[0.0, -0.0, 1.5], [-2.0, 0.0, 3.0]], dtype=torch.float16)),
+        ("bf16_2d", torch.tensor([[0.0, -0.0, 1.5], [-2.0, 0.0, 3.0]], dtype=torch.bfloat16)),
+        ("i64_3d", torch.tensor([[[0, 5], [0, 0]], [[-1, 0], [7, 0]]], dtype=torch.int64)),
+        ("i32_2d", torch.tensor([[0, 1, 0], [2, 0, -3]], dtype=torch.int32)),
+        ("bool_3d", torch.tensor([[[False, True], [True, False]], [[False, False], [True, True]]])),
+    ):
+        _b117_eq(f"nonzero_{tag}", torch.nonzero(nzt.cuda()), torch.nonzero(nzt))
+    bc_i = torch.tensor([0, 3, 1, 3, 3, 7, 1, 0, 5], dtype=torch.int64)
+    bc_w = torch.linspace(0.5, 4.5, bc_i.numel(), dtype=torch.float32)
+    _b117_eq("bincount_unw", torch.bincount(bc_i.cuda()), torch.bincount(bc_i))
+    _b117_eq("bincount_minlen", torch.bincount(bc_i.cuda(), minlength=12), torch.bincount(bc_i, minlength=12))
+    _b117_close("bincount_w", torch.bincount(bc_i.cuda(), weights=bc_w.cuda()), torch.bincount(bc_i, weights=bc_w), 1e-4)
+    _b117_eq("bincount_i32", torch.bincount(bc_i.to(torch.int32).cuda()), torch.bincount(bc_i.to(torch.int32)))
+
+    # int64 topk/sort/min/max + F.one_hot + nn.Embedding(max_norm=1.0)
+    xi64 = torch.tensor([
+        [-100000000000, 5, 0, 99999999999, -1, 42, 7, -99999999999],
+        [12, -34, 56, -78, 90, 0, 123456789012, -123456789012],
+    ], dtype=torch.int64)
+    for largest in (True, False):
+        vg, ig = torch.topk(xi64.cuda(), 4, dim=-1, largest=largest)
+        vc, ic = torch.topk(xi64, 4, dim=-1, largest=largest)
+        _b117_eq(f"topk_i64_v_{largest}", vg, vc)
+        _b117_eq(f"topk_i64_i_{largest}", ig, ic)
+    for desc in (True, False):
+        sg, sig = torch.sort(xi64.cuda(), dim=-1, descending=desc)
+        sc, sic = torch.sort(xi64, dim=-1, descending=desc)
+        _b117_eq(f"sort_i64_v_{desc}", sg, sc)
+        _b117_eq(f"sort_i64_i_{desc}", sig, sic)
+    _b117_eq("max_i64_dim", xi64.cuda().max(dim=-1).values, xi64.max(dim=-1).values)
+    _b117_eq("min_i64_dim", xi64.cuda().min(dim=-1).values, xi64.min(dim=-1).values)
+    _b117_eq("max_i64_full", xi64.cuda().max(), xi64.max())
+    _b117_eq("min_i64_full", xi64.cuda().min(), xi64.min())
+    oh_i = torch.tensor([0, 3, 2, 5], dtype=torch.int64)
+    _b117_eq("one_hot", F.one_hot(oh_i.cuda(), num_classes=6), F.one_hot(oh_i, num_classes=6))
+    em_c = nn.Embedding(16, 8, max_norm=1.0)
+    em_g = nn.Embedding(16, 8, max_norm=1.0).cuda()
+    with torch.no_grad():
+        em_g.weight.copy_(em_c.weight.cuda())
+    em_i = torch.tensor([1, 4, 1, 7], dtype=torch.int64)
+    _b117_close("emb_maxnorm", em_g(em_i.cuda()), em_c(em_i), 1e-4)
+
+    # BatchNorm1d (2D/3D) / BatchNorm3d / InstanceNorm1d + F.interpolate(mode='linear') fwd+bwd
+    for tag, mod_fn, shape in (
+        ("bn1d_3d", lambda: nn.BatchNorm1d(8), (4, 8, 12)),
+        ("bn1d_2d", lambda: nn.BatchNorm1d(8), (6, 8)),
+        ("bn3d", lambda: nn.BatchNorm3d(4), (2, 4, 3, 4, 5)),
+        ("in1d", lambda: nn.InstanceNorm1d(8, affine=True), (3, 8, 12)),
+    ):
+        nx0 = torch.randn(*shape)
+        ndy = torch.randn(*shape)
+        nmc, nmg = mod_fn(), mod_fn().cuda()
+        nmg.load_state_dict({k: v.cuda() for k, v in nmc.state_dict().items()})
+        nxc = nx0.clone().requires_grad_(True); nyc = nmc(nxc); nyc.backward(ndy)
+        nxg = nx0.cuda().requires_grad_(True); nyg = nmg(nxg); nyg.backward(ndy.cuda())
+        _b117_close(f"{tag}_fwd", nyg, nyc, 1e-3)
+        _b117_close(f"{tag}_dx", nxg.grad, nxc.grad, 1e-3)
+        _b117_close(f"{tag}_dw", nmg.weight.grad, nmc.weight.grad, 1e-3)
+        _b117_close(f"{tag}_db", nmg.bias.grad, nmc.bias.grad, 1e-3)
+    for ac in (False, True):
+        lx0, ldy = torch.randn(2, 4, 9), torch.randn(2, 4, 17)
+        lxc = lx0.clone().requires_grad_(True); lyc = F.interpolate(lxc, size=17, mode="linear", align_corners=ac); lyc.backward(ldy)
+        lxg = lx0.cuda().requires_grad_(True); lyg = F.interpolate(lxg, size=17, mode="linear", align_corners=ac); lyg.backward(ldy.cuda())
+        _b117_close(f"interp_lin_fwd_{ac}", lyg, lyc, 1e-4)
+        _b117_close(f"interp_lin_bwd_{ac}", lxg.grad, lxc.grad, 1e-4)
+
+    # torch.linalg.cross + int64/int32 remainder/fmod + nn.TransformerEncoderLayer (eval fast-path + train dropout)
+    for dt, tol in ((torch.float32, 1e-4), (torch.bfloat16, 1e-1), (torch.float16, 4e-2)):
+        ca1, cb1 = torch.randn(4, 5, 3).to(dt), torch.randn(4, 5, 3).to(dt)
+        _b117_close(f"cross_last_{dt}", torch.linalg.cross(ca1.cuda(), cb1.cuda(), dim=-1), torch.linalg.cross(ca1, cb1, dim=-1), tol)
+        ca0, cb0 = torch.randn(3, 6).to(dt), torch.randn(3, 6).to(dt)
+        _b117_close(f"cross_dim0_{dt}", torch.linalg.cross(ca0.cuda(), cb0.cuda(), dim=0), torch.linalg.cross(ca0, cb0, dim=0), tol)
+    for idt in (torch.int64, torch.int32):
+        ra = torch.tensor([-11, -6, -1, 0, 1, 6, 11, -1000007], dtype=idt)
+        rb = torch.tensor([3, 3, -3, 5, -3, -3, 4, -997], dtype=idt)
+        _b117_eq(f"rem_t_{idt}", torch.remainder(ra.cuda(), rb.cuda()), torch.remainder(ra, rb))
+        _b117_eq(f"fmod_t_{idt}", torch.fmod(ra.cuda(), rb.cuda()), torch.fmod(ra, rb))
+        _b117_eq(f"rem_s_{idt}", torch.remainder(ra.cuda(), -5), torch.remainder(ra, -5))
+        _b117_eq(f"fmod_s_{idt}", torch.fmod(ra.cuda(), -5), torch.fmod(ra, -5))
+    txc = nn.TransformerEncoderLayer(d_model=64, nhead=4, dim_feedforward=128, dropout=0.0, batch_first=True).eval()
+    txg = nn.TransformerEncoderLayer(d_model=64, nhead=4, dim_feedforward=128, dropout=0.0, batch_first=True).eval().cuda()
+    txg.load_state_dict({k: v.cuda() for k, v in txc.state_dict().items()})
+    tx_x = torch.randn(2, 16, 64)
+    with torch.no_grad():
+        _b117_close("tx_eval_fastpath", txg(tx_x.cuda()), txc(tx_x), 1e-3)
+    tx_tr = nn.TransformerEncoderLayer(d_model=64, nhead=4, dim_feedforward=128, dropout=0.1, batch_first=True).train().cuda()
+    tx_xin = torch.randn(2, 16, 64, device="cuda", requires_grad=True)
+    tx_yout = tx_tr(tx_xin)
+    tx_yout.sum().backward()
+    torch.cuda.synchronize()
+    if not torch.isfinite(tx_yout).all() or not torch.isfinite(tx_xin.grad).all():
+        raise AssertionError("b117 TransformerEncoderLayer train dropout produced non-finite output/grad")
+    b117_checked += 1
+    del txc, txg, tx_tr, tx_x, tx_xin, tx_yout
+    torch.cuda.empty_cache()
+
+    # 5. Oversubscribed Multi-Step AdamW Training over 3-Tier L1/L2/NVMe (384 MiB, 768 MiB, 1.5 GiB, & 3.0 GiB fused)
     #    6 layers = 384 MiB (12x L1 / 3x L2); 12 layers = 768 MiB (24x L1 / 6x L2);
-    #    24 layers = 1.5 GiB (48x L1 / 12x L2) -> heavy dirty NVMe spills + DISCARD_V1 load-skips!
+    #    24 layers = 1.5 GiB (48x L1 / 12x L2); 48 layers = 3.0 GiB (96x L1 / 24x L2) -> heavy dirty NVMe spills + DISCARD_V1 load-skips!
     class DeepOversubMlp(nn.Module):
         def __init__(self, depth: int = 6, dim: int = 2048) -> None:
             super().__init__()
@@ -1327,9 +1504,10 @@ def run_application() -> int:
             )
     train_768m_ms, train_768m_losses = run_oversub_adamw(True, depth=12)
     train_1536m_ms, train_1536m_losses = run_oversub_adamw(True, depth=24)
+    train_3072m_ms, train_3072m_losses = run_oversub_adamw(True, depth=48)
 
-    # 6. 32.0 GiB Oversubscribed FP16 Inference (2048 x 16 MiB = 32768 MiB over 32 MiB L1 [1024x] + 128 MiB L2 [256x], 16B-parameter FP16 scale exceeding host RAM)
-    num_layers = 2048
+    # 6. 64.0 GiB Oversubscribed FP16 Inference (4096 x 16 MiB = 65536 MiB over 32 MiB L1 [2048x] + 128 MiB L2 [512x], 32B-parameter FP16 scale = 2x physical 32 GiB RAM)
+    num_layers = 4096
     batch_tokens = 256
     in_dim = 4096
     out_dim = 2048
@@ -1349,21 +1527,21 @@ def run_application() -> int:
         if idx % 2 == 1:
             scale = -scale
         w_cpu = (base_seeds[idx & 3] * scale).to(torch.float16)
-        if idx in (0, 682, 1365, 2047):
+        if idx in (0, 1365, 2730, 4095):
             sample_refs[idx] = F.linear(x_inf_cpu.float(), w_cpu.float())
         w_gpus.append(w_cpu.cuda())
     del base_seeds
     torch.cuda.synchronize()
-    inf_32gib_load_ms = (time.perf_counter() - t_load0) * 1000.0
-    inf_32gib_load_gb_s = (num_layers * out_dim * in_dim * 2.0 / 1e9) / (inf_32gib_load_ms / 1000.0)
+    inf_64gib_load_ms = (time.perf_counter() - t_load0) * 1000.0
+    inf_64gib_load_gb_s = (num_layers * out_dim * in_dim * 2.0 / 1e9) / (inf_64gib_load_ms / 1000.0)
 
-    # Warm pass 1 (ensures all 2048 layers = 32.0 GiB have streamed cleanly through NVMe)
+    # Warm pass 1 (ensures all 4096 layers = 64.0 GiB have streamed cleanly through NVMe)
     with torch.no_grad():
         for i in range(num_layers):
             _ = F.linear(x_inf_gpu, w_gpus[i])
         torch.cuda.synchronize()
 
-        # Timed 32.0 GiB streaming pass 2
+        # Timed 64.0 GiB streaming pass 2
         t_inf0 = time.perf_counter()
         spot_outs: dict[int, torch.Tensor] = {}
         for i in range(num_layers):
@@ -1371,15 +1549,15 @@ def run_application() -> int:
             if i in sample_refs:
                 spot_outs[i] = y
         torch.cuda.synchronize()
-        inf_32gib_ms = (time.perf_counter() - t_inf0) * 1000.0
+        inf_64gib_ms = (time.perf_counter() - t_inf0) * 1000.0
 
-    max_32gib_err = max(
+    max_64gib_err = max(
         float((spot_outs[i].float().cpu() - sample_refs[i]).abs().max().item()) for i in sample_refs
     )
-    if max_32gib_err > 5e-2:
-        raise AssertionError(f"32.0 GiB oversubscribed inference mismatch: {max_32gib_err}")
-    inf_32gib_gb_s = (num_layers * out_dim * in_dim * 2.0 / 1e9) / (inf_32gib_ms / 1000.0)
-    inf_32gib_tflops = (num_layers * 2.0 * batch_tokens * out_dim * in_dim / 1e12) / (inf_32gib_ms / 1000.0)
+    if max_64gib_err > 5e-2:
+        raise AssertionError(f"64.0 GiB oversubscribed inference mismatch: {max_64gib_err}")
+    inf_64gib_gb_s = (num_layers * out_dim * in_dim * 2.0 / 1e9) / (inf_64gib_ms / 1000.0)
+    inf_64gib_tflops = (num_layers * 2.0 * batch_tokens * out_dim * in_dim / 1e12) / (inf_64gib_ms / 1000.0)
 
     print(
         json.dumps(
@@ -1395,6 +1573,7 @@ def run_application() -> int:
                 "b114_general_fused_cases": b114_checked,
                 "b115_general_compute_cases": b115_checked,
                 "b116_general_compute_cases": b116_checked,
+                "b117_general_compute_cases": b117_checked,
                 "diffusion_unet_losses": [round(v, 4) for v in unet_losses],
                 "top2_moe_dropout_losses": [round(v, 4) for v in moe_losses],
                 "oversub_adamw_384mib": {
@@ -1413,15 +1592,20 @@ def run_application() -> int:
                     "fused_total_ms": round(train_1536m_ms, 2),
                     "losses": [round(v, 5) for v in train_1536m_losses],
                 },
-                "oversub_inference_32gib": {
+                "oversub_adamw_3072mib": {
+                    "steps": len(train_3072m_losses),
+                    "fused_total_ms": round(train_3072m_ms, 2),
+                    "losses": [round(v, 5) for v in train_3072m_losses],
+                },
+                "oversub_inference_64gib": {
                     "layers": num_layers,
                     "weights_mib": num_layers * out_dim * in_dim * 2 // (1024 * 1024),
-                    "load_ms": round(inf_32gib_load_ms, 2),
-                    "load_gb_s": round(inf_32gib_load_gb_s, 2),
-                    "pass2_ms": round(inf_32gib_ms, 2),
-                    "weight_gb_s": round(inf_32gib_gb_s, 2),
-                    "tflops": round(inf_32gib_tflops, 2),
-                    "max_err": max_32gib_err,
+                    "load_ms": round(inf_64gib_load_ms, 2),
+                    "load_gb_s": round(inf_64gib_load_gb_s, 2),
+                    "pass2_ms": round(inf_64gib_ms, 2),
+                    "weight_gb_s": round(inf_64gib_gb_s, 2),
+                    "tflops": round(inf_64gib_tflops, 2),
+                    "max_err": max_64gib_err,
                 },
             }
         )
@@ -1484,7 +1668,7 @@ def run_harness(args: argparse.Namespace) -> int:
                     env=app_env,
                     capture_output=True,
                     text=True,
-                    timeout=240,
+                    timeout=360,
                     check=False,
                 )
             finally:
@@ -1494,7 +1678,7 @@ def run_harness(args: argparse.Namespace) -> int:
             raise RuntimeError(f"metafluxd exited with {daemon.returncode}:\n{daemon_output}")
         if result.returncode != 0:
             raise RuntimeError(
-                f"PyTorch General Compute & 32 GiB NVMe E2E failed ({result.returncode}):\n"
+                f"PyTorch General Compute & 64 GiB NVMe E2E failed ({result.returncode}):\n"
                 f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}\n"
                 f"daemon:\n{daemon_output[-4000:]}"
             )
