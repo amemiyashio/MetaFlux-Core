@@ -338,6 +338,40 @@ int mf_nvme_resolve_runtime_config(const mf_nvme_resolve_opts_t* opts,
           rep.config.effective_tier_mode = MF_NVME_TIER_PERSIST_ONLY;
         }
       }
+      /* Recompute disk_quota_bytes & daily_write_budget_bytes from live free disk & policy bounds
+       * so stale cached quotas refresh cleanly without requiring recalibration. */
+      mf_nvme_policy_bounds_v1 b;
+      if (opts->bounds.struct_size >= sizeof(b)) {
+        b = opts->bounds;
+      } else {
+        mf_nvme_policy_bounds_init_default(&b);
+      }
+      if (!b.min_free_disk_pct) b.min_free_disk_pct = 15U;
+      if (!b.min_free_disk_bytes) b.min_free_disk_bytes = UINT64_C(32) * 1024ULL * 1024ULL * 1024ULL;
+      if (!b.max_disk_quota_bytes) b.max_disk_quota_bytes = UINT64_C(128) * 1024ULL * 1024ULL * 1024ULL;
+      if (!b.max_daily_write_bytes) b.max_daily_write_bytes = UINT64_C(512) * 1024ULL * 1024ULL * 1024ULL;
+      if (live_health == MF_NVME_HEALTH_READ_ONLY_ONLY ||
+          rep.config.health_state == MF_NVME_HEALTH_READ_ONLY_ONLY) {
+        rep.config.disk_quota_bytes = 0ULL;
+        rep.config.daily_write_budget_bytes = 0ULL;
+      } else {
+        uint64_t pct_floor = (rep.device.fs_total_bytes / 100ULL) * (uint64_t)b.min_free_disk_pct;
+        uint64_t reserve = (b.min_free_disk_bytes > pct_floor) ? b.min_free_disk_bytes : pct_floor;
+        uint64_t usable =
+            (rep.device.fs_avail_bytes > reserve) ? (rep.device.fs_avail_bytes - reserve) : 0ULL;
+        uint64_t quota = (usable / 4ULL) * 3ULL + ((usable % 4ULL) * 3ULL) / 4ULL;
+        if (quota > b.max_disk_quota_bytes) {
+          quota = b.max_disk_quota_bytes;
+        }
+        if (rep.device.fs_total_bytes == 0U) {
+          quota = b.max_disk_quota_bytes;
+        }
+        rep.config.disk_quota_bytes = quota;
+        rep.config.daily_write_budget_bytes =
+            (rep.config.health_state == MF_NVME_HEALTH_DEGRADED)
+                ? (b.max_daily_write_bytes / 2ULL)
+                : b.max_daily_write_bytes;
+      }
     }
   }
 

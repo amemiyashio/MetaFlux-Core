@@ -124,9 +124,9 @@ void mf_nvme_policy_bounds_init_default(mf_nvme_policy_bounds_v1* out_bounds) {
   out_bounds->max_write_qd = 8U;
   out_bounds->min_free_disk_pct = 15U;
   out_bounds->min_free_disk_bytes = UINT64_C(32) * 1024ULL * 1024ULL * 1024ULL;
-  out_bounds->max_disk_quota_bytes = UINT64_C(100) * 1024ULL * 1024ULL * 1024ULL;
+  out_bounds->max_disk_quota_bytes = UINT64_C(128) * 1024ULL * 1024ULL * 1024ULL;
   out_bounds->max_hot_pool_bytes = 0ULL; /* auto: 35% of MemAvailable, capped at 8 GiB */
-  out_bounds->max_daily_write_bytes = UINT64_C(200) * 1024ULL * 1024ULL * 1024ULL;
+  out_bounds->max_daily_write_bytes = UINT64_C(512) * 1024ULL * 1024ULL * 1024ULL;
   out_bounds->thermal_warn_millic = 75000U;
   out_bounds->thermal_crit_millic = 85000U;
   out_bounds->allow_gpu_imported_host = 1U;

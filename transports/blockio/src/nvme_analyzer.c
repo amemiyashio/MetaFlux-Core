@@ -67,8 +67,8 @@ void mf_nvme_analyze_optimal_config(const mf_nvme_device_info_v1* info,
   if (!b.max_write_qd) b.max_write_qd = 8U;
   if (!b.min_free_disk_pct) b.min_free_disk_pct = 15U;
   if (!b.min_free_disk_bytes) b.min_free_disk_bytes = UINT64_C(32) * 1024ULL * 1024ULL * 1024ULL;
-  if (!b.max_disk_quota_bytes) b.max_disk_quota_bytes = UINT64_C(100) * 1024ULL * 1024ULL * 1024ULL;
-  if (!b.max_daily_write_bytes) b.max_daily_write_bytes = UINT64_C(200) * 1024ULL * 1024ULL * 1024ULL;
+  if (!b.max_disk_quota_bytes) b.max_disk_quota_bytes = UINT64_C(128) * 1024ULL * 1024ULL * 1024ULL;
+  if (!b.max_daily_write_bytes) b.max_daily_write_bytes = UINT64_C(512) * 1024ULL * 1024ULL * 1024ULL;
 
   memset(out_cfg, 0, sizeof(*out_cfg));
   out_cfg->struct_size = (uint32_t)sizeof(*out_cfg);
@@ -260,8 +260,8 @@ void mf_nvme_analyze_optimal_config(const mf_nvme_device_info_v1* info,
     uint64_t pct_floor = (info->fs_total_bytes / 100ULL) * (uint64_t)b.min_free_disk_pct;
     uint64_t reserve = (b.min_free_disk_bytes > pct_floor) ? b.min_free_disk_bytes : pct_floor;
     uint64_t usable = (info->fs_avail_bytes > reserve) ? (info->fs_avail_bytes - reserve) : 0ULL;
-    /* Cap at 50% of remaining usable headroom and max_disk_quota_bytes. */
-    uint64_t quota = usable / 2ULL;
+    /* Cap at 75% of remaining usable headroom and max_disk_quota_bytes. */
+    uint64_t quota = (usable / 4ULL) * 3ULL + ((usable % 4ULL) * 3ULL) / 4ULL;
     if (quota > b.max_disk_quota_bytes) {
       quota = b.max_disk_quota_bytes;
     }

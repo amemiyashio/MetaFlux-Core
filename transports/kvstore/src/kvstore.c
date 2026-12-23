@@ -27,7 +27,7 @@
 #define MF_KVSTORE_STRIPE_BYTES (1024U * 1024U) /* 1 MiB parallel io_uring stripe */
 #define MF_KVSTORE_WAVE_MAX_SQES 128U /* 128 MiB stack-fast sliding-window io_uring batch */
 #define MF_KVSTORE_READ_LANES 4U
-#define MF_KVSTORE_WRITE_LANES 3U
+#define MF_KVSTORE_WRITE_LANES 4U
 
 static uint32_t crc32c_update(uint32_t acc, const void* data, size_t len);
 
@@ -408,7 +408,7 @@ typedef struct mf_kv_index_file_hdr_s {
 } mf_kv_index_file_hdr_t;
 
 struct mf_kvstore {
-  /* STRICT global lock order: write_io_mu[0..2] -> read_io_mu[0..3] -> prealloc_mu -> mu */
+  /* STRICT global lock order: write_io_mu[0..3] -> read_io_mu[0..3] -> prealloc_mu -> mu */
   pthread_mutex_t write_io_mu[MF_KVSTORE_WRITE_LANES];
   pthread_mutex_t read_io_mu[MF_KVSTORE_READ_LANES];
   pthread_mutex_t prealloc_mu; /* serializes fallocate across concurrent write lanes */
@@ -967,9 +967,11 @@ static void kv_maybe_preallocate_seg(mf_kvstore_t* s, uint32_t wlane,
     return;
   }
   const uint64_t chunk =
-      (s->segment_cap_bytes >= 8ULL * 1024ULL * 1024ULL * 1024ULL)
-          ? (2ULL * 1024ULL * 1024ULL * 1024ULL)
-          : (1024ULL * 1024ULL * 1024ULL);
+      (s->segment_cap_bytes >= 32ULL * 1024ULL * 1024ULL * 1024ULL)
+          ? (4ULL * 1024ULL * 1024ULL * 1024ULL)
+          : ((s->segment_cap_bytes >= 8ULL * 1024ULL * 1024ULL * 1024ULL)
+                 ? (2ULL * 1024ULL * 1024ULL * 1024ULL)
+                 : (1024ULL * 1024ULL * 1024ULL));
   uint64_t target = (end_off > UINT64_MAX - (chunk - 1ULL))
                         ? s->segment_cap_bytes
                         : align_up_u64(end_off, chunk);
@@ -1462,7 +1464,7 @@ int mf_kvstore_open(const mf_kvstore_opts_t* opts, mf_kvstore_t** out_store) {
   if (seg_cap > s->disk_quota_bytes) seg_cap = s->disk_quota_bytes;
   if (opts->segment_cap_bytes == 0 && seg_cap > MF_KVSTORE_DEFAULT_SEG_CAP &&
       opts->override_disk_quota_bytes == 0) {
-    uint64_t max_default = 64ULL * 1024ULL * 1024ULL * 1024ULL;
+    uint64_t max_default = 128ULL * 1024ULL * 1024ULL * 1024ULL;
     if (seg_cap > max_default) seg_cap = max_default;
   }
   seg_cap = align_down_u64(seg_cap, MF_KVSTORE_ALIGN);
@@ -2888,8 +2890,8 @@ int mf_kvstore_get_aligned(mf_kvstore_t* store, const mf_kv_key_v1* key,
   memset(&hdr, 0, sizeof(hdr));
 
   /* v2 zero-bounce fast path: piggybacks 4 KiB header read as SQE #0, overlaps
-   * hardware CRC32C inside io_uring DMA for stripes 0..N-2, and defers only the
-   * final <= 1 MiB stripe until AFTER read_io_mu[rlane] is unlocked so another
+   * hardware CRC32C inside io_uring DMA for leading stripes, and defers up to the
+   * final 4 stripes (4 MiB) until AFTER read_io_mu[rlane] is unlocked so another
    * thread can immediately submit the next NVMe read I/O! */
   if (e_snap.payload_len > 0U &&
       (uint64_t)MF_KVSTORE_HDR_STRIDE + payload_aligned <=
@@ -2903,7 +2905,7 @@ int mf_kvstore_get_aligned(mf_kvstore_t* store, const mf_kv_key_v1* key,
       int io_rc = bio_read_parallel_crc32c_ex(
           rbio, e_snap.offset, hdr_blk,
           e_snap.offset + MF_KVSTORE_HDR_STRIDE, aligned_out_buf,
-          payload_aligned, e_snap.payload_len, 1U, &crc_acc, &tail_off,
+          payload_aligned, e_snap.payload_len, 4U, &crc_acc, &tail_off,
           &tail_len);
       if (io_rc != 0) {
         kv_end_read_dma(store, rlane);
