@@ -264,6 +264,8 @@ static void run_exec_sync_tests(mf_nvme_io_engine_t engine) {
 
 static void test_truncate_zero(void) {
   assert(mf_blockio_truncate_zero(NULL) == -EINVAL);
+  assert(mf_blockio_truncate_to(NULL, 4096ULL) == -EINVAL);
+  assert(mf_blockio_punch_hole(NULL, 0ULL, 4096ULL) == -EINVAL);
 
   char tmpl[] = "mf_blockio_trunc_XXXXXX";
   int tfd = mkstemp(tmpl);
@@ -286,6 +288,45 @@ static void test_truncate_zero(void) {
   assert(mf_blockio_open(tmpl, 1024ULL * 1024ULL, &cfg, &io) == 0);
   struct stat st;
   assert(stat(tmpl, &st) == 0 && st.st_size >= (off_t)(1024ULL * 1024ULL));
+  assert(mf_blockio_punch_hole(io, 0ULL, 0ULL) == -EINVAL);
+
+  /* Write 3 x 64 KiB blocks, punch middle hole, verify intact head/tail + zeroed middle,
+   * then partial-truncate to 64 KiB via mf_blockio_truncate_to! */
+  const uint32_t k64K = 65536U;
+  uint8_t* w64 = (uint8_t*)mf_os_aligned_alloc(4096U, k64K);
+  uint8_t* r64 = (uint8_t*)mf_os_aligned_alloc(4096U, k64K);
+  assert(w64 != NULL && r64 != NULL);
+  memset(w64, 0x11, k64K);
+  assert(mf_blockio_rw_sync(io, MF_KV_IO_WRITE, 0ULL, w64, k64K, 0ULL) == 0);
+  memset(w64, 0x22, k64K);
+  assert(mf_blockio_rw_sync(io, MF_KV_IO_WRITE, k64K, w64, k64K, 0ULL) == 0);
+  memset(w64, 0x33, k64K);
+  assert(mf_blockio_rw_sync(io, MF_KV_IO_WRITE, (uint64_t)k64K * 2ULL, w64, k64K, 0ULL) == 0);
+
+  int ph_rc = mf_blockio_punch_hole(io, k64K, k64K);
+  assert(ph_rc == 0 || ph_rc == -EOPNOTSUPP);
+  assert(stat(tmpl, &st) == 0 && st.st_size >= (off_t)(1024ULL * 1024ULL));
+  if (ph_rc == 0) {
+    memset(r64, 0xEE, k64K);
+    assert(mf_blockio_rw_sync(io, MF_KV_IO_READ, k64K, r64, k64K, 0ULL) == 0);
+    for (uint32_t i = 0U; i < k64K; ++i) {
+      assert(r64[i] == 0x00U);
+    }
+    assert(mf_blockio_rw_sync(io, MF_KV_IO_READ, (uint64_t)k64K * 2ULL, r64, k64K, 0ULL) == 0);
+    for (uint32_t i = 0U; i < k64K; ++i) {
+      assert(r64[i] == 0x33U);
+    }
+  }
+
+  assert(mf_blockio_truncate_to(io, k64K) == 0);
+  assert(stat(tmpl, &st) == 0 && (uint64_t)st.st_size == k64K);
+  memset(r64, 0, k64K);
+  assert(mf_blockio_rw_sync(io, MF_KV_IO_READ, 0ULL, r64, k64K, 0ULL) == 0);
+  for (uint32_t i = 0U; i < k64K; ++i) {
+    assert(r64[i] == 0x11U);
+  }
+  mf_os_aligned_free(w64);
+  mf_os_aligned_free(r64);
 
   assert(mf_blockio_truncate_zero(io) == 0);
   assert(stat(tmpl, &st) == 0 && st.st_size == 0);
@@ -302,11 +343,13 @@ static void test_truncate_zero(void) {
   assert(memcmp(buf, rbuf, 4096U) == 0);
   mf_blockio_close(io);
 
-  /* Read-only handle must reject truncate with -EROFS and preserve file size. */
+  /* Read-only handle must reject truncate/punch_hole with -EROFS and preserve file size. */
   cfg.health_state = MF_NVME_HEALTH_READ_ONLY_ONLY;
   io = NULL;
   assert(mf_blockio_open(tmpl, 0ULL, &cfg, &io) == 0);
   assert(mf_blockio_truncate_zero(io) == -EROFS);
+  assert(mf_blockio_truncate_to(io, 4096ULL) == -EROFS);
+  assert(mf_blockio_punch_hole(io, 0ULL, 4096ULL) == -EROFS);
   assert(stat(tmpl, &st) == 0 && st.st_size >= 65536);
   mf_blockio_close(io);
 

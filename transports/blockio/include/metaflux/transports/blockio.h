@@ -52,8 +52,14 @@ int mf_blockio_preallocate(mf_blockio_t* io, uint64_t total_bytes);
 /* Incrementally preallocate extent range [offset, offset + len) without rescanning from 0. */
 int mf_blockio_preallocate_range(mf_blockio_t* io, uint64_t offset, uint64_t len);
 
+/* Truncate backing file to exact byte_len (caller must ensure zero active I/O >= byte_len). */
+int mf_blockio_truncate_to(mf_blockio_t* io, uint64_t byte_len);
+
 /* Truncate backing file to 0 bytes (caller must ensure zero active I/O on the store). */
 int mf_blockio_truncate_zero(mf_blockio_t* io);
+
+/* Deallocate backing blocks in [offset, offset + len) while keeping file size unchanged. */
+int mf_blockio_punch_hole(mf_blockio_t* io, uint64_t offset, uint64_t len);
 
 /* Optional per-item completion callback fired as each chunk succeeds inside mf_blockio_finish_cb. */
 typedef void (*mf_blockio_complete_fn)(uint32_t item_idx, uint32_t bytes_transferred, void* ctx);

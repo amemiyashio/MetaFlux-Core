@@ -28,7 +28,7 @@
 #define MF_KVSTORE_EPHEMERAL_READ_STRIPE_BYTES (1024U * 1024U) /* 1 MiB ephemeral read stripe (16 SQEs / 16 MiB) */
 #define MF_KVSTORE_EPHEMERAL_WRITE_STRIPE_BYTES (4U * 1024U * 1024U) /* 4 MiB ephemeral write stripe (4 SQEs / 16 MiB) */
 #define MF_KVSTORE_WAVE_MAX_SQES 128U /* 128-SQE stack-fast sliding-window io_uring batch */
-#define MF_KVSTORE_READ_LANES 6U
+#define MF_KVSTORE_READ_LANES 8U
 #define MF_KVSTORE_WRITE_LANES 6U
 #define MF_KVSTORE_MAX_FREE_EXTENTS 16384U
 
@@ -437,7 +437,7 @@ typedef struct mf_kv_index_file_hdr_s {
 } mf_kv_index_file_hdr_t;
 
 struct mf_kvstore {
-  /* STRICT global lock order: write_io_mu[0..5] -> read_io_mu[0..5] -> prealloc_mu -> mu */
+  /* STRICT global lock order: write_io_mu[0..5] -> read_io_mu[0..7] -> prealloc_mu -> mu */
   pthread_mutex_t write_io_mu[MF_KVSTORE_WRITE_LANES];
   pthread_mutex_t read_io_mu[MF_KVSTORE_READ_LANES];
   pthread_mutex_t prealloc_mu; /* serializes fallocate across concurrent write lanes */
@@ -508,6 +508,8 @@ struct mf_kvstore {
   uint8_t auto_flush_on_close;
   uint8_t shared_bio_fallback; /* 1 if read_bio[0] aliases write_bio[0] */
   uint8_t ephemeral_no_crc;    /* 1 => headerless/no-CRC ephemeral spill store */
+  uint8_t ephemeral_tail_truncate; /* 1 => truncate non-empty ephemeral tail on large shrink */
+  uint8_t seg_was_tail_truncated;  /* 1 => non-empty tail truncate shrank segment below 256 MiB */
 
   /* Ephemeral free-extent reuse pool sorted ascending by offset (protected under mu) */
   mf_kv_free_extent_t free_extents[MF_KVSTORE_MAX_FREE_EXTENTS];
@@ -734,27 +736,30 @@ static void kv_free_extents_invalidate_range_locked(mf_kvstore_t* s,
 }
 
 static void kv_free_extents_rewind_tail_locked(mf_kvstore_t* s) {
-  if (!s->ephemeral_no_crc || s->free_extent_count == 0U || s->write_head == 0ULL) {
+  if (!s->ephemeral_no_crc) {
     return;
   }
-  uint32_t lo = 0U;
-  uint32_t hi = s->free_extent_count;
-  while (lo < hi) {
-    uint32_t mid = lo + ((hi - lo) >> 1U);
-    if (s->free_extents[mid].offset < s->write_head) {
-      lo = mid + 1U;
-    } else {
-      hi = mid;
+  while (s->free_extent_count > 0U && s->write_head > 0ULL) {
+    uint32_t lo = 0U;
+    uint32_t hi = s->free_extent_count;
+    while (lo < hi) {
+      uint32_t mid = lo + ((hi - lo) >> 1U);
+      if (s->free_extents[mid].offset < s->write_head) {
+        lo = mid + 1U;
+      } else {
+        hi = mid;
+      }
     }
-  }
-  if (lo == 0U) {
-    return;
-  }
-  const uint32_t idx = lo - 1U;
-  const uint64_t ext_off = s->free_extents[idx].offset;
-  const uint64_t ext_len = s->free_extents[idx].aligned_len;
-  if (ext_off + ext_len == s->write_head &&
-      !kv_range_overlaps_active_io_locked(s, ext_off, ext_len)) {
+    if (lo == 0U) {
+      break;
+    }
+    const uint32_t idx = lo - 1U;
+    const uint64_t ext_off = s->free_extents[idx].offset;
+    const uint64_t ext_len = s->free_extents[idx].aligned_len;
+    if (ext_off + ext_len != s->write_head ||
+        kv_range_overlaps_active_io_locked(s, ext_off, ext_len)) {
+      break;
+    }
     const uint64_t old_head = s->write_head;
     s->write_head = ext_off;
     if (s->max_extent_end == old_head) {
@@ -1850,6 +1855,11 @@ int mf_kvstore_open(const mf_kvstore_opts_t* opts, mf_kvstore_t** out_store) {
   }
 
   s->ephemeral_no_crc = (opts->ephemeral_no_crc != 0U) ? 1U : 0U;
+  {
+    const char* tt_env = getenv("METAFLUX_NVME_TRUNCATE_TAIL");
+    s->ephemeral_tail_truncate =
+        (s->ephemeral_no_crc && (tt_env == NULL || strcmp(tt_env, "0") != 0)) ? 1U : 0U;
+  }
   s->auto_flush_on_close =
       s->ephemeral_no_crc ? 0U : opts->auto_flush_index_on_close;
   s->day_epoch = current_day_epoch();
@@ -3982,6 +3992,19 @@ int mf_kvstore_contains(const mf_kvstore_t* store, const mf_kv_key_v1* key,
   return (idx >= 0) ? 1 : 0;
 }
 
+static uint64_t kv_compute_live_tail_locked(const mf_kvstore_t* s) {
+  uint64_t tail = 0ULL;
+  for (uint32_t i = 0U; i < s->high_water_idx; ++i) {
+    if (s->entries[i].occupied) {
+      const uint64_t end = s->entries[i].offset + (uint64_t)s->entries[i].aligned_len;
+      if (end > tail) {
+        tail = end;
+      }
+    }
+  }
+  return align_up_u64(tail, MF_KVSTORE_ALIGN);
+}
+
 int mf_kvstore_erase(mf_kvstore_t* store, const mf_kv_key_v1* key) {
   if (store == NULL || key == NULL) return MF_KV_ERR_INVALID_ARG;
   pthread_mutex_lock(&store->mu);
@@ -4014,30 +4037,87 @@ int mf_kvstore_erase(mf_kvstore_t* store, const mf_kv_key_v1* key) {
         store->max_extent_end == 0ULL)) {
     kv_free_extents_push_locked(store, freed_off, freed_len);
   }
-  const int should_truncate =
-      (store->ephemeral_no_crc && !store->read_only_active &&
-       store->entry_count == 0U && !kv_any_write_active_locked(store) &&
-       !kv_any_read_active_locked(store) && store->write_bio[0] != NULL &&
-       __atomic_load_n(&store->seg_preallocated_bytes, __ATOMIC_ACQUIRE) >=
-           (256ULL * 1024ULL * 1024ULL))
-          ? 1
-          : 0;
+  const uint64_t kEmptyTruncMin = 256ULL * 1024ULL * 1024ULL;
+  const uint64_t kLiveTailMaxBytes = 128ULL * 1024ULL * 1024ULL;
+  const uint64_t kLiveTailShrinkMin = 512ULL * 1024ULL * 1024ULL;
+  int should_truncate = 0;
+  if (store->ephemeral_no_crc && !store->read_only_active &&
+      !kv_any_write_active_locked(store) && !kv_any_read_active_locked(store) &&
+      store->write_bio[0] != NULL) {
+    const uint64_t cur_prealloc =
+        __atomic_load_n(&store->seg_preallocated_bytes, __ATOMIC_ACQUIRE);
+    if (store->entry_count == 0U) {
+      if (cur_prealloc >= kEmptyTruncMin ||
+          (store->seg_was_tail_truncated && cur_prealloc > 0ULL)) {
+        should_truncate = 1;
+      }
+    } else if (store->live_bytes <= kLiveTailMaxBytes &&
+               (store->max_extent_end > kLiveTailMaxBytes ||
+                freed_off + (uint64_t)freed_len >= store->max_extent_end ||
+                (cur_prealloc > store->max_extent_end &&
+                 (cur_prealloc - store->max_extent_end) >= kLiveTailShrinkMin))) {
+      const uint64_t live_tail = kv_compute_live_tail_locked(store);
+      if (live_tail < store->write_head) {
+        store->write_head = live_tail;
+      }
+      if (live_tail < store->max_extent_end) {
+        store->max_extent_end = live_tail;
+      }
+      if (live_tail < UINT64_MAX) {
+        kv_free_extents_invalidate_range_locked(store, live_tail,
+                                                UINT64_MAX - live_tail);
+      }
+      if (store->ephemeral_tail_truncate && cur_prealloc > live_tail &&
+          (cur_prealloc - live_tail) >= kLiveTailShrinkMin) {
+        should_truncate = 1;
+      }
+    }
+  }
   pthread_mutex_unlock(&store->mu);
   if (should_truncate) {
     /* STRICT global lock order: prealloc_mu -> mu (matching kv_maybe_preallocate_seg). */
     pthread_mutex_lock(&store->prealloc_mu);
     pthread_mutex_lock(&store->mu);
     if (store->ephemeral_no_crc && !store->read_only_active &&
-        store->entry_count == 0U && !kv_any_write_active_locked(store) &&
-        !kv_any_read_active_locked(store) && store->write_bio[0] != NULL &&
-        __atomic_load_n(&store->seg_preallocated_bytes, __ATOMIC_ACQUIRE) >=
-            (256ULL * 1024ULL * 1024ULL)) {
-      if (mf_blockio_truncate_zero(store->write_bio[0]) == 0) {
-        __atomic_store_n(&store->seg_preallocated_bytes, 0ULL, __ATOMIC_RELEASE);
-        store->write_head = 0ULL;
-        store->max_extent_end = 0ULL;
-        store->free_slot_hint = 0U;
-        kv_free_extents_clear_locked(store);
+        !kv_any_write_active_locked(store) && !kv_any_read_active_locked(store) &&
+        store->write_bio[0] != NULL) {
+      const uint64_t cur_prealloc =
+          __atomic_load_n(&store->seg_preallocated_bytes, __ATOMIC_ACQUIRE);
+      int do_trunc = 0;
+      uint64_t target_tail = 0ULL;
+      if (store->entry_count == 0U) {
+        if (cur_prealloc >= kEmptyTruncMin ||
+            (store->seg_was_tail_truncated && cur_prealloc > 0ULL)) {
+          do_trunc = 1;
+          target_tail = 0ULL;
+        }
+      } else if (store->ephemeral_tail_truncate &&
+                 store->live_bytes <= kLiveTailMaxBytes) {
+        target_tail = kv_compute_live_tail_locked(store);
+        if (cur_prealloc > target_tail &&
+            (cur_prealloc - target_tail) >= kLiveTailShrinkMin) {
+          do_trunc = 1;
+        }
+      }
+      if (do_trunc &&
+          mf_blockio_truncate_to(store->write_bio[0], target_tail) == 0) {
+        __atomic_store_n(&store->seg_preallocated_bytes, target_tail,
+                         __ATOMIC_RELEASE);
+        if (store->write_head > target_tail) {
+          store->write_head = target_tail;
+        }
+        if (store->max_extent_end > target_tail) {
+          store->max_extent_end = target_tail;
+        }
+        if (target_tail == 0ULL) {
+          store->seg_was_tail_truncated = 0U;
+          store->free_slot_hint = 0U;
+          kv_free_extents_clear_locked(store);
+        } else {
+          store->seg_was_tail_truncated = 1U;
+          kv_free_extents_invalidate_range_locked(store, target_tail,
+                                                  UINT64_MAX - target_tail);
+        }
       }
     }
     pthread_mutex_unlock(&store->mu);
