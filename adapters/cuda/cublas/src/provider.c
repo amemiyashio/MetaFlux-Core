@@ -1276,7 +1276,11 @@ static cublasStatus_t mf_cublas_sgemm_submit_locked(
   values[6] = (uint32_t)lda;
   values[7] = (uint32_t)ldb;
   values[8] = (uint32_t)ldc;
-  (void)memcpy(&values[9], alpha, sizeof(values[9]));
+  if (*alpha == 0.0F) {
+    values[9] = UINT32_C(0);
+  } else {
+    (void)memcpy(&values[9], alpha, sizeof(values[9]));
+  }
   if (*beta == 0.0F) {
     values[10] = UINT32_C(0);
   } else {

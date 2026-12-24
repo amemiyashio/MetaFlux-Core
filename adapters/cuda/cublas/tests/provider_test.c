@@ -482,6 +482,35 @@ int main(void) {
         return 17;
       }
     }
+    /* Batch 120: decode GEMV (cublasSgemv_v2 / FP16 / BF16 M=128,N=1..4,K=64),
+       FP16 64x64 small-N (M=128,N=32,K=64), and 3x3x3 SGEMM negative sentinel intact. */
+    {
+      float neg_zero = -0.0F;
+      float s_one = 1.0F;
+      float s_bad = 2.0F;
+      uint16_t h_one = UINT16_C(0x3c00);
+      uint16_t h_zero = UINT16_C(0x0000);
+      if (cublasSetPointerMode_v2(handle, CUBLAS_POINTER_MODE_HOST) != CUBLAS_STATUS_SUCCESS ||
+          cublasSgemv_v2(handle, CUBLAS_OP_N, 128, 64, &s_one, left, 128, right, 1, &neg_zero,
+                         output, 1) != CUBLAS_STATUS_SUCCESS ||
+          cublasSgemv_v2(handle, CUBLAS_OP_T, 64, 128, &arb_alpha, left, 64, right, 1, &arb_beta,
+                         output, 1) != CUBLAS_STATUS_SUCCESS ||
+          cublasSgemv_v2(handle, CUBLAS_OP_N, 128, 64, &s_one, left, 128, right, 2, &arb_beta,
+                         output, 2) != CUBLAS_STATUS_SUCCESS ||
+          cublasHgemm(handle, CUBLAS_OP_T, CUBLAS_OP_N, 128, 1, 64, &h_one, left, 64, right, 64,
+                      &h_zero, output, 128) != CUBLAS_STATUS_SUCCESS ||
+          cublasHgemm(handle, CUBLAS_OP_N, CUBLAS_OP_N, 128, 32, 64, &h_one, left, 128, right, 64,
+                      &h_zero, output, 128) != CUBLAS_STATUS_SUCCESS ||
+          cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, 128, 4, 64, &s_one, left,
+                       (cudaDataType_t)14, 64, right, (cudaDataType_t)14, 64, &zero_beta, output,
+                       (cudaDataType_t)14, 128, CUBLAS_COMPUTE_32F, dummy_algo) !=
+              CUBLAS_STATUS_SUCCESS ||
+          /* 3x3x3 SGEMM negative sentinel with non-unit alpha MUST stay rejected. */
+          cublasSgemm_v2(handle, CUBLAS_OP_N, CUBLAS_OP_N, 3, 3, 3, &s_bad, left, 3, right, 3,
+                         &zero_beta, output, 3) != CUBLAS_STATUS_NOT_SUPPORTED) {
+        return 18;
+      }
+    }
   }
   if (cublasLtMatmulPreferenceDestroy(lt_preference) != CUBLAS_STATUS_SUCCESS ||
       cublasLtMatmulPreferenceDestroy(lt_preference) != CUBLAS_STATUS_INVALID_VALUE ||

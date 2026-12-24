@@ -24,7 +24,8 @@ int cuModuleLoadData(void** module, const void* image) {
     const uint32_t op = mf_client_load_le32_v1(request->bytes + 20);
     if (mf_client_kernel_request_validate_v1((const uint8_t*)image, size) != MF_CLIENT_CONTROL_OK ||
         (op != MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F32_V1 &&
-         op != MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F16_V1)) {
+         op != MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F16_V1 &&
+         op != MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_BF16_V1)) {
       return 200;
     }
   }
@@ -50,6 +51,8 @@ int cuModuleGetFunction(void** function, void* module, const char* name) {
     *function = (void*)(uintptr_t)UINT64_C(0x46554e06);
   } else if (strcmp(name, "metaflux_cublas_lt_matmul_bias_f16") == 0) {
     *function = (void*)(uintptr_t)UINT64_C(0x46554e07);
+  } else if (strcmp(name, "metaflux_cublas_hgemm_bf16") == 0) {
+    *function = (void*)(uintptr_t)UINT64_C(0x46554e08);
   } else {
     return 1;
   }
@@ -244,7 +247,8 @@ int cuLaunchKernel(void* function, unsigned int grid_x, unsigned int grid_y, uns
     }
   }
   if (function == (void*)(uintptr_t)UINT64_C(0x46554e01) ||
-      function == (void*)(uintptr_t)UINT64_C(0x46554e03)) {
+      function == (void*)(uintptr_t)UINT64_C(0x46554e03) ||
+      function == (void*)(uintptr_t)UINT64_C(0x46554e08)) {
     argument_count = UINT32_C(14);
     scalar_offset = UINT32_C(3);
   } else if (function == (void*)(uintptr_t)UINT64_C(0x46554e02) ||
@@ -296,6 +300,7 @@ int cuLaunchKernel(void* function, unsigned int grid_x, unsigned int grid_y, uns
                      (alpha_bits & UINT32_C(0x7f800000)) != UINT32_C(0x7f800000) &&
                      (beta_bits & UINT32_C(0x7f800000)) != UINT32_C(0x7f800000) &&
                      (function != (void*)(uintptr_t)UINT64_C(0x46554e03) ||
+                      rows != UINT32_C(4) || cols != UINT32_C(4) || inner != UINT32_C(4) ||
                       (alpha_bits == UINT32_C(0x3fc00000) && beta_bits == UINT32_C(0x3f000000)));
       if (ok != 0 && epilogue == UINT32_C(0) && rows == 1U && cols == 1U &&
           dst_addr == (unsigned long long)UINT64_C(0x20000000)) {
