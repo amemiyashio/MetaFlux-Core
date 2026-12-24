@@ -664,7 +664,7 @@ struct PrefetchSlot final {
 class NvmePrefetcher final {
 public:
   static constexpr std::size_t kMaxSlots = 8U;
-  static constexpr std::size_t kWorkerCount = 4U;
+  static constexpr std::size_t kWorkerCount = 6U;
 
   NvmePrefetcher() = default;
   ~NvmePrefetcher() { shutdown(); }
@@ -683,6 +683,12 @@ public:
   }
   [[nodiscard]] const std::atomic<std::size_t>* active_counter() const noexcept {
     return &active_slots_;
+  }
+  [[nodiscard]] std::size_t in_flight_read_count() const noexcept {
+    return in_flight_reads_.load(std::memory_order_acquire);
+  }
+  [[nodiscard]] const std::atomic<std::size_t>* in_flight_counter() const noexcept {
+    return &in_flight_reads_;
   }
 
   [[nodiscard]] bool has_object(std::uint64_t object_id, std::uint32_t generation) noexcept;
@@ -721,6 +727,7 @@ private:
   std::uint64_t reserved_bytes_ = 0U;
   std::uint64_t next_seq_ = 0U;
   std::atomic<std::size_t> active_slots_{0U};
+  std::atomic<std::size_t> in_flight_reads_{0U};
 
   std::mutex mu_;
   std::condition_variable cv_worker_;
@@ -774,7 +781,8 @@ public:
 
   void start(NvmeTierSupervisor* supervisor, std::uint64_t incarnation, std::uint64_t session_id,
              std::size_t max_slots = kMaxSlots,
-             const std::atomic<std::uint64_t>* last_read_ns = nullptr) noexcept;
+             const std::atomic<std::uint64_t>* last_read_ns = nullptr,
+             const std::atomic<std::size_t>* prefetch_in_flight = nullptr) noexcept;
   void stop_worker() noexcept;
   void clear_remaining_slots() noexcept;
   void shutdown() noexcept {
@@ -837,6 +845,7 @@ private:
   std::atomic<std::size_t> active_slots_{0U};
   std::atomic<std::size_t> completed_slots_{0U};
   const std::atomic<std::uint64_t>* last_read_ns_ = nullptr;
+  const std::atomic<std::size_t>* prefetch_in_flight_ = nullptr;
 
   std::mutex mu_;
   std::condition_variable cv_worker_;
@@ -1044,6 +1053,7 @@ struct Object final {
   bool nvme_spilled = false;
   bool nvme_dirty = false;
   bool nvme_zero_backed = false;
+  bool nvme_lazy_alloc = false;
   bool nvme_spill_in_flight = false;
   bool nvme_mutated_after_spill = false;
   bool l3_first_spill_recorded = false;
@@ -1217,8 +1227,8 @@ private:
 #if METAFLUX_DAEMON_CDEV_BACKEND
   [[nodiscard]] mf_shared_status_v1 pump_cdev_once() noexcept;
 #endif
-  static constexpr std::size_t kMaxInFlightGpuLaunches = 16U;
-  static constexpr std::uint32_t kL2FlushBatchLimit = 4U;
+  static constexpr std::size_t kMaxInFlightGpuLaunches = 32U;
+  static constexpr std::uint32_t kL2FlushBatchLimit = 3U;
   struct PendingGpuLaunch final {
     mf_ring_descriptor_v1 completion{};
     std::uint64_t async_ticket = 0U;
@@ -1454,6 +1464,8 @@ private:
   std::uint64_t last_nvme_obj_id_ = 0U;
   std::uint64_t last_first_spill_obj_id_ = 0U;
   std::uint32_t consecutive_cold_tier_allocs_ = 0U;
+  std::uint32_t consecutive_cold_h2d_copies_ = 0U;
+  bool has_large_tiered_objects_ = false;
   std::uint32_t prev_launch_anchor_id_ = 0U;
   std::uint32_t last_launch_anchor_id_ = 0U;
   std::uint32_t last_launch_group_sig_ = 0U;

@@ -75,6 +75,7 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
   out_pinned_ids.clear();
   last_launch_writes_host_memory_ = false;
   consecutive_cold_tier_allocs_ = 0U;
+  consecutive_cold_h2d_copies_ = 0U;
   pending_post_launch_prefetch_.valid = false;
   pending_post_launch_prefetch_.cur_target_count = 0U;
   pending_post_launch_prefetch_.prev_anchor = 0U;
@@ -175,12 +176,14 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
     const std::uint64_t markov_min_bytes =
         std::max<std::uint64_t>(nvme_policy_.min_tier_bytes,
                                 nvme_policy_.l2_budget_bytes / UINT64_C(16));
-    bool has_large_markov_ref = false;
-    for (const auto& ref : unique_refs) {
-      if (!ref.discard_ok && ref.object->memory_tier != MemoryTier::kNone &&
-          ref.object->logical_byte_size >= markov_min_bytes) {
-        has_large_markov_ref = true;
-        break;
+    bool has_large_markov_ref = has_large_tiered_objects_;
+    if (!has_large_markov_ref) {
+      for (const auto& ref : unique_refs) {
+        if (!ref.discard_ok && ref.object->memory_tier != MemoryTier::kNone &&
+            ref.object->logical_byte_size >= markov_min_bytes) {
+          has_large_markov_ref = true;
+          break;
+        }
       }
     }
     struct MarkovTargetCand final {
@@ -294,6 +297,9 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
     // PendingGpuLaunch and flushes so GPU Launch i overlaps CPU retirement + prefetch i+1.
     for (const auto& ref : unique_refs) {
       if (ref.deferred_prefetch.valid) {
+        if (has_large_markov_ref && ref.object->logical_byte_size < markov_min_bytes) {
+          continue;
+        }
         pending_post_launch_prefetch_.deferred_refs.push_back(ref.deferred_prefetch);
       }
     }
@@ -458,9 +464,7 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
           UINT64_C(128) * UINT64_C(1024) * UINT64_C(1024);
       const bool large_l2 = (nvme_policy_.l2_budget_bytes >= kLargeL2ThresholdBytes);
       const std::uint32_t l2_launch_limit = large_l2 ? kL2FlushBatchLimit : UINT32_C(2);
-      const std::uint64_t l2_byte_limit =
-          large_l2 ? ((nvme_policy_.l2_budget_bytes / UINT64_C(4)) * UINT64_C(3))
-                   : (nvme_policy_.l2_budget_bytes / UINT64_C(2));
+      const std::uint64_t l2_byte_limit = nvme_policy_.l2_budget_bytes / UINT64_C(2);
       if (unflushed_l2_launches_ >= l2_launch_limit ||
           unflushed_l2_pinned_bytes_ >= l2_byte_limit) {
         pending_l2_flush_ = true;
