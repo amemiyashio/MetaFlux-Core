@@ -664,7 +664,7 @@ struct PrefetchSlot final {
 class NvmePrefetcher final {
 public:
   static constexpr std::size_t kMaxSlots = 8U;
-  static constexpr std::size_t kWorkerCount = 6U;
+  static constexpr std::size_t kWorkerCount = 8U;
 
   NvmePrefetcher() = default;
   ~NvmePrefetcher() { shutdown(); }
@@ -774,7 +774,7 @@ class NvmeSpiller final {
 public:
   static constexpr std::size_t kMaxSlots = 64U;
   static constexpr std::uint64_t kMaxQueuedSpillBytes =
-      UINT64_C(576) * UINT64_C(1024) * UINT64_C(1024);
+      UINT64_C(1024) * UINT64_C(1024) * UINT64_C(1024);
   static constexpr std::size_t kWorkerCount = 6U;
 
   NvmeSpiller() = default;
@@ -804,13 +804,16 @@ public:
   [[nodiscard]] std::uint64_t active_bytes() const noexcept {
     return active_bytes_.load(std::memory_order_acquire);
   }
+  [[nodiscard]] std::uint64_t max_queued_spill_bytes() const noexcept {
+    return max_queued_spill_bytes_;
+  }
   [[nodiscard]] bool has_free_slot(std::uint64_t next_bytes = 0U) const noexcept {
     const std::size_t active = active_slots_.load(std::memory_order_acquire);
     if (active >= max_slots_) {
       return false;
     }
     if (next_bytes > 0U && active > 0U &&
-        active_bytes_.load(std::memory_order_acquire) + next_bytes > kMaxQueuedSpillBytes) {
+        active_bytes_.load(std::memory_order_acquire) + next_bytes > max_queued_spill_bytes_) {
       return false;
     }
     return true;
@@ -859,6 +862,7 @@ private:
   std::uint64_t session_id_ = 0U;
   std::size_t max_slots_ = 0U;
   std::size_t max_active_writers_ = kWorkerCount;
+  std::uint64_t max_queued_spill_bytes_ = kMaxQueuedSpillBytes;
   bool running_ = false;
   std::uint64_t next_seq_ = 0U;
   std::atomic<std::size_t> active_slots_{0U};
@@ -1254,6 +1258,8 @@ private:
 #endif
   static constexpr std::size_t kMaxInFlightGpuLaunches = 32U;
   static constexpr std::uint32_t kL2FlushBatchLimit = 3U;
+  [[nodiscard]] bool is_pure_ro_l2_streaming(bool launch_writes_host = false) const noexcept;
+  [[nodiscard]] std::uint32_t l2_flush_launch_limit(bool pure_ro_128m = false) const noexcept;
   struct PendingGpuLaunch final {
     mf_ring_descriptor_v1 completion{};
     std::uint64_t async_ticket = 0U;

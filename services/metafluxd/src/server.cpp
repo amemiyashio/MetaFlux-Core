@@ -485,8 +485,12 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
       unflushed_l2_pinned_bytes_ += launch_l2_pinned_bytes;
       constexpr std::uint64_t kLargeL2ThresholdBytes =
           UINT64_C(128) * UINT64_C(1024) * UINT64_C(1024);
-      const bool large_l2 = (nvme_policy_.l2_budget_bytes >= kLargeL2ThresholdBytes);
-      const std::uint32_t l2_launch_limit = large_l2 ? kL2FlushBatchLimit : UINT32_C(2);
+      const bool pure_ro_128m =
+          (nvme_policy_.l2_budget_bytes >= kLargeL2ThresholdBytes) &&
+          (nvme_policy_.l2_budget_bytes < UINT64_C(256) * UINT64_C(1024) * UINT64_C(1024)) &&
+          (unflushed_l2_launches_ >= UINT32_C(2)) &&
+          is_pure_ro_l2_streaming(last_launch_writes_host_memory_);
+      const std::uint32_t l2_launch_limit = l2_flush_launch_limit(pure_ro_128m);
       const std::uint64_t l2_byte_limit = nvme_policy_.l2_budget_bytes / UINT64_C(2);
       if (unflushed_l2_launches_ >= l2_launch_limit ||
           unflushed_l2_pinned_bytes_ >= l2_byte_limit) {

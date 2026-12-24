@@ -205,7 +205,7 @@ std::uint64_t NvmeTierSupervisor::virtual_memory_capacity_bytes(
   const std::uint64_t effective_backing =
       (raw_backing > header_reserve) ? (raw_backing - header_reserve) : UINT64_C(0);
   constexpr std::uint64_t kMaxVirtualCap =
-      UINT64_C(128) * UINT64_C(1024) * UINT64_C(1024) * UINT64_C(1024);
+      UINT64_C(256) * UINT64_C(1024) * UINT64_C(1024) * UINT64_C(1024);
   const std::uint64_t cold_cap = std::min<std::uint64_t>(effective_backing, kMaxVirtualCap);
   return std::max<std::uint64_t>(default_capacity, cold_cap);
 }
