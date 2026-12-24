@@ -988,11 +988,33 @@ static cusolverStatus_t mf_cusolver_sgetrf_locked(struct cublasContext* cur, int
           mf_cublas_zero_device_bytes_locked(cur, sq_dev, (size_t)(sq_elems * sizeof(float))));
     }
     if (st == CUSOLVER_STATUS_SUCCESS) {
-      const float one_f = 1.0F;
-      for (uint32_t d = kmin; st == CUSOLVER_STATUS_SUCCESS && d < kmax; ++d) {
-        const uint64_t off = ((uint64_t)d * (uint64_t)kmax + (uint64_t)d) * sizeof(float);
-        st = mf_cusolver_from_cublas(
-            mf_cublas_copy_htod_locked(cur, sq_dev + off, &one_f, sizeof(one_f)));
+      const uint32_t tail = kmax - kmin;
+      const uint64_t tail_elems = (uint64_t)tail * (uint64_t)kmax;
+      const size_t tail_bytes = (size_t)(tail_elems * sizeof(float));
+      if (tail > UINT32_C(1) && tail_elems <= (UINT64_C(262144) / sizeof(float))) {
+        float* h_tail = (float*)calloc(1U, tail_bytes);
+        if (h_tail != NULL) {
+          for (uint32_t d = kmin; d < kmax; ++d) {
+            h_tail[(uint64_t)(d - kmin) * (uint64_t)kmax + (uint64_t)d] = 1.0F;
+          }
+          st = mf_cusolver_from_cublas(mf_cublas_copy_htod_locked(
+              cur, sq_dev + (uint64_t)kmin * (uint64_t)kmax * sizeof(float), h_tail, tail_bytes));
+          free(h_tail);
+        } else {
+          const float one_f = 1.0F;
+          for (uint32_t d = kmin; st == CUSOLVER_STATUS_SUCCESS && d < kmax; ++d) {
+            const uint64_t off = ((uint64_t)d * (uint64_t)kmax + (uint64_t)d) * sizeof(float);
+            st = mf_cusolver_from_cublas(
+                mf_cublas_copy_htod_locked(cur, sq_dev + off, &one_f, sizeof(one_f)));
+          }
+        }
+      } else {
+        const float one_f = 1.0F;
+        for (uint32_t d = kmin; st == CUSOLVER_STATUS_SUCCESS && d < kmax; ++d) {
+          const uint64_t off = ((uint64_t)d * (uint64_t)kmax + (uint64_t)d) * sizeof(float);
+          st = mf_cusolver_from_cublas(
+              mf_cublas_copy_htod_locked(cur, sq_dev + off, &one_f, sizeof(one_f)));
+        }
       }
     }
     if (st == CUSOLVER_STATUS_SUCCESS) {
