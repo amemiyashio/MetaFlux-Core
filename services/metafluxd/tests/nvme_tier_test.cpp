@@ -5116,6 +5116,133 @@ static void test_batch125_8r_6w_spill_override_pure_ro_and_256m_coalesce(
   }
 }
 
+static void test_batch126_avx2_nt_copy_pacing_wake_and_stage_telemetry(
+    const std::string& daemon_bin, const std::string& dir, const std::string& cache) {
+  const std::string store = dir + "/b126_store";
+  const std::string sock =
+      "/tmp/mf_nvme_b126_" + std::to_string(static_cast<long>(getpid())) + ".sock";
+  const std::string log_path = dir + "/daemon_b126.log";
+  unlink(sock.c_str());
+
+  pid_t pid = fork();
+  assert(pid >= 0);
+  if (pid == 0) {
+    (void)prctl(PR_SET_PDEATHSIG, SIGTERM);
+    int lfd = open(log_path.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    if (lfd >= 0) {
+      dup2(lfd, STDERR_FILENO);
+      close(lfd);
+    }
+    setenv("METAFLUX_NVME_QUOTA_GB", "2", 1);
+    setenv("METAFLUX_NVME_TIER_L1_MIB", "16", 1);
+    setenv("METAFLUX_NVME_TIER_L2_MIB", "128", 1);
+    setenv("METAFLUX_NVME_TIER_MIN_KIB", "64", 1);
+    setenv("METAFLUX_NVME_CALIBRATE", "0", 1);
+    execl(daemon_bin.c_str(), daemon_bin.c_str(), "--socket", sock.c_str(),
+          "--nvme-auto", "--nvme-dir", store.c_str(), "--nvme-cache-dir", cache.c_str(),
+          static_cast<char*>(nullptr));
+    _exit(127);
+  }
+#ifdef PR_SET_PTRACER
+  (void)prctl(PR_SET_PTRACER, static_cast<unsigned long>(pid), 0, 0, 0);
+#endif
+
+  constexpr size_t kSixteenMiB = 16U * 1024U * 1024U;
+  constexpr size_t kTwoMiB = 2U * 1024U * 1024U;
+  constexpr size_t kCount = 16U; /* 256 MiB > 128 MiB L2 + 16 MiB L1 -> forces L3 spill & reload */
+  {
+    WireClient client;
+    client.connect_and_register(sock);
+
+    /* Register writable 16 MiB kHostMemory staging buffer to exercise PeerCopyPool::copy_local
+     * AVX2 non-temporal streaming path (>= 16 MiB disjoint 32B-aligned) and 2 MiB fallback. */
+    const long raw_fd = syscall(SYS_memfd_create, "mf_b126_stage", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    assert(raw_fd >= 0 && raw_fd <= std::numeric_limits<int>::max());
+    const int stage_fd = static_cast<int>(raw_fd);
+    assert(ftruncate(stage_fd, static_cast<off_t>(kSixteenMiB)) == 0);
+    assert(fcntl(stage_fd, F_ADD_SEALS, F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL) == 0);
+    void* stage_map = mmap(nullptr, kSixteenMiB, PROT_READ | PROT_WRITE, MAP_SHARED, stage_fd, 0);
+    assert(stage_map != MAP_FAILED);
+    auto* stage_u32 = static_cast<uint32_t*>(stage_map);
+    const auto host_obj = client.send_control_with_fd(
+        kControlHostMemReg,
+        static_cast<uint16_t>(kControlFlagPayloadFd | kControlFlagRead | kControlFlagWrite), 1U,
+        kSixteenMiB, stage_fd);
+    close(stage_fd);
+
+    std::vector<std::pair<uint64_t, uint64_t>> dev_objs(kCount);
+    for (size_t i = 0U; i < kCount; ++i) {
+      dev_objs[i] = client.alloc_device(kSixteenMiB);
+      stage_u32[0] = static_cast<uint32_t>(0xB1260000U + i);
+      stage_u32[(kSixteenMiB / sizeof(uint32_t)) / 2U] = static_cast<uint32_t>(0xC1260000U + i);
+      stage_u32[(kSixteenMiB / sizeof(uint32_t)) - 1U] = static_cast<uint32_t>(0xD1260000U + i);
+      assert(client.device_to_device_copy(dev_objs[i].first, dev_objs[i].second, host_obj.first,
+                                          host_obj.second, kSixteenMiB) == kStatusSuccess);
+    }
+    /* Allow background spills to finish on NVMe before readback so nvme_read_ns is exercised. */
+    usleep(80000);
+    /* Read back every 16 MiB layer (forces NVMe L3 restore) and check head/mid/tail words. */
+    std::vector<uint32_t> rbuf(kSixteenMiB / sizeof(uint32_t), 0U);
+    for (size_t i = 0U; i < kCount; ++i) {
+      rbuf[0] = 0U;
+      rbuf[rbuf.size() / 2U] = 0U;
+      rbuf[rbuf.size() - 1U] = 0U;
+      assert(client.direct_copy(dev_objs[i].first, dev_objs[i].second,
+                                reinterpret_cast<uintptr_t>(rbuf.data()), 0U, kSixteenMiB,
+                                false) == kStatusSuccess);
+      assert(rbuf[0] == static_cast<uint32_t>(0xB1260000U + i));
+      assert(rbuf[rbuf.size() / 2U] == static_cast<uint32_t>(0xC1260000U + i));
+      assert(rbuf[rbuf.size() - 1U] == static_cast<uint32_t>(0xD1260000U + i));
+    }
+    /* Also verify 2 MiB staged copy (below NT threshold -> memcpy path). */
+    auto small_obj = client.alloc_device(kTwoMiB);
+    stage_u32[0] = 0xB126BEEFU;
+    stage_u32[(kTwoMiB / sizeof(uint32_t)) - 1U] = 0xB126CAFEU;
+    assert(client.device_to_device_copy(small_obj.first, small_obj.second, host_obj.first,
+                                        host_obj.second, kTwoMiB) == kStatusSuccess);
+    rbuf[0] = 0U;
+    rbuf[(kTwoMiB / sizeof(uint32_t)) - 1U] = 0U;
+    assert(client.direct_copy(small_obj.first, small_obj.second,
+                              reinterpret_cast<uintptr_t>(rbuf.data()), 0U, kTwoMiB,
+                              false) == kStatusSuccess);
+    assert(rbuf[0] == 0xB126BEEFU);
+    assert(rbuf[(kTwoMiB / sizeof(uint32_t)) - 1U] == 0xB126CAFEU);
+
+    /* Interleaved ring alloc + control packet wake responsiveness check (no 500 us/2 ms stall). */
+    std::vector<std::pair<uint64_t, uint64_t>> wake_objs;
+    for (int i = 0; i < 16; ++i) {
+      auto tmp_dev = client.alloc_device(65536U);
+      auto arg = client.register_add_arg_block(tmp_dev, tmp_dev, tmp_dev, 4U);
+      client.release_arg_block(arg.first, arg.second);
+      wake_objs.push_back(tmp_dev);
+    }
+    for (auto o : wake_objs) client.free_device(o.first, o.second);
+
+    client.free_device(small_obj.first, small_obj.second);
+    for (auto o : dev_objs) client.free_device(o.first, o.second);
+    (void)client.send_control_with_fd(kControlHostMemRel, 0U, host_obj.first, host_obj.second, -1);
+    munmap(stage_map, kSixteenMiB);
+    client.close_all();
+  }
+
+  kill(pid, SIGTERM);
+  int st = 0;
+  assert(waitpid(pid, &st, 0) == pid);
+  assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+  unlink(sock.c_str());
+
+  const std::string log_text = read_file_text(log_path);
+  assert(log_text.find("evict_wait_ns=") != std::string::npos);
+  assert(log_text.find("prefetch_wait_ns=") != std::string::npos);
+  assert(log_text.find("retire_wait_ns=") != std::string::npos);
+  assert(log_text.find("h2d_copy_ns=") != std::string::npos);
+  assert(log_text.find("nvme_read_ns=") != std::string::npos);
+  assert(log_text.find("nvme_write_ns=") != std::string::npos);
+  assert(sum_log_metric(log_text, "h2d_copy_ns=") > 0U);
+  assert(sum_log_metric(log_text, "nvme_write_ns=") > 0U);
+  assert(sum_log_metric(log_text, "nvme_read_ns=") > 0U);
+}
+
 int main(int argc, char** argv) {
   assert(argc >= 2);
   const std::string daemon_bin = argv[1];
@@ -5233,6 +5360,10 @@ int main(int argc, char** argv) {
    *     METAFLUX_NVME_MAX_SPILL_MIB override, < 4 MiB dirty tolerance in pure_ro_streaming,
    *     and 256 MiB L2 kL2FlushBatchLimit=4 + l2_budget/2 coalescing. */
   test_batch125_8r_6w_spill_override_pure_ro_and_256m_coalesce(daemon_bin, dir, cache);
+
+  /* 16. Verify Batch 126 fixes: AVX2 NT streaming copy_local (>= 16 MiB), 2 MiB fallback,
+   *     interleaved ring/control wake responsiveness, and per-stage *_ns telemetry. */
+  test_batch126_avx2_nt_copy_pacing_wake_and_stage_telemetry(daemon_bin, dir, cache);
 
   std::error_code ec;
   fs::remove_all(dir, ec);

@@ -307,7 +307,11 @@ bool NvmePrefetcher::try_claim(std::uint64_t object_id, std::uint32_t generation
         before_wait(before_wait_ctx);
         lock.lock();
       }
-      cv_session_.wait(lock, [&]() { return s.state != PrefetchState::kLoading; });
+      if (s.state == PrefetchState::kLoading) {
+        const std::uint64_t wait_t0 = monotonic_time_ns();
+        cv_session_.wait(lock, [&]() { return s.state != PrefetchState::kLoading; });
+        wait_ns_.fetch_add(monotonic_time_ns() - wait_t0, std::memory_order_relaxed);
+      }
     }
     const std::uint64_t bytes = s.logical_bytes;
     if (s.state == PrefetchState::kReady && !s.cancelled) {
@@ -498,7 +502,11 @@ bool NvmePrefetcher::evict_one_slot(L2SlabPool::Entry& out_reclaimed,
       before_wait(before_wait_ctx);
       lock.lock();
     }
-    cv_session_.wait(lock, [&]() { return s.state != PrefetchState::kLoading; });
+    if (s.state == PrefetchState::kLoading) {
+      const std::uint64_t wait_t0 = monotonic_time_ns();
+      cv_session_.wait(lock, [&]() { return s.state != PrefetchState::kLoading; });
+      wait_ns_.fetch_add(monotonic_time_ns() - wait_t0, std::memory_order_relaxed);
+    }
   }
   const std::uint64_t bytes = s.logical_bytes;
   if (!was_already_failed) {
@@ -653,10 +661,12 @@ void NvmePrefetcher::worker_loop() noexcept {
       in_flight_reads_.fetch_add(1U, std::memory_order_acq_rel);
     }
     // mu_ is strictly UNLOCKED across NVMe DMA (zero lock nesting with io_mu / NvmeSpiller::mu_).
+    const std::uint64_t read_t0 = monotonic_time_ns();
     const bool ok =
         (supervisor_ != nullptr && dst_ptr != nullptr && logical_bytes > 0U) &&
         supervisor_->get_tensor(incarnation_, session_id_, obj_id, obj_gen, dst_ptr, logical_bytes,
                                 mapped_cap);
+    read_ns_.fetch_add(monotonic_time_ns() - read_t0, std::memory_order_relaxed);
     in_flight_reads_.fetch_sub(1U, std::memory_order_acq_rel);
     {
       std::lock_guard<std::mutex> lock(mu_);
@@ -980,7 +990,9 @@ bool NvmeSpiller::wait_one_completed(CompletedSpill& out_completed,
       before_wait(before_wait_ctx);
       lock.lock();
     }
+    const std::uint64_t wait_t0 = monotonic_time_ns();
     cv_session_.wait(lock, [&]() { return find_completed() < max_slots_ || !has_pending_work(); });
+    wait_ns_.fetch_add(monotonic_time_ns() - wait_t0, std::memory_order_relaxed);
     idx = find_completed();
     if (idx >= max_slots_) {
       return false;
@@ -1058,7 +1070,11 @@ bool NvmeSpiller::reclaim_object(std::uint64_t object_id, std::uint32_t generati
         before_wait(before_wait_ctx);
         lock.lock();
       }
-      cv_session_.wait(lock, [&]() { return s.state != SpillState::kWriting; });
+      if (s.state == SpillState::kWriting) {
+        const std::uint64_t wait_t0 = monotonic_time_ns();
+        cv_session_.wait(lock, [&]() { return s.state != SpillState::kWriting; });
+        wait_ns_.fetch_add(monotonic_time_ns() - wait_t0, std::memory_order_relaxed);
+      }
     }
     // Now guaranteed kDone or kFailed; intact RAM slab is returned with 0-byte NVMe read!
     const std::uint64_t freed_bytes = s.logical_bytes;
@@ -1120,7 +1136,11 @@ bool NvmeSpiller::wait_borrowed_complete(std::uint64_t object_id, std::uint32_t 
         before_wait(before_wait_ctx);
         lock.lock();
       }
-      cv_session_.wait(lock, [&]() { return s.state != SpillState::kWriting; });
+      if (s.state == SpillState::kWriting) {
+        const std::uint64_t wait_t0 = monotonic_time_ns();
+        cv_session_.wait(lock, [&]() { return s.state != SpillState::kWriting; });
+        wait_ns_.fetch_add(monotonic_time_ns() - wait_t0, std::memory_order_relaxed);
+      }
     }
     const std::uint64_t freed_bytes = s.logical_bytes;
     out_wrote_ok = (s.state == SpillState::kDone);
@@ -1170,10 +1190,14 @@ void NvmeSpiller::worker_loop() noexcept {
           return false;
         }
         // Dynamic Kyber write pacing: unleash full max_active_writers_ (default 6U) on pure
-        // cold-load; strictly cap at 2 writers (< 20 pending) or 3 writers (>= 20 pending)
-        // while prefetch_reading is active so reads are never starved under mixed R+W AdamW,
-        // and allow up to 4 writers only in the brief post-read window with >= 384 MiB pending.
+        // cold-load; step up from 2 -> 3 writers while prefetch_reading is active only once
+        // pending_bytes >= 256 MiB (avoiding read starvation on small 8-15 tensor backlogs
+        // while matching fused_adamw's 3:4 W:R ratio under heavy backlog), and allow up to
+        // 4 writers in the post-read window with >= 384 MiB pending.
         const std::size_t pending_total = writing + queued;
+        const bool high_write_backlog =
+            (pending_bytes >= UINT64_C(256) * UINT64_C(1024) * UINT64_C(1024)) ||
+            (pending_total >= 20U);
         const bool prefetch_reading =
             (prefetch_in_flight_ != nullptr &&
              prefetch_in_flight_->load(std::memory_order_acquire) > 0U);
@@ -1190,13 +1214,13 @@ void NvmeSpiller::worker_loop() noexcept {
         std::size_t allowed_writers = max_active_writers_;
         if (prefetch_reading) {
           const std::size_t read_active_cap =
-              (pending_total >= 20U) ? std::size_t{3U} : std::size_t{2U};
+              high_write_backlog ? std::size_t{3U} : std::size_t{2U};
           allowed_writers = std::min<std::size_t>(allowed_writers, read_active_cap);
         } else if (recent_read) {
           const std::size_t recent_cap =
               (pending_bytes >= UINT64_C(384) * UINT64_C(1024) * UINT64_C(1024))
                   ? std::size_t{4U}
-                  : ((pending_total >= 20U) ? std::size_t{3U} : std::size_t{2U});
+                  : (high_write_backlog ? std::size_t{3U} : std::size_t{2U});
           allowed_writers = std::min<std::size_t>(allowed_writers, recent_cap);
         }
         if (writing >= allowed_writers) {
@@ -1233,6 +1257,7 @@ void NvmeSpiller::worker_loop() noexcept {
     }
     // Both mu_ and reserve_mu_ are strictly UNLOCKED across NVMe write DMA (zero lock nesting).
     bool ok = false;
+    const std::uint64_t write_t0 = monotonic_time_ns();
     {
       NvmeSpillerReserveGuard reserve_guard{&reserve_mu_, &reserve_cv_, &next_reserve_seq_, false};
       ok = (supervisor_ != nullptr && src_ptr != nullptr && logical_bytes > 0U) &&
@@ -1240,6 +1265,7 @@ void NvmeSpiller::worker_loop() noexcept {
                                            logical_bytes, &nvme_spiller_on_reserved_cb,
                                            &reserve_guard);
     }
+    write_ns_.fetch_add(monotonic_time_ns() - write_t0, std::memory_order_relaxed);
     std::size_t remaining_queued = 0U;
     {
       std::lock_guard<std::mutex> lock(mu_);
@@ -1326,7 +1352,14 @@ Session::~Session() {
               << " l3_load_skips=" << tier_stats_.l3_load_skips
               << " zero_elided_writes=" << tier_stats_.nvme_zero_elided_writes
               << " zero_elided_reads=" << tier_stats_.nvme_zero_elided_reads
-              << " pf_slots=" << nvme_prefetch_slots_ << '\n';
+              << " pf_slots=" << nvme_prefetch_slots_
+              << " evict_wait_ns=" << (tier_stats_.evict_wait_ns + nvme_spiller_.wait_ns())
+              << " prefetch_wait_ns=" << (tier_stats_.prefetch_wait_ns + nvme_prefetcher_.wait_ns())
+              << " retire_wait_ns=" << tier_stats_.retire_wait_ns
+              << " h2d_copy_ns=" << tier_stats_.h2d_copy_ns
+              << " nvme_read_ns=" << (tier_stats_.nvme_read_ns + nvme_prefetcher_.read_ns())
+              << " nvme_write_ns=" << (tier_stats_.nvme_write_ns + nvme_spiller_.write_ns())
+              << '\n';
   }
   l1_resident_objects_.clear();
   l2_resident_objects_.clear();
@@ -1391,7 +1424,11 @@ mf_shared_status_v1 Session::retire_completed_gpu_launches(bool wait_all) noexce
     auto& front = in_flight_launches_.front();
     if (front.async_ticket != 0U) {
       if (wait_all) {
+        const std::uint64_t rt0 = nvme_tier_enabled_ ? monotonic_time_ns() : UINT64_C(0);
         const mf_shared_status_v1 wst = runtime_session_.wait_launch(front.async_ticket);
+        if (nvme_tier_enabled_) {
+          tier_stats_.retire_wait_ns += monotonic_time_ns() - rt0;
+        }
         if (wst != MF_SHARED_SUCCESS) {
           front.completion.arguments[0] = static_cast<std::uint32_t>(wst);
         }
@@ -1457,7 +1494,11 @@ bool Session::retire_oldest_in_flight_launch() noexcept {
         if (!front.flushed) {
           flush_gpu_batch_if_dirty();
         }
+        const std::uint64_t rt0 = nvme_tier_enabled_ ? monotonic_time_ns() : UINT64_C(0);
         const mf_shared_status_v1 wst = runtime_session_.wait_launch(front.async_ticket);
+        if (nvme_tier_enabled_) {
+          tier_stats_.retire_wait_ns += monotonic_time_ns() - rt0;
+        }
         if (wst != MF_SHARED_SUCCESS) {
           front.completion.arguments[0] = static_cast<std::uint32_t>(wst);
         }
@@ -1491,7 +1532,11 @@ bool Session::retire_oldest_in_flight_launch() noexcept {
         if (!entry.flushed) {
           flush_gpu_batch_if_dirty();
         }
+        const std::uint64_t rt0 = nvme_tier_enabled_ ? monotonic_time_ns() : UINT64_C(0);
         const mf_shared_status_v1 wst = runtime_session_.wait_launch(entry.async_ticket);
+        if (nvme_tier_enabled_) {
+          tier_stats_.retire_wait_ns += monotonic_time_ns() - rt0;
+        }
         if (wst != MF_SHARED_SUCCESS) {
           entry.completion.arguments[0] = static_cast<std::uint32_t>(wst);
         }
@@ -2494,7 +2539,8 @@ void Session::enqueue_prefetch_candidates(
       }
       const bool allow_blocking_retire =
           (nvme_prefetcher_.active_slot_count() < std::size_t{2U}) ||
-          (!in_flight_launches_.empty() && in_flight_launches_.front().flushed);
+          (!in_flight_launches_.empty() && in_flight_launches_.front().flushed &&
+           nvme_prefetcher_.active_slot_count() < std::size_t{4U});
       if (has_pinned_clean && allow_blocking_retire &&
           nvme_prefetcher_.active_slot_count() < retire_pf_limit &&
           in_flight_launches_.size() > min_keep_in_flight && retire_oldest_in_flight_launch()) {
@@ -3743,9 +3789,12 @@ void Session::evict_l2_to_l3(std::uint64_t needed_bytes, std::uint64_t exclude_i
     }
 
     flush_gpu_batch_if_dirty();
-    if (!nvme_supervisor_->put_tensor(view_id_.daemon_incarnation, process_session_id_, victim->id,
-                                      static_cast<std::uint32_t>(victim->generation),
-                                      victim->l2_host_slab.data(), sz)) {
+    const std::uint64_t wt0 = monotonic_time_ns();
+    const bool put_ok = nvme_supervisor_->put_tensor(
+        view_id_.daemon_incarnation, process_session_id_, victim->id,
+        static_cast<std::uint32_t>(victim->generation), victim->l2_host_slab.data(), sz);
+    tier_stats_.nvme_write_ns += monotonic_time_ns() - wt0;
+    if (!put_ok) {
       break;
     }
     record_first_spill_markov(*victim);
@@ -4386,8 +4435,12 @@ mf_shared_status_v1 Session::ensure_object_resident(
       }
       // Flush queued GPU work right before a synchronous NVMe read so GPU stays busy!
       flush_gpu_batch_if_dirty();
-      if (!nvme_supervisor_->get_tensor(view_id_.daemon_incarnation, process_session_id_, object.id,
-                                        obj_gen, entry.slab.data(), sz, entry.slab.mapped_size())) {
+      const std::uint64_t rt0 = monotonic_time_ns();
+      const bool get_ok = nvme_supervisor_->get_tensor(
+          view_id_.daemon_incarnation, process_session_id_, object.id, obj_gen,
+          entry.slab.data(), sz, entry.slab.mapped_size());
+      tier_stats_.nvme_read_ns += monotonic_time_ns() - rt0;
+      if (!get_ok) {
         recycle_l2_entry(std::move(entry));
         return MF_SHARED_SYSTEM_ERROR;
       }
@@ -5325,6 +5378,9 @@ mf_shared_status_v1 Session::process_command(const mf_ring_descriptor_v1& comman
         return MF_SHARED_INVALID_ARGUMENT;
       }
       mf_shared_status_v1 copy_status = MF_SHARED_SUCCESS;
+      const bool time_h2d =
+          host_is_source && nvme_tier_enabled_ && (byte_count >= nvme_policy_.min_tier_bytes);
+      const std::uint64_t h2d_t0 = time_h2d ? monotonic_time_ns() : UINT64_C(0);
       if (device_memory->has_device_buffer() && device_memory->mutable_data() == nullptr) {
         constexpr std::size_t kBounceBytes = 65536U;
         std::vector<std::uint8_t> bounce(
@@ -5358,6 +5414,9 @@ mf_shared_status_v1 Session::process_command(const mf_ring_descriptor_v1& comman
         copy_status = copy_peer_memory_fast(host_address_space_.get(), credentials_.pid,
                                             host_address, device_bytes, byte_count, host_is_source,
                                             peer_vm_io_state_, peer_copy_pool_);
+      }
+      if (time_h2d) {
+        tier_stats_.h2d_copy_ns += monotonic_time_ns() - h2d_t0;
       }
       if (copy_status == MF_SHARED_SUCCESS) {
         if (host_is_source) {
@@ -5538,10 +5597,18 @@ mf_shared_status_v1 Session::process_command(const mf_ring_descriptor_v1& comman
             source->kind == ObjectKind::kHostMemory)) ||
           (destination->kind == ObjectKind::kHostMemory &&
            source->kind == ObjectKind::kDeviceMemory);
+      const bool time_h2d =
+          nvme_tier_enabled_ && (source->kind == ObjectKind::kHostMemory) &&
+          (destination->kind == ObjectKind::kDeviceMemory) &&
+          (byte_count >= nvme_policy_.min_tier_bytes);
+      const std::uint64_t h2d_t0 = time_h2d ? monotonic_time_ns() : UINT64_C(0);
       if (parallel_eligible && byte_count >= kParallelLocalCopyMinBytes && disjoint_ptrs) {
         peer_copy_pool_.copy_local(dst_ptr, src_ptr, static_cast<std::size_t>(byte_count));
       } else {
         std::memmove(dst_ptr, src_ptr, static_cast<std::size_t>(byte_count));
+      }
+      if (time_h2d) {
+        tier_stats_.h2d_copy_ns += monotonic_time_ns() - h2d_t0;
       }
     } else if (destination->has_device_buffer() && source->data() != nullptr) {
       const mf_shared_status_v1 st = destination->device_buffer.upload(
@@ -5920,6 +5987,7 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
   CdevDataPlaneWorker cdev_worker(*this);
 #endif
   std::uint32_t hot_ring_streak = 0U;
+  std::uint32_t idle_wait_rounds = 0U;
   std::uint32_t gpu_coalesce_rounds = 0U;
   std::uint64_t last_async_flushes = tier_stats_.async_flushes;
   while (shutdown_requested == 0 && !stop_token.stop_requested()) {
@@ -5991,7 +6059,7 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
         pollfd more_ctrl{.fd = peer_.get(), .events = POLLIN, .revents = 0};
         const int more_ready = poll(&more_ctrl, 1U, 0);
         if (can_ring_wait && !(more_ready > 0 && (more_ctrl.revents & POLLIN) != 0)) {
-          (void)mf_client_ring_wait_readable_v1(&submission_, UINT64_C(20000));
+          (void)mf_client_ring_wait_readable_v1(&submission_, UINT64_C(40000));
         }
         ++gpu_coalesce_rounds;
         continue;
@@ -6058,12 +6126,22 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
     }
 
     const bool has_in_flight = !in_flight_launches_.empty();
+    if (did_work || has_in_flight) {
+      idle_wait_rounds = 0U;
+    }
     if (can_ring_wait && (did_work || has_in_flight) && hot_ring_streak < 32U) {
-      ++hot_ring_streak;
-      const std::uint64_t hot_wait_ns = has_in_flight ? UINT64_C(20000) : UINT64_C(50000);
-      if (mf_client_ring_wait_readable_v1(&submission_, hot_wait_ns) == MF_SHARED_SUCCESS ||
-          has_in_flight) {
-        continue;
+      pollfd hot_ctrl{.fd = peer_.get(), .events = POLLIN, .revents = 0};
+      int hot_ctrl_ready = -1;
+      do {
+        hot_ctrl_ready = poll(&hot_ctrl, 1U, 0);
+      } while (hot_ctrl_ready < 0 && errno == EINTR && shutdown_requested == 0);
+      if (hot_ctrl_ready == 0) {
+        ++hot_ring_streak;
+        const std::uint64_t hot_wait_ns = has_in_flight ? UINT64_C(20000) : UINT64_C(50000);
+        if (mf_client_ring_wait_readable_v1(&submission_, hot_wait_ns) == MF_SHARED_SUCCESS ||
+            has_in_flight) {
+          continue;
+        }
       }
     }
     hot_ring_streak = 0U;
@@ -6093,16 +6171,23 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
       if (tombstoned) {
         return;
       }
-      // Wait on the submission ring so both hot bursts and cold-idle requests
-      // wake directly on producer publication without a 2 ms poll blindspot.
+      // Wait on the submission ring so both hot bursts and active-window requests wake quickly
+      // without a 2 ms poll blindspot, while keeping true long-idle CPU usage low.
       if (can_ring_wait) {
+        if (idle_wait_rounds < 200U) {
+          ++idle_wait_rounds;
+        }
         const std::uint64_t wait_ns =
-            has_in_flight ? UINT64_C(20000) : (did_work ? UINT64_C(50000) : UINT64_C(500000));
+            has_in_flight
+                ? UINT64_C(20000)
+                : (did_work ? UINT64_C(50000)
+                            : ((idle_wait_rounds < 200U) ? UINT64_C(100000) : UINT64_C(500000)));
         (void)mf_client_ring_wait_readable_v1(&submission_, wait_ns);
       }
       continue;
     }
     if ((descriptor.revents & POLLIN) != 0) {
+      idle_wait_rounds = 0U;
       ReceivedPacket packet;
       const PacketStatus packet_status = receive_packet(peer_.get(), 1U, packet);
       if (packet_status != PacketStatus::kOk || !handle_control_packet(std::move(packet))) {

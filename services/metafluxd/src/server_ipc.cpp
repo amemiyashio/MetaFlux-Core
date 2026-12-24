@@ -2,6 +2,10 @@
 
 #include <sys/uio.h>
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#endif
+
 namespace metaflux::service::detail {
 
 volatile std::sig_atomic_t shutdown_requested = 0;
@@ -147,6 +151,36 @@ namespace {
   return true;
 }
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+[[nodiscard]] bool cpu_supports_avx2_nt() noexcept {
+  static const bool supported = __builtin_cpu_supports("avx2") != 0;
+  return supported;
+}
+
+__attribute__((target("avx2"))) void copy_avx2_nt(std::uint8_t* dst, const std::uint8_t* src,
+                                                   std::size_t bytes) noexcept {
+  std::size_t i = 0U;
+  for (; i + 128U <= bytes; i += 128U) {
+    const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i));
+    const __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i + 32U));
+    const __m256i v2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i + 64U));
+    const __m256i v3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i + 96U));
+    _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + i), v0);
+    _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + i + 32U), v1);
+    _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + i + 64U), v2);
+    _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + i + 96U), v3);
+  }
+  for (; i + 32U <= bytes; i += 32U) {
+    const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i));
+    _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + i), v0);
+  }
+  if (i < bytes) {
+    std::memcpy(dst + i, src + i, bytes - i);
+  }
+  _mm_sfence();
+}
+#endif
+
 [[nodiscard]] mf_shared_status_v1 run_stripe_task(PeerCopyPool::StripeTask& task) noexcept {
   if (task.is_local_zero_check) {
     if (task.local_src == nullptr) {
@@ -172,6 +206,12 @@ namespace {
       return MF_SHARED_INVALID_ARGUMENT;
     }
     if (task.byte_count > 0U) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+      if (task.use_nt_copy) {
+        copy_avx2_nt(task.bytes, task.local_src, static_cast<std::size_t>(task.byte_count));
+        return MF_SHARED_SUCCESS;
+      }
+#endif
       std::memcpy(task.bytes, task.local_src, static_cast<std::size_t>(task.byte_count));
     }
     return MF_SHARED_SUCCESS;
@@ -337,6 +377,17 @@ void PeerCopyPool::copy_local(void* dst, const void* src, std::size_t byte_count
   }
   auto* dst_u8 = static_cast<std::uint8_t*>(dst);
   const auto* src_u8 = static_cast<const std::uint8_t*>(src);
+  constexpr std::size_t kNtCopyMinBytes = 16U * 1024U * 1024U;
+  bool use_nt_copy = false;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+  if (byte_count >= kNtCopyMinBytes && cpu_supports_avx2_nt()) {
+    const auto dst_addr = reinterpret_cast<std::uintptr_t>(dst_u8);
+    const auto src_addr = reinterpret_cast<std::uintptr_t>(src_u8);
+    const bool disjoint = (dst_addr >= src_addr) ? ((dst_addr - src_addr) >= byte_count)
+                                                 : ((src_addr - dst_addr) >= byte_count);
+    use_nt_copy = disjoint && ((dst_addr & static_cast<std::uintptr_t>(31U)) == 0U);
+  }
+#endif
   std::array<StripeTask, kTotalStripes> tasks{};
   std::size_t off = 0U;
   for (std::size_t i = 0U; i < kTotalStripes; ++i) {
@@ -352,6 +403,7 @@ void PeerCopyPool::copy_local(void* dst, const void* src, std::size_t byte_count
         .use_process_vm = false,
         .is_local_copy = true,
         .is_local_zero = false,
+        .use_nt_copy = use_nt_copy,
         .status = MF_SHARED_SUCCESS,
     };
     off += len;

@@ -193,6 +193,7 @@ public:
     bool is_local_zero = false;
     bool is_local_zero_check = false;
     bool stripe_all_zero = true;
+    bool use_nt_copy = false;
     std::atomic<bool>* zero_check_abort = nullptr;
     mf_shared_status_v1 status = MF_SHARED_SUCCESS;
   };
@@ -690,6 +691,12 @@ public:
   [[nodiscard]] const std::atomic<std::size_t>* in_flight_counter() const noexcept {
     return &in_flight_reads_;
   }
+  [[nodiscard]] std::uint64_t wait_ns() const noexcept {
+    return wait_ns_.load(std::memory_order_relaxed);
+  }
+  [[nodiscard]] std::uint64_t read_ns() const noexcept {
+    return read_ns_.load(std::memory_order_relaxed);
+  }
 
   [[nodiscard]] bool has_object(std::uint64_t object_id, std::uint32_t generation) noexcept;
   [[nodiscard]] bool enqueue(std::uint64_t object_id, std::uint32_t generation,
@@ -729,6 +736,8 @@ private:
   std::uint64_t next_seq_ = 0U;
   std::atomic<std::size_t> active_slots_{0U};
   std::atomic<std::size_t> in_flight_reads_{0U};
+  std::atomic<std::uint64_t> wait_ns_{0U};
+  std::atomic<std::uint64_t> read_ns_{0U};
 
   std::mutex mu_;
   std::condition_variable cv_worker_;
@@ -807,6 +816,12 @@ public:
   [[nodiscard]] std::uint64_t max_queued_spill_bytes() const noexcept {
     return max_queued_spill_bytes_;
   }
+  [[nodiscard]] std::uint64_t wait_ns() const noexcept {
+    return wait_ns_.load(std::memory_order_relaxed);
+  }
+  [[nodiscard]] std::uint64_t write_ns() const noexcept {
+    return write_ns_.load(std::memory_order_relaxed);
+  }
   [[nodiscard]] bool has_free_slot(std::uint64_t next_bytes = 0U) const noexcept {
     const std::size_t active = active_slots_.load(std::memory_order_acquire);
     if (active >= max_slots_) {
@@ -868,6 +883,8 @@ private:
   std::atomic<std::size_t> active_slots_{0U};
   std::atomic<std::size_t> completed_slots_{0U};
   std::atomic<std::uint64_t> active_bytes_{0U};
+  std::atomic<std::uint64_t> wait_ns_{0U};
+  std::atomic<std::uint64_t> write_ns_{0U};
   const std::atomic<std::uint64_t>* last_read_ns_ = nullptr;
   const std::atomic<std::size_t>* prefetch_in_flight_ = nullptr;
 
@@ -1292,6 +1309,12 @@ private:
     std::uint64_t l3_load_skips = 0U;
     std::uint64_t nvme_zero_elided_writes = 0U;
     std::uint64_t nvme_zero_elided_reads = 0U;
+    std::uint64_t evict_wait_ns = 0U;
+    std::uint64_t prefetch_wait_ns = 0U;
+    std::uint64_t retire_wait_ns = 0U;
+    std::uint64_t h2d_copy_ns = 0U;
+    std::uint64_t nvme_read_ns = 0U;
+    std::uint64_t nvme_write_ns = 0U;
   };
   static constexpr std::size_t kStrideStreamCount = 8U;
   struct StrideStream final {
