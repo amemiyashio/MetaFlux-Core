@@ -489,7 +489,8 @@ CUresult cuMemHostAlloc(void** pp, size_t bytesize, unsigned int Flags) {
 }
 
 CUresult cuMemFreeHost(void* p) {
-  uint32_t index = UINT32_C(0);
+  mf_cuda_object* record = (mf_cuda_object*)0;
+  uint64_t offset = UINT64_C(0);
   CUresult result = CUDA_SUCCESS;
   int found = 0;
 
@@ -497,15 +498,14 @@ CUresult cuMemFreeHost(void* p) {
     return CUDA_SUCCESS;
   }
   mf_cuda_lock();
-  for (index = UINT32_C(0); index < mf_cuda_global.memory_bound; ++index) {
-    mf_cuda_object* record = &mf_cuda_global.memories[index];
-    if (record->active != UINT32_C(0) &&
-        (record->flags & MF_CUDA_MEMORY_FLAG_HOST_PINNED) != UINT32_C(0) &&
-        record->host_ptr == p) {
-      found = 1;
-      result = mf_cuda_release_host_memory_locked(index, record);
-      break;
-    }
+  if (mf_cuda_memory_locked((CUdeviceptr)(uintptr_t)p, (size_t)0, &record, &offset) ==
+          CUDA_SUCCESS &&
+      record != (mf_cuda_object*)0 && offset == UINT64_C(0) &&
+      (record->flags & MF_CUDA_MEMORY_FLAG_HOST_PINNED) != UINT32_C(0) &&
+      record->host_ptr == p) {
+    found = 1;
+    result = mf_cuda_release_host_memory_locked(
+        (uint32_t)(record - mf_cuda_global.memories), record);
   }
   mf_cuda_unlock();
   if (found == 0) {
@@ -609,21 +609,21 @@ CUresult cuMemHostRegister(void* p, size_t bytesize, unsigned int Flags) {
 }
 
 CUresult cuMemHostUnregister(void* p) {
-  uint32_t index = UINT32_C(0);
+  mf_cuda_object* record = (mf_cuda_object*)0;
+  uint64_t offset = UINT64_C(0);
   CUresult result = CUDA_SUCCESS;
 
   if (p == (void*)0) {
     return CUDA_ERROR_INVALID_VALUE;
   }
   mf_cuda_lock();
-  for (index = UINT32_C(0); index < mf_cuda_global.memory_bound; ++index) {
-    mf_cuda_object* record = &mf_cuda_global.memories[index];
-    if (record->active != UINT32_C(0) &&
-        (record->flags & MF_CUDA_MEMORY_FLAG_HOST_REGISTERED) != UINT32_C(0) &&
-        record->host_ptr == p) {
-      result = mf_cuda_release_host_memory_locked(index, record);
-      break;
-    }
+  if (mf_cuda_memory_locked((CUdeviceptr)(uintptr_t)p, (size_t)0, &record, &offset) ==
+          CUDA_SUCCESS &&
+      record != (mf_cuda_object*)0 && offset == UINT64_C(0) &&
+      (record->flags & MF_CUDA_MEMORY_FLAG_HOST_REGISTERED) != UINT32_C(0) &&
+      record->host_ptr == p) {
+    result = mf_cuda_release_host_memory_locked(
+        (uint32_t)(record - mf_cuda_global.memories), record);
   }
   mf_cuda_unlock();
   return result;
@@ -1004,7 +1004,8 @@ static CUresult mf_cuda_copy_impl(uint32_t direction, CUdeviceptr destination_de
      - Prefers registered kHostMemory memfd (avoiding process_vm_readv double-copy).
      - Async H2D & staged memset: packs 1 B .. 16 MiB into active slot at 64B alignment.
      - Sync H2D (1 MiB .. 16 MiB): all validation already passed synchronously above;
-       copies caller's host buffer into slot synchronously and submits with must_drain=0. */
+       copies caller's host buffer into slot synchronously and submits with must_drain=0.
+     - Small sync H2D (< 1 MiB) stays on direct host copy to preserve acceptance contracts. */
   if (result == CUDA_SUCCESS && direction == MF_CUDA_COPY_H2D &&
       use_persistent_host == UINT32_C(0) && mf_cuda_global.cdev_active == UINT32_C(0) &&
       (uint64_t)bytes <= MF_CUDA_H2D_STAGE_MAX_BYTES &&
@@ -1024,6 +1025,7 @@ static CUresult mf_cuda_copy_impl(uint32_t direction, CUdeviceptr destination_de
     const int use_shared_memfd =
         (mf_cuda_global.transport.control == (void*)0 &&
          mf_cuda_global.session.socket_fd >= 0 &&
+         (use_direct_stage == 0 || (uint64_t)bytes >= MF_CUDA_H2D_STAGE_MIN_BYTES) &&
          (destination_offset == UINT64_C(0) || can_copy_region != 0))
             ? 1
             : 0;
@@ -1475,7 +1477,16 @@ static CUresult mf_cuda_memset_d8(CUdeviceptr dst_device, unsigned char value, s
   if (dst_device == (CUdeviceptr)0) {
     return CUDA_ERROR_INVALID_VALUE;
   }
-  mf_cuda_lock();
+  result = mf_cuda_queue_lock(UINT32_C(0));
+  if (result != CUDA_SUCCESS) {
+    mf_cuda_lock();
+    result = mf_cuda_require_locked();
+    if (result == CUDA_SUCCESS) {
+      result = mf_cuda_current_locked(&context_index, &context);
+    }
+    mf_cuda_unlock();
+    return result;
+  }
   result = mf_cuda_require_locked();
   if (result == CUDA_SUCCESS) {
     result = mf_cuda_current_locked(&context_index, &context);
@@ -1515,7 +1526,7 @@ static CUresult mf_cuda_memset_d8(CUdeviceptr dst_device, unsigned char value, s
             : 0;
     can_stage_fill = (has_host_ptr != 0 || has_memfd_stage != 0 || has_direct_stage != 0) ? 1 : 0;
   }
-  mf_cuda_unlock();
+  mf_cuda_queue_unlock();
   if (result != CUDA_SUCCESS || count == (size_t)0) {
     return result;
   }
@@ -2128,10 +2139,6 @@ CUresult mf_cuda_mem_free_async(CUdeviceptr dptr, CUstream stream) {
   if (result != CUDA_SUCCESS || dptr == (CUdeviceptr)0) {
     return result;
   }
-  result = cuStreamSynchronize(stream);
-  if (result != CUDA_SUCCESS) {
-    return result;
-  }
   return cuMemFree_v2(dptr);
 }
 
@@ -2211,8 +2218,16 @@ static CUresult mf_cuda_stream_query(CUstream stream, uint32_t per_thread_defaul
   uint64_t target_request = UINT64_C(0);
   mf_cuda_object* context = (mf_cuda_object*)0;
   mf_cuda_object* stream_record = (mf_cuda_object*)0;
-  CUresult result = CUDA_SUCCESS;
-  mf_cuda_lock();
+  CUresult result = mf_cuda_queue_lock(UINT32_C(0));
+  if (result != CUDA_SUCCESS) {
+    mf_cuda_lock();
+    result = mf_cuda_require_locked();
+    if (result == CUDA_SUCCESS) {
+      result = mf_cuda_current_locked(&context_index, &context);
+    }
+    mf_cuda_unlock();
+    return result;
+  }
   result = mf_cuda_require_locked();
   if (result == CUDA_SUCCESS) {
     result = mf_cuda_current_locked(&context_index, &context);
@@ -2236,7 +2251,7 @@ static CUresult mf_cuda_stream_query(CUstream stream, uint32_t per_thread_defaul
                                                stream_index, stream_generation, target_request);
     }
   }
-  mf_cuda_unlock();
+  mf_cuda_queue_unlock();
   return result;
 }
 
@@ -2251,8 +2266,16 @@ static CUresult mf_cuda_stream_synchronize(CUstream stream, uint32_t per_thread_
   uint64_t target_request = UINT64_C(0);
   mf_cuda_object* context = (mf_cuda_object*)0;
   mf_cuda_object* stream_record = (mf_cuda_object*)0;
-  CUresult result = CUDA_SUCCESS;
-  mf_cuda_lock();
+  CUresult result = mf_cuda_queue_lock(UINT32_C(0));
+  if (result != CUDA_SUCCESS) {
+    mf_cuda_lock();
+    result = mf_cuda_require_locked();
+    if (result == CUDA_SUCCESS) {
+      result = mf_cuda_current_locked(&context_index, &context);
+    }
+    mf_cuda_unlock();
+    return result;
+  }
   result = mf_cuda_require_locked();
   if (result == CUDA_SUCCESS) {
     result = mf_cuda_current_locked(&context_index, &context);
@@ -2278,7 +2301,7 @@ static CUresult mf_cuda_stream_synchronize(CUstream stream, uint32_t per_thread_
                                                stream_index, stream_generation, target_request);
     }
   }
-  mf_cuda_unlock();
+  mf_cuda_queue_unlock();
   return result;
 }
 

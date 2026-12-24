@@ -435,7 +435,7 @@ CUresult cuDeviceGetAttribute(int* value, CUdevice_attribute attrib, CUdevice de
     break;
 
   case 75:
-    *value = 7;
+    *value = 8;
     break;
 
   case 76:
@@ -459,7 +459,7 @@ CUresult cuDeviceGetAttribute(int* value, CUdevice_attribute attrib, CUdevice de
     break;
 
   case 81:
-    *value = 114688;
+    *value = 167936;
     break;
 
   case 82:
@@ -523,7 +523,7 @@ CUresult cuDeviceGetAttribute(int* value, CUdevice_attribute attrib, CUdevice de
     break;
 
   case 97:
-    *value = 101376;
+    *value = 166912;
     break;
 
   case 98:

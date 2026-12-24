@@ -204,10 +204,10 @@ CUresult cuFuncGetAttribute(int* pi, CUfunction_attribute attrib, CUfunction hfu
       return CUDA_SUCCESS;
     case 5: /* CU_FUNC_ATTRIBUTE_PTX_VERSION */
     case 6: /* CU_FUNC_ATTRIBUTE_BINARY_VERSION */
-      *pi = 70;
+      *pi = 80;
       return CUDA_SUCCESS;
     case 8: /* CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES */
-      *pi = 98304;
+      *pi = 166912;
       return CUDA_SUCCESS;
     case 9: /* CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT */
       *pi = 100;
@@ -225,7 +225,7 @@ CUresult cuFuncSetAttribute(CUfunction hfunc, CUfunction_attribute attrib, int v
   }
   switch ((int)attrib) {
     case 8: /* CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES */
-      if (value < 0 || value > 101376) {
+      if (value < 0 || value > 166912) {
         return CUDA_ERROR_INVALID_VALUE;
       }
       return CUDA_SUCCESS;

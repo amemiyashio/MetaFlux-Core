@@ -289,11 +289,13 @@ static int mf_module_parse_jiterator_elf64(const unsigned char* bytes, uint8_t* 
         const uint64_t hi = mf_fatbin_read_u64(bytes, (size_t)(sh_off + pos + UINT64_C(8)));
         const uint32_t op = (uint32_t)(lo & UINT64_C(0xfff));
         const uint32_t w = (uint32_t)((hi >> 8U) & UINT64_C(0xf));
-        if (op == UINT32_C(0x304)) {
+        if (op == UINT32_C(0x304) || op == UINT32_C(0x230) ||
+            (op == UINT32_C(0x23e) && (hi & UINT64_C(0x1000)) == UINT64_C(0))) {
           has_f2f = UINT8_C(1);
         }
-        if (op == UINT32_C(0x229) || op == UINT32_C(0x22a) || op == UINT32_C(0x429) ||
-            op == UINT32_C(0x42a) || op == UINT32_C(0x829)) {
+        if (op == UINT32_C(0x229) || op == UINT32_C(0x22a) || op == UINT32_C(0x22b) ||
+            op == UINT32_C(0x429) || op == UINT32_C(0x42a) || op == UINT32_C(0x42b) ||
+            op == UINT32_C(0x829) || op == UINT32_C(0x82a) || op == UINT32_C(0x82b)) {
           has_dfp = UINT8_C(1);
         }
         if (op == UINT32_C(0x386) || op == UINT32_C(0x385) || op == UINT32_C(0x986)) {

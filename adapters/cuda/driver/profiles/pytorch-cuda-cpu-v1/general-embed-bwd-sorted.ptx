@@ -1,0 +1,36 @@
+.version 9.0
+.target sm_70
+.address_size 64
+.visible .entry metaflux_general_embed_bwd_sorted(
+  .param .u64 dst_out,
+  .param .u64 src_grad,
+  .param .u64 src_seg_or_orig,
+  .param .u64 src_pso_or_sorted,
+  .param .u64 src_part_or_sorted,
+  .param .u64 src_offset2bag,
+  .param .u64 src_bag_size,
+  .param .u64 src_psw,
+  .param .u32 total_items,
+  .param .u32 flags,
+  .param .u32 feat_dim,
+  .param .u32 num_indices,
+  .param .u32 num_partials,
+  .param .u32 num_unique_or_gst0,
+  .param .u32 padding_idx,
+  .param .u32 extra_param
+)
+{
+  .reg .u32 %r0;
+  .reg .u64 %rd<8>;
+  ld.param.u64 %rd0, [dst_out];
+  ld.param.u64 %rd1, [src_grad];
+  ld.param.u64 %rd2, [src_seg_or_orig];
+  ld.param.u64 %rd3, [src_pso_or_sorted];
+  ld.param.u64 %rd4, [src_part_or_sorted];
+  ld.param.u64 %rd5, [src_offset2bag];
+  ld.param.u64 %rd6, [src_bag_size];
+  ld.param.u64 %rd7, [src_psw];
+  ld.global.u32 %r0, [%rd1];
+  st.global.u32 [%rd0], %r0;
+  ret;
+}

@@ -90,6 +90,7 @@ int mf_cuda_entry_trace_enabled(void);
 #define MF_CUDA_ADDRESS_BASE UINT64_C(0x10000000)
 #define MF_CUDA_ADDRESS_GUARD UINT64_C(4096)
 #define MF_CUDA_INDEX_NONE UINT32_MAX
+#define MF_CUDA_MEM_ARG_UNLINKED ((int32_t)UINT32_C(0xfefefefe))
 
 #define MF_CUDA_CONSUME_NONBLOCKING UINT32_C(0)
 #define MF_CUDA_CONSUME_BLOCKING_LOCKED UINT32_C(1)
@@ -391,6 +392,9 @@ typedef struct mf_cuda_state {
   mf_cuda_argument_cache_entry argument_cache[MF_CUDA_ARGUMENT_CACHE_CAPACITY];
   mf_cuda_copy_cache_entry copy_cache[MF_CUDA_COPY_CACHE_CAPACITY];
   int32_t argument_cache_hash[MF_CUDA_ARGUMENT_CACHE_HASH_CAPACITY];
+  int32_t mem_arg_head[MF_CUDA_MEMORY_CAPACITY];
+  int32_t mem_arg_prev[MF_CUDA_ARGUMENT_CACHE_CAPACITY][MF_CUDA_LAUNCH_BUFFER_CAPACITY];
+  int32_t mem_arg_next[MF_CUDA_ARGUMENT_CACHE_CAPACITY][MF_CUDA_LAUNCH_BUFFER_CAPACITY];
   int32_t memory_addr_hash[MF_CUDA_MEMORY_ADDR_HASH_CAPACITY];
   mf_cuda_memory_range memory_ranges[MF_CUDA_MEMORY_CAPACITY];
   mf_cuda_memory_range memory_mru[MF_CUDA_MEMORY_MRU_CAPACITY];
@@ -407,6 +411,11 @@ typedef struct mf_cuda_state {
   uint32_t memory_mru_next;
   uint32_t memory_ranges_has_overlap;
   uint32_t memory_free_hint;
+  uint32_t module_free_hint;
+  uint32_t function_free_hint;
+  uint32_t context_free_hint;
+  uint32_t stream_free_hint;
+  uint32_t event_free_hint;
   uint32_t argument_cache_free_hint;
   uint32_t argument_cache_hash_ready;
   uint32_t memory_addr_hash_ready;
