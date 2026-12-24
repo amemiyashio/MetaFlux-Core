@@ -25,11 +25,12 @@
 #define MF_KVSTORE_DEFAULT_SEG_CAP (64ULL * 1024ULL * 1024ULL)
 #define MF_KVSTORE_IO_TIMEOUT_NS (15000ULL * 1000ULL * 1000ULL)
 #define MF_KVSTORE_STRIPE_BYTES (1024U * 1024U) /* 1 MiB parallel io_uring stripe */
-#define MF_KVSTORE_EPHEMERAL_STRIPE_BYTES (4U * 1024U * 1024U) /* 4 MiB ephemeral stripe */
+#define MF_KVSTORE_EPHEMERAL_READ_STRIPE_BYTES (1024U * 1024U) /* 1 MiB ephemeral read stripe (16 SQEs / 16 MiB) */
+#define MF_KVSTORE_EPHEMERAL_WRITE_STRIPE_BYTES (2U * 1024U * 1024U) /* 2 MiB ephemeral write stripe (8 SQEs / 16 MiB) */
 #define MF_KVSTORE_WAVE_MAX_SQES 128U /* 128-SQE stack-fast sliding-window io_uring batch */
 #define MF_KVSTORE_READ_LANES 6U
-#define MF_KVSTORE_WRITE_LANES 4U
-#define MF_KVSTORE_MAX_FREE_EXTENTS 4096U
+#define MF_KVSTORE_WRITE_LANES 6U
+#define MF_KVSTORE_MAX_FREE_EXTENTS 16384U
 
 static uint32_t crc32c_update(uint32_t acc, const void* data, size_t len);
 
@@ -94,8 +95,11 @@ static int bio_transfer_parallel(mf_blockio_t* bio, mf_kv_io_op_t op,
 static int bio_transfer_ephemeral(mf_blockio_t* bio, mf_kv_io_op_t op,
                                   uint64_t file_offset, void* aligned_buf,
                                   uint64_t total_len) {
+  const uint32_t stripe = (op == MF_KV_IO_WRITE)
+                              ? MF_KVSTORE_EPHEMERAL_WRITE_STRIPE_BYTES
+                              : MF_KVSTORE_EPHEMERAL_READ_STRIPE_BYTES;
   return bio_transfer_parallel_ex(bio, op, file_offset, aligned_buf, total_len,
-                                  MF_KVSTORE_EPHEMERAL_STRIPE_BYTES, 1);
+                                  stripe, 1);
 }
 
 typedef struct kv_stream_crc_ctx_s {
@@ -434,7 +438,7 @@ typedef struct mf_kv_index_file_hdr_s {
 } mf_kv_index_file_hdr_t;
 
 struct mf_kvstore {
-  /* STRICT global lock order: write_io_mu[0..3] -> read_io_mu[0..5] -> prealloc_mu -> mu */
+  /* STRICT global lock order: write_io_mu[0..5] -> read_io_mu[0..5] -> prealloc_mu -> mu */
   pthread_mutex_t write_io_mu[MF_KVSTORE_WRITE_LANES];
   pthread_mutex_t read_io_mu[MF_KVSTORE_READ_LANES];
   pthread_mutex_t prealloc_mu; /* serializes fallocate across concurrent write lanes */
@@ -1083,7 +1087,7 @@ static void kv_maybe_preallocate_seg(mf_kvstore_t* s, uint32_t wlane,
   if (bio == NULL) return;
   const uint64_t kGiB = 1024ULL * 1024ULL * 1024ULL;
   const uint64_t lookahead =
-      (s->segment_cap_bytes >= 32ULL * kGiB) ? (2ULL * kGiB) : (1ULL * kGiB);
+      (s->segment_cap_bytes >= 32ULL * kGiB) ? (4ULL * kGiB) : (1ULL * kGiB);
   uint64_t cur_prealloc =
       __atomic_load_n(&s->seg_preallocated_bytes, __ATOMIC_ACQUIRE);
   int proactive = 0;
@@ -2989,15 +2993,15 @@ int mf_kvstore_put_aligned(mf_kvstore_t* store, const mf_kv_key_v1* key,
   uint32_t payload_crc = 0U;
   if (no_header) {
     /* Ephemeral fast-spill mode: zero 4 KiB header write, zero CPU CRC32C, exact
-     * 4 KiB-aligned payload offsets (e.g. 0, 16 MiB, 32 MiB, ...), 4 MiB stripes,
+     * 4 KiB-aligned payload offsets (e.g. 0, 16 MiB, 32 MiB, ...), 2 MiB write stripes,
      * single-syscall mf_blockio_exec_sync batch! */
     if (len > 0U) {
       const uint64_t full_blocks = align_down_u64((uint64_t)len, MF_KVSTORE_ALIGN);
       const uint32_t tail_bytes = (uint32_t)((uint64_t)len - full_blocks);
       const uint32_t n_full =
           (full_blocks > 0ULL)
-              ? (uint32_t)((full_blocks + MF_KVSTORE_EPHEMERAL_STRIPE_BYTES - 1ULL) /
-                           MF_KVSTORE_EPHEMERAL_STRIPE_BYTES)
+              ? (uint32_t)((full_blocks + MF_KVSTORE_EPHEMERAL_WRITE_STRIPE_BYTES - 1ULL) /
+                           MF_KVSTORE_EPHEMERAL_WRITE_STRIPE_BYTES)
               : 0U;
       const uint32_t n_tail = (tail_bytes > 0U) ? 1U : 0U;
       const uint32_t n_pay_sqes = n_full + n_tail;
@@ -3026,8 +3030,8 @@ int mf_kvstore_put_aligned(mf_kvstore_t* store, const mf_kv_key_v1* key,
       uint64_t off = 0ULL;
       for (uint32_t i = 0U; i < n_full; ++i) {
         const uint64_t rem = full_blocks - off;
-        const uint32_t chunk = (rem > MF_KVSTORE_EPHEMERAL_STRIPE_BYTES)
-                                   ? MF_KVSTORE_EPHEMERAL_STRIPE_BYTES
+        const uint32_t chunk = (rem > MF_KVSTORE_EPHEMERAL_WRITE_STRIPE_BYTES)
+                                   ? MF_KVSTORE_EPHEMERAL_WRITE_STRIPE_BYTES
                                    : (uint32_t)rem;
         reqs[i].file_offset = write_off + off;
         reqs[i].buffer = pay_base + off;
@@ -3402,7 +3406,7 @@ int mf_kvstore_get_aligned(mf_kvstore_t* store, const mf_kv_key_v1* key,
   uint64_t payload_aligned =
       align_up_u64((uint64_t)e_snap.payload_len, MF_KVSTORE_ALIGN);
 
-  /* Ephemeral headerless/no-CRC fast read path: 4 MiB stripes + single-syscall
+  /* Ephemeral headerless/no-CRC fast read path: 1 MiB read stripes + single-syscall
    * mf_blockio_exec_sync, zero header read, zero CRC! */
   if (e_snap.no_header) {
     if (e_snap.payload_len == 0U) {
@@ -3424,8 +3428,8 @@ int mf_kvstore_get_aligned(mf_kvstore_t* store, const mf_kv_key_v1* key,
           (uint32_t)((uint64_t)e_snap.payload_len - full_blocks);
       const uint32_t n_full =
           (full_blocks > 0ULL)
-              ? (uint32_t)((full_blocks + MF_KVSTORE_EPHEMERAL_STRIPE_BYTES - 1ULL) /
-                           MF_KVSTORE_EPHEMERAL_STRIPE_BYTES)
+              ? (uint32_t)((full_blocks + MF_KVSTORE_EPHEMERAL_READ_STRIPE_BYTES - 1ULL) /
+                           MF_KVSTORE_EPHEMERAL_READ_STRIPE_BYTES)
               : 0U;
       const uint32_t n_sqes = n_full + 1U;
       mf_kv_chunk_req_v1 stack_reqs[MF_KVSTORE_WAVE_MAX_SQES + 1U];
@@ -3449,8 +3453,8 @@ int mf_kvstore_get_aligned(mf_kvstore_t* store, const mf_kv_key_v1* key,
       uint64_t off = 0ULL;
       for (uint32_t i = 0U; i < n_full; ++i) {
         const uint64_t rem = full_blocks - off;
-        const uint32_t chunk = (rem > MF_KVSTORE_EPHEMERAL_STRIPE_BYTES)
-                                   ? MF_KVSTORE_EPHEMERAL_STRIPE_BYTES
+        const uint32_t chunk = (rem > MF_KVSTORE_EPHEMERAL_READ_STRIPE_BYTES)
+                                   ? MF_KVSTORE_EPHEMERAL_READ_STRIPE_BYTES
                                    : (uint32_t)rem;
         reqs[i].file_offset = e_snap.offset + off;
         reqs[i].buffer = dst_base + off;
