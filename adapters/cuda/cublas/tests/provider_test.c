@@ -54,6 +54,10 @@ MF_CUBLAS_ABI_API cublasStatus_t cublasSgetrsBatched(cublasHandle_t handle, cubl
 MF_CUBLAS_ABI_API cublasStatus_t cublasSgeqrfBatched(cublasHandle_t handle, int m, int n,
                                                      float* const A[], int lda, float* const Tau[],
                                                      int* info, int batchSize);
+MF_CUBLAS_ABI_API cublasStatus_t cublasSgelsBatched(cublasHandle_t handle, cublasOperation_t trans,
+                                                    int m, int n, int nrhs, float* const A[],
+                                                    int lda, float* const C[], int ldc, int* info,
+                                                    int* devInfoArray, int batchSize);
 
 int main(int argc, char** argv) {
   (void)argc;
@@ -847,6 +851,108 @@ int main(int argc, char** argv) {
         }
       }
       (void)dlclose(cublas_dl);
+    }
+    /* Batch 123: cublasSgelsBatched (square, overdetermined m>n, heap >64, devInfoArray NULL/non-NULL,
+       zero-size, validation) + cublasDotEx FP16/BF16 & mixed-F32 (HOST & DEVICE modes). */
+    {
+      float* const* dev_a_contig = (float* const*)(uintptr_t)UINT64_C(0x40003000);
+      float* const* dev_c_contig = (float* const*)(uintptr_t)UINT64_C(0x40004000);
+      float* const* dev_a_noncontig = (float* const*)(uintptr_t)UINT64_C(0x40000000);
+      float* const* dev_c_noncontig = (float* const*)(uintptr_t)UINT64_C(0x40001000);
+      int* dev_info = (int*)(uintptr_t)UINT64_C(0x50000600);
+      int host_info = -99;
+      if ((host_info = -99,
+           cublasSgelsBatched(handle, CUBLAS_OP_N, 4, 4, 2, dev_a_contig, 4, dev_c_contig, 4,
+                              &host_info, dev_info, 3) != CUBLAS_STATUS_SUCCESS) ||
+          host_info != 0 ||
+          (host_info = -88,
+           cublasSgelsBatched(handle, CUBLAS_OP_N, 6, 4, 2, dev_a_noncontig, 8, dev_c_noncontig, 8,
+                              &host_info, NULL, 3) != CUBLAS_STATUS_SUCCESS) ||
+          host_info != 0 ||
+          (host_info = -77,
+           cublasSgelsBatched(handle, CUBLAS_OP_N, 4, 4, 2, dev_a_contig, 4, dev_c_contig, 4,
+                              &host_info, NULL, 70) != CUBLAS_STATUS_SUCCESS) ||
+          host_info != 0 ||
+          (host_info = -66,
+           cublasSgelsBatched(handle, CUBLAS_OP_N, 4, 4, 2, NULL, 4, NULL, 4, &host_info, NULL,
+                              0) != CUBLAS_STATUS_SUCCESS) ||
+          host_info != 0 ||
+          (host_info = -55,
+           cublasSgelsBatched(handle, CUBLAS_OP_N, 4, 4, 0, NULL, 4, NULL, 4, &host_info, dev_info,
+                              2) != CUBLAS_STATUS_SUCCESS) ||
+          host_info != 0 ||
+          cublasSgelsBatched(handle, CUBLAS_OP_N, 3, 4, 2, dev_a_contig, 4, dev_c_contig, 4,
+                             &host_info, NULL, 2) != CUBLAS_STATUS_INVALID_VALUE ||
+          cublasSgelsBatched(handle, CUBLAS_OP_T, 4, 4, 2, dev_a_contig, 4, dev_c_contig, 4,
+                             &host_info, NULL, 2) != CUBLAS_STATUS_NOT_SUPPORTED ||
+          cublasSgelsBatched(handle, (cublasOperation_t)99, 4, 4, 2, dev_a_contig, 4, dev_c_contig,
+                             4, &host_info, NULL, 2) != CUBLAS_STATUS_INVALID_VALUE ||
+          cublasSgelsBatched(handle, CUBLAS_OP_N, 4, 4, 2, dev_a_contig, 3, dev_c_contig, 4,
+                             &host_info, NULL, 2) != CUBLAS_STATUS_INVALID_VALUE ||
+          cublasSgelsBatched(handle, CUBLAS_OP_N, 4, 4, 2, dev_a_contig, 4, dev_c_contig, 3,
+                             &host_info, NULL, 2) != CUBLAS_STATUS_INVALID_VALUE ||
+          cublasSgelsBatched(handle, CUBLAS_OP_N, 4, 4, 2, dev_a_contig, 4, dev_c_contig, 4, NULL,
+                             NULL, 2) != CUBLAS_STATUS_INVALID_VALUE ||
+          cublasSgelsBatched(NULL, CUBLAS_OP_N, 4, 4, 2, dev_a_contig, 4, dev_c_contig, 4,
+                             &host_info, NULL, 2) != CUBLAS_STATUS_NOT_INITIALIZED) {
+        return 29;
+      }
+      {
+        const cudaDataType_t kBf16 = (cudaDataType_t)14;
+        uint16_t h16_out = 0U;
+        uint16_t bf16_out = 0U;
+        float f32_out = 0.0F;
+        void* dev_res = (void*)(uintptr_t)UINT64_C(0x50000700);
+        if (cublasSetPointerMode_v2(handle, CUBLAS_POINTER_MODE_HOST) != CUBLAS_STATUS_SUCCESS ||
+            cublasDotEx(handle, 8, left, CUDA_R_16F, 1, right, CUDA_R_16F, 1, &h16_out, CUDA_R_16F,
+                        CUDA_R_32F) != CUBLAS_STATUS_SUCCESS ||
+            h16_out != UINT16_C(0x3e00) ||
+            cublasDotEx(handle, 5, left, CUDA_R_16F, 2, right, CUDA_R_16F, 3, &h16_out, CUDA_R_16F,
+                        CUDA_R_16F) != CUBLAS_STATUS_SUCCESS ||
+            h16_out != UINT16_C(0x3e00) ||
+            cublasDotEx(handle, 0, NULL, CUDA_R_16F, 1, NULL, CUDA_R_16F, 1, &h16_out, CUDA_R_16F,
+                        CUDA_R_32F) != CUBLAS_STATUS_SUCCESS ||
+            h16_out != UINT16_C(0) ||
+            cublasDotEx(handle, 8, left, kBf16, 1, right, kBf16, 1, &bf16_out, kBf16, CUDA_R_32F) !=
+                CUBLAS_STATUS_SUCCESS ||
+            bf16_out != UINT16_C(0x3fc0) ||
+            cublasDotEx(handle, 8, left, kBf16, 2, right, kBf16, 1, &bf16_out, kBf16, kBf16) !=
+                CUBLAS_STATUS_SUCCESS ||
+            bf16_out != UINT16_C(0x3fc0) ||
+            cublasDotEx(handle, 0, NULL, kBf16, 1, NULL, kBf16, 1, &bf16_out, kBf16, CUDA_R_32F) !=
+                CUBLAS_STATUS_SUCCESS ||
+            bf16_out != UINT16_C(0) ||
+            /* Mixed FP16/BF16 inputs -> FP32 result. */
+            cublasDotEx(handle, 8, left, CUDA_R_16F, 1, right, CUDA_R_16F, 1, &f32_out, CUDA_R_32F,
+                        CUDA_R_32F) != CUBLAS_STATUS_SUCCESS ||
+            f32_out != 1.5F ||
+            (f32_out = 0.0F,
+             cublasDotEx(handle, 8, left, kBf16, 1, right, kBf16, 1, &f32_out, CUDA_R_32F,
+                         CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) ||
+            f32_out != 1.5F ||
+            cublasDotEx(handle, 0, NULL, kBf16, 1, NULL, kBf16, 1, &f32_out, CUDA_R_32F,
+                        CUDA_R_32F) != CUBLAS_STATUS_SUCCESS ||
+            f32_out != 0.0F ||
+            /* DEVICE pointer mode for FP16, BF16, and mixed F32. */
+            cublasSetPointerMode_v2(handle, CUBLAS_POINTER_MODE_DEVICE) != CUBLAS_STATUS_SUCCESS ||
+            cublasDotEx(handle, 8, left, CUDA_R_16F, 1, right, CUDA_R_16F, 1, dev_res, CUDA_R_16F,
+                        CUDA_R_32F) != CUBLAS_STATUS_SUCCESS ||
+            cublasDotEx(handle, 8, left, kBf16, 1, right, kBf16, 1, dev_res, kBf16, CUDA_R_32F) !=
+                CUBLAS_STATUS_SUCCESS ||
+            cublasDotEx(handle, 8, left, kBf16, 1, right, kBf16, 1, dev_res, CUDA_R_32F,
+                        CUDA_R_32F) != CUBLAS_STATUS_SUCCESS ||
+            cublasDotEx(handle, 0, NULL, kBf16, 1, NULL, kBf16, 1, dev_res, kBf16, CUDA_R_32F) !=
+                CUBLAS_STATUS_SUCCESS ||
+            cublasSetPointerMode_v2(handle, CUBLAS_POINTER_MODE_HOST) != CUBLAS_STATUS_SUCCESS ||
+            cublasDotEx(handle, 8, left, CUDA_R_16F, 0, right, CUDA_R_16F, 1, &h16_out, CUDA_R_16F,
+                        CUDA_R_32F) != CUBLAS_STATUS_INVALID_VALUE ||
+            cublasDotEx(handle, 8, left, CUDA_R_16F, 1, right, kBf16, 1, &h16_out, CUDA_R_16F,
+                        CUDA_R_32F) != CUBLAS_STATUS_NOT_SUPPORTED ||
+            cublasDotEx(NULL, 8, left, kBf16, 1, right, kBf16, 1, &bf16_out, kBf16, CUDA_R_32F) !=
+                CUBLAS_STATUS_NOT_INITIALIZED) {
+          return 30;
+        }
+      }
     }
   }
   if (cublasLtMatmulPreferenceDestroy(lt_preference) != CUBLAS_STATUS_SUCCESS ||

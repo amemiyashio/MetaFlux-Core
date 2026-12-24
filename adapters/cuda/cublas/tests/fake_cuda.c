@@ -508,7 +508,15 @@ int cuLaunchKernel(void* function, unsigned int grid_x, unsigned int grid_y, uns
       {
         const int slot = mf_fake_alloc_slot(dst_addr);
         if (ok != 0 && epilogue == UINT32_C(0) && rows == 1U && cols == 1U && slot >= 0) {
-          mf_fake_alloc_scratch[slot] = (float)inner + 0.5F;
+          if (function == (void*)(uintptr_t)UINT64_C(0x46554e03)) {
+            const uint16_t h16_val = UINT16_C(0x3e00); /* 1.5h */
+            (void)memcpy(&mf_fake_alloc_scratch[slot], &h16_val, sizeof(h16_val));
+          } else if (function == (void*)(uintptr_t)UINT64_C(0x46554e08)) {
+            const uint16_t bf16_val = UINT16_C(0x3fc0); /* 1.5bf */
+            (void)memcpy(&mf_fake_alloc_scratch[slot], &bf16_val, sizeof(bf16_val));
+          } else {
+            mf_fake_alloc_scratch[slot] = (float)inner + 0.5F;
+          }
         }
       }
       return ok != 0 ? 0 : 1;
