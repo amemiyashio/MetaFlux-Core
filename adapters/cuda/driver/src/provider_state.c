@@ -48,12 +48,23 @@ mf_cuda_state mf_cuda_global = {.lock = ATOMIC_FLAG_INIT,
 static pthread_key_t mf_cuda_tls_key;
 static pthread_once_t mf_cuda_tls_once = PTHREAD_ONCE_INIT;
 static int mf_cuda_tls_key_status = -1;
+#if defined(__GNUC__) || defined(__clang__)
+static _Thread_local mf_cuda_tls_state* mf_cuda_tls_cached
+    __attribute__((tls_model("initial-exec"))) = (mf_cuda_tls_state*)0;
+#else
+static _Thread_local mf_cuda_tls_state* mf_cuda_tls_cached = (mf_cuda_tls_state*)0;
+#endif
 #if defined(METAFLUX_PROVIDER_TESTING)
 mf_cuda_direct_registration_override mf_cuda_test_direct_registration;
 #endif
 
+static void mf_cuda_tls_destructor(void* ptr) {
+  mf_cuda_tls_cached = (mf_cuda_tls_state*)0;
+  free(ptr);
+}
+
 static void mf_cuda_make_tls_key(void) {
-  mf_cuda_tls_key_status = pthread_key_create(&mf_cuda_tls_key, free);
+  mf_cuda_tls_key_status = pthread_key_create(&mf_cuda_tls_key, mf_cuda_tls_destructor);
 }
 
 static void* mf_cuda_heap_calloc(size_t count, size_t size) {
@@ -69,7 +80,10 @@ static void* mf_cuda_heap_malloc(size_t size) {
 }
 
 mf_cuda_tls_state* mf_cuda_thread_state(uint32_t create) {
-  mf_cuda_tls_state* state = (mf_cuda_tls_state*)0;
+  mf_cuda_tls_state* state = mf_cuda_tls_cached;
+  if (state != (mf_cuda_tls_state*)0) {
+    return state;
+  }
   if (pthread_once(&mf_cuda_tls_once, mf_cuda_make_tls_key) != 0 || mf_cuda_tls_key_status != 0) {
     return (mf_cuda_tls_state*)0;
   }
@@ -82,6 +96,7 @@ mf_cuda_tls_state* mf_cuda_thread_state(uint32_t create) {
     }
     state->queue_context_index = MF_CUDA_INDEX_NONE;
   }
+  mf_cuda_tls_cached = state;
   return state;
 }
 
@@ -266,22 +281,21 @@ uint64_t mf_cuda_next_id_locked(void) {
 }
 
 CUresult mf_cuda_next_request_locked(uint64_t* out_request_id) {
-  uint64_t current = UINT64_C(0);
   if (out_request_id == (uint64_t*)0) {
     return CUDA_ERROR_INVALID_VALUE;
   }
-  current = mf_atomic_load_u64_acquire(&mf_cuda_global.next_request);
-  for (;;) {
-    uint64_t expected = current;
-    if (current == UINT64_MAX) {
+  if (atomic_load_explicit(&mf_cuda_global.next_request, memory_order_relaxed) == UINT64_MAX) {
+    return CUDA_ERROR_OUT_OF_MEMORY;
+  }
+  {
+    const uint64_t prev =
+        atomic_fetch_add_explicit(&mf_cuda_global.next_request, UINT64_C(1), memory_order_relaxed);
+    if (prev == UINT64_MAX) {
+      atomic_store_explicit(&mf_cuda_global.next_request, UINT64_MAX, memory_order_relaxed);
       return CUDA_ERROR_OUT_OF_MEMORY;
     }
-    if (mf_atomic_compare_exchange_u64_seq_cst(&mf_cuda_global.next_request, &expected,
-                                               current + UINT64_C(1))) {
-      *out_request_id = current + UINT64_C(1);
-      return CUDA_SUCCESS;
-    }
-    current = expected;
+    *out_request_id = prev + UINT64_C(1);
+    return CUDA_SUCCESS;
   }
 }
 
@@ -1290,9 +1304,11 @@ void mf_cuda_close_locked(void) {
   (void)memset(mf_cuda_global.copy_cache, 0, sizeof(mf_cuda_global.copy_cache));
   mf_cuda_argument_cache_hash_clear_locked();
   mf_cuda_memory_addr_hash_clear_locked();
+  mf_cuda_pending_tables_clear_locked();
   mf_cuda_global.argument_cache_clock = UINT32_C(0);
   atomic_store_explicit(&mf_cuda_global.pending_bound, UINT32_C(0), memory_order_release);
   atomic_store_explicit(&mf_cuda_global.pending_slot_hint, UINT32_C(0), memory_order_release);
+  atomic_store_explicit(&mf_cuda_global.completion_ready_count, UINT32_C(0), memory_order_release);
   atomic_store_explicit(&mf_cuda_global.argument_cache_bound, UINT32_C(0), memory_order_release);
   atomic_store_explicit(&mf_cuda_global.copy_cache_bound, UINT32_C(0), memory_order_release);
   mf_cuda_global.visible_devices = (uint32_t*)0;
@@ -1412,6 +1428,8 @@ CUresult mf_cuda_initialize_locked(void) {
   }
   mf_cuda_argument_cache_hash_clear_locked();
   mf_cuda_memory_addr_hash_clear_locked();
+  mf_cuda_pending_tables_clear_locked();
+  atomic_store_explicit(&mf_cuda_global.completion_ready_count, UINT32_C(0), memory_order_release);
   mf_cuda_global.argument_cache_clock = UINT32_C(0);
   mf_cuda_global.direct_host_copy_ready = UINT32_C(0);
   if (mf_cuda_global.transport.configured != UINT32_C(0)) {

@@ -1,0 +1,30 @@
+.version 9.0
+.target sm_70
+.address_size 64
+.visible .entry metaflux_general_gemv_decode(
+  .param .u64 destination,
+  .param .u64 left,
+  .param .u64 right,
+  .param .u64 bias,
+  .param .u32 element_count,
+  .param .u32 flags,
+  .param .u32 rows,
+  .param .u32 columns,
+  .param .u32 inner,
+  .param .u32 leading_left,
+  .param .u32 leading_right,
+  .param .u32 leading_destination,
+  .param .u32 alpha_bits,
+  .param .u32 beta_bits,
+  .param .u32 reserved0,
+  .param .u32 reserved1
+)
+{
+  .reg .u32 %r0;
+  .reg .u64 %rd<2>;
+  ld.param.u64 %rd0, [destination];
+  ld.param.u64 %rd1, [left];
+  ld.global.u32 %r0, [%rd1];
+  st.global.u32 [%rd0], %r0;
+  ret;
+}

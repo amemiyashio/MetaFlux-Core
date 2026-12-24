@@ -242,6 +242,7 @@ void mf_cuda_graph_reset_capture_state(void) {
     }
     (void)memset(&mf_cuda_stream_captures[index], 0, sizeof(mf_cuda_stream_captures[index]));
   }
+  atomic_store_explicit(&mf_cuda_global.active_graph_captures, UINT32_C(0), memory_order_release);
   mf_cuda_graph_unlock();
   for (index = UINT32_C(0); index < owned_count; ++index) {
     mf_cuda_graph_free(owned[index]);
@@ -261,6 +262,11 @@ void mf_cuda_graph_clear_stream_capture(uint32_t stream_index, uint32_t stream_g
     }
     (void)memset(&mf_cuda_stream_captures[stream_index], 0,
                  sizeof(mf_cuda_stream_captures[stream_index]));
+    if (atomic_load_explicit(&mf_cuda_global.active_graph_captures, memory_order_relaxed) !=
+        UINT32_C(0)) {
+      (void)atomic_fetch_sub_explicit(&mf_cuda_global.active_graph_captures, UINT32_C(1),
+                                      memory_order_release);
+    }
   }
   mf_cuda_graph_unlock();
   if (to_free != (mf_cuda_graph_t*)0) {
@@ -270,7 +276,9 @@ void mf_cuda_graph_clear_stream_capture(uint32_t stream_index, uint32_t stream_g
 
 int mf_cuda_graph_stream_is_capturing(uint32_t stream_index, uint32_t stream_generation) {
   int capturing = 0;
-  if (stream_index >= MF_CUDA_OBJECT_CAPACITY) {
+  if (stream_index >= MF_CUDA_OBJECT_CAPACITY ||
+      atomic_load_explicit(&mf_cuda_global.active_graph_captures, memory_order_acquire) ==
+          UINT32_C(0)) {
     return 0;
   }
   mf_cuda_graph_lock();
@@ -467,6 +475,8 @@ CUresult mf_cuda_stream_begin_capture(CUstream stream, CUstreamCaptureMode mode)
         entry->stream_generation == stream_generation) {
       result = CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED;
     } else {
+      const uint32_t was_active =
+          entry->status != (uint32_t)CU_STREAM_CAPTURE_STATUS_NONE ? UINT32_C(1) : UINT32_C(0);
       entry->status = (uint32_t)CU_STREAM_CAPTURE_STATUS_ACTIVE;
       entry->stream_generation = stream_generation;
       entry->mode = (uint32_t)mode;
@@ -474,6 +484,10 @@ CUresult mf_cuda_stream_begin_capture(CUstream stream, CUstreamCaptureMode mode)
       entry->capture_id = mf_cuda_graph_next_capture_id++;
       entry->graph = graph;
       graph = (mf_cuda_graph_t*)0;
+      if (was_active == UINT32_C(0)) {
+        (void)atomic_fetch_add_explicit(&mf_cuda_global.active_graph_captures, UINT32_C(1),
+                                        memory_order_release);
+      }
     }
   }
   mf_cuda_graph_unlock();
@@ -516,12 +530,18 @@ CUresult mf_cuda_stream_begin_capture_to_graph(CUstream stream, CUgraph target_g
         entry->stream_generation == stream_generation) {
       result = CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED;
     } else {
+      const uint32_t was_active =
+          entry->status != (uint32_t)CU_STREAM_CAPTURE_STATUS_NONE ? UINT32_C(1) : UINT32_C(0);
       entry->status = (uint32_t)CU_STREAM_CAPTURE_STATUS_ACTIVE;
       entry->stream_generation = stream_generation;
       entry->mode = (uint32_t)mode;
       entry->owns_graph = UINT32_C(0);
       entry->capture_id = mf_cuda_graph_next_capture_id++;
       entry->graph = graph;
+      if (was_active == UINT32_C(0)) {
+        (void)atomic_fetch_add_explicit(&mf_cuda_global.active_graph_captures, UINT32_C(1),
+                                        memory_order_release);
+      }
     }
   }
   mf_cuda_graph_unlock();
@@ -555,10 +575,20 @@ CUresult mf_cuda_stream_end_capture(CUstream stream, CUgraph* out_graph) {
         to_free = entry->graph;
       }
       (void)memset(entry, 0, sizeof(*entry));
+      if (atomic_load_explicit(&mf_cuda_global.active_graph_captures, memory_order_relaxed) !=
+          UINT32_C(0)) {
+        (void)atomic_fetch_sub_explicit(&mf_cuda_global.active_graph_captures, UINT32_C(1),
+                                        memory_order_release);
+      }
       result = CUDA_ERROR_STREAM_CAPTURE_INVALIDATED;
     } else {
       *out_graph = (CUgraph)(uintptr_t)entry->graph;
       (void)memset(entry, 0, sizeof(*entry));
+      if (atomic_load_explicit(&mf_cuda_global.active_graph_captures, memory_order_relaxed) !=
+          UINT32_C(0)) {
+        (void)atomic_fetch_sub_explicit(&mf_cuda_global.active_graph_captures, UINT32_C(1),
+                                        memory_order_release);
+      }
     }
   }
   mf_cuda_graph_unlock();

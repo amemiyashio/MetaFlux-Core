@@ -69,7 +69,7 @@ int mf_cuda_entry_trace_enabled(void);
 #define MF_CUDA_ARGUMENT_CACHE_CAPACITY UINT32_C(16384)
 #define MF_CUDA_ARGUMENT_CACHE_HASH_CAPACITY UINT32_C(32768)
 #define MF_CUDA_MEMORY_ADDR_HASH_CAPACITY UINT32_C(65536)
-#define MF_CUDA_MEMORY_MRU_CAPACITY UINT32_C(4)
+#define MF_CUDA_MEMORY_MRU_CAPACITY UINT32_C(8)
 #define MF_CUDA_COPY_CACHE_CAPACITY UINT32_C(64)
 #define MF_CUDA_BASELINE_CACHE_CAPACITY UINT32_C(64)
 #define MF_CUDA_LAUNCH_ARGUMENT_CAPACITY UINT32_C(64)
@@ -236,7 +236,8 @@ typedef struct mf_cuda_pending_slot {
   mf_cuda_pending pending;
   mf_client_completion_v1 completion;
   int32_t completion_result;
-  uint32_t reserved;
+  int16_t ctx_next_slot;
+  int16_t reserved;
 } mf_cuda_pending_slot;
 
 typedef struct mf_cuda_add_argument_block {
@@ -343,17 +344,22 @@ typedef struct mf_cuda_state {
   int32_t memory_addr_hash[MF_CUDA_MEMORY_ADDR_HASH_CAPACITY];
   mf_cuda_memory_range memory_ranges[MF_CUDA_MEMORY_CAPACITY];
   mf_cuda_memory_range memory_mru[MF_CUDA_MEMORY_MRU_CAPACITY];
+  _Atomic(int16_t) pending_req_slot[MF_CUDA_PENDING_CAPACITY];
+  int16_t ctx_pending_head[MF_CUDA_OBJECT_CAPACITY];
+  int16_t ctx_pending_tail[MF_CUDA_OBJECT_CAPACITY];
   uint32_t memory_range_count;
   uint32_t memory_mru_count;
+  uint32_t memory_mru_next;
   uint32_t memory_ranges_has_overlap;
   uint32_t memory_free_hint;
   uint32_t argument_cache_free_hint;
   uint32_t argument_cache_hash_ready;
   uint32_t memory_addr_hash_ready;
+  uint32_t pending_tables_ready;
   uint32_t argument_cache_gate;
   uint32_t memory_hash_gate;
   uint64_t next_id;
-  uint64_t next_request;
+  _Atomic(uint64_t) next_request;
   uint64_t next_address;
   uint64_t next_timeline;
   uint32_t next_ptds_stream_generation;
@@ -361,6 +367,8 @@ typedef struct mf_cuda_state {
   uint32_t argument_cache_clock;
   _Atomic(uint32_t) pending_bound;
   _Atomic(uint32_t) pending_slot_hint;
+  _Atomic(uint32_t) completion_ready_count;
+  _Atomic(uint32_t) active_graph_captures;
   _Atomic(uint32_t) argument_cache_bound;
   _Atomic(uint32_t) copy_cache_bound;
   _Atomic(uint32_t) async_error_count;
@@ -465,7 +473,10 @@ typedef struct mf_cuda_baseline_cache_entry {
 
 typedef struct mf_cuda_function_route_cache_entry {
   uint8_t is_vec_ew_grid; /* 0 = unknown, 1 = no, 2 = yes */
-  uint8_t reserved[3];
+  uint8_t sub_kind;       /* cached sub-classification for hot routes (mf_route_1/2/3) */
+  uint8_t sub_flags;      /* cached sub-route flags (dt / arity / variant) */
+  uint8_t sub_extra;      /* cached sub-route extra metadata */
+  uint32_t sub_scalar_bits; /* cached fixed scalar_bits (pow2/3/-2, rsqrt, no-eps logit) */
 } mf_cuda_function_route_cache_entry;
 
 typedef struct mf_cuda_module_mat_cache_entry {
@@ -550,6 +561,7 @@ CUresult mf_cuda_initialize_locked(void);
 CUresult mf_cuda_require_locked(void);
 
 /* Queueing, pending ring, async errors, and object lookups (provider_queue.c). */
+void mf_cuda_pending_tables_clear_locked(void);
 void mf_cuda_abandon_pending_locked(void);
 CUresult mf_cuda_take_async_error_locked(uint32_t context_index, uint32_t context_generation,
                                          uint32_t match_stream, uint32_t stream_index,
@@ -579,9 +591,15 @@ void mf_cuda_memory_addr_hash_remove_locked(uint32_t memory_index, uint64_t addr
 CUresult mf_cuda_activate_locked(mf_cuda_object* object, uint32_t type, uint32_t device_index,
                                  uint32_t owner_context);
 CUresult mf_cuda_validate_locked(const mf_cuda_object* object, uint32_t generation, uint32_t type);
+CUresult mf_cuda_validate_same_device_locked(const mf_cuda_object* object, uint32_t generation,
+                                             uint32_t type, const mf_cuda_object* context);
 CUresult mf_cuda_lookup_token_locked(void* token, uint64_t tag, uint32_t type,
                                      mf_cuda_object* objects, uint32_t* out_index,
                                      mf_cuda_object** out_object);
+CUresult mf_cuda_lookup_token_same_device_locked(void* token, uint64_t tag, uint32_t type,
+                                                 mf_cuda_object* objects,
+                                                 const mf_cuda_object* context,
+                                                 uint32_t* out_index, mf_cuda_object** out_object);
 CUresult mf_cuda_context_locked(CUcontext token, uint32_t* index, mf_cuda_object** context);
 CUresult mf_cuda_current_locked(uint32_t* index, mf_cuda_object** context);
 CUresult mf_cuda_stream_scope_locked(uint32_t context_index, const mf_cuda_object* context,
@@ -589,6 +607,8 @@ CUresult mf_cuda_stream_scope_locked(uint32_t context_index, const mf_cuda_objec
                                      uint32_t* stream_index, uint32_t* stream_generation,
                                      uint64_t* last_request);
 CUresult mf_cuda_stream_locked(CUstream token, uint32_t owner_context, mf_cuda_object** stream);
+CUresult mf_cuda_stream_same_device_locked(CUstream token, uint32_t owner_context,
+                                           const mf_cuda_object* context, mf_cuda_object** stream);
 CUresult mf_cuda_event_locked(CUevent token, mf_cuda_object** event);
 CUresult mf_cuda_memory_locked(CUdeviceptr pointer, size_t bytes, mf_cuda_object** memory,
                                uint64_t* offset);
