@@ -53,6 +53,8 @@ int cuModuleGetFunction(void** function, void* module, const char* name) {
     *function = (void*)(uintptr_t)UINT64_C(0x46554e07);
   } else if (strcmp(name, "metaflux_cublas_hgemm_bf16") == 0) {
     *function = (void*)(uintptr_t)UINT64_C(0x46554e08);
+  } else if (strcmp(name, "metaflux_cublas_trsm_f32") == 0) {
+    *function = (void*)(uintptr_t)UINT64_C(0x46554e09);
   } else {
     return 1;
   }
@@ -210,6 +212,35 @@ int cuLaunchKernel(void* function, unsigned int grid_x, unsigned int grid_y, uns
         mf_fake_dot_scratch = (float)n + 0.75F;
       }
       return 0;
+    }
+  }
+  if (function == (void*)(uintptr_t)UINT64_C(0x46554e09)) {
+    if (grid_y != 1U || grid_z != 1U || block_x != 128U || block_y != 1U || block_z != 1U ||
+        shared_memory_bytes != 0U || parameters == NULL || extra != NULL) {
+      return 1;
+    }
+    for (index = 0U; index < UINT32_C(8); ++index) {
+      if (parameters[index] == NULL) {
+        return 1;
+      }
+    }
+    {
+      const unsigned long long b_addr = *(const unsigned long long*)parameters[0];
+      const unsigned long long a_addr = *(const unsigned long long*)parameters[1];
+      const uint32_t flags = *(const uint32_t*)parameters[2];
+      const uint32_t m = *(const uint32_t*)parameters[3];
+      const uint32_t n = *(const uint32_t*)parameters[4];
+      const uint32_t lda = *(const uint32_t*)parameters[5];
+      const uint32_t ldb = *(const uint32_t*)parameters[6];
+      const uint32_t alpha_bits = *(const uint32_t*)parameters[7];
+      const uint32_t side = flags & UINT32_C(1);
+      const uint32_t k_a = (side == 0U) ? m : n;
+      const uint32_t expected_grid = (((side == 0U) ? n : m) + 127U) / 128U;
+      return (b_addr != 0ULL && a_addr != 0ULL && flags <= UINT32_C(15) && m > 0U && n > 0U &&
+              lda >= k_a && ldb >= m && grid_x == expected_grid &&
+              (alpha_bits & UINT32_C(0x7f800000)) != UINT32_C(0x7f800000))
+                 ? 0
+                 : 1;
     }
   }
   if (function == (void*)(uintptr_t)UINT64_C(0x46554e05) ||
