@@ -1907,6 +1907,9 @@ static CUdeviceptr mf_bn_scratch_ptr = (CUdeviceptr)0;
 static uint64_t mf_bn_scratch_bytes = UINT64_C(0);
 static uint32_t mf_bn_scratch_ctx_index = MF_CUDA_INDEX_NONE;
 static uint32_t mf_bn_scratch_ctx_gen = UINT32_C(0);
+static uint32_t mf_bn_scratch_mem_gen = UINT32_C(0);
+static uint64_t mf_bn_scratch_remote_id = UINT64_C(0);
+static uint64_t mf_bn_scratch_remote_gen = UINT64_C(0);
 static uint64_t mf_bn_scratch_runtime_ctx = UINT64_C(0);
 
 static CUresult mf_cuda_bn_scratch_locked(uint32_t context_index, const mf_cuda_object* context,
@@ -1921,6 +1924,9 @@ static CUresult mf_cuda_bn_scratch_locked(uint32_t context_index, const mf_cuda_
     mf_cuda_object* mem_rec = (mf_cuda_object*)0;
     uint64_t mem_off = UINT64_C(0);
     if (mf_cuda_memory_locked(mf_bn_scratch_ptr, min_bytes, &mem_rec, &mem_off) == CUDA_SUCCESS &&
+        mem_off == UINT64_C(0) && mem_rec->generation == mf_bn_scratch_mem_gen &&
+        mem_rec->remote_id == mf_bn_scratch_remote_id &&
+        mem_rec->remote_generation == mf_bn_scratch_remote_gen &&
         mf_cuda_memory_accessible_in_context(mem_rec, context_index) != 0) {
       *out_ptr = mf_bn_scratch_ptr;
       return CUDA_SUCCESS;
@@ -1936,12 +1942,18 @@ static CUresult mf_cuda_bn_scratch_locked(uint32_t context_index, const mf_cuda_
     if (mf_cuda_memory_locked(mf_bn_scratch_ptr, (size_t)0, &old_rec, &old_off) == CUDA_SUCCESS &&
         old_rec != (mf_cuda_object*)0 && old_off == UINT64_C(0) &&
         old_rec->owner_context == context_index &&
+        old_rec->generation == mf_bn_scratch_mem_gen &&
+        old_rec->remote_id == mf_bn_scratch_remote_id &&
+        old_rec->remote_generation == mf_bn_scratch_remote_gen &&
         (old_rec->flags & MF_CUDA_MEMORY_FLAG_MEMFD_BACKED) == UINT32_C(0)) {
       const uint32_t old_idx = (uint32_t)(old_rec - mf_cuda_global.memories);
       (void)mf_cuda_release_memory_locked(old_idx, old_rec);
     }
     mf_bn_scratch_ptr = (CUdeviceptr)0;
     mf_bn_scratch_bytes = UINT64_C(0);
+    mf_bn_scratch_mem_gen = UINT32_C(0);
+    mf_bn_scratch_remote_id = UINT64_C(0);
+    mf_bn_scratch_remote_gen = UINT64_C(0);
   }
   const size_t alloc_bytes = min_bytes > (size_t)1048576 ? min_bytes : (size_t)1048576;
   const uint64_t aligned_bytes = ((uint64_t)alloc_bytes + UINT64_C(255)) & ~UINT64_C(255);
@@ -1991,6 +2003,9 @@ static CUresult mf_cuda_bn_scratch_locked(uint32_t context_index, const mf_cuda_
   mf_bn_scratch_bytes = (uint64_t)alloc_bytes;
   mf_bn_scratch_ctx_index = context_index;
   mf_bn_scratch_ctx_gen = context->generation;
+  mf_bn_scratch_mem_gen = record->generation;
+  mf_bn_scratch_remote_id = record->remote_id;
+  mf_bn_scratch_remote_gen = record->remote_generation;
   mf_bn_scratch_runtime_ctx = mf_cuda_global.transport.runtime_context_id;
   *out_ptr = mf_bn_scratch_ptr;
   return CUDA_SUCCESS;
@@ -22775,13 +22790,28 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
               ((N <= 1U || dv_sm == (int64_t)(gv_bshd ? H * D : D)) &&
                (H <= 1U || dv_sh == (int64_t)(gv_bshd ? D : N * D)) &&
                (B <= 1U || dv_sb == (int64_t)H * (int64_t)N * (int64_t)D));
-          const int q_need_mat = (q_std_ok == 0);
-          const int k_need_mat = (k_std_ok == 0);
-          const int v_need_mat = (v_std_ok == 0);
-          const int go_need_mat = (go_std_ok == 0);
-          const int gq_scatter = (gq_std_ok == 0);
-          const int gk_scatter = (gk_std_ok == 0);
-          const int gv_scatter = (gv_std_ok == 0);
+          const int use_bwd_coopmat_pre =
+              (do_drop == UINT32_C(0) && (D == UINT32_C(64) || D == UINT32_C(128)) &&
+               M >= UINT32_C(16) && N >= UINT32_C(16));
+          const uint32_t hd_stride = H * D;
+          /* On RDNA3, BSHD row strides that are powers of 2 >= 1024 B (H*D >= 512)
+             cause 6-8x L1/L2 cache-set aliasing during FMHA bwd coopMatLoad at M/N >= 1024.
+             Materialize/scatter via contiguous BHSD (stride_m = D) for a net 2.4-5.7x win. */
+          const int bwd_force_bhsd =
+              (use_bwd_coopmat_pre != 0 && Hk == H && H > UINT32_C(1) &&
+               (M >= UINT32_C(1024) || N >= UINT32_C(1024)) &&
+               hd_stride >= UINT32_C(512) &&
+               (hd_stride & (hd_stride - UINT32_C(1))) == UINT32_C(0) &&
+               (q_bshd != 0U || k_bshd != 0U || v_bshd != 0U || go_bshd != 0U))
+                  ? 1
+                  : 0;
+          const int q_need_mat = (q_std_ok == 0) || (bwd_force_bhsd != 0 && q_bshd != 0U);
+          const int k_need_mat = (k_std_ok == 0) || (bwd_force_bhsd != 0 && k_bshd != 0U);
+          const int v_need_mat = (v_std_ok == 0) || (bwd_force_bhsd != 0 && v_bshd != 0U);
+          const int go_need_mat = (go_std_ok == 0) || (bwd_force_bhsd != 0 && go_bshd != 0U);
+          const int gq_scatter = (gq_std_ok == 0) || (bwd_force_bhsd != 0 && gq_bshd != 0U);
+          const int gk_scatter = (gk_std_ok == 0) || (bwd_force_bhsd != 0 && gk_bshd != 0U);
+          const int gv_scatter = (gv_std_ok == 0) || (bwd_force_bhsd != 0 && gv_bshd != 0U);
           if ((!q_need_mat || (q_sm >= 0 && q_sh >= 0 && q_sb >= 0)) &&
               (!k_need_mat || (k_sm >= 0 && k_sh >= 0 && k_sb >= 0)) &&
               (!v_need_mat || (v_sm >= 0 && v_sh >= 0 && v_sb >= 0)) &&
@@ -22789,13 +22819,14 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
               (!gq_scatter || (dq_sm >= 0 && dq_sh >= 0 && dq_sb >= 0)) &&
               (!gk_scatter || (dk_sm >= 0 && dk_sh >= 0 && dk_sb >= 0)) &&
               (!gv_scatter || (dv_sm >= 0 && dv_sh >= 0 && dv_sb >= 0))) {
-            if (q_need_mat != 0) q_bshd = 1U;
-            if (k_need_mat != 0) k_bshd = 1U;
-            if (v_need_mat != 0) v_bshd = 1U;
-            if (go_need_mat != 0) go_bshd = 1U;
-            if (gq_scatter != 0) gq_bshd = 1U;
-            if (gk_scatter != 0) gk_bshd = 1U;
-            if (gv_scatter != 0) gv_bshd = 1U;
+            const uint32_t mat_bshd = (bwd_force_bhsd != 0) ? 0U : 1U;
+            if (q_need_mat != 0) q_bshd = mat_bshd;
+            if (k_need_mat != 0) k_bshd = mat_bshd;
+            if (v_need_mat != 0) v_bshd = mat_bshd;
+            if (go_need_mat != 0) go_bshd = mat_bshd;
+            if (gq_scatter != 0) gq_bshd = mat_bshd;
+            if (gk_scatter != 0) gk_bshd = mat_bshd;
+            if (gv_scatter != 0) gv_bshd = mat_bshd;
             const uint64_t q_elems = (uint64_t)B * (uint64_t)H * (uint64_t)M * (uint64_t)D;
             const uint64_t k_elems = (uint64_t)B * (uint64_t)H * (uint64_t)N * (uint64_t)D;
             const uint32_t del_words = B * H * del_sh * UINT32_C(2);
@@ -22856,7 +22887,9 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
                 const uint64_t sp = (uint64_t)(B - 1U) * (uint64_t)s0 +
                                     (uint64_t)(M - 1U) * (uint64_t)s1 +
                                     (uint64_t)(H - 1U) * (uint64_t)s2 + (uint64_t)D;
-                const uint32_t dst_st[4] = {M * H * D, H * D, D, UINT32_C(1)};
+                const uint32_t dst_st[4] = {
+                    M * H * D, bwd_force_bhsd != 0 ? D : (H * D),
+                    bwd_force_bhsd != 0 ? (M * D) : D, UINT32_C(1)};
                 const uint32_t src_st[4] = {s0, s1, s2, UINT32_C(1)};
                 mf_subphase_init_strided_copy_4d(&subphases[nsp++], eff_q, q_ptr, (uint32_t)q_elems,
                                                  (uint32_t)sp, B, M, H, D, dst_st, src_st, 1,
@@ -22879,7 +22912,9 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
                                                    (uint32_t)k_elems, (uint32_t)sp, UINT32_C(5),
                                                    dims5, sst5, 1);
                 } else {
-                  const uint32_t dst_st[4] = {N * H * D, H * D, D, UINT32_C(1)};
+                  const uint32_t dst_st[4] = {
+                      N * H * D, bwd_force_bhsd != 0 ? D : (H * D),
+                      bwd_force_bhsd != 0 ? (N * D) : D, UINT32_C(1)};
                   const uint32_t src_st[4] = {s0, s1, s2, UINT32_C(1)};
                   mf_subphase_init_strided_copy_4d(&subphases[nsp++], eff_k, k_ptr,
                                                    (uint32_t)k_elems, (uint32_t)sp, B, N, H, D,
@@ -22903,7 +22938,9 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
                                                    (uint32_t)k_elems, (uint32_t)sp, UINT32_C(5),
                                                    dims5, sst5, 1);
                 } else {
-                  const uint32_t dst_st[4] = {N * H * D, H * D, D, UINT32_C(1)};
+                  const uint32_t dst_st[4] = {
+                      N * H * D, bwd_force_bhsd != 0 ? D : (H * D),
+                      bwd_force_bhsd != 0 ? (N * D) : D, UINT32_C(1)};
                   const uint32_t src_st[4] = {s0, s1, s2, UINT32_C(1)};
                   mf_subphase_init_strided_copy_4d(&subphases[nsp++], eff_v, v_ptr,
                                                    (uint32_t)k_elems, (uint32_t)sp, B, N, H, D,
@@ -22919,7 +22956,9 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
                 const uint64_t sp = (uint64_t)(B - 1U) * (uint64_t)s0 +
                                     (uint64_t)(M - 1U) * (uint64_t)s1 +
                                     (uint64_t)(H - 1U) * (uint64_t)s2 + (uint64_t)D;
-                const uint32_t dst_st[4] = {M * H * D, H * D, D, UINT32_C(1)};
+                const uint32_t dst_st[4] = {
+                    M * H * D, bwd_force_bhsd != 0 ? D : (H * D),
+                    bwd_force_bhsd != 0 ? (M * D) : D, UINT32_C(1)};
                 const uint32_t src_st[4] = {s0, s1, s2, UINT32_C(1)};
                 mf_subphase_init_strided_copy_4d(&subphases[nsp++], eff_go, do_ptr,
                                                  (uint32_t)q_elems, (uint32_t)sp, B, M, H, D,
@@ -23039,7 +23078,9 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
                                   (uint64_t)(M - 1U) * (uint64_t)s1 +
                                   (uint64_t)(H - 1U) * (uint64_t)s2 + (uint64_t)D;
               const uint32_t dst_st[4] = {s0, s1, s2, UINT32_C(1)};
-              const uint32_t src_st[4] = {M * H * D, H * D, D, UINT32_C(1)};
+              const uint32_t src_st[4] = {
+                  M * H * D, bwd_force_bhsd != 0 ? D : (H * D),
+                  bwd_force_bhsd != 0 ? (M * D) : D, UINT32_C(1)};
               mf_subphase_init_strided_copy_4d(&subphases[nsp++], dq_ptr, eff_gq, (uint32_t)sp,
                                                (uint32_t)q_elems, B, M, H, D, dst_st, src_st, 1,
                                                sp != q_elems ? UINT32_C(1) : UINT32_C(0));
@@ -23052,7 +23093,9 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
                                   (uint64_t)(N - 1U) * (uint64_t)s1 +
                                   (uint64_t)(H - 1U) * (uint64_t)s2 + (uint64_t)D;
               const uint32_t dst_st[4] = {s0, s1, s2, UINT32_C(1)};
-              const uint32_t src_st[4] = {N * H * D, H * D, D, UINT32_C(1)};
+              const uint32_t src_st[4] = {
+                  N * H * D, bwd_force_bhsd != 0 ? D : (H * D),
+                  bwd_force_bhsd != 0 ? (N * D) : D, UINT32_C(1)};
               mf_subphase_init_strided_copy_4d(&subphases[nsp++], dk_ptr, eff_gk, (uint32_t)sp,
                                                (uint32_t)k_elems, B, N, H, D, dst_st, src_st, 1,
                                                sp != k_elems ? UINT32_C(1) : UINT32_C(0));
@@ -23065,7 +23108,9 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
                                   (uint64_t)(N - 1U) * (uint64_t)s1 +
                                   (uint64_t)(H - 1U) * (uint64_t)s2 + (uint64_t)D;
               const uint32_t dst_st[4] = {s0, s1, s2, UINT32_C(1)};
-              const uint32_t src_st[4] = {N * H * D, H * D, D, UINT32_C(1)};
+              const uint32_t src_st[4] = {
+                  N * H * D, bwd_force_bhsd != 0 ? D : (H * D),
+                  bwd_force_bhsd != 0 ? (N * D) : D, UINT32_C(1)};
               mf_subphase_init_strided_copy_4d(&subphases[nsp++], dv_ptr, eff_gv, (uint32_t)sp,
                                                (uint32_t)k_elems, B, N, H, D, dst_st, src_st, 1,
                                                sp != k_elems ? UINT32_C(1) : UINT32_C(0));

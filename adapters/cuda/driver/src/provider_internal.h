@@ -73,7 +73,7 @@ int mf_cuda_entry_trace_enabled(void);
 #define MF_CUDA_H2D_STAGE_SLOTS UINT32_C(4)
 #define MF_CUDA_H2D_STAGE_MIN_BYTES (UINT64_C(1) * UINT64_C(1024) * UINT64_C(1024))
 #define MF_CUDA_H2D_STAGE_MAX_BYTES (UINT64_C(16) * UINT64_C(1024) * UINT64_C(1024))
-#define MF_CUDA_COPY_CACHE_CAPACITY UINT32_C(64)
+#define MF_CUDA_COPY_CACHE_CAPACITY UINT32_C(256)
 #define MF_CUDA_BASELINE_CACHE_CAPACITY UINT32_C(256)
 #define MF_CUDA_LAUNCH_ARGUMENT_CAPACITY UINT32_C(64)
 #define MF_CUDA_LAUNCH_BUFFER_CAPACITY UINT32_C(32)
@@ -276,6 +276,7 @@ typedef struct mf_cuda_copy_cache_entry {
   uint32_t context_generation;
   uint32_t memory_indices[2];
   uint32_t memory_generations[2];
+  _Atomic(uint32_t) last_use;
   uint32_t active;
 } mf_cuda_copy_cache_entry;
 
@@ -435,6 +436,7 @@ typedef struct mf_cuda_state {
   _Atomic(uint32_t) active_graph_captures;
   _Atomic(uint32_t) argument_cache_bound;
   _Atomic(uint32_t) copy_cache_bound;
+  _Atomic(uint32_t) copy_cache_clock;
   _Atomic(uint32_t) async_error_count;
   uint32_t memory_bound;
   uint32_t transport_error;
@@ -646,6 +648,8 @@ CUresult mf_cuda_submit_locked(const mf_cuda_command* command, mf_client_complet
 CUresult mf_cuda_drain_reference_locked(mf_cuda_reference_kind kind, uint32_t index,
                                         uint32_t generation);
 CUresult mf_cuda_drain_through_locked(uint64_t request_id);
+int mf_cuda_request_pending_locked(uint64_t request_id);
+int mf_cuda_copy_argument_in_pending_locked(uint64_t argument_id, uint64_t argument_generation);
 int mf_cuda_has_pending_stream_locked(uint32_t context_index, uint32_t context_generation,
                                       uint32_t stream_index, uint32_t stream_generation);
 uint32_t mf_cuda_free_slot(mf_cuda_object* objects);

@@ -822,6 +822,14 @@ CUresult cuPointerGetAttributes(unsigned int numAttributes, CUpointer_attribute*
   return CUDA_SUCCESS;
 }
 
+static void mf_cuda_h2d_stage_try_retire_locked(mf_cuda_h2d_stage_slot* slot) {
+  if (slot->last_request != UINT64_C(0) &&
+      mf_cuda_request_pending_locked(slot->last_request) == 0) {
+    slot->last_request = UINT64_C(0);
+    slot->used_bytes = UINT64_C(0);
+  }
+}
+
 static CUresult mf_cuda_copy_impl(uint32_t direction, CUdeviceptr destination_device,
                                   void* destination_host, CUdeviceptr source_device,
                                   const void* source_host, size_t bytes, CUstream stream,
@@ -1048,16 +1056,47 @@ static CUresult mf_cuda_copy_impl(uint32_t direction, CUdeviceptr destination_de
       slot_index = ring->next_slot % MF_CUDA_H2D_STAGE_SLOTS;
       slot = &ring->slots[slot_index];
       if (slot->active != UINT32_C(0) && slot->used_bytes > UINT64_C(0)) {
-        if (can_bump_pack != 0 && slot->used_bytes <= MF_CUDA_H2D_STAGE_MAX_BYTES &&
-            (uint64_t)bytes <= MF_CUDA_H2D_STAGE_MAX_BYTES - slot->used_bytes) {
-          stage_offset = slot->used_bytes;
-        } else {
-          /* Seal current slot for reuse at offset 0 on wraparound and advance. */
-          slot->used_bytes = UINT64_C(0);
-          slot_index = (slot_index + UINT32_C(1)) % MF_CUDA_H2D_STAGE_SLOTS;
-          ring->next_slot = slot_index;
-          slot = &ring->slots[slot_index];
-          stage_offset = UINT64_C(0);
+        mf_cuda_h2d_stage_try_retire_locked(slot);
+      }
+      if (slot->active != UINT32_C(0) && slot->used_bytes > UINT64_C(0)) {
+        /* When copying to offset 0 via registered memfd, prefer an idle slot at
+           stage_offset 0 (region_copy = 0, zero control IPCs) before bump-packing. */
+        if (use_shared_memfd != 0 && destination_offset == UINT64_C(0)) {
+          uint32_t probe = UINT32_C(1);
+          uint32_t chosen = MF_CUDA_H2D_STAGE_SLOTS;
+          for (probe = UINT32_C(1); probe < MF_CUDA_H2D_STAGE_SLOTS; ++probe) {
+            const uint32_t cand_idx = (slot_index + probe) % MF_CUDA_H2D_STAGE_SLOTS;
+            mf_cuda_h2d_stage_slot* cand = &ring->slots[cand_idx];
+            if (cand->active != UINT32_C(0)) {
+              mf_cuda_h2d_stage_try_retire_locked(cand);
+              if (cand->last_request == UINT64_C(0) && cand->used_bytes == UINT64_C(0)) {
+                chosen = cand_idx;
+                break;
+              }
+            } else if ((uint64_t)bytes >= MF_CUDA_H2D_STAGE_MIN_BYTES &&
+                       chosen == MF_CUDA_H2D_STAGE_SLOTS) {
+              chosen = cand_idx;
+            }
+          }
+          if (chosen < MF_CUDA_H2D_STAGE_SLOTS) {
+            slot_index = chosen;
+            ring->next_slot = chosen;
+            slot = &ring->slots[chosen];
+            stage_offset = UINT64_C(0);
+          }
+        }
+        if (slot->active != UINT32_C(0) && slot->used_bytes > UINT64_C(0)) {
+          if (can_bump_pack != 0 && slot->used_bytes <= MF_CUDA_H2D_STAGE_MAX_BYTES &&
+              (uint64_t)bytes <= MF_CUDA_H2D_STAGE_MAX_BYTES - slot->used_bytes) {
+            stage_offset = slot->used_bytes;
+          } else {
+            /* Seal current slot for reuse at offset 0 on wraparound and advance. */
+            slot->used_bytes = UINT64_C(0);
+            slot_index = (slot_index + UINT32_C(1)) % MF_CUDA_H2D_STAGE_SLOTS;
+            ring->next_slot = slot_index;
+            slot = &ring->slots[slot_index];
+            stage_offset = UINT64_C(0);
+          }
         }
       }
       if (slot->active == UINT32_C(0)) {
@@ -1101,10 +1140,13 @@ static CUresult mf_cuda_copy_impl(uint32_t direction, CUdeviceptr destination_de
             slot->host_generation != UINT64_C(0)) ||
            use_direct_stage != 0)) {
         if (stage_offset == UINT64_C(0) && slot->last_request != UINT64_C(0)) {
-          result = mf_cuda_drain_through_locked(slot->last_request);
-          if (result == CUDA_SUCCESS) {
-            slot->last_request = UINT64_C(0);
-            slot->used_bytes = UINT64_C(0);
+          mf_cuda_h2d_stage_try_retire_locked(slot);
+          if (slot->last_request != UINT64_C(0)) {
+            result = mf_cuda_drain_through_locked(slot->last_request);
+            if (result == CUDA_SUCCESS) {
+              slot->last_request = UINT64_C(0);
+              slot->used_bytes = UINT64_C(0);
+            }
           }
         }
         if (result == CUDA_SUCCESS) {
@@ -1220,7 +1262,8 @@ static CUresult mf_cuda_copy_impl(uint32_t direction, CUdeviceptr destination_de
     result = mf_cuda_copy_cache_acquire_locked(
         &arguments, context_index, context->generation, memory_indices, memory_generations,
         (direction == MF_CUDA_COPY_D2D ||
-         (use_persistent_host != UINT32_C(0) && use_staged_h2d == UINT32_C(0)))
+         (use_persistent_host != UINT32_C(0) && use_staged_h2d == UINT32_C(0)) ||
+         (use_staged_h2d != UINT32_C(0) && direct_host_copy == UINT32_C(0)))
             ? UINT32_C(1)
             : UINT32_C(0),
         &argument_id, &argument_generation, &argument_cached);

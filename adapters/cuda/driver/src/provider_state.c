@@ -1285,13 +1285,16 @@ CUresult mf_cuda_copy_cache_acquire_locked(
       atomic_load_explicit(&mf_cuda_global.copy_cache_bound, memory_order_acquire);
   uint32_t cache_index = UINT32_C(0);
   uint32_t free_index = MF_CUDA_COPY_CACHE_CAPACITY;
+  uint32_t victim_index = MF_CUDA_COPY_CACHE_CAPACITY;
+  uint32_t victim_last_use = UINT32_MAX;
+  int evicted = 0;
   CUresult result = CUDA_SUCCESS;
   *out_id = UINT64_C(0);
   *out_generation = UINT64_C(0);
   *out_cached = UINT32_C(0);
   if (cacheable != UINT32_C(0)) {
     for (cache_index = UINT32_C(0); cache_index < bound; ++cache_index) {
-      const mf_cuda_copy_cache_entry* entry = &mf_cuda_global.copy_cache[cache_index];
+      mf_cuda_copy_cache_entry* entry = &mf_cuda_global.copy_cache[cache_index];
       const uint32_t active = mf_atomic_load_u32_acquire(&entry->active);
       if (active == MF_CUDA_CACHE_FREE) {
         if (free_index == MF_CUDA_COPY_CACHE_CAPACITY) {
@@ -1300,16 +1303,60 @@ CUresult mf_cuda_copy_cache_acquire_locked(
         continue;
       }
       if (active == MF_CUDA_CACHE_READY && entry->context_index == context_index &&
-          entry->context_generation == context_generation &&
-          memcmp(&entry->block, block, MF_CUDA_COPY_ARGUMENT_SIZE) == 0) {
-        *out_id = entry->id;
-        *out_generation = entry->generation;
-        *out_cached = UINT32_C(1);
-        return CUDA_SUCCESS;
+          entry->context_generation == context_generation) {
+        if (memcmp(&entry->block, block, MF_CUDA_COPY_ARGUMENT_SIZE) == 0) {
+          const uint32_t tick =
+              atomic_fetch_add_explicit(&mf_cuda_global.copy_cache_clock, UINT32_C(1),
+                                        memory_order_relaxed) +
+              UINT32_C(1);
+          atomic_store_explicit(&entry->last_use, tick, memory_order_relaxed);
+          *out_id = entry->id;
+          *out_generation = entry->generation;
+          *out_cached = UINT32_C(1);
+          return CUDA_SUCCESS;
+        }
+        /* Eviction candidate must belong to caller's context (held under context gate)
+           and have no in-flight pending references. */
+        if (free_index == MF_CUDA_COPY_CACHE_CAPACITY &&
+            bound >= MF_CUDA_COPY_CACHE_CAPACITY) {
+          const uint32_t lu = atomic_load_explicit(&entry->last_use, memory_order_relaxed);
+          if ((victim_index == MF_CUDA_COPY_CACHE_CAPACITY ||
+               (int32_t)(lu - victim_last_use) < 0) &&
+              mf_cuda_copy_argument_in_pending_locked(entry->id, entry->generation) == 0) {
+            victim_index = cache_index;
+            victim_last_use = lu;
+          }
+        }
       }
     }
     if (free_index == MF_CUDA_COPY_CACHE_CAPACITY && bound < MF_CUDA_COPY_CACHE_CAPACITY) {
       free_index = bound;
+    }
+    if (free_index == MF_CUDA_COPY_CACHE_CAPACITY &&
+        victim_index != MF_CUDA_COPY_CACHE_CAPACITY) {
+      mf_cuda_copy_cache_entry* victim = &mf_cuda_global.copy_cache[victim_index];
+      uint32_t expected = MF_CUDA_CACHE_READY;
+      if (mf_atomic_compare_exchange_u32_seq_cst(&victim->active, &expected,
+                                                 MF_CUDA_CACHE_WRITING)) {
+        if (mf_cuda_copy_argument_in_pending_locked(victim->id, victim->generation) == 0) {
+          const CUresult rel_rc = mf_cuda_control_locked(
+              MF_CLIENT_CONTROL_ARGUMENT_BLOCK_RELEASE_V1, UINT16_C(0), victim->id,
+              victim->generation, (const void*)0, UINT64_C(0), (uint64_t*)0, (uint64_t*)0);
+          if (rel_rc == CUDA_SUCCESS) {
+            mf_cuda_memory_ref_dec(mf_cuda_global.memory_copy_cache_refs,
+                                   victim->memory_indices[0]);
+            mf_cuda_memory_ref_dec(mf_cuda_global.memory_copy_cache_refs,
+                                   victim->memory_indices[1]);
+            (void)memset(victim, 0, offsetof(mf_cuda_copy_cache_entry, active));
+            free_index = victim_index;
+            evicted = 1;
+          } else {
+            mf_atomic_store_u32_release(&victim->active, MF_CUDA_CACHE_READY);
+          }
+        } else {
+          mf_atomic_store_u32_release(&victim->active, MF_CUDA_CACHE_READY);
+        }
+      }
     }
   }
   result = mf_cuda_control_locked(
@@ -1319,9 +1366,12 @@ CUresult mf_cuda_copy_cache_acquire_locked(
   if (result == CUDA_SUCCESS && cacheable != UINT32_C(0) &&
       free_index != MF_CUDA_COPY_CACHE_CAPACITY) {
     mf_cuda_copy_cache_entry* entry = &mf_cuda_global.copy_cache[free_index];
-    uint32_t expected = MF_CUDA_CACHE_FREE;
-    if (!mf_atomic_compare_exchange_u32_seq_cst(&entry->active, &expected, MF_CUDA_CACHE_WRITING)) {
-      return result;
+    if (evicted == 0) {
+      uint32_t expected = MF_CUDA_CACHE_FREE;
+      if (!mf_atomic_compare_exchange_u32_seq_cst(&entry->active, &expected,
+                                                  MF_CUDA_CACHE_WRITING)) {
+        return result;
+      }
     }
     (void)memset(entry, 0, offsetof(mf_cuda_copy_cache_entry, active));
     entry->block = *block;
@@ -1333,11 +1383,21 @@ CUresult mf_cuda_copy_cache_acquire_locked(
     entry->memory_indices[1] = memory_indices[1];
     entry->memory_generations[0] = memory_generations[0];
     entry->memory_generations[1] = memory_generations[1];
+    {
+      const uint32_t tick =
+          atomic_fetch_add_explicit(&mf_cuda_global.copy_cache_clock, UINT32_C(1),
+                                    memory_order_relaxed) +
+          UINT32_C(1);
+      atomic_store_explicit(&entry->last_use, tick, memory_order_relaxed);
+    }
     mf_cuda_memory_ref_inc(mf_cuda_global.memory_copy_cache_refs, entry->memory_indices[0]);
     mf_cuda_memory_ref_inc(mf_cuda_global.memory_copy_cache_refs, entry->memory_indices[1]);
     mf_cuda_raise_bound(&mf_cuda_global.copy_cache_bound, free_index + UINT32_C(1));
     mf_atomic_store_u32_release(&entry->active, MF_CUDA_CACHE_READY);
     *out_cached = UINT32_C(1);
+  } else if (evicted != 0) {
+    mf_atomic_store_u32_release(&mf_cuda_global.copy_cache[free_index].active,
+                                MF_CUDA_CACHE_FREE);
   }
   return result;
 }

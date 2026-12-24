@@ -1159,6 +1159,48 @@ CUresult mf_cuda_drain_through_locked(uint64_t request_id) {
   }
 }
 
+int mf_cuda_request_pending_locked(uint64_t request_id) {
+  uint32_t pending_index = UINT32_C(0);
+  uint64_t tagged_state = UINT64_C(0);
+  if (request_id == UINT64_C(0) ||
+      mf_atomic_load_u32_acquire(&mf_cuda_global.pending_count) == UINT32_C(0)) {
+    return 0;
+  }
+  if (mf_cuda_completion_ring_has_ready_locked() != 0 ||
+      atomic_load_explicit(&mf_cuda_global.completion_ready_count, memory_order_acquire) !=
+          UINT32_C(0)) {
+    if (mf_cuda_poll_locked() != CUDA_SUCCESS) {
+      return 1;
+    }
+  }
+  if (mf_atomic_load_u32_acquire(&mf_cuda_global.pending_count) == UINT32_C(0)) {
+    return 0;
+  }
+  if (mf_cuda_pending_slot_for_request(request_id, &pending_index, &tagged_state) == 0) {
+    return 0;
+  }
+  return mf_cuda_pending_state(tagged_state) != MF_CUDA_PENDING_STATE_FREE ? 1 : 0;
+}
+
+int mf_cuda_copy_argument_in_pending_locked(uint64_t argument_id, uint64_t argument_generation) {
+  const uint32_t bound = atomic_load_explicit(&mf_cuda_global.pending_bound, memory_order_acquire);
+  uint32_t index = UINT32_C(0);
+  if (argument_id == UINT64_C(0) ||
+      mf_atomic_load_u32_acquire(&mf_cuda_global.pending_count) == UINT32_C(0)) {
+    return 0;
+  }
+  for (index = UINT32_C(0); index < bound; ++index) {
+    const mf_cuda_pending_slot* slot = &mf_cuda_global.pending[index];
+    const uint32_t state = mf_cuda_pending_state(mf_atomic_load_u64_acquire(&slot->tagged_state));
+    if (state != MF_CUDA_PENDING_STATE_FREE && state != MF_CUDA_PENDING_STATE_PREPARING &&
+        slot->pending.argument_id == argument_id &&
+        slot->pending.argument_generation == argument_generation) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
 int mf_cuda_has_pending_stream_locked(uint32_t context_index, uint32_t context_generation,
                                              uint32_t stream_index, uint32_t stream_generation) {
   if (mf_atomic_load_u32_acquire(&mf_cuda_global.pending_count) == UINT32_C(0)) {
