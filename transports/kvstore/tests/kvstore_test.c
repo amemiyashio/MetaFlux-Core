@@ -4361,6 +4361,129 @@ static void test_batch125_wave_read_erase_no_scan_and_ext_segregation(void) {
   }
 }
 
+typedef struct b126_tail_reader_ctx_s {
+  mf_kvstore_t* store;
+  mf_kv_key_v1 key;
+  void* dst;
+  uint32_t expected_len;
+  atomic_int failed;
+} b126_tail_reader_ctx_t;
+
+static void* b126_tail_reader_fn(void* arg) {
+  b126_tail_reader_ctx_t* c = (b126_tail_reader_ctx_t*)arg;
+  for (int i = 0; i < 6; ++i) {
+    uint32_t got = 0U;
+    int rc = mf_kvstore_get_aligned(c->store, &c->key, c->dst, c->expected_len, &got);
+    if (rc == MF_KV_ERR_NOT_FOUND) {
+      break;
+    }
+    if (rc != MF_KV_OK || got != c->expected_len) {
+      atomic_store(&c->failed, 1);
+      return NULL;
+    }
+  }
+  return NULL;
+}
+
+static void test_batch126_tail_rewind_gate_and_partial_exec_sync(void) {
+  char dir[256];
+  assert(make_temp_dir(dir, sizeof(dir), "b126") != NULL);
+
+  const uint64_t kCap128M = 128ULL * 1024ULL * 1024ULL;
+  const uint32_t k4M = 4U * 1024U * 1024U;
+  const uint32_t kPartial = (1U * 1024U * 1024U) + 1234U;
+  const size_t kPartialCap = align_up_4k(kPartial);
+
+  mf_nvme_optimal_config_v1 cfg =
+      make_test_cfg(MF_NVME_HEALTH_HEALTHY, MF_NVME_TIER_FULL_TIERED);
+  cfg.disk_quota_bytes = kCap128M;
+  cfg.daily_write_budget_bytes = 8192ULL * 1024ULL * 1024ULL;
+  mf_kvstore_opts_t opts;
+  mf_kvstore_opts_init_default(&opts, dir);
+  opts.explicit_config = &cfg;
+  opts.override_disk_quota_bytes = kCap128M;
+  opts.segment_cap_bytes = kCap128M;
+  opts.override_daily_write_budget_bytes = 8192ULL * 1024ULL * 1024ULL;
+  opts.ephemeral_no_crc = 1U;
+
+  mf_kvstore_t* store = NULL;
+  assert(mf_kvstore_open(&opts, &store) == MF_KV_OK);
+
+  void* src = NULL;
+  void* dst = NULL;
+  void* rdst = NULL;
+  assert(posix_memalign(&src, 4096U, k4M) == 0 && src != NULL);
+  assert(posix_memalign(&dst, 4096U, k4M) == 0 && dst != NULL);
+  assert(posix_memalign(&rdst, 4096U, k4M) == 0 && rdst != NULL);
+
+  /* 1. Ephemeral partial-tail exact-cap read via exec_sync (n_sqes <= 64). */
+  mf_kv_key_v1 k_anc = mf_kvstore_make_key(MF_KV_NS_MOE_EXPERT, 0xB1260ULL, "an", 2, 0, 0, 0);
+  mf_kv_key_v1 k_pt = mf_kvstore_make_key(MF_KV_NS_MOE_EXPERT, 0xB1260ULL, "pt", 2, 1, 0, 0);
+  mf_kv_key_v1 k_tail = mf_kvstore_make_key(MF_KV_NS_MOE_EXPERT, 0xB1260ULL, "tl", 2, 2, 0, 0);
+  mf_kv_key_v1 k_chk = mf_kvstore_make_key(MF_KV_NS_MOE_EXPERT, 0xB1260ULL, "ck", 2, 3, 0, 0);
+
+  fill_gen_pattern((uint8_t*)src, k4M, 0x15U);
+  assert(mf_kvstore_put_aligned(store, &k_anc, src, k4M) == MF_KV_OK);
+  fill_gen_pattern((uint8_t*)src, kPartial, 0x5AU);
+  assert(mf_kvstore_put_aligned(store, &k_pt, src, kPartial) == MF_KV_OK);
+
+  memset(dst, 0xDD, kPartialCap);
+  uint32_t got = 0U;
+  assert(mf_kvstore_get_aligned(store, &k_pt, dst, kPartial, &got) == MF_KV_OK);
+  assert(got == kPartial && memcmp(src, dst, kPartial) == 0);
+  assert(((const uint8_t*)dst)[kPartial] == 0xDDU);
+
+  /* 2. Concurrent tail-read + erase exercises tail_rewind_blocked gate cleanly;
+   *    following k4M write must reuse rewound tail right after k_anc + k_pt. */
+  const uint64_t expected_after_pt = (uint64_t)k4M + kPartialCap;
+  for (uint32_t iter = 0U; iter < 8U; ++iter) {
+    fill_gen_pattern((uint8_t*)src, k4M, (uint8_t)(0x70U + iter));
+    assert(mf_kvstore_put_aligned(store, &k_tail, src, k4M) == MF_KV_OK);
+
+    b126_tail_reader_ctx_t rctx;
+    memset(&rctx, 0, sizeof(rctx));
+    rctx.store = store;
+    rctx.key = k_tail;
+    rctx.dst = rdst;
+    rctx.expected_len = k4M;
+    atomic_init(&rctx.failed, 0);
+    pthread_t rt;
+    assert(pthread_create(&rt, NULL, b126_tail_reader_fn, &rctx) == 0);
+    assert(mf_kvstore_erase(store, &k_tail) == MF_KV_OK);
+    assert(pthread_join(rt, NULL) == 0);
+    assert(atomic_load(&rctx.failed) == 0);
+
+    fill_gen_pattern((uint8_t*)src, k4M, (uint8_t)(0x90U + iter));
+    assert(mf_kvstore_put_aligned(store, &k_chk, src, k4M) == MF_KV_OK);
+    char seg_path[512];
+    snprintf(seg_path, sizeof(seg_path), "%s/kvstore.seg", dir);
+    int sfd = open(seg_path, O_RDONLY);
+    assert(sfd >= 0);
+    uint8_t sample[64];
+    uint8_t expect[64];
+    assert(pread(sfd, sample, sizeof(sample), (off_t)expected_after_pt) ==
+           (ssize_t)sizeof(sample));
+    close(sfd);
+    fill_gen_pattern(expect, sizeof(expect), (uint8_t)(0x90U + iter));
+    assert(memcmp(sample, expect, sizeof(sample)) == 0);
+    assert(mf_kvstore_erase(store, &k_chk) == MF_KV_OK);
+  }
+
+  /* Anchor and partial-tail entries remain intact after rewind cycles. */
+  assert(mf_kvstore_get_aligned(store, &k_anc, dst, k4M, &got) == MF_KV_OK);
+  fill_gen_pattern((uint8_t*)src, k4M, 0x15U);
+  assert(got == k4M && memcmp(src, dst, k4M) == 0);
+  assert(mf_kvstore_get_aligned(store, &k_pt, dst, kPartial, &got) == MF_KV_OK);
+  fill_gen_pattern((uint8_t*)src, kPartial, 0x5AU);
+  assert(got == kPartial && memcmp(src, dst, kPartial) == 0);
+
+  free(rdst);
+  free(dst);
+  free(src);
+  mf_kvstore_close(store);
+  cleanup_dir(dir);
+}
+
 int main(void) {
   test_roundtrip_and_restart_persistence();
   test_quota_lru_and_tbw_budget_trip();
@@ -4386,6 +4509,7 @@ int main(void) {
   test_batch123_ordered_reservation_and_empty_truncate();
   test_batch124_8r_lanes_multi_tail_rewind_and_live_tail_shrink();
   test_batch125_wave_read_erase_no_scan_and_ext_segregation();
+  test_batch126_tail_rewind_gate_and_partial_exec_sync();
   printf("metaflux.transport.kvstore.unit: ALL PASSED\n");
   return 0;
 }

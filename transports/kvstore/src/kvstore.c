@@ -519,6 +519,7 @@ struct mf_kvstore {
   /* Ephemeral free-extent reuse pool sorted ascending by offset (protected under mu) */
   mf_kv_free_extent_t free_extents[MF_KVSTORE_MAX_FREE_EXTENTS];
   uint32_t free_extent_count;
+  uint8_t tail_rewind_blocked;
 };
 
 static int kv_key_equal(const mf_kv_key_v1* a, const mf_kv_key_v1* b);
@@ -671,6 +672,7 @@ static int kv_entry_overlaps_locked(const mf_kvstore_t* s, uint64_t off,
 
 static void kv_free_extents_clear_locked(mf_kvstore_t* s) {
   s->free_extent_count = 0U;
+  s->tail_rewind_blocked = 0U;
 }
 
 static void kv_free_extents_invalidate_range_locked(mf_kvstore_t* s,
@@ -741,6 +743,7 @@ static void kv_free_extents_invalidate_range_locked(mf_kvstore_t* s,
 }
 
 static void kv_free_extents_rewind_tail_locked(mf_kvstore_t* s) {
+  s->tail_rewind_blocked = 0U;
   if (!s->ephemeral_no_crc) {
     return;
   }
@@ -761,8 +764,11 @@ static void kv_free_extents_rewind_tail_locked(mf_kvstore_t* s) {
     const uint32_t idx = lo - 1U;
     const uint64_t ext_off = s->free_extents[idx].offset;
     const uint64_t ext_len = s->free_extents[idx].aligned_len;
-    if (ext_off + ext_len != s->write_head ||
-        kv_range_overlaps_active_io_locked(s, ext_off, ext_len)) {
+    if (ext_off + ext_len != s->write_head) {
+      break;
+    }
+    if (kv_range_overlaps_active_io_locked(s, ext_off, ext_len)) {
+      s->tail_rewind_blocked = 1U;
       break;
     }
     const uint64_t old_head = s->write_head;
@@ -949,7 +955,7 @@ static void kv_end_read_dma_locked(mf_kvstore_t* s, uint32_t rlane) {
     s->max_extent_end = 0ULL;
     s->free_slot_hint = 0U;
     kv_free_extents_clear_locked(s);
-  } else {
+  } else if (s->tail_rewind_blocked) {
     kv_free_extents_rewind_tail_locked(s);
   }
   if (s->read_waiters > 0U) {
@@ -1019,7 +1025,7 @@ static void kv_end_write_dma_locked(mf_kvstore_t* s, uint32_t wlane) {
     s->max_extent_end = 0ULL;
     s->free_slot_hint = 0U;
     kv_free_extents_clear_locked(s);
-  } else {
+  } else if (s->tail_rewind_blocked) {
     kv_free_extents_rewind_tail_locked(s);
   }
   if (s->write_waiters > 0U) {
@@ -3728,8 +3734,11 @@ int mf_kvstore_get_aligned(mf_kvstore_t* store, const mf_kv_key_v1* key,
       rbatch.results = statuses;
       rbatch.deadline_ns = 0ULL;
 
-      if (mf_blockio_submit(rbio, &rbatch) != 0 ||
-          mf_blockio_finish(rbio, &rbatch) != 0) {
+      if (((n_sqes <= 64U) ? mf_blockio_exec_sync(rbio, &rbatch)
+                           : ((mf_blockio_submit(rbio, &rbatch) != 0 ||
+                               mf_blockio_finish(rbio, &rbatch) != 0)
+                                  ? -1
+                                  : 0)) != 0) {
         io_rc = -1;
       } else {
         for (uint32_t i = 0U; i < n_sqes; ++i) {
@@ -3753,11 +3762,12 @@ int mf_kvstore_get_aligned(mf_kvstore_t* store, const mf_kv_key_v1* key,
       kv_release_read_lane(store, rlane);
       return MF_KV_ERR_IO;
     }
+    const uint64_t access_ns = now_monotonic_ns();
     pthread_mutex_lock(&store->mu);
     kv_end_read_dma_locked(store, rlane);
     if (store->entries[idx].occupied &&
         kv_key_equal(&store->entries[idx].key, key)) {
-      store->entries[idx].last_access_ns = now_monotonic_ns();
+      store->entries[idx].last_access_ns = access_ns;
     }
     store->hit_count++;
     store->bytes_read_total += e_snap.aligned_len;
