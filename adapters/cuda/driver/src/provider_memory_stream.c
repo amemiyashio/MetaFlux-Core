@@ -133,6 +133,8 @@ static CUresult mf_cuda_alloc_shared_memfd_locked(uint32_t context_index,
       record->host_owner_context = context_index;
       record->host_owner_generation = context->generation;
       mf_cuda_payload_initialize_empty(&payload);
+      atomic_store_explicit(&mf_cuda_global.memory_pending_refs[memory_index], UINT32_C(0),
+                            memory_order_release);
       if (memory_index + UINT32_C(1) > mf_cuda_global.memory_bound) {
         mf_cuda_global.memory_bound = memory_index + UINT32_C(1);
       }
@@ -176,6 +178,7 @@ CUresult mf_cuda_h2d_stage_release_context_locked(uint32_t context_index) {
     slot->host_id = UINT64_C(0);
     slot->host_generation = UINT64_C(0);
     slot->last_request = UINT64_C(0);
+    slot->used_bytes = UINT64_C(0);
     slot->active = UINT32_C(0);
   }
   ring->next_slot = UINT32_C(0);
@@ -197,6 +200,7 @@ void mf_cuda_h2d_stage_reset_local_locked(void) {
       slot->host_id = UINT64_C(0);
       slot->host_generation = UINT64_C(0);
       slot->last_request = UINT64_C(0);
+      slot->used_bytes = UINT64_C(0);
       slot->active = UINT32_C(0);
     }
     ring->next_slot = UINT32_C(0);
@@ -208,8 +212,17 @@ static CUresult mf_cuda_release_host_memory_locked(uint32_t memory_index, mf_cud
   CUresult result = CUDA_SUCCESS;
   const uint32_t is_memfd_backed =
       (record->flags & MF_CUDA_MEMORY_FLAG_MEMFD_BACKED) != UINT32_C(0) ? UINT32_C(1) : UINT32_C(0);
-  result = mf_cuda_drain_reference_locked(MF_CUDA_REFERENCE_MEMORY, memory_index,
-                                          record->generation);
+  if (mf_atomic_load_u32_acquire(&mf_cuda_global.pending_count) != UINT32_C(0) &&
+      (memory_index >= MF_CUDA_MEMORY_CAPACITY ||
+       atomic_load_explicit(&mf_cuda_global.memory_pending_refs[memory_index],
+                            memory_order_acquire) != UINT32_C(0))) {
+    result = mf_cuda_drain_reference_locked(MF_CUDA_REFERENCE_MEMORY, memory_index,
+                                            record->generation);
+  }
+  if (result == CUDA_SUCCESS && memory_index < MF_CUDA_MEMORY_CAPACITY) {
+    atomic_store_explicit(&mf_cuda_global.memory_pending_refs[memory_index], UINT32_C(0),
+                          memory_order_release);
+  }
   if (result == CUDA_SUCCESS) {
     result = mf_cuda_argument_cache_release_locked(MF_CUDA_ARGUMENT_CACHE_MEMORY, memory_index,
                                                    record->generation);
@@ -297,6 +310,8 @@ CUresult cuMemAlloc_v2(CUdeviceptr* device_pointer, size_t bytes) {
       mf_cuda_payload_initialize_empty(&record->host_payload);
       record->host_owner_context = MF_CUDA_INDEX_NONE;
       record->host_owner_generation = UINT32_C(0);
+      atomic_store_explicit(&mf_cuda_global.memory_pending_refs[memory_index], UINT32_C(0),
+                            memory_order_release);
       mf_cuda_global.next_address += aligned_bytes + MF_CUDA_ADDRESS_GUARD;
       if (memory_index + UINT32_C(1) > mf_cuda_global.memory_bound) {
         mf_cuda_global.memory_bound = memory_index + UINT32_C(1);
@@ -580,6 +595,8 @@ CUresult cuMemHostRegister(void* p, size_t bytesize, unsigned int Flags) {
         mf_cuda_payload_initialize_empty(&record->host_payload);
         record->host_owner_context = context_index;
         record->host_owner_generation = context->generation;
+        atomic_store_explicit(&mf_cuda_global.memory_pending_refs[memory_index], UINT32_C(0),
+                              memory_order_release);
         if (memory_index + UINT32_C(1) > mf_cuda_global.memory_bound) {
           mf_cuda_global.memory_bound = memory_index + UINT32_C(1);
         }
@@ -805,10 +822,11 @@ CUresult cuPointerGetAttributes(unsigned int numAttributes, CUpointer_attribute*
   return CUDA_SUCCESS;
 }
 
-static CUresult mf_cuda_copy(uint32_t direction, CUdeviceptr destination_device,
-                             void* destination_host, CUdeviceptr source_device,
-                             const void* source_host, size_t bytes, CUstream stream,
-                             uint32_t asynchronous, uint32_t per_thread_default) {
+static CUresult mf_cuda_copy_impl(uint32_t direction, CUdeviceptr destination_device,
+                                  void* destination_host, CUdeviceptr source_device,
+                                  const void* source_host, size_t bytes, CUstream stream,
+                                  uint32_t asynchronous, uint32_t per_thread_default,
+                                  uint32_t fill_mode, unsigned char fill_byte) {
   uint32_t context_index = 0;
   uint64_t destination_offset = 0;
   uint64_t source_offset = 0;
@@ -821,6 +839,9 @@ static CUresult mf_cuda_copy(uint32_t direction, CUdeviceptr destination_device,
   uint32_t use_persistent_host = UINT32_C(0);
   uint32_t use_staged_h2d = UINT32_C(0);
   uint32_t staged_slot_index = UINT32_C(0);
+  uint64_t staged_offset = UINT64_C(0);
+  uint64_t staged_aligned_bytes = UINT64_C(0);
+  int staged_can_bump = 0;
   uint32_t region_copy = UINT32_C(0);
   uint32_t must_drain = UINT32_C(0);
   uint32_t memory_indices[2] = {MF_CUDA_INDEX_NONE, MF_CUDA_INDEX_NONE};
@@ -846,7 +867,8 @@ static CUresult mf_cuda_copy(uint32_t direction, CUdeviceptr destination_device,
   if (bytes == (size_t)0) {
     return CUDA_SUCCESS;
   }
-  if ((direction == MF_CUDA_COPY_H2D && source_host == (const void*)0) ||
+  if ((direction == MF_CUDA_COPY_H2D && fill_mode == UINT32_C(0) &&
+       source_host == (const void*)0) ||
       (direction == MF_CUDA_COPY_D2H && destination_host == (void*)0)) {
     return CUDA_ERROR_INVALID_VALUE;
   }
@@ -912,11 +934,15 @@ static CUresult mf_cuda_copy(uint32_t direction, CUdeviceptr destination_device,
       void* dst_cpu = (direction == MF_CUDA_COPY_D2H)
                           ? destination_host
                           : (void*)((uint8_t*)destination_memory->host_ptr + destination_offset);
-      const void* src_cpu =
-          (direction == MF_CUDA_COPY_H2D)
-              ? source_host
-              : (const void*)((const uint8_t*)source_memory->host_ptr + source_offset);
-      (void)memmove(dst_cpu, src_cpu, bytes);
+      if (fill_mode != UINT32_C(0) && direction == MF_CUDA_COPY_H2D) {
+        (void)memset(dst_cpu, (int)fill_byte, bytes);
+      } else {
+        const void* src_cpu =
+            (direction == MF_CUDA_COPY_H2D)
+                ? source_host
+                : (const void*)((const uint8_t*)source_memory->host_ptr + source_offset);
+        (void)memmove(dst_cpu, src_cpu, bytes);
+      }
     }
     mf_client_payload_close_v1(&host_payload);
     mf_cuda_queue_unlock();
@@ -948,7 +974,8 @@ static CUresult mf_cuda_copy(uint32_t direction, CUdeviceptr destination_device,
   /* Real metafluxd zero-copy path for pinned/managed host buffers used with
      H2D/D2H against pure device memory: reuse the persistent kHostMemory handle
      directly so async copies stay non-blocking with zero staging memcpy. */
-  if (result == CUDA_SUCCESS && mf_cuda_global.transport.control == (void*)0 &&
+  if (result == CUDA_SUCCESS && fill_mode == UINT32_C(0) &&
+      mf_cuda_global.transport.control == (void*)0 &&
       mf_cuda_global.cdev_active == UINT32_C(0) && direction != MF_CUDA_COPY_D2D) {
     mf_cuda_object* candidate = (mf_cuda_object*)0;
     uint64_t candidate_offset = UINT64_C(0);
@@ -973,14 +1000,21 @@ static CUresult mf_cuda_copy(uint32_t direction, CUdeviceptr destination_device,
       }
     }
   }
-  /* Double-buffered 16 MiB persistent memfd async staging ring for qualifying
-     pageable H2D (1 MiB <= bytes <= 16 MiB): waits only for the target slot's
-     prior copy, copies into our persistent buffer, and submits with
-     must_drain = 0 so host prep and daemon copy/NVMe spill pipeline 100%. */
-  if (result == CUDA_SUCCESS && direction == MF_CUDA_COPY_H2D && asynchronous != UINT32_C(0) &&
+  /* 4-slot 16 MiB registered memfd H2D staging ring with bump-allocator packing:
+     - Prefers registered kHostMemory memfd (avoiding process_vm_readv double-copy).
+     - Async H2D & staged memset: packs 1 B .. 16 MiB into active slot at 64B alignment.
+     - Sync H2D (1 MiB .. 16 MiB): all validation already passed synchronously above;
+       copies caller's host buffer into slot synchronously and submits with must_drain=0. */
+  if (result == CUDA_SUCCESS && direction == MF_CUDA_COPY_H2D &&
       use_persistent_host == UINT32_C(0) && mf_cuda_global.cdev_active == UINT32_C(0) &&
-      (uint64_t)bytes >= MF_CUDA_H2D_STAGE_MIN_BYTES &&
-      (uint64_t)bytes <= MF_CUDA_H2D_STAGE_MAX_BYTES) {
+      (uint64_t)bytes <= MF_CUDA_H2D_STAGE_MAX_BYTES &&
+      (asynchronous != UINT32_C(0) || fill_mode != UINT32_C(0) ||
+       (uint64_t)bytes >= MF_CUDA_H2D_STAGE_MIN_BYTES)) {
+    const int can_copy_region =
+        ((mf_cuda_global.transport.negotiated_capabilities & MF_CLIENT_CAP_COPY_REGION_V1) !=
+         UINT64_C(0))
+            ? 1
+            : 0;
     const int use_direct_stage =
         (mf_cuda_global.direct_host_copy_ready != UINT32_C(0) &&
          (mf_cuda_global.transport.negotiated_capabilities & MF_CLIENT_CAP_DIRECT_HOST_COPY_V1) !=
@@ -988,27 +1022,42 @@ static CUresult mf_cuda_copy(uint32_t direction, CUdeviceptr destination_device,
             ? 1
             : 0;
     const int use_shared_memfd =
-        (use_direct_stage == 0 && mf_cuda_global.transport.control == (void*)0 &&
+        (mf_cuda_global.transport.control == (void*)0 &&
          mf_cuda_global.session.socket_fd >= 0 &&
-         (destination_offset == UINT64_C(0) ||
-          (mf_cuda_global.transport.negotiated_capabilities & MF_CLIENT_CAP_COPY_REGION_V1) !=
-              UINT64_C(0)))
+         (destination_offset == UINT64_C(0) || can_copy_region != 0))
             ? 1
             : 0;
     if (use_shared_memfd != 0 || use_direct_stage != 0) {
       mf_cuda_h2d_stage_ring* ring = &mf_cuda_global.h2d_stage[context_index];
       uint32_t slot_index = UINT32_C(0);
       mf_cuda_h2d_stage_slot* slot = (mf_cuda_h2d_stage_slot*)0;
+      const uint64_t aligned_bytes = ((uint64_t)bytes + UINT64_C(63)) & ~UINT64_C(63);
+      const int can_bump_pack = (use_shared_memfd == 0 || can_copy_region != 0) ? 1 : 0;
+      uint64_t stage_offset = UINT64_C(0);
       if (ring->context_generation != context->generation) {
         uint32_t si = UINT32_C(0);
         ring->next_slot = UINT32_C(0);
         ring->context_generation = context->generation;
         for (si = UINT32_C(0); si < MF_CUDA_H2D_STAGE_SLOTS; ++si) {
           ring->slots[si].last_request = UINT64_C(0);
+          ring->slots[si].used_bytes = UINT64_C(0);
         }
       }
       slot_index = ring->next_slot % MF_CUDA_H2D_STAGE_SLOTS;
       slot = &ring->slots[slot_index];
+      if (slot->active != UINT32_C(0) && slot->used_bytes > UINT64_C(0)) {
+        if (can_bump_pack != 0 && slot->used_bytes <= MF_CUDA_H2D_STAGE_MAX_BYTES &&
+            (uint64_t)bytes <= MF_CUDA_H2D_STAGE_MAX_BYTES - slot->used_bytes) {
+          stage_offset = slot->used_bytes;
+        } else {
+          /* Seal current slot for reuse at offset 0 on wraparound and advance. */
+          slot->used_bytes = UINT64_C(0);
+          slot_index = (slot_index + UINT32_C(1)) % MF_CUDA_H2D_STAGE_SLOTS;
+          ring->next_slot = slot_index;
+          slot = &ring->slots[slot_index];
+          stage_offset = UINT64_C(0);
+        }
+      }
       if (slot->active == UINT32_C(0)) {
         mf_client_payload_v1 new_payload;
         mf_cuda_payload_initialize_empty(&new_payload);
@@ -1036,6 +1085,7 @@ static CUresult mf_cuda_copy(uint32_t direction, CUdeviceptr destination_device,
             slot->host_id = reg_id;
             slot->host_generation = reg_gen;
             slot->last_request = UINT64_C(0);
+            slot->used_bytes = UINT64_C(0);
             slot->active = UINT32_C(1);
           } else {
             mf_client_payload_close_v1(&new_payload);
@@ -1048,31 +1098,45 @@ static CUresult mf_cuda_copy(uint32_t direction, CUdeviceptr destination_device,
           ((use_shared_memfd != 0 && slot->host_id != UINT64_C(0) &&
             slot->host_generation != UINT64_C(0)) ||
            use_direct_stage != 0)) {
-        if (slot->last_request != UINT64_C(0)) {
+        if (stage_offset == UINT64_C(0) && slot->last_request != UINT64_C(0)) {
           result = mf_cuda_drain_through_locked(slot->last_request);
           if (result == CUDA_SUCCESS) {
             slot->last_request = UINT64_C(0);
+            slot->used_bytes = UINT64_C(0);
           }
         }
         if (result == CUDA_SUCCESS) {
-          (void)memcpy(slot->payload.mapping, source_host, bytes);
+          uint8_t* stage_dst = (uint8_t*)slot->payload.mapping + stage_offset;
+          if (fill_mode != UINT32_C(0)) {
+            (void)memset(stage_dst, (int)fill_byte, bytes);
+          } else {
+            (void)memcpy(stage_dst, source_host, bytes);
+          }
           staged_ring = ring;
           staged_slot = slot;
           staged_slot_index = slot_index;
+          staged_offset = stage_offset;
+          staged_aligned_bytes = aligned_bytes;
+          staged_can_bump = can_bump_pack;
           use_staged_h2d = UINT32_C(1);
           if (use_shared_memfd != 0 && slot->host_id != UINT64_C(0) &&
               slot->host_generation != UINT64_C(0)) {
             use_persistent_host = UINT32_C(1);
             host_id = slot->host_id;
             host_generation = slot->host_generation;
-            source_offset = UINT64_C(0);
+            source_offset = stage_offset;
           } else {
             direct_host_copy = UINT32_C(1);
-            source_host = slot->payload.mapping;
+            source_host = (const void*)stage_dst;
           }
         }
       }
     }
+  }
+  if (result == CUDA_SUCCESS && fill_mode != UINT32_C(0) && use_staged_h2d == UINT32_C(0)) {
+    mf_client_payload_close_v1(&host_payload);
+    mf_cuda_queue_unlock();
+    return CUDA_ERROR_NOT_SUPPORTED;
   }
   if (result == CUDA_SUCCESS && use_persistent_host == UINT32_C(0) &&
       use_staged_h2d == UINT32_C(0) && mf_cuda_global.cdev_active == UINT32_C(0) &&
@@ -1190,9 +1254,9 @@ static CUresult mf_cuda_copy(uint32_t direction, CUdeviceptr destination_device,
       command.flags = UINT32_C(0);
     }
     pending.kind = (uint32_t)MF_CUDA_PENDING_COPY;
-    must_drain = asynchronous == UINT32_C(0) ||
-                         (direct_host_copy != UINT32_C(0) && direction == MF_CUDA_COPY_H2D &&
-                          use_staged_h2d == UINT32_C(0))
+    must_drain = (use_staged_h2d == UINT32_C(0) &&
+                  (asynchronous == UINT32_C(0) ||
+                   (direct_host_copy != UINT32_C(0) && direction == MF_CUDA_COPY_H2D)))
                      ? UINT32_C(1)
                      : UINT32_C(0);
     pending.defer_error = must_drain != UINT32_C(0) ? UINT32_C(0) : UINT32_C(1);
@@ -1239,13 +1303,27 @@ static CUresult mf_cuda_copy(uint32_t direction, CUdeviceptr destination_device,
       result = mf_cuda_drain_pending_below_locked(MF_CUDA_PENDING_CAPACITY - UINT32_C(16));
     }
     if (result == CUDA_SUCCESS) {
+      uint32_t pmi = UINT32_C(0);
+      for (pmi = UINT32_C(0); pmi < UINT32_C(2); ++pmi) {
+        if (pending.memory_indices[pmi] < MF_CUDA_MEMORY_CAPACITY) {
+          (void)atomic_fetch_add_explicit(&mf_cuda_global.memory_pending_refs[pending.memory_indices[pmi]],
+                                          UINT32_C(1), memory_order_acq_rel);
+        }
+      }
       result = mf_cuda_enqueue_locked(&command, &pending, &request_id);
     }
     if (result == CUDA_SUCCESS) {
       mf_cuda_payload_initialize_empty(&host_payload);
       if (staged_slot != (mf_cuda_h2d_stage_slot*)0) {
+        const uint64_t next_used = staged_offset + staged_aligned_bytes;
         staged_slot->last_request = request_id;
-        staged_ring->next_slot = (staged_slot_index + UINT32_C(1)) % MF_CUDA_H2D_STAGE_SLOTS;
+        if (next_used >= MF_CUDA_H2D_STAGE_MAX_BYTES || staged_can_bump == 0) {
+          staged_slot->used_bytes = UINT64_C(0);
+          staged_ring->next_slot = (staged_slot_index + UINT32_C(1)) % MF_CUDA_H2D_STAGE_SLOTS;
+        } else {
+          staged_slot->used_bytes = next_used;
+          staged_ring->next_slot = staged_slot_index;
+        }
       }
     }
   }
@@ -1277,6 +1355,15 @@ static CUresult mf_cuda_copy(uint32_t direction, CUdeviceptr destination_device,
   (void)stream_last_request;
   mf_cuda_queue_unlock();
   return result;
+}
+
+static CUresult mf_cuda_copy(uint32_t direction, CUdeviceptr destination_device,
+                             void* destination_host, CUdeviceptr source_device,
+                             const void* source_host, size_t bytes, CUstream stream,
+                             uint32_t asynchronous, uint32_t per_thread_default) {
+  return mf_cuda_copy_impl(direction, destination_device, destination_host, source_device,
+                           source_host, bytes, stream, asynchronous, per_thread_default,
+                           UINT32_C(0), UINT8_C(0));
 }
 
 CUresult cuMemcpyHtoD_v2(CUdeviceptr destination, const void* source, size_t bytes) {
@@ -1404,22 +1491,60 @@ static CUresult mf_cuda_memset_d8(CUdeviceptr dst_device, unsigned char value, s
   if (result == CUDA_SUCCESS) {
     result = mf_cuda_memory_locked(dst_device, count, &memory, &offset);
   }
+  int can_stage_fill = 0;
   if (result == CUDA_SUCCESS && !mf_cuda_memory_accessible_in_context(memory, context_index)) {
     result = CUDA_ERROR_INVALID_CONTEXT;
+  }
+  if (result == CUDA_SUCCESS && count > (size_t)0) {
+    const int has_host_ptr = (memory->host_ptr != (void*)0) ? 1 : 0;
+    const int has_memfd_stage =
+        (mf_cuda_global.cdev_active == UINT32_C(0) &&
+         mf_cuda_global.transport.control == (void*)0 &&
+         mf_cuda_global.session.socket_fd >= 0 &&
+         (offset == UINT64_C(0) ||
+          (mf_cuda_global.transport.negotiated_capabilities & MF_CLIENT_CAP_COPY_REGION_V1) !=
+              UINT64_C(0)))
+            ? 1
+            : 0;
+    const int has_direct_stage =
+        (mf_cuda_global.cdev_active == UINT32_C(0) &&
+         mf_cuda_global.direct_host_copy_ready != UINT32_C(0) &&
+         (mf_cuda_global.transport.negotiated_capabilities & MF_CLIENT_CAP_DIRECT_HOST_COPY_V1) !=
+             UINT64_C(0))
+            ? 1
+            : 0;
+    can_stage_fill = (has_host_ptr != 0 || has_memfd_stage != 0 || has_direct_stage != 0) ? 1 : 0;
   }
   mf_cuda_unlock();
   if (result != CUDA_SUCCESS || count == (size_t)0) {
     return result;
   }
-  if (count > sizeof(stack_buf)) {
-    const size_t wanted = count < (size_t)262144 ? count : (size_t)262144;
+  if (can_stage_fill != 0) {
+    const size_t max_stage = (size_t)MF_CUDA_H2D_STAGE_MAX_BYTES;
+    while (done < count && result == CUDA_SUCCESS) {
+      const size_t rem = count - done;
+      const size_t step = rem < max_stage ? rem : max_stage;
+      result = mf_cuda_copy_impl(MF_CUDA_COPY_H2D, dst_device + (CUdeviceptr)done, (void*)0,
+                                 (CUdeviceptr)0, (const void*)0, step, stream, asynchronous,
+                                 UINT32_C(0), UINT32_C(1), value);
+      if (result == CUDA_SUCCESS) {
+        done += step;
+      }
+    }
+    if (result != CUDA_ERROR_NOT_SUPPORTED) {
+      return result;
+    }
+    result = CUDA_SUCCESS;
+  }
+  if (count - done > sizeof(stack_buf)) {
+    const size_t wanted = (count - done) < (size_t)262144 ? (count - done) : (size_t)262144;
     unsigned char* heap_buf = (unsigned char*)malloc(wanted);
     if (heap_buf != (unsigned char*)0) {
       fill_buf = heap_buf;
       chunk_cap = wanted;
     }
   }
-  (void)memset(fill_buf, (int)value, count < chunk_cap ? count : chunk_cap);
+  (void)memset(fill_buf, (int)value, (count - done) < chunk_cap ? (count - done) : chunk_cap);
   while (done < count && result == CUDA_SUCCESS) {
     const size_t rem = count - done;
     const size_t step = rem < chunk_cap ? rem : chunk_cap;

@@ -298,10 +298,20 @@ CUresult mf_cuda_release_memory_locked(uint32_t memory_index, mf_cuda_object* re
   mf_cuda_command command = {MF_CUDA_COMMAND_FREE, 0, {0, 0, 0, 0}, 0};
   mf_cuda_pending pending;
   uint64_t request_id = UINT64_C(0);
-  CUresult result =
-      mf_cuda_drain_reference_locked(MF_CUDA_REFERENCE_MEMORY, memory_index, record->generation);
-  if (result != CUDA_SUCCESS) {
-    return result;
+  CUresult result = CUDA_SUCCESS;
+  if (mf_atomic_load_u32_acquire(&mf_cuda_global.pending_count) != UINT32_C(0) &&
+      (memory_index >= MF_CUDA_MEMORY_CAPACITY ||
+       atomic_load_explicit(&mf_cuda_global.memory_pending_refs[memory_index],
+                            memory_order_acquire) != UINT32_C(0))) {
+    result =
+        mf_cuda_drain_reference_locked(MF_CUDA_REFERENCE_MEMORY, memory_index, record->generation);
+    if (result != CUDA_SUCCESS) {
+      return result;
+    }
+  }
+  if (memory_index < MF_CUDA_MEMORY_CAPACITY) {
+    atomic_store_explicit(&mf_cuda_global.memory_pending_refs[memory_index], UINT32_C(0),
+                          memory_order_release);
   }
   result = mf_cuda_argument_cache_release_locked(MF_CUDA_ARGUMENT_CACHE_MEMORY, memory_index,
                                                  record->generation);

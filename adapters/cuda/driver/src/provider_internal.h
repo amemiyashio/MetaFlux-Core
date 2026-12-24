@@ -52,7 +52,7 @@ int mf_cuda_entry_trace_enabled(void);
     return _mf_entry_rc;                                                                           \
   } while (0)
 
-#define MF_CUDA_OBJECT_CAPACITY UINT32_C(128)
+#define MF_CUDA_OBJECT_CAPACITY UINT32_C(256)
 /* Framework clients (torch) register hundreds of fatbins through the CUDA 12
    library intake; each deferred module needs a record. The token index field
    is 16-bit, so 4096 stays well inside the encoding. */
@@ -70,11 +70,11 @@ int mf_cuda_entry_trace_enabled(void);
 #define MF_CUDA_ARGUMENT_CACHE_HASH_CAPACITY UINT32_C(32768)
 #define MF_CUDA_MEMORY_ADDR_HASH_CAPACITY UINT32_C(65536)
 #define MF_CUDA_MEMORY_MRU_CAPACITY UINT32_C(8)
-#define MF_CUDA_H2D_STAGE_SLOTS UINT32_C(2)
+#define MF_CUDA_H2D_STAGE_SLOTS UINT32_C(4)
 #define MF_CUDA_H2D_STAGE_MIN_BYTES (UINT64_C(1) * UINT64_C(1024) * UINT64_C(1024))
 #define MF_CUDA_H2D_STAGE_MAX_BYTES (UINT64_C(16) * UINT64_C(1024) * UINT64_C(1024))
 #define MF_CUDA_COPY_CACHE_CAPACITY UINT32_C(64)
-#define MF_CUDA_BASELINE_CACHE_CAPACITY UINT32_C(64)
+#define MF_CUDA_BASELINE_CACHE_CAPACITY UINT32_C(256)
 #define MF_CUDA_LAUNCH_ARGUMENT_CAPACITY UINT32_C(64)
 #define MF_CUDA_LAUNCH_BUFFER_CAPACITY UINT32_C(32)
 #define MF_CUDA_NORMALIZED_KIND_U32 UINT32_C(1)
@@ -323,6 +323,7 @@ typedef struct mf_cuda_h2d_stage_slot {
   uint64_t host_id;
   uint64_t host_generation;
   uint64_t last_request;
+  uint64_t used_bytes;
   uint32_t active;
   uint32_t reserved;
 } mf_cuda_h2d_stage_slot;
@@ -332,6 +333,37 @@ typedef struct mf_cuda_h2d_stage_ring {
   uint32_t next_slot;
   uint32_t context_generation;
 } mf_cuda_h2d_stage_ring;
+
+typedef struct mf_subphase_step {
+  uint32_t operation;
+  const char* ptx;
+  size_t ptx_size;
+  const char* op_name;
+  uint32_t buffer_count;
+  uint32_t entry_total;
+  uint32_t elem_count_idx;
+  uint32_t elem_count;
+  uint32_t write_mask;
+  uint32_t output_read;
+  uint32_t overwrite_all_mask;
+  uint32_t out_elem_size;
+  uint32_t in_elem_size;
+  uint32_t grid_x;
+  uint32_t block_x;
+  uint64_t ptrs[12];
+  uint32_t buf_elems[12];
+  uint32_t kinds[16];
+  uint64_t scalars[16];
+} mf_subphase_step;
+
+typedef struct mf_cuda_launch_scratch {
+  mf_subphase_step subphases[12];
+  uint32_t ctc_in_len[128];
+  uint32_t ctc_tg_len[128];
+  uint32_t ctc_tg_off[128];
+  uint32_t ctc_go_bits[128];
+  uint32_t ctc_nll_bits[128];
+} mf_cuda_launch_scratch;
 
 typedef struct mf_cuda_state {
   atomic_flag lock;
@@ -362,7 +394,11 @@ typedef struct mf_cuda_state {
   int32_t memory_addr_hash[MF_CUDA_MEMORY_ADDR_HASH_CAPACITY];
   mf_cuda_memory_range memory_ranges[MF_CUDA_MEMORY_CAPACITY];
   mf_cuda_memory_range memory_mru[MF_CUDA_MEMORY_MRU_CAPACITY];
+  _Atomic(uint32_t) memory_arg_cache_refs[MF_CUDA_MEMORY_CAPACITY];
+  _Atomic(uint32_t) memory_copy_cache_refs[MF_CUDA_MEMORY_CAPACITY];
+  _Atomic(uint32_t) memory_pending_refs[MF_CUDA_MEMORY_CAPACITY];
   mf_cuda_h2d_stage_ring h2d_stage[MF_CUDA_OBJECT_CAPACITY];
+  mf_cuda_launch_scratch launch_scratch[MF_CUDA_OBJECT_CAPACITY];
   _Atomic(int16_t) pending_req_slot[MF_CUDA_PENDING_CAPACITY];
   int16_t ctx_pending_head[MF_CUDA_OBJECT_CAPACITY];
   int16_t ctx_pending_tail[MF_CUDA_OBJECT_CAPACITY];

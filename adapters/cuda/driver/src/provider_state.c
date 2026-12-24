@@ -674,28 +674,74 @@ static uint64_t mf_cuda_mix64(uint64_t x) {
   return x;
 }
 
+static void mf_cuda_memory_ref_inc(_Atomic(uint32_t)* table, uint32_t index) {
+  if (index < MF_CUDA_MEMORY_CAPACITY) {
+    (void)atomic_fetch_add_explicit(&table[index], UINT32_C(1), memory_order_acq_rel);
+  }
+}
+
+static void mf_cuda_memory_ref_dec(_Atomic(uint32_t)* table, uint32_t index) {
+  if (index < MF_CUDA_MEMORY_CAPACITY) {
+    uint32_t cur = atomic_load_explicit(&table[index], memory_order_acquire);
+    while (cur > UINT32_C(0) &&
+           !atomic_compare_exchange_weak_explicit(&table[index], &cur, cur - UINT32_C(1),
+                                                  memory_order_acq_rel, memory_order_acquire)) {
+    }
+  }
+}
+
+static void mf_cuda_arg_cache_refs_inc(
+    const uint32_t memory_indices[MF_CUDA_LAUNCH_BUFFER_CAPACITY]) {
+  uint32_t i = UINT32_C(0);
+  for (i = UINT32_C(0); i < MF_CUDA_LAUNCH_BUFFER_CAPACITY; ++i) {
+    mf_cuda_memory_ref_inc(mf_cuda_global.memory_arg_cache_refs, memory_indices[i]);
+  }
+}
+
+static void mf_cuda_arg_cache_refs_dec(
+    const uint32_t memory_indices[MF_CUDA_LAUNCH_BUFFER_CAPACITY]) {
+  uint32_t i = UINT32_C(0);
+  for (i = UINT32_C(0); i < MF_CUDA_LAUNCH_BUFFER_CAPACITY; ++i) {
+    mf_cuda_memory_ref_dec(mf_cuda_global.memory_arg_cache_refs, memory_indices[i]);
+  }
+}
+
+static void mf_cuda_pending_refs_mark(
+    const uint32_t memory_indices[MF_CUDA_LAUNCH_BUFFER_CAPACITY]) {
+  uint32_t i = UINT32_C(0);
+  for (i = UINT32_C(0); i < MF_CUDA_LAUNCH_BUFFER_CAPACITY; ++i) {
+    mf_cuda_memory_ref_inc(mf_cuda_global.memory_pending_refs, memory_indices[i]);
+  }
+}
+
 static uint64_t mf_cuda_argument_cache_hash_key(const mf_cuda_add_argument_block* block,
                                                 uint32_t context_index,
                                                 uint32_t context_generation, uint32_t module_index,
                                                 uint32_t module_generation) {
   uint64_t h = UINT64_C(14695981039346656037);
-  const uint8_t* bytes = (const uint8_t*)block;
-  const size_t total_size =
-      block->header.total_size <= sizeof(*block) ? (size_t)block->header.total_size : sizeof(*block);
-  size_t off = (size_t)0;
+  const uint32_t entry_count = block->header.entry_count <= MF_CUDA_LAUNCH_ARGUMENT_CAPACITY
+                                   ? block->header.entry_count
+                                   : MF_CUDA_LAUNCH_ARGUMENT_CAPACITY;
   const uint64_t meta0 = ((uint64_t)context_index << 32U) | (uint64_t)context_generation;
   const uint64_t meta1 = ((uint64_t)module_index << 32U) | (uint64_t)module_generation;
+  const uint64_t hdr0 = ((uint64_t)entry_count << 32U) | (uint64_t)block->header.flags;
+  uint32_t i = UINT32_C(0);
   h = (h ^ meta0) * UINT64_C(1099511628211);
   h = (h ^ meta1) * UINT64_C(1099511628211);
-  while (off + sizeof(uint64_t) <= total_size) {
-    uint64_t word = UINT64_C(0);
-    (void)memcpy(&word, bytes + off, sizeof(word));
-    h = (h ^ word) * UINT64_C(1099511628211);
-    off += sizeof(uint64_t);
-  }
-  while (off < total_size) {
-    h = (h ^ (uint64_t)bytes[off]) * UINT64_C(1099511628211);
-    ++off;
+  h = (h ^ hdr0) * UINT64_C(1099511628211);
+  h = (h ^ block->header.reserved[0]) * UINT64_C(1099511628211);
+  h = (h ^ block->header.reserved[1]) * UINT64_C(1099511628211);
+  h = (h ^ block->header.reserved[2]) * UINT64_C(1099511628211);
+  h = (h ^ block->header.reserved[3]) * UINT64_C(1099511628211);
+  for (i = UINT32_C(0); i < entry_count; ++i) {
+    const mf_argument_entry_v1* e = &block->entries[i];
+    const uint64_t kf = ((uint64_t)e->kind << 32U) | (uint64_t)e->flags;
+    h = (h ^ kf) * UINT64_C(1099511628211);
+    h = (h ^ e->value) * UINT64_C(1099511628211);
+    if (e->kind == MF_ARGUMENT_KIND_BUFFER) {
+      h = (h ^ e->object_id) * UINT64_C(1099511628211);
+      h = (h ^ e->object_generation) * UINT64_C(1099511628211);
+    }
   }
   return mf_cuda_mix64(h);
 }
@@ -776,6 +822,11 @@ CUresult mf_cuda_argument_cache_release_locked(mf_cuda_argument_cache_scope scop
   const uint32_t bound =
       atomic_load_explicit(&mf_cuda_global.argument_cache_bound, memory_order_acquire);
   uint32_t cache_index = UINT32_C(0);
+  if (scope == MF_CUDA_ARGUMENT_CACHE_MEMORY && index < MF_CUDA_MEMORY_CAPACITY &&
+      atomic_load_explicit(&mf_cuda_global.memory_arg_cache_refs[index], memory_order_acquire) ==
+          UINT32_C(0)) {
+    return CUDA_SUCCESS;
+  }
   for (cache_index = UINT32_C(0); cache_index < bound; ++cache_index) {
     mf_cuda_argument_cache_entry* entry = &mf_cuda_global.argument_cache[cache_index];
     CUresult result = CUDA_SUCCESS;
@@ -791,6 +842,7 @@ CUresult mf_cuda_argument_cache_release_locked(mf_cuda_argument_cache_scope scop
                                     entry->id, entry->generation, (const void*)0, UINT64_C(0),
                                     (uint64_t*)0, (uint64_t*)0);
     if (result == CUDA_SUCCESS) {
+      mf_cuda_arg_cache_refs_dec(entry->memory_indices);
       mf_cuda_gate_lock(&mf_cuda_global.argument_cache_gate);
       mf_cuda_argument_cache_hash_remove_nolock(cache_index, entry->key_hash);
       if (cache_index < mf_cuda_global.argument_cache_free_hint ||
@@ -800,6 +852,11 @@ CUresult mf_cuda_argument_cache_release_locked(mf_cuda_argument_cache_scope scop
       mf_cuda_gate_unlock(&mf_cuda_global.argument_cache_gate);
       (void)memset(entry, 0, offsetof(mf_cuda_argument_cache_entry, active));
       mf_atomic_store_u32_release(&entry->active, MF_CUDA_CACHE_FREE);
+      if (scope == MF_CUDA_ARGUMENT_CACHE_MEMORY && index < MF_CUDA_MEMORY_CAPACITY &&
+          atomic_load_explicit(&mf_cuda_global.memory_arg_cache_refs[index],
+                               memory_order_acquire) == UINT32_C(0)) {
+        break;
+      }
     } else if (first_result == CUDA_SUCCESS) {
       first_result = result;
       mf_atomic_store_u32_release(&entry->active, MF_CUDA_CACHE_READY);
@@ -809,6 +866,8 @@ CUresult mf_cuda_argument_cache_release_locked(mf_cuda_argument_cache_scope scop
   }
   if (scope == MF_CUDA_ARGUMENT_CACHE_ALL && first_result == CUDA_SUCCESS) {
     mf_cuda_argument_cache_hash_clear_locked();
+    (void)memset(mf_cuda_global.memory_arg_cache_refs, 0,
+                 sizeof(mf_cuda_global.memory_arg_cache_refs));
   }
   return first_result;
 }
@@ -865,6 +924,7 @@ CUresult mf_cuda_argument_cache_acquire_locked(
           *out_generation = entry->generation;
           *out_cached = UINT32_C(1);
           mf_cuda_gate_unlock(&mf_cuda_global.argument_cache_gate);
+          mf_cuda_pending_refs_mark(memory_indices);
           return CUDA_SUCCESS;
         }
       }
@@ -926,6 +986,7 @@ CUresult mf_cuda_argument_cache_acquire_locked(
       if (mf_cuda_control_locked(MF_CLIENT_CONTROL_ARGUMENT_BLOCK_RELEASE_V1, UINT16_C(0),
                                  victim->id, victim->generation, (const void*)0, UINT64_C(0),
                                  (uint64_t*)0, (uint64_t*)0) == CUDA_SUCCESS) {
+        mf_cuda_arg_cache_refs_dec(victim->memory_indices);
         mf_cuda_gate_lock(&mf_cuda_global.argument_cache_gate);
         mf_cuda_argument_cache_hash_remove_nolock(cand, victim->key_hash);
         mf_cuda_global.argument_cache_clock = (cand + UINT32_C(1)) & cap_mask;
@@ -965,6 +1026,7 @@ CUresult mf_cuda_argument_cache_acquire_locked(
         entry->memory_generations[memory_index] = UINT32_C(0);
       }
     }
+    mf_cuda_arg_cache_refs_inc(entry->memory_indices);
     mf_cuda_raise_bound(&mf_cuda_global.argument_cache_bound, claimed_index + UINT32_C(1));
     mf_cuda_gate_lock(&mf_cuda_global.argument_cache_gate);
     mf_cuda_argument_cache_hash_insert_nolock(claimed_index, key_hash);
@@ -977,6 +1039,9 @@ CUresult mf_cuda_argument_cache_acquire_locked(
     mf_cuda_gate_lock(&mf_cuda_global.argument_cache_gate);
     mf_cuda_global.argument_cache_free_hint = claimed_index;
     mf_cuda_gate_unlock(&mf_cuda_global.argument_cache_gate);
+  }
+  if (result == CUDA_SUCCESS) {
+    mf_cuda_pending_refs_mark(memory_indices);
   }
   return result;
 }
@@ -1009,6 +1074,11 @@ CUresult mf_cuda_copy_cache_release_locked(mf_cuda_argument_cache_scope scope,
   const uint32_t bound =
       atomic_load_explicit(&mf_cuda_global.copy_cache_bound, memory_order_acquire);
   uint32_t cache_index = UINT32_C(0);
+  if (scope == MF_CUDA_ARGUMENT_CACHE_MEMORY && index < MF_CUDA_MEMORY_CAPACITY &&
+      atomic_load_explicit(&mf_cuda_global.memory_copy_cache_refs[index], memory_order_acquire) ==
+          UINT32_C(0)) {
+    return CUDA_SUCCESS;
+  }
   for (cache_index = UINT32_C(0); cache_index < bound; ++cache_index) {
     mf_cuda_copy_cache_entry* entry = &mf_cuda_global.copy_cache[cache_index];
     CUresult result = CUDA_SUCCESS;
@@ -1024,14 +1094,25 @@ CUresult mf_cuda_copy_cache_release_locked(mf_cuda_argument_cache_scope scope,
                                     entry->id, entry->generation, (const void*)0, UINT64_C(0),
                                     (uint64_t*)0, (uint64_t*)0);
     if (result == CUDA_SUCCESS) {
+      mf_cuda_memory_ref_dec(mf_cuda_global.memory_copy_cache_refs, entry->memory_indices[0]);
+      mf_cuda_memory_ref_dec(mf_cuda_global.memory_copy_cache_refs, entry->memory_indices[1]);
       (void)memset(entry, 0, offsetof(mf_cuda_copy_cache_entry, active));
       mf_atomic_store_u32_release(&entry->active, MF_CUDA_CACHE_FREE);
+      if (scope == MF_CUDA_ARGUMENT_CACHE_MEMORY && index < MF_CUDA_MEMORY_CAPACITY &&
+          atomic_load_explicit(&mf_cuda_global.memory_copy_cache_refs[index],
+                               memory_order_acquire) == UINT32_C(0)) {
+        break;
+      }
     } else if (first_result == CUDA_SUCCESS) {
       first_result = result;
       mf_atomic_store_u32_release(&entry->active, MF_CUDA_CACHE_READY);
     } else {
       mf_atomic_store_u32_release(&entry->active, MF_CUDA_CACHE_READY);
     }
+  }
+  if (scope == MF_CUDA_ARGUMENT_CACHE_ALL && first_result == CUDA_SUCCESS) {
+    (void)memset(mf_cuda_global.memory_copy_cache_refs, 0,
+                 sizeof(mf_cuda_global.memory_copy_cache_refs));
   }
   return first_result;
 }
@@ -1103,6 +1184,8 @@ CUresult mf_cuda_copy_cache_acquire_locked(
     entry->memory_indices[1] = memory_indices[1];
     entry->memory_generations[0] = memory_generations[0];
     entry->memory_generations[1] = memory_generations[1];
+    mf_cuda_memory_ref_inc(mf_cuda_global.memory_copy_cache_refs, entry->memory_indices[0]);
+    mf_cuda_memory_ref_inc(mf_cuda_global.memory_copy_cache_refs, entry->memory_indices[1]);
     mf_cuda_raise_bound(&mf_cuda_global.copy_cache_bound, free_index + UINT32_C(1));
     mf_atomic_store_u32_release(&entry->active, MF_CUDA_CACHE_READY);
     *out_cached = UINT32_C(1);
@@ -1302,6 +1385,11 @@ void mf_cuda_close_locked(void) {
   free(mf_cuda_global.visible_devices);
   (void)memset(mf_cuda_global.argument_cache, 0, sizeof(mf_cuda_global.argument_cache));
   (void)memset(mf_cuda_global.copy_cache, 0, sizeof(mf_cuda_global.copy_cache));
+  (void)memset(mf_cuda_global.memory_arg_cache_refs, 0,
+               sizeof(mf_cuda_global.memory_arg_cache_refs));
+  (void)memset(mf_cuda_global.memory_copy_cache_refs, 0,
+               sizeof(mf_cuda_global.memory_copy_cache_refs));
+  (void)memset(mf_cuda_global.memory_pending_refs, 0, sizeof(mf_cuda_global.memory_pending_refs));
   mf_cuda_argument_cache_hash_clear_locked();
   mf_cuda_memory_addr_hash_clear_locked();
   mf_cuda_pending_tables_clear_locked();
@@ -1426,6 +1514,11 @@ CUresult mf_cuda_initialize_locked(void) {
   if (mf_cuda_global.initialized != UINT32_C(0)) {
     return CUDA_SUCCESS;
   }
+  (void)memset(mf_cuda_global.memory_arg_cache_refs, 0,
+               sizeof(mf_cuda_global.memory_arg_cache_refs));
+  (void)memset(mf_cuda_global.memory_copy_cache_refs, 0,
+               sizeof(mf_cuda_global.memory_copy_cache_refs));
+  (void)memset(mf_cuda_global.memory_pending_refs, 0, sizeof(mf_cuda_global.memory_pending_refs));
   mf_cuda_argument_cache_hash_clear_locked();
   mf_cuda_memory_addr_hash_clear_locked();
   mf_cuda_pending_tables_clear_locked();

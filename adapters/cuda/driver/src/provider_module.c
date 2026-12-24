@@ -15,7 +15,7 @@ const unsigned char* mf_module_blob[MF_CUDA_MODULE_CAPACITY];
 size_t mf_module_blob_size[MF_CUDA_MODULE_CAPACITY];
 uint32_t mf_kernel_entry_parsed[MF_CUDA_MODULE_CAPACITY];
 
-#define MF_KERNEL_ENTRY_MAX UINT32_C(2714)
+#define MF_KERNEL_ENTRY_MAX UINT32_C(4095)
 static struct {
   uint32_t module_index;
   uint32_t module_generation;
@@ -28,6 +28,11 @@ static size_t mf_kernel_arena_used;
 #if defined(METAFLUX_PROVIDER_TESTING)
 void mf_cuda_module_reset_test_state_locked(void) {
   mf_cuda_h2d_stage_reset_local_locked();
+  (void)memset(mf_cuda_global.memory_arg_cache_refs, 0,
+               sizeof(mf_cuda_global.memory_arg_cache_refs));
+  (void)memset(mf_cuda_global.memory_copy_cache_refs, 0,
+               sizeof(mf_cuda_global.memory_copy_cache_refs));
+  (void)memset(mf_cuda_global.memory_pending_refs, 0, sizeof(mf_cuda_global.memory_pending_refs));
   (void)memset(mf_module_deferred, 0, sizeof(mf_module_deferred));
   (void)memset(mf_module_jiterator_flags, 0, sizeof(mf_module_jiterator_flags));
   (void)memset(mf_module_jiterator_extra, 0, sizeof(mf_module_jiterator_extra));
