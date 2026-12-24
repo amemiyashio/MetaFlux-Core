@@ -562,6 +562,165 @@ int mf_blockio_finish(mf_blockio_t* io, const mf_kv_batch_v1* batch) {
   return mf_blockio_finish_cb(io, batch, NULL, NULL);
 }
 
+int mf_blockio_exec_sync(mf_blockio_t* io, const mf_kv_batch_v1* batch) {
+  if (!io || !batch || !batch->count_ptr || !batch->results) {
+    return -EINVAL;
+  }
+  const uint32_t count = *batch->count_ptr;
+  if (count == 0U) {
+    return 0;
+  }
+  if (!batch->items) {
+    return -EINVAL;
+  }
+  if (find_active_wave(io, batch) >= 0) {
+    return -EBUSY;
+  }
+
+  const int is_write = (batch->op == MF_KV_IO_WRITE);
+  const int use_wring = (is_write && io->write_ring != NULL) ? 1 : 0;
+  mf_os_uring_t* ring = use_wring ? io->write_ring : io->read_ring;
+  const uint32_t ring_inf = use_wring ? io->ring_inflight_write : io->ring_inflight_read;
+  uint32_t qd = use_wring ? io->write_qd : io->read_qd;
+  if (qd == 0U) qd = 1U;
+
+  if (!io->using_uring || !ring || count > qd || ring_inf != 0U ||
+      mf_os_uring_sq_space_left(ring) < count) {
+    int rc = mf_blockio_submit(io, batch);
+    if (rc != 0) return rc;
+    return mf_blockio_finish(io, batch);
+  }
+
+  const uint32_t init_n = (count < batch->capacity) ? count : batch->capacity;
+  for (uint32_t i = 0U; i < init_n; ++i) {
+    memset(&batch->results[i], 0, sizeof(batch->results[i]));
+    batch->results[i].code = MF_KV_IO_NOT_COMPLETED;
+    batch->results[i].user_tag = batch->items[i].user_tag;
+  }
+  if (count > batch->capacity) {
+    return -EINVAL;
+  }
+  if (io->sticky_fault) {
+    mark_remaining_status(batch->results, 0U, count, MF_KV_IO_TRANSPORT_ERROR, EIO);
+    return -EIO;
+  }
+  if (is_write && io->cfg.health_state == MF_NVME_HEALTH_READ_ONLY_ONLY) {
+    mark_remaining_status(batch->results, 0U, count, MF_KV_IO_DEVICE_ERROR, EROFS);
+    return -EROFS;
+  }
+  if (batch->deadline_ns > 0ULL && mf_os_monotonic_ns() > batch->deadline_ns) {
+    io->sticky_fault = 1;
+    io->stats.sticky_fault = 1U;
+    io->stats.fault_count++;
+    mark_remaining_status(batch->results, 0U, count, MF_KV_IO_TRANSPORT_ERROR, ETIMEDOUT);
+    return -ETIMEDOUT;
+  }
+
+  const int fixed_file = use_wring ? io->write_fixed_file : io->read_fixed_file;
+  const mf_os_uring_op_t uop_plain = is_write ? MF_OS_URING_OP_WRITE : MF_OS_URING_OP_READ;
+  const mf_os_uring_op_t uop_fixed =
+      is_write ? MF_OS_URING_OP_WRITE_FIXED : MF_OS_URING_OP_READ_FIXED;
+  const uint32_t sqe_flags =
+      (fixed_file ? MF_OS_URING_SQE_FIXED_FILE : 0U) |
+      ((is_write && io->cfg.write_ioprio_low) ? MF_OS_URING_SQE_LOW_IOPRIO : 0U);
+  const int fd_arg = fixed_file ? 0 : io->fd;
+  const uint64_t start_ns = mf_os_monotonic_ns();
+
+  int overall_rc = 0;
+  uint32_t enqueued = 0U;
+  for (uint32_t idx = 0U; idx < count; ++idx) {
+    const mf_kv_chunk_req_v1* req = &batch->items[idx];
+    if (!req->buffer || req->byte_len == 0U) {
+      batch->results[idx].code = MF_KV_IO_DEVICE_ERROR;
+      batch->results[idx].os_errno = EINVAL;
+      io->stats.io_errors++;
+      if (overall_rc == 0) overall_rc = -EINVAL;
+      continue;
+    }
+    uint16_t buf_idx = 0U;
+    const mf_os_uring_op_t uop =
+        find_fixed_buf_index(io, req->buffer, req->byte_len, &buf_idx) ? uop_fixed : uop_plain;
+    int rc = mf_os_uring_prep_rw(ring, uop, fd_arg, req->buffer, req->byte_len, req->file_offset,
+                                 buf_idx, sqe_flags, (uint64_t)idx);
+    if (rc != 0) {
+      io->sticky_fault = 1;
+      io->stats.sticky_fault = 1U;
+      io->stats.fault_count++;
+      mark_remaining_status(batch->results, 0U, count, MF_KV_IO_TRANSPORT_ERROR, -rc);
+      return rc;
+    }
+    batch->results[idx].code = MF_KV_IO_PENDING;
+    batch->results[idx].user_tag = req->user_tag;
+    enqueued++;
+  }
+  if (enqueued == 0U) {
+    return overall_rc;
+  }
+
+  uint32_t remaining = enqueued;
+  int first_enter = 1;
+  mf_os_uring_cqe_t cqes[64];
+  while (remaining > 0U) {
+    if (!first_enter && batch->deadline_ns > 0ULL && mf_os_monotonic_ns() > batch->deadline_ns) {
+      io->sticky_fault = 1;
+      io->stats.sticky_fault = 1U;
+      io->stats.fault_count++;
+      mark_remaining_status(batch->results, 0U, count, MF_KV_IO_TRANSPORT_ERROR, ETIMEDOUT);
+      return -ETIMEDOUT;
+    }
+    first_enter = 0;
+    int rc = mf_os_uring_submit_and_wait(ring, remaining);
+    if (rc < 0) {
+      io->sticky_fault = 1;
+      io->stats.sticky_fault = 1U;
+      io->stats.fault_count++;
+      mark_remaining_status(batch->results, 0U, count, MF_KV_IO_TRANSPORT_ERROR, -rc);
+      return rc;
+    }
+    for (;;) {
+      const uint32_t got = mf_os_uring_drain_cq(ring, cqes, 64U);
+      if (got == 0U) {
+        break;
+      }
+      const uint64_t now = mf_os_monotonic_ns();
+      for (uint32_t i = 0U; i < got; ++i) {
+        const uint32_t idx = (uint32_t)(cqes[i].user_data & 0xFFFFFFFFULL);
+        if (idx >= count) {
+          io->sticky_fault = 1;
+          io->stats.sticky_fault = 1U;
+          io->stats.fault_count++;
+          mark_remaining_status(batch->results, 0U, count, MF_KV_IO_TRANSPORT_ERROR, EPROTO);
+          return -EPROTO;
+        }
+        const mf_kv_chunk_req_v1* req = &batch->items[idx];
+        if (cqes[i].res == (int32_t)req->byte_len) {
+          batch->results[idx].code = MF_KV_IO_SUCCESS;
+          batch->results[idx].os_errno = 0;
+          batch->results[idx].bytes_transferred = (uint32_t)cqes[i].res;
+          batch->results[idx].latency_us = (uint32_t)((now - start_ns) / 1000ULL);
+          if (is_write) {
+            io->stats.write_ops++;
+            io->stats.write_bytes += (uint64_t)cqes[i].res;
+          } else {
+            io->stats.read_ops++;
+            io->stats.read_bytes += (uint64_t)cqes[i].res;
+          }
+        } else {
+          const int err = (cqes[i].res < 0) ? -cqes[i].res : EIO;
+          batch->results[idx].code = MF_KV_IO_DEVICE_ERROR;
+          batch->results[idx].os_errno = err;
+          io->stats.io_errors++;
+          if (overall_rc == 0) overall_rc = -err;
+        }
+        if (remaining > 0U) {
+          remaining--;
+        }
+      }
+    }
+  }
+  return overall_rc;
+}
+
 int mf_blockio_rw_sync(mf_blockio_t* io, mf_kv_io_op_t op, uint64_t file_offset,
                        void* aligned_buf, uint32_t byte_len, uint64_t timeout_ns) {
   uint32_t count = 1U;
@@ -576,9 +735,7 @@ int mf_blockio_rw_sync(mf_blockio_t* io, mf_kv_io_op_t op, uint64_t file_offset,
       &st,
       timeout_ns ? (mf_os_monotonic_ns() + timeout_ns) : 0ULL,
   };
-  int rc = mf_blockio_submit(io, &b);
-  if (rc != 0) return rc;
-  rc = mf_blockio_finish(io, &b);
+  int rc = mf_blockio_exec_sync(io, &b);
   if (rc != 0) return rc;
   return (st.code == MF_KV_IO_SUCCESS) ? 0 : (st.os_errno ? -st.os_errno : -EIO);
 }

@@ -63,6 +63,11 @@ int mf_blockio_finish(mf_blockio_t* io, const mf_kv_batch_v1* batch);
 int mf_blockio_finish_cb(mf_blockio_t* io, const mf_kv_batch_v1* batch,
                          mf_blockio_complete_fn on_complete, void* cb_ctx);
 
+/* Synchronous batch execution: when count <= ring queue depth and no overlapping wave
+ * is active on the ring, preps all SQEs and submits+waits in 1 io_uring_enter syscall;
+ * falls back to mf_blockio_submit + mf_blockio_finish otherwise. */
+int mf_blockio_exec_sync(mf_blockio_t* io, const mf_kv_batch_v1* batch);
+
 /* Convenience synchronous single-chunk read/write helper. */
 int mf_blockio_rw_sync(mf_blockio_t* io, mf_kv_io_op_t op, uint64_t file_offset,
                        void* aligned_buf, uint32_t byte_len, uint64_t timeout_ns);
