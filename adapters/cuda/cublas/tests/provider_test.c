@@ -1,7 +1,9 @@
 #include "metaflux/cublas/abi.h"
 #include "metaflux/cublas/provider.h"
 
+#include <dlfcn.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
 MF_CUBLAS_ABI_API cublasStatus_t cublasSgemv_v2(cublasHandle_t handle, cublasOperation_t trans,
@@ -43,8 +45,18 @@ MF_CUBLAS_ABI_API cublasStatus_t cublasStrsmBatched(cublasHandle_t handle, int s
                                                      const float* alpha, const float* const A[],
                                                      int lda, float* const B[], int ldb,
                                                      int batchCount);
+MF_CUBLAS_ABI_API cublasStatus_t cublasSgetrfBatched(cublasHandle_t handle, int n, float* const A[],
+                                                     int lda, int* P, int* info, int batchSize);
+MF_CUBLAS_ABI_API cublasStatus_t cublasSgetrsBatched(cublasHandle_t handle, cublasOperation_t trans,
+                                                     int n, int nrhs, const float* const A[],
+                                                     int lda, const int* devIpiv, float* const B[],
+                                                     int ldb, int* info, int batchSize);
+MF_CUBLAS_ABI_API cublasStatus_t cublasSgeqrfBatched(cublasHandle_t handle, int m, int n,
+                                                     float* const A[], int lda, float* const Tau[],
+                                                     int* info, int batchSize);
 
-int main(void) {
+int main(int argc, char** argv) {
+  (void)argc;
   cublasHandle_t handle = NULL;
   cublasLtMatmulDesc_t lt_descriptor = NULL;
   cublasLtMatrixLayout_t lt_left_layout = NULL;
@@ -579,6 +591,262 @@ int main(void) {
           cublasSetPointerMode_v2(handle, CUBLAS_POINTER_MODE_HOST) != CUBLAS_STATUS_SUCCESS) {
         return 19;
       }
+    }
+    /* Batch 122: cublasSgetrfBatched, cublasSgetrsBatched, cublasSgeqrfBatched (zero-copy
+       contiguous fastpath + pack/unpack non-contiguous path + >64 batch heap path + validation). */
+    {
+      float* const* dev_a_noncontig = (float* const*)(uintptr_t)UINT64_C(0x40000000);
+      float* const* dev_b_noncontig = (float* const*)(uintptr_t)UINT64_C(0x40001000);
+      float* const* dev_a_contig = (float* const*)(uintptr_t)UINT64_C(0x40003000);
+      float* const* dev_b_contig = (float* const*)(uintptr_t)UINT64_C(0x40004000);
+      float* const* dev_tau_contig = (float* const*)(uintptr_t)UINT64_C(0x40005000);
+      int* dev_ipiv = (int*)(uintptr_t)UINT64_C(0x10000800);
+      int* dev_info = (int*)(uintptr_t)UINT64_C(0x10000c00);
+      int host_info = -99;
+      if (cublasSgetrfBatched(handle, 4, dev_a_contig, 4, dev_ipiv, dev_info, 3) !=
+              CUBLAS_STATUS_SUCCESS ||
+          cublasSgetrfBatched(handle, 4, dev_a_noncontig, 4, dev_ipiv, dev_info, 3) !=
+              CUBLAS_STATUS_SUCCESS ||
+          cublasSgetrfBatched(handle, 4, dev_a_noncontig, 4, NULL, dev_info, 2) !=
+              CUBLAS_STATUS_SUCCESS ||
+          cublasSgetrfBatched(handle, 4, dev_a_contig, 4, dev_ipiv, dev_info, 70) !=
+              CUBLAS_STATUS_SUCCESS ||
+          cublasSgetrfBatched(handle, 4, NULL, 4, NULL, NULL, 0) != CUBLAS_STATUS_SUCCESS ||
+          cublasSgetrfBatched(handle, 0, NULL, 1, NULL, NULL, 2) != CUBLAS_STATUS_SUCCESS ||
+          cublasSgetrfBatched(handle, -1, dev_a_contig, 1, dev_ipiv, dev_info, 2) !=
+              CUBLAS_STATUS_INVALID_VALUE ||
+          cublasSgetrfBatched(handle, 4, dev_a_contig, 3, dev_ipiv, dev_info, 2) !=
+              CUBLAS_STATUS_INVALID_VALUE ||
+          cublasSgetrfBatched(handle, 4, dev_a_contig, 4, dev_ipiv, NULL, 2) !=
+              CUBLAS_STATUS_INVALID_VALUE ||
+          cublasSgetrfBatched(NULL, 4, dev_a_contig, 4, dev_ipiv, dev_info, 2) !=
+              CUBLAS_STATUS_NOT_INITIALIZED) {
+        return 20;
+      }
+      if (cublasSgetrsBatched(handle, CUBLAS_OP_N, 4, 2, (const float* const*)dev_a_contig, 4,
+                              dev_ipiv, dev_b_contig, 4, &host_info, 3) != CUBLAS_STATUS_SUCCESS ||
+          host_info != 0 ||
+          (host_info = -77,
+           cublasSgetrsBatched(handle, CUBLAS_OP_T, 4, 2, (const float* const*)dev_a_noncontig, 4,
+                               dev_ipiv, dev_b_noncontig, 4, &host_info, 3) !=
+               CUBLAS_STATUS_SUCCESS) ||
+          host_info != 0 ||
+          (host_info = -55,
+           cublasSgetrsBatched(handle, CUBLAS_OP_C, 4, 2, (const float* const*)dev_a_contig, 4,
+                               dev_ipiv, dev_b_contig, 4, &host_info, 70) !=
+               CUBLAS_STATUS_SUCCESS) ||
+          host_info != 0 ||
+          (host_info = -33,
+           cublasSgetrsBatched(handle, CUBLAS_OP_N, 4, 2, NULL, 4, NULL, NULL, 4, &host_info, 0) !=
+               CUBLAS_STATUS_SUCCESS) ||
+          host_info != 0 ||
+          cublasSgetrsBatched(handle, CUBLAS_OP_N, 4, 2, (const float* const*)dev_a_contig, 4, NULL,
+                              dev_b_contig, 4, &host_info, 2) != CUBLAS_STATUS_INVALID_VALUE ||
+          cublasSgetrsBatched(handle, CUBLAS_OP_N, 4, 2, (const float* const*)dev_a_contig, 4,
+                              dev_ipiv, dev_b_contig, 4, NULL, 2) != CUBLAS_STATUS_INVALID_VALUE ||
+          cublasSgetrsBatched(handle, (cublasOperation_t)99, 4, 2,
+                              (const float* const*)dev_a_contig, 4, dev_ipiv, dev_b_contig, 4,
+                              &host_info, 2) != CUBLAS_STATUS_INVALID_VALUE ||
+          cublasSgetrsBatched(handle, CUBLAS_OP_N, 4, 2, (const float* const*)dev_a_contig, 4,
+                              dev_ipiv, dev_b_contig, 3, &host_info, 2) !=
+              CUBLAS_STATUS_INVALID_VALUE ||
+          cublasSgetrsBatched(NULL, CUBLAS_OP_N, 4, 2, (const float* const*)dev_a_contig, 4,
+                              dev_ipiv, dev_b_contig, 4, &host_info, 2) !=
+              CUBLAS_STATUS_NOT_INITIALIZED) {
+        return 21;
+      }
+      if ((host_info = -99,
+           cublasSgeqrfBatched(handle, 4, 4, dev_a_contig, 4, dev_tau_contig, &host_info, 3) !=
+               CUBLAS_STATUS_SUCCESS) ||
+          host_info != 0 ||
+          (host_info = -88,
+           cublasSgeqrfBatched(handle, 6, 4, dev_a_noncontig, 6, dev_b_noncontig, &host_info, 3) !=
+               CUBLAS_STATUS_SUCCESS) ||
+          host_info != 0 ||
+          (host_info = -77,
+           cublasSgeqrfBatched(handle, 3, 5, dev_a_noncontig, 4, dev_b_noncontig, &host_info, 70) !=
+               CUBLAS_STATUS_SUCCESS) ||
+          host_info != 0 ||
+          (host_info = -66,
+           cublasSgeqrfBatched(handle, 4, 4, NULL, 4, NULL, &host_info, 0) !=
+               CUBLAS_STATUS_SUCCESS) ||
+          host_info != 0 ||
+          cublasSgeqrfBatched(handle, 4, 4, dev_a_contig, 3, dev_tau_contig, &host_info, 2) !=
+              CUBLAS_STATUS_INVALID_VALUE ||
+          cublasSgeqrfBatched(handle, 4, 4, dev_a_contig, 4, NULL, &host_info, 2) !=
+              CUBLAS_STATUS_INVALID_VALUE ||
+          cublasSgeqrfBatched(handle, 4, 4, dev_a_contig, 4, dev_tau_contig, NULL, 2) !=
+              CUBLAS_STATUS_INVALID_VALUE ||
+          cublasSgeqrfBatched(NULL, 4, 4, dev_a_contig, 4, dev_tau_contig, &host_info, 2) !=
+              CUBLAS_STATUS_NOT_INITIALIZED) {
+        return 22;
+      }
+    }
+    /* Batch 122 libcublas.so.12 exports: cublasSswap_v2, cublasIsamax_v2, cublasIsamin_v2,
+       cublas{Set,Get}{Vector,Matrix}Async (contiguous & strided roundtrips + lazy async driver). */
+    {
+      char lib_path[4096];
+      void* cublas_dl = NULL;
+      if (argv != NULL && argv[0] != NULL) {
+        const char* slash = strrchr(argv[0], '/');
+        if (slash != NULL) {
+          const size_t dir_len = (size_t)(slash - argv[0]);
+          if (dir_len + 32U < sizeof(lib_path)) {
+            (void)memcpy(lib_path, argv[0], dir_len);
+            (void)snprintf(lib_path + dir_len, sizeof(lib_path) - dir_len, "/../libcublas.so.12");
+            cublas_dl = dlopen(lib_path, RTLD_NOW | RTLD_LOCAL);
+          }
+        }
+      }
+      if (cublas_dl == NULL) {
+        cublas_dl = dlopen("../libcublas.so.12", RTLD_NOW | RTLD_LOCAL);
+      }
+      if (cublas_dl == NULL) {
+        return 23;
+      }
+      typedef cublasStatus_t (*fn_create)(cublasHandle_t*);
+      typedef cublasStatus_t (*fn_destroy)(cublasHandle_t);
+      typedef cublasStatus_t (*fn_set_pm)(cublasHandle_t, cublasPointerMode_t);
+      typedef cublasStatus_t (*fn_sswap)(cublasHandle_t, int, float*, int, float*, int);
+      typedef cublasStatus_t (*fn_isamax)(cublasHandle_t, int, const float*, int, int*);
+      typedef cublasStatus_t (*fn_vec_async)(int, int, const void*, int, void*, int, cudaStream_t);
+      typedef cublasStatus_t (*fn_mat_async)(int, int, int, const void*, int, void*, int,
+                                             cudaStream_t);
+      fn_create p_create = NULL;
+      fn_destroy p_destroy = NULL;
+      fn_set_pm p_set_pm = NULL;
+      fn_sswap p_sswap = NULL;
+      fn_isamax p_isamax = NULL;
+      fn_isamax p_isamin = NULL;
+      fn_vec_async p_set_vec = NULL;
+      fn_vec_async p_get_vec = NULL;
+      fn_mat_async p_set_mat = NULL;
+      fn_mat_async p_get_mat = NULL;
+      {
+        void* sym = dlsym(cublas_dl, "cublasCreate_v2");
+        (void)memcpy(&p_create, &sym, sizeof(sym));
+        sym = dlsym(cublas_dl, "cublasDestroy_v2");
+        (void)memcpy(&p_destroy, &sym, sizeof(sym));
+        sym = dlsym(cublas_dl, "cublasSetPointerMode_v2");
+        (void)memcpy(&p_set_pm, &sym, sizeof(sym));
+        sym = dlsym(cublas_dl, "cublasSswap_v2");
+        (void)memcpy(&p_sswap, &sym, sizeof(sym));
+        sym = dlsym(cublas_dl, "cublasIsamax_v2");
+        (void)memcpy(&p_isamax, &sym, sizeof(sym));
+        sym = dlsym(cublas_dl, "cublasIsamin_v2");
+        (void)memcpy(&p_isamin, &sym, sizeof(sym));
+        sym = dlsym(cublas_dl, "cublasSetVectorAsync");
+        (void)memcpy(&p_set_vec, &sym, sizeof(sym));
+        sym = dlsym(cublas_dl, "cublasGetVectorAsync");
+        (void)memcpy(&p_get_vec, &sym, sizeof(sym));
+        sym = dlsym(cublas_dl, "cublasSetMatrixAsync");
+        (void)memcpy(&p_set_mat, &sym, sizeof(sym));
+        sym = dlsym(cublas_dl, "cublasGetMatrixAsync");
+        (void)memcpy(&p_get_mat, &sym, sizeof(sym));
+      }
+      if (p_create == NULL || p_destroy == NULL || p_set_pm == NULL || p_sswap == NULL ||
+          p_isamax == NULL || p_isamin == NULL || p_set_vec == NULL || p_get_vec == NULL ||
+          p_set_mat == NULL || p_get_mat == NULL) {
+        (void)dlclose(cublas_dl);
+        return 24;
+      }
+      /* Test Set/GetVectorAsync & Set/GetMatrixAsync BEFORE any handle exists (lazy driver). */
+      {
+        float h_src_v[8] = {1.0F, 2.0F, 3.0F, 4.0F, 5.0F, 6.0F, 7.0F, 8.0F};
+        float h_dst_v[8] = {0};
+        float h_dst_vs[12] = {0};
+        void* dev_buf = (void*)(uintptr_t)UINT64_C(0x50000000);
+        void* dev_mat = (void*)(uintptr_t)UINT64_C(0x50000200);
+        /* Contiguous vector roundtrip */
+        if (p_set_vec(4, (int)sizeof(float), h_src_v, 1, dev_buf, 1, stream) !=
+                CUBLAS_STATUS_SUCCESS ||
+            p_get_vec(4, (int)sizeof(float), dev_buf, 1, h_dst_v, 1, stream) !=
+                CUBLAS_STATUS_SUCCESS ||
+            h_dst_v[0] != 1.0F || h_dst_v[1] != 2.0F || h_dst_v[2] != 3.0F || h_dst_v[3] != 4.0F) {
+          (void)dlclose(cublas_dl);
+          return 25;
+        }
+        /* Strided vector roundtrip: src incx=2 {1,3,5,7} -> dev incy=3 -> dst incx=3, incy=2 */
+        if (p_set_vec(4, (int)sizeof(float), h_src_v, 2, dev_buf, 3, stream) !=
+                CUBLAS_STATUS_SUCCESS ||
+            p_get_vec(4, (int)sizeof(float), dev_buf, 3, h_dst_vs, 2, stream) !=
+                CUBLAS_STATUS_SUCCESS ||
+            h_dst_vs[0] != 1.0F || h_dst_vs[2] != 3.0F || h_dst_vs[4] != 5.0F ||
+            h_dst_vs[6] != 7.0F ||
+            p_set_vec(0, 4, NULL, 1, NULL, 1, stream) != CUBLAS_STATUS_SUCCESS ||
+            p_set_vec(-1, 4, h_src_v, 1, dev_buf, 1, stream) != CUBLAS_STATUS_INVALID_VALUE ||
+            p_get_vec(4, 0, dev_buf, 1, h_dst_v, 1, stream) != CUBLAS_STATUS_INVALID_VALUE ||
+            p_get_vec(4, 4, dev_buf, 0, h_dst_v, 1, stream) != CUBLAS_STATUS_INVALID_VALUE) {
+          (void)dlclose(cublas_dl);
+          return 26;
+        }
+        /* Contiguous & strided matrix roundtrip (rows=2, cols=3, lda=3 -> ldb=4 -> dst ldb=3) */
+        {
+          float h_mat_src[9] = {10.0F, 20.0F, -1.0F, 30.0F, 40.0F, -2.0F, 50.0F, 60.0F, -3.0F};
+          float h_mat_dst[9] = {0};
+          float h_mat_c[6] = {0};
+          if (p_set_mat(2, 3, (int)sizeof(float), h_mat_src, 3, dev_mat, 4, stream) !=
+                  CUBLAS_STATUS_SUCCESS ||
+              p_get_mat(2, 3, (int)sizeof(float), dev_mat, 4, h_mat_dst, 3, stream) !=
+                  CUBLAS_STATUS_SUCCESS ||
+              h_mat_dst[0] != 10.0F || h_mat_dst[1] != 20.0F || h_mat_dst[3] != 30.0F ||
+              h_mat_dst[4] != 40.0F || h_mat_dst[6] != 50.0F || h_mat_dst[7] != 60.0F ||
+              p_set_mat(2, 3, (int)sizeof(float), h_mat_src, 2, dev_mat, 2, stream) !=
+                  CUBLAS_STATUS_SUCCESS ||
+              p_get_mat(2, 3, (int)sizeof(float), dev_mat, 2, h_mat_c, 2, stream) !=
+                  CUBLAS_STATUS_SUCCESS ||
+              h_mat_c[0] != 10.0F || h_mat_c[5] != -2.0F ||
+              p_set_mat(0, 3, 4, NULL, 1, NULL, 1, stream) != CUBLAS_STATUS_SUCCESS ||
+              p_get_mat(2, 0, 4, NULL, 2, NULL, 2, stream) != CUBLAS_STATUS_SUCCESS ||
+              p_set_mat(3, 2, 4, h_mat_src, 2, dev_mat, 3, stream) != CUBLAS_STATUS_INVALID_VALUE ||
+              p_get_mat(3, 2, 4, dev_mat, 3, h_mat_dst, 2, stream) != CUBLAS_STATUS_INVALID_VALUE) {
+            (void)dlclose(cublas_dl);
+            return 27;
+          }
+        }
+      }
+      {
+        cublasHandle_t dl_handle = NULL;
+        int idx_res = -1;
+        int* dev_idx = (int*)(uintptr_t)UINT64_C(0x50000400);
+        int readback_idx = -1;
+        if (p_create(&dl_handle) != CUBLAS_STATUS_SUCCESS ||
+            p_sswap(dl_handle, 65, output, 1, (float*)(uintptr_t)UINT64_C(0x10000000), 1) !=
+                CUBLAS_STATUS_SUCCESS ||
+            p_sswap(dl_handle, 16, output, 2, (float*)(uintptr_t)UINT64_C(0x10000000), 3) !=
+                CUBLAS_STATUS_SUCCESS ||
+            p_sswap(dl_handle, 8, output, 1, output, 1) != CUBLAS_STATUS_SUCCESS ||
+            p_sswap(dl_handle, 0, NULL, 1, NULL, 1) != CUBLAS_STATUS_SUCCESS ||
+            p_sswap(dl_handle, 8, output, 0, (float*)(uintptr_t)UINT64_C(0x10000000), 1) !=
+                CUBLAS_STATUS_INVALID_VALUE ||
+            p_sswap(NULL, 8, output, 1, (float*)(uintptr_t)UINT64_C(0x10000000), 1) !=
+                CUBLAS_STATUS_NOT_INITIALIZED ||
+            p_isamax(dl_handle, 12, left, 1, &idx_res) != CUBLAS_STATUS_SUCCESS || idx_res != 12 ||
+            p_isamin(dl_handle, 12, left, 2, &idx_res) != CUBLAS_STATUS_SUCCESS || idx_res != 1 ||
+            p_isamax(dl_handle, 0, NULL, 1, &idx_res) != CUBLAS_STATUS_SUCCESS || idx_res != 0 ||
+            p_isamin(dl_handle, 5, left, 0, &idx_res) != CUBLAS_STATUS_SUCCESS || idx_res != 0 ||
+            p_isamax(dl_handle, 5, left, 1, NULL) != CUBLAS_STATUS_INVALID_VALUE ||
+            p_isamin(dl_handle, 5, NULL, 1, &idx_res) != CUBLAS_STATUS_INVALID_VALUE ||
+            p_isamax(NULL, 5, left, 1, &idx_res) != CUBLAS_STATUS_NOT_INITIALIZED ||
+            p_set_pm(dl_handle, CUBLAS_POINTER_MODE_DEVICE) != CUBLAS_STATUS_SUCCESS ||
+            p_isamax(dl_handle, 9, left, 1, dev_idx) != CUBLAS_STATUS_SUCCESS ||
+            p_get_vec(1, (int)sizeof(int), dev_idx, 1, &readback_idx, 1, stream) !=
+                CUBLAS_STATUS_SUCCESS ||
+            readback_idx != 9 ||
+            p_isamin(dl_handle, 9, left, 1, dev_idx) != CUBLAS_STATUS_SUCCESS ||
+            p_get_vec(1, (int)sizeof(int), dev_idx, 1, &readback_idx, 1, stream) !=
+                CUBLAS_STATUS_SUCCESS ||
+            readback_idx != 1 ||
+            p_isamax(dl_handle, 0, NULL, 1, dev_idx) != CUBLAS_STATUS_SUCCESS ||
+            p_get_vec(1, (int)sizeof(int), dev_idx, 1, &readback_idx, 1, stream) !=
+                CUBLAS_STATUS_SUCCESS ||
+            readback_idx != 0 ||
+            p_destroy(dl_handle) != CUBLAS_STATUS_SUCCESS) {
+          (void)dlclose(cublas_dl);
+          return 28;
+        }
+      }
+      (void)dlclose(cublas_dl);
     }
   }
   if (cublasLtMatmulPreferenceDestroy(lt_preference) != CUBLAS_STATUS_SUCCESS ||

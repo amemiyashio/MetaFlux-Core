@@ -55,41 +55,91 @@ int cuModuleGetFunction(void** function, void* module, const char* name) {
     *function = (void*)(uintptr_t)UINT64_C(0x46554e08);
   } else if (strcmp(name, "metaflux_cublas_trsm_f32") == 0) {
     *function = (void*)(uintptr_t)UINT64_C(0x46554e09);
+  } else if (strcmp(name, "metaflux_cublas_getrf_getrs_f32") == 0) {
+    *function = (void*)(uintptr_t)UINT64_C(0x46554e0a);
+  } else if (strcmp(name, "metaflux_cublas_geqrf_f32") == 0) {
+    *function = (void*)(uintptr_t)UINT64_C(0x46554e0b);
   } else {
     return 1;
   }
   return 0;
 }
 
-static float mf_fake_dot_scratch = 0.0F;
-static int mf_fake_dot_scratch_live = 0;
+static float mf_fake_alloc_scratch[8] = {0.0F};
+static int mf_fake_alloc_live[8] = {0};
+static uint8_t mf_fake_dev_mem[4096] = {0};
+
+static int mf_fake_alloc_slot(unsigned long long dptr) {
+  for (uint32_t i = UINT32_C(0); i < UINT32_C(8); ++i) {
+    const unsigned long long addr =
+        (unsigned long long)(UINT64_C(0x20000000) + (uint64_t)i * UINT64_C(0x01000000));
+    if (dptr == addr && mf_fake_alloc_live[i] != 0) {
+      return (int)i;
+    }
+  }
+  return -1;
+}
 
 int cuMemAlloc_v2(unsigned long long* dptr, size_t bytesize) {
   if (dptr == NULL || bytesize == (size_t)0) {
     return 1;
   }
-  mf_fake_dot_scratch = 0.0F;
-  mf_fake_dot_scratch_live = 1;
-  *dptr = (unsigned long long)UINT64_C(0x20000000);
-  return 0;
+  for (uint32_t i = UINT32_C(0); i < UINT32_C(8); ++i) {
+    if (mf_fake_alloc_live[i] == 0) {
+      mf_fake_alloc_live[i] = 1;
+      mf_fake_alloc_scratch[i] = 0.0F;
+      *dptr = (unsigned long long)(UINT64_C(0x20000000) + (uint64_t)i * UINT64_C(0x01000000));
+      return 0;
+    }
+  }
+  return 1;
 }
 
 int cuMemFree_v2(unsigned long long dptr) {
-  if (dptr != (unsigned long long)UINT64_C(0x20000000) || mf_fake_dot_scratch_live == 0) {
+  for (uint32_t i = UINT32_C(0); i < UINT32_C(8); ++i) {
+    const unsigned long long addr =
+        (unsigned long long)(UINT64_C(0x20000000) + (uint64_t)i * UINT64_C(0x01000000));
+    if (dptr == addr && mf_fake_alloc_live[i] != 0) {
+      mf_fake_alloc_live[i] = 0;
+      return 0;
+    }
+  }
+  return 1;
+}
+
+int cuMemcpyDtoD_v2(unsigned long long dst_device, unsigned long long src_device,
+                    size_t byte_count) {
+  if (dst_device == 0ULL || src_device == 0ULL || byte_count == (size_t)0) {
     return 1;
   }
-  mf_fake_dot_scratch_live = 0;
   return 0;
+}
+
+int cuMemcpyDtoDAsync_v2(unsigned long long dst_device, unsigned long long src_device,
+                         size_t byte_count, void* stream) {
+  (void)stream;
+  return cuMemcpyDtoD_v2(dst_device, src_device, byte_count);
 }
 
 int cuMemcpyDtoH_v2(void* dst_host, unsigned long long src_device, size_t byte_count) {
   if (dst_host == NULL || byte_count == (size_t)0) {
     return 1;
   }
-  if (src_device == (unsigned long long)UINT64_C(0x20000000) &&
-      byte_count <= sizeof(mf_fake_dot_scratch)) {
-    (void)memcpy(dst_host, &mf_fake_dot_scratch, byte_count);
+  if (src_device >= (unsigned long long)UINT64_C(0x50000000) &&
+      src_device < (unsigned long long)(UINT64_C(0x50000000) + sizeof(mf_fake_dev_mem))) {
+    const size_t off = (size_t)(src_device - (unsigned long long)UINT64_C(0x50000000));
+    if (byte_count > sizeof(mf_fake_dev_mem) - off) {
+      return 1;
+    }
+    (void)memcpy(dst_host, mf_fake_dev_mem + off, byte_count);
     return 0;
+  }
+  {
+    const int slot = mf_fake_alloc_slot(src_device);
+    if (slot >= 0 && byte_count <= sizeof(mf_fake_alloc_scratch[0])) {
+      (void)memcpy(dst_host, &mf_fake_alloc_scratch[slot], byte_count);
+      return 0;
+    }
   }
   if (byte_count == sizeof(uint16_t)) {
     uint16_t hval = 0U;
@@ -126,16 +176,30 @@ int cuMemcpyDtoH_v2(void* dst_host, unsigned long long src_device, size_t byte_c
   if ((byte_count % sizeof(void*)) == (size_t)0 &&
       (src_device == (unsigned long long)UINT64_C(0x40000000) ||
        src_device == (unsigned long long)UINT64_C(0x40001000) ||
-       src_device == (unsigned long long)UINT64_C(0x40002000))) {
+       src_device == (unsigned long long)UINT64_C(0x40002000) ||
+       src_device == (unsigned long long)UINT64_C(0x40003000) ||
+       src_device == (unsigned long long)UINT64_C(0x40004000) ||
+       src_device == (unsigned long long)UINT64_C(0x40005000))) {
     const size_t nptrs = byte_count / sizeof(void*);
     uintptr_t* out = (uintptr_t*)dst_host;
-    const uint64_t base =
-        (src_device == (unsigned long long)UINT64_C(0x40000000))
-            ? UINT64_C(0x10000000)
-            : (src_device == (unsigned long long)UINT64_C(0x40001000) ? UINT64_C(0x10000200)
-                                                                      : UINT64_C(0x10000400));
+    uint64_t base = UINT64_C(0x10000000);
+    uint64_t stride = UINT64_C(0x1000);
+    if (src_device == (unsigned long long)UINT64_C(0x40001000)) {
+      base = UINT64_C(0x10000200);
+    } else if (src_device == (unsigned long long)UINT64_C(0x40002000)) {
+      base = UINT64_C(0x10000400);
+    } else if (src_device == (unsigned long long)UINT64_C(0x40003000)) {
+      base = UINT64_C(0x11000000);
+      stride = UINT64_C(64); /* 4x4 f32 contiguous */
+    } else if (src_device == (unsigned long long)UINT64_C(0x40004000)) {
+      base = UINT64_C(0x11100000);
+      stride = UINT64_C(32); /* 4x2 f32 contiguous */
+    } else if (src_device == (unsigned long long)UINT64_C(0x40005000)) {
+      base = UINT64_C(0x11200000);
+      stride = UINT64_C(16); /* 4 f32 tau contiguous */
+    }
     for (size_t i = 0U; i < nptrs; ++i) {
-      out[i] = (uintptr_t)(base + (uint64_t)i * UINT64_C(0x1000));
+      out[i] = (uintptr_t)(base + (uint64_t)i * stride);
     }
     return 0;
   }
@@ -149,12 +213,26 @@ int cuMemcpyDtoHAsync_v2(void* dst_host, unsigned long long src_device, size_t b
 }
 
 int cuMemcpyHtoD_v2(unsigned long long dst_device, const void* src_host, size_t byte_count) {
-  if (src_host == NULL || dst_device == (unsigned long long)0 ||
-      byte_count > sizeof(mf_fake_dot_scratch)) {
+  if (src_host == NULL || dst_device == (unsigned long long)0 || byte_count == (size_t)0) {
     return 1;
   }
-  if (dst_device == (unsigned long long)UINT64_C(0x20000000)) {
-    (void)memcpy(&mf_fake_dot_scratch, src_host, byte_count);
+  if (dst_device >= (unsigned long long)UINT64_C(0x50000000) &&
+      dst_device < (unsigned long long)(UINT64_C(0x50000000) + sizeof(mf_fake_dev_mem))) {
+    const size_t off = (size_t)(dst_device - (unsigned long long)UINT64_C(0x50000000));
+    if (byte_count > sizeof(mf_fake_dev_mem) - off) {
+      return 1;
+    }
+    (void)memcpy(mf_fake_dev_mem + off, src_host, byte_count);
+    return 0;
+  }
+  if (byte_count > sizeof(mf_fake_alloc_scratch[0])) {
+    return 1;
+  }
+  {
+    const int slot = mf_fake_alloc_slot(dst_device);
+    if (slot >= 0) {
+      (void)memcpy(&mf_fake_alloc_scratch[slot], src_host, byte_count);
+    }
   }
   return 0;
 }
@@ -206,10 +284,13 @@ int cuLaunchKernel(void* function, unsigned int grid_x, unsigned int grid_y, uns
           (alpha_bits & UINT32_C(0x7f800000)) == UINT32_C(0x7f800000)) {
         return 1;
       }
-      if (op == UINT32_C(3) && dst_addr == (unsigned long long)UINT64_C(0x20000000)) {
-        mf_fake_dot_scratch = (float)n + 0.25F;
-      } else if (op == UINT32_C(4) && dst_addr == (unsigned long long)UINT64_C(0x20000000)) {
-        mf_fake_dot_scratch = (float)n + 0.75F;
+      {
+        const int slot = mf_fake_alloc_slot(dst_addr);
+        if (op == UINT32_C(3) && slot >= 0) {
+          mf_fake_alloc_scratch[slot] = (float)n + 0.25F;
+        } else if (op == UINT32_C(4) && slot >= 0) {
+          mf_fake_alloc_scratch[slot] = (float)n + 0.75F;
+        }
       }
       return 0;
     }
@@ -239,6 +320,97 @@ int cuLaunchKernel(void* function, unsigned int grid_x, unsigned int grid_y, uns
       return (b_addr != 0ULL && a_addr != 0ULL && flags <= UINT32_C(15) && m > 0U && n > 0U &&
               lda >= k_a && ldb >= m && grid_x == expected_grid &&
               (alpha_bits & UINT32_C(0x7f800000)) != UINT32_C(0x7f800000))
+                 ? 0
+                 : 1;
+    }
+  }
+  if (function == (void*)(uintptr_t)UINT64_C(0x46554e0a)) {
+    if (grid_y != 1U || grid_z != 1U || block_x != 32U || block_y != 1U || block_z != 1U ||
+        shared_memory_bytes != 0U || parameters == NULL || extra != NULL) {
+      return 1;
+    }
+    for (index = 0U; index < UINT32_C(10); ++index) {
+      if (parameters[index] == NULL) {
+        return 1;
+      }
+    }
+    {
+      const unsigned long long a_addr = *(const unsigned long long*)parameters[0];
+      const unsigned long long b_addr = *(const unsigned long long*)parameters[1];
+      const unsigned long long ipiv_addr = *(const unsigned long long*)parameters[2];
+      const unsigned long long info_addr = *(const unsigned long long*)parameters[3];
+      const uint32_t batch = *(const uint32_t*)parameters[4];
+      const uint32_t flags = *(const uint32_t*)parameters[5];
+      const uint32_t n = *(const uint32_t*)parameters[6];
+      const uint32_t nrhs = *(const uint32_t*)parameters[7];
+      const uint32_t lda = *(const uint32_t*)parameters[8];
+      const uint32_t ldb = *(const uint32_t*)parameters[9];
+      const uint32_t mode = flags & UINT32_C(7);
+      if (a_addr == 0ULL || b_addr == 0ULL || ipiv_addr == 0ULL || info_addr == 0ULL ||
+          batch == 0U || n == 0U) {
+        return 1;
+      }
+      if (mode == UINT32_C(0)) {
+        return ((flags == UINT32_C(0) || flags == UINT32_C(8)) && lda >= n && grid_x == batch) ? 0
+                                                                                                : 1;
+      }
+      if (mode == UINT32_C(1) || mode == UINT32_C(2)) {
+        return ((flags == UINT32_C(1) || flags == UINT32_C(2)) && nrhs > 0U && lda >= n &&
+                ldb >= n && grid_x == batch)
+                   ? 0
+                   : 1;
+      }
+      if (mode == UINT32_C(3)) {
+        return (flags == UINT32_C(3) && batch == 1U && nrhs > 0U && lda > 0U &&
+                grid_x == (n + 31U) / 32U)
+                   ? 0
+                   : 1;
+      }
+      if (mode == UINT32_C(4) || mode == UINT32_C(5)) {
+        if ((flags != UINT32_C(4) && flags != UINT32_C(5)) || batch != 1U || nrhs == 0U ||
+            grid_x != 1U) {
+          return 1;
+        }
+        const int32_t idx_val = (flags == UINT32_C(4)) ? (int32_t)n : INT32_C(1);
+        const int slot = mf_fake_alloc_slot(ipiv_addr);
+        if (slot >= 0) {
+          (void)memcpy(&mf_fake_alloc_scratch[slot], &idx_val, sizeof(idx_val));
+        } else if (ipiv_addr >= (unsigned long long)UINT64_C(0x50000000) &&
+                   ipiv_addr <= (unsigned long long)(UINT64_C(0x50000000) +
+                                                     sizeof(mf_fake_dev_mem) - sizeof(idx_val))) {
+          const size_t off = (size_t)(ipiv_addr - (unsigned long long)UINT64_C(0x50000000));
+          (void)memcpy(mf_fake_dev_mem + off, &idx_val, sizeof(idx_val));
+        }
+        return 0;
+      }
+      return 1;
+    }
+  }
+  if (function == (void*)(uintptr_t)UINT64_C(0x46554e0b)) {
+    if (grid_y != 1U || grid_z != 1U || block_x != 32U || block_y != 1U || block_z != 1U ||
+        shared_memory_bytes != 0U || parameters == NULL || extra != NULL) {
+      return 1;
+    }
+    for (index = 0U; index < UINT32_C(10); ++index) {
+      if (parameters[index] == NULL) {
+        return 1;
+      }
+    }
+    {
+      const unsigned long long a_addr = *(const unsigned long long*)parameters[0];
+      const unsigned long long tau_addr = *(const unsigned long long*)parameters[1];
+      const unsigned long long info_addr = *(const unsigned long long*)parameters[2];
+      const unsigned long long dummy_addr = *(const unsigned long long*)parameters[3];
+      const uint32_t batch = *(const uint32_t*)parameters[4];
+      const uint32_t flags = *(const uint32_t*)parameters[5];
+      const uint32_t m = *(const uint32_t*)parameters[6];
+      const uint32_t n = *(const uint32_t*)parameters[7];
+      const uint32_t lda = *(const uint32_t*)parameters[8];
+      const uint32_t stride_tau = *(const uint32_t*)parameters[9];
+      const uint32_t k_min = (m < n) ? m : n;
+      return (a_addr != 0ULL && tau_addr != 0ULL && info_addr != 0ULL && dummy_addr != 0ULL &&
+              batch > 0U && flags == 0U && m > 0U && n > 0U && lda >= m &&
+              stride_tau == k_min && grid_x == batch)
                  ? 0
                  : 1;
     }
@@ -333,9 +505,11 @@ int cuLaunchKernel(void* function, unsigned int grid_x, unsigned int grid_y, uns
                      (function != (void*)(uintptr_t)UINT64_C(0x46554e03) ||
                       rows != UINT32_C(4) || cols != UINT32_C(4) || inner != UINT32_C(4) ||
                       (alpha_bits == UINT32_C(0x3fc00000) && beta_bits == UINT32_C(0x3f000000)));
-      if (ok != 0 && epilogue == UINT32_C(0) && rows == 1U && cols == 1U &&
-          dst_addr == (unsigned long long)UINT64_C(0x20000000)) {
-        mf_fake_dot_scratch = (float)inner + 0.5F;
+      {
+        const int slot = mf_fake_alloc_slot(dst_addr);
+        if (ok != 0 && epilogue == UINT32_C(0) && rows == 1U && cols == 1U && slot >= 0) {
+          mf_fake_alloc_scratch[slot] = (float)inner + 0.5F;
+        }
       }
       return ok != 0 ? 0 : 1;
     }
