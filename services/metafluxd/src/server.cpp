@@ -35,8 +35,8 @@ Session::Session(UniqueFd peer, ucred credentials, std::shared_ptr<CpuExecutionE
     const std::uint64_t pool_cap = std::clamp<std::uint64_t>(
         sext_l2,
         UINT64_C(128) * UINT64_C(1024) * UINT64_C(1024),
-        UINT64_C(768) * UINT64_C(1024) * UINT64_C(1024));
-    l2_slab_pool_.configure(pool_cap, std::size_t{96U});
+        UINT64_C(1024) * UINT64_C(1024) * UINT64_C(1024));
+    l2_slab_pool_.configure(pool_cap, std::size_t{128U});
     l1_resident_objects_.reserve(64U);
     l2_resident_objects_.reserve(64U);
     pending_post_launch_prefetch_.deferred_refs.reserve(8U);
@@ -73,6 +73,7 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
                                             std::vector<std::uint64_t>& out_pinned_ids) {
   out_async_ticket = 0U;
   out_pinned_ids.clear();
+  last_launch_writes_host_memory_ = false;
   consecutive_cold_tier_allocs_ = 0U;
   pending_post_launch_prefetch_.valid = false;
   pending_post_launch_prefetch_.cur_target_count = 0U;
@@ -187,6 +188,8 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
       std::uint64_t logical_bytes = 0U;
       std::uint8_t arg_slot = 0U;
       bool writable = false;
+      bool was_l3 = false;
+      bool was_spilled = false;
     };
     std::vector<MarkovTargetCand> markov_cands;
     markov_cands.reserve(unique_refs.size());
@@ -207,6 +210,8 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
               .logical_bytes = ref.object->logical_byte_size,
               .arg_slot = ref.arg_slot,
               .writable = ref.writable,
+              .was_l3 = (ref.object->memory_tier == MemoryTier::kL3Nvme),
+              .was_spilled = ref.object->nvme_spilled,
           });
         }
       }
@@ -214,6 +219,12 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
     if (markov_cands.size() > 1U) {
       std::stable_sort(markov_cands.begin(), markov_cands.end(),
                        [](const MarkovTargetCand& a, const MarkovTargetCand& b) {
+                         if (a.was_l3 != b.was_l3) {
+                           return a.was_l3;
+                         }
+                         if (a.was_spilled != b.was_spilled) {
+                           return a.was_spilled;
+                         }
                          return a.logical_bytes > b.logical_bytes;
                        });
     }
@@ -237,7 +248,9 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
       }
       if (ref.object->memory_tier == MemoryTier::kL2ZeroCopy) {
         uses_l2_tier = true;
-        launch_l2_pinned_bytes += ref.object->logical_byte_size;
+        if (ref.object->tier_pin_count == 0U) {
+          launch_l2_pinned_bytes += ref.object->logical_byte_size;
+        }
       }
       ++ref.object->tier_pin_count;
       out_pinned_ids.push_back(ref.object->id);
@@ -329,6 +342,9 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
     }
     if (!nvme_tier_enabled_ || memory->kind != ObjectKind::kDeviceMemory) {
       extra_pin_objects.push_back(memory);
+    }
+    if (writable && memory->kind == ObjectKind::kHostMemory) {
+      last_launch_writes_host_memory_ = true;
     }
     if (memory->has_device_buffer() && module->runtime_kernel != nullptr &&
         module->runtime_kernel->preferred_backend() == runtime::BackendKind::Plugin) {
@@ -438,11 +454,13 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
     if (uses_l2_tier) {
       ++unflushed_l2_launches_;
       unflushed_l2_pinned_bytes_ += launch_l2_pinned_bytes;
-      constexpr std::uint64_t kSmallL2ThresholdBytes =
-          UINT64_C(64) * UINT64_C(1024) * UINT64_C(1024);
-      const bool large_l2 = (nvme_policy_.l2_budget_bytes > kSmallL2ThresholdBytes);
-      const std::uint32_t l2_launch_limit = large_l2 ? UINT32_C(2) : kL2FlushBatchLimit;
-      const std::uint64_t l2_byte_limit = nvme_policy_.l2_budget_bytes / UINT64_C(2);
+      constexpr std::uint64_t kLargeL2ThresholdBytes =
+          UINT64_C(128) * UINT64_C(1024) * UINT64_C(1024);
+      const bool large_l2 = (nvme_policy_.l2_budget_bytes >= kLargeL2ThresholdBytes);
+      const std::uint32_t l2_launch_limit = large_l2 ? kL2FlushBatchLimit : UINT32_C(2);
+      const std::uint64_t l2_byte_limit =
+          large_l2 ? ((nvme_policy_.l2_budget_bytes / UINT64_C(4)) * UINT64_C(3))
+                   : (nvme_policy_.l2_budget_bytes / UINT64_C(2));
       if (unflushed_l2_launches_ >= l2_launch_limit ||
           unflushed_l2_pinned_bytes_ >= l2_byte_limit) {
         pending_l2_flush_ = true;

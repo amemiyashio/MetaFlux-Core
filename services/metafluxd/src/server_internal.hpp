@@ -764,8 +764,8 @@ struct CompletedSpill final {
 // BEFORE calling NvmeTierSupervisor::put_tensor(); zero lock nesting with NvmePrefetcher::mu_.
 class NvmeSpiller final {
 public:
-  static constexpr std::size_t kMaxSlots = 24U;
-  static constexpr std::size_t kWorkerCount = 4U;
+  static constexpr std::size_t kMaxSlots = 36U;
+  static constexpr std::size_t kWorkerCount = 6U;
 
   NvmeSpiller() = default;
   ~NvmeSpiller() { shutdown(); }
@@ -1225,6 +1225,7 @@ private:
     std::uint64_t work_start_ns = 0U;
     bool memory_active = false;
     bool flushed = false;
+    bool writes_host_memory = false;
     std::vector<std::uint64_t> pinned_ids;
   };
   struct TierStats final {
@@ -1436,6 +1437,7 @@ private:
   std::deque<PendingGpuLaunch> in_flight_launches_;
   bool gpu_batch_dirty_ = false;
   bool pending_l2_flush_ = false;
+  bool last_launch_writes_host_memory_ = false;
   std::uint64_t unflushed_l2_pinned_bytes_ = 0U;
   std::uint32_t unflushed_l2_launches_ = 0U;
   bool daemon_async_launch_ = true;

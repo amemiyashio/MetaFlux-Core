@@ -60,6 +60,10 @@ constexpr uint32_t kRingOpcodeModuleLoad = 4U;
 constexpr uint32_t kRingOpcodeModuleUnload = 5U;
 constexpr uint32_t kRingOpcodeCopy = 6U;
 constexpr uint32_t kRingOpcodeLaunch = 7U;
+constexpr uint32_t kRingOpcodeEventRecord = 8U;
+constexpr uint32_t kRingOpcodeEventWait = 9U;
+constexpr uint64_t kRuntimeEventId = 1U;
+constexpr uint64_t kRuntimeEventGen = 1U;
 constexpr uint32_t kCopyFlagDirectHostSrc = 2U;
 constexpr uint32_t kCopyFlagDirectHostDst = 4U;
 constexpr uint32_t kRegistryMagic = 0x3152464dU;
@@ -655,6 +659,43 @@ struct WireClient {
     d.request_id = next_req_id++;
     d.target_id = id;
     d.arguments[0] = gen;
+    sub.submit(d);
+    return d.request_id;
+  }
+
+  uint64_t submit_direct_copy_async(uint64_t id, uint64_t gen, uint64_t host_va, uint64_t dev_off,
+                                    uint64_t bytes, bool htod) {
+    RingDescriptor d{};
+    d.opcode = kRingOpcodeCopy;
+    d.flags = htod ? kCopyFlagDirectHostSrc : kCopyFlagDirectHostDst;
+    d.request_id = next_req_id++;
+    d.target_id = id;
+    d.arguments[0] = gen;
+    d.arguments[1] = host_va;
+    d.arguments[2] = dev_off;
+    d.arguments[3] = bytes;
+    sub.submit(d);
+    return d.request_id;
+  }
+
+  uint64_t submit_event_record_async(uint64_t timeline_val) {
+    RingDescriptor d{};
+    d.opcode = kRingOpcodeEventRecord;
+    d.request_id = next_req_id++;
+    d.target_id = kRuntimeEventId;
+    d.arguments[0] = kRuntimeEventGen;
+    d.arguments[1] = timeline_val;
+    sub.submit(d);
+    return d.request_id;
+  }
+
+  uint64_t submit_event_wait_async(uint64_t timeline_val) {
+    RingDescriptor d{};
+    d.opcode = kRingOpcodeEventWait;
+    d.request_id = next_req_id++;
+    d.target_id = kRuntimeEventId;
+    d.arguments[0] = kRuntimeEventGen;
+    d.arguments[1] = timeline_val;
     sub.submit(d);
     return d.request_id;
   }
@@ -2155,12 +2196,14 @@ static void test_adamw_small_pool_eviction_and_parallel_zero_check(
     unlink(sock.c_str());
 
     const std::string log_text = read_file_text(log_path);
-    /* Exactly 1 pure all-zero buffer -> >= 1 zero-elided write & read;
-     * 9 single-byte non-zero buffers MUST NOT be zero-elided -> >= 9 real L3 spills/loads! */
-    assert(sum_log_metric(log_text, "zero_elided_writes=") >= 1U);
-    assert(sum_log_metric(log_text, "zero_elided_reads=") >= 1U);
+    /* Exactly 1 pure all-zero buffer -> exact 1 zero-elided write & read;
+     * 9 single-byte non-zero buffers MUST NOT be zero-elided -> >= 9 real L3 spills &
+     * >= 9 L3 restores (NVMe read or zero-wait async spill RAM-slab reclaim)! */
+    assert(sum_log_metric(log_text, "zero_elided_writes=") == 1U);
+    assert(sum_log_metric(log_text, "zero_elided_reads=") == 1U);
     assert(sum_log_metric(log_text, "l3_spills=") >= 9U);
-    assert(sum_log_metric(log_text, "l3_loads=") >= 9U);
+    assert(sum_log_metric(log_text, "l3_loads=") +
+               sum_log_metric(log_text, "async_spill_reclaims=") >= 9U);
   }
 }
 
@@ -2577,6 +2620,546 @@ static void test_batch120_markov_non_hijack_coalesce_and_l2_bypass(
   }
 }
 
+static void test_batch121_l3_markov_sort_l1_hot_read_h2d_coalesce_and_inline_zero(
+    const std::string& daemon_bin, const std::string& dir, const std::string& cache) {
+  static const char kAddU32Ptx5[] =
+      ".version 9.0\n"
+      ".target sm_70\n"
+      ".address_size 64\n"
+      ".visible .entry add_u32(\n"
+      "  .param .u64 destination,\n"
+      "  .param .u64 left,\n"
+      "  .param .u64 right,\n"
+      "  .param .u32 count\n"
+      ")\n"
+      "{\n"
+      "  .reg .pred %p;\n"
+      "  .reg .b32 %r<10>;\n"
+      "  .reg .b64 %rd<10>;\n"
+      "  ld.param.u64 %rd0, [destination];\n"
+      "  ld.param.u64 %rd1, [left];\n"
+      "  ld.param.u64 %rd2, [right];\n"
+      "  ld.param.u32 %r0, [count];\n"
+      "  mov.u32 %r1, %tid.x;\n"
+      "  mov.u32 %r2, %ctaid.x;\n"
+      "  mov.u32 %r3, %ntid.x;\n"
+      "  mad.lo.u32 %r4, %r2, %r3, %r1;\n"
+      "  setp.ge.u32 %p, %r4, %r0;\n"
+      "  @%p bra done;\n"
+      "  mul.wide.u32 %rd3, %r4, 4;\n"
+      "  add.u64 %rd4, %rd0, %rd3;\n"
+      "  add.u64 %rd5, %rd1, %rd3;\n"
+      "  add.u64 %rd6, %rd2, %rd3;\n"
+      "  ld.global.u32 %r5, [%rd5];\n"
+      "  ld.global.u32 %r6, [%rd6];\n"
+      "  add.u32 %r7, %r5, %r6;\n"
+      "  st.global.u32 [%rd4], %r7;\n"
+      "done:\n"
+      "  ret;\n"
+      "}\n";
+
+  /* 1. Markov L3-first sort (was_l3 > was_spilled > logical_bytes) + prefer_clean_seq_markov
+   *    with a larger never-spilled L2 read-only activation pool (5 MiB x_gpu vs 4 MiB L3 weights
+   *    on 8 MiB L1 / 16 MiB L2, mimicking #209's 20 MiB x_gpu + 16 MiB W[i] on 32/64 MiB!) +
+   *    hot read-only L2->L1 promotion up to 3/4 * L1! */
+  {
+    const std::string store = dir + "/b121_l3sort_store";
+    const std::string sock =
+        "/tmp/mf_nvme_b121_l3sort_" + std::to_string(static_cast<long>(getpid())) + ".sock";
+    const std::string log_path = dir + "/daemon_b121_l3sort.log";
+    unlink(sock.c_str());
+
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+      (void)prctl(PR_SET_PDEATHSIG, SIGTERM);
+      int lfd = open(log_path.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644);
+      if (lfd >= 0) {
+        dup2(lfd, STDERR_FILENO);
+        close(lfd);
+      }
+      setenv("METAFLUX_NVME_QUOTA_GB", "1", 1);
+      setenv("METAFLUX_NVME_TIER_L1_MIB", "8", 1);
+      setenv("METAFLUX_NVME_TIER_L2_MIB", "16", 1);
+      setenv("METAFLUX_NVME_TIER_MIN_KIB", "64", 1);
+      setenv("METAFLUX_NVME_PREFETCH_SLOTS", "2", 1);
+      setenv("METAFLUX_NVME_CALIBRATE", "0", 1);
+      execl(daemon_bin.c_str(), daemon_bin.c_str(), "--socket", sock.c_str(),
+            "--nvme-auto", "--nvme-dir", store.c_str(), "--nvme-cache-dir", cache.c_str(),
+            static_cast<char*>(nullptr));
+      _exit(127);
+    }
+
+    constexpr size_t kFourMiB = 4U * 1024U * 1024U;
+    constexpr size_t kFiveMiB = 5U * 1024U * 1024U;
+    constexpr size_t kLayers = 10U;
+    constexpr uint32_t kElemCount = 16U;
+
+    {
+      WireClient client;
+      client.connect_and_register(sock);
+      auto art = client.register_ptx_artifact(kAddU32Ptx5, sizeof(kAddU32Ptx5) - 1U);
+      auto mod = client.load_module(art.first, art.second);
+      auto scratch = client.alloc_device(4096U); /* untiered small dst */
+
+      std::vector<uint32_t> host_w(kFourMiB / sizeof(uint32_t), 0U);
+      std::vector<uint32_t> host_x(kFiveMiB / sizeof(uint32_t), 7U);
+      std::vector<std::pair<uint64_t, uint64_t>> weights(kLayers);
+      for (size_t i = 0U; i < kLayers; ++i) {
+        weights[i] = client.alloc_device(kFourMiB);
+        std::fill(host_w.begin(), host_w.begin() + kElemCount, static_cast<uint32_t>(100U + i));
+        host_w[kFourMiB / sizeof(uint32_t) - 1U] = static_cast<uint32_t>(0x1234U + i);
+        assert(client.direct_copy(weights[i].first, weights[i].second,
+                                  reinterpret_cast<uintptr_t>(host_w.data()), 0U, kFourMiB,
+                                  true) == kStatusSuccess);
+      }
+
+      /* Allocate 5 MiB x_gpu AFTER l3_used_bytes_ > 0 so direct_l2_bypass places x_gpu in L2
+       * (never spilled!) while x_gpu (5 MiB) > weights[i] (4 MiB) and 5 MiB <= 3/4 * 8 MiB! */
+      auto x_gpu = client.alloc_device(kFiveMiB);
+      assert(client.direct_copy(x_gpu.first, x_gpu.second,
+                                reinterpret_cast<uintptr_t>(host_x.data()), 0U, kFiveMiB,
+                                true) == kStatusSuccess);
+
+      std::vector<std::pair<uint64_t, uint64_t>> args(kLayers);
+      for (size_t i = 0U; i < kLayers; ++i) {
+        args[i] = client.register_add_arg_block(scratch, x_gpu, weights[i], kElemCount);
+      }
+
+      /* 3 sequential sweeps: weights[i] MUST sort to cur_targets[0] ahead of 5 MiB x_gpu,
+       * enabling prefer_clean_seq_markov + 2-slot prefetch AND promoting x_gpu to L1! */
+      for (int sweep = 0; sweep < 3; ++sweep) {
+        for (size_t i = 0U; i < kLayers; ++i) {
+          client.launch_kernel(mod, args[i]);
+        }
+      }
+
+      uint32_t out_u32[kElemCount]{};
+      assert(client.direct_copy(scratch.first, scratch.second,
+                                reinterpret_cast<uintptr_t>(out_u32), 0U, sizeof(out_u32),
+                                false) == kStatusSuccess);
+      for (uint32_t e = 0U; e < kElemCount; ++e) {
+        assert(out_u32[e] == static_cast<uint32_t>(7U + 100U + (kLayers - 1U)));
+      }
+
+      for (size_t i = 0U; i < kLayers; ++i) {
+        client.release_arg_block(args[i].first, args[i].second);
+        client.free_device(weights[i].first, weights[i].second);
+      }
+      client.free_device(x_gpu.first, x_gpu.second);
+      client.free_device(scratch.first, scratch.second);
+      client.unload_module(mod.first, mod.second);
+      client.release_artifact(art.first, art.second);
+      client.close_all();
+    }
+
+    kill(pid, SIGTERM);
+    int st = 0;
+    assert(waitpid(pid, &st, 0) == pid);
+    assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    unlink(sock.c_str());
+
+    const std::string log_text = read_file_text(log_path);
+    const uint64_t pf_hits = sum_log_metric(log_text, "l3_prefetch_hits=");
+    const uint64_t pf_cancels = sum_log_metric(log_text, "l3_prefetch_cancels=");
+    assert(pf_hits >= 10U);
+    assert(pf_hits > pf_cancels);
+    if (sum_log_metric(log_text, "l1_hits=") > 0U) {
+      assert(sum_log_metric(log_text, "l1_promotions=") >= 1U);
+    }
+  }
+
+  /* 2. hop0_cand_count non-suppression: a phase-switch Markov entry whose hop-0 target is
+   *    already resident in L2 (hop0_cand_count == 0) MUST NOT suppress Section B stride/Markov! */
+  {
+    const std::string store = dir + "/b121_hop0_store";
+    const std::string sock =
+        "/tmp/mf_nvme_b121_hop0_" + std::to_string(static_cast<long>(getpid())) + ".sock";
+    const std::string log_path = dir + "/daemon_b121_hop0.log";
+    unlink(sock.c_str());
+
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+      (void)prctl(PR_SET_PDEATHSIG, SIGTERM);
+      int lfd = open(log_path.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644);
+      if (lfd >= 0) {
+        dup2(lfd, STDERR_FILENO);
+        close(lfd);
+      }
+      setenv("METAFLUX_NVME_QUOTA_GB", "1", 1);
+      setenv("METAFLUX_CPU_EXECUTION_MODE", "interpreter", 1);
+      setenv("METAFLUX_NVME_TIER_L1_MIB", "1", 1);
+      setenv("METAFLUX_NVME_TIER_L2_MIB", "16", 1);
+      setenv("METAFLUX_NVME_TIER_MIN_KIB", "64", 1);
+      setenv("METAFLUX_NVME_PREFETCH_SLOTS", "4", 1);
+      setenv("METAFLUX_NVME_CALIBRATE", "0", 1);
+      execl(daemon_bin.c_str(), daemon_bin.c_str(), "--socket", sock.c_str(),
+            "--nvme-auto", "--nvme-dir", store.c_str(), "--nvme-cache-dir", cache.c_str(),
+            static_cast<char*>(nullptr));
+      _exit(127);
+    }
+
+    constexpr size_t kTwoMiB = 2U * 1024U * 1024U;
+    constexpr size_t kLayers = 12U;
+    constexpr uint32_t kElemCount = 16U;
+
+    {
+      WireClient client;
+      client.connect_and_register(sock);
+      auto art = client.register_ptx_artifact(kAddU32Ptx5, sizeof(kAddU32Ptx5) - 1U);
+      auto mod = client.load_module(art.first, art.second);
+      auto l1_fill = client.alloc_device(1U * 1024U * 1024U);
+      auto scratch = client.alloc_device(4096U);
+
+      std::vector<uint32_t> buf(kTwoMiB / sizeof(uint32_t), 1U);
+      assert(client.direct_copy(l1_fill.first, l1_fill.second,
+                                reinterpret_cast<uintptr_t>(buf.data()), 0U,
+                                1U * 1024U * 1024U, true) == kStatusSuccess);
+
+      std::vector<std::pair<uint64_t, uint64_t>> w(kLayers);
+      for (size_t i = 0U; i < kLayers; ++i) {
+        w[i] = client.alloc_device(kTwoMiB);
+        std::fill(buf.begin(), buf.begin() + kElemCount, static_cast<uint32_t>(50U + i));
+        assert(client.direct_copy(w[i].first, w[i].second, reinterpret_cast<uintptr_t>(buf.data()),
+                                  0U, kTwoMiB, true) == kStatusSuccess);
+      }
+      auto hot_act = client.alloc_device(kTwoMiB);
+      std::fill(buf.begin(), buf.begin() + kElemCount, 3U);
+      assert(client.direct_copy(hot_act.first, hot_act.second,
+                                reinterpret_cast<uintptr_t>(buf.data()), 0U, kTwoMiB,
+                                true) == kStatusSuccess);
+
+      /* Write-group launches (hot_act writable) alternating with read-only phase switches so
+       * LaunchGroupMarkov records a cross-signature hop where hop 0 is resident (hot_act/w[1])
+       * while w[2..11] stream sequentially from L3! */
+      std::vector<std::pair<uint64_t, uint64_t>> wr_args(kLayers);
+      std::vector<std::pair<uint64_t, uint64_t>> rd_args(kLayers);
+      for (size_t i = 0U; i < kLayers; ++i) {
+        wr_args[i] = client.register_add_arg_block(hot_act, w[i], w[i], kElemCount);
+        rd_args[i] = client.register_add_arg_block(scratch, hot_act, w[i], kElemCount);
+      }
+
+      for (int epoch = 0; epoch < 3; ++epoch) {
+        for (size_t i = 0U; i < kLayers; ++i) {
+          client.launch_kernel(mod, (i == 0U) ? wr_args[i] : rd_args[i]);
+        }
+      }
+
+      uint32_t out_u32[kElemCount]{};
+      assert(client.direct_copy(scratch.first, scratch.second,
+                                reinterpret_cast<uintptr_t>(out_u32), 0U, sizeof(out_u32),
+                                false) == kStatusSuccess);
+      /* hot_act = 2 * 50 = 100, w[11] = 61 => scratch = 161 */
+      for (uint32_t e = 0U; e < kElemCount; ++e) {
+        assert(out_u32[e] == 161U);
+      }
+
+      for (size_t i = 0U; i < kLayers; ++i) {
+        client.release_arg_block(rd_args[i].first, rd_args[i].second);
+        client.release_arg_block(wr_args[i].first, wr_args[i].second);
+        client.free_device(w[i].first, w[i].second);
+      }
+      client.free_device(hot_act.first, hot_act.second);
+      client.free_device(scratch.first, scratch.second);
+      client.free_device(l1_fill.first, l1_fill.second);
+      client.unload_module(mod.first, mod.second);
+      client.release_artifact(art.first, art.second);
+      client.close_all();
+    }
+
+    kill(pid, SIGTERM);
+    int st = 0;
+    assert(waitpid(pid, &st, 0) == pid);
+    assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    unlink(sock.c_str());
+
+    const std::string log_text = read_file_text(log_path);
+    const uint64_t pf_hits = sum_log_metric(log_text, "l3_prefetch_hits=");
+    const uint64_t pf_cancels = sum_log_metric(log_text, "l3_prefetch_cancels=");
+    assert(pf_hits >= 12U);
+    assert(pf_hits > pf_cancels);
+  }
+
+  /* 3. Unpinned resident direct H2D COPY + EVENT_RECORD non-draining GPU batch coalescing,
+   *    strict FIFO completions, pinned H2D safe drain, and large-L2 (128 MiB) unique-pinned
+   *    multi-launch batching! */
+  {
+    const std::string store = dir + "/b121_h2d_store";
+    const std::string sock =
+        "/tmp/mf_nvme_b121_h2d_" + std::to_string(static_cast<long>(getpid())) + ".sock";
+    const std::string log_path = dir + "/daemon_b121_h2d.log";
+    unlink(sock.c_str());
+
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+      (void)prctl(PR_SET_PDEATHSIG, SIGTERM);
+      int lfd = open(log_path.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644);
+      if (lfd >= 0) {
+        dup2(lfd, STDERR_FILENO);
+        close(lfd);
+      }
+      setenv("METAFLUX_NVME_QUOTA_GB", "1", 1);
+      setenv("METAFLUX_NVME_TIER_L1_MIB", "16", 1);
+      setenv("METAFLUX_NVME_TIER_L2_MIB", "128", 1);
+      setenv("METAFLUX_NVME_TIER_MIN_KIB", "64", 1);
+      setenv("METAFLUX_NVME_CALIBRATE", "0", 1);
+      execl(daemon_bin.c_str(), daemon_bin.c_str(), "--socket", sock.c_str(),
+            "--nvme-auto", "--nvme-dir", store.c_str(), "--nvme-cache-dir", cache.c_str(),
+            static_cast<char*>(nullptr));
+      _exit(127);
+    }
+
+    {
+      WireClient client;
+      client.connect_and_register(sock);
+      auto art = client.register_ptx_artifact(kAddU32Ptx5, sizeof(kAddU32Ptx5) - 1U);
+      auto mod = client.load_module(art.first, art.second);
+
+      constexpr size_t kSmallBytes = 256U * 1024U;
+      constexpr uint32_t kElemCount = 64U;
+      auto left = client.alloc_device(kSmallBytes);
+      auto right = client.alloc_device(kSmallBytes);
+      auto side_unpinned = client.alloc_device(kSmallBytes);
+      std::vector<uint32_t> h_left(kElemCount, 10U);
+      std::vector<uint32_t> h_right(kElemCount, 2U);
+      std::vector<uint32_t> h_side[6];
+      for (uint32_t i = 0U; i < 6U; ++i) {
+        h_side[i].assign(kElemCount, 500U + i);
+      }
+      assert(client.direct_copy(left.first, left.second, reinterpret_cast<uintptr_t>(h_left.data()),
+                                0U, kElemCount * sizeof(uint32_t), true) == kStatusSuccess);
+      assert(client.direct_copy(right.first, right.second,
+                                reinterpret_cast<uintptr_t>(h_right.data()), 0U,
+                                kElemCount * sizeof(uint32_t), true) == kStatusSuccess);
+      assert(client.direct_copy(side_unpinned.first, side_unpinned.second,
+                                reinterpret_cast<uintptr_t>(h_side[0].data()), 0U,
+                                kElemCount * sizeof(uint32_t), true) == kStatusSuccess);
+
+      auto arg_accum = client.register_add_arg_block(left, left, right, kElemCount);
+
+      /* 3a. Interleave 6 async LAUNCHes with unpinned direct H2D copies into side_unpinned
+       *     and EVENT_RECORD(timeline=1..6): strict FIFO completions, zero mid-batch drain! */
+      struct ExpectComp {
+        uint64_t req_id;
+        uint64_t expect_timeline;
+      };
+      std::vector<ExpectComp> expects;
+      for (int i = 0; i < 6; ++i) {
+        expects.push_back({client.submit_launch_async(mod, arg_accum), 0U});
+        expects.push_back({client.submit_direct_copy_async(
+                               side_unpinned.first, side_unpinned.second,
+                               reinterpret_cast<uintptr_t>(h_side[i].data()), 0U,
+                               kElemCount * sizeof(uint32_t), true),
+                           0U});
+        expects.push_back({client.submit_event_record_async(static_cast<uint64_t>(i + 1)),
+                           static_cast<uint64_t>(i + 1)});
+      }
+      expects.push_back({client.submit_event_wait_async(6U), 6U});
+
+      for (const ExpectComp& ex : expects) {
+        RingDescriptor c = client.comp.consume();
+        assert(c.request_id == ex.req_id);
+        assert(static_cast<int32_t>(c.arguments[0]) == kStatusSuccess);
+        if (ex.expect_timeline != 0U) {
+          assert(c.arguments[2] == ex.expect_timeline);
+        }
+      }
+
+      std::vector<uint32_t> h_out(kElemCount, 0U);
+      assert(client.direct_copy(left.first, left.second, reinterpret_cast<uintptr_t>(h_out.data()),
+                                0U, kElemCount * sizeof(uint32_t), false) == kStatusSuccess);
+      for (uint32_t e = 0U; e < kElemCount; ++e) {
+        assert(h_out[e] == 22U); /* 10 + 6 * 2 */
+      }
+      assert(client.direct_copy(side_unpinned.first, side_unpinned.second,
+                                reinterpret_cast<uintptr_t>(h_out.data()), 0U,
+                                kElemCount * sizeof(uint32_t), false) == kStatusSuccess);
+      for (uint32_t e = 0U; e < kElemCount; ++e) {
+        assert(h_out[e] == 505U);
+      }
+
+      /* 3b. Pinned H2D overwrite right after LAUNCH reading/writing left: MUST drain safely! */
+      std::vector<uint32_t> h_overwrite(kElemCount, 77U);
+      const uint64_t r_l1 = client.submit_launch_async(mod, arg_accum);
+      const uint64_t r_h2d_pin = client.submit_direct_copy_async(
+          left.first, left.second, reinterpret_cast<uintptr_t>(h_overwrite.data()), 0U,
+          kElemCount * sizeof(uint32_t), true);
+      const uint64_t r_l2 = client.submit_launch_async(mod, arg_accum);
+      RingDescriptor c1 = client.comp.consume();
+      RingDescriptor c2 = client.comp.consume();
+      RingDescriptor c3 = client.comp.consume();
+      assert(c1.request_id == r_l1 && static_cast<int32_t>(c1.arguments[0]) == kStatusSuccess);
+      assert(c2.request_id == r_h2d_pin && static_cast<int32_t>(c2.arguments[0]) == kStatusSuccess);
+      assert(c3.request_id == r_l2 && static_cast<int32_t>(c3.arguments[0]) == kStatusSuccess);
+      assert(client.direct_copy(left.first, left.second, reinterpret_cast<uintptr_t>(h_out.data()),
+                                0U, kElemCount * sizeof(uint32_t), false) == kStatusSuccess);
+      for (uint32_t e = 0U; e < kElemCount; ++e) {
+        assert(h_out[e] == 79U); /* overwritten to 77, then +2 = 79 */
+      }
+
+      /* 3c. Large-L2 (128 MiB) unique newly-pinned L2 accounting: 4 back-to-back launches on
+       *     L2-resident 8 MiB slabs sharing a 16 MiB L2 buffer coalesce cleanly! */
+      constexpr size_t kEightMiB = 8U * 1024U * 1024U;
+      auto l1_fill1 = client.alloc_device(kEightMiB);
+      auto l1_fill2 = client.alloc_device(kEightMiB);
+      auto l2_shared = client.alloc_device(16U * 1024U * 1024U);
+      std::vector<uint32_t> init16(16U * 1024U * 1024U / sizeof(uint32_t), 5U);
+      assert(client.direct_copy(l2_shared.first, l2_shared.second,
+                                reinterpret_cast<uintptr_t>(init16.data()), 0U,
+                                16U * 1024U * 1024U, true) == kStatusSuccess);
+      std::pair<uint64_t, uint64_t> l2_w[4];
+      std::pair<uint64_t, uint64_t> l2_args[4];
+      std::vector<uint64_t> l2_reqs;
+      for (uint32_t i = 0U; i < 4U; ++i) {
+        l2_w[i] = client.alloc_device(kEightMiB);
+        std::fill(init16.begin(), init16.begin() + kElemCount, 10U + i);
+        assert(client.direct_copy(l2_w[i].first, l2_w[i].second,
+                                  reinterpret_cast<uintptr_t>(init16.data()), 0U, kEightMiB,
+                                  true) == kStatusSuccess);
+        l2_args[i] = client.register_add_arg_block(l2_shared, l2_shared, l2_w[i], kElemCount);
+      }
+      for (int i = 0; i < 4; ++i) {
+        l2_reqs.push_back(client.submit_launch_async(mod, l2_args[i]));
+      }
+      for (uint64_t rid : l2_reqs) {
+        RingDescriptor c = client.comp.consume();
+        assert(c.request_id == rid && static_cast<int32_t>(c.arguments[0]) == kStatusSuccess);
+      }
+      assert(client.direct_copy(l2_shared.first, l2_shared.second,
+                                reinterpret_cast<uintptr_t>(h_out.data()), 0U,
+                                kElemCount * sizeof(uint32_t), false) == kStatusSuccess);
+      for (uint32_t e = 0U; e < kElemCount; ++e) {
+        assert(h_out[e] == 51U); /* 5 + 10 + 11 + 12 + 13 */
+      }
+
+      for (int i = 0; i < 4; ++i) {
+        client.release_arg_block(l2_args[i].first, l2_args[i].second);
+        client.free_device(l2_w[i].first, l2_w[i].second);
+      }
+      client.free_device(l2_shared.first, l2_shared.second);
+      client.free_device(l1_fill2.first, l1_fill2.second);
+      client.free_device(l1_fill1.first, l1_fill1.second);
+      client.release_arg_block(arg_accum.first, arg_accum.second);
+      client.free_device(side_unpinned.first, side_unpinned.second);
+      client.free_device(right.first, right.second);
+      client.free_device(left.first, left.second);
+      client.unload_module(mod.first, mod.second);
+      client.release_artifact(art.first, art.second);
+      client.close_all();
+    }
+
+    kill(pid, SIGTERM);
+    int st = 0;
+    assert(waitpid(pid, &st, 0) == pid);
+    assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    unlink(sock.c_str());
+
+    const std::string log_text = read_file_text(log_path);
+    const uint64_t async_launches = sum_log_metric(log_text, "async_launches=");
+    const uint64_t async_flushes = sum_log_metric(log_text, "async_flushes=");
+    if (async_launches >= 10U) {
+      /* 6 coalesced + 2 pinned-drain + 4 coalesced L2 = 12 launches; MUST coalesce far below 1:1! */
+      assert(async_flushes * 2U < async_launches);
+    }
+  }
+
+  /* 4. Inline 4 KiB head scan in PeerCopyPool::is_all_zero: verify exact classification right
+   *    inside and right past the 4096 B boundary (offsets 16, 4095, 4096, 4097) plus all-zero! */
+  {
+    const std::string store = dir + "/b121_z4k_store";
+    const std::string sock =
+        "/tmp/mf_nvme_b121_z4k_" + std::to_string(static_cast<long>(getpid())) + ".sock";
+    const std::string log_path = dir + "/daemon_b121_z4k.log";
+    unlink(sock.c_str());
+
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+      (void)prctl(PR_SET_PDEATHSIG, SIGTERM);
+      int lfd = open(log_path.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644);
+      if (lfd >= 0) {
+        dup2(lfd, STDERR_FILENO);
+        close(lfd);
+      }
+      setenv("METAFLUX_NVME_QUOTA_GB", "1", 1);
+      setenv("METAFLUX_NVME_TIER_L1_MIB", "1", 1);
+      setenv("METAFLUX_NVME_TIER_L2_MIB", "8", 1);
+      setenv("METAFLUX_NVME_TIER_MIN_KIB", "64", 1);
+      setenv("METAFLUX_NVME_CALIBRATE", "0", 1);
+      execl(daemon_bin.c_str(), daemon_bin.c_str(), "--socket", sock.c_str(),
+            "--nvme-auto", "--nvme-dir", store.c_str(), "--nvme-cache-dir", cache.c_str(),
+            static_cast<char*>(nullptr));
+      _exit(127);
+    }
+
+    constexpr size_t kFourMiB = 4U * 1024U * 1024U;
+    const size_t nz_offsets[] = {SIZE_MAX, 16U, 4095U, 4096U, 4097U};
+    std::vector<uint8_t> buf(kFourMiB, 0U);
+    std::vector<uint8_t> readback(kFourMiB, 0U);
+
+    {
+      WireClient client;
+      client.connect_and_register(sock);
+
+      std::vector<std::pair<uint64_t, uint64_t>> objs;
+      for (size_t nz : nz_offsets) {
+        auto ref = client.alloc_device(kFourMiB);
+        std::fill(buf.begin(), buf.end(), 0U);
+        if (nz != SIZE_MAX) {
+          buf[nz] = 0x3CU;
+        }
+        assert(client.direct_copy(ref.first, ref.second, reinterpret_cast<uintptr_t>(buf.data()),
+                                  0U, kFourMiB, true) == kStatusSuccess);
+        objs.push_back(ref);
+      }
+
+      /* Push 3 x 4 MiB fillers (> L2 = 8 MiB) so every object evicts to L3. */
+      std::vector<std::pair<uint64_t, uint64_t>> fillers;
+      fill_tensor_pattern(buf.data(), kFourMiB, 0xC4U);
+      for (int f = 0; f < 3; ++f) {
+        auto fref = client.alloc_device(kFourMiB);
+        assert(client.direct_copy(fref.first, fref.second, reinterpret_cast<uintptr_t>(buf.data()),
+                                  0U, kFourMiB, true) == kStatusSuccess);
+        fillers.push_back(fref);
+      }
+
+      for (size_t idx = 0U; idx < objs.size(); ++idx) {
+        const size_t nz = nz_offsets[idx];
+        std::fill(readback.begin(), readback.end(), 0xAAU);
+        assert(client.direct_copy(objs[idx].first, objs[idx].second,
+                                  reinterpret_cast<uintptr_t>(readback.data()), 0U, kFourMiB,
+                                  false) == kStatusSuccess);
+        if (nz == SIZE_MAX) {
+          verify_all_zero(readback.data(), kFourMiB, "b121_z4k_pure");
+        } else {
+          assert(readback[nz] == 0x3CU);
+          readback[nz] = 0U;
+          verify_all_zero(readback.data(), kFourMiB, "b121_z4k_rest");
+        }
+      }
+
+      for (const auto& f : fillers) client.free_device(f.first, f.second);
+      for (const auto& o : objs) client.free_device(o.first, o.second);
+      client.close_all();
+    }
+
+    kill(pid, SIGTERM);
+    int st = 0;
+    assert(waitpid(pid, &st, 0) == pid);
+    assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    unlink(sock.c_str());
+
+    const std::string log_text = read_file_text(log_path);
+    assert(sum_log_metric(log_text, "zero_elided_writes=") == 1U);
+    assert(sum_log_metric(log_text, "zero_elided_reads=") == 1U);
+    assert(sum_log_metric(log_text, "l3_spills=") >= 4U);
+    assert(sum_log_metric(log_text, "l3_loads=") +
+               sum_log_metric(log_text, "async_spill_reclaims=") >= 4U);
+  }
+}
+
 int main(int argc, char** argv) {
   assert(argc >= 2);
   const std::string daemon_bin = argv[1];
@@ -2665,6 +3248,11 @@ int main(int argc, char** argv) {
    *     anchor, unpinned MEMORY_FREE non-drain + FIFO completions, control-packet GPU batch
    *     coalescing, and direct_l2_bypass under l3_used_bytes_ > 0U. */
   test_batch120_markov_non_hijack_coalesce_and_l2_bypass(daemon_bin, dir, cache);
+
+  /* 11. Verify Batch 121 fixes: Markov L3-first sort + prefer_clean_seq_markov + hot read L1
+   *     promotion (<= 3/4 * L1), hop0_cand_count non-suppression, unpinned H2D & EVENT_RECORD
+   *     non-draining GPU batch coalescing, and inline 4 KiB PeerCopyPool::is_all_zero scan. */
+  test_batch121_l3_markov_sort_l1_hot_read_h2d_coalesce_and_inline_zero(daemon_bin, dir, cache);
 
   std::error_code ec;
   fs::remove_all(dir, ec);

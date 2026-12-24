@@ -421,27 +421,39 @@ bool PeerCopyPool::is_all_zero(const void* src, std::size_t byte_count) noexcept
       }
     }
   }
+  // Inline 4 KiB head scan (~150 ns) before waking the 8-thread PeerCopyPool: catches
+  // sparse/zero-padded head weights without paying mutex/condvar barrier overhead!
+  constexpr std::size_t kInlineHeadScanBytes = 4096U;
+  const std::size_t head_bytes = std::min(byte_count, kInlineHeadScanBytes);
+  if (!is_range_all_zero(p, head_bytes, nullptr)) {
+    return false;
+  }
+  if (head_bytes == byte_count) {
+    return true;
+  }
   constexpr std::size_t kParallelZeroCheckMinBytes = 2U * 1024U * 1024U;
   constexpr std::size_t kStripeAlign = 4096U;
+  const std::uint8_t* rem_p = p + head_bytes;
+  const std::size_t rem_bytes = byte_count - head_bytes;
   if (byte_count < kParallelZeroCheckMinBytes) {
-    return is_range_all_zero(p, byte_count, nullptr);
+    return is_range_all_zero(rem_p, rem_bytes, nullptr);
   }
-  const std::size_t raw_stripe = byte_count / kTotalStripes;
+  const std::size_t raw_stripe = rem_bytes / kTotalStripes;
   const std::size_t aligned_stripe = (raw_stripe / kStripeAlign) * kStripeAlign;
   if (aligned_stripe == 0U) {
-    return is_range_all_zero(p, byte_count, nullptr);
+    return is_range_all_zero(rem_p, rem_bytes, nullptr);
   }
   std::atomic<bool> found_nonzero{false};
   std::array<StripeTask, kTotalStripes> tasks{};
   std::size_t off = 0U;
   for (std::size_t i = 0U; i < kTotalStripes; ++i) {
-    const std::size_t len = (i + 1U == kTotalStripes) ? (byte_count - off) : aligned_stripe;
+    const std::size_t len = (i + 1U == kTotalStripes) ? (rem_bytes - off) : aligned_stripe;
     tasks[i] = StripeTask{
         .fd = -1,
         .peer_pid = 0,
         .address = 0U,
         .bytes = nullptr,
-        .local_src = p + off,
+        .local_src = rem_p + off,
         .byte_count = static_cast<std::uint64_t>(len),
         .read_from_peer = false,
         .use_process_vm = false,
