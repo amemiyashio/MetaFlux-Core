@@ -221,6 +221,26 @@ string(
 )
 metaflux_write_if_different("${cusolver_exports_map}" "${cusolver_exports_content}")
 
+string(
+  CONCAT cufft_exports_symbols
+  "    cufftCreate;\n"
+  "    cufftDestroy;\n"
+  "    cufftSetAutoAllocation;\n"
+  "    cufftXtMakePlanMany;\n"
+  "    cufftSetStream;\n"
+  "    cufftSetWorkArea;\n"
+  "    cufftXtExec;\n"
+)
+
+set(cufft_exports_map "${CMAKE_CURRENT_BINARY_DIR}/cufft.map")
+string(
+  CONCAT cufft_exports_content
+  "libcufft.so.11 {\n  global:\n"
+  "${cufft_exports_symbols}"
+  "  local:\n    *;\n};\n"
+)
+metaflux_write_if_different("${cufft_exports_map}" "${cufft_exports_content}")
+
 set(provider_exports_map "${CMAKE_CURRENT_BINARY_DIR}/exports.map")
 string(
   CONCAT provider_exports_content
@@ -265,12 +285,15 @@ string(
   "libcusolver.so.11 {\n  global:\n"
   "${cusolver_exports_symbols}"
   "} METAFLUX_CUBLAS_PROVIDER_1;\n"
+  "libcufft.so.11 {\n  global:\n"
+  "${cufft_exports_symbols}"
+  "} METAFLUX_CUBLAS_PROVIDER_1;\n"
 )
 metaflux_write_if_different("${provider_exports_map}" "${provider_exports_content}")
 
 find_package(Threads REQUIRED)
 
-add_library(metaflux_adapter_cuda_cublas SHARED src/provider.c src/cusolver.c)
+add_library(metaflux_adapter_cuda_cublas SHARED src/provider.c src/cusolver.c src/cufft.c)
 add_library(MetaFlux::AdapterCudaCublas ALIAS metaflux_adapter_cuda_cublas)
 
 set_target_properties(
@@ -393,12 +416,42 @@ target_link_options(
 set_property(TARGET cusolver_so APPEND PROPERTY LINK_DEPENDS "${cusolver_exports_map}")
 metaflux_configure_target(cusolver_so C)
 
+add_library(cufft_so SHARED src/provider.c src/cufft.c)
+set_target_properties(
+  cufft_so
+  PROPERTIES
+    C_VISIBILITY_PRESET hidden
+    OUTPUT_NAME cufft
+    SOVERSION 11
+    VERSION 11.2.1
+    VISIBILITY_INLINES_HIDDEN YES
+)
+target_include_directories(
+  cufft_so
+  PUBLIC
+    "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
+    "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>"
+)
+target_link_libraries(
+  cufft_so
+  PRIVATE MetaFlux::ClientProtocol MetaFlux::OperatorContract Threads::Threads "${CMAKE_DL_LIBS}"
+)
+target_link_options(
+  cufft_so
+  PRIVATE
+    "LINKER:--build-id=sha1"
+    "LINKER:--version-script=${cufft_exports_map}"
+    "LINKER:--no-undefined-version"
+)
+set_property(TARGET cufft_so APPEND PROPERTY LINK_DEPENDS "${cufft_exports_map}")
+metaflux_configure_target(cufft_so C)
+
 if(BUILD_TESTING AND METAFLUX_BUILD_TESTS)
   add_subdirectory(tests)
 endif()
 
 install(
-  TARGETS metaflux_adapter_cuda_cublas cublas_so cublaslt_so cusolver_so
+  TARGETS metaflux_adapter_cuda_cublas cublas_so cublaslt_so cusolver_so cufft_so
   LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}/metaflux/providers"
   COMPONENT Provider
 )
@@ -406,3 +459,4 @@ install(
 metaflux_register_component_graph_entry(cublas_so adapters.cuda.cublas.abi compat-provider C)
 metaflux_register_component_graph_entry(cublaslt_so adapters.cuda.cublaslt.abi compat-provider C)
 metaflux_register_component_graph_entry(cusolver_so adapters.cuda.cusolver.abi compat-provider C)
+metaflux_register_component_graph_entry(cufft_so adapters.cuda.cufft.abi compat-provider C)

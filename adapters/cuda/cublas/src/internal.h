@@ -106,6 +106,8 @@ struct cublasContext {
   mf_cu_function geqrf_f32_function;
   mf_cu_module cusolver_dense_f32_module;
   mf_cu_function cusolver_dense_f32_function;
+  mf_cu_module cufft_f32_module;
+  mf_cu_function cufft_f32_function;
   mf_cu_device_pointer dot_scratch;
   struct cublasContext* next;
 };
@@ -149,5 +151,10 @@ cublasStatus_t mf_cublas_launch_cusolver_dense_locked(
     struct cublasContext* current, mf_cu_device_pointer buf0, mf_cu_device_pointer buf1,
     mf_cu_device_pointer buf2, mf_cu_device_pointer buf3, uint32_t batch_size, uint32_t flags,
     uint32_t m, uint32_t n, uint32_t k, uint32_t ld_pack);
+cublasStatus_t mf_cublas_launch_cufft_locked(
+    struct cublasContext* current, mf_cu_device_pointer dst, mf_cu_device_pointer src,
+    mf_cu_device_pointer tmp, mf_cu_device_pointer reserved, uint32_t batch_size, uint32_t flags,
+    uint32_t n, uint32_t stage_len, uint32_t elem_stride, uint32_t inner_count,
+    unsigned int grid_x);
 
 #endif

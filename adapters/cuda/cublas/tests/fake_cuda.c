@@ -61,6 +61,8 @@ int cuModuleGetFunction(void** function, void* module, const char* name) {
     *function = (void*)(uintptr_t)UINT64_C(0x46554e0b);
   } else if (strcmp(name, "metaflux_cusolver_dense_f32") == 0) {
     *function = (void*)(uintptr_t)UINT64_C(0x46554e0c);
+  } else if (strcmp(name, "metaflux_cufft_f32") == 0) {
+    *function = (void*)(uintptr_t)UINT64_C(0x46554e0d);
   } else {
     return 1;
   }
@@ -522,6 +524,69 @@ int cuLaunchKernel(void* function, unsigned int grid_x, unsigned int grid_y, uns
                    : 1;
       }
       return 1;
+    }
+  }
+  if (function == (void*)(uintptr_t)UINT64_C(0x46554e0d)) {
+    if (grid_y != 1U || grid_z != 1U || block_x != 256U || block_y != 1U || block_z != 1U ||
+        shared_memory_bytes != 0U || parameters == NULL || extra != NULL) {
+      return 1;
+    }
+    for (index = 0U; index < UINT32_C(10); ++index) {
+      if (parameters[index] == NULL) {
+        return 1;
+      }
+    }
+    {
+      const unsigned long long dst_addr = *(const unsigned long long*)parameters[0];
+      const unsigned long long src_addr = *(const unsigned long long*)parameters[1];
+      const unsigned long long tmp_addr = *(const unsigned long long*)parameters[2];
+      const unsigned long long rsv_addr = *(const unsigned long long*)parameters[3];
+      const uint32_t batch = *(const uint32_t*)parameters[4];
+      const uint32_t flags = *(const uint32_t*)parameters[5];
+      const uint32_t n = *(const uint32_t*)parameters[6];
+      const uint32_t stage_len = *(const uint32_t*)parameters[7];
+      const uint32_t elem_stride = *(const uint32_t*)parameters[8];
+      const uint32_t inner_count = *(const uint32_t*)parameters[9];
+      const uint32_t mode = flags & UINT32_C(3);
+      const uint32_t stage_mode = (flags >> 4U) & UINT32_C(0xF);
+      const uint32_t eff_str = (elem_stride == 0U) ? 1U : elem_stride;
+      const uint32_t eff_in = (inner_count == 0U) ? 1U : inner_count;
+      if (dst_addr == 0ULL || src_addr == 0ULL || tmp_addr == 0ULL || rsv_addr == 0ULL ||
+          batch == 0U || n == 0U || (n & (n - 1U)) != 0U || (flags & ~UINT32_C(0x1F)) != 0U ||
+          mode > UINT32_C(2) || stage_mode > UINT32_C(1) || eff_in > eff_str) {
+        return 1;
+      }
+      if (dst_addr != src_addr && (tmp_addr == src_addr || rsv_addr == src_addr)) {
+        return 1;
+      }
+      if (stage_mode == UINT32_C(0)) {
+        if (n > UINT32_C(4096) || grid_x != batch) {
+          return 1;
+        }
+        if (mode != UINT32_C(0) && (n < UINT32_C(2) || eff_str != 1U || eff_in != 1U)) {
+          return 1;
+        }
+        return 0;
+      }
+      {
+        const uint64_t half_total = (uint64_t)batch * (uint64_t)(n >> 1U);
+        const uint32_t exp_gx = (uint32_t)((half_total + UINT64_C(255)) / UINT64_C(256));
+        if (mode != UINT32_C(0) || n < UINT32_C(2) || dst_addr == src_addr || stage_len == 0U ||
+            stage_len > (n >> 1U) || (stage_len & (stage_len - 1U)) != 0U || grid_x != exp_gx) {
+          return 1;
+        }
+        /* Record Stockham mh mask in scratch slot if dst_addr is a fake alloc slot. */
+        {
+          const int slot = mf_fake_alloc_slot(dst_addr);
+          if (slot >= 0) {
+            uint32_t prev = 0U;
+            (void)memcpy(&prev, mf_fake_alloc_scratch[slot], sizeof(prev));
+            prev |= stage_len;
+            (void)memcpy(mf_fake_alloc_scratch[slot], &prev, sizeof(prev));
+          }
+        }
+        return 0;
+      }
     }
   }
   if (function == (void*)(uintptr_t)UINT64_C(0x46554e05) ||

@@ -1985,6 +1985,10 @@ MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnSgesvd(
       eff_ldv = (uint32_t)lda;
       svd_flags |= UINT32_C(32) | UINT32_C(64);
     }
+    if (eff_lda > UINT32_C(0x3FF) || eff_ldu > UINT32_C(0x3FF) || eff_ldv > UINT32_C(0x3FF)) {
+      status = CUSOLVER_STATUS_NOT_SUPPORTED;
+      goto done;
+    }
     if (ju == 'O' || jv == 'O') {
       const uint64_t a_elems = (uint64_t)(uint32_t)lda * (uint64_t)(uint32_t)n;
       if (a_elems > UINT32_MAX || a_elems > SIZE_MAX / sizeof(float)) {
@@ -2092,6 +2096,9 @@ static cusolverStatus_t mf_cusolver_sgesvdj_locked(struct cublasContext* cur,
         (jobz == CUSOLVER_EIG_MODE_VECTOR)
             ? (UINT32_C(8) | UINT32_C(32) | (econ == 0 ? (UINT32_C(16) | UINT32_C(128)) : 0U))
             : UINT32_C(0);
+    if ((uint32_t)lda > UINT32_C(0x3FF) || eff_ldu > UINT32_C(0x3FF) || eff_ldv > UINT32_C(0x3FF)) {
+      return CUSOLVER_STATUS_NOT_SUPPORTED;
+    }
     const cusolverStatus_t st = mf_cusolver_svd_submit_locked(
         cur, a_ptr, (mf_cu_device_pointer)(uintptr_t)S, u_ptr, v_ptr,
         (mf_cu_device_pointer)(uintptr_t)info, (uint32_t)batch_size, svd_flags, (uint32_t)m,

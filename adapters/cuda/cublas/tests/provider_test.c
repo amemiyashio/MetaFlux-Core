@@ -1402,6 +1402,24 @@ int main(int argc, char** argv) {
               TEST_CUSOLVER_NOT_SUPPORTED) {
         return 37;
       }
+      /* Batch 125: SVD 10-bit ld_pack overflow guards (lda/ldu/ldv >= 1024). */
+      if (cusolverDnSgesvd(sh, 'S', 'S', 8, 4, dev_a, 1024, dev_s, dev_u, 8, dev_v, 4, dev_work,
+                           lwork, NULL, dev_info) != TEST_CUSOLVER_NOT_SUPPORTED ||
+          cusolverDnSgesvd(sh, 'S', 'S', 8, 4, dev_a, 8, dev_s, dev_u, 1024, dev_v, 4, dev_work,
+                           lwork, NULL, dev_info) != TEST_CUSOLVER_NOT_SUPPORTED ||
+          cusolverDnSgesvd(sh, 'S', 'S', 8, 4, dev_a, 8, dev_s, dev_u, 8, dev_v, 1024, dev_work,
+                           lwork, NULL, dev_info) != TEST_CUSOLVER_NOT_SUPPORTED ||
+          cusolverDnSgesvdj(sh, 1, 1, 8, 4, dev_a, 1024, dev_s, dev_u, 8, dev_v, 4, dev_work,
+                            lwork, dev_info, gesvdj_info) != TEST_CUSOLVER_NOT_SUPPORTED ||
+          cusolverDnSgesvdj(sh, 1, 1, 8, 4, dev_a, 8, dev_s, dev_u, 1024, dev_v, 4, dev_work,
+                            lwork, dev_info, gesvdj_info) != TEST_CUSOLVER_NOT_SUPPORTED ||
+          cusolverDnSgesvdj(sh, 1, 1, 8, 4, dev_a, 8, dev_s, dev_u, 8, dev_v, 1024, dev_work,
+                            lwork, dev_info, gesvdj_info) != TEST_CUSOLVER_NOT_SUPPORTED ||
+          cusolverDnSgesvdjBatched(sh, 1, 6, 4, dev_a, 1024, dev_s, dev_u, 6, dev_v, 4, dev_work,
+                                   lwork, dev_info, gesvdj_info, 2) !=
+              TEST_CUSOLVER_NOT_SUPPORTED) {
+        return 41;
+      }
       if (cusolverDnDestroyGesvdjInfo(gesvdj_info) != TEST_CUSOLVER_SUCCESS ||
           cusolverDnDestroyGesvdjInfo(gesvdj_info) != TEST_CUSOLVER_INVALID_VALUE ||
           cusolverDnDestroySyevjInfo(syevj_info) != TEST_CUSOLVER_SUCCESS ||
@@ -1458,6 +1476,184 @@ int main(int argc, char** argv) {
           return 40;
         }
         (void)dlclose(cs_dl);
+      }
+      /* Batch 125: cuFFT 7-symbol shim tests (dual-export + standalone libcufft.so.11). */
+      {
+        typedef int test_cufft_handle;
+        typedef int test_cufft_result;
+        typedef test_cufft_result (*fn_cufft_create)(test_cufft_handle*);
+        typedef test_cufft_result (*fn_cufft_destroy)(test_cufft_handle);
+        typedef test_cufft_result (*fn_cufft_set_auto_alloc)(test_cufft_handle, int);
+        typedef test_cufft_result (*fn_cufft_xt_make_plan_many)(
+            test_cufft_handle, int, long long int*, long long int*, long long int, long long int,
+            cudaDataType_t, long long int*, long long int, long long int, cudaDataType_t,
+            long long int, size_t*, cudaDataType_t);
+        typedef test_cufft_result (*fn_cufft_set_stream)(test_cufft_handle, cudaStream_t);
+        typedef test_cufft_result (*fn_cufft_set_work_area)(test_cufft_handle, void*);
+        typedef test_cufft_result (*fn_cufft_xt_exec)(test_cufft_handle, void*, void*, int);
+        const cudaDataType_t kC32 = (cudaDataType_t)4;
+        const cudaDataType_t kR64 = (cudaDataType_t)1;
+        const cudaDataType_t kC64 = (cudaDataType_t)5;
+        const cudaDataType_t kC16 = (cudaDataType_t)6;
+        const int kFwd = -1;
+        const int kInv = 1;
+        const test_cufft_result kOk = 0;
+        const test_cufft_result kInvalidPlan = 1;
+        const test_cufft_result kInvalidVal = 4;
+        const test_cufft_result kNotSupported = 16;
+
+        char lib_path[4096];
+        void* fft_dl = NULL;
+        if (argv != NULL && argv[0] != NULL) {
+          const char* slash = strrchr(argv[0], '/');
+          if (slash != NULL) {
+            const size_t dir_len = (size_t)(slash - argv[0]);
+            if (dir_len + 32U < sizeof(lib_path)) {
+              (void)memcpy(lib_path, argv[0], dir_len);
+              (void)snprintf(lib_path + dir_len, sizeof(lib_path) - dir_len,
+                             "/../libcufft.so.11");
+              fft_dl = dlopen(lib_path, RTLD_NOW | RTLD_LOCAL);
+            }
+          }
+        }
+        if (fft_dl == NULL) {
+          fft_dl = dlopen("../libcufft.so.11", RTLD_NOW | RTLD_LOCAL);
+        }
+        if (fft_dl == NULL) {
+          return 42;
+        }
+        fn_cufft_create p_create = NULL;
+        fn_cufft_destroy p_destroy = NULL;
+        fn_cufft_set_auto_alloc p_auto = NULL;
+        fn_cufft_xt_make_plan_many p_plan = NULL;
+        fn_cufft_set_stream p_stream = NULL;
+        fn_cufft_set_work_area p_work = NULL;
+        fn_cufft_xt_exec p_exec = NULL;
+        {
+          void* sym = dlsym(fft_dl, "cufftCreate");
+          (void)memcpy(&p_create, &sym, sizeof(sym));
+          sym = dlsym(fft_dl, "cufftDestroy");
+          (void)memcpy(&p_destroy, &sym, sizeof(sym));
+          sym = dlsym(fft_dl, "cufftSetAutoAllocation");
+          (void)memcpy(&p_auto, &sym, sizeof(sym));
+          sym = dlsym(fft_dl, "cufftXtMakePlanMany");
+          (void)memcpy(&p_plan, &sym, sizeof(sym));
+          sym = dlsym(fft_dl, "cufftSetStream");
+          (void)memcpy(&p_stream, &sym, sizeof(sym));
+          sym = dlsym(fft_dl, "cufftSetWorkArea");
+          (void)memcpy(&p_work, &sym, sizeof(sym));
+          sym = dlsym(fft_dl, "cufftXtExec");
+          (void)memcpy(&p_exec, &sym, sizeof(sym));
+        }
+        if (p_create == NULL || p_destroy == NULL || p_auto == NULL || p_plan == NULL ||
+            p_stream == NULL || p_work == NULL || p_exec == NULL) {
+          (void)dlclose(fft_dl);
+          return 43;
+        }
+        /* Also verify dual-export in libmetaflux-cublas-provider.so.1 (default namespace). */
+        extern test_cufft_result cufftCreate(test_cufft_handle*);
+        extern test_cufft_result cufftDestroy(test_cufft_handle);
+        {
+          test_cufft_handle prov_h = 0;
+          if (cufftCreate(&prov_h) != kOk || prov_h <= 0 || cufftDestroy(prov_h) != kOk ||
+              cufftDestroy(prov_h) != kInvalidPlan) {
+            (void)dlclose(fft_dl);
+            return 44;
+          }
+        }
+        test_cufft_handle ph = 0;
+        size_t ws = 999U;
+        long long int n1[1] = {256};
+        long long int n2[2] = {8, 16};
+        long long int n3[3] = {4, 8, 16};
+        long long int n_one[1] = {1};
+        long long int n_8k[1] = {8192};
+        long long int n_16k[1] = {16384};
+        long long int n_bad[1] = {300};
+        long long int bad_embed[2] = {8, 32};
+        void* fft_in = (void*)(uintptr_t)UINT64_C(0x50000000);
+        void* fft_out = (void*)(uintptr_t)UINT64_C(0x50000800);
+        void* fft_ws = (void*)(uintptr_t)UINT64_C(0x50001000);
+        if (p_create(NULL) != kInvalidVal || p_create(&ph) != kOk || ph <= 0 ||
+            p_auto(ph, 0) != kOk || p_stream(ph, NULL) != kOk || p_work(ph, NULL) != kOk ||
+            p_exec(ph, fft_in, fft_out, kFwd) != kInvalidPlan) {
+          (void)dlclose(fft_dl);
+          return 45;
+        }
+        /* 1D C2C fwd/inv (out-of-place & in-place) + N=1 copy */
+        if (p_plan(ph, 1, n1, NULL, 1, 1, kC32, NULL, 1, 1, kC32, 4, &ws, kC32) != kOk ||
+            ws != 0U || p_exec(ph, fft_in, fft_out, kFwd) != kOk ||
+            p_exec(ph, fft_in, fft_out, kInv) != kOk ||
+            p_exec(ph, fft_out, fft_out, kFwd) != kOk ||
+            p_exec(ph, fft_in, fft_out, 0) != kInvalidVal ||
+            p_plan(ph, 1, n_one, NULL, 1, 1, kC32, NULL, 1, 1, kC32, 2, &ws, kC32) != kOk ||
+            ws != 0U || p_exec(ph, fft_in, fft_out, kFwd) != kOk ||
+            p_exec(ph, fft_out, fft_out, kFwd) != kOk) {
+          (void)p_destroy(ph);
+          (void)dlclose(fft_dl);
+          return 46;
+        }
+        /* 1D/2D/3D R2C & C2R + wrong direction rejection + auto-scratch C2R */
+        if (p_plan(ph, 1, n1, NULL, 1, 1, CUDA_R_32F, NULL, 1, 1, kC32, 3, &ws, kC32) != kOk ||
+            ws != 0U || p_exec(ph, fft_in, fft_out, kFwd) != kOk ||
+            p_exec(ph, fft_in, fft_out, kInv) != kInvalidVal ||
+            p_plan(ph, 1, n1, NULL, 1, 1, kC32, NULL, 1, 1, CUDA_R_32F, 3, &ws, kC32) != kOk ||
+            ws != 0U || p_exec(ph, fft_in, fft_out, kInv) != kOk ||
+            p_exec(ph, fft_in, fft_out, kFwd) != kInvalidVal ||
+            p_plan(ph, 2, n2, NULL, 1, 1, kC32, NULL, 1, 1, kC32, 2, &ws, kC32) != kOk ||
+            ws != 0U || p_exec(ph, fft_in, fft_out, kFwd) != kOk ||
+            p_plan(ph, 3, n3, NULL, 1, 1, kC32, NULL, 1, 1, kC32, 2, &ws, kC32) != kOk ||
+            ws != 0U || p_exec(ph, fft_in, fft_out, kInv) != kOk ||
+            p_plan(ph, 2, n2, NULL, 1, 1, CUDA_R_32F, NULL, 1, 1, kC32, 2, &ws, kC32) != kOk ||
+            ws != 0U || p_exec(ph, fft_in, fft_out, kFwd) != kOk ||
+            p_exec(ph, fft_out, fft_out, kFwd) != kNotSupported ||
+            p_plan(ph, 2, n2, NULL, 1, 1, kC32, NULL, 1, 1, CUDA_R_32F, 2, &ws, kC32) != kOk ||
+            ws != (size_t)(2U * 8U * 9U * 8U) ||
+            p_work(ph, fft_ws) != kOk || p_exec(ph, fft_in, fft_out, kInv) != kOk ||
+            p_work(ph, NULL) != kOk || p_exec(ph, fft_in, fft_out, kInv) != kOk ||
+            p_plan(ph, 3, n3, NULL, 1, 1, CUDA_R_32F, NULL, 1, 1, kC32, 1, &ws, kC32) != kOk ||
+            p_exec(ph, fft_in, fft_out, kFwd) != kOk ||
+            p_plan(ph, 3, n3, NULL, 1, 1, kC32, NULL, 1, 1, CUDA_R_32F, 1, &ws, kC32) != kOk ||
+            ws != (size_t)(4U * 8U * 9U * 8U) ||
+            p_work(ph, fft_ws) != kOk || p_exec(ph, fft_in, fft_out, kInv) != kOk) {
+          (void)p_destroy(ph);
+          (void)dlclose(fft_dl);
+          return 47;
+        }
+        /* N=8192 (13 passes, odd) & N=16384 (14 passes, even) Stockham C2C + aliasing guard */
+        if (p_plan(ph, 1, n_8k, NULL, 1, 1, kC32, NULL, 1, 1, kC32, 2, &ws, kC32) != kOk ||
+            ws != (size_t)(2U * 8192U * 8U) ||
+            p_work(ph, fft_in) != kOk || p_exec(ph, fft_in, fft_out, kFwd) != kInvalidVal ||
+            p_work(ph, fft_ws) != kOk || p_exec(ph, fft_in, fft_out, kFwd) != kOk ||
+            p_exec(ph, fft_out, fft_out, kInv) != kOk ||
+            p_plan(ph, 1, n_16k, NULL, 1, 1, kC32, NULL, 1, 1, kC32, 1, &ws, kC32) != kOk ||
+            ws != (size_t)(16384U * 8U) ||
+            p_exec(ph, fft_in, fft_out, kFwd) != kOk ||
+            p_exec(ph, fft_out, fft_out, kInv) != kOk) {
+          (void)p_destroy(ph);
+          (void)dlclose(fft_dl);
+          return 48;
+        }
+        /* Clean CUFFT_NOT_SUPPORTED for non-pow2, FP64, FP16, N>4096 R2C/C2R, non-contig embed */
+        if (p_plan(ph, 1, n_bad, NULL, 1, 1, kC32, NULL, 1, 1, kC32, 1, &ws, kC32) !=
+                kNotSupported ||
+            p_plan(ph, 1, n1, NULL, 1, 1, kC64, NULL, 1, 1, kC64, 1, &ws, kC64) !=
+                kNotSupported ||
+            p_plan(ph, 1, n1, NULL, 1, 1, kR64, NULL, 1, 1, kC64, 1, &ws, kC64) !=
+                kNotSupported ||
+            p_plan(ph, 1, n1, NULL, 1, 1, kC16, NULL, 1, 1, kC16, 1, &ws, kC16) !=
+                kNotSupported ||
+            p_plan(ph, 1, n_8k, NULL, 1, 1, CUDA_R_32F, NULL, 1, 1, kC32, 1, &ws, kC32) !=
+                kNotSupported ||
+            p_plan(ph, 1, n_8k, NULL, 1, 1, kC32, NULL, 1, 1, CUDA_R_32F, 1, &ws, kC32) !=
+                kNotSupported ||
+            p_plan(ph, 2, n2, bad_embed, 1, 256, kC32, NULL, 1, 1, kC32, 2, &ws, kC32) !=
+                kNotSupported ||
+            p_destroy(ph) != kOk || p_destroy(ph) != kInvalidPlan) {
+          (void)dlclose(fft_dl);
+          return 49;
+        }
+        (void)dlclose(fft_dl);
       }
     }
   }

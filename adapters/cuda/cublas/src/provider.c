@@ -219,6 +219,26 @@ static const char mf_cusolver_dense_f32_ptx[] =
     "  ret;\n"
     "}\n";
 
+static const char mf_cufft_f32_ptx[] =
+    ".version 9.0\n"
+    ".target sm_70\n"
+    ".address_size 64\n"
+    ".visible .entry metaflux_cufft_f32(\n"
+    "  .param .u64 dst,\n"
+    "  .param .u64 src,\n"
+    "  .param .u64 tmp,\n"
+    "  .param .u64 reserved,\n"
+    "  .param .u32 batch,\n"
+    "  .param .u32 flags,\n"
+    "  .param .u32 n,\n"
+    "  .param .u32 stage_len,\n"
+    "  .param .u32 elem_stride,\n"
+    "  .param .u32 inner_count\n"
+    ")\n"
+    "{\n"
+    "  ret;\n"
+    "}\n";
+
 static const char mf_cublas_lt_bias_ptx[] =
     ".version 9.0\n"
     ".target sm_70\n"
@@ -486,13 +506,14 @@ cublasStatus_t mf_cublas_driver_open(mf_cublas_driver* driver) {
   if (mf_cublas_resolve(driver->library, "cuInit", &cu_init, sizeof(cu_init))) {
     (void)cu_init(0);
   }
-  if (driver->ctx_get_current(&current) != 0 || current == NULL) {
-    if (mf_cublas_resolve(driver->library, "cuDevicePrimaryCtxRetain", &primary_retain,
-                          sizeof(primary_retain))) {
-      (void)primary_retain(&current, 0);
-    }
+  int had_current = 0;
+  if (driver->ctx_get_current(&current) == 0 && current != NULL) {
+    had_current = 1;
+  } else if (mf_cublas_resolve(driver->library, "cuDevicePrimaryCtxRetain", &primary_retain,
+                               sizeof(primary_retain))) {
+    (void)primary_retain(&current, 0);
   }
-  if (current != NULL) {
+  if (current != NULL && had_current == 0) {
     if (mf_cublas_resolve(driver->library, "cuCtxPushCurrent_v2", &ctx_push, sizeof(ctx_push)) ||
         mf_cublas_resolve(driver->library, "cuCtxPushCurrent", &ctx_push, sizeof(ctx_push))) {
       (void)ctx_push(current);
@@ -901,6 +922,13 @@ cublasStatus_t cublasDestroy_v2(cublasHandle_t handle) {
     if (current->cusolver_dense_f32_module != NULL) {
       const cublasStatus_t s = mf_cublas_map_driver_status(
           current->driver.module_unload(current->cusolver_dense_f32_module));
+      if (status == CUBLAS_STATUS_SUCCESS) {
+        status = s;
+      }
+    }
+    if (current->cufft_f32_module != NULL) {
+      const cublasStatus_t s =
+          mf_cublas_map_driver_status(current->driver.module_unload(current->cufft_f32_module));
       if (status == CUBLAS_STATUS_SUCCESS) {
         status = s;
       }
@@ -2115,7 +2143,9 @@ cublasStatus_t cublasLtMatmul(
       mf_cublas_populate_gemm_descriptor(&lt_op_desc, (uint64_t)eff_m, (uint64_t)eff_n,
                                          (uint64_t)inner, eff_left_ptr, eff_right_ptr, c_pointer,
                                          d_pointer, alpha_f, beta_f,
-                                         is_lt_f16 ? MF_OPERATOR_DTYPE_F16 : MF_OPERATOR_DTYPE_F32);
+                                         is_lt_bf16 ? MF_OPERATOR_DTYPE_BF16
+                                                    : (is_lt_f16 ? MF_OPERATOR_DTYPE_F16
+                                                                 : MF_OPERATOR_DTYPE_F32));
       if (operation->bias != NULL) {
         lt_op_desc.epilogue_op_id = (uint64_t)MF_EPILOGUE_KIND_BIAS;
         lt_op_desc.epilogue_aux_address = (uint64_t)(uintptr_t)operation->bias;
@@ -3364,6 +3394,32 @@ cublasStatus_t mf_cublas_launch_cusolver_dense_locked(
   return mf_cublas_map_driver_status(current->driver.launch_kernel(
       current->cusolver_dense_f32_function, (unsigned int)batch_size, 1U, 1U, 32U, 1U, 1U, 0U,
       current->stream, params, NULL));
+}
+
+cublasStatus_t mf_cublas_launch_cufft_locked(
+    struct cublasContext* current, mf_cu_device_pointer dst, mf_cu_device_pointer src,
+    mf_cu_device_pointer tmp, mf_cu_device_pointer reserved, uint32_t batch_size, uint32_t flags,
+    uint32_t n, uint32_t stage_len, uint32_t elem_stride, uint32_t inner_count,
+    unsigned int grid_x) {
+  mf_cu_device_pointer ptrs[4] = {dst, src, tmp, reserved};
+  uint32_t vals[6] = {batch_size, flags, n, stage_len, elem_stride, inner_count};
+  void* params[10];
+  cublasStatus_t status = mf_cublas_prepare_custom_locked(
+      current, &current->cufft_f32_module, &current->cufft_f32_function,
+      MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F32_V1, mf_cufft_f32_ptx,
+      sizeof(mf_cufft_f32_ptx) - 1U, "metaflux_cufft_f32");
+  if (status != CUBLAS_STATUS_SUCCESS) {
+    return status;
+  }
+  for (uint32_t i = UINT32_C(0); i < UINT32_C(4); ++i) {
+    params[i] = &ptrs[i];
+  }
+  for (uint32_t i = UINT32_C(0); i < UINT32_C(6); ++i) {
+    params[UINT32_C(4) + i] = &vals[i];
+  }
+  return mf_cublas_map_driver_status(current->driver.launch_kernel(
+      current->cufft_f32_function, grid_x, 1U, 1U, 256U, 1U, 1U, 0U, current->stream, params,
+      NULL));
 }
 
 MF_CUBLAS_ABI_API cublasStatus_t cublasSgeqrfBatched(cublasHandle_t handle, int m, int n,
