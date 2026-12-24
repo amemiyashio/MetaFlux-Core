@@ -541,6 +541,8 @@ typedef struct mf_cuda_function_route_cache_entry {
   uint8_t sub_flags;      /* cached sub-route flags (dt / arity / variant) */
   uint8_t sub_extra;      /* cached sub-route extra metadata */
   uint32_t sub_scalar_bits; /* cached fixed scalar_bits (pow2/3/-2, rsqrt, no-eps logit) */
+  uint16_t closure_ptr_off; /* cached closure pointer offset for mf_route_29/37/38/39 */
+  uint16_t closure_reserved;
 } mf_cuda_function_route_cache_entry;
 
 typedef struct mf_cuda_module_mat_cache_entry {
