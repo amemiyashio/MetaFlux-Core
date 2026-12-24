@@ -116,8 +116,18 @@ int mf_kvstore_get_to_mapped_fd(mf_kvstore_t* store, const mf_kv_key_v1* key,
  * multi-MiB heap bounce buffers when the caller supplies a 4 KiB-aligned buffer,
  * using pipelined multi-SQE io_uring stripes overlapped with hardware CRC32C.
  * Unaligned pointers transparently delegate to mf_kvstore_put / mf_kvstore_get. */
+typedef void (*mf_kvstore_reserved_fn)(void* ctx);
+
 int mf_kvstore_put_aligned(mf_kvstore_t* store, const mf_kv_key_v1* key,
                            const void* aligned_data, uint32_t len);
+
+/* Extended aligned put: in ephemeral_no_crc mode, invokes on_reserved(on_reserved_ctx)
+ * immediately after Phase 1 offset reservation unlocks store->mu and BEFORE Phase 2
+ * O_DIRECT DMA, allowing callers to serialize LBA reservation order without serializing DMA. */
+int mf_kvstore_put_aligned_ex(mf_kvstore_t* store, const mf_kv_key_v1* key,
+                              const void* aligned_buf, uint32_t len,
+                              mf_kvstore_reserved_fn on_reserved,
+                              void* on_reserved_ctx);
 
 int mf_kvstore_get_aligned(mf_kvstore_t* store, const mf_kv_key_v1* key,
                            void* aligned_out_buf, uint32_t out_cap,

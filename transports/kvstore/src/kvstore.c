@@ -1957,6 +1957,7 @@ void mf_kvstore_close(mf_kvstore_t* store) {
   for (uint32_t r = 0U; r < MF_KVSTORE_READ_LANES; ++r) {
     pthread_mutex_lock(&store->read_io_mu[r]);
   }
+  pthread_mutex_lock(&store->prealloc_mu);
   pthread_mutex_lock(&store->mu);
   if (store->auto_flush_on_close && !store->read_only_active &&
       !store->ephemeral_no_crc) {
@@ -1986,6 +1987,7 @@ void mf_kvstore_close(mf_kvstore_t* store) {
   free(store->entries);
   store->entries = NULL;
   pthread_mutex_unlock(&store->mu);
+  pthread_mutex_unlock(&store->prealloc_mu);
   for (uint32_t r = MF_KVSTORE_READ_LANES; r > 0U; --r) {
     pthread_mutex_unlock(&store->read_io_mu[r - 1U]);
   }
@@ -3022,8 +3024,11 @@ int mf_kvstore_get_to_fd(mf_kvstore_t* store, const mf_kv_key_v1* key,
                                      out_payload_len);
 }
 
-int mf_kvstore_put_aligned(mf_kvstore_t* store, const mf_kv_key_v1* key,
-                           const void* aligned_data, uint32_t len) {
+int mf_kvstore_put_aligned_ex(mf_kvstore_t* store, const mf_kv_key_v1* key,
+                              const void* aligned_buf, uint32_t len,
+                              mf_kvstore_reserved_fn on_reserved,
+                              void* on_reserved_ctx) {
+  const void* aligned_data = aligned_buf;
   if (store == NULL || key == NULL || (aligned_data == NULL && len > 0U)) {
     return MF_KV_ERR_INVALID_ARG;
   }
@@ -3182,6 +3187,9 @@ int mf_kvstore_put_aligned(mf_kvstore_t* store, const mf_kv_key_v1* key,
   kv_begin_write_dma_locked(store, wlane, key, write_off, aligned_len,
                             new_live_bytes, slot);
   pthread_mutex_unlock(&store->mu);
+  if (no_header && on_reserved != NULL) {
+    on_reserved(on_reserved_ctx);
+  }
 
   if (aligned_len > 0ULL) {
     kv_maybe_preallocate_seg(store, wlane, write_off + aligned_len);
@@ -3549,6 +3557,11 @@ int mf_kvstore_put_aligned(mf_kvstore_t* store, const mf_kv_key_v1* key,
   pthread_mutex_unlock(&store->mu);
   kv_release_write_lane(store, wlane);
   return MF_KV_OK;
+}
+
+int mf_kvstore_put_aligned(mf_kvstore_t* store, const mf_kv_key_v1* key,
+                           const void* aligned_data, uint32_t len) {
+  return mf_kvstore_put_aligned_ex(store, key, aligned_data, len, NULL, NULL);
 }
 
 int mf_kvstore_get_aligned(mf_kvstore_t* store, const mf_kv_key_v1* key,
@@ -4001,7 +4014,35 @@ int mf_kvstore_erase(mf_kvstore_t* store, const mf_kv_key_v1* key) {
         store->max_extent_end == 0ULL)) {
     kv_free_extents_push_locked(store, freed_off, freed_len);
   }
+  const int should_truncate =
+      (store->ephemeral_no_crc && !store->read_only_active &&
+       store->entry_count == 0U && !kv_any_write_active_locked(store) &&
+       !kv_any_read_active_locked(store) && store->write_bio[0] != NULL &&
+       __atomic_load_n(&store->seg_preallocated_bytes, __ATOMIC_ACQUIRE) >=
+           (256ULL * 1024ULL * 1024ULL))
+          ? 1
+          : 0;
   pthread_mutex_unlock(&store->mu);
+  if (should_truncate) {
+    /* STRICT global lock order: prealloc_mu -> mu (matching kv_maybe_preallocate_seg). */
+    pthread_mutex_lock(&store->prealloc_mu);
+    pthread_mutex_lock(&store->mu);
+    if (store->ephemeral_no_crc && !store->read_only_active &&
+        store->entry_count == 0U && !kv_any_write_active_locked(store) &&
+        !kv_any_read_active_locked(store) && store->write_bio[0] != NULL &&
+        __atomic_load_n(&store->seg_preallocated_bytes, __ATOMIC_ACQUIRE) >=
+            (256ULL * 1024ULL * 1024ULL)) {
+      if (mf_blockio_truncate_zero(store->write_bio[0]) == 0) {
+        __atomic_store_n(&store->seg_preallocated_bytes, 0ULL, __ATOMIC_RELEASE);
+        store->write_head = 0ULL;
+        store->max_extent_end = 0ULL;
+        store->free_slot_hint = 0U;
+        kv_free_extents_clear_locked(store);
+      }
+    }
+    pthread_mutex_unlock(&store->mu);
+    pthread_mutex_unlock(&store->prealloc_mu);
+  }
   return MF_KV_OK;
 }
 

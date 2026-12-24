@@ -262,11 +262,65 @@ static void run_exec_sync_tests(mf_nvme_io_engine_t engine) {
   unlink(tmpl);
 }
 
+static void test_truncate_zero(void) {
+  assert(mf_blockio_truncate_zero(NULL) == -EINVAL);
+
+  char tmpl[] = "mf_blockio_trunc_XXXXXX";
+  int tfd = mkstemp(tmpl);
+  assert(tfd >= 0);
+  close(tfd);
+
+  mf_nvme_optimal_config_v1 cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.struct_size = (uint32_t)sizeof(cfg);
+  cfg.schema_version = MF_KVTIER_SCHEMA_VERSION;
+  cfg.health_state = MF_NVME_HEALTH_HEALTHY;
+  cfg.effective_tier_mode = MF_NVME_TIER_FULL_TIERED;
+  cfg.io_engine = MF_NVME_ENGINE_IO_URING;
+  cfg.chunk_bytes = 4096U;
+  cfg.read_qd = 8U;
+  cfg.write_qd = 8U;
+  cfg.use_o_direct = 1U;
+
+  mf_blockio_t* io = NULL;
+  assert(mf_blockio_open(tmpl, 1024ULL * 1024ULL, &cfg, &io) == 0);
+  struct stat st;
+  assert(stat(tmpl, &st) == 0 && st.st_size >= (off_t)(1024ULL * 1024ULL));
+
+  assert(mf_blockio_truncate_zero(io) == 0);
+  assert(stat(tmpl, &st) == 0 && st.st_size == 0);
+
+  /* Subsequent preallocate + write + read works cleanly after truncate. */
+  assert(mf_blockio_preallocate_range(io, 0ULL, 65536ULL) == 0);
+  uint8_t* buf = (uint8_t*)mf_os_aligned_alloc(4096U, 4096U);
+  uint8_t* rbuf = (uint8_t*)mf_os_aligned_alloc(4096U, 4096U);
+  assert(buf != NULL && rbuf != NULL);
+  memset(buf, 0xA5, 4096U);
+  memset(rbuf, 0, 4096U);
+  assert(mf_blockio_rw_sync(io, MF_KV_IO_WRITE, 0ULL, buf, 4096U, 0ULL) == 0);
+  assert(mf_blockio_rw_sync(io, MF_KV_IO_READ, 0ULL, rbuf, 4096U, 0ULL) == 0);
+  assert(memcmp(buf, rbuf, 4096U) == 0);
+  mf_blockio_close(io);
+
+  /* Read-only handle must reject truncate with -EROFS and preserve file size. */
+  cfg.health_state = MF_NVME_HEALTH_READ_ONLY_ONLY;
+  io = NULL;
+  assert(mf_blockio_open(tmpl, 0ULL, &cfg, &io) == 0);
+  assert(mf_blockio_truncate_zero(io) == -EROFS);
+  assert(stat(tmpl, &st) == 0 && st.st_size >= 65536);
+  mf_blockio_close(io);
+
+  mf_os_aligned_free(buf);
+  mf_os_aligned_free(rbuf);
+  unlink(tmpl);
+}
+
 int main(void) {
   run_batch_roundtrip(MF_NVME_ENGINE_IO_URING);
   run_batch_roundtrip(MF_NVME_ENGINE_PREAD);
   run_exec_sync_tests(MF_NVME_ENGINE_IO_URING);
   run_exec_sync_tests(MF_NVME_ENGINE_PREAD);
+  test_truncate_zero();
   printf("[PASS] metaflux.transport.blockio.unit\n");
   return 0;
 }

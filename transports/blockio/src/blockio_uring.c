@@ -204,6 +204,16 @@ int mf_blockio_preallocate_range(mf_blockio_t* io, uint64_t offset, uint64_t len
   return mf_os_preallocate_range(io->fd, offset, len);
 }
 
+int mf_blockio_truncate_zero(mf_blockio_t* io) {
+  if (!io || io->fd < 0) {
+    return -EINVAL;
+  }
+  if (io->cfg.health_state == MF_NVME_HEALTH_READ_ONLY_ONLY) {
+    return -EROFS;
+  }
+  return (ftruncate(io->fd, 0) == 0) ? 0 : -errno;
+}
+
 static int find_fixed_buf_index(const mf_blockio_t* io, const void* buf, uint32_t len,
                                 uint16_t* out_idx) {
   if (!io->fixed_buffers_active || io->reg_buf_count == 0U) {
