@@ -1,13 +1,11 @@
 #define _GNU_SOURCE
 
-#include "metaflux/cublas/provider.h"
-#include "metaflux/cublas/abi.h"
+#include "internal.h"
 
 #include "metaflux/client/protocol.h"
 #include "metaflux/contracts/operator/operator.h"
 
 #include <dlfcn.h>
-#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -59,105 +57,12 @@ static void mf_cublas_populate_gemm_descriptor(
   desc->algorithm_hint = (uint8_t)MF_GEMM_ALGO_BALANCED_STRIPE;
 }
 
-#define MF_CUBLAS_HANDLE_MAGIC UINT32_C(0x4d46424c)
 #define MF_CUBLAS_LT_DESC_MAGIC UINT32_C(0x4d464c44)
 #define MF_CUBLAS_LT_LAYOUT_MAGIC UINT32_C(0x4d464c4c)
 #define MF_CUBLAS_LT_PREFERENCE_MAGIC UINT32_C(0x4d464c50)
 #define MF_CUBLAS_LT_ALGORITHM_MAGIC UINT64_C(0x4d464c414c474f31)
-#define MF_CUBLAS_DRIVER_BOOTSTRAP_ABI UINT32_C(1)
 #define MF_CUBLAS_KERNEL_ENTRY "metaflux_cublas_sgemm_f32"
 #define MF_CUBLAS_LT_BIAS_KERNEL_ENTRY "metaflux_cublas_lt_matmul_bias_f32"
-#define MF_CUDA_R_16BF ((cudaDataType_t)14)
-
-typedef int mf_cu_result;
-typedef void* mf_cu_context;
-typedef void* mf_cu_module;
-typedef void* mf_cu_function;
-typedef unsigned long long mf_cu_device_pointer;
-
-typedef uint32_t (*mf_cuda_bootstrap_fn)(void);
-typedef mf_cu_result (*mf_cu_ctx_get_current_fn)(mf_cu_context* context);
-typedef mf_cu_result (*mf_cu_module_load_data_fn)(mf_cu_module* module, const void* image);
-typedef mf_cu_result (*mf_cu_module_get_function_fn)(mf_cu_function* function, mf_cu_module module,
-                                                     const char* name);
-typedef mf_cu_result (*mf_cu_module_unload_fn)(mf_cu_module module);
-typedef mf_cu_result (*mf_cu_launch_kernel_fn)(
-    mf_cu_function function, unsigned int grid_x, unsigned int grid_y, unsigned int grid_z,
-    unsigned int block_x, unsigned int block_y, unsigned int block_z,
-    unsigned int shared_memory_bytes, cudaStream_t stream, void** kernel_parameters, void** extra);
-typedef mf_cu_result (*mf_cu_mem_alloc_fn)(mf_cu_device_pointer* dptr, size_t bytesize);
-typedef mf_cu_result (*mf_cu_mem_free_fn)(mf_cu_device_pointer dptr);
-typedef mf_cu_result (*mf_cu_memcpy_dtoh_fn)(void* dst_host, mf_cu_device_pointer src_device,
-                                             size_t byte_count);
-typedef mf_cu_result (*mf_cu_memcpy_dtoh_async_fn)(void* dst_host, mf_cu_device_pointer src_device,
-                                                   size_t byte_count, cudaStream_t stream);
-typedef mf_cu_result (*mf_cu_memcpy_htod_fn)(mf_cu_device_pointer dst_device, const void* src_host,
-                                             size_t byte_count);
-typedef mf_cu_result (*mf_cu_memcpy_htod_async_fn)(mf_cu_device_pointer dst_device,
-                                                   const void* src_host, size_t byte_count,
-                                                   cudaStream_t stream);
-typedef mf_cu_result (*mf_cu_memcpy_dtod_fn)(mf_cu_device_pointer dst_device,
-                                             mf_cu_device_pointer src_device, size_t byte_count);
-typedef mf_cu_result (*mf_cu_memcpy_dtod_async_fn)(mf_cu_device_pointer dst_device,
-                                                   mf_cu_device_pointer src_device,
-                                                   size_t byte_count, cudaStream_t stream);
-typedef mf_cu_result (*mf_cu_stream_synchronize_fn)(cudaStream_t stream);
-
-typedef struct mf_cublas_driver {
-  void* library;
-  mf_cu_ctx_get_current_fn ctx_get_current;
-  mf_cu_module_load_data_fn module_load_data;
-  mf_cu_module_get_function_fn module_get_function;
-  mf_cu_module_unload_fn module_unload;
-  mf_cu_launch_kernel_fn launch_kernel;
-  mf_cu_mem_alloc_fn mem_alloc;
-  mf_cu_mem_free_fn mem_free;
-  mf_cu_memcpy_dtoh_fn memcpy_dtoh;
-  mf_cu_memcpy_dtoh_async_fn memcpy_dtoh_async;
-  mf_cu_memcpy_htod_fn memcpy_htod;
-  mf_cu_memcpy_htod_async_fn memcpy_htod_async;
-  mf_cu_memcpy_dtod_fn memcpy_dtod;
-  mf_cu_memcpy_dtod_async_fn memcpy_dtod_async;
-  mf_cu_stream_synchronize_fn stream_synchronize;
-} mf_cublas_driver;
-
-struct cublasContext {
-  uint32_t magic;
-  cudaStream_t stream;
-  void* workspace;
-  size_t workspace_size;
-  cublasPointerMode_t pointer_mode;
-  cublasMath_t math_mode;
-  mf_cublas_driver driver;
-  mf_cu_module module;
-  mf_cu_function function;
-  mf_cu_module lt_bias_module;
-  mf_cu_function lt_bias_function;
-  mf_cu_module lt_bias_f16_module;
-  mf_cu_function lt_bias_f16_function;
-  mf_cu_module lt_bias_bf16_module;
-  mf_cu_function lt_bias_bf16_function;
-  mf_cu_module hgemm_module;
-  mf_cu_function hgemm_function;
-  mf_cu_module bf16_gemm_module;
-  mf_cu_function bf16_gemm_function;
-  mf_cu_module batched_sgemm_module;
-  mf_cu_function batched_sgemm_function;
-  mf_cu_module batched_hgemm_module;
-  mf_cu_function batched_hgemm_function;
-  mf_cu_module batched_bf16_module;
-  mf_cu_function batched_bf16_function;
-  mf_cu_module level1_module;
-  mf_cu_function level1_function;
-  mf_cu_module trsm_f32_module;
-  mf_cu_function trsm_f32_function;
-  mf_cu_module getrf_getrs_f32_module;
-  mf_cu_function getrf_getrs_f32_function;
-  mf_cu_module geqrf_f32_module;
-  mf_cu_function geqrf_f32_function;
-  mf_cu_device_pointer dot_scratch;
-  struct cublasContext* next;
-};
 
 struct mf_cublas_lt_matmul_desc {
   uint32_t magic;
@@ -189,7 +94,7 @@ struct mf_cublas_lt_matmul_preference {
   struct mf_cublas_lt_matmul_preference* next;
 };
 
-static pthread_mutex_t mf_cublas_mutex = PTHREAD_MUTEX_INITIALIZER;
+pthread_mutex_t mf_cublas_mutex = PTHREAD_MUTEX_INITIALIZER;
 static struct cublasContext* mf_cublas_handles;
 static mf_cublas_driver mf_cublas_async_driver;
 static struct mf_cublas_lt_matmul_desc* mf_cublas_lt_descriptors;
@@ -289,6 +194,26 @@ static const char mf_cublas_geqrf_f32_ptx[] =
     "  .param .u32 n,\n"
     "  .param .u32 lda,\n"
     "  .param .u32 stride_tau\n"
+    ")\n"
+    "{\n"
+    "  ret;\n"
+    "}\n";
+
+static const char mf_cusolver_dense_f32_ptx[] =
+    ".version 9.0\n"
+    ".target sm_70\n"
+    ".address_size 64\n"
+    ".visible .entry metaflux_cusolver_dense_f32(\n"
+    "  .param .u64 buf0,\n"
+    "  .param .u64 buf1,\n"
+    "  .param .u64 buf2,\n"
+    "  .param .u64 buf3,\n"
+    "  .param .u32 batch_size,\n"
+    "  .param .u32 flags,\n"
+    "  .param .u32 m,\n"
+    "  .param .u32 n,\n"
+    "  .param .u32 k,\n"
+    "  .param .u32 ld_pack\n"
     ")\n"
     "{\n"
     "  ret;\n"
@@ -520,14 +445,14 @@ static int mf_cublas_resolve(void* library, const char* name, void* destination,
   return 1;
 }
 
-static void mf_cublas_driver_close(mf_cublas_driver* driver) {
+void mf_cublas_driver_close(mf_cublas_driver* driver) {
   if (driver != NULL && driver->library != NULL) {
     (void)dlclose(driver->library);
     (void)memset(driver, 0, sizeof(*driver));
   }
 }
 
-static cublasStatus_t mf_cublas_driver_open(mf_cublas_driver* driver) {
+cublasStatus_t mf_cublas_driver_open(mf_cublas_driver* driver) {
   mf_cuda_bootstrap_fn bootstrap = NULL;
   mf_cu_context current = NULL;
   typedef mf_cu_result (*mf_cu_primary_retain_fn)(mf_cu_context* ctx, int dev);
@@ -617,6 +542,13 @@ static cublasStatus_t mf_cublas_driver_open(mf_cublas_driver* driver) {
     (void)mf_cublas_resolve(driver->library, "cuMemcpyDtoDAsync", &driver->memcpy_dtod_async,
                             sizeof(driver->memcpy_dtod_async));
   }
+  if (!mf_cublas_resolve(driver->library, "cuMemsetD8_v2", &driver->memset_d8,
+                         sizeof(driver->memset_d8))) {
+    (void)mf_cublas_resolve(driver->library, "cuMemsetD8", &driver->memset_d8,
+                            sizeof(driver->memset_d8));
+  }
+  (void)mf_cublas_resolve(driver->library, "cuMemsetD8Async", &driver->memset_d8_async,
+                          sizeof(driver->memset_d8_async));
   (void)mf_cublas_resolve(driver->library, "cuStreamSynchronize", &driver->stream_synchronize,
                           sizeof(driver->stream_synchronize));
   return CUBLAS_STATUS_SUCCESS;
@@ -640,7 +572,7 @@ static cublasStatus_t mf_cublas_get_any_driver_locked(mf_cublas_driver** out_dri
   return CUBLAS_STATUS_SUCCESS;
 }
 
-static struct cublasContext* mf_cublas_find_locked(cublasHandle_t handle) {
+struct cublasContext* mf_cublas_find_locked(cublasHandle_t handle) {
   struct cublasContext* current = mf_cublas_handles;
   while (current != NULL) {
     if (current == handle && current->magic == MF_CUBLAS_HANDLE_MAGIC) {
@@ -687,7 +619,7 @@ mf_cublas_lt_find_preference_locked(cublasLtMatmulPreference_t preference) {
   return NULL;
 }
 
-static cublasStatus_t mf_cublas_map_driver_status(mf_cu_result result) {
+cublasStatus_t mf_cublas_map_driver_status(mf_cu_result result) {
   switch (result) {
   case 0:
     return CUBLAS_STATUS_SUCCESS;
@@ -808,7 +740,7 @@ static cublasStatus_t mf_cublas_prepare_hgemm_locked(struct cublasContext* handl
   return mf_cublas_map_driver_status(result);
 }
 
-static cublasStatus_t mf_cublas_prepare_custom_locked(
+cublasStatus_t mf_cublas_prepare_custom_locked(
     struct cublasContext* handle, mf_cu_module* out_mod, mf_cu_function* out_fn,
     uint32_t operation, const char* ptx, size_t ptx_len, const char* entry_name) {
   uint8_t payload[MF_CLIENT_KERNEL_REQUEST_HEADER_SIZE_V1 + 1024U];
@@ -962,6 +894,13 @@ cublasStatus_t cublasDestroy_v2(cublasHandle_t handle) {
     if (current->geqrf_f32_module != NULL) {
       const cublasStatus_t s =
           mf_cublas_map_driver_status(current->driver.module_unload(current->geqrf_f32_module));
+      if (status == CUBLAS_STATUS_SUCCESS) {
+        status = s;
+      }
+    }
+    if (current->cusolver_dense_f32_module != NULL) {
+      const cublasStatus_t s = mf_cublas_map_driver_status(
+          current->driver.module_unload(current->cusolver_dense_f32_module));
       if (status == CUBLAS_STATUS_SUCCESS) {
         status = s;
       }
@@ -1203,8 +1142,8 @@ static uint32_t mf_cublas_f16_bits_to_f32_bits(uint16_t h) {
   return sign | ((exp + (UINT32_C(127) - UINT32_C(15))) << 23U) | (frac << 13U);
 }
 
-static cublasStatus_t mf_cublas_copy_dtoh_locked(struct cublasContext* current, void* host_dst,
-                                                 mf_cu_device_pointer dev_src, size_t bytes) {
+cublasStatus_t mf_cublas_copy_dtoh_locked(struct cublasContext* current, void* host_dst,
+                                          mf_cu_device_pointer dev_src, size_t bytes) {
   mf_cu_result res = 0;
   if (current->stream != NULL && current->driver.memcpy_dtoh_async != NULL &&
       current->driver.stream_synchronize != NULL) {
@@ -1225,6 +1164,54 @@ static cublasStatus_t mf_cublas_copy_dtoh_locked(struct cublasContext* current, 
     return mf_cublas_map_driver_status(res);
   }
   return CUBLAS_STATUS_NOT_SUPPORTED;
+}
+
+cublasStatus_t mf_cublas_copy_htod_locked(struct cublasContext* current,
+                                          mf_cu_device_pointer dev_dst, const void* host_src,
+                                          size_t bytes) {
+  if (bytes == (size_t)0) {
+    return CUBLAS_STATUS_SUCCESS;
+  }
+  if (current->stream != NULL && current->driver.memcpy_htod_async != NULL) {
+    return mf_cublas_map_driver_status(
+        current->driver.memcpy_htod_async(dev_dst, host_src, bytes, current->stream));
+  }
+  if (current->driver.memcpy_htod != NULL) {
+    return mf_cublas_map_driver_status(current->driver.memcpy_htod(dev_dst, host_src, bytes));
+  }
+  return CUBLAS_STATUS_NOT_SUPPORTED;
+}
+
+cublasStatus_t mf_cublas_zero_device_bytes_locked(struct cublasContext* current,
+                                                  mf_cu_device_pointer dst, size_t bytes) {
+  if (bytes == (size_t)0) {
+    return CUBLAS_STATUS_SUCCESS;
+  }
+  if (current->driver.memset_d8_async != NULL) {
+    return mf_cublas_map_driver_status(
+        current->driver.memset_d8_async(dst, 0U, bytes, current->stream));
+  }
+  if (current->driver.memset_d8 != NULL) {
+    return mf_cublas_map_driver_status(current->driver.memset_d8(dst, 0U, bytes));
+  }
+  {
+    uint8_t z_stack[256];
+    uint8_t* z_buf = z_stack;
+    cublasStatus_t st = CUBLAS_STATUS_SUCCESS;
+    if (bytes > sizeof(z_stack)) {
+      z_buf = (uint8_t*)calloc(1U, bytes);
+      if (z_buf == NULL) {
+        return CUBLAS_STATUS_ALLOC_FAILED;
+      }
+    } else {
+      (void)memset(z_stack, 0, bytes);
+    }
+    st = mf_cublas_copy_htod_locked(current, dst, z_buf, bytes);
+    if (z_buf != z_stack) {
+      free(z_buf);
+    }
+    return st;
+  }
 }
 
 static cublasStatus_t mf_cublas_read_f32_scalar_locked(struct cublasContext* current,
@@ -2826,10 +2813,10 @@ MF_CUBLAS_ABI_API cublasStatus_t cublasDotEx(cublasHandle_t handle, int n, const
   }
   return CUBLAS_STATUS_NOT_SUPPORTED;
 }
-static cublasStatus_t mf_cublas_trsm_submit_locked(struct cublasContext* current, int side,
-                                                   int uplo, int trans, int diag, int m, int n,
-                                                   uint32_t alpha_bits, const float* a, int lda,
-                                                   float* b, int ldb) {
+cublasStatus_t mf_cublas_trsm_submit_locked(struct cublasContext* current, int side,
+                                            int uplo, int trans, int diag, int m, int n,
+                                            uint32_t alpha_bits, const float* a, int lda,
+                                            float* b, int ldb) {
   const uint32_t k_a = (side == 0) ? (uint32_t)m : (uint32_t)n;
   uint32_t a_span = UINT32_C(0);
   uint32_t b_span = UINT32_C(0);
@@ -3005,9 +2992,9 @@ done:
 MF_CUBLAS_ABI_API cublasStatus_t cublasDtrsmBatched(cublasHandle_t handle, int side, int uplo, int trans, int diag, int m, int n, const double* alpha, const double* const A[], int lda, double* const B[], int ldb, int batchCount) { (void)handle; (void)side; (void)uplo; (void)trans; (void)diag; (void)m; (void)n; (void)alpha; (void)A; (void)lda; (void)B; (void)ldb; (void)batchCount; return CUBLAS_STATUS_NOT_SUPPORTED; }
 MF_CUBLAS_ABI_API cublasStatus_t cublasCtrsmBatched(cublasHandle_t handle, int side, int uplo, int trans, int diag, int m, int n, const void* alpha, const void* const A[], int lda, void* const B[], int ldb, int batchCount) { (void)handle; (void)side; (void)uplo; (void)trans; (void)diag; (void)m; (void)n; (void)alpha; (void)A; (void)lda; (void)B; (void)ldb; (void)batchCount; return CUBLAS_STATUS_NOT_SUPPORTED; }
 MF_CUBLAS_ABI_API cublasStatus_t cublasZtrsmBatched(cublasHandle_t handle, int side, int uplo, int trans, int diag, int m, int n, const void* alpha, const void* const A[], int lda, void* const B[], int ldb, int batchCount) { (void)handle; (void)side; (void)uplo; (void)trans; (void)diag; (void)m; (void)n; (void)alpha; (void)A; (void)lda; (void)B; (void)ldb; (void)batchCount; return CUBLAS_STATUS_NOT_SUPPORTED; }
-static cublasStatus_t mf_cublas_copy_dtod_async_locked(struct cublasContext* current,
-                                                       mf_cu_device_pointer dst,
-                                                       mf_cu_device_pointer src, size_t bytes) {
+cublasStatus_t mf_cublas_copy_dtod_async_locked(struct cublasContext* current,
+                                                mf_cu_device_pointer dst,
+                                                mf_cu_device_pointer src, size_t bytes) {
   if (bytes == (size_t)0) {
     return CUBLAS_STATUS_SUCCESS;
   }
@@ -3021,8 +3008,8 @@ static cublasStatus_t mf_cublas_copy_dtod_async_locked(struct cublasContext* cur
   return CUBLAS_STATUS_NOT_SUPPORTED;
 }
 
-static int mf_cublas_ptrs_uniform_stride(const void* const* ptrs, int batch_size,
-                                         size_t expected_stride) {
+int mf_cublas_ptrs_uniform_stride(const void* const* ptrs, int batch_size,
+                                  size_t expected_stride) {
   if (batch_size <= 1) {
     return 1;
   }
@@ -3302,7 +3289,7 @@ MF_CUBLAS_ABI_API cublasStatus_t cublasDgelsBatched(cublasHandle_t handle, cubla
 MF_CUBLAS_ABI_API cublasStatus_t cublasCgelsBatched(cublasHandle_t handle, cublasOperation_t trans, int m, int n, int nrhs, void* const A[], int lda, void* const C[], int ldc, int* info, int* devInfoArray, int batchSize) { (void)handle; (void)trans; (void)m; (void)n; (void)nrhs; (void)A; (void)lda; (void)C; (void)ldc; (void)info; (void)devInfoArray; (void)batchSize; return CUBLAS_STATUS_NOT_SUPPORTED; }
 MF_CUBLAS_ABI_API cublasStatus_t cublasZgelsBatched(cublasHandle_t handle, cublasOperation_t trans, int m, int n, int nrhs, void* const A[], int lda, void* const C[], int ldc, int* info, int* devInfoArray, int batchSize) { (void)handle; (void)trans; (void)m; (void)n; (void)nrhs; (void)A; (void)lda; (void)C; (void)ldc; (void)info; (void)devInfoArray; (void)batchSize; return CUBLAS_STATUS_NOT_SUPPORTED; }
 
-static cublasStatus_t mf_cublas_launch_getrf_getrs_locked(
+cublasStatus_t mf_cublas_launch_getrf_getrs_locked(
     struct cublasContext* current, mf_cu_device_pointer a_ptr, mf_cu_device_pointer b_ptr,
     mf_cu_device_pointer ipiv_ptr, mf_cu_device_pointer info_ptr, uint32_t batch_size,
     uint32_t flags, uint32_t n, uint32_t nrhs, uint32_t lda, uint32_t ldb, unsigned int grid_x) {
@@ -3325,6 +3312,58 @@ static cublasStatus_t mf_cublas_launch_getrf_getrs_locked(
   return mf_cublas_map_driver_status(current->driver.launch_kernel(
       current->getrf_getrs_f32_function, grid_x, 1U, 1U, 32U, 1U, 1U, 0U, current->stream, params,
       NULL));
+}
+
+cublasStatus_t mf_cublas_launch_geqrf_locked(struct cublasContext* current,
+                                             mf_cu_device_pointer a_ptr,
+                                             mf_cu_device_pointer tau_ptr,
+                                             mf_cu_device_pointer info_ptr, uint32_t batch_size,
+                                             uint32_t m, uint32_t n, uint32_t lda,
+                                             uint32_t stride_tau) {
+  mf_cu_device_pointer ptrs[4] = {a_ptr, tau_ptr, info_ptr, a_ptr};
+  uint32_t vals[6] = {batch_size, UINT32_C(0), m, n, lda, stride_tau};
+  void* params[10];
+  cublasStatus_t status = mf_cublas_prepare_custom_locked(
+      current, &current->geqrf_f32_module, &current->geqrf_f32_function,
+      MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F32_V1, mf_cublas_geqrf_f32_ptx,
+      sizeof(mf_cublas_geqrf_f32_ptx) - 1U, "metaflux_cublas_geqrf_f32");
+  if (status != CUBLAS_STATUS_SUCCESS) {
+    return status;
+  }
+  for (uint32_t i = UINT32_C(0); i < UINT32_C(4); ++i) {
+    params[i] = &ptrs[i];
+  }
+  for (uint32_t i = UINT32_C(0); i < UINT32_C(6); ++i) {
+    params[UINT32_C(4) + i] = &vals[i];
+  }
+  return mf_cublas_map_driver_status(current->driver.launch_kernel(
+      current->geqrf_f32_function, (unsigned int)batch_size, 1U, 1U, 32U, 1U, 1U, 0U,
+      current->stream, params, NULL));
+}
+
+cublasStatus_t mf_cublas_launch_cusolver_dense_locked(
+    struct cublasContext* current, mf_cu_device_pointer buf0, mf_cu_device_pointer buf1,
+    mf_cu_device_pointer buf2, mf_cu_device_pointer buf3, uint32_t batch_size, uint32_t flags,
+    uint32_t m, uint32_t n, uint32_t k, uint32_t ld_pack) {
+  mf_cu_device_pointer ptrs[4] = {buf0, buf1, buf2, buf3};
+  uint32_t vals[6] = {batch_size, flags, m, n, k, ld_pack};
+  void* params[10];
+  cublasStatus_t status = mf_cublas_prepare_custom_locked(
+      current, &current->cusolver_dense_f32_module, &current->cusolver_dense_f32_function,
+      MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F32_V1, mf_cusolver_dense_f32_ptx,
+      sizeof(mf_cusolver_dense_f32_ptx) - 1U, "metaflux_cusolver_dense_f32");
+  if (status != CUBLAS_STATUS_SUCCESS) {
+    return status;
+  }
+  for (uint32_t i = UINT32_C(0); i < UINT32_C(4); ++i) {
+    params[i] = &ptrs[i];
+  }
+  for (uint32_t i = UINT32_C(0); i < UINT32_C(6); ++i) {
+    params[UINT32_C(4) + i] = &vals[i];
+  }
+  return mf_cublas_map_driver_status(current->driver.launch_kernel(
+      current->cusolver_dense_f32_function, (unsigned int)batch_size, 1U, 1U, 32U, 1U, 1U, 0U,
+      current->stream, params, NULL));
 }
 
 MF_CUBLAS_ABI_API cublasStatus_t cublasSgeqrfBatched(cublasHandle_t handle, int m, int n,

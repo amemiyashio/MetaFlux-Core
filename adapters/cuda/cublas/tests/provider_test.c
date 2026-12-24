@@ -59,6 +59,245 @@ MF_CUBLAS_ABI_API cublasStatus_t cublasSgelsBatched(cublasHandle_t handle, cubla
                                                     int lda, float* const C[], int ldc, int* info,
                                                     int* devInfoArray, int batchSize);
 
+typedef int cusolverStatus_t;
+typedef struct cusolverDnContext* cusolverDnHandle_t;
+typedef struct cusolverDnParams* cusolverDnParams_t;
+typedef struct syevjInfo* syevjInfo_t;
+typedef struct gesvdjInfo* gesvdjInfo_t;
+
+enum {
+  TEST_CUSOLVER_SUCCESS = 0,
+  TEST_CUSOLVER_NOT_INITIALIZED = 1,
+  TEST_CUSOLVER_INVALID_VALUE = 3,
+  TEST_CUSOLVER_NOT_SUPPORTED = 9
+};
+
+MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnCreate(cusolverDnHandle_t* handle);
+MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnDestroy(cusolverDnHandle_t handle);
+MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnSetStream(cusolverDnHandle_t handle,
+                                                       cudaStream_t streamId);
+MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnGetStream(cusolverDnHandle_t handle,
+                                                       cudaStream_t* streamId);
+MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnCreateParams(cusolverDnParams_t* params);
+MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnDestroyParams(cusolverDnParams_t params);
+MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnCreateSyevjInfo(syevjInfo_t* info);
+MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnDestroySyevjInfo(syevjInfo_t info);
+MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnXsyevjSetTolerance(syevjInfo_t info, double tolerance);
+MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnXsyevjSetMaxSweeps(syevjInfo_t info, int max_sweeps);
+MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnXsyevjSetSortEig(syevjInfo_t info, int sort_eig);
+MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnXsyevjGetSweeps(cusolverDnHandle_t handle,
+                                                             syevjInfo_t info, int* executed);
+MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnXsyevjGetResidual(cusolverDnHandle_t handle,
+                                                               syevjInfo_t info, double* residual);
+MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnCreateGesvdjInfo(gesvdjInfo_t* info);
+MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnDestroyGesvdjInfo(gesvdjInfo_t info);
+MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnXgesvdjSetTolerance(gesvdjInfo_t info,
+                                                                 double tolerance);
+MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnXgesvdjSetMaxSweeps(gesvdjInfo_t info, int max_sweeps);
+MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnXgesvdjSetSortEig(gesvdjInfo_t info, int sort_eig);
+MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnXgesvdjGetSweeps(cusolverDnHandle_t handle,
+                                                              gesvdjInfo_t info, int* executed);
+MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnXgesvdjGetResidual(cusolverDnHandle_t handle,
+                                                                gesvdjInfo_t info,
+                                                                double* residual);
+MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnSpotrf_bufferSize(cusolverDnHandle_t handle, int uplo,
+                                                               int n, float* A, int lda,
+                                                               int* Lwork);
+MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnSpotrf(cusolverDnHandle_t handle, int uplo, int n,
+                                                    float* A, int lda, float* Workspace, int Lwork,
+                                                    int* devInfo);
+MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnSpotrfBatched(cusolverDnHandle_t handle, int uplo,
+                                                           int n, float* Aarray[], int lda,
+                                                           int* infoArray, int batchSize);
+MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnSpotrs(cusolverDnHandle_t handle, int uplo, int n,
+                                                    int nrhs, const float* A, int lda, float* B,
+                                                    int ldb, int* devInfo);
+MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnSpotrsBatched(cusolverDnHandle_t handle, int uplo,
+                                                           int n, int nrhs, float* A[], int lda,
+                                                           float* B[], int ldb, int* d_info,
+                                                           int batchSize);
+MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnXpotrf_bufferSize(
+    cusolverDnHandle_t handle, cusolverDnParams_t params, int uplo, int64_t n,
+    cudaDataType_t dataTypeA, const void* A, int64_t lda, cudaDataType_t computeType,
+    size_t* workspaceInBytesOnDevice, size_t* workspaceInBytesOnHost);
+MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnXpotrf(
+    cusolverDnHandle_t handle, cusolverDnParams_t params, int uplo, int64_t n,
+    cudaDataType_t dataTypeA, void* A, int64_t lda, cudaDataType_t computeType,
+    void* bufferOnDevice, size_t workspaceInBytesOnDevice, void* bufferOnHost,
+    size_t workspaceInBytesOnHost, int* info);
+MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnXpotrs(
+    cusolverDnHandle_t handle, cusolverDnParams_t params, int uplo, int64_t n, int64_t nrhs,
+    cudaDataType_t dataTypeA, const void* A, int64_t lda, cudaDataType_t dataTypeB, void* B,
+    int64_t ldb, int* info);
+MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnSgetrf_bufferSize(cusolverDnHandle_t handle, int m,
+                                                               int n, float* A, int lda,
+                                                               int* Lwork);
+MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnSgetrf(cusolverDnHandle_t handle, int m, int n,
+                                                    float* A, int lda, float* Workspace,
+                                                    int* devIpiv, int* devInfo);
+MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnSgetrs(cusolverDnHandle_t handle,
+                                                    cublasOperation_t trans, int n, int nrhs,
+                                                    const float* A, int lda, const int* devIpiv,
+                                                    float* B, int ldb, int* devInfo);
+MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnXgetrf_bufferSize(
+    cusolverDnHandle_t handle, cusolverDnParams_t params, int64_t m, int64_t n,
+    cudaDataType_t dataTypeA, const void* A, int64_t lda, cudaDataType_t computeType,
+    size_t* workspaceInBytesOnDevice, size_t* workspaceInBytesOnHost);
+MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnXgetrf(
+    cusolverDnHandle_t handle, cusolverDnParams_t params, int64_t m, int64_t n,
+    cudaDataType_t dataTypeA, void* A, int64_t lda, int64_t* ipiv, cudaDataType_t computeType,
+    void* bufferOnDevice, size_t workspaceInBytesOnDevice, void* bufferOnHost,
+    size_t workspaceInBytesOnHost, int* info);
+MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnXgetrs(
+    cusolverDnHandle_t handle, cusolverDnParams_t params, cublasOperation_t trans, int64_t n,
+    int64_t nrhs, cudaDataType_t dataTypeA, const void* A, int64_t lda, const int64_t* ipiv,
+    cudaDataType_t dataTypeB, void* B, int64_t ldb, int* info);
+MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnSgeqrf_bufferSize(cusolverDnHandle_t handle, int m,
+                                                               int n, float* A, int lda,
+                                                               int* lwork);
+MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnSgeqrf(cusolverDnHandle_t handle, int m, int n,
+                                                    float* A, int lda, float* TAU, float* Workspace,
+                                                    int Lwork, int* devInfo);
+MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnXgeqrf_bufferSize(
+    cusolverDnHandle_t handle, cusolverDnParams_t params, int64_t m, int64_t n,
+    cudaDataType_t dataTypeA, const void* A, int64_t lda, cudaDataType_t dataTypeTau,
+    const void* tau, cudaDataType_t computeType, size_t* workspaceInBytesOnDevice,
+    size_t* workspaceInBytesOnHost);
+MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnXgeqrf(
+    cusolverDnHandle_t handle, cusolverDnParams_t params, int64_t m, int64_t n,
+    cudaDataType_t dataTypeA, void* A, int64_t lda, cudaDataType_t dataTypeTau, void* tau,
+    cudaDataType_t computeType, void* bufferOnDevice, size_t workspaceInBytesOnDevice,
+    void* bufferOnHost, size_t workspaceInBytesOnHost, int* info);
+MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnSorgqr_bufferSize(cusolverDnHandle_t handle, int m,
+                                                               int n, int k, const float* A,
+                                                               int lda, const float* tau,
+                                                               int* lwork);
+MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnSorgqr(cusolverDnHandle_t handle, int m, int n, int k,
+                                                    float* A, int lda, const float* tau,
+                                                    float* work, int lwork, int* info);
+MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnSormqr_bufferSize(
+    cusolverDnHandle_t handle, int side, cublasOperation_t trans, int m, int n, int k,
+    const float* A, int lda, const float* tau, const float* C, int ldc, int* lwork);
+MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnSormqr(cusolverDnHandle_t handle, int side,
+                                                    cublasOperation_t trans, int m, int n, int k,
+                                                    const float* A, int lda, const float* tau,
+                                                    float* C, int ldc, float* work, int lwork,
+                                                    int* devInfo);
+MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnSsyevd_bufferSize(cusolverDnHandle_t handle, int jobz,
+                                                               int uplo, int n, const float* A,
+                                                               int lda, const float* W, int* lwork);
+MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnSsyevd(cusolverDnHandle_t handle, int jobz, int uplo,
+                                                    int n, float* A, int lda, float* W, float* work,
+                                                    int lwork, int* info);
+MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnXsyevd_bufferSize(
+    cusolverDnHandle_t handle, cusolverDnParams_t params, int jobz, int uplo, int64_t n,
+    cudaDataType_t dataTypeA, const void* A, int64_t lda, cudaDataType_t dataTypeW, const void* W,
+    cudaDataType_t computeType, size_t* workspaceInBytesOnDevice, size_t* workspaceInBytesOnHost);
+MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnXsyevd(
+    cusolverDnHandle_t handle, cusolverDnParams_t params, int jobz, int uplo, int64_t n,
+    cudaDataType_t dataTypeA, void* A, int64_t lda, cudaDataType_t dataTypeW, void* W,
+    cudaDataType_t computeType, void* bufferOnDevice, size_t workspaceInBytesOnDevice,
+    void* bufferOnHost, size_t workspaceInBytesOnHost, int* info);
+MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnSsyevj_bufferSize(cusolverDnHandle_t handle, int jobz,
+                                                               int uplo, int n, const float* A,
+                                                               int lda, const float* W, int* lwork,
+                                                               syevjInfo_t params);
+MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnSsyevj(cusolverDnHandle_t handle, int jobz, int uplo,
+                                                    int n, float* A, int lda, float* W, float* work,
+                                                    int lwork, int* info, syevjInfo_t params);
+MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnSsyevjBatched_bufferSize(
+    cusolverDnHandle_t handle, int jobz, int uplo, int n, const float* A, int lda, const float* W,
+    int* lwork, syevjInfo_t params, int batchSize);
+MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnSsyevjBatched(cusolverDnHandle_t handle, int jobz,
+                                                           int uplo, int n, float* A, int lda,
+                                                           float* W, float* work, int lwork,
+                                                           int* info, syevjInfo_t params,
+                                                           int batchSize);
+MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnXsyevBatched_bufferSize(
+    cusolverDnHandle_t handle, cusolverDnParams_t params, int jobz, int uplo, int64_t n,
+    cudaDataType_t dataTypeA, const void* A, int64_t lda, cudaDataType_t dataTypeW, const void* W,
+    cudaDataType_t computeType, size_t* workspaceInBytesOnDevice, size_t* workspaceInBytesOnHost,
+    int64_t batchSize);
+MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnXsyevBatched(
+    cusolverDnHandle_t handle, cusolverDnParams_t params, int jobz, int uplo, int64_t n,
+    cudaDataType_t dataTypeA, void* A, int64_t lda, cudaDataType_t dataTypeW, void* W,
+    cudaDataType_t computeType, void* bufferOnDevice, size_t workspaceInBytesOnDevice,
+    void* bufferOnHost, size_t workspaceInBytesOnHost, int* info, int64_t batchSize);
+MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnSgesvd_bufferSize(cusolverDnHandle_t handle, int m,
+                                                               int n, int* lwork);
+MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnSgesvd(cusolverDnHandle_t handle, signed char jobu,
+                                                    signed char jobvt, int m, int n, float* A,
+                                                    int lda, float* S, float* U, int ldu, float* VT,
+                                                    int ldvt, float* work, int lwork, float* rwork,
+                                                    int* info);
+MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnSgesvdj_bufferSize(
+    cusolverDnHandle_t handle, int jobz, int econ, int m, int n, const float* A, int lda,
+    const float* S, const float* U, int ldu, const float* V, int ldv, int* lwork,
+    gesvdjInfo_t params);
+MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnSgesvdj(cusolverDnHandle_t handle, int jobz, int econ,
+                                                     int m, int n, float* A, int lda, float* S,
+                                                     float* U, int ldu, float* V, int ldv,
+                                                     float* work, int lwork, int* info,
+                                                     gesvdjInfo_t params);
+MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnSgesvdjBatched_bufferSize(
+    cusolverDnHandle_t handle, int jobz, int m, int n, const float* A, int lda, const float* S,
+    const float* U, int ldu, const float* V, int ldv, int* lwork, gesvdjInfo_t params,
+    int batchSize);
+MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnSgesvdjBatched(cusolverDnHandle_t handle, int jobz,
+                                                            int m, int n, float* A, int lda,
+                                                            float* S, float* U, int ldu, float* V,
+                                                            int ldv, float* work, int lwork,
+                                                            int* info, gesvdjInfo_t params,
+                                                            int batchSize);
+MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnSgesvdaStridedBatched_bufferSize(
+    cusolverDnHandle_t handle, int jobz, int rank, int m, int n, const float* d_A, int lda,
+    long long int strideA, const float* d_S, long long int strideS, const float* d_U, int ldu,
+    long long int strideU, const float* d_V, int ldv, long long int strideV, int* lwork,
+    int batchSize);
+MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnSgesvdaStridedBatched(
+    cusolverDnHandle_t handle, int jobz, int rank, int m, int n, const float* d_A, int lda,
+    long long int strideA, float* d_S, long long int strideS, float* d_U, int ldu,
+    long long int strideU, float* d_V, int ldv, long long int strideV, float* d_work, int lwork,
+    int* d_info, double* h_R_nrmF, int batchSize);
+MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnXgesvdp_bufferSize(
+    cusolverDnHandle_t handle, cusolverDnParams_t params, int jobz, int econ, int64_t m, int64_t n,
+    cudaDataType_t dataTypeA, const void* A, int64_t lda, cudaDataType_t dataTypeS, const void* S,
+    cudaDataType_t dataTypeU, const void* U, int64_t ldu, cudaDataType_t dataTypeV, const void* V,
+    int64_t ldv, cudaDataType_t computeType, size_t* workspaceInBytesOnDevice,
+    size_t* workspaceInBytesOnHost);
+MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnXgesvdp(
+    cusolverDnHandle_t handle, cusolverDnParams_t params, int jobz, int econ, int64_t m, int64_t n,
+    cudaDataType_t dataTypeA, void* A, int64_t lda, cudaDataType_t dataTypeS, void* S,
+    cudaDataType_t dataTypeU, void* U, int64_t ldu, cudaDataType_t dataTypeV, void* V, int64_t ldv,
+    cudaDataType_t computeType, void* bufferOnDevice, size_t workspaceInBytesOnDevice,
+    void* bufferOnHost, size_t workspaceInBytesOnHost, int* info, double* h_err_sigma);
+MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnSsytrf_bufferSize(cusolverDnHandle_t handle, int n,
+                                                               float* A, int lda, int* lwork);
+MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnSsytrf(cusolverDnHandle_t handle, int uplo, int n,
+                                                    float* A, int lda, int* ipiv, float* work,
+                                                    int lwork, int* info);
+MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnXsytrs_bufferSize(
+    cusolverDnHandle_t handle, int uplo, int64_t n, int64_t nrhs, cudaDataType_t dataTypeA,
+    const void* A, int64_t lda, const int64_t* ipiv, cudaDataType_t dataTypeB, void* B, int64_t ldb,
+    size_t* workspaceInBytesOnDevice, size_t* workspaceInBytesOnHost);
+MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnDpotrf(cusolverDnHandle_t handle, int uplo, int n,
+                                                    double* A, int lda, double* Workspace,
+                                                    int Lwork, int* devInfo);
+MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnCgeqrf(cusolverDnHandle_t handle, int m, int n,
+                                                    void* A, int lda, void* TAU, void* Workspace,
+                                                    int Lwork, int* devInfo);
+MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnZgesvd(cusolverDnHandle_t handle, signed char jobu,
+                                                    signed char jobvt, int m, int n, void* A,
+                                                    int lda, double* S, void* U, int ldu, void* VT,
+                                                    int ldvt, void* work, int lwork, double* rwork,
+                                                    int* info);
+MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnCheevd(cusolverDnHandle_t handle, int jobz, int uplo,
+                                                    int n, void* A, int lda, float* W, void* work,
+                                                    int lwork, int* info);
+MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnZungqr(cusolverDnHandle_t handle, int m, int n, int k,
+                                                    void* A, int lda, const void* tau, void* work,
+                                                    int lwork, int* info);
+
 int main(int argc, char** argv) {
   (void)argc;
   cublasHandle_t handle = NULL;
@@ -952,6 +1191,273 @@ int main(int argc, char** argv) {
                 CUBLAS_STATUS_NOT_INITIALIZED) {
           return 30;
         }
+      }
+    }
+    /* Batch 124: cuSOLVER Dense FP32 (libcusolver.so.11) shim tests. */
+    {
+      cusolverDnHandle_t sh = NULL;
+      cusolverDnParams_t sparams = NULL;
+      syevjInfo_t syevj_info = NULL;
+      gesvdjInfo_t gesvdj_info = NULL;
+      cudaStream_t sh_stream = NULL;
+      int lwork = 0;
+      size_t d_bytes = 0U;
+      size_t h_bytes = 99U;
+      int executed_sweeps = -1;
+      double residual = -1.0;
+      float* dev_a = (float*)(uintptr_t)UINT64_C(0x10000000);
+      float* dev_b = (float*)(uintptr_t)UINT64_C(0x10001000);
+      float* dev_u = (float*)(uintptr_t)UINT64_C(0x10002000);
+      float* dev_v = (float*)(uintptr_t)UINT64_C(0x10003000);
+      float* dev_s = (float*)(uintptr_t)UINT64_C(0x10004000);
+      float* dev_work = (float*)(uintptr_t)UINT64_C(0x10008000);
+      int* dev_ipiv = (int*)(uintptr_t)UINT64_C(0x50000800);
+      int64_t* dev_ipiv64 = (int64_t*)(uintptr_t)UINT64_C(0x50000880);
+      int* dev_info = (int*)(uintptr_t)UINT64_C(0x50000900);
+      float** dev_a_contig = (float**)(uintptr_t)UINT64_C(0x40003000);
+      float** dev_b_contig = (float**)(uintptr_t)UINT64_C(0x40004000);
+      float** dev_a_noncontig = (float**)(uintptr_t)UINT64_C(0x40000000);
+      float** dev_b_noncontig = (float**)(uintptr_t)UINT64_C(0x40001000);
+      double h_nrm[2] = {1.0, 2.0};
+      double h_err_sigma = 5.0;
+      if (cusolverDnCreate(NULL) != TEST_CUSOLVER_INVALID_VALUE ||
+          cusolverDnCreate(&sh) != TEST_CUSOLVER_SUCCESS || sh == NULL ||
+          cusolverDnSetStream(sh, stream) != TEST_CUSOLVER_SUCCESS ||
+          cusolverDnGetStream(sh, &sh_stream) != TEST_CUSOLVER_SUCCESS || sh_stream != stream ||
+          cusolverDnCreateParams(&sparams) != TEST_CUSOLVER_SUCCESS || sparams == NULL ||
+          cusolverDnCreateSyevjInfo(&syevj_info) != TEST_CUSOLVER_SUCCESS || syevj_info == NULL ||
+          cusolverDnXsyevjSetTolerance(syevj_info, 1e-6) != TEST_CUSOLVER_SUCCESS ||
+          cusolverDnXsyevjSetMaxSweeps(syevj_info, 32) != TEST_CUSOLVER_SUCCESS ||
+          cusolverDnXsyevjSetSortEig(syevj_info, 1) != TEST_CUSOLVER_SUCCESS ||
+          cusolverDnXsyevjGetSweeps(sh, syevj_info, &executed_sweeps) != TEST_CUSOLVER_SUCCESS ||
+          executed_sweeps != 0 ||
+          cusolverDnXsyevjGetResidual(sh, syevj_info, &residual) != TEST_CUSOLVER_SUCCESS ||
+          residual != 0.0 ||
+          cusolverDnCreateGesvdjInfo(&gesvdj_info) != TEST_CUSOLVER_SUCCESS ||
+          gesvdj_info == NULL ||
+          cusolverDnXgesvdjSetTolerance(gesvdj_info, 1e-6) != TEST_CUSOLVER_SUCCESS ||
+          cusolverDnXgesvdjSetMaxSweeps(gesvdj_info, 40) != TEST_CUSOLVER_SUCCESS ||
+          cusolverDnXgesvdjSetSortEig(gesvdj_info, 1) != TEST_CUSOLVER_SUCCESS ||
+          cusolverDnXgesvdjGetSweeps(sh, gesvdj_info, &executed_sweeps) != TEST_CUSOLVER_SUCCESS ||
+          cusolverDnXgesvdjGetResidual(sh, gesvdj_info, &residual) != TEST_CUSOLVER_SUCCESS) {
+        return 31;
+      }
+      /* Cholesky: Spotrf, SpotrfBatched, Spotrs, SpotrsBatched, Xpotrf, Xpotrs */
+      if (cusolverDnSpotrf_bufferSize(sh, 0, 8, dev_a, 8, &lwork) != TEST_CUSOLVER_SUCCESS ||
+          lwork < 1 ||
+          cusolverDnSpotrf(sh, 0, 8, dev_a, 8, dev_work, lwork, dev_info) !=
+              TEST_CUSOLVER_SUCCESS ||
+          cusolverDnSpotrf(sh, 1, 8, dev_a, 8, dev_work, lwork, dev_info) !=
+              TEST_CUSOLVER_SUCCESS ||
+          cusolverDnSpotrf(sh, 0, 0, NULL, 1, NULL, 0, dev_info) != TEST_CUSOLVER_SUCCESS ||
+          cusolverDnSpotrf(sh, 0, 4, dev_a, 3, dev_work, lwork, dev_info) !=
+              TEST_CUSOLVER_INVALID_VALUE ||
+          cusolverDnSpotrfBatched(sh, 0, 4, dev_a_contig, 4, dev_info, 3) !=
+              TEST_CUSOLVER_SUCCESS ||
+          cusolverDnSpotrfBatched(sh, 1, 4, dev_a_noncontig, 4, dev_info, 3) !=
+              TEST_CUSOLVER_SUCCESS ||
+          cusolverDnSpotrfBatched(sh, 0, 4, dev_a_contig, 4, dev_info, 70) !=
+              TEST_CUSOLVER_SUCCESS ||
+          cusolverDnSpotrfBatched(sh, 0, 4, NULL, 4, NULL, 0) != TEST_CUSOLVER_SUCCESS ||
+          cusolverDnSpotrs(sh, 0, 4, 2, dev_a, 4, dev_b, 4, dev_info) != TEST_CUSOLVER_SUCCESS ||
+          cusolverDnSpotrs(sh, 1, 4, 2, dev_a, 4, dev_b, 4, dev_info) != TEST_CUSOLVER_SUCCESS ||
+          cusolverDnSpotrs(sh, 0, 4, 0, dev_a, 4, NULL, 4, dev_info) != TEST_CUSOLVER_SUCCESS ||
+          cusolverDnSpotrsBatched(sh, 0, 4, 2, dev_a_contig, 4, dev_b_contig, 4, dev_info, 3) !=
+              TEST_CUSOLVER_SUCCESS ||
+          cusolverDnSpotrsBatched(sh, 1, 4, 2, dev_a_noncontig, 4, dev_b_noncontig, 4, dev_info,
+                                  3) != TEST_CUSOLVER_SUCCESS ||
+          cusolverDnXpotrf_bufferSize(sh, sparams, 0, 8, CUDA_R_32F, dev_a, 8, CUDA_R_32F, &d_bytes,
+                                      &h_bytes) != TEST_CUSOLVER_SUCCESS ||
+          h_bytes != 0U ||
+          cusolverDnXpotrf(sh, sparams, 0, 8, CUDA_R_32F, dev_a, 8, CUDA_R_32F, dev_work, d_bytes,
+                           NULL, 0U, dev_info) != TEST_CUSOLVER_SUCCESS ||
+          cusolverDnXpotrs(sh, sparams, 1, 8, 3, CUDA_R_32F, dev_a, 8, CUDA_R_32F, dev_b, 8,
+                           dev_info) != TEST_CUSOLVER_SUCCESS ||
+          cusolverDnXpotrf(sh, sparams, 0, 8, (cudaDataType_t)1, dev_a, 8, (cudaDataType_t)1,
+                           dev_work, d_bytes, NULL, 0U, dev_info) != TEST_CUSOLVER_NOT_SUPPORTED) {
+        return 32;
+      }
+      /* LU: Sgetrf (square & rectangular), Sgetrs, Xgetrf, Xgetrs */
+      if (cusolverDnSgetrf_bufferSize(sh, 32, 32, dev_a, 32, &lwork) != TEST_CUSOLVER_SUCCESS ||
+          cusolverDnSgetrf(sh, 32, 32, dev_a, 32, dev_work, dev_ipiv, dev_info) !=
+              TEST_CUSOLVER_SUCCESS ||
+          cusolverDnSgetrf(sh, 8, 4, dev_a, 8, dev_work, dev_ipiv, dev_info) !=
+              TEST_CUSOLVER_SUCCESS ||
+          cusolverDnSgetrf(sh, 4, 8, dev_a, 4, dev_work, NULL, dev_info) != TEST_CUSOLVER_SUCCESS ||
+          cusolverDnSgetrs(sh, CUBLAS_OP_N, 8, 3, dev_a, 8, dev_ipiv, dev_b, 8, dev_info) !=
+              TEST_CUSOLVER_SUCCESS ||
+          cusolverDnSgetrs(sh, CUBLAS_OP_T, 8, 3, dev_a, 8, dev_ipiv, dev_b, 8, dev_info) !=
+              TEST_CUSOLVER_SUCCESS ||
+          cusolverDnXgetrf_bufferSize(sh, sparams, 4, 4, CUDA_R_32F, dev_a, 4, CUDA_R_32F, &d_bytes,
+                                      &h_bytes) != TEST_CUSOLVER_SUCCESS ||
+          cusolverDnXgetrf(sh, sparams, 4, 4, CUDA_R_32F, dev_a, 4, dev_ipiv64, CUDA_R_32F,
+                           (void*)(uintptr_t)UINT64_C(0x50000a00), d_bytes, NULL, 0U, dev_info) !=
+              TEST_CUSOLVER_SUCCESS ||
+          cusolverDnXgetrs(sh, sparams, CUBLAS_OP_N, 4, 2, CUDA_R_32F, dev_a, 4, dev_ipiv64,
+                           CUDA_R_32F, dev_b, 4, dev_info) != TEST_CUSOLVER_SUCCESS) {
+        return 33;
+      }
+      /* QR: Sgeqrf, Xgeqrf, Sorgqr, Sormqr */
+      if (cusolverDnSgeqrf_bufferSize(sh, 8, 4, dev_a, 8, &lwork) != TEST_CUSOLVER_SUCCESS ||
+          cusolverDnSgeqrf(sh, 8, 4, dev_a, 8, dev_s, dev_work, lwork, dev_info) !=
+              TEST_CUSOLVER_SUCCESS ||
+          cusolverDnXgeqrf_bufferSize(sh, sparams, 8, 4, CUDA_R_32F, dev_a, 8, CUDA_R_32F, dev_s,
+                                      CUDA_R_32F, &d_bytes, &h_bytes) != TEST_CUSOLVER_SUCCESS ||
+          cusolverDnXgeqrf(sh, sparams, 8, 4, CUDA_R_32F, dev_a, 8, CUDA_R_32F, dev_s, CUDA_R_32F,
+                           dev_work, d_bytes, NULL, 0U, dev_info) != TEST_CUSOLVER_SUCCESS ||
+          cusolverDnSorgqr_bufferSize(sh, 8, 4, 4, dev_a, 8, dev_s, &lwork) !=
+              TEST_CUSOLVER_SUCCESS ||
+          cusolverDnSorgqr(sh, 8, 4, 4, dev_a, 8, dev_s, dev_work, lwork, dev_info) !=
+              TEST_CUSOLVER_SUCCESS ||
+          cusolverDnSorgqr(sh, 8, 4, 0, dev_a, 8, NULL, dev_work, lwork, dev_info) !=
+              TEST_CUSOLVER_SUCCESS ||
+          cusolverDnSormqr_bufferSize(sh, 0, CUBLAS_OP_N, 8, 3, 4, dev_a, 8, dev_s, dev_b, 8,
+                                      &lwork) != TEST_CUSOLVER_SUCCESS ||
+          cusolverDnSormqr(sh, 0, CUBLAS_OP_N, 8, 3, 4, dev_a, 8, dev_s, dev_b, 8, dev_work, lwork,
+                           dev_info) != TEST_CUSOLVER_SUCCESS ||
+          cusolverDnSormqr(sh, 1, CUBLAS_OP_T, 3, 8, 4, dev_a, 8, dev_s, dev_b, 3, dev_work, lwork,
+                           dev_info) != TEST_CUSOLVER_SUCCESS) {
+        return 34;
+      }
+      /* Symmetric Eigen: Ssyevd, Xsyevd, Ssyevj, SsyevjBatched, XsyevBatched */
+      if (cusolverDnSsyevd_bufferSize(sh, 1, 0, 8, dev_a, 8, dev_s, &lwork) !=
+              TEST_CUSOLVER_SUCCESS ||
+          lwork < 64 ||
+          cusolverDnSsyevd(sh, 1, 0, 8, dev_a, 8, dev_s, dev_work, lwork, dev_info) !=
+              TEST_CUSOLVER_SUCCESS ||
+          cusolverDnSsyevd(sh, 0, 1, 8, dev_a, 8, dev_s, NULL, 0, dev_info) !=
+              TEST_CUSOLVER_SUCCESS ||
+          cusolverDnXsyevd_bufferSize(sh, sparams, 1, 0, 8, CUDA_R_32F, dev_a, 8, CUDA_R_32F, dev_s,
+                                      CUDA_R_32F, &d_bytes, &h_bytes) != TEST_CUSOLVER_SUCCESS ||
+          d_bytes < 64U * sizeof(float) ||
+          cusolverDnXsyevd(sh, sparams, 1, 0, 8, CUDA_R_32F, dev_a, 8, CUDA_R_32F, dev_s,
+                           CUDA_R_32F, dev_work, d_bytes, NULL, 0U, dev_info) !=
+              TEST_CUSOLVER_SUCCESS ||
+          cusolverDnSsyevj_bufferSize(sh, 1, 0, 8, dev_a, 8, dev_s, &lwork, syevj_info) !=
+              TEST_CUSOLVER_SUCCESS ||
+          cusolverDnSsyevj(sh, 1, 0, 8, dev_a, 8, dev_s, dev_work, lwork, dev_info, syevj_info) !=
+              TEST_CUSOLVER_SUCCESS ||
+          cusolverDnSsyevjBatched_bufferSize(sh, 1, 0, 6, dev_a, 6, dev_s, &lwork, syevj_info, 3) !=
+              TEST_CUSOLVER_SUCCESS ||
+          lwork < 108 ||
+          cusolverDnSsyevjBatched(sh, 1, 0, 6, dev_a, 6, dev_s, dev_work, lwork, dev_info,
+                                  syevj_info, 3) != TEST_CUSOLVER_SUCCESS ||
+          cusolverDnXsyevBatched_bufferSize(sh, sparams, 1, 1, 6, CUDA_R_32F, dev_a, 6, CUDA_R_32F,
+                                            dev_s, CUDA_R_32F, &d_bytes, &h_bytes, 3) !=
+              TEST_CUSOLVER_SUCCESS ||
+          cusolverDnXsyevBatched(sh, sparams, 1, 1, 6, CUDA_R_32F, dev_a, 6, CUDA_R_32F, dev_s,
+                                 CUDA_R_32F, dev_work, d_bytes, NULL, 0U, dev_info, 3) !=
+              TEST_CUSOLVER_SUCCESS) {
+        return 35;
+      }
+      /* SVD: Sgesvd, Sgesvdj, SgesvdjBatched, SgesvdaStridedBatched, Xgesvdp */
+      if (cusolverDnSgesvd_bufferSize(sh, 8, 4, &lwork) != TEST_CUSOLVER_SUCCESS ||
+          cusolverDnSgesvd(sh, 'A', 'A', 8, 4, dev_a, 8, dev_s, dev_u, 8, dev_v, 4, dev_work, lwork,
+                           NULL, dev_info) != TEST_CUSOLVER_SUCCESS ||
+          cusolverDnSgesvd(sh, 'S', 'S', 8, 4, dev_a, 8, dev_s, dev_u, 8, dev_v, 4, dev_work, lwork,
+                           NULL, dev_info) != TEST_CUSOLVER_SUCCESS ||
+          cusolverDnSgesvd(sh, 'N', 'N', 4, 8, dev_a, 4, dev_s, NULL, 1, NULL, 1, dev_work, lwork,
+                           NULL, dev_info) != TEST_CUSOLVER_SUCCESS ||
+          cusolverDnSgesvd(sh, 'O', 'S', 8, 4, dev_a, 8, dev_s, NULL, 1, dev_v, 4, dev_work, lwork,
+                           NULL, dev_info) != TEST_CUSOLVER_SUCCESS ||
+          cusolverDnSgesvdj_bufferSize(sh, 1, 1, 8, 4, dev_a, 8, dev_s, dev_u, 8, dev_v, 4, &lwork,
+                                       gesvdj_info) != TEST_CUSOLVER_SUCCESS ||
+          cusolverDnSgesvdj(sh, 1, 1, 8, 4, dev_a, 8, dev_s, dev_u, 8, dev_v, 4, dev_work, lwork,
+                            dev_info, gesvdj_info) != TEST_CUSOLVER_SUCCESS ||
+          cusolverDnSgesvdjBatched_bufferSize(sh, 1, 6, 4, dev_a, 6, dev_s, dev_u, 6, dev_v, 4,
+                                              &lwork, gesvdj_info, 2) != TEST_CUSOLVER_SUCCESS ||
+          cusolverDnSgesvdjBatched(sh, 1, 6, 4, dev_a, 6, dev_s, dev_u, 6, dev_v, 4, dev_work, lwork,
+                                   dev_info, gesvdj_info, 2) != TEST_CUSOLVER_SUCCESS ||
+          cusolverDnSgesvdaStridedBatched_bufferSize(sh, 1, 4, 6, 4, dev_a, 6, 24, dev_s, 4, dev_u,
+                                                     6, 24, dev_v, 4, 16, &lwork, 2) !=
+              TEST_CUSOLVER_SUCCESS ||
+          cusolverDnSgesvdaStridedBatched(sh, 1, 4, 6, 4, dev_a, 6, 24, dev_s, 4, dev_u, 6, 24,
+                                          dev_v, 4, 16, dev_work, lwork, dev_info, h_nrm, 2) !=
+              TEST_CUSOLVER_SUCCESS ||
+          h_nrm[0] != 0.0 || h_nrm[1] != 0.0 ||
+          cusolverDnXgesvdp_bufferSize(sh, sparams, 1, 1, 8, 4, CUDA_R_32F, dev_a, 8, CUDA_R_32F,
+                                       dev_s, CUDA_R_32F, dev_u, 8, CUDA_R_32F, dev_v, 4,
+                                       CUDA_R_32F, &d_bytes, &h_bytes) != TEST_CUSOLVER_SUCCESS ||
+          cusolverDnXgesvdp(sh, sparams, 1, 1, 8, 4, CUDA_R_32F, dev_a, 8, CUDA_R_32F, dev_s,
+                            CUDA_R_32F, dev_u, 8, CUDA_R_32F, dev_v, 4, CUDA_R_32F, dev_work,
+                            d_bytes, NULL, 0U, dev_info, &h_err_sigma) != TEST_CUSOLVER_SUCCESS ||
+          h_err_sigma != 0.0) {
+        return 36;
+      }
+      /* Unsupported sytrf/sytrs & D/C/Z stubs */
+      if (cusolverDnSsytrf_bufferSize(sh, 4, dev_a, 4, &lwork) != TEST_CUSOLVER_NOT_SUPPORTED ||
+          cusolverDnSsytrf(sh, 0, 4, dev_a, 4, dev_ipiv, dev_work, 1, dev_info) !=
+              TEST_CUSOLVER_NOT_SUPPORTED ||
+          cusolverDnXsytrs_bufferSize(sh, 0, 4, 1, CUDA_R_32F, dev_a, 4, dev_ipiv64, CUDA_R_32F,
+                                      dev_b, 4, &d_bytes, &h_bytes) !=
+              TEST_CUSOLVER_NOT_SUPPORTED ||
+          cusolverDnDpotrf(sh, 0, 4, NULL, 4, NULL, 1, dev_info) != TEST_CUSOLVER_NOT_SUPPORTED ||
+          cusolverDnCgeqrf(sh, 4, 4, NULL, 4, NULL, NULL, 1, dev_info) !=
+              TEST_CUSOLVER_NOT_SUPPORTED ||
+          cusolverDnZgesvd(sh, 'A', 'A', 4, 4, NULL, 4, NULL, NULL, 4, NULL, 4, NULL, 1, NULL,
+                           dev_info) != TEST_CUSOLVER_NOT_SUPPORTED ||
+          cusolverDnCheevd(sh, 1, 0, 4, NULL, 4, NULL, NULL, 1, dev_info) !=
+              TEST_CUSOLVER_NOT_SUPPORTED ||
+          cusolverDnZungqr(sh, 4, 4, 4, NULL, 4, NULL, NULL, 1, dev_info) !=
+              TEST_CUSOLVER_NOT_SUPPORTED) {
+        return 37;
+      }
+      if (cusolverDnDestroyGesvdjInfo(gesvdj_info) != TEST_CUSOLVER_SUCCESS ||
+          cusolverDnDestroyGesvdjInfo(gesvdj_info) != TEST_CUSOLVER_INVALID_VALUE ||
+          cusolverDnDestroySyevjInfo(syevj_info) != TEST_CUSOLVER_SUCCESS ||
+          cusolverDnDestroySyevjInfo(syevj_info) != TEST_CUSOLVER_INVALID_VALUE ||
+          cusolverDnDestroyParams(sparams) != TEST_CUSOLVER_SUCCESS ||
+          cusolverDnDestroyParams(sparams) != TEST_CUSOLVER_INVALID_VALUE ||
+          cusolverDnDestroy(sh) != TEST_CUSOLVER_SUCCESS ||
+          cusolverDnDestroy(sh) != TEST_CUSOLVER_NOT_INITIALIZED) {
+        return 38;
+      }
+      /* Standalone libcusolver.so.11 smoke test */
+      {
+        char lib_path[4096];
+        void* cs_dl = NULL;
+        if (argv != NULL && argv[0] != NULL) {
+          const char* slash = strrchr(argv[0], '/');
+          if (slash != NULL) {
+            const size_t dir_len = (size_t)(slash - argv[0]);
+            if (dir_len + 32U < sizeof(lib_path)) {
+              (void)memcpy(lib_path, argv[0], dir_len);
+              (void)snprintf(lib_path + dir_len, sizeof(lib_path) - dir_len,
+                             "/../libcusolver.so.11");
+              cs_dl = dlopen(lib_path, RTLD_NOW | RTLD_LOCAL);
+            }
+          }
+        }
+        if (cs_dl == NULL) {
+          cs_dl = dlopen("../libcusolver.so.11", RTLD_NOW | RTLD_LOCAL);
+        }
+        if (cs_dl == NULL) {
+          return 39;
+        }
+        typedef cusolverStatus_t (*fn_cs_create)(cusolverDnHandle_t*);
+        typedef cusolverStatus_t (*fn_cs_destroy)(cusolverDnHandle_t);
+        typedef cusolverStatus_t (*fn_cs_spotrf)(cusolverDnHandle_t, int, int, float*, int, float*,
+                                                 int, int*);
+        fn_cs_create p_cs_create = NULL;
+        fn_cs_destroy p_cs_destroy = NULL;
+        fn_cs_spotrf p_cs_spotrf = NULL;
+        {
+          void* sym = dlsym(cs_dl, "cusolverDnCreate");
+          (void)memcpy(&p_cs_create, &sym, sizeof(sym));
+          sym = dlsym(cs_dl, "cusolverDnDestroy");
+          (void)memcpy(&p_cs_destroy, &sym, sizeof(sym));
+          sym = dlsym(cs_dl, "cusolverDnSpotrf");
+          (void)memcpy(&p_cs_spotrf, &sym, sizeof(sym));
+        }
+        cusolverDnHandle_t dl_sh = NULL;
+        if (p_cs_create == NULL || p_cs_destroy == NULL || p_cs_spotrf == NULL ||
+            p_cs_create(&dl_sh) != TEST_CUSOLVER_SUCCESS ||
+            p_cs_spotrf(dl_sh, 0, 4, dev_a, 4, dev_work, 1, dev_info) != TEST_CUSOLVER_SUCCESS ||
+            p_cs_destroy(dl_sh) != TEST_CUSOLVER_SUCCESS) {
+          (void)dlclose(cs_dl);
+          return 40;
+        }
+        (void)dlclose(cs_dl);
       }
     }
   }
