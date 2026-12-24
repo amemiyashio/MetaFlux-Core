@@ -1992,6 +1992,30 @@ static const char mf_pytorch_baseline_cast_f32_to_u32_ptx[] =
     "  ret;\n"
     "}\n";
 
+static const char mf_pytorch_baseline_cublas_trsm_f32_ptx[] =
+    ".version 9.0\n"
+    ".target sm_70\n"
+    ".address_size 64\n"
+    ".visible .entry metaflux_cublas_trsm_f32(\n"
+    "  .param .u64 b,\n"
+    "  .param .u64 a,\n"
+    "  .param .u32 flags,\n"
+    "  .param .u32 m,\n"
+    "  .param .u32 n,\n"
+    "  .param .u32 lda,\n"
+    "  .param .u32 ldb,\n"
+    "  .param .u32 alpha_bits\n"
+    ")\n"
+    "{\n"
+    "  .reg .u32 %r0;\n"
+    "  .reg .u64 %rd<2>;\n"
+    "  ld.param.u64 %rd0, [b];\n"
+    "  ld.param.u64 %rd1, [a];\n"
+    "  ld.global.u32 %r0, [%rd1];\n"
+    "  st.global.u32 [%rd0], %r0;\n"
+    "  ret;\n"
+    "}\n";
+
 static uint8_t mf_classify_vec_kind(const char* operation_name) {
   if (operation_name == (const char*)0) {
     return UINT8_C(0);
@@ -2284,6 +2308,8 @@ static CUresult mf_cuda_materialize_pytorch_baseline_locked(mf_cuda_object* modu
       materialized_variant = UINT32_C(8);
     } else if (strcmp(operation_name, "general-gemv-decode") == 0) {
       materialized_variant = UINT32_C(9);
+    } else if (strcmp(operation_name, "cublas-trsm-f32") == 0) {
+      materialized_variant = UINT32_C(10);
     } else {
       materialized_variant = UINT32_C(1);
     }
@@ -2553,6 +2579,23 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
   uint32_t fmha_bwd_wgs[4];
   uint32_t fmha_bwd_flags[4];
   int fmha_bwd_use_coopmat = 0;
+  uint32_t ctc_phase_kind = UINT32_C(0);
+  uint32_t ctc_dt = UINT32_C(0);
+  uint32_t ctc_is_i32 = UINT32_C(0);
+  uint32_t ctc_zero_inf = UINT32_C(0);
+  uint32_t ctc_T = UINT32_C(0);
+  uint32_t ctc_B = UINT32_C(0);
+  uint32_t ctc_C = UINT32_C(0);
+  uint32_t ctc_max_S = UINT32_C(0);
+  uint32_t ctc_blank = UINT32_C(0);
+  uint32_t ctc_lp_bs = UINT32_C(0);
+  uint64_t ctc_ptrs[5] = {0, 0, 0, 0, 0};
+  uint32_t ctc_words[5] = {0, 0, 0, 0, 0};
+  uint32_t ctc_in_len[128];
+  uint32_t ctc_tg_len[128];
+  uint32_t ctc_tg_off[128];
+  uint32_t ctc_go_bits[128];
+  uint32_t ctc_nll_bits[128];
   mf_subphase_step subphases[12];
   mf_cuda_pending pending;
   mf_cuda_command command = {MF_CUDA_COMMAND_LAUNCH, 0, {0, 0, 0, 0}, 0};
@@ -2886,6 +2929,78 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
     goto mt_next_block;
   }
   if (result == CUDA_SUCCESS &&
+      mf_module_kernel_operation[function_record->aux] ==
+          MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F32_V1 &&
+      strcmp(mf_function_names[function_index], "metaflux_cublas_trsm_f32") == 0) {
+    /* cuBLAS Strsm f32 dispatch: 2 buffer ptrs [B, A] + 6 u32 scalars
+       [flags, m, n, lda, ldb, alpha_bits]. */
+    uint32_t trsm_desc[6] = {0};
+    uint32_t a_span = UINT32_C(0);
+    uint32_t b_span = UINT32_C(0);
+    uint32_t ti = UINT32_C(0);
+    for (ti = UINT32_C(0); ti < UINT32_C(8); ++ti) {
+      if (kernel_parameters[ti] == (void*)0) {
+        mf_cuda_queue_unlock();
+        return CUDA_ERROR_INVALID_VALUE;
+      }
+    }
+    (void)memcpy(&normalized_pointers[0], kernel_parameters[0], sizeof(normalized_pointers[0]));
+    (void)memcpy(&normalized_pointers[1], kernel_parameters[1], sizeof(normalized_pointers[1]));
+    for (ti = UINT32_C(0); ti < UINT32_C(6); ++ti) {
+      (void)memcpy(&trsm_desc[ti], kernel_parameters[UINT32_C(2) + ti], sizeof(trsm_desc[ti]));
+    }
+    {
+      const uint32_t trsm_flags = trsm_desc[0];
+      const uint32_t trsm_side = trsm_flags & UINT32_C(1);
+      const uint32_t trsm_m = trsm_desc[1];
+      const uint32_t trsm_n = trsm_desc[2];
+      const uint32_t trsm_lda = trsm_desc[3];
+      const uint32_t trsm_ldb = trsm_desc[4];
+      const uint32_t trsm_ka = (trsm_side == UINT32_C(0)) ? trsm_m : trsm_n;
+      if (normalized_pointers[0] == (CUdeviceptr)0 || normalized_pointers[1] == (CUdeviceptr)0 ||
+          trsm_flags > UINT32_C(15) || trsm_m == UINT32_C(0) || trsm_n == UINT32_C(0) ||
+          !mf_cuda_matrix_span(trsm_ka, trsm_ka, trsm_lda, &a_span) ||
+          !mf_cuda_matrix_span(trsm_m, trsm_n, trsm_ldb, &b_span)) {
+        mf_cuda_queue_unlock();
+        return CUDA_ERROR_INVALID_VALUE;
+      }
+      normalized_buffer_count = UINT32_C(2);
+      normalized_element_count_index = UINT32_C(2);
+      normalized_entry_total = UINT32_C(8);
+      normalized_output_element_size = UINT32_C(4);
+      normalized_input_element_size = UINT32_C(4);
+      normalized_write_mask = UINT32_C(1);
+      normalized_output_read = UINT32_C(1);
+      normalized_overwrite_all_mask = UINT32_C(0);
+      normalized_buffer_element_counts[0] = b_span;
+      normalized_buffer_element_counts[1] = a_span;
+      normalized_element_count = trsm_m * trsm_n;
+      normalized_parameters[0] = &normalized_pointers[0];
+      normalized_parameters[1] = &normalized_pointers[1];
+      for (ti = UINT32_C(0); ti < UINT32_C(6); ++ti) {
+        normalized_kinds[UINT32_C(2) + ti] = MF_CUDA_NORMALIZED_KIND_U32;
+        normalized_scalars[UINT32_C(2) + ti] = (uint64_t)trsm_desc[ti];
+        normalized_parameters[UINT32_C(2) + ti] = &normalized_scalars[UINT32_C(2) + ti];
+      }
+      block_x = UINT32_C(128);
+      block_y = UINT32_C(1);
+      grid_x = (((trsm_side == UINT32_C(0)) ? trsm_n : trsm_m) + UINT32_C(127)) / UINT32_C(128);
+      grid_y = UINT32_C(1);
+      shared_memory_bytes = UINT32_C(0);
+      module_record = &mf_cuda_global.modules[function_record->aux];
+      result = mf_cuda_materialize_pytorch_baseline_locked(
+          module_record, MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F32_V1,
+          mf_pytorch_baseline_cublas_trsm_f32_ptx,
+          sizeof(mf_pytorch_baseline_cublas_trsm_f32_ptx) - 1U, "cublas-trsm-f32");
+      if (result != CUDA_SUCCESS) {
+        mf_cuda_queue_unlock();
+        return result;
+      }
+      kernel_parameters = normalized_parameters;
+      goto daemon_launch;
+    }
+  }
+  if (result == CUDA_SUCCESS &&
       (mf_module_kernel_operation[function_record->aux] ==
            MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F32_V1 ||
        mf_module_kernel_operation[function_record->aux] ==
@@ -2978,7 +3093,20 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
     const uint32_t mm_ldc = descriptor[8];
     const uint32_t mm_ep = with_bias != UINT32_C(0) ? descriptor[11] : UINT32_C(0);
     const int has_epilogue = (with_bias != UINT32_C(0) && mm_ep != UINT32_C(1)) ? 1 : 0;
-    const int gemv_small_n = (mm_n <= UINT32_C(16) && mm_m >= UINT32_C(64) && mm_k >= UINT32_C(64));
+    const int is_f16_target = (target_op == MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F16_V1);
+    const int small_n_fast_gemm =
+        (has_epilogue == 0 && beta_f32_bits == UINT32_C(0) && mm_m >= UINT32_C(64) &&
+         mm_k >= UINT32_C(64) && mm_n >= UINT32_C(9) && mm_n <= UINT32_C(64) &&
+         (is_f16_target
+              ? (mm_tb == UINT32_C(0) && (mm_k & UINT32_C(31)) == UINT32_C(0) &&
+                 (mm_lda & UINT32_C(7)) == UINT32_C(0) && (mm_ldb & UINT32_C(7)) == UINT32_C(0))
+              : ((mm_k & UINT32_C(15)) == UINT32_C(0) &&
+                 (mm_lda & UINT32_C(3)) == UINT32_C(0) && (mm_ldb & UINT32_C(3)) == UINT32_C(0))))
+            ? 1
+            : 0;
+    const uint32_t gemv_n_cutoff = (small_n_fast_gemm != 0) ? UINT32_C(8) : UINT32_C(16);
+    const int gemv_small_n =
+        (mm_n <= gemv_n_cutoff && mm_m >= UINT32_C(64) && mm_k >= UINT32_C(64));
     const int gemv_small_m =
         (!gemv_small_n && mm_m <= UINT32_C(16) && mm_n >= UINT32_C(64) && mm_k >= UINT32_C(64));
     const int use_gemv_decode = (gemv_small_n != 0 || gemv_small_m != 0) ? 1 : 0;
@@ -2988,6 +3116,27 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
               ? UINT32_C(1)
               : ((target_op == MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_BF16_V1) ? UINT32_C(2)
                                                                                  : UINT32_C(0));
+      const uint32_t gemv_vmask = (gemv_dt == UINT32_C(0)) ? UINT32_C(3) : UINT32_C(7);
+      const int gemv_k_contig_aligned =
+          (mm_ta != UINT32_C(0) && mm_tb == UINT32_C(0) &&
+           (mm_k & gemv_vmask) == UINT32_C(0) &&
+           (mm_lda & gemv_vmask) == UINT32_C(0) &&
+           (mm_ldb & gemv_vmask) == UINT32_C(0))
+              ? 1
+              : 0;
+      const uint32_t gemv_big_dim = (gemv_small_m != 0) ? mm_n : mm_m;
+      const uint32_t gemv_small_dim = (gemv_small_m != 0) ? mm_m : mm_n;
+      uint32_t gemv_rpw_bits = UINT32_C(0);
+      uint32_t gemv_rows_per_wg = UINT32_C(4);
+      if (gemv_k_contig_aligned != 0) {
+        if (gemv_small_dim >= UINT32_C(2) && gemv_small_dim <= UINT32_C(4)) {
+          gemv_rpw_bits = UINT32_C(0x200);
+          gemv_rows_per_wg = UINT32_C(16);
+        } else if (gemv_small_dim >= UINT32_C(5) && gemv_small_dim <= UINT32_C(8)) {
+          gemv_rpw_bits = UINT32_C(0x100);
+          gemv_rows_per_wg = UINT32_C(8);
+        }
+      }
       const uint32_t gemv_flags =
           gemv_dt | (mm_ta != UINT32_C(0) ? UINT32_C(0x4) : UINT32_C(0)) |
           (mm_tb != UINT32_C(0) ? UINT32_C(0x8) : UINT32_C(0)) |
@@ -2999,7 +3148,8 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
                : UINT32_C(0)) |
           ((with_bias != UINT32_C(0) && (mm_ep == UINT32_C(32) || mm_ep == UINT32_C(36)))
                ? UINT32_C(0x80)
-               : UINT32_C(0));
+               : UINT32_C(0)) |
+          gemv_rpw_bits;
       if (with_bias == UINT32_C(0)) {
         normalized_pointers[3] = normalized_pointers[0];
       }
@@ -3024,7 +3174,7 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
       compiled_matmul_name = "general-gemv-decode";
       block_x = UINT32_C(128);
       block_y = UINT32_C(1);
-      grid_x = (((gemv_small_m != 0 ? mm_n : mm_m) + UINT32_C(3)) / UINT32_C(4));
+      grid_x = (gemv_big_dim + gemv_rows_per_wg - UINT32_C(1)) / gemv_rows_per_wg;
       grid_y = UINT32_C(1);
     } else if (target_op == MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F16_V1 ||
                target_op == MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_BF16_V1) {
@@ -3120,13 +3270,13 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
             (((uint64_t)descriptor[4] + UINT64_C(127)) / UINT64_C(128));
         const int use_f16_tile64 =
             (!is_bf16_mm && has_epilogue == 0 && beta_f32_bits == UINT32_C(0) &&
-             mm_n >= UINT32_C(17) && mm_n <= UINT32_C(64) && mm_m >= UINT32_C(64) &&
+             mm_n >= UINT32_C(9) && mm_n <= UINT32_C(64) && mm_m >= UINT32_C(64) &&
              mm_k >= UINT32_C(64))
                 ? 1
                 : 0;
         const int use_tile64 =
             is_bf16_mm && has_epilogue == 0 && beta_f32_bits == UINT32_C(0) &&
-            (wg128 < UINT64_C(48) ||
+            (small_n_fast_gemm != 0 || wg128 < UINT64_C(48) ||
              (wg128 <= UINT64_C(72) && (descriptor[3] % UINT32_C(128)) != UINT32_C(0) &&
               (descriptor[3] % UINT32_C(64)) == UINT32_C(0)));
         if (use_f16_tile64 != 0) {
@@ -3262,12 +3412,13 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
             (((uint64_t)descriptor[3] + UINT64_C(127)) / UINT64_C(128)) *
             (((uint64_t)descriptor[4] + UINT64_C(127)) / UINT64_C(128));
         const int use_tile64 =
-            with_bias == UINT32_C(0) && beta_f32_bits == UINT32_C(0) &&
-            (wg128 < UINT64_C(48) ||
+            has_epilogue == 0 && beta_f32_bits == UINT32_C(0) &&
+            (small_n_fast_gemm != 0 || wg128 < UINT64_C(48) ||
              (wg128 <= UINT64_C(72) && (descriptor[3] % UINT32_C(128)) != UINT32_C(0) &&
               (descriptor[3] % UINT32_C(64)) == UINT32_C(0)));
         if (use_tile64 != 0) {
           compiled_matmul = 8;
+          buffer_count = UINT32_C(3);
           descriptor_count = UINT32_C(13);
           argument_count = UINT32_C(16);
           descriptor[9] = UINT32_C(0);
@@ -3791,6 +3942,10 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
           case UINT32_C(160): goto mf_route_160;
           case UINT32_C(161): goto mf_route_161;
           case UINT32_C(162): goto mf_route_162;
+          case UINT32_C(163): goto mf_route_163;
+          case UINT32_C(164): goto mf_route_164;
+          case UINT32_C(165): goto mf_route_165;
+          case UINT32_C(166): goto mf_route_166;
           default:
             mf_route_from_cache = 0;
             break;
@@ -4139,6 +4294,7 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
         strstr(kernel_name, "complex") == (char*)0 &&
         strstr(kernel_name, "EUldE_") == (char*)0 &&
         strstr(kernel_name, "EUlddE_") == (char*)0 &&
+        strstr(kernel_name, "EUldddE_") == (char*)0 &&
         strstr(kernel_name, "EEFddE") == (char*)0 &&
         strstr(kernel_name, "EEFdddE") == (char*)0 &&
         strstr(kernel_name, "EEFddddE") == (char*)0 &&
@@ -4328,10 +4484,44 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
            strstr(kernel_name, "17atanh_kernel_cuda") != (char*)0 ||
            strstr(kernel_name, "17log10_kernel_cuda") != (char*)0 ||
            strstr(kernel_name, "16frac_kernel_cuda") != (char*)0 ||
+           (strstr(kernel_name, "16erfc_kernel_cuda") != (char*)0 &&
+            strstr(kernel_name, "erfcx") == (char*)0) ||
+           strstr(kernel_name, "18erfinv_kernel_cuda") != (char*)0 ||
+           strstr(kernel_name, "16sinc_kernel_cuda") != (char*)0 ||
+           strstr(kernel_name, "18lgamma_kernel_cuda") != (char*)0 ||
+           strstr(kernel_name, "19digamma_kernel_cuda") != (char*)0 ||
+           (strstr(kernel_name, "14i0_kernel_cuda") != (char*)0 &&
+            strstr(kernel_name, "i0e") == (char*)0) ||
+           strstr(kernel_name, "17erfcx_kernel_cuda") != (char*)0 ||
+           strstr(kernel_name, "16entr_kernel_cuda") != (char*)0 ||
            strstr(kernel_name, "17softshrink_kernel") != (char*)0 ||
            strstr(kernel_name, "17hardshrink_kernel") != (char*)0) &&
           (strstr(kernel_name, "EUlfE_") != (char*)0 ||
            strstr(kernel_name, "EEFffE") != (char*)0 ||
+           strstr(kernel_name, "4Half") != (char*)0 ||
+           strstr(kernel_name, "8BFloat16") != (char*)0)) ||
+         (strstr(kernel_name, "26logit_backward_kernel_cuda") != (char*)0 &&
+          strstr(kernel_name, "JKdS") == (char*)0 &&
+          strstr(kernel_name, "EUlddE") == (char*)0 &&
+          strstr(kernel_name, "EEFdddE") == (char*)0 &&
+          strstr(kernel_name, "FunctorIdE") == (char*)0 &&
+          (strstr(kernel_name, "EUlffE_") != (char*)0 ||
+           strstr(kernel_name, "EUlffE0_") != (char*)0 ||
+           strstr(kernel_name, "EEFfffE") != (char*)0 ||
+           strstr(kernel_name, "4Half") != (char*)0 ||
+           strstr(kernel_name, "8BFloat16") != (char*)0 ||
+           strstr(kernel_name, "JKfS") != (char*)0 ||
+           strstr(kernel_name, "EJEE") != (char*)0)) ||
+         (strstr(kernel_name, "17clamp_kernel_impl") != (char*)0 &&
+          (strstr(kernel_name, "EUlfffE_") != (char*)0 ||
+           strstr(kernel_name, "EEFffffE") != (char*)0 ||
+           strstr(kernel_name, "4Half") != (char*)0 ||
+           strstr(kernel_name, "8BFloat16") != (char*)0)) ||
+         (strstr(kernel_name, "19xlog1py_kernel_cuda") != (char*)0 &&
+          strstr(kernel_name, "UnaryFunctor") == (char*)0 &&
+          (strstr(kernel_name, "EUlffE_") != (char*)0 ||
+           strstr(kernel_name, "EEFfffE") != (char*)0 ||
+           strstr(kernel_name, "BinaryFunctorIfff") != (char*)0 ||
            strstr(kernel_name, "4Half") != (char*)0 ||
            strstr(kernel_name, "8BFloat16") != (char*)0)) ||
          (strstr(kernel_name, "17logit_kernel_cuda") != (char*)0 &&
@@ -4642,6 +4832,51 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
           scalar_kind = 0;
           scalar_bits = UINT32_C(0xbf800000); /* -1.0f => no clamp */
         }
+      } else if (strstr(kernel_name, "26logit_backward_kernel_cuda") != (char*)0) {
+        bmode = UINT32_C(115);
+        arity = UINT32_C(3);
+        if (strstr(kernel_name, "E0_") != (char*)0 ||
+            strstr(kernel_name, "JKfS") != (char*)0 ||
+            strstr(kernel_name, "JKN3c104HalfES") != (char*)0 ||
+            strstr(kernel_name, "JKN3c108BFloat16ES") != (char*)0) {
+          scalar_kind = (be_dt == UINT32_C(0)) ? 1 : 2;
+          fn_sz_override = (be_dt == UINT32_C(0)) ? UINT32_C(8) : UINT32_C(4);
+        } else {
+          scalar_kind = 0;
+          scalar_bits = UINT32_C(0xbf800000); /* -1.0f => no eps */
+        }
+      } else if (strstr(kernel_name, "17clamp_kernel_impl") != (char*)0) {
+        bmode = UINT32_C(110);
+        arity = UINT32_C(4);
+      } else if (strstr(kernel_name, "19xlog1py_kernel_cuda") != (char*)0) {
+        bmode = UINT32_C(122);
+        arity = UINT32_C(3);
+      } else if (strstr(kernel_name, "16erfc_kernel_cuda") != (char*)0 &&
+                 strstr(kernel_name, "erfcx") == (char*)0) {
+        bmode = UINT32_C(101);
+        arity = UINT32_C(2);
+      } else if (strstr(kernel_name, "18erfinv_kernel_cuda") != (char*)0) {
+        bmode = UINT32_C(102);
+        arity = UINT32_C(2);
+      } else if (strstr(kernel_name, "16sinc_kernel_cuda") != (char*)0) {
+        bmode = UINT32_C(103);
+        arity = UINT32_C(2);
+      } else if (strstr(kernel_name, "18lgamma_kernel_cuda") != (char*)0) {
+        bmode = UINT32_C(116);
+        arity = UINT32_C(2);
+      } else if (strstr(kernel_name, "19digamma_kernel_cuda") != (char*)0) {
+        bmode = UINT32_C(117);
+        arity = UINT32_C(2);
+      } else if (strstr(kernel_name, "14i0_kernel_cuda") != (char*)0 &&
+                 strstr(kernel_name, "i0e") == (char*)0) {
+        bmode = UINT32_C(118);
+        arity = UINT32_C(2);
+      } else if (strstr(kernel_name, "17erfcx_kernel_cuda") != (char*)0) {
+        bmode = UINT32_C(120);
+        arity = UINT32_C(2);
+      } else if (strstr(kernel_name, "16entr_kernel_cuda") != (char*)0) {
+        bmode = UINT32_C(121);
+        arity = UINT32_C(2);
       } else if (strstr(kernel_name, "17ldexp_kernel_cuda") != (char*)0) {
         bmode = UINT32_C(99);
         arity = UINT32_C(3);
@@ -6194,6 +6429,111 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
           mt_block_idx = UINT32_C(0);
         mt_next_block: {
           normalized_overwrite_all_mask = UINT32_C(0);
+          if (mt_is_lpnorm == 9) {
+            /* Batch 121 CTCLoss per-batch dispatch (mode 45 fwd / mode 46 bwd bit12=0,1). */
+            if (mt_block_idx == UINT32_C(0)) {
+              module_record = &mf_cuda_global.modules[function_record->aux];
+              result = mf_cuda_materialize_pytorch_baseline_locked(
+                  module_record, MF_CLIENT_KERNEL_REQUEST_OPERATION_ELEMENTWISE_ADD_F32_V1,
+                  mf_pytorch_baseline_general_pool2d_ptx,
+                  sizeof(mf_pytorch_baseline_general_pool2d_ptx) - 1U, "general-pool2d");
+              if (result != CUDA_SUCCESS) {
+                mf_cuda_queue_unlock();
+                return result;
+              }
+            }
+            const int is_collect =
+                (ctc_phase_kind != UINT32_C(0) && mt_block_idx >= ctc_B) ? 1 : 0;
+            const uint32_t b_idx =
+                is_collect != 0 ? (mt_block_idx - ctc_B) : mt_block_idx;
+            const uint32_t ctc_flags =
+                (ctc_phase_kind == UINT32_C(0)
+                     ? UINT32_C(0x2034)
+                     : (is_collect != 0
+                            ? (UINT32_C(0x3038) |
+                               (ctc_zero_inf != UINT32_C(0) ? UINT32_C(0x4000) : UINT32_C(0)))
+                            : UINT32_C(0x2038))) |
+                ctc_dt | (ctc_is_i32 != UINT32_C(0) ? UINT32_C(0x800) : UINT32_C(0));
+            const uint32_t svals_ctc[12] = {
+                is_collect != 0 ? ctc_go_bits[b_idx] : UINT32_C(1),
+                ctc_flags,
+                ctc_T,
+                ctc_B,
+                ctc_C,
+                ctc_max_S,
+                ctc_blank,
+                ctc_in_len[b_idx],
+                ctc_tg_len[b_idx],
+                ctc_tg_off[b_idx],
+                b_idx,
+                is_collect != 0 ? ctc_nll_bits[b_idx] : ctc_lp_bs};
+            (void)memset(normalized_kinds, 0, sizeof(normalized_kinds));
+            (void)memset(normalized_buffer_element_counts, 0,
+                         sizeof(normalized_buffer_element_counts));
+            if (ctc_phase_kind == UINT32_C(0)) {
+              /* mode 45: arg0=log_alpha, arg1=nll, arg2=log_probs, arg3=targets */
+              normalized_pointers[0] = (CUdeviceptr)ctc_ptrs[0];
+              normalized_pointers[1] = (CUdeviceptr)ctc_ptrs[1];
+              normalized_pointers[2] = (CUdeviceptr)ctc_ptrs[2];
+              normalized_pointers[3] = (CUdeviceptr)ctc_ptrs[3];
+              normalized_buffer_element_counts[0] = ctc_words[0];
+              normalized_buffer_element_counts[1] = ctc_words[1];
+              normalized_buffer_element_counts[2] = ctc_words[2];
+              normalized_buffer_element_counts[3] = ctc_words[3];
+            } else if (is_collect == 0) {
+              /* mode 46 bit12=0: arg0=log_beta, arg1=log_alpha, arg2=log_probs, arg3=targets */
+              normalized_pointers[0] = (CUdeviceptr)ctc_ptrs[1];
+              normalized_pointers[1] = (CUdeviceptr)ctc_ptrs[0];
+              normalized_pointers[2] = (CUdeviceptr)ctc_ptrs[2];
+              normalized_pointers[3] = (CUdeviceptr)ctc_ptrs[3];
+              normalized_buffer_element_counts[0] = ctc_words[1];
+              normalized_buffer_element_counts[1] = ctc_words[0];
+              normalized_buffer_element_counts[2] = ctc_words[2];
+              normalized_buffer_element_counts[3] = ctc_words[3];
+            } else {
+              /* mode 46 bit12=1: arg0=grad, arg1=log_beta, arg2=log_probs, arg3=targets */
+              normalized_pointers[0] = (CUdeviceptr)ctc_ptrs[4];
+              normalized_pointers[1] = (CUdeviceptr)ctc_ptrs[1];
+              normalized_pointers[2] = (CUdeviceptr)ctc_ptrs[2];
+              normalized_pointers[3] = (CUdeviceptr)ctc_ptrs[3];
+              normalized_buffer_element_counts[0] = ctc_words[4];
+              normalized_buffer_element_counts[1] = ctc_words[1];
+              normalized_buffer_element_counts[2] = ctc_words[2];
+              normalized_buffer_element_counts[3] = ctc_words[3];
+            }
+            for (uint32_t pi = UINT32_C(0); pi < UINT32_C(4); ++pi) {
+              normalized_parameters[pi] = &normalized_pointers[pi];
+            }
+            for (uint32_t si = UINT32_C(0); si < UINT32_C(12); ++si) {
+              normalized_kinds[UINT32_C(4) + si] = MF_CUDA_NORMALIZED_KIND_U32;
+              normalized_scalars[UINT32_C(4) + si] = (uint64_t)svals_ctc[si];
+              normalized_parameters[UINT32_C(4) + si] = &normalized_scalars[UINT32_C(4) + si];
+            }
+            normalized_buffer_count = UINT32_C(4);
+            normalized_entry_total = UINT32_C(16);
+            normalized_element_count_index = UINT32_C(4);
+            normalized_element_count = svals_ctc[0];
+            normalized_write_mask = UINT32_C(0x03);
+            normalized_output_read = UINT32_C(1);
+            normalized_overwrite_all_mask = UINT32_C(0);
+            normalized_output_element_size = UINT32_C(2);
+            normalized_input_element_size = UINT32_C(2);
+            grid_x = is_collect != 0 ? ((ctc_T * ctc_C + UINT32_C(127)) / UINT32_C(128))
+                                     : UINT32_C(1);
+            grid_y = UINT32_C(1);
+            grid_z = UINT32_C(1);
+            block_x = UINT32_C(128);
+            block_y = UINT32_C(1);
+            block_z = UINT32_C(1);
+            shared_memory_bytes = UINT32_C(0);
+            argument_id = UINT64_C(0);
+            argument_generation = UINT64_C(0);
+            argument_cached = UINT32_C(0);
+            request_id = UINT64_C(0);
+            mf_cuda_pending_initialize(&pending);
+            kernel_parameters = normalized_parameters;
+            goto daemon_launch;
+          }
           if (mt_is_lpnorm == 8) {
             /* Fused Adam / AdamW (FusedOptimizerTensorListMetadata<4|5>) -> general-fused-adam. */
             const size_t numel_off = (size_t)mt_depth * (size_t)mt_max_t * (size_t)8;
@@ -12354,11 +12694,11 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
       const uint32_t bias_sm =
           (has_bias != 0U && fp.bias_strideM > 0) ? (uint32_t)fp.bias_strideM : N;
       if (has_bias != 0U) {
+        const int64_t bias_m_span = (int64_t)(bias_has_m != 0U ? M : 1U) * (int64_t)bias_sm;
         if (fp.bias_strideM < 0 || fp.bias_strideH < 0 || fp.bias_strideB < 0 ||
-            (bias_has_h != 0U && fp.bias_strideH != (int64_t)M * (int64_t)bias_sm) ||
+            (bias_has_h != 0U && fp.bias_strideH != bias_m_span) ||
             (bias_has_b != 0U &&
-             fp.bias_strideB !=
-                 (int64_t)(bias_has_h != 0U ? H : 1U) * (int64_t)M * (int64_t)bias_sm)) {
+             fp.bias_strideB != (int64_t)(bias_has_h != 0U ? H : 1U) * bias_m_span)) {
           mf_cuda_queue_unlock();
           return CUDA_ERROR_NOT_SUPPORTED;
         }
@@ -19545,6 +19885,165 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
         mf_cuda_queue_unlock();
         return CUDA_ERROR_NOT_SUPPORTED;
       }
+      if (strstr(kernel_name, "15arange_cuda_out") != (char*)0 &&
+          (strstr(kernel_name, "NKUlvE1_clEvEUllE_") != (char*)0 ||
+           strstr(kernel_name, "NKUlvE5_clEvEUllE_") != (char*)0 ||
+           strstr(kernel_name, "NKUlvE6_clEvEUllE_") != (char*)0 ||
+           strstr(kernel_name, "NKUlvE7_clEvEUllE_") != (char*)0)) {
+        /* torch.arange for int32 (E1), float32 (E5), float16 (E6), bfloat16 (E7):
+           RangeFactories.cu captures {scalar_t start, scalar_t step} (or float for f32). */
+        const uint32_t ar_n = *(const uint32_t*)kernel_parameters[0];
+        const uint64_t ar_dst = (uint64_t)(uintptr_t)*(void* const*)kernel_parameters[2];
+        if (ar_n == UINT32_C(0)) {
+          mf_cuda_queue_unlock();
+          return CUDA_SUCCESS;
+        }
+        if (ar_dst != UINT64_C(0) && ar_n <= UINT32_MAX / UINT32_C(8)) {
+          const uint8_t* fn_bytes = (const uint8_t*)kernel_parameters[1];
+          const int is_ar_i32 = (strstr(kernel_name, "NKUlvE1_clEvEUllE_") != (char*)0);
+          const uint32_t ar_fdt =
+              (strstr(kernel_name, "NKUlvE7_clEvEUllE_") != (char*)0)
+                  ? UINT32_C(1)
+                  : ((strstr(kernel_name, "NKUlvE6_clEvEUllE_") != (char*)0) ? UINT32_C(2)
+                                                                             : UINT32_C(0));
+          const size_t i64_b = (((size_t)ar_n * (size_t)8) + (size_t)255) & ~(size_t)255;
+          const size_t f32_b =
+              (is_ar_i32 == 0 && ar_fdt != UINT32_C(0))
+                  ? ((((size_t)ar_n * (size_t)4) + (size_t)255) & ~(size_t)255)
+                  : (size_t)0;
+          CUdeviceptr sc_base = (CUdeviceptr)0;
+          result = mf_cuda_bn_scratch_locked(context_index, context, i64_b + f32_b, &sc_base);
+          if (result != CUDA_SUCCESS) {
+            mf_cuda_queue_unlock();
+            return result;
+          }
+          const uint64_t sc_i64 = (uint64_t)sc_base;
+          uint32_t nsp = UINT32_C(0);
+          uint64_t i64_start = UINT64_C(0);
+          uint64_t i64_step = UINT64_C(1);
+          if (is_ar_i32 != 0) {
+            /* RangeFactories.cu arange_cuda_out<int32_t> captures {int64_t start, int64_t step}. */
+            (void)memcpy(&i64_start, fn_bytes, sizeof(i64_start));
+            (void)memcpy(&i64_step, fn_bytes + UINT32_C(8), sizeof(i64_step));
+          }
+          {
+            mf_subphase_step* s0 = &subphases[nsp++];
+            (void)memset(s0, 0, sizeof(*s0));
+            s0->operation = MF_CLIENT_KERNEL_REQUEST_OPERATION_ARANGE_I64_V1;
+            s0->ptx = mf_pytorch_baseline_arangei64_ptx;
+            s0->ptx_size = sizeof(mf_pytorch_baseline_arangei64_ptx) - 1U;
+            s0->op_name = "arange-i64";
+            s0->buffer_count = UINT32_C(1);
+            s0->entry_total = UINT32_C(8);
+            s0->elem_count_idx = UINT32_C(3);
+            s0->elem_count = ar_n;
+            s0->write_mask = UINT32_C(1);
+            s0->output_read = UINT32_C(0);
+            s0->overwrite_all_mask = UINT32_C(1);
+            s0->out_elem_size = UINT32_C(8);
+            s0->in_elem_size = UINT32_C(8);
+            s0->block_x = UINT32_C(64);
+            s0->grid_x = (ar_n + UINT32_C(63)) / UINT32_C(64);
+            s0->ptrs[0] = sc_i64;
+            s0->buf_elems[0] = ar_n;
+            for (uint32_t si = UINT32_C(1); si < UINT32_C(8); ++si) {
+              s0->kinds[si] = MF_CUDA_NORMALIZED_KIND_U32;
+            }
+            s0->scalars[1] = UINT64_C(0);
+            s0->scalars[2] = UINT64_C(0);
+            s0->scalars[3] = (uint64_t)ar_n;
+            s0->scalars[4] = (uint64_t)(uint32_t)i64_start;
+            s0->scalars[5] = (uint64_t)(uint32_t)(i64_start >> 32U);
+            s0->scalars[6] = (uint64_t)(uint32_t)i64_step;
+            s0->scalars[7] = (uint64_t)(uint32_t)(i64_step >> 32U);
+          }
+          if (is_ar_i32 != 0) {
+            const uint32_t dst_st[3] = {UINT32_C(1), UINT32_C(0), UINT32_C(0)};
+            const uint32_t src_st[3] = {UINT32_C(2), UINT32_C(0), UINT32_C(0)};
+            mf_subphase_init_strided_copy_3d(&subphases[nsp++], ar_dst, sc_i64, ar_n,
+                                             ar_n * UINT32_C(2), ar_n, UINT32_C(1), UINT32_C(1),
+                                             dst_st, src_st, 0, UINT32_C(0));
+          } else {
+            /* RangeFactories.cu arange_cuda_out<{float, Half, BFloat16}> captures
+               accscalar_t = float {start (+0), step (+4)} for all three float dtypes. */
+            float start_f = 0.0f;
+            float step_f = 1.0f;
+            (void)memcpy(&start_f, fn_bytes, sizeof(start_f));
+            (void)memcpy(&step_f, fn_bytes + UINT32_C(4), sizeof(step_f));
+            uint32_t start_bits = UINT32_C(0), step_bits = UINT32_C(0);
+            (void)memcpy(&start_bits, &start_f, sizeof(start_bits));
+            (void)memcpy(&step_bits, &step_f, sizeof(step_bits));
+            const uint64_t f32_dst = (ar_fdt == UINT32_C(0)) ? ar_dst : (sc_i64 + (uint64_t)i64_b);
+            {
+              mf_subphase_step* s1 = &subphases[nsp++];
+              (void)memset(s1, 0, sizeof(*s1));
+              s1->operation = MF_CLIENT_KERNEL_REQUEST_OPERATION_ELEMENTWISE_ADD_F32_V1;
+              s1->ptx = mf_pytorch_baseline_general_amp_gradscaler_f32_ptx;
+              s1->ptx_size = sizeof(mf_pytorch_baseline_general_amp_gradscaler_f32_ptx) - 1U;
+              s1->op_name = "general-amp-gradscaler-f32";
+              s1->buffer_count = UINT32_C(3);
+              s1->entry_total = UINT32_C(9);
+              s1->elem_count_idx = UINT32_C(3);
+              s1->elem_count = ar_n;
+              s1->write_mask = UINT32_C(3);
+              s1->output_read = UINT32_C(0);
+              s1->overwrite_all_mask = UINT32_C(1);
+              s1->out_elem_size = UINT32_C(4);
+              s1->in_elem_size = UINT32_C(4);
+              s1->block_x = UINT32_C(128);
+              s1->grid_x = (ar_n + UINT32_C(127)) / UINT32_C(128);
+              s1->ptrs[0] = f32_dst;
+              s1->ptrs[1] = f32_dst;
+              s1->ptrs[2] = sc_i64;
+              s1->buf_elems[0] = ar_n;
+              s1->buf_elems[1] = ar_n;
+              s1->buf_elems[2] = ar_n * UINT32_C(2);
+              for (uint32_t si = UINT32_C(3); si < UINT32_C(9); ++si) {
+                s1->kinds[si] = MF_CUDA_NORMALIZED_KIND_U32;
+              }
+              s1->scalars[3] = (uint64_t)ar_n;
+              s1->scalars[4] = UINT64_C(5); /* i64 -> f32 */
+            }
+            mf_subphase_init_bwd_elem(&subphases[nsp++], UINT32_C(0), f32_dst, f32_dst, f32_dst,
+                                      f32_dst, ar_n, UINT32_C(8), step_bits);
+            mf_subphase_init_bwd_elem(&subphases[nsp++], UINT32_C(0), f32_dst, f32_dst, f32_dst,
+                                      f32_dst, ar_n, UINT32_C(1), start_bits);
+            if (ar_fdt != UINT32_C(0)) {
+              mf_subphase_step* cs = &subphases[nsp++];
+              (void)memset(cs, 0, sizeof(*cs));
+              cs->operation = MF_CLIENT_KERNEL_REQUEST_OPERATION_CAST_TO_F32_V1;
+              cs->ptx = mf_pytorch_baseline_general_cast_f32_to_16b_ptx;
+              cs->ptx_size = sizeof(mf_pytorch_baseline_general_cast_f32_to_16b_ptx) - 1U;
+              cs->op_name = "general-cast-f32-to-16b";
+              cs->buffer_count = UINT32_C(2);
+              cs->entry_total = UINT32_C(4);
+              cs->elem_count_idx = UINT32_C(2);
+              cs->elem_count = ar_n;
+              cs->write_mask = UINT32_C(1);
+              cs->output_read = UINT32_C(0);
+              cs->overwrite_all_mask = UINT32_C(1);
+              cs->out_elem_size = UINT32_C(2);
+              cs->in_elem_size = UINT32_C(4);
+              cs->block_x = UINT32_C(128);
+              cs->grid_x = (ar_n + UINT32_C(127)) / UINT32_C(128);
+              cs->ptrs[0] = ar_dst;
+              cs->ptrs[1] = f32_dst;
+              cs->buf_elems[0] = ar_n;
+              cs->buf_elems[1] = ar_n;
+              cs->kinds[2] = MF_CUDA_NORMALIZED_KIND_U32;
+              cs->scalars[2] = (uint64_t)ar_n;
+              cs->kinds[3] = MF_CUDA_NORMALIZED_KIND_U32;
+              cs->scalars[3] = (ar_fdt == UINT32_C(1)) ? UINT64_C(1) : UINT64_C(0);
+            }
+          }
+          mt_is_lpnorm = 6;
+          mt_block_total = nsp;
+          mt_block_idx = UINT32_C(0);
+          goto mt_next_block;
+        }
+        mf_cuda_queue_unlock();
+        return CUDA_ERROR_NOT_SUPPORTED;
+      }
       /* torch arange: the with-index kernel takes the element count, the
          {start, step} int64 functor, and the data array {output}; the
          arange artifact evaluates the general progression start + index*step
@@ -24559,9 +25058,12 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
     if (kernel_name[0] != '\0' &&
         (mf_module_jiterator_flags[function_record->aux] & UINT8_C(1)) != UINT8_C(0) &&
         kernel_parameters[0] != (void*)0 && kernel_parameters[1] != (void*)0) {
-      /* PyTorch 2.11 Jiterator ELF64 CUBIN pointwise ops (exp2/erfc/erfinv/sinc)
-         -> general-bwd-elem modes 100..103 (with OffsetCalculator<1> strided src support). */
+      /* PyTorch 2.11 Jiterator ELF64 CUBIN pointwise ops
+         (exp2/erfc/erfinv/sinc/lgamma/digamma/trigamma/polygamma/i0/erfcx/entr)
+         -> general-bwd-elem modes 100..103, 116..123 (with OffsetCalculator<1> strided src support). */
       uint32_t jit_bmode = UINT32_MAX;
+      uint32_t jit_scalar_bits = UINT32_C(0);
+      int jit_is_polygamma = 0;
       if (strncmp(kernel_name, "exp2_kernel", 11U) == 0) {
         jit_bmode = UINT32_C(100);
       } else if (strncmp(kernel_name, "erfc_kernel", 11U) == 0) {
@@ -24570,9 +25072,35 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
         jit_bmode = UINT32_C(102);
       } else if (strncmp(kernel_name, "sinc_", 5U) == 0) {
         jit_bmode = UINT32_C(103);
+      } else if (strncmp(kernel_name, "lgamma_kernel", 13U) == 0 ||
+                 strncmp(kernel_name, "lgamma_", 7U) == 0 ||
+                 strcmp(kernel_name, "lgamma") == 0) {
+        jit_bmode = UINT32_C(116);
+      } else if (strncmp(kernel_name, "digamma_", 8U) == 0 ||
+                 strcmp(kernel_name, "digamma") == 0) {
+        jit_bmode = UINT32_C(117);
+      } else if (strncmp(kernel_name, "trigamma_", 9U) == 0 ||
+                 strcmp(kernel_name, "trigamma") == 0) {
+        jit_bmode = UINT32_C(123);
+        jit_scalar_bits = UINT32_C(0x3f800000);
+      } else if (strncmp(kernel_name, "polygamma_", 10U) == 0 ||
+                 strcmp(kernel_name, "polygamma") == 0) {
+        jit_bmode = UINT32_C(123);
+        jit_is_polygamma = 1;
+      } else if (strncmp(kernel_name, "i0_kernel", 9U) == 0 ||
+                 strncmp(kernel_name, "i0_vectorized", 13U) == 0 ||
+                 strcmp(kernel_name, "i0") == 0) {
+        jit_bmode = UINT32_C(118);
+      } else if (strncmp(kernel_name, "erfcx_", 6U) == 0 ||
+                 strcmp(kernel_name, "erfcx") == 0) {
+        jit_bmode = UINT32_C(120);
+      } else if (strncmp(kernel_name, "entr_", 5U) == 0 ||
+                 strcmp(kernel_name, "entr") == 0) {
+        jit_bmode = UINT32_C(121);
       }
       if (jit_bmode != UINT32_MAX) {
         const uint8_t jflags = mf_module_jiterator_flags[function_record->aux];
+        const uint8_t jextra = mf_module_jiterator_extra[function_record->aux];
         const int has_f2f = ((jflags & UINT8_C(2)) != UINT8_C(0)) ? 1 : 0;
         const int has_dfp = ((jflags & UINT8_C(4)) != UINT8_C(0)) ? 1 : 0;
         const int trivial_oc = ((jflags & UINT8_C(8)) != UINT8_C(0)) ? 1 : 0;
@@ -24587,8 +25115,46 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
         } else if (strstr(kernel_name, "_vectorized2_kernel") != (char*)0) {
           vec_size = UINT32_C(2);
         }
+        int jit_poly_ok = 1;
+        if (jit_is_polygamma != 0) {
+          /* CUDAJitLoops.cuh packs {&N, &data, scalar_val, extra_args...} for vectorized
+             kernels (extra_args[0] at index 3) and {&N, &data, &ic, &oc, &l, &s, scalar_val,
+             extra_args...} for unrolled kernels (extra_args[0] at index 7). */
+          const uint32_t max_ord = (uint32_t)(jextra & UINT8_C(0x0f));
+          const uint32_t last_sz_code = (uint32_t)((jextra >> 4U) & UINT8_C(0x0f));
+          const uint32_t poly_idx =
+              (vec_size > UINT32_C(1))
+                  ? UINT32_C(3)
+                  : ((max_ord >= UINT32_C(7)) ? max_ord : UINT32_C(7));
+          if (kernel_parameters[poly_idx] == (void*)0) {
+            jit_poly_ok = 0;
+          } else {
+            int64_t poly_n = INT64_C(-1);
+            if (last_sz_code == UINT32_C(1)) {
+              int32_t pn32 = -1;
+              (void)memcpy(&pn32, kernel_parameters[poly_idx], sizeof(pn32));
+              poly_n = (int64_t)pn32;
+            } else {
+              (void)memcpy(&poly_n, kernel_parameters[poly_idx], sizeof(poly_n));
+            }
+            if (poly_n < INT64_C(0) || poly_n > INT64_C(100)) {
+              jit_poly_ok = 0;
+            } else if (poly_n == INT64_C(0)) {
+              jit_bmode = UINT32_C(117);
+              jit_scalar_bits = UINT32_C(0);
+            } else {
+              const float pnf = (float)poly_n;
+              (void)memcpy(&jit_scalar_bits, &pnf, sizeof(jit_scalar_bits));
+            }
+          }
+        }
+        /* digamma & polygamma internally use double-precision polynomials even for
+           f32/bf16/f16 tensors; stg_bytes / vec_size still rejects f64 (jit_eb == 8). */
+        const int allow_dfp =
+            (has_dfp == 0 || jit_bmode == UINT32_C(117) || jit_bmode == UINT32_C(123)) ? 1 : 0;
         const uint32_t jit_eb =
-            (has_dfp == 0 && stg_bytes > UINT32_C(0) && (stg_bytes % vec_size) == UINT32_C(0))
+            (jit_poly_ok != 0 && allow_dfp != 0 && stg_bytes > UINT32_C(0) &&
+             (stg_bytes % vec_size) == UINT32_C(0))
                 ? (stg_bytes / vec_size)
                 : UINT32_C(0);
         uint32_t jit_dt = UINT32_MAX;
@@ -24612,7 +25178,7 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
           if (dst_ptr != UINT64_C(0) && src_ptr != UINT64_C(0)) {
             if (vec_size > UINT32_C(1) || trivial_oc != 0) {
               mf_subphase_init_bwd_elem(&subphases[0], jit_dt, dst_ptr, src_ptr, src_ptr, src_ptr,
-                                        n32, jit_bmode, UINT32_C(0));
+                                        n32, jit_bmode, jit_scalar_bits);
               mt_is_lpnorm = 6;
               mt_block_total = UINT32_C(1);
               mt_block_idx = UINT32_C(0);
@@ -24682,7 +25248,7 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
                         : 0;
                 if (src_is_contig != 0) {
                   mf_subphase_init_bwd_elem(&subphases[0], jit_dt, dst_ptr, src_ptr, src_ptr,
-                                            src_ptr, n32, jit_bmode, UINT32_C(0));
+                                            src_ptr, n32, jit_bmode, jit_scalar_bits);
                   mt_is_lpnorm = 6;
                   mt_block_total = UINT32_C(1);
                   mt_block_idx = UINT32_C(0);
@@ -24732,7 +25298,7 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
                                                (n32 + UINT32_C(127)) / UINT32_C(128));
                     mf_subphase_init_bwd_elem(&subphases[1], jit_dt, dst_ptr, (uint64_t)scr_src,
                                               (uint64_t)scr_src, (uint64_t)scr_src, n32, jit_bmode,
-                                              UINT32_C(0));
+                                              jit_scalar_bits);
                     mt_is_lpnorm = 6;
                     mt_block_total = UINT32_C(2);
                     mt_block_idx = UINT32_C(0);
@@ -25825,6 +26391,7 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
         uint64_t offsets_ptr = UINT64_C(0);
         uint64_t weight_ptr = UINT64_C(0);
         uint64_t output_ptr = UINT64_C(0);
+        uint64_t max_idx_ptr = UINT64_C(0);
         int64_t num_indices = INT64_C(0);
         int64_t num_bags = INT64_C(0);
         int64_t feat_size = INT64_C(0);
@@ -25839,6 +26406,10 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
         (void)memcpy(&offsets_ptr, kernel_parameters[1], sizeof(offsets_ptr));
         (void)memcpy(&weight_ptr, kernel_parameters[2], sizeof(weight_ptr));
         (void)memcpy(&output_ptr, kernel_parameters[3], sizeof(output_ptr));
+        if (is_eb_max != 0) {
+          /* EmbeddingBag_updateOutputKernel_max: [4]=offset2bag, [10]=bag_size, [11]=max_indices. */
+          (void)memcpy(&max_idx_ptr, kernel_parameters[11], sizeof(max_idx_ptr));
+        }
         (void)memcpy(&num_indices, kernel_parameters[5], sizeof(num_indices));
         (void)memcpy(&num_bags, kernel_parameters[6], sizeof(num_bags));
         (void)memcpy(&feat_size, kernel_parameters[7], sizeof(feat_size));
@@ -25962,12 +26533,42 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
                    output_ptr == eff_off_ptr)
                       ? UINT32_C(1)
                       : UINT32_C(0);
-              mf_subphase_init_index(&subphases[0], eptrs, ewords, esvals, out_rd,
+              uint32_t nsp = UINT32_C(0);
+              mf_subphase_init_index(&subphases[nsp], eptrs, ewords, esvals, out_rd,
                                      (total32 + UINT32_C(127)) / UINT32_C(128));
-              subphases[0].overwrite_all_mask =
+              subphases[nsp].overwrite_all_mask =
                   (out_rd == UINT32_C(0)) ? UINT32_C(1) : UINT32_C(0);
+              nsp += UINT32_C(1);
+              if (is_eb_max != 0 && max_idx_ptr != UINT64_C(0) &&
+                  total64 <= (uint64_t)UINT32_MAX / idx_w_el) {
+                const uint32_t flags_mi =
+                    eb_dt | (UINT32_C(2) << 2U) |
+                    (idx_is_i32 != 0 ? (UINT32_C(1) << 5U) : UINT32_C(0)) | (UINT32_C(1) << 8U) |
+                    (UINT32_C(3) << 9U) | (inc_last << 11U) | (has_pad << 12U);
+                const uint64_t mi_ptrs[4] = {max_idx_ptr, weight_ptr, eff_idx_ptr, eff_off_ptr};
+                const uint32_t mi_words[4] = {
+                    (uint32_t)(total64 * idx_w_el),
+                    (uint32_t)(w_span * w_per_el),
+                    (uint32_t)(idx_cnt * idx_w_el),
+                    (uint32_t)(off_cnt * idx_w_el),
+                };
+                const uint32_t mi_svals[12] = {
+                    total32,      flags_mi,        (uint32_t)b64, (uint32_t)d64,
+                    (uint32_t)l64, (uint32_t)v64,  pad_u32,       is_2d,
+                    fixed_len,    (uint32_t)eff_ws0, UINT32_C(0), UINT32_C(0)};
+                const uint32_t mi_rd =
+                    (max_idx_ptr == weight_ptr || max_idx_ptr == eff_idx_ptr ||
+                     max_idx_ptr == eff_off_ptr)
+                        ? UINT32_C(1)
+                        : UINT32_C(0);
+                mf_subphase_init_index(&subphases[nsp], mi_ptrs, mi_words, mi_svals, mi_rd,
+                                       (total32 + UINT32_C(127)) / UINT32_C(128));
+                subphases[nsp].overwrite_all_mask =
+                    (mi_rd == UINT32_C(0)) ? UINT32_C(1) : UINT32_C(0);
+                nsp += UINT32_C(1);
+              }
               mt_is_lpnorm = 6;
-              mt_block_total = UINT32_C(1);
+              mt_block_total = nsp;
               mt_block_idx = UINT32_C(0);
               goto mt_next_block;
             }
@@ -32354,6 +32955,781 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
           mt_block_total = UINT32_C(1);
           mt_block_idx = UINT32_C(0);
           goto mt_next_block;
+        }
+      }
+      mf_route_ambiguous = 1;
+    }
+    if (mf_route_from_cache != 0) {
+      goto mf_route_linear_scan;
+    }
+
+  mf_route_163:
+    mf_route_id = UINT32_C(163);
+    if (kernel_name[0] != '\0' &&
+        strstr(kernel_name, "40EmbeddingBag_accGradParametersKernel_maxI") != (char*)0 &&
+        kernel_parameters[0] != (void*)0 && kernel_parameters[1] != (void*)0 &&
+        kernel_parameters[2] != (void*)0 && kernel_parameters[3] != (void*)0 &&
+        kernel_parameters[4] != (void*)0) {
+      /* nn.EmbeddingBag(mode='max') backward -> general-index mode 4 (0-atomic scatter_add).
+         dst_dim = eff_V + 1 with total = eff_V * stride ensures empty-bag max_indices == -1
+         normalizes to eff_V and is cleanly ignored without wrapping to eff_V - 1. */
+      const char* eb_tail =
+          strstr(kernel_name, "40EmbeddingBag_accGradParametersKernel_maxI") + 43U;
+      uint32_t eb_dt = UINT32_MAX;
+      uint32_t eb_bytes = UINT32_C(4);
+      int idx_is_i32 = -1;
+      if (strncmp(eb_tail, "N3c108BFloat16E", 15U) == 0) {
+        eb_dt = UINT32_C(1);
+        eb_bytes = UINT32_C(2);
+        eb_tail += 15U;
+      } else if (strncmp(eb_tail, "N3c104HalfE", 11U) == 0) {
+        eb_dt = UINT32_C(2);
+        eb_bytes = UINT32_C(2);
+        eb_tail += 11U;
+      } else if (eb_tail[0] == 'f') {
+        eb_dt = UINT32_C(0);
+        eb_bytes = UINT32_C(4);
+        eb_tail += 1U;
+      }
+      if (eb_dt != UINT32_MAX) {
+        if (eb_tail[0] == 'l') {
+          idx_is_i32 = 0;
+        } else if (eb_tail[0] == 'i') {
+          idx_is_i32 = 1;
+        }
+      }
+      if (eb_dt != UINT32_MAX && idx_is_i32 >= 0) {
+        uint64_t max_idx_p = UINT64_C(0);
+        uint64_t go_p = UINT64_C(0);
+        uint64_t gw_p = UINT64_C(0);
+        int64_t stride64 = INT64_C(0);
+        int64_t num_bags64 = INT64_C(0);
+        (void)memcpy(&max_idx_p, kernel_parameters[0], sizeof(max_idx_p));
+        (void)memcpy(&go_p, kernel_parameters[1], sizeof(go_p));
+        (void)memcpy(&gw_p, kernel_parameters[2], sizeof(gw_p));
+        (void)memcpy(&stride64, kernel_parameters[3], sizeof(stride64));
+        (void)memcpy(&num_bags64, kernel_parameters[4], sizeof(num_bags64));
+        if (stride64 == INT64_C(0) || num_bags64 == INT64_C(0)) {
+          mf_cuda_queue_unlock();
+          return CUDA_SUCCESS;
+        }
+        if (max_idx_p != UINT64_C(0) && go_p != UINT64_C(0) && gw_p != UINT64_C(0) &&
+            stride64 > INT64_C(0) && num_bags64 > INT64_C(0)) {
+          const uint64_t b64 = (uint64_t)num_bags64;
+          const uint64_t d64 = (uint64_t)stride64;
+          const uint64_t w_per_el = (uint64_t)(eb_bytes / UINT32_C(2));
+          const uint64_t idx_eb = idx_is_i32 != 0 ? UINT64_C(4) : UINT64_C(8);
+          const uint64_t idx_w_el = idx_is_i32 != 0 ? UINT64_C(2) : UINT64_C(4);
+          mf_cuda_object* gw_mem = (mf_cuda_object*)0;
+          uint64_t gw_off = UINT64_C(0);
+          if (b64 <= UINT64_MAX / d64 && d64 <= UINT64_MAX / (uint64_t)eb_bytes &&
+              mf_cuda_memory_locked((CUdeviceptr)gw_p, (size_t)eb_bytes, &gw_mem, &gw_off) ==
+                  CUDA_SUCCESS) {
+            const uint64_t bd64 = b64 * d64;
+            const uint64_t row_bytes = d64 * (uint64_t)eb_bytes;
+            const uint64_t max_v_alloc = (gw_mem->size - gw_off) / row_bytes;
+            uint64_t eff_v = UINT64_C(0);
+            int v_ok = 1;
+            if (bd64 <= UINT64_C(65536)) {
+              int64_t stack_i64[512];
+              void* host_idx = (void*)stack_i64;
+              void* heap_idx = (void*)0;
+              const size_t copy_bytes = (size_t)(bd64 * idx_eb);
+              if (copy_bytes > sizeof(stack_i64)) {
+                heap_idx = malloc(copy_bytes);
+                host_idx = heap_idx;
+              }
+              if (host_idx == (void*)0 ||
+                  cuMemcpyDtoH_v2(host_idx, (CUdeviceptr)max_idx_p, copy_bytes) != CUDA_SUCCESS) {
+                v_ok = 0;
+              } else {
+                int64_t max_idx = INT64_C(-1);
+                if (idx_is_i32 != 0) {
+                  const int32_t* p32 = (const int32_t*)host_idx;
+                  for (uint64_t i = UINT64_C(0); i < bd64; ++i) {
+                    if ((int64_t)p32[i] > max_idx) {
+                      max_idx = (int64_t)p32[i];
+                    }
+                  }
+                } else {
+                  const int64_t* p64 = (const int64_t*)host_idx;
+                  for (uint64_t i = UINT64_C(0); i < bd64; ++i) {
+                    if (p64[i] > max_idx) {
+                      max_idx = p64[i];
+                    }
+                  }
+                }
+                if (heap_idx != (void*)0) {
+                  free(heap_idx);
+                }
+                if (max_idx < INT64_C(0)) {
+                  mf_cuda_queue_unlock();
+                  return CUDA_SUCCESS;
+                }
+                eff_v = (uint64_t)max_idx + UINT64_C(1);
+                if (eff_v > max_v_alloc) {
+                  v_ok = 0;
+                }
+              }
+              if (v_ok == 0 && heap_idx != (void*)0) {
+                free(heap_idx);
+              }
+            } else {
+              eff_v = max_v_alloc;
+            }
+            if (v_ok != 0 && eff_v > UINT64_C(0) && eff_v < (uint64_t)UINT32_MAX &&
+                b64 <= UINT32_MAX && d64 <= UINT32_MAX && eff_v <= UINT64_MAX / d64) {
+              const uint64_t total64 = eff_v * d64;
+              if (total64 <= (uint64_t)UINT32_MAX / w_per_el &&
+                  bd64 <= (uint64_t)UINT32_MAX / w_per_el &&
+                  bd64 <= (uint64_t)UINT32_MAX / idx_w_el) {
+                const uint32_t total32 = (uint32_t)total64;
+                const uint32_t flags_eb =
+                    eb_dt | (UINT32_C(4) << 2U) |
+                    (idx_is_i32 != 0 ? (UINT32_C(1) << 5U) : UINT32_C(0));
+                const uint64_t iptrs[4] = {gw_p, go_p, max_idx_p, gw_p};
+                const uint32_t iwords[4] = {
+                    (uint32_t)(total64 * w_per_el),
+                    (uint32_t)(bd64 * w_per_el),
+                    (uint32_t)(bd64 * idx_w_el),
+                    (uint32_t)(total64 * w_per_el)};
+                const uint32_t isvals[12] = {
+                    total32, flags_eb, UINT32_C(1), (uint32_t)b64,
+                    (uint32_t)(eff_v + UINT64_C(1)), (uint32_t)b64, (uint32_t)d64,
+                    UINT32_C(0), UINT32_C(0), total32, (uint32_t)bd64, (uint32_t)bd64};
+                mf_subphase_init_index(&subphases[0], iptrs, iwords, isvals, UINT32_C(1),
+                                       (total32 + UINT32_C(127)) / UINT32_C(128));
+                subphases[0].overwrite_all_mask = UINT32_C(0);
+                mt_is_lpnorm = 6;
+                mt_block_total = UINT32_C(1);
+                mt_block_idx = UINT32_C(0);
+                goto mt_next_block;
+              }
+            }
+          }
+        }
+      }
+      mf_route_ambiguous = 1;
+    }
+    if (mf_route_from_cache != 0) {
+      goto mf_route_linear_scan;
+    }
+
+  mf_route_164:
+    mf_route_id = UINT32_C(164);
+    if (kernel_name[0] != '\0' &&
+        (strstr(kernel_name, "37multilabel_margin_loss_forward_kernelI") != (char*)0 ||
+         strstr(kernel_name, "38multilabel_margin_loss_backward_kernelI") != (char*)0) &&
+        kernel_parameters[0] != (void*)0 && kernel_parameters[1] != (void*)0 &&
+        kernel_parameters[2] != (void*)0 && kernel_parameters[3] != (void*)0 &&
+        kernel_parameters[4] != (void*)0 && kernel_parameters[5] != (void*)0 &&
+        kernel_parameters[6] != (void*)0) {
+      /* nn.MultiLabelMarginLoss fwd (mode 41 / 0x2024) & bwd (mode 42 / 0x2028)
+         -> general-pool2d. */
+      const int is_ml_bwd =
+          (strstr(kernel_name, "38multilabel_margin_loss_backward_kernelI") != (char*)0);
+      const char* ml_tail =
+          is_ml_bwd != 0
+              ? (strstr(kernel_name, "38multilabel_margin_loss_backward_kernelI") + 41U)
+              : (strstr(kernel_name, "37multilabel_margin_loss_forward_kernelI") + 40U);
+      uint32_t dt = UINT32_MAX;
+      uint32_t eb = UINT32_C(4);
+      if (strncmp(ml_tail, "N3c108BFloat16E", 15U) == 0) {
+        dt = UINT32_C(1);
+        eb = UINT32_C(2);
+      } else if (strncmp(ml_tail, "N3c104HalfE", 11U) == 0) {
+        dt = UINT32_C(2);
+        eb = UINT32_C(2);
+      } else if (ml_tail[0] == 'f') {
+        dt = UINT32_C(0);
+        eb = UINT32_C(4);
+      }
+      if (dt != UINT32_MAX) {
+        const uint64_t w_per_el = (uint64_t)(eb / UINT32_C(2));
+        if (is_ml_bwd == 0) {
+          uint64_t out_p = 0, in_p = 0, tgt_p = 0, is_tgt_p = 0;
+          int32_t nframe = 0, dim = 0;
+          uint8_t size_avg = 0;
+          (void)memcpy(&out_p, kernel_parameters[0], sizeof(out_p));
+          (void)memcpy(&in_p, kernel_parameters[1], sizeof(in_p));
+          (void)memcpy(&tgt_p, kernel_parameters[2], sizeof(tgt_p));
+          (void)memcpy(&is_tgt_p, kernel_parameters[3], sizeof(is_tgt_p));
+          (void)memcpy(&nframe, kernel_parameters[4], sizeof(nframe));
+          (void)memcpy(&dim, kernel_parameters[5], sizeof(dim));
+          (void)memcpy(&size_avg, kernel_parameters[6], sizeof(size_avg));
+          if (nframe == 0 || dim == 0) {
+            mf_cuda_queue_unlock();
+            return CUDA_SUCCESS;
+          }
+          if (out_p != 0 && in_p != 0 && tgt_p != 0 && is_tgt_p != 0 && nframe > 0 && dim > 0) {
+            const uint64_t nf64 = (uint64_t)nframe;
+            const uint64_t dim64 = (uint64_t)dim;
+            const uint64_t nc64 = nf64 * dim64;
+            if (nc64 <= (uint64_t)UINT32_MAX / UINT64_C(4) &&
+                nc64 <= (uint64_t)UINT32_MAX / w_per_el) {
+              /* Mirror MultiMarginLoss: grid_x == nframe writes per-frame output[n]
+                 (scaled by 1/nframe when size_avg != 0 so PyTorch's subsequent sum yields mean);
+                 grid_x == 1 && nframe > 1 reduces in-kernel to scalar output[0]. */
+              const uint32_t red_mode =
+                  (grid_x == UINT32_C(1) && nframe > 1)
+                      ? (size_avg != UINT8_C(0) ? UINT32_C(1) : UINT32_C(2))
+                      : UINT32_C(0);
+              const uint32_t out_n = (red_mode == UINT32_C(0)) ? (uint32_t)nf64 : UINT32_C(1);
+              const uint64_t pptrs[4] = {out_p, is_tgt_p, in_p, tgt_p};
+              const uint32_t pwords[4] = {
+                  (uint32_t)((uint64_t)out_n * w_per_el),
+                  (uint32_t)(nc64 * w_per_el),
+                  (uint32_t)(nc64 * w_per_el),
+                  (uint32_t)(nc64 * UINT64_C(4))};
+              const uint32_t pvals[12] = {
+                  (uint32_t)nf64, UINT32_C(0x2024) | dt, (uint32_t)dim64, red_mode,
+                  0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U};
+              uint32_t nsp = UINT32_C(0);
+              mf_subphase_init_pool2d(&subphases[nsp], pptrs, pwords, pvals,
+                                      (out_n + UINT32_C(127)) / UINT32_C(128));
+              subphases[nsp].write_mask = UINT32_C(0x03);
+              subphases[nsp].output_read = UINT32_C(1);
+              subphases[nsp].overwrite_all_mask = UINT32_C(0);
+              nsp += UINT32_C(1);
+              if (red_mode == UINT32_C(0) && size_avg != UINT8_C(0) && nframe > 1) {
+                const float inv_nf = 1.0f / (float)nframe;
+                uint32_t inv_bits = UINT32_C(0);
+                (void)memcpy(&inv_bits, &inv_nf, sizeof(inv_bits));
+                mf_subphase_init_bwd_elem(&subphases[nsp++], dt, out_p, out_p, out_p, out_p, out_n,
+                                          UINT32_C(8), inv_bits);
+              }
+              mt_is_lpnorm = 6;
+              mt_block_total = nsp;
+              mt_block_idx = UINT32_C(0);
+              goto mt_next_block;
+            }
+          }
+        } else if (kernel_parameters[7] != (void*)0 && kernel_parameters[8] != (void*)0) {
+          uint64_t gi_p = 0, go_p = 0, in_p = 0, tgt_p = 0, is_tgt_p = 0;
+          int32_t nframe = 0, dim = 0;
+          uint8_t size_avg = 0, reduce_b = 0;
+          (void)memcpy(&gi_p, kernel_parameters[0], sizeof(gi_p));
+          (void)memcpy(&go_p, kernel_parameters[1], sizeof(go_p));
+          (void)memcpy(&in_p, kernel_parameters[2], sizeof(in_p));
+          (void)memcpy(&tgt_p, kernel_parameters[3], sizeof(tgt_p));
+          (void)memcpy(&is_tgt_p, kernel_parameters[4], sizeof(is_tgt_p));
+          (void)memcpy(&nframe, kernel_parameters[5], sizeof(nframe));
+          (void)memcpy(&dim, kernel_parameters[6], sizeof(dim));
+          (void)memcpy(&size_avg, kernel_parameters[7], sizeof(size_avg));
+          (void)memcpy(&reduce_b, kernel_parameters[8], sizeof(reduce_b));
+          (void)tgt_p;
+          if (nframe == 0 || dim == 0) {
+            mf_cuda_queue_unlock();
+            return CUDA_SUCCESS;
+          }
+          if (gi_p != 0 && go_p != 0 && in_p != 0 && is_tgt_p != 0 && nframe > 0 && dim > 0) {
+            const uint64_t nf64 = (uint64_t)nframe;
+            const uint64_t dim64 = (uint64_t)dim;
+            const uint64_t nc64 = nf64 * dim64;
+            if (nc64 <= (uint64_t)UINT32_MAX / w_per_el) {
+              const uint32_t red_mode =
+                  (reduce_b == UINT8_C(0))
+                      ? UINT32_C(0)
+                      : (size_avg != UINT8_C(0) ? UINT32_C(1) : UINT32_C(2));
+              const uint32_t nc32 = (uint32_t)nc64;
+              const uint32_t nc_w = (uint32_t)(nc64 * w_per_el);
+              const uint32_t go_w =
+                  (uint32_t)((reduce_b != UINT8_C(0) ? UINT64_C(1) : nf64) * w_per_el);
+              const uint64_t pptrs[4] = {gi_p, go_p, in_p, is_tgt_p};
+              const uint32_t pwords[4] = {nc_w, go_w, nc_w, nc_w};
+              const uint32_t pvals[12] = {
+                  nc32, UINT32_C(0x2028) | dt, (uint32_t)dim64, red_mode,
+                  (uint32_t)nf64, 0U, 0U, 0U, 0U, 0U, 0U, 0U};
+              mf_subphase_init_pool2d(&subphases[0], pptrs, pwords, pvals,
+                                      (nc32 + UINT32_C(127)) / UINT32_C(128));
+              subphases[0].write_mask = UINT32_C(0x03);
+              subphases[0].output_read = UINT32_C(1);
+              subphases[0].overwrite_all_mask = UINT32_C(0);
+              mt_is_lpnorm = 6;
+              mt_block_total = UINT32_C(1);
+              mt_block_idx = UINT32_C(0);
+              goto mt_next_block;
+            }
+          }
+        }
+      }
+      mf_route_ambiguous = 1;
+    }
+    if (mf_route_from_cache != 0) {
+      goto mf_route_linear_scan;
+    }
+
+  mf_route_165:
+    mf_route_id = UINT32_C(165);
+    if (kernel_name[0] != '\0' &&
+        (strstr(kernel_name, "36fractional_max_pool2d_out_cuda_frameI") != (char*)0 ||
+         strstr(kernel_name, "45fractional_max_pool2d_backward_out_cuda_frameI") != (char*)0) &&
+        kernel_parameters[0] != (void*)0 && kernel_parameters[1] != (void*)0 &&
+        kernel_parameters[2] != (void*)0) {
+      /* F.fractional_max_pool2d fwd (mode 43 / 0x202C) & bwd (mode 44 / 0x2030)
+         -> general-pool2d. */
+      const int is_fp_bwd =
+          (strstr(kernel_name, "45fractional_max_pool2d_backward_out_cuda_frameI") != (char*)0);
+      const char* fp_tail =
+          is_fp_bwd != 0
+              ? (strstr(kernel_name, "45fractional_max_pool2d_backward_out_cuda_frameI") + 48U)
+              : (strstr(kernel_name, "36fractional_max_pool2d_out_cuda_frameI") + 39U);
+      uint32_t dt = UINT32_MAX;
+      uint32_t eb = UINT32_C(4);
+      if (strncmp(fp_tail, "N3c108BFloat16E", 15U) == 0) {
+        dt = UINT32_C(1);
+        eb = UINT32_C(2);
+      } else if (strncmp(fp_tail, "N3c104HalfE", 11U) == 0) {
+        dt = UINT32_C(2);
+        eb = UINT32_C(2);
+      } else if (fp_tail[0] == 'f') {
+        dt = UINT32_C(0);
+        eb = UINT32_C(4);
+      }
+      if (dt != UINT32_MAX) {
+        const int is_i64_pta =
+            (strstr(kernel_name, "DefaultPtrTraitsEi") == (char*)0 &&
+             strstr(kernel_name, "DefaultPtrTraitsEj") == (char*)0);
+        const uint64_t w_per_el = (uint64_t)(eb / UINT32_C(2));
+        if (is_fp_bwd == 0 && kernel_parameters[3] != (void*)0 &&
+            kernel_parameters[4] != (void*)0 && kernel_parameters[5] != (void*)0) {
+          mf_pta_info pta_out, pta_idx, pta_in, pta_rs;
+          int32_t pool_h = 0, pool_w = 0;
+          mf_read_pta(kernel_parameters[0], UINT32_C(4), is_i64_pta, &pta_out);
+          mf_read_pta(kernel_parameters[1], UINT32_C(4), is_i64_pta, &pta_idx);
+          mf_read_pta(kernel_parameters[2], UINT32_C(4), is_i64_pta, &pta_in);
+          mf_read_pta(kernel_parameters[3], UINT32_C(3), is_i64_pta, &pta_rs);
+          (void)memcpy(&pool_h, kernel_parameters[4], sizeof(pool_h));
+          (void)memcpy(&pool_w, kernel_parameters[5], sizeof(pool_w));
+          if (pta_out.sizes[0] == 0 || pta_out.sizes[1] == 0 || pta_out.sizes[2] == 0 ||
+              pta_out.sizes[3] == 0) {
+            mf_cuda_queue_unlock();
+            return CUDA_SUCCESS;
+          }
+          if (mf_pta_is_contig_4d(&pta_out) != 0 && mf_pta_is_contig_4d(&pta_idx) != 0 &&
+              mf_pta_is_contig_4d(&pta_in) != 0 && mf_pta_is_contig_3d(&pta_rs) != 0 &&
+              pta_out.sizes[0] == pta_in.sizes[0] && pta_out.sizes[1] == pta_in.sizes[1] &&
+              pta_idx.sizes[0] == pta_out.sizes[0] && pta_idx.sizes[1] == pta_out.sizes[1] &&
+              pta_idx.sizes[2] == pta_out.sizes[2] && pta_idx.sizes[3] == pta_out.sizes[3] &&
+              pta_rs.sizes[0] == pta_in.sizes[0] && pta_rs.sizes[1] == pta_in.sizes[1] &&
+              pta_rs.sizes[2] == INT64_C(2) && pool_w > 0 && pool_h > 0) {
+            const uint64_t n64 = (uint64_t)pta_in.sizes[0];
+            const uint64_t c64 = (uint64_t)pta_in.sizes[1];
+            const uint64_t h64 = (uint64_t)pta_in.sizes[2];
+            const uint64_t w64 = (uint64_t)pta_in.sizes[3];
+            const uint64_t oh64 = (uint64_t)pta_out.sizes[2];
+            const uint64_t ow64 = (uint64_t)pta_out.sizes[3];
+            const uint64_t nc64 = n64 * c64;
+            const uint64_t in_el = nc64 * h64 * w64;
+            const uint64_t out_el = nc64 * oh64 * ow64;
+            const uint64_t rs_el = nc64 * UINT64_C(2);
+            if (n64 <= UINT32_MAX && c64 <= UINT32_MAX && h64 <= UINT32_MAX &&
+                w64 <= UINT32_MAX && oh64 <= UINT32_MAX && ow64 <= UINT32_MAX &&
+                in_el <= (uint64_t)UINT32_MAX / w_per_el &&
+                out_el <= (uint64_t)UINT32_MAX / UINT64_C(4) &&
+                out_el <= (uint64_t)UINT32_MAX / w_per_el &&
+                rs_el <= (uint64_t)UINT32_MAX / w_per_el) {
+              const uint32_t out32 = (uint32_t)out_el;
+              const uint64_t pptrs[4] = {pta_out.data, pta_idx.data, pta_in.data, pta_rs.data};
+              const uint32_t pwords[4] = {
+                  (uint32_t)(out_el * w_per_el),
+                  (uint32_t)(out_el * UINT64_C(4)),
+                  (uint32_t)(in_el * w_per_el),
+                  (uint32_t)(rs_el * w_per_el)};
+              const uint32_t pvals[12] = {
+                  out32, UINT32_C(0x202C) | dt, (uint32_t)h64, (uint32_t)w64,
+                  (uint32_t)oh64, (uint32_t)ow64, (uint32_t)pool_h, (uint32_t)pool_w,
+                  (uint32_t)c64, (uint32_t)n64, 0U, 0U};
+              const uint32_t out_rd =
+                  (pta_out.data == pta_in.data || pta_out.data == pta_rs.data ||
+                   pta_idx.data == pta_in.data || pta_idx.data == pta_rs.data)
+                      ? UINT32_C(1)
+                      : UINT32_C(0);
+              mf_subphase_init_pool2d(&subphases[0], pptrs, pwords, pvals,
+                                      (out32 + UINT32_C(127)) / UINT32_C(128));
+              subphases[0].write_mask = UINT32_C(0x03);
+              subphases[0].output_read = out_rd;
+              subphases[0].overwrite_all_mask = UINT32_C(0);
+              mt_is_lpnorm = 6;
+              mt_block_total = UINT32_C(1);
+              mt_block_idx = UINT32_C(0);
+              goto mt_next_block;
+            }
+          }
+        } else if (is_fp_bwd != 0) {
+          mf_pta_info pta_gi, pta_go, pta_idx;
+          mf_read_pta(kernel_parameters[0], UINT32_C(4), is_i64_pta, &pta_gi);
+          mf_read_pta(kernel_parameters[1], UINT32_C(4), is_i64_pta, &pta_go);
+          mf_read_pta(kernel_parameters[2], UINT32_C(4), is_i64_pta, &pta_idx);
+          if (pta_gi.sizes[0] == 0 || pta_gi.sizes[1] == 0 || pta_gi.sizes[2] == 0 ||
+              pta_gi.sizes[3] == 0) {
+            mf_cuda_queue_unlock();
+            return CUDA_SUCCESS;
+          }
+          const int go_c = mf_pta_is_contig_4d(&pta_go);
+          const int go_strided =
+              (go_c == 0 && pta_go.data != UINT64_C(0) &&
+               pta_go.sizes[0] > 0 && pta_go.sizes[1] > 0 &&
+               pta_go.sizes[2] > 0 && pta_go.sizes[3] > 0 &&
+               pta_go.strides[0] >= 0 && pta_go.strides[1] >= 0 &&
+               pta_go.strides[2] >= 0 && pta_go.strides[3] >= 0);
+          if (mf_pta_is_contig_4d(&pta_gi) != 0 && mf_pta_is_contig_4d(&pta_idx) != 0 &&
+              (go_c != 0 || go_strided != 0) &&
+              pta_go.sizes[0] == pta_gi.sizes[0] && pta_go.sizes[1] == pta_gi.sizes[1] &&
+              pta_idx.sizes[0] == pta_go.sizes[0] && pta_idx.sizes[1] == pta_go.sizes[1] &&
+              pta_idx.sizes[2] == pta_go.sizes[2] && pta_idx.sizes[3] == pta_go.sizes[3]) {
+            const uint64_t n64 = (uint64_t)pta_gi.sizes[0];
+            const uint64_t c64 = (uint64_t)pta_gi.sizes[1];
+            const uint64_t h64 = (uint64_t)pta_gi.sizes[2];
+            const uint64_t w64 = (uint64_t)pta_gi.sizes[3];
+            const uint64_t oh64 = (uint64_t)pta_go.sizes[2];
+            const uint64_t ow64 = (uint64_t)pta_go.sizes[3];
+            const uint64_t nc64 = n64 * c64;
+            const uint64_t in_el = nc64 * h64 * w64;
+            const uint64_t out_el = nc64 * oh64 * ow64;
+            if (n64 <= UINT32_MAX && c64 <= UINT32_MAX && h64 <= UINT32_MAX &&
+                w64 <= UINT32_MAX && oh64 <= UINT32_MAX && ow64 <= UINT32_MAX &&
+                in_el <= (uint64_t)UINT32_MAX / w_per_el &&
+                out_el <= (uint64_t)UINT32_MAX / UINT64_C(4) &&
+                out_el <= (uint64_t)UINT32_MAX / w_per_el) {
+              uint32_t nsp = UINT32_C(0);
+              uint64_t eff_go = pta_go.data;
+              int mat_ok = 1;
+              if (go_strided != 0) {
+                const uint64_t go_bytes = (out_el * (uint64_t)eb + UINT64_C(255)) & ~UINT64_C(255);
+                const uint64_t go_span =
+                    (uint64_t)(pta_go.sizes[0] - 1) * (uint64_t)pta_go.strides[0] +
+                    (uint64_t)(pta_go.sizes[1] - 1) * (uint64_t)pta_go.strides[1] +
+                    (uint64_t)(pta_go.sizes[2] - 1) * (uint64_t)pta_go.strides[2] +
+                    (uint64_t)(pta_go.sizes[3] - 1) * (uint64_t)pta_go.strides[3] + UINT64_C(1);
+                CUdeviceptr sc_go = (CUdeviceptr)0;
+                if (go_span <= UINT32_MAX && go_bytes <= (uint64_t)UINT32_MAX &&
+                    mf_cuda_bn_scratch_locked(context_index, context, (size_t)go_bytes, &sc_go) ==
+                        CUDA_SUCCESS) {
+                  const uint32_t gd[6] = {
+                      (uint32_t)pta_go.sizes[3], (uint32_t)pta_go.sizes[2],
+                      (uint32_t)pta_go.sizes[1], (uint32_t)pta_go.sizes[0], 1U, 1U};
+                  const uint32_t gs[6] = {
+                      (uint32_t)pta_go.strides[3], (uint32_t)pta_go.strides[2],
+                      (uint32_t)pta_go.strides[1], (uint32_t)pta_go.strides[0], 0U, 0U};
+                  mf_subphase_init_strided_copy_nd(&subphases[nsp++], (uint64_t)sc_go, pta_go.data,
+                                                   (uint32_t)out_el, (uint32_t)go_span,
+                                                   UINT32_C(4), gd, gs, eb == UINT32_C(2) ? 1 : 0);
+                  eff_go = (uint64_t)sc_go;
+                } else {
+                  mat_ok = 0;
+                }
+              }
+              if (mat_ok != 0) {
+                const uint32_t in32 = (uint32_t)in_el;
+                const uint64_t pptrs[4] = {pta_gi.data, eff_go, pta_idx.data, eff_go};
+                const uint32_t pwords[4] = {
+                    (uint32_t)(in_el * w_per_el),
+                    (uint32_t)(out_el * w_per_el),
+                    (uint32_t)(out_el * UINT64_C(4)),
+                    (uint32_t)(out_el * w_per_el)};
+                const uint32_t pvals[12] = {
+                    in32, UINT32_C(0x2030) | dt, (uint32_t)h64, (uint32_t)w64,
+                    (uint32_t)oh64, (uint32_t)ow64, 0U, 0U,
+                    (uint32_t)c64, (uint32_t)n64, 0U, 0U};
+                mf_subphase_init_pool2d(&subphases[nsp], pptrs, pwords, pvals,
+                                        (in32 + UINT32_C(127)) / UINT32_C(128));
+                subphases[nsp].write_mask = UINT32_C(0x03);
+                subphases[nsp].output_read = UINT32_C(1);
+                subphases[nsp].overwrite_all_mask = UINT32_C(0);
+                nsp += UINT32_C(1);
+                mt_is_lpnorm = 6;
+                mt_block_total = nsp;
+                mt_block_idx = UINT32_C(0);
+                goto mt_next_block;
+              }
+            }
+          }
+        }
+      }
+      mf_route_ambiguous = 1;
+    }
+    if (mf_route_from_cache != 0) {
+      goto mf_route_linear_scan;
+    }
+
+  mf_route_166:
+    mf_route_id = UINT32_C(166);
+    if (kernel_name[0] != '\0' &&
+        (strstr(kernel_name, "29ctc_loss_log_alpha_gpu_kernelI") != (char*)0 ||
+         strstr(kernel_name, "37ctc_loss_backward_log_beta_gpu_kernelI") != (char*)0 ||
+         strstr(kernel_name, "ctc_loss_backward_collect_nonblank_gpu_kernelI") != (char*)0 ||
+         strstr(kernel_name, "ctc_loss_backward_collect_gpu_kernelI") != (char*)0 ||
+         strstr(kernel_name, "ctc_loss_backward_collect_grad_gpu_kernelI") != (char*)0 ||
+         strstr(kernel_name, "30ctc_loss_zero_padded_gradientsI") != (char*)0)) {
+      /* nn.CTCLoss fwd (mode 45 / 0x2034) & bwd (mode 46 bit12=0 / 0x2038 + bit12=1 / 0x3038)
+         -> general-pool2d via per-batch dispatch (mt_is_lpnorm = 9). */
+      const int is_ctc_alpha =
+          (strstr(kernel_name, "29ctc_loss_log_alpha_gpu_kernelI") != (char*)0);
+      const int is_ctc_beta_noop =
+          (strstr(kernel_name, "37ctc_loss_backward_log_beta_gpu_kernelI") != (char*)0 ||
+           strstr(kernel_name, "ctc_loss_backward_collect_nonblank_gpu_kernelI") != (char*)0 ||
+           strstr(kernel_name, "30ctc_loss_zero_padded_gradientsI") != (char*)0);
+      if (is_ctc_beta_noop != 0) {
+        /* Deferred to ctc_loss_backward_collect[_grad]_gpu_kernel, which holds both
+           log_alpha and log_beta and executes mode 46 bit12=0 + bit12=1 back-to-back. */
+        if (mf_route_id != UINT32_C(0) && mf_route_ambiguous == 0 &&
+            function_record->reserved == UINT32_C(0)) {
+          function_record->reserved = mf_route_id;
+        }
+        mf_cuda_queue_unlock();
+        return CUDA_SUCCESS;
+      }
+      const char* ctc_tail = strstr(kernel_name, "gpu_kernelI");
+      uint32_t dt = UINT32_MAX;
+      uint32_t eb = UINT32_C(4);
+      uint32_t is_i32 = UINT32_C(0);
+      int tgt_ok = 0;
+      if (ctc_tail != (const char*)0) {
+        ctc_tail += 11U;
+        if (strncmp(ctc_tail, "N3c108BFloat16E", 15U) == 0) {
+          dt = UINT32_C(1);
+          eb = UINT32_C(2);
+          ctc_tail += 15U;
+        } else if (strncmp(ctc_tail, "N3c104HalfE", 11U) == 0) {
+          dt = UINT32_C(2);
+          eb = UINT32_C(2);
+          ctc_tail += 11U;
+        } else if (ctc_tail[0] == 'f') {
+          dt = UINT32_C(0);
+          eb = UINT32_C(4);
+          ctc_tail += 1U;
+        }
+        if (dt != UINT32_MAX) {
+          if (ctc_tail[0] == 'l' || strstr(ctc_tail, "ScalarTypeE4E") != (char*)0) {
+            is_i32 = UINT32_C(0);
+            tgt_ok = 1;
+          } else if (ctc_tail[0] == 'i' || strstr(ctc_tail, "ScalarTypeE3E") != (char*)0) {
+            is_i32 = UINT32_C(1);
+            tgt_ok = 1;
+          }
+        }
+      }
+      if (dt != UINT32_MAX && tgt_ok != 0) {
+        /* PyTorch 2.11 LossCTC.cu: log_alpha has 18 params (la_target_stride at [13]);
+           collect has 30 params (la_target_stride at [20], lb_target_stride at [23]). */
+        const uint32_t req_p = is_ctc_alpha != 0 ? UINT32_C(18) : UINT32_C(30);
+        int p_ok = 1;
+        for (uint32_t pi = UINT32_C(0); pi < req_p; ++pi) {
+          if (kernel_parameters[pi] == (void*)0) {
+            p_ok = 0;
+            break;
+          }
+        }
+        if (p_ok != 0) {
+          uint64_t la_p = 0, lb_or_nll_p = 0, lp_p = 0, tg_p = 0, gr_p = 0;
+          uint64_t in_len_p = 0, tg_len_p = 0, tg_off_p = 0, go_p = 0, nll_p = 0;
+          int64_t t_max64 = 0, max_s64 = 0, b64 = 0, c64 = 0, blank64 = 0;
+          int64_t lp_is = 0, lp_bs = 0, lp_cs = 0;
+          int64_t la_bs = 0, la_is = 0, la_ts = 1, lb_bs = 0, lb_is = 0, lb_ts = 1, tg_ts = 0;
+          int64_t gr_is = 0, gr_bs = 0, gr_cs = 0, go_bs = 0;
+          uint8_t zero_inf_b = 0;
+          if (is_ctc_alpha != 0) {
+            (void)memcpy(&la_p, kernel_parameters[0], sizeof(la_p));
+            (void)memcpy(&lp_p, kernel_parameters[1], sizeof(lp_p));
+            (void)memcpy(&in_len_p, kernel_parameters[2], sizeof(in_len_p));
+            (void)memcpy(&t_max64, kernel_parameters[3], sizeof(t_max64));
+            (void)memcpy(&tg_p, kernel_parameters[4], sizeof(tg_p));
+            (void)memcpy(&tg_len_p, kernel_parameters[5], sizeof(tg_len_p));
+            (void)memcpy(&max_s64, kernel_parameters[6], sizeof(max_s64));
+            (void)memcpy(&lb_or_nll_p, kernel_parameters[7], sizeof(lb_or_nll_p));
+            (void)memcpy(&lp_is, kernel_parameters[8], sizeof(lp_is));
+            (void)memcpy(&lp_bs, kernel_parameters[9], sizeof(lp_bs));
+            (void)memcpy(&lp_cs, kernel_parameters[10], sizeof(lp_cs));
+            (void)memcpy(&la_bs, kernel_parameters[11], sizeof(la_bs));
+            (void)memcpy(&la_is, kernel_parameters[12], sizeof(la_is));
+            (void)memcpy(&la_ts, kernel_parameters[13], sizeof(la_ts));
+            (void)memcpy(&tg_off_p, kernel_parameters[14], sizeof(tg_off_p));
+            (void)memcpy(&tg_ts, kernel_parameters[15], sizeof(tg_ts));
+            (void)memcpy(&b64, kernel_parameters[16], sizeof(b64));
+            (void)memcpy(&blank64, kernel_parameters[17], sizeof(blank64));
+            c64 = (b64 > INT64_C(1) && lp_bs > INT64_C(0)) ? lp_bs : lp_is;
+          } else {
+            (void)memcpy(&gr_p, kernel_parameters[0], sizeof(gr_p));
+            (void)memcpy(&go_p, kernel_parameters[1], sizeof(go_p));
+            (void)memcpy(&go_bs, kernel_parameters[2], sizeof(go_bs));
+            (void)memcpy(&la_p, kernel_parameters[3], sizeof(la_p));
+            (void)memcpy(&lb_or_nll_p, kernel_parameters[4], sizeof(lb_or_nll_p));
+            (void)memcpy(&lp_p, kernel_parameters[5], sizeof(lp_p));
+            (void)memcpy(&in_len_p, kernel_parameters[6], sizeof(in_len_p));
+            (void)memcpy(&t_max64, kernel_parameters[7], sizeof(t_max64));
+            (void)memcpy(&tg_p, kernel_parameters[8], sizeof(tg_p));
+            (void)memcpy(&tg_len_p, kernel_parameters[9], sizeof(tg_len_p));
+            (void)memcpy(&max_s64, kernel_parameters[10], sizeof(max_s64));
+            (void)memcpy(&nll_p, kernel_parameters[11], sizeof(nll_p));
+            (void)memcpy(&gr_is, kernel_parameters[12], sizeof(gr_is));
+            (void)memcpy(&gr_bs, kernel_parameters[13], sizeof(gr_bs));
+            (void)memcpy(&gr_cs, kernel_parameters[14], sizeof(gr_cs));
+            (void)memcpy(&lp_is, kernel_parameters[15], sizeof(lp_is));
+            (void)memcpy(&lp_bs, kernel_parameters[16], sizeof(lp_bs));
+            (void)memcpy(&lp_cs, kernel_parameters[17], sizeof(lp_cs));
+            (void)memcpy(&la_bs, kernel_parameters[18], sizeof(la_bs));
+            (void)memcpy(&la_is, kernel_parameters[19], sizeof(la_is));
+            (void)memcpy(&la_ts, kernel_parameters[20], sizeof(la_ts));
+            (void)memcpy(&lb_bs, kernel_parameters[21], sizeof(lb_bs));
+            (void)memcpy(&lb_is, kernel_parameters[22], sizeof(lb_is));
+            (void)memcpy(&lb_ts, kernel_parameters[23], sizeof(lb_ts));
+            (void)memcpy(&tg_off_p, kernel_parameters[24], sizeof(tg_off_p));
+            (void)memcpy(&tg_ts, kernel_parameters[25], sizeof(tg_ts));
+            (void)memcpy(&b64, kernel_parameters[26], sizeof(b64));
+            (void)memcpy(&c64, kernel_parameters[27], sizeof(c64));
+            (void)memcpy(&blank64, kernel_parameters[28], sizeof(blank64));
+            (void)memcpy(&zero_inf_b, kernel_parameters[29], sizeof(zero_inf_b));
+          }
+          if (b64 == INT64_C(0) || t_max64 == INT64_C(0) || c64 == INT64_C(0)) {
+            mf_cuda_queue_unlock();
+            return CUDA_SUCCESS;
+          }
+          const int64_t s2p1 = INT64_C(2) * max_s64 + INT64_C(1);
+          const int lp_layout_ok =
+              (lp_cs == INT64_C(1) &&
+               (b64 == INT64_C(1) ? (lp_is == c64)
+                                  : (lp_bs == c64 && lp_is == b64 * c64)));
+          const int gr_layout_ok =
+              (is_ctc_alpha != 0 ||
+               (gr_cs == INT64_C(1) &&
+                (b64 == INT64_C(1) ? (gr_is == c64)
+                                   : (gr_bs == c64 && gr_is == b64 * c64))));
+          const int la_layout_ok =
+              (la_ts == INT64_C(1) && la_is == s2p1 &&
+               (b64 == INT64_C(1) || la_bs == t_max64 * s2p1)) &&
+              (is_ctc_alpha != 0 ||
+               (lb_ts == INT64_C(1) && lb_is == s2p1 &&
+                (b64 == INT64_C(1) || lb_bs == t_max64 * s2p1)));
+          if (la_p != 0 && lb_or_nll_p != 0 && lp_p != 0 && tg_p != 0 && in_len_p != 0 &&
+              tg_len_p != 0 && (is_ctc_alpha != 0 || (gr_p != 0 && go_p != 0 && nll_p != 0)) &&
+              b64 > INT64_C(0) && b64 <= INT64_C(128) && t_max64 > INT64_C(0) &&
+              c64 > INT64_C(0) && max_s64 >= INT64_C(0) && blank64 >= INT64_C(0) &&
+              blank64 < c64 && tg_ts == INT64_C(1) && lp_layout_ok != 0 && gr_layout_ok != 0 &&
+              la_layout_ok != 0) {
+            int64_t h_in_len[128];
+            int64_t h_tg_len[128];
+            int64_t h_tg_off[128];
+            int meta_ok = 1;
+            const size_t b_i64_bytes = (size_t)b64 * sizeof(int64_t);
+            if (cuMemcpyDtoH_v2(h_in_len, (CUdeviceptr)in_len_p, b_i64_bytes) != CUDA_SUCCESS ||
+                cuMemcpyDtoH_v2(h_tg_len, (CUdeviceptr)tg_len_p, b_i64_bytes) != CUDA_SUCCESS) {
+              meta_ok = 0;
+            }
+            if (meta_ok != 0) {
+              if (tg_off_p != UINT64_C(0)) {
+                if (cuMemcpyDtoH_v2(h_tg_off, (CUdeviceptr)tg_off_p, b_i64_bytes) != CUDA_SUCCESS) {
+                  meta_ok = 0;
+                }
+              } else {
+                for (int64_t bi = 0; bi < b64; ++bi) {
+                  h_tg_off[bi] = bi * max_s64;
+                }
+              }
+            }
+            uint64_t tg_span = UINT64_C(1);
+            for (int64_t bi = 0; meta_ok != 0 && bi < b64; ++bi) {
+              if (h_in_len[bi] < INT64_C(0) || h_in_len[bi] > t_max64 ||
+                  h_tg_len[bi] < INT64_C(0) || h_tg_len[bi] > max_s64 ||
+                  h_tg_off[bi] < INT64_C(0) || h_tg_off[bi] > (int64_t)UINT32_MAX) {
+                meta_ok = 0;
+                break;
+              }
+              ctc_in_len[bi] = (uint32_t)h_in_len[bi];
+              ctc_tg_len[bi] = (uint32_t)h_tg_len[bi];
+              ctc_tg_off[bi] = (uint32_t)h_tg_off[bi];
+              const uint64_t end_tg = (uint64_t)h_tg_off[bi] + (uint64_t)h_tg_len[bi];
+              if (end_tg > tg_span) {
+                tg_span = end_tg;
+              }
+            }
+            if (meta_ok != 0 && is_ctc_alpha == 0) {
+              uint8_t h_go_raw[128 * 4];
+              uint8_t h_nll_raw[128 * 4];
+              const size_t nll_bytes = (size_t)b64 * (size_t)eb;
+              if (cuMemcpyDtoH_v2(h_nll_raw, (CUdeviceptr)nll_p, nll_bytes) != CUDA_SUCCESS) {
+                meta_ok = 0;
+              }
+              if (meta_ok != 0) {
+                if (go_bs == INT64_C(0) || b64 == INT64_C(1)) {
+                  if (cuMemcpyDtoH_v2(h_go_raw, (CUdeviceptr)go_p, (size_t)eb) != CUDA_SUCCESS) {
+                    meta_ok = 0;
+                  }
+                } else if (go_bs == INT64_C(1)) {
+                  if (cuMemcpyDtoH_v2(h_go_raw, (CUdeviceptr)go_p, nll_bytes) != CUDA_SUCCESS) {
+                    meta_ok = 0;
+                  }
+                } else if (go_bs > INT64_C(1) && go_bs <= INT64_C(1024)) {
+                  for (int64_t bi = 0; bi < b64; ++bi) {
+                    if (cuMemcpyDtoH_v2(h_go_raw + (size_t)bi * (size_t)eb,
+                                        (CUdeviceptr)(go_p + (uint64_t)(bi * go_bs) * (uint64_t)eb),
+                                        (size_t)eb) != CUDA_SUCCESS) {
+                      meta_ok = 0;
+                      break;
+                    }
+                  }
+                } else {
+                  meta_ok = 0;
+                }
+              }
+              for (int64_t bi = 0; meta_ok != 0 && bi < b64; ++bi) {
+                const size_t go_i = (go_bs == INT64_C(0) || b64 == INT64_C(1))
+                                        ? (size_t)0
+                                        : (size_t)bi * (size_t)eb;
+                const size_t nll_i = (size_t)bi * (size_t)eb;
+                if (dt == UINT32_C(0)) {
+                  (void)memcpy(&ctc_go_bits[bi], h_go_raw + go_i, sizeof(uint32_t));
+                  (void)memcpy(&ctc_nll_bits[bi], h_nll_raw + nll_i, sizeof(uint32_t));
+                } else {
+                  uint16_t g16 = 0, n16 = 0;
+                  (void)memcpy(&g16, h_go_raw + go_i, sizeof(uint16_t));
+                  (void)memcpy(&n16, h_nll_raw + nll_i, sizeof(uint16_t));
+                  ctc_go_bits[bi] = (dt == UINT32_C(1)) ? ((uint32_t)g16 << 16U)
+                                                        : mf_cuda_f16_bits_to_f32_bits(g16);
+                  ctc_nll_bits[bi] = (dt == UINT32_C(1)) ? ((uint32_t)n16 << 16U)
+                                                         : mf_cuda_f16_bits_to_f32_bits(n16);
+                }
+              }
+            }
+            if (meta_ok != 0) {
+              const uint64_t w_per_el = (uint64_t)(eb / UINT32_C(2));
+              const uint64_t tg_w_el = is_i32 != UINT32_C(0) ? UINT64_C(2) : UINT64_C(4);
+              const uint64_t la_el = (uint64_t)b64 * (uint64_t)t_max64 * (uint64_t)s2p1;
+              const uint64_t lp_el = (uint64_t)t_max64 * (uint64_t)b64 * (uint64_t)c64;
+              const uint64_t tc_el = (uint64_t)t_max64 * (uint64_t)c64;
+              if (t_max64 <= (int64_t)UINT32_MAX && c64 <= (int64_t)UINT32_MAX &&
+                  max_s64 <= (int64_t)UINT32_MAX && tc_el <= (uint64_t)UINT32_MAX &&
+                  la_el <= (uint64_t)UINT32_MAX / w_per_el &&
+                  lp_el <= (uint64_t)UINT32_MAX / w_per_el &&
+                  tg_span <= (uint64_t)UINT32_MAX / tg_w_el) {
+                ctc_phase_kind = is_ctc_alpha != 0 ? UINT32_C(0) : UINT32_C(1);
+                ctc_dt = dt;
+                ctc_is_i32 = is_i32;
+                ctc_zero_inf = zero_inf_b != UINT8_C(0) ? UINT32_C(1) : UINT32_C(0);
+                ctc_T = (uint32_t)t_max64;
+                ctc_B = (uint32_t)b64;
+                ctc_C = (uint32_t)c64;
+                ctc_max_S = (uint32_t)max_s64;
+                ctc_blank = (uint32_t)blank64;
+                ctc_lp_bs = (b64 > INT64_C(1)) ? (uint32_t)lp_bs : UINT32_C(0);
+                ctc_ptrs[0] = la_p;
+                ctc_ptrs[1] = lb_or_nll_p;
+                ctc_ptrs[2] = lp_p;
+                ctc_ptrs[3] = tg_p;
+                ctc_ptrs[4] = gr_p;
+                ctc_words[0] = (uint32_t)(la_el * w_per_el);
+                ctc_words[1] = is_ctc_alpha != 0 ? (uint32_t)((uint64_t)b64 * w_per_el)
+                                                 : (uint32_t)(la_el * w_per_el);
+                ctc_words[2] = (uint32_t)(lp_el * w_per_el);
+                ctc_words[3] = (uint32_t)(tg_span * tg_w_el);
+                ctc_words[4] = (uint32_t)(lp_el * w_per_el);
+                mt_is_lpnorm = 9;
+                mt_block_total = is_ctc_alpha != 0 ? ctc_B : (ctc_B * UINT32_C(2));
+                mt_block_idx = UINT32_C(0);
+                goto mt_next_block;
+              }
+            }
+          }
         }
       }
       mf_route_ambiguous = 1;

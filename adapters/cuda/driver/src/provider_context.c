@@ -175,6 +175,8 @@ static void mf_cuda_invalidate_module_functions_locked(uint32_t module_index) {
 
 static void mf_cuda_clear_deferred_module_locked(uint32_t module_index) {
   mf_module_deferred[module_index] = UINT8_C(0);
+  mf_module_jiterator_flags[module_index] = UINT8_C(0);
+  mf_module_jiterator_extra[module_index] = UINT8_C(0);
   mf_module_uses_baseline_cache[module_index] = UINT8_C(0);
   mf_module_kernel_operation[module_index] = UINT32_C(0);
   mf_module_materialized_operation[module_index] = UINT32_C(0);
@@ -293,8 +295,9 @@ CUresult mf_cuda_retire_materialized_variant_locked(
 }
 
 CUresult mf_cuda_release_memory_locked(uint32_t memory_index, mf_cuda_object* record) {
-  mf_client_completion_v1 completion;
   mf_cuda_command command = {MF_CUDA_COMMAND_FREE, 0, {0, 0, 0, 0}, 0};
+  mf_cuda_pending pending;
+  uint64_t request_id = UINT64_C(0);
   CUresult result =
       mf_cuda_drain_reference_locked(MF_CUDA_REFERENCE_MEMORY, memory_index, record->generation);
   if (result != CUDA_SUCCESS) {
@@ -310,9 +313,35 @@ CUresult mf_cuda_release_memory_locked(uint32_t memory_index, mf_cuda_object* re
   if (result != CUDA_SUCCESS) {
     return result;
   }
+  if (mf_atomic_load_u32_acquire(&mf_cuda_global.pending_count) >=
+      MF_CUDA_PENDING_CAPACITY - UINT32_C(16)) {
+    result = mf_cuda_drain_pending_below_locked(MF_CUDA_PENDING_CAPACITY - UINT32_C(16));
+    if (result != CUDA_SUCCESS) {
+      return result;
+    }
+  }
   command.target = record->remote_id;
   command.arguments[0] = record->remote_generation;
-  result = mf_cuda_submit_locked(&command, &completion);
+  mf_cuda_pending_initialize(&pending);
+  pending.kind = (uint32_t)MF_CUDA_PENDING_GENERIC;
+  pending.defer_error = UINT32_C(1);
+  if (record->owner_context < MF_CUDA_OBJECT_CAPACITY &&
+      mf_cuda_global.contexts[record->owner_context].active != UINT32_C(0)) {
+    pending.context_index = record->owner_context;
+    pending.context_generation = mf_cuda_global.contexts[record->owner_context].generation;
+  } else {
+    mf_cuda_tls_state* thread = mf_cuda_thread_state(UINT32_C(0));
+    if (thread != (mf_cuda_tls_state*)0 && thread->current != (CUcontext)0) {
+      uint32_t ctx_index = UINT32_C(0);
+      uint32_t ctx_generation = UINT32_C(0);
+      if (mf_cuda_decode((void*)thread->current, MF_CUDA_TAG_CONTEXT, &ctx_index,
+                         &ctx_generation)) {
+        pending.context_index = ctx_index;
+        pending.context_generation = ctx_generation;
+      }
+    }
+  }
+  result = mf_cuda_enqueue_locked(&command, &pending, &request_id);
   if (result == CUDA_SUCCESS) {
     mf_cuda_memory_addr_hash_remove_locked(memory_index, record->address);
     record->active = UINT32_C(0);
@@ -379,6 +408,15 @@ static CUresult mf_cuda_reset_context_state_locked(uint32_t context_index, mf_cu
   }
   result = mf_cuda_copy_cache_release_locked(MF_CUDA_ARGUMENT_CACHE_CONTEXT, context_index,
                                              record->generation);
+  if (result != CUDA_SUCCESS) {
+    return result;
+  }
+  result =
+      mf_cuda_drain_reference_locked(MF_CUDA_REFERENCE_CONTEXT, context_index, record->generation);
+  if (result != CUDA_SUCCESS) {
+    return result;
+  }
+  result = mf_cuda_h2d_stage_release_context_locked(context_index);
   if (result != CUDA_SUCCESS) {
     return result;
   }

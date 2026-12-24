@@ -70,6 +70,9 @@ int mf_cuda_entry_trace_enabled(void);
 #define MF_CUDA_ARGUMENT_CACHE_HASH_CAPACITY UINT32_C(32768)
 #define MF_CUDA_MEMORY_ADDR_HASH_CAPACITY UINT32_C(65536)
 #define MF_CUDA_MEMORY_MRU_CAPACITY UINT32_C(8)
+#define MF_CUDA_H2D_STAGE_SLOTS UINT32_C(2)
+#define MF_CUDA_H2D_STAGE_MIN_BYTES (UINT64_C(1) * UINT64_C(1024) * UINT64_C(1024))
+#define MF_CUDA_H2D_STAGE_MAX_BYTES (UINT64_C(16) * UINT64_C(1024) * UINT64_C(1024))
 #define MF_CUDA_COPY_CACHE_CAPACITY UINT32_C(64)
 #define MF_CUDA_BASELINE_CACHE_CAPACITY UINT32_C(64)
 #define MF_CUDA_LAUNCH_ARGUMENT_CAPACITY UINT32_C(64)
@@ -315,6 +318,21 @@ typedef struct mf_cuda_memory_range {
   uint32_t reserved;
 } mf_cuda_memory_range;
 
+typedef struct mf_cuda_h2d_stage_slot {
+  mf_client_payload_v1 payload;
+  uint64_t host_id;
+  uint64_t host_generation;
+  uint64_t last_request;
+  uint32_t active;
+  uint32_t reserved;
+} mf_cuda_h2d_stage_slot;
+
+typedef struct mf_cuda_h2d_stage_ring {
+  mf_cuda_h2d_stage_slot slots[MF_CUDA_H2D_STAGE_SLOTS];
+  uint32_t next_slot;
+  uint32_t context_generation;
+} mf_cuda_h2d_stage_ring;
+
 typedef struct mf_cuda_state {
   atomic_flag lock;
   atomic_uint active_waiters;
@@ -344,6 +362,7 @@ typedef struct mf_cuda_state {
   int32_t memory_addr_hash[MF_CUDA_MEMORY_ADDR_HASH_CAPACITY];
   mf_cuda_memory_range memory_ranges[MF_CUDA_MEMORY_CAPACITY];
   mf_cuda_memory_range memory_mru[MF_CUDA_MEMORY_MRU_CAPACITY];
+  mf_cuda_h2d_stage_ring h2d_stage[MF_CUDA_OBJECT_CAPACITY];
   _Atomic(int16_t) pending_req_slot[MF_CUDA_PENDING_CAPACITY];
   int16_t ctx_pending_head[MF_CUDA_OBJECT_CAPACITY];
   int16_t ctx_pending_tail[MF_CUDA_OBJECT_CAPACITY];
@@ -492,6 +511,7 @@ typedef struct mf_cuda_module_mat_cache_entry {
 /* Shared module/function metadata tables (defined in provider_module.c). */
 extern uint8_t mf_module_deferred[MF_CUDA_MODULE_CAPACITY];
 extern uint8_t mf_module_jiterator_flags[MF_CUDA_MODULE_CAPACITY];
+extern uint8_t mf_module_jiterator_extra[MF_CUDA_MODULE_CAPACITY];
 extern uint8_t mf_module_uses_baseline_cache[MF_CUDA_MODULE_CAPACITY];
 extern mf_cuda_baseline_cache_entry mf_cuda_baseline_cache[MF_CUDA_BASELINE_CACHE_CAPACITY];
 extern uint32_t mf_module_kernel_operation[MF_CUDA_MODULE_CAPACITY];
@@ -647,6 +667,8 @@ CUresult mf_cuda_mem_prefetch_async(CUdeviceptr dev_ptr, size_t count, CUdevice 
                                     CUstream stream);
 CUresult mf_cuda_mem_alloc_async(CUdeviceptr* dptr, size_t bytesize, CUstream stream);
 CUresult mf_cuda_mem_free_async(CUdeviceptr dptr, CUstream stream);
+CUresult mf_cuda_h2d_stage_release_context_locked(uint32_t context_index);
+void mf_cuda_h2d_stage_reset_local_locked(void);
 
 /* CUDA Graph capture, instantiation, replay, and user object helpers (provider_graph.c). */
 void mf_cuda_graph_reset_capture_state(void);

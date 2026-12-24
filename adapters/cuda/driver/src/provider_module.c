@@ -2,6 +2,7 @@
 
 uint8_t mf_module_deferred[MF_CUDA_MODULE_CAPACITY];
 uint8_t mf_module_jiterator_flags[MF_CUDA_MODULE_CAPACITY];
+uint8_t mf_module_jiterator_extra[MF_CUDA_MODULE_CAPACITY];
 uint8_t mf_module_uses_baseline_cache[MF_CUDA_MODULE_CAPACITY];
 mf_cuda_baseline_cache_entry mf_cuda_baseline_cache[MF_CUDA_BASELINE_CACHE_CAPACITY];
 uint32_t mf_module_kernel_operation[MF_CUDA_MODULE_CAPACITY];
@@ -26,8 +27,10 @@ static size_t mf_kernel_arena_used;
 
 #if defined(METAFLUX_PROVIDER_TESTING)
 void mf_cuda_module_reset_test_state_locked(void) {
+  mf_cuda_h2d_stage_reset_local_locked();
   (void)memset(mf_module_deferred, 0, sizeof(mf_module_deferred));
   (void)memset(mf_module_jiterator_flags, 0, sizeof(mf_module_jiterator_flags));
+  (void)memset(mf_module_jiterator_extra, 0, sizeof(mf_module_jiterator_extra));
   (void)memset(mf_module_uses_baseline_cache, 0, sizeof(mf_module_uses_baseline_cache));
   (void)memset(mf_cuda_baseline_cache, 0, sizeof(mf_cuda_baseline_cache));
   (void)memset(mf_module_kernel_operation, 0, sizeof(mf_module_kernel_operation));
@@ -233,7 +236,8 @@ static uint32_t mf_cuda_transformer_entry_operation(const char* image) {
   return UINT32_C(0);
 }
 
-static int mf_module_parse_jiterator_elf64(const unsigned char* bytes, uint8_t* out_flags) {
+static int mf_module_parse_jiterator_elf64(const unsigned char* bytes, uint8_t* out_flags,
+                                           uint8_t* out_extra) {
   if (bytes == (const unsigned char*)0 || out_flags == (uint8_t*)0 || bytes[5] != UINT8_C(1)) {
     return 0;
   }
@@ -258,6 +262,9 @@ static int mf_module_parse_jiterator_elf64(const unsigned char* bytes, uint8_t* 
   uint8_t param2_trivial = UINT8_C(0);
   uint8_t stg_code = UINT8_C(0);
   uint8_t has_16bit_mem = UINT8_C(0);
+  uint32_t max_ord = UINT32_C(0);
+  uint32_t last_param_bytes = UINT32_C(0);
+  int has_kparam = 0;
   for (uint32_t si = UINT32_C(0); si < e_shnum; ++si) {
     const size_t sh_hdr = (size_t)(e_shoff + (uint64_t)si * (uint64_t)e_shentsize);
     const uint32_t sh_name = mf_fatbin_read_u32(bytes, sh_hdr);
@@ -320,8 +327,14 @@ static int mf_module_parse_jiterator_elf64(const unsigned char* bytes, uint8_t* 
           if (attr == UINT8_C(0x17) && plen >= UINT32_C(12)) {
             const uint32_t ord = mf_fatbin_read_u16(nv, (size_t)pos + (size_t)8);
             const uint32_t size_hi = mf_fatbin_read_u32(nv, (size_t)pos + (size_t)12);
-            if (ord == UINT32_C(2) && (size_hi >> 18U) <= UINT32_C(4)) {
+            const uint32_t pbytes = size_hi >> 18U;
+            if (ord == UINT32_C(2) && pbytes <= UINT32_C(4)) {
               param2_trivial = UINT8_C(1);
+            }
+            if (has_kparam == 0 || ord >= max_ord) {
+              has_kparam = 1;
+              max_ord = ord;
+              last_param_bytes = pbytes;
             }
           }
           pos += UINT64_C(4) + (uint64_t)plen;
@@ -335,6 +348,15 @@ static int mf_module_parse_jiterator_elf64(const unsigned char* bytes, uint8_t* 
                          (uint8_t)(param2_trivial << 3U) |
                          (uint8_t)((stg_code & UINT8_C(7)) << 4U) |
                          (uint8_t)(has_16bit_mem << 7U));
+  if (out_extra != (uint8_t*)0) {
+    const uint8_t sz_code =
+        (last_param_bytes == UINT32_C(4))
+            ? UINT8_C(1)
+            : ((last_param_bytes == UINT32_C(8)) ? UINT8_C(2) : UINT8_C(0));
+    const uint8_t ord_lo = (uint8_t)(has_kparam != 0 ? (max_ord > UINT32_C(15) ? UINT32_C(15) : max_ord)
+                                                     : UINT32_C(0));
+    *out_extra = (uint8_t)(ord_lo | (uint8_t)(sz_code << 4U));
+  }
   return 1;
 }
 
@@ -398,7 +420,9 @@ CUresult cuModuleLoadData(CUmodule* module, const void* image) {
                ((const unsigned char*)image)[3] == (unsigned char)'F' &&
                ((const unsigned char*)image)[4] == UINT8_C(2)) {
       uint8_t jit_flags = UINT8_C(0);
-      if (mf_module_parse_jiterator_elf64((const unsigned char*)image, &jit_flags) == 0) {
+      uint8_t jit_extra = UINT8_C(0);
+      if (mf_module_parse_jiterator_elf64((const unsigned char*)image, &jit_flags, &jit_extra) ==
+          0) {
         result = CUDA_ERROR_INVALID_IMAGE;
       } else {
         module_index = mf_cuda_free_module_slot();
@@ -418,6 +442,7 @@ CUresult cuModuleLoadData(CUmodule* module, const void* image) {
           mf_module_deferred[module_index] = UINT8_C(1);
           mf_module_uses_baseline_cache[module_index] = UINT8_C(1);
           mf_module_jiterator_flags[module_index] = jit_flags;
+          mf_module_jiterator_extra[module_index] = jit_extra;
           mf_module_kernel_operation[module_index] = UINT32_C(0);
           mf_module_materialized_operation[module_index] = UINT32_C(0);
           mf_module_materialized_variant[module_index] = UINT32_C(0);
@@ -477,6 +502,7 @@ CUresult cuModuleLoadData(CUmodule* module, const void* image) {
     mf_cuda_global.modules[module_index].materialized_id = artifact_id;
     mf_cuda_global.modules[module_index].materialized_generation = artifact_generation;
     mf_module_jiterator_flags[module_index] = UINT8_C(0);
+    mf_module_jiterator_extra[module_index] = UINT8_C(0);
     mf_module_kernel_operation[module_index] = kernel_operation;
     if ((kernel_operation == MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F32_V1 ||
          kernel_operation == MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F16_V1 ||
@@ -522,6 +548,7 @@ CUresult cuModuleUnload(CUmodule module) {
     result = mf_cuda_release_module_locked(module_index, record);
     if (result == CUDA_SUCCESS) {
       mf_module_jiterator_flags[module_index] = UINT8_C(0);
+      mf_module_jiterator_extra[module_index] = UINT8_C(0);
     }
   }
   mf_cuda_unlock();
@@ -726,6 +753,7 @@ CUresult cuLibraryLoadData(CUlibrary* library, const void* code, CUjit_option* j
        blob tracks the fatbin pointer locally. */
     mf_module_deferred[module_index] = 1;
     mf_module_jiterator_flags[module_index] = UINT8_C(0);
+    mf_module_jiterator_extra[module_index] = UINT8_C(0);
     mf_module_blob[module_index] = fatbin_data;
     mf_module_blob_size[module_index] = image_size;
     record->remote_id = UINT64_C(0);
