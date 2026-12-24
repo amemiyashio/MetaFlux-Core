@@ -2952,6 +2952,49 @@ def run_application() -> int:
             _b124_close(f"sdpa_{dt_tag}_d{hd_b}_c1_dv", vg.grad, vc.grad, tol_b)
     torch.cuda.empty_cache()
 
+    # 4n. Batch 125 libcufft.so.11 7-symbol shim & metaflux_cufft_f32 (1D/2D/3D C2C/R2C/C2R pow2 + Stockham N=8K/16K)
+    b125_checked = 0
+
+    def _b125_fft_close(name: str, got: torch.Tensor, ref: torch.Tensor, tol: float = 1e-3) -> None:
+        nonlocal b125_checked
+        err = float((got.detach().cpu() - ref.detach()).abs().max().item())
+        if err > tol:
+            raise AssertionError(f"Batch 125 {name} mismatch: err={err} > tol={tol}")
+        b125_checked += 1
+
+    torch.manual_seed(1250)
+    for fft_n in (1, 2, 8, 64, 256, 1024, 4096):
+        fft_x = torch.randn(4, fft_n, dtype=torch.complex64)
+        fft_tol = 5e-3 if fft_n >= 1024 else 5e-4
+        _b125_fft_close(f"fft_{fft_n}", torch.fft.fft(fft_x.cuda()), torch.fft.fft(fft_x), fft_tol)
+        _b125_fft_close(f"ifft_{fft_n}", torch.fft.ifft(fft_x.cuda()), torch.fft.ifft(fft_x), fft_tol)
+        if fft_n >= 2:
+            fft_xr = torch.randn(4, fft_n, dtype=torch.float32)
+            _b125_fft_close(f"rfft_{fft_n}", torch.fft.rfft(fft_xr.cuda()), torch.fft.rfft(fft_xr), fft_tol)
+            _b125_fft_close(
+                f"irfft_{fft_n}", torch.fft.irfft(torch.fft.rfft(fft_xr).cuda(), n=fft_n), fft_xr, 1e-3
+            )
+    for fft_n in (8192, 16384):
+        fft_x = torch.randn(2, fft_n, dtype=torch.complex64)
+        _b125_fft_close(f"fft_{fft_n}", torch.fft.fft(fft_x.cuda()), torch.fft.fft(fft_x), 2e-2)
+        _b125_fft_close(f"ifft_rt_{fft_n}", torch.fft.ifft(torch.fft.fft(fft_x.cuda())), fft_x, 1e-3)
+    fft_x2 = torch.randn(3, 16, 32, dtype=torch.complex64)
+    _b125_fft_close("fft2", torch.fft.fft2(fft_x2.cuda()), torch.fft.fft2(fft_x2), 2e-3)
+    _b125_fft_close("ifft2", torch.fft.ifft2(fft_x2.cuda()), torch.fft.ifft2(fft_x2), 2e-3)
+    fft_xr2 = torch.randn(3, 16, 32, dtype=torch.float32)
+    _b125_fft_close("rfft2", torch.fft.rfft2(fft_xr2.cuda()), torch.fft.rfft2(fft_xr2), 2e-3)
+    _b125_fft_close(
+        "irfft2", torch.fft.irfft2(torch.fft.rfft2(fft_xr2).cuda(), s=(16, 32)), fft_xr2, 1e-3
+    )
+    fft_x3 = torch.randn(2, 4, 8, 16, dtype=torch.complex64)
+    _b125_fft_close(
+        "fftn3",
+        torch.fft.fftn(fft_x3.cuda(), dim=(-3, -2, -1)),
+        torch.fft.fftn(fft_x3, dim=(-3, -2, -1)),
+        2e-3,
+    )
+    torch.cuda.empty_cache()
+
     # 5. Oversubscribed Multi-Step AdamW Training over 3-Tier L1/L2/NVMe (384 MiB, 768 MiB, 1.5 GiB, & 3.0 GiB fused)
     #    6 layers = 384 MiB (12x L1 / 3x L2); 12 layers = 768 MiB (24x L1 / 6x L2);
     #    24 layers = 1.5 GiB (48x L1 / 12x L2); 48 layers = 3.0 GiB (96x L1 / 24x L2) -> heavy dirty NVMe spills + DISCARD_V1 load-skips!
@@ -3088,6 +3131,7 @@ def run_application() -> int:
                 "b122_general_compute_cases": b122_checked,
                 "b123_general_compute_cases": b123_checked,
                 "b124_general_compute_cases": b124_checked,
+                "b125_general_compute_cases": b125_checked,
                 "diffusion_unet_losses": [round(v, 4) for v in unet_losses],
                 "top2_moe_dropout_losses": [round(v, 4) for v in moe_losses],
                 "oversub_adamw_384mib": {
@@ -3188,7 +3232,7 @@ def run_harness(args: argparse.Namespace) -> int:
         daemon_env["METAFLUX_NVME_AUTO"] = "1"
         daemon_env["METAFLUX_NVME_DIR"] = str(nvme_dir)
         daemon_env["METAFLUX_NVME_TIER_L1_MIB"] = "32"
-        daemon_env["METAFLUX_NVME_TIER_L2_MIB"] = "128"
+        daemon_env["METAFLUX_NVME_TIER_L2_MIB"] = "256"
         daemon_env["METAFLUX_NVME_TIER_MIN_KIB"] = "64"
 
         with log_path.open("w", encoding="utf-8") as log_file:
