@@ -98,8 +98,13 @@ static int bio_transfer_ephemeral(mf_blockio_t* bio, mf_kv_io_op_t op,
   const uint32_t stripe = (op == MF_KV_IO_WRITE)
                               ? MF_KVSTORE_EPHEMERAL_WRITE_STRIPE_BYTES
                               : MF_KVSTORE_EPHEMERAL_READ_STRIPE_BYTES;
+  /* Use single-syscall exec_sync whenever the transfer fits in one ring wave (<= 64 SQEs)
+   * to avoid an extra io_uring_enter syscall per ephemeral read/write; larger transfers
+   * stay on sliding-window submit/finish waves. */
+  const int use_exec_sync =
+      (op == MF_KV_IO_WRITE) || (total_len <= (uint64_t)stripe * UINT64_C(64));
   return bio_transfer_parallel_ex(bio, op, file_offset, aligned_buf, total_len,
-                                  stripe, 1);
+                                  stripe, use_exec_sync);
 }
 
 typedef struct kv_stream_crc_ctx_s {
@@ -856,8 +861,12 @@ static int kv_find_free_extent_locked(const mf_kvstore_t* s,
       s->free_extent_count == 0U) {
     return 0;
   }
+  const uint64_t kLargeExtentBytes = 4ULL * 1024ULL * 1024ULL;
+  const int is_small_req = (aligned_len < kLargeExtentBytes) ? 1 : 0;
   int best_split_idx = -1;
   uint64_t best_split_len = UINT64_MAX;
+  int best_large_split_idx = -1;
+  uint64_t best_large_split_len = UINT64_MAX;
   int first_exact_overlap = -1;
   int first_larger_overlap = -1;
   for (uint32_t i = 0U; i < s->free_extent_count; ++i) {
@@ -872,7 +881,12 @@ static int kv_find_free_extent_locked(const mf_kvstore_t* s,
         *out_offset = fe->offset;
         return 1;
       }
-      if (fe->aligned_len < best_split_len) {
+      if (is_small_req && fe->aligned_len >= kLargeExtentBytes) {
+        if (fe->aligned_len < best_large_split_len) {
+          best_large_split_len = fe->aligned_len;
+          best_large_split_idx = (int)i;
+        }
+      } else if (fe->aligned_len < best_split_len) {
         best_split_len = fe->aligned_len;
         best_split_idx = (int)i;
       }
@@ -886,6 +900,23 @@ static int kv_find_free_extent_locked(const mf_kvstore_t* s,
   }
   if (best_split_idx >= 0) {
     *out_offset = s->free_extents[best_split_idx].offset;
+    return 1;
+  }
+  if (best_large_split_idx >= 0) {
+    /* Avoid shattering >= 4 MiB holes with < 4 MiB writes while write_head still
+     * has >= 25% segment headroom; small writes pack together and reuse small holes. */
+    const uint64_t split_guard_limit =
+        (s->segment_cap_bytes >> 1U) + (s->segment_cap_bytes >> 2U);
+    const int can_append_clean =
+        (is_small_req && s->write_head < split_guard_limit &&
+         s->write_head <= s->segment_cap_bytes &&
+         aligned_len <= s->segment_cap_bytes - s->write_head &&
+         !kv_range_overlaps_active_io_locked(s, s->write_head, aligned_len) &&
+         !kv_entry_overlaps_locked(s, s->write_head, aligned_len));
+    if (can_append_clean) {
+      return 0;
+    }
+    *out_offset = s->free_extents[best_large_split_idx].offset;
     return 1;
   }
   /* Non-blocking overlap bypass: if every matching free extent overlaps active I/O,
@@ -1799,7 +1830,7 @@ int mf_kvstore_open(const mf_kvstore_opts_t* opts, mf_kvstore_t** out_store) {
   if (seg_cap > s->disk_quota_bytes) seg_cap = s->disk_quota_bytes;
   if (opts->segment_cap_bytes == 0 && seg_cap > MF_KVSTORE_DEFAULT_SEG_CAP &&
       opts->override_disk_quota_bytes == 0) {
-    uint64_t max_default = 128ULL * 1024ULL * 1024ULL * 1024ULL;
+    uint64_t max_default = 256ULL * 1024ULL * 1024ULL * 1024ULL;
     if (seg_cap > max_default) seg_cap = max_default;
   }
   seg_cap = align_down_u64(seg_cap, MF_KVSTORE_ALIGN);
@@ -3629,21 +3660,16 @@ int mf_kvstore_get_aligned(mf_kvstore_t* store, const mf_kv_key_v1* key,
   uint64_t payload_aligned =
       align_up_u64((uint64_t)e_snap.payload_len, MF_KVSTORE_ALIGN);
 
-  /* Ephemeral headerless/no-CRC fast read path: 1 MiB read stripes + single-syscall
-   * mf_blockio_exec_sync, zero header read, zero CRC! */
+  /* Ephemeral headerless/no-CRC fast read path: zero header read, zero CRC,
+   * single store->mu lock/unlock for DMA end + access/hit stats update! */
   if (e_snap.no_header) {
+    int io_rc = 0;
     if (e_snap.payload_len == 0U) {
-      kv_end_read_dma(store, rlane);
-      kv_release_read_lane(store, rlane);
+      io_rc = 0;
     } else if ((e_snap.payload_len & (MF_KVSTORE_ALIGN - 1U)) == 0U ||
                (uint64_t)out_cap >= payload_aligned) {
-      int io_rc = bio_transfer_ephemeral(rbio, MF_KV_IO_READ, e_snap.offset,
-                                         aligned_out_buf, payload_aligned);
-      kv_end_read_dma(store, rlane);
-      kv_release_read_lane(store, rlane);
-      if (io_rc != 0) {
-        return MF_KV_ERR_IO;
-      }
+      io_rc = bio_transfer_ephemeral(rbio, MF_KV_IO_READ, e_snap.offset,
+                                     aligned_out_buf, payload_aligned);
     } else {
       const uint64_t full_blocks =
           align_down_u64((uint64_t)e_snap.payload_len, MF_KVSTORE_ALIGN);
@@ -3702,8 +3728,8 @@ int mf_kvstore_get_aligned(mf_kvstore_t* store, const mf_kv_key_v1* key,
       rbatch.results = statuses;
       rbatch.deadline_ns = 0ULL;
 
-      int io_rc = 0;
-      if (mf_blockio_exec_sync(rbio, &rbatch) != 0) {
+      if (mf_blockio_submit(rbio, &rbatch) != 0 ||
+          mf_blockio_finish(rbio, &rbatch) != 0) {
         io_rc = -1;
       } else {
         for (uint32_t i = 0U; i < n_sqes; ++i) {
@@ -3721,13 +3747,14 @@ int mf_kvstore_get_aligned(mf_kvstore_t* store, const mf_kv_key_v1* key,
         free(reqs);
         free(statuses);
       }
+    }
+    if (io_rc != 0) {
       kv_end_read_dma(store, rlane);
       kv_release_read_lane(store, rlane);
-      if (io_rc != 0) {
-        return MF_KV_ERR_IO;
-      }
+      return MF_KV_ERR_IO;
     }
     pthread_mutex_lock(&store->mu);
+    kv_end_read_dma_locked(store, rlane);
     if (store->entries[idx].occupied &&
         kv_key_equal(&store->entries[idx].key, key)) {
       store->entries[idx].last_access_ns = now_monotonic_ns();
@@ -3735,6 +3762,7 @@ int mf_kvstore_get_aligned(mf_kvstore_t* store, const mf_kv_key_v1* key,
     store->hit_count++;
     store->bytes_read_total += e_snap.aligned_len;
     pthread_mutex_unlock(&store->mu);
+    kv_release_read_lane(store, rlane);
     return MF_KV_OK;
   }
 
@@ -4041,6 +4069,7 @@ int mf_kvstore_erase(mf_kvstore_t* store, const mf_kv_key_v1* key) {
   const uint64_t kLiveTailMaxBytes = 128ULL * 1024ULL * 1024ULL;
   const uint64_t kLiveTailShrinkMin = 512ULL * 1024ULL * 1024ULL;
   int should_truncate = 0;
+  uint64_t cached_target_tail = 0ULL;
   if (store->ephemeral_no_crc && !store->read_only_active &&
       !kv_any_write_active_locked(store) && !kv_any_read_active_locked(store) &&
       store->write_bio[0] != NULL) {
@@ -4050,8 +4079,10 @@ int mf_kvstore_erase(mf_kvstore_t* store, const mf_kv_key_v1* key) {
       if (cur_prealloc >= kEmptyTruncMin ||
           (store->seg_was_tail_truncated && cur_prealloc > 0ULL)) {
         should_truncate = 1;
+        cached_target_tail = 0ULL;
       }
-    } else if (store->live_bytes <= kLiveTailMaxBytes &&
+    } else if (store->ephemeral_tail_truncate &&
+               store->live_bytes <= kLiveTailMaxBytes &&
                (store->max_extent_end > kLiveTailMaxBytes ||
                 freed_off + (uint64_t)freed_len >= store->max_extent_end ||
                 (cur_prealloc > store->max_extent_end &&
@@ -4067,15 +4098,41 @@ int mf_kvstore_erase(mf_kvstore_t* store, const mf_kv_key_v1* key) {
         kv_free_extents_invalidate_range_locked(store, live_tail,
                                                 UINT64_MAX - live_tail);
       }
-      if (store->ephemeral_tail_truncate && cur_prealloc > live_tail &&
+      if (cur_prealloc > live_tail &&
           (cur_prealloc - live_tail) >= kLiveTailShrinkMin) {
         should_truncate = 1;
+        cached_target_tail = live_tail;
       }
     }
   }
+  if (should_truncate && pthread_mutex_trylock(&store->prealloc_mu) == 0) {
+    /* Fast path: trylock avoided unlocking/relocking mu and a second O(N) live-tail scan. */
+    if (mf_blockio_truncate_to(store->write_bio[0], cached_target_tail) == 0) {
+      __atomic_store_n(&store->seg_preallocated_bytes, cached_target_tail,
+                       __ATOMIC_RELEASE);
+      if (store->write_head > cached_target_tail) {
+        store->write_head = cached_target_tail;
+      }
+      if (store->max_extent_end > cached_target_tail) {
+        store->max_extent_end = cached_target_tail;
+      }
+      if (cached_target_tail == 0ULL) {
+        store->seg_was_tail_truncated = 0U;
+        store->free_slot_hint = 0U;
+        kv_free_extents_clear_locked(store);
+      } else {
+        store->seg_was_tail_truncated = 1U;
+        kv_free_extents_invalidate_range_locked(store, cached_target_tail,
+                                                UINT64_MAX - cached_target_tail);
+      }
+    }
+    pthread_mutex_unlock(&store->mu);
+    pthread_mutex_unlock(&store->prealloc_mu);
+    return MF_KV_OK;
+  }
   pthread_mutex_unlock(&store->mu);
   if (should_truncate) {
-    /* STRICT global lock order: prealloc_mu -> mu (matching kv_maybe_preallocate_seg). */
+    /* Contended fallback preserving STRICT global lock order: prealloc_mu -> mu. */
     pthread_mutex_lock(&store->prealloc_mu);
     pthread_mutex_lock(&store->mu);
     if (store->ephemeral_no_crc && !store->read_only_active &&

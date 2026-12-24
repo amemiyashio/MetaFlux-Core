@@ -1386,10 +1386,10 @@ static void test_concurrent_dual_lane_2r_2w_16mib_stress(void) {
 }
 
 static void test_concurrent_4r_3w_and_large_cap(void) {
-  /* Phase 1: Default segment_cap_bytes unblocks >64 GiB up to 128 GiB, bounded by disk_quota. */
+  /* Phase 1: Default segment_cap_bytes unblocks >128 GiB up to 256 GiB, bounded by disk_quota. */
   {
     char dir[256];
-    assert(make_temp_dir(dir, sizeof(dir), "cap128g") != NULL);
+    assert(make_temp_dir(dir, sizeof(dir), "cap160g") != NULL);
 
     mf_nvme_optimal_config_v1 cfg =
         make_test_cfg(MF_NVME_HEALTH_HEALTHY, MF_NVME_TIER_FULL_TIERED);
@@ -1403,8 +1403,29 @@ static void test_concurrent_4r_3w_and_large_cap(void) {
     assert(mf_kvstore_open(&opts, &store) == MF_KV_OK);
     mf_kvstore_stats_t st;
     mf_kvstore_get_stats(store, &st);
-    assert(st.segment_cap_bytes == 128ULL * 1024ULL * 1024ULL * 1024ULL);
+    assert(st.segment_cap_bytes == 160ULL * 1024ULL * 1024ULL * 1024ULL);
     assert(st.disk_quota_bytes == 160ULL * 1024ULL * 1024ULL * 1024ULL);
+    mf_kvstore_close(store);
+    cleanup_dir(dir);
+  }
+  {
+    char dir[256];
+    assert(make_temp_dir(dir, sizeof(dir), "cap256g") != NULL);
+
+    mf_nvme_optimal_config_v1 cfg =
+        make_test_cfg(MF_NVME_HEALTH_HEALTHY, MF_NVME_TIER_FULL_TIERED);
+    cfg.disk_quota_bytes = 320ULL * 1024ULL * 1024ULL * 1024ULL;
+    cfg.daily_write_budget_bytes = 512ULL * 1024ULL * 1024ULL * 1024ULL;
+    mf_kvstore_opts_t opts;
+    mf_kvstore_opts_init_default(&opts, dir);
+    opts.explicit_config = &cfg;
+
+    mf_kvstore_t* store = NULL;
+    assert(mf_kvstore_open(&opts, &store) == MF_KV_OK);
+    mf_kvstore_stats_t st;
+    mf_kvstore_get_stats(store, &st);
+    assert(st.segment_cap_bytes == 256ULL * 1024ULL * 1024ULL * 1024ULL);
+    assert(st.disk_quota_bytes == 320ULL * 1024ULL * 1024ULL * 1024ULL);
     mf_kvstore_close(store);
     cleanup_dir(dir);
   }
@@ -2222,8 +2243,14 @@ static void test_64gib_reserve_cap_unlocks_128gib_quota(void) {
   mf_nvme_optimal_config_v1 cfg;
   mf_nvme_analyze_optimal_config(&info, NULL, MF_NVME_HEALTH_HEALTHY, 0ULL, &bounds, &cfg);
   /* reserve = max(32 GiB, min(15% * 950 GiB, 64 GiB)) = 64 GiB;
-   * usable = 254 - 64 = 190 GiB; 75% * 190 = 142.5 GiB -> capped at 128 GiB! */
-  assert(cfg.disk_quota_bytes == 128ULL * kGiB);
+   * usable = 254 - 64 = 190 GiB; 75% * 190 = 142.5 GiB (now unblocked past 128 GiB!). */
+  assert(cfg.disk_quota_bytes == (190ULL * kGiB / 4ULL) * 3ULL);
+
+  /* Very large free space (450 GiB free): usable = 386 GiB; 75% = 289.5 GiB -> capped at 256 GiB! */
+  info.fs_avail_bytes = 450ULL * kGiB;
+  mf_nvme_analyze_optimal_config(&info, NULL, MF_NVME_HEALTH_HEALTHY, 0ULL, &bounds, &cfg);
+  assert(cfg.disk_quota_bytes == 256ULL * kGiB);
+  info.fs_avail_bytes = 254ULL * kGiB;
 
   /* Smaller drive (200 GiB total, 100 GiB free): 15% = 30 GiB < 32 GiB floor -> reserve = 32 GiB,
    * usable = 68 GiB -> 75% * 68 = 51 GiB. */
@@ -4177,6 +4204,163 @@ static void test_batch124_8r_lanes_multi_tail_rewind_and_live_tail_shrink(void) 
   }
 }
 
+static void test_batch125_wave_read_erase_no_scan_and_ext_segregation(void) {
+  /* 1. Ephemeral wave-batched submit/finish reads (32 MiB aligned + 20 MiB + 1337 B tail)
+   *    plus METAFLUX_NVME_TRUNCATE_TAIL=0 skipping live-tail shrink cleanly. */
+  {
+    char dir[256];
+    assert(make_temp_dir(dir, sizeof(dir), "b125nt") != NULL);
+    setenv("METAFLUX_NVME_TRUNCATE_TAIL", "0", 1);
+
+    const uint64_t kCap1G = 1024ULL * 1024ULL * 1024ULL;
+    const uint32_t k32M = 32U * 1024U * 1024U;
+    const uint32_t k4M = 4U * 1024U * 1024U;
+    const uint32_t k20M_tail = (20U * 1024U * 1024U) + 1337U;
+    const size_t k20M_cap = align_up_4k(k20M_tail);
+
+    mf_nvme_optimal_config_v1 cfg =
+        make_test_cfg(MF_NVME_HEALTH_HEALTHY, MF_NVME_TIER_FULL_TIERED);
+    cfg.disk_quota_bytes = kCap1G;
+    cfg.daily_write_budget_bytes = 8192ULL * 1024ULL * 1024ULL;
+    mf_kvstore_opts_t opts;
+    mf_kvstore_opts_init_default(&opts, dir);
+    opts.explicit_config = &cfg;
+    opts.override_disk_quota_bytes = kCap1G;
+    opts.segment_cap_bytes = kCap1G;
+    opts.override_daily_write_budget_bytes = 8192ULL * 1024ULL * 1024ULL;
+    opts.ephemeral_no_crc = 1U;
+
+    mf_kvstore_t* store = NULL;
+    assert(mf_kvstore_open(&opts, &store) == MF_KV_OK);
+
+    void* src = NULL;
+    void* dst = NULL;
+    assert(posix_memalign(&src, 4096U, k32M) == 0 && src != NULL);
+    assert(posix_memalign(&dst, 4096U, k32M) == 0 && dst != NULL);
+
+    mf_kv_key_v1 k_anc = mf_kvstore_make_key(MF_KV_NS_MOE_EXPERT, 0xB1250ULL, "an", 2, 0, 0, 0);
+    mf_kv_key_v1 k_32 = mf_kvstore_make_key(MF_KV_NS_MOE_EXPERT, 0xB1250ULL, "32", 2, 1, 0, 0);
+    mf_kv_key_v1 k_tl = mf_kvstore_make_key(MF_KV_NS_MOE_EXPERT, 0xB1250ULL, "tl", 2, 2, 0, 0);
+
+    fill_gen_pattern((uint8_t*)src, k4M, 0x21U);
+    assert(mf_kvstore_put_aligned(store, &k_anc, src, k4M) == MF_KV_OK);
+    fill_gen_pattern((uint8_t*)src, k32M, 0x42U);
+    assert(mf_kvstore_put_aligned(store, &k_32, src, k32M) == MF_KV_OK);
+    fill_gen_pattern((uint8_t*)src, k20M_tail, 0x63U);
+    assert(mf_kvstore_put_aligned(store, &k_tl, src, k20M_tail) == MF_KV_OK);
+
+    uint32_t got = 0U;
+    memset(dst, 0, k32M);
+    assert(mf_kvstore_get_aligned(store, &k_32, dst, k32M, &got) == MF_KV_OK);
+    fill_gen_pattern((uint8_t*)src, k32M, 0x42U);
+    assert(got == k32M && memcmp(src, dst, k32M) == 0);
+
+    /* Exact-cap tail wave read via mf_blockio_submit + mf_blockio_finish */
+    memset(dst, 0xCC, k20M_cap);
+    assert(mf_kvstore_get_aligned(store, &k_tl, dst, k20M_tail, &got) == MF_KV_OK);
+    fill_gen_pattern((uint8_t*)src, k20M_tail, 0x63U);
+    assert(got == k20M_tail && memcmp(src, dst, k20M_tail) == 0);
+    assert(((const uint8_t*)dst)[k20M_tail] == 0xCCU);
+
+    /* With METAFLUX_NVME_TRUNCATE_TAIL=0, non-empty erase skips live-tail truncate scan. */
+    assert(mf_kvstore_erase(store, &k_tl) == MF_KV_OK);
+    assert(mf_kvstore_erase(store, &k_32) == MF_KV_OK);
+    char seg_path[512];
+    snprintf(seg_path, sizeof(seg_path), "%s/kvstore.seg", dir);
+    struct stat seg_st;
+    assert(stat(seg_path, &seg_st) == 0 && (uint64_t)seg_st.st_size == kCap1G);
+
+    /* Live anchor remains bit-exact; erasing final entry still truncates empty store to 0. */
+    assert(mf_kvstore_get_aligned(store, &k_anc, dst, k4M, &got) == MF_KV_OK);
+    fill_gen_pattern((uint8_t*)src, k4M, 0x21U);
+    assert(got == k4M && memcmp(src, dst, k4M) == 0);
+    assert(mf_kvstore_erase(store, &k_anc) == MF_KV_OK);
+    assert(stat(seg_path, &seg_st) == 0 && seg_st.st_size == 0);
+
+    unsetenv("METAFLUX_NVME_TRUNCATE_TAIL");
+    free(dst);
+    free(src);
+    mf_kvstore_close(store);
+    cleanup_dir(dir);
+  }
+
+  /* 2. Extent segregation guard: a 2 MiB write MUST NOT shatter a 16 MiB free extent
+   *    while write_head < 75% of segment_cap_bytes, so a subsequent 16 MiB write reuses offset 0! */
+  {
+    char dir[256];
+    assert(make_temp_dir(dir, sizeof(dir), "b125seg") != NULL);
+
+    const uint64_t kCap128M = 128ULL * 1024ULL * 1024ULL;
+    const uint32_t k16M = 16U * 1024U * 1024U;
+    const uint32_t k2M = 2U * 1024U * 1024U;
+
+    mf_nvme_optimal_config_v1 cfg =
+        make_test_cfg(MF_NVME_HEALTH_HEALTHY, MF_NVME_TIER_FULL_TIERED);
+    cfg.disk_quota_bytes = kCap128M;
+    cfg.daily_write_budget_bytes = 8192ULL * 1024ULL * 1024ULL;
+    mf_kvstore_opts_t opts;
+    mf_kvstore_opts_init_default(&opts, dir);
+    opts.explicit_config = &cfg;
+    opts.override_disk_quota_bytes = kCap128M;
+    opts.segment_cap_bytes = kCap128M;
+    opts.override_daily_write_budget_bytes = 8192ULL * 1024ULL * 1024ULL;
+    opts.ephemeral_no_crc = 1U;
+
+    mf_kvstore_t* store = NULL;
+    assert(mf_kvstore_open(&opts, &store) == MF_KV_OK);
+
+    void* src = NULL;
+    void* dst = NULL;
+    assert(posix_memalign(&src, 4096U, k16M) == 0 && src != NULL);
+    assert(posix_memalign(&dst, 4096U, k16M) == 0 && dst != NULL);
+
+    mf_kv_key_v1 k0 = mf_kvstore_make_key(MF_KV_NS_MOE_EXPERT, 0xB1251ULL, "k0", 2, 0, 0, 0);
+    mf_kv_key_v1 k1 = mf_kvstore_make_key(MF_KV_NS_MOE_EXPERT, 0xB1251ULL, "k1", 2, 1, 0, 0);
+    mf_kv_key_v1 ks = mf_kvstore_make_key(MF_KV_NS_MOE_EXPERT, 0xB1251ULL, "ks", 2, 2, 0, 0);
+    mf_kv_key_v1 kb = mf_kvstore_make_key(MF_KV_NS_MOE_EXPERT, 0xB1251ULL, "kb", 2, 3, 0, 0);
+
+    fill_gen_pattern((uint8_t*)src, k16M, 0x11U);
+    assert(mf_kvstore_put_aligned(store, &k0, src, k16M) == MF_KV_OK);
+    fill_gen_pattern((uint8_t*)src, k16M, 0x22U);
+    assert(mf_kvstore_put_aligned(store, &k1, src, k16M) == MF_KV_OK);
+    /* Free [0..16M) while k1 pins write_head at 32M (< 75% of 128M). */
+    assert(mf_kvstore_erase(store, &k0) == MF_KV_OK);
+
+    /* Put 2 MiB ks: MUST append at 32M instead of shattering [0..16M)! */
+    fill_gen_pattern((uint8_t*)src, k2M, 0x77U);
+    assert(mf_kvstore_put_aligned(store, &ks, src, k2M) == MF_KV_OK);
+
+    /* Put 16 MiB kb: MUST land at exact offset 0! */
+    fill_gen_pattern((uint8_t*)src, k16M, 0x99U);
+    assert(mf_kvstore_put_aligned(store, &kb, src, k16M) == MF_KV_OK);
+
+    char seg_path[512];
+    snprintf(seg_path, sizeof(seg_path), "%s/kvstore.seg", dir);
+    int sfd = open(seg_path, O_RDONLY);
+    assert(sfd >= 0);
+    uint8_t sample[64];
+    uint8_t expect[64];
+    assert(pread(sfd, sample, sizeof(sample), (off_t)0) == (ssize_t)sizeof(sample));
+    fill_gen_pattern(expect, sizeof(expect), 0x99U);
+    assert(memcmp(sample, expect, sizeof(sample)) == 0);
+    assert(pread(sfd, sample, sizeof(sample), (off_t)(32ULL * 1024ULL * 1024ULL)) ==
+           (ssize_t)sizeof(sample));
+    fill_gen_pattern(expect, sizeof(expect), 0x77U);
+    assert(memcmp(sample, expect, sizeof(sample)) == 0);
+    close(sfd);
+
+    uint32_t got = 0U;
+    assert(mf_kvstore_get_aligned(store, &kb, dst, k16M, &got) == MF_KV_OK);
+    fill_gen_pattern((uint8_t*)src, k16M, 0x99U);
+    assert(got == k16M && memcmp(src, dst, k16M) == 0);
+
+    free(dst);
+    free(src);
+    mf_kvstore_close(store);
+    cleanup_dir(dir);
+  }
+}
+
 int main(void) {
   test_roundtrip_and_restart_persistence();
   test_quota_lru_and_tbw_budget_trip();
@@ -4201,6 +4385,7 @@ int main(void) {
   test_batch122_ephemeral_coalesce_rewind_split_overlap_bypass();
   test_batch123_ordered_reservation_and_empty_truncate();
   test_batch124_8r_lanes_multi_tail_rewind_and_live_tail_shrink();
+  test_batch125_wave_read_erase_no_scan_and_ext_segregation();
   printf("metaflux.transport.kvstore.unit: ALL PASSED\n");
   return 0;
 }

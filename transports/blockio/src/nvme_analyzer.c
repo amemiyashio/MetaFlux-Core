@@ -67,7 +67,7 @@ void mf_nvme_analyze_optimal_config(const mf_nvme_device_info_v1* info,
   if (!b.max_write_qd) b.max_write_qd = 8U;
   if (!b.min_free_disk_pct) b.min_free_disk_pct = 15U;
   if (!b.min_free_disk_bytes) b.min_free_disk_bytes = UINT64_C(32) * 1024ULL * 1024ULL * 1024ULL;
-  if (!b.max_disk_quota_bytes) b.max_disk_quota_bytes = UINT64_C(128) * 1024ULL * 1024ULL * 1024ULL;
+  if (!b.max_disk_quota_bytes) b.max_disk_quota_bytes = UINT64_C(256) * 1024ULL * 1024ULL * 1024ULL;
   if (!b.max_daily_write_bytes) b.max_daily_write_bytes = UINT64_C(512) * 1024ULL * 1024ULL * 1024ULL;
 
   memset(out_cfg, 0, sizeof(*out_cfg));

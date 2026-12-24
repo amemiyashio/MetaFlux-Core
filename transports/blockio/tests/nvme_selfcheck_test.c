@@ -85,6 +85,9 @@ static void test_analyzer_sn7100_profile(void) {
   assert(cfg.fixed_buffer_budget_bytes <= 4U * 1024U * 1024U); /* <= 8 MiB / 2 */
   assert(cfg.use_sqpoll == 0U);
   assert(cfg.dma_mode == MF_NVME_DMA_IMPORTED_HOST);
+  assert(bounds.min_free_disk_pct == 15U);
+  assert(bounds.min_free_disk_bytes == UINT64_C(32) * 1024ULL * 1024ULL * 1024ULL);
+  assert(bounds.max_disk_quota_bytes == UINT64_C(256) * 1024ULL * 1024ULL * 1024ULL);
   assert(cfg.disk_quota_bytes <= bounds.max_disk_quota_bytes);
   assert(cfg.hot_pool_bytes >= 512ULL * 1024ULL * 1024ULL);
   assert(cfg.hot_pool_bytes <= 8ULL * 1024ULL * 1024ULL * 1024ULL);

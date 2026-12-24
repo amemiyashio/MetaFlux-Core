@@ -348,7 +348,7 @@ int mf_nvme_resolve_runtime_config(const mf_nvme_resolve_opts_t* opts,
       }
       if (!b.min_free_disk_pct) b.min_free_disk_pct = 15U;
       if (!b.min_free_disk_bytes) b.min_free_disk_bytes = UINT64_C(32) * 1024ULL * 1024ULL * 1024ULL;
-      if (!b.max_disk_quota_bytes) b.max_disk_quota_bytes = UINT64_C(128) * 1024ULL * 1024ULL * 1024ULL;
+      if (!b.max_disk_quota_bytes) b.max_disk_quota_bytes = UINT64_C(256) * 1024ULL * 1024ULL * 1024ULL;
       if (!b.max_daily_write_bytes) b.max_daily_write_bytes = UINT64_C(512) * 1024ULL * 1024ULL * 1024ULL;
       if (live_health == MF_NVME_HEALTH_READ_ONLY_ONLY ||
           rep.config.health_state == MF_NVME_HEALTH_READ_ONLY_ONLY) {
