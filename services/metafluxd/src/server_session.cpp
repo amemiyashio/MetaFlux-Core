@@ -1038,16 +1038,19 @@ void NvmeSpiller::worker_loop() noexcept {
         if (queued == 0U) {
           return false;
         }
-        // Adaptive tiered write concurrency under recent NVMe read activity (< 20 ms):
-        // allow >= 2 writers immediately when queued >= 1 and all kWorkerCount (4) once
-        // writing + queued >= 3 so AdamW dirty writes never saturate the queue.
+        // Smooth writer concurrency under active NVMe reads (< 5 ms):
+        // 2 writers while pending < 12, 3 while < 18, all 4 (kWorkerCount) at >= 18
+        // or whenever reads have been idle for >= 5 ms.
+        const std::size_t pending_total = writing + queued;
         const std::size_t allowed_writers =
-            ((writing + queued) >= 3U) ? kWorkerCount : std::size_t{2U};
+            (pending_total < 12U)
+                ? std::size_t{2U}
+                : ((pending_total < 18U) ? std::size_t{3U} : kWorkerCount);
         if (writing >= allowed_writers && last_read_ns_ != nullptr) {
           const std::uint64_t lr = last_read_ns_->load(std::memory_order_relaxed);
           if (lr != 0U) {
             const std::uint64_t now = monotonic_time_ns();
-            if (now >= lr && (now - lr) < UINT64_C(20000000)) {
+            if (now >= lr && (now - lr) < UINT64_C(5000000)) {
               return false;
             }
           }
@@ -2040,6 +2043,8 @@ void Session::enqueue_prefetch_candidates(
   const std::size_t cand_count = candidates.size();
   const std::size_t dirty_spill_pf_cap = std::min<std::size_t>(
       max_slots, std::max<std::size_t>({std::size_t{2U}, active_stream_count, cand_count}));
+  const std::size_t retire_pf_limit = std::min<std::size_t>(
+      max_slots, std::max<std::size_t>(std::size_t{2U}, active_stream_count));
   const std::size_t min_pf_wait = std::min<std::size_t>(
       dirty_spill_pf_cap,
       std::min<std::size_t>(NvmePrefetcher::kWorkerCount,
@@ -2061,44 +2066,138 @@ void Session::enqueue_prefetch_candidates(
         break;
       }
     }
-    // 1. Evict clean unpinned L2 victims (0-byte I/O) FIRST before evicting prefetch slots!
+    // 1. Evict zero-wait L2 victims FIRST before evicting prefetch slots, preferring
+    //    sized_clean > sized_borrowed > small_clean so one 16 MiB slab is chosen over
+    //    evicting 8 x 2 MiB small activation blocks!
     while (l2_used_bytes_ + nvme_prefetcher_.reserved_bytes() + cand.logical_bytes >
            nvme_policy_.l2_budget_bytes) {
-      Object* clean_victim = nullptr;
+      if (nvme_spiller_.completed_slot_count() > 0U) {
+        reap_completed_spills();
+      }
+      const std::uint64_t total_needed =
+          l2_used_bytes_ + nvme_prefetcher_.reserved_bytes() + cand.logical_bytes;
+      if (total_needed <= nvme_policy_.l2_budget_bytes) {
+        break;
+      }
+      const std::uint64_t rem_needed = total_needed - nvme_policy_.l2_budget_bytes;
+      const bool can_promote_borrowed = nvme_async_spill_enabled_ && nvme_spiller_.enabled();
+      Object* sized_clean = nullptr;
+      Object* sized_borrowed = nullptr;
+      Object* small_clean = nullptr;
       bool has_pinned_clean = false;
       for (Object* obj : l2_resident_objects_) {
         if (obj == nullptr || !obj->alive || obj->kind != ObjectKind::kDeviceMemory ||
             is_excluded(obj->id) || obj->memory_tier != MemoryTier::kL2ZeroCopy ||
-            obj->nvme_dirty || !obj->nvme_spilled || obj->nvme_spill_in_flight ||
             obj->logical_byte_size < nvme_policy_.min_tier_bytes || !obj->l2_host_slab.valid()) {
           continue;
         }
+        const bool is_clean = !obj->nvme_dirty && obj->nvme_spilled && !obj->nvme_spill_in_flight;
         if (obj->tier_pin_count != 0U) {
-          has_pinned_clean = true;
+          if (is_clean) {
+            has_pinned_clean = true;
+          }
           continue;
         }
-        if (clean_victim == nullptr || obj->tier_lru_tick < clean_victim->tier_lru_tick) {
-          clean_victim = obj;
+        if (is_clean) {
+          if (obj->logical_byte_size >= rem_needed) {
+            if (sized_clean == nullptr || obj->tier_lru_tick < sized_clean->tier_lru_tick) {
+              sized_clean = obj;
+            }
+          } else if (small_clean == nullptr || obj->tier_lru_tick < small_clean->tier_lru_tick) {
+            small_clean = obj;
+          }
+        } else if (can_promote_borrowed && obj->nvme_spill_in_flight &&
+                   obj->logical_byte_size >= rem_needed && !is_in_keep(obj->id)) {
+          if (sized_borrowed == nullptr || obj->tier_lru_tick < sized_borrowed->tier_lru_tick) {
+            sized_borrowed = obj;
+          }
         }
       }
-      if (clean_victim == nullptr) {
-        if (has_pinned_clean && nvme_prefetcher_.active_slot_count() < max_slots &&
-            in_flight_launches_.size() > min_keep_in_flight && retire_oldest_in_flight_launch()) {
+      if (sized_clean != nullptr) {
+        const std::uint64_t vsz = sized_clean->logical_byte_size;
+        L2SlabPool::Entry recycled;
+        recycled.slab = std::move(sized_clean->l2_host_slab);
+        recycled.device_buffer = std::move(sized_clean->device_buffer);
+        sized_clean->memory_tier = MemoryTier::kL3Nvme;
+        track_l2_exit(sized_clean);
+        l2_used_bytes_ = (l2_used_bytes_ >= vsz) ? (l2_used_bytes_ - vsz) : 0U;
+        l3_used_bytes_ += vsz;
+        ++tier_stats_.l3_clean_evicts;
+        ++tier_stats_.zero_sync_evicts;
+        recycle_l2_entry(std::move(recycled));
+        continue;
+      }
+      if (sized_borrowed != nullptr) {
+        const std::uint64_t vsz = sized_borrowed->logical_byte_size;
+        invalidate_object_prefetch(sized_borrowed->id,
+                                   static_cast<std::uint32_t>(sized_borrowed->generation));
+        L2SlabPool::Entry spill_entry;
+        spill_entry.slab = std::move(sized_borrowed->l2_host_slab);
+        spill_entry.device_buffer = std::move(sized_borrowed->device_buffer);
+        bool already_done = false;
+        bool wrote_ok = false;
+        if (nvme_spiller_.promote_borrowed_to_evict(
+                sized_borrowed->id, static_cast<std::uint32_t>(sized_borrowed->generation),
+                spill_entry, already_done, wrote_ok)) {
+          if (!already_done) {
+            record_first_spill_markov(*sized_borrowed);
+            sized_borrowed->memory_tier = MemoryTier::kL3Nvme;
+            sized_borrowed->nvme_spill_in_flight = true;
+            track_l2_exit(sized_borrowed);
+            l2_used_bytes_ = (l2_used_bytes_ >= vsz) ? (l2_used_bytes_ - vsz) : 0U;
+            l3_used_bytes_ += vsz;
+            ++tier_stats_.zero_sync_evicts;
+            continue;
+          }
+          if (wrote_ok) {
+            record_first_spill_markov(*sized_borrowed);
+            sized_borrowed->nvme_spill_in_flight = false;
+            sized_borrowed->nvme_spilled = true;
+            sized_borrowed->nvme_dirty = false;
+            sized_borrowed->nvme_zero_backed = false;
+            sized_borrowed->memory_tier = MemoryTier::kL3Nvme;
+            track_l2_exit(sized_borrowed);
+            l2_used_bytes_ = (l2_used_bytes_ >= vsz) ? (l2_used_bytes_ - vsz) : 0U;
+            l3_used_bytes_ += vsz;
+            ++tier_stats_.l3_spills;
+            ++tier_stats_.async_spills;
+            ++tier_stats_.zero_sync_evicts;
+            recycle_l2_entry(std::move(spill_entry));
+            continue;
+          }
+          sized_borrowed->l2_host_slab = std::move(spill_entry.slab);
+          sized_borrowed->device_buffer = std::move(spill_entry.device_buffer);
+          sized_borrowed->nvme_spill_in_flight = false;
+          sized_borrowed->nvme_dirty = true;
           continue;
         }
-        break;
+        sized_borrowed->l2_host_slab = std::move(spill_entry.slab);
+        sized_borrowed->device_buffer = std::move(spill_entry.device_buffer);
+        reap_completed_spills();
+        if (sized_borrowed->nvme_spill_in_flight) {
+          break;
+        }
+        continue;
       }
-      const std::uint64_t vsz = clean_victim->logical_byte_size;
-      L2SlabPool::Entry recycled;
-      recycled.slab = std::move(clean_victim->l2_host_slab);
-      recycled.device_buffer = std::move(clean_victim->device_buffer);
-      clean_victim->memory_tier = MemoryTier::kL3Nvme;
-      track_l2_exit(clean_victim);
-      l2_used_bytes_ = (l2_used_bytes_ >= vsz) ? (l2_used_bytes_ - vsz) : 0U;
-      l3_used_bytes_ += vsz;
-      ++tier_stats_.l3_clean_evicts;
-      ++tier_stats_.zero_sync_evicts;
-      recycle_l2_entry(std::move(recycled));
+      if (small_clean != nullptr) {
+        const std::uint64_t vsz = small_clean->logical_byte_size;
+        L2SlabPool::Entry recycled;
+        recycled.slab = std::move(small_clean->l2_host_slab);
+        recycled.device_buffer = std::move(small_clean->device_buffer);
+        small_clean->memory_tier = MemoryTier::kL3Nvme;
+        track_l2_exit(small_clean);
+        l2_used_bytes_ = (l2_used_bytes_ >= vsz) ? (l2_used_bytes_ - vsz) : 0U;
+        l3_used_bytes_ += vsz;
+        ++tier_stats_.l3_clean_evicts;
+        ++tier_stats_.zero_sync_evicts;
+        recycle_l2_entry(std::move(recycled));
+        continue;
+      }
+      if (has_pinned_clean && nvme_prefetcher_.active_slot_count() < retire_pf_limit &&
+          in_flight_launches_.size() > min_keep_in_flight && retire_oldest_in_flight_launch()) {
+        continue;
+      }
+      break;
     }
     // 2. Evict stale prefetch slots only if still short on L2 budget.
     while (l2_used_bytes_ + nvme_prefetcher_.reserved_bytes() + cand.logical_bytes >
@@ -2197,12 +2296,12 @@ void Session::enqueue_prefetch_candidates(
             victim = sized_clean_v;
             break;
           }
-          if (fallback_clean_v != nullptr && unpinned_total >= rem_needed) {
-            victim = fallback_clean_v;
-            break;
-          }
           if (sized_borrowed_v != nullptr) {
             victim = sized_borrowed_v;
+            break;
+          }
+          if (fallback_clean_v != nullptr && unpinned_total >= rem_needed) {
+            victim = fallback_clean_v;
             break;
           }
           if (fallback_borrowed_v != nullptr && unpinned_total >= rem_needed) {
@@ -2217,8 +2316,8 @@ void Session::enqueue_prefetch_candidates(
             victim = fallback_dirty_v;
             break;
           }
-          if (has_pinned_evictable && in_flight_launches_.size() > min_keep_in_flight &&
-              retire_oldest_in_flight_launch()) {
+          if (has_pinned_evictable && nvme_prefetcher_.active_slot_count() < retire_pf_limit &&
+              in_flight_launches_.size() > min_keep_in_flight && retire_oldest_in_flight_launch()) {
             continue;
           }
           break;
@@ -3006,10 +3105,10 @@ void Session::evict_l2_to_l3(std::uint64_t needed_bytes, std::uint64_t exclude_i
     Object* victim =
         (sized_clean_victim != nullptr)
             ? sized_clean_victim
-            : ((clean_victim != nullptr)
-                   ? clean_victim
-                   : ((sized_borrowed_victim != nullptr)
-                          ? sized_borrowed_victim
+            : ((sized_borrowed_victim != nullptr)
+                   ? sized_borrowed_victim
+                   : ((clean_victim != nullptr)
+                          ? clean_victim
                           : ((borrowed_victim != nullptr)
                                  ? borrowed_victim
                                  : ((sized_dirty_victim != nullptr) ? sized_dirty_victim
@@ -3220,7 +3319,7 @@ void Session::proactive_writeback_cold_dirty_l2(std::span<const std::uint64_t> e
   std::array<Object*, 4U> coldest{nullptr, nullptr, nullptr, nullptr};
   const std::uint64_t large_slab_threshold = l2_budget / UINT64_C(16);
   const std::uint64_t cur_clock = tier_clock_;
-  constexpr std::uint64_t kColdSmallIdleTicks = UINT64_C(16);
+  constexpr std::uint64_t kColdSmallIdleTicks = UINT64_C(64);
   auto is_colder = [large_slab_threshold, cur_clock](const Object* a,
                                                      const Object* b) noexcept -> bool {
     const bool a_prio = (a->logical_byte_size >= large_slab_threshold) ||
@@ -3364,7 +3463,7 @@ mf_shared_status_v1 Session::ensure_object_resident(
         UINT64_C(2) * UINT64_C(1024) * UINT64_C(1024),
         nvme_policy_.l1_budget_bytes / UINT64_C(8));
     const bool hot_small_l1_promote =
-        (sz <= hot_small_cap) && (object.tier_touch_count >= 3U);
+        (sz <= hot_small_cap) && (object.tier_touch_count >= 16U);
     if ((!for_write || hot_small_l1_promote) && !object.nvme_spill_in_flight &&
         object.tier_touch_count >= 2U && object.tier_pin_count == 0U &&
         sz >= nvme_policy_.min_tier_bytes &&
@@ -3846,7 +3945,7 @@ mf_shared_status_v1 Session::add_owned_object(ObjectKind kind, std::uint64_t byt
         const bool direct_l2_bypass =
             large_cold_alloc &&
             (l1_used_bytes_ + byte_count > nvme_policy_.l1_budget_bytes) &&
-            (consecutive_cold_tier_allocs_ >= 2U);
+            (consecutive_cold_tier_allocs_ >= 2U || l3_used_bytes_ > 0U);
         if (!direct_l2_bypass && byte_count <= nvme_policy_.l1_budget_bytes) {
           evict_l1_to_l2(byte_count);
           if (l1_used_bytes_ + byte_count <= nvme_policy_.l1_budget_bytes) {
@@ -4952,11 +5051,13 @@ mf_shared_status_v1 Session::pump_once() noexcept {
   }
 
   // Drain in-flight GPU batches ONLY for commands with ordering or memory visibility
-  // dependency on GPU work (COPY / FREE / SYNC / EVENT / UNLOAD). Pure ring commands
-  // (NOOP / MEMORY_ALLOC / MODULE_LOAD) and LAUNCH overlap without stalling the GPU!
+  // dependency on GPU work (COPY / SYNC / EVENT / UNLOAD). Pure ring commands
+  // (NOOP / MEMORY_ALLOC / MODULE_LOAD), unpinned MEMORY_FREE (release_object drains
+  // if object->tier_pin_count != 0U), and LAUNCH overlap without stalling the GPU!
   const bool requires_gpu_drain =
       command.opcode != MF_RING_OPCODE_LAUNCH &&
       command.opcode != MF_RING_OPCODE_MEMORY_ALLOC &&
+      command.opcode != MF_RING_OPCODE_MEMORY_FREE &&
       command.opcode != MF_RING_OPCODE_MODULE_LOAD &&
       command.opcode != MF_RING_OPCODE_NOOP;
   if (requires_gpu_drain && !in_flight_launches_.empty()) {
@@ -5117,6 +5218,8 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
   CdevDataPlaneWorker cdev_worker(*this);
 #endif
   std::uint32_t hot_ring_streak = 0U;
+  std::uint32_t gpu_coalesce_rounds = 0U;
+  std::uint64_t last_async_flushes = tier_stats_.async_flushes;
   while (shutdown_requested == 0 && !stop_token.stop_requested()) {
     if (tombstone_deadline_expired()) {
       return;
@@ -5147,12 +5250,79 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
       break;
     }
 
-    // Flush any accumulated async GPU command batch as soon as the submission
-    // ring burst empties, reap completed background NVMe spills, and non-blockingly
-    // retire completed GPU tickets.
+    // Reap completed background NVMe spills and check if an open GPU command batch can
+    // coalesce across interleaved control packets or brief inter-launch gaps before flushing.
     reap_completed_spills();
+    if (tier_stats_.async_flushes != last_async_flushes) {
+      last_async_flushes = tier_stats_.async_flushes;
+      gpu_coalesce_rounds = 0U;
+    }
+    const bool tombstoned = process_tombstoned();
+    const bool can_ring_wait = !observer_ && !pending_completion_.has_value() && !tombstoned
+#if METAFLUX_DAEMON_CDEV_BACKEND
+                               && !cdev_worker_
+#endif
+                               ;
+    if (gpu_batch_dirty_ && !pending_l2_flush_ && !tombstoned && !pending_completion_.has_value() &&
+        in_flight_launches_.size() < kMaxInFlightGpuLaunches) {
+      pollfd ctrl_poll{.fd = peer_.get(), .events = POLLIN, .revents = 0};
+      int ctrl_ready = -1;
+      do {
+        ctrl_ready = poll(&ctrl_poll, 1U, 0);
+      } while (ctrl_ready < 0 && errno == EINTR && shutdown_requested == 0);
+      if (ctrl_ready < 0 || (ctrl_poll.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+        flush_gpu_batch_if_dirty();
+        return;
+      }
+      if (ctrl_ready > 0 && (ctrl_poll.revents & POLLIN) != 0 && gpu_coalesce_rounds < 8U) {
+        ReceivedPacket packet;
+        const PacketStatus packet_status = receive_packet(peer_.get(), 1U, packet);
+        if (packet_status != PacketStatus::kOk || !handle_control_packet(std::move(packet))) {
+          flush_gpu_batch_if_dirty();
+          return;
+        }
+        if (!gpu_batch_dirty_) {
+          last_async_flushes = tier_stats_.async_flushes;
+          gpu_coalesce_rounds = 0U;
+          continue;
+        }
+        pollfd more_ctrl{.fd = peer_.get(), .events = POLLIN, .revents = 0};
+        const int more_ready = poll(&more_ctrl, 1U, 0);
+        if (can_ring_wait && !(more_ready > 0 && (more_ctrl.revents & POLLIN) != 0)) {
+          (void)mf_client_ring_wait_readable_v1(&submission_, UINT64_C(20000));
+        }
+        ++gpu_coalesce_rounds;
+        continue;
+      }
+      if (unflushed_l2_launches_ == 0U && can_ring_wait && gpu_coalesce_rounds < 4U) {
+        if (mf_client_ring_wait_readable_v1(&submission_, UINT64_C(25000)) == MF_SHARED_SUCCESS) {
+          ++gpu_coalesce_rounds;
+          continue;
+        }
+        pollfd recheck{.fd = peer_.get(), .events = POLLIN, .revents = 0};
+        int recheck_ready = -1;
+        do {
+          recheck_ready = poll(&recheck, 1U, 0);
+        } while (recheck_ready < 0 && errno == EINTR && shutdown_requested == 0);
+        if (recheck_ready < 0 || (recheck.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+          flush_gpu_batch_if_dirty();
+          return;
+        }
+        if (recheck_ready > 0 && (recheck.revents & POLLIN) != 0) {
+          ++gpu_coalesce_rounds;
+          continue;
+        }
+      }
+    }
+
+    // Flush any accumulated async GPU command batch as soon as the submission
+    // ring burst empties and non-blockingly retire completed GPU tickets.
     if (gpu_batch_dirty_) {
       flush_gpu_batch_if_dirty();
+      last_async_flushes = tier_stats_.async_flushes;
+      gpu_coalesce_rounds = 0U;
+    } else if (gpu_coalesce_rounds != 0U) {
+      gpu_coalesce_rounds = 0U;
     }
     if (!in_flight_launches_.empty()) {
       const mf_shared_status_v1 retire_st = retire_completed_gpu_launches(false);
@@ -5167,7 +5337,6 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
     if (tombstone_deadline_expired()) {
       return;
     }
-    const bool tombstoned = process_tombstoned();
     if (tombstoned && !pending_completion_.has_value() && in_flight_launches_.empty() &&
         deferred_control_.has_value()) {
       ReceivedPacket packet = std::move(*deferred_control_);
@@ -5179,11 +5348,6 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
     }
 
     const bool has_in_flight = !in_flight_launches_.empty();
-    const bool can_ring_wait = !observer_ && !pending_completion_.has_value() && !tombstoned
-#if METAFLUX_DAEMON_CDEV_BACKEND
-                               && !cdev_worker_
-#endif
-                               ;
     if (can_ring_wait && (did_work || has_in_flight) && hot_ring_streak < 32U) {
       ++hot_ring_streak;
       const std::uint64_t hot_wait_ns = has_in_flight ? UINT64_C(20000) : UINT64_C(50000);

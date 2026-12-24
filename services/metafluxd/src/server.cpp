@@ -174,25 +174,59 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
     const std::uint64_t markov_min_bytes =
         std::max<std::uint64_t>(nvme_policy_.min_tier_bytes,
                                 nvme_policy_.l2_budget_bytes / UINT64_C(16));
+    bool has_large_markov_ref = false;
+    for (const auto& ref : unique_refs) {
+      if (!ref.discard_ok && ref.object->memory_tier != MemoryTier::kNone &&
+          ref.object->logical_byte_size >= markov_min_bytes) {
+        has_large_markov_ref = true;
+        break;
+      }
+    }
+    struct MarkovTargetCand final {
+      std::uint64_t id = 0U;
+      std::uint64_t logical_bytes = 0U;
+      std::uint8_t arg_slot = 0U;
+      bool writable = false;
+    };
+    std::vector<MarkovTargetCand> markov_cands;
+    markov_cands.reserve(unique_refs.size());
     for (const auto& ref : unique_refs) {
       if (!ref.discard_ok && ref.object->memory_tier != MemoryTier::kNone &&
           ref.object->logical_byte_size >= nvme_policy_.min_tier_bytes) {
         ++tiered_non_discard_count;
+        if (has_large_markov_ref && ref.object->logical_byte_size < markov_min_bytes) {
+          continue;
+        }
         const bool l2_or_l3_candidate =
             ((ref.object->memory_tier != MemoryTier::kL1Gpu) || ref.object->nvme_spilled) &&
             (ref.object->memory_tier == MemoryTier::kL3Nvme || ref.object->nvme_spilled ||
              ref.object->logical_byte_size >= markov_min_bytes);
-        if (l2_or_l3_candidate &&
-            pending_post_launch_prefetch_.cur_target_count < LaunchGroupMarkov::kMaxTargets) {
-          const std::size_t tidx = pending_post_launch_prefetch_.cur_target_count++;
-          if (ref.writable) {
-            launch_group_write_mask |= (UINT32_C(1) << tidx);
-          }
-          pending_post_launch_prefetch_.cur_targets[tidx] = ref.object->id;
-          pending_post_launch_prefetch_.cur_target_arg_slots[tidx] = ref.arg_slot;
+        if (l2_or_l3_candidate) {
+          markov_cands.push_back(MarkovTargetCand{
+              .id = ref.object->id,
+              .logical_bytes = ref.object->logical_byte_size,
+              .arg_slot = ref.arg_slot,
+              .writable = ref.writable,
+          });
         }
       }
     }
+    if (markov_cands.size() > 1U) {
+      std::stable_sort(markov_cands.begin(), markov_cands.end(),
+                       [](const MarkovTargetCand& a, const MarkovTargetCand& b) {
+                         return a.logical_bytes > b.logical_bytes;
+                       });
+    }
+    const std::size_t target_n =
+        std::min<std::size_t>(markov_cands.size(), LaunchGroupMarkov::kMaxTargets);
+    for (std::size_t tidx = 0U; tidx < target_n; ++tidx) {
+      if (markov_cands[tidx].writable) {
+        launch_group_write_mask |= (UINT32_C(1) << tidx);
+      }
+      pending_post_launch_prefetch_.cur_targets[tidx] = markov_cands[tidx].id;
+      pending_post_launch_prefetch_.cur_target_arg_slots[tidx] = markov_cands[tidx].arg_slot;
+    }
+    pending_post_launch_prefetch_.cur_target_count = target_n;
     const bool multi_tensor_launch = (tiered_non_discard_count > 1U);
     auto resolve_ref_phase1 = [&](UniqueBufRef& ref) -> mf_shared_status_v1 {
       const mf_shared_status_v1 res = ensure_object_resident(
@@ -408,9 +442,7 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
           UINT64_C(64) * UINT64_C(1024) * UINT64_C(1024);
       const bool large_l2 = (nvme_policy_.l2_budget_bytes > kSmallL2ThresholdBytes);
       const std::uint32_t l2_launch_limit = large_l2 ? UINT32_C(2) : kL2FlushBatchLimit;
-      const std::uint64_t l2_byte_limit =
-          large_l2 ? (nvme_policy_.l2_budget_bytes / UINT64_C(4))
-                   : (nvme_policy_.l2_budget_bytes / UINT64_C(2));
+      const std::uint64_t l2_byte_limit = nvme_policy_.l2_budget_bytes / UINT64_C(2);
       if (unflushed_l2_launches_ >= l2_launch_limit ||
           unflushed_l2_pinned_bytes_ >= l2_byte_limit) {
         pending_l2_flush_ = true;

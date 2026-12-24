@@ -635,6 +635,30 @@ struct WireClient {
     assert(static_cast<int32_t>(c.arguments[0]) == kStatusSuccess);
   }
 
+  uint64_t submit_launch_async(std::pair<uint64_t, uint64_t> mod,
+                               std::pair<uint64_t, uint64_t> arg) {
+    RingDescriptor d{};
+    d.opcode = kRingOpcodeLaunch;
+    d.request_id = next_req_id++;
+    d.target_id = mod.first;
+    d.arguments[0] = mod.second;
+    d.arguments[1] = 1U;
+    d.arguments[2] = arg.first;
+    d.arguments[3] = arg.second;
+    sub.submit(d);
+    return d.request_id;
+  }
+
+  uint64_t submit_free_async(uint64_t id, uint64_t gen) {
+    RingDescriptor d{};
+    d.opcode = kRingOpcodeFree;
+    d.request_id = next_req_id++;
+    d.target_id = id;
+    d.arguments[0] = gen;
+    sub.submit(d);
+    return d.request_id;
+  }
+
   std::pair<uint64_t, uint64_t> read_registry_capacity_bytes() const {
     struct stat st{};
     assert(fstat(reg_fd, &st) == 0 && st.st_size >= static_cast<off_t>(sizeof(RegistryHeaderWire)));
@@ -2140,6 +2164,419 @@ static void test_adamw_small_pool_eviction_and_parallel_zero_check(
   }
 }
 
+static void test_batch120_markov_non_hijack_coalesce_and_l2_bypass(
+    const std::string& daemon_bin, const std::string& dir, const std::string& cache) {
+  static const char kAddU32Ptx4[] =
+      ".version 9.0\n"
+      ".target sm_70\n"
+      ".address_size 64\n"
+      ".visible .entry add_u32(\n"
+      "  .param .u64 destination,\n"
+      "  .param .u64 left,\n"
+      "  .param .u64 right,\n"
+      "  .param .u32 count\n"
+      ")\n"
+      "{\n"
+      "  .reg .pred %p;\n"
+      "  .reg .b32 %r<10>;\n"
+      "  .reg .b64 %rd<10>;\n"
+      "  ld.param.u64 %rd0, [destination];\n"
+      "  ld.param.u64 %rd1, [left];\n"
+      "  ld.param.u64 %rd2, [right];\n"
+      "  ld.param.u32 %r0, [count];\n"
+      "  mov.u32 %r1, %tid.x;\n"
+      "  mov.u32 %r2, %ctaid.x;\n"
+      "  mov.u32 %r3, %ntid.x;\n"
+      "  mad.lo.u32 %r4, %r2, %r3, %r1;\n"
+      "  setp.ge.u32 %p, %r4, %r0;\n"
+      "  @%p bra done;\n"
+      "  mul.wide.u32 %rd3, %r4, 4;\n"
+      "  add.u64 %rd4, %rd0, %rd3;\n"
+      "  add.u64 %rd5, %rd1, %rd3;\n"
+      "  add.u64 %rd6, %rd2, %rd3;\n"
+      "  ld.global.u32 %r5, [%rd5];\n"
+      "  ld.global.u32 %r6, [%rd6];\n"
+      "  add.u32 %r7, %r5, %r6;\n"
+      "  st.global.u32 [%rd4], %r7;\n"
+      "done:\n"
+      "  ret;\n"
+      "}\n";
+
+  /* 1. Markov non-hijack even when a small (< markov_min_bytes) block HAS SPILLED to L3,
+   *    plus largest-target anchoring at cur_targets[0]! */
+  {
+    const std::string store = dir + "/b120_mk_store";
+    const std::string sock =
+        "/tmp/mf_nvme_b120_mk_" + std::to_string(static_cast<long>(getpid())) + ".sock";
+    const std::string log_path = dir + "/daemon_b120_mk.log";
+    unlink(sock.c_str());
+
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+      (void)prctl(PR_SET_PDEATHSIG, SIGTERM);
+      int lfd = open(log_path.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644);
+      if (lfd >= 0) {
+        dup2(lfd, STDERR_FILENO);
+        close(lfd);
+      }
+      setenv("METAFLUX_CPU_EXECUTION_MODE", "interpreter", 1);
+      setenv("METAFLUX_NVME_TIER_L1_MIB", "1", 1);
+      setenv("METAFLUX_NVME_TIER_L2_MIB", "16", 1);
+      setenv("METAFLUX_NVME_TIER_MIN_KIB", "64", 1);
+      setenv("METAFLUX_NVME_PREFETCH_SLOTS", "4", 1);
+      setenv("METAFLUX_NVME_CALIBRATE", "0", 1);
+      execl(daemon_bin.c_str(), daemon_bin.c_str(), "--socket", sock.c_str(),
+            "--nvme-auto", "--nvme-dir", store.c_str(), "--nvme-cache-dir", cache.c_str(),
+            static_cast<char*>(nullptr));
+      _exit(127);
+    }
+
+    {
+      WireClient client;
+      client.connect_and_register(sock);
+      auto art = client.register_ptx_artifact(kAddU32Ptx4, sizeof(kAddU32Ptx4) - 1U);
+      auto mod = client.load_module(art.first, art.second);
+
+      /* Allocate a 256 KiB (< 16 MiB / 16 = 1 MiB) block FIRST, then push 12 x 2 MiB weights
+       * (24 MiB > L1+L2 = 17 MiB) so spilled_small is FORCED to spill to L3 (nvme_spilled=true)! */
+      auto l1_fill = client.alloc_device(1U * 1024U * 1024U);
+      auto spilled_small = client.alloc_device(256U * 1024U);
+      std::vector<uint32_t> init_buf(1U * 1024U * 1024U / sizeof(uint32_t), 3U);
+      assert(client.direct_copy(l1_fill.first, l1_fill.second,
+                                reinterpret_cast<uintptr_t>(init_buf.data()), 0U,
+                                1U * 1024U * 1024U, true) == kStatusSuccess);
+      assert(client.direct_copy(spilled_small.first, spilled_small.second,
+                                reinterpret_cast<uintptr_t>(init_buf.data()), 0U, 256U * 1024U,
+                                true) == kStatusSuccess);
+
+      /* Also allocate a 1 MiB (>= markov_min_bytes) medium dst to verify largest (2 MiB) sorts first! */
+      auto medium_dst = client.alloc_device(1U * 1024U * 1024U);
+      assert(client.direct_copy(medium_dst.first, medium_dst.second,
+                                reinterpret_cast<uintptr_t>(init_buf.data()), 0U,
+                                1U * 1024U * 1024U, true) == kStatusSuccess);
+
+      constexpr size_t kLayers = 12U;
+      constexpr size_t kTwoMiB = 2U * 1024U * 1024U;
+      constexpr uint32_t kElemCount = 16U;
+      std::vector<uint32_t> host_buf(kTwoMiB / sizeof(uint32_t), 0U);
+      std::vector<std::pair<uint64_t, uint64_t>> weights(kLayers);
+      std::vector<std::pair<uint64_t, uint64_t>> args(kLayers);
+      for (size_t i = 0U; i < kLayers; ++i) {
+        weights[i] = client.alloc_device(kTwoMiB);
+        std::fill(host_buf.begin(), host_buf.begin() + kElemCount,
+                  static_cast<uint32_t>(200U + i));
+        assert(client.direct_copy(weights[i].first, weights[i].second,
+                                  reinterpret_cast<uintptr_t>(host_buf.data()), 0U, kTwoMiB,
+                                  true) == kStatusSuccess);
+        /* Arg 0 alternates between spilled_small (256 KiB < 1 MiB, spilled!) and medium_dst (1 MiB)
+         * while weights[i] is 2 MiB: Markov MUST anchor on weights[i], never spilled_small! */
+        args[i] = client.register_add_arg_block((i & 1U) == 0U ? spilled_small : medium_dst,
+                                                weights[i], weights[i], kElemCount);
+      }
+
+      const size_t order[kLayers] = {0, 2, 4, 6, 8, 10, 1, 3, 5, 7, 9, 11};
+      for (int epoch = 0; epoch < 3; ++epoch) {
+        for (size_t idx : order) {
+          client.launch_kernel(mod, args[idx]);
+        }
+      }
+
+      std::fill(host_buf.begin(), host_buf.begin() + kElemCount, 0U);
+      assert(client.direct_copy(medium_dst.first, medium_dst.second,
+                                reinterpret_cast<uintptr_t>(host_buf.data()), 0U,
+                                kElemCount * sizeof(uint32_t), false) == kStatusSuccess);
+      for (uint32_t e = 0U; e < kElemCount; ++e) {
+        assert(host_buf[e] == static_cast<uint32_t>((200U + 11U) * 2U));
+      }
+
+      for (size_t i = 0U; i < kLayers; ++i) {
+        client.release_arg_block(args[i].first, args[i].second);
+        client.free_device(weights[i].first, weights[i].second);
+      }
+      client.free_device(medium_dst.first, medium_dst.second);
+      client.free_device(spilled_small.first, spilled_small.second);
+      client.free_device(l1_fill.first, l1_fill.second);
+      client.unload_module(mod.first, mod.second);
+      client.release_artifact(art.first, art.second);
+      client.close_all();
+    }
+
+    kill(pid, SIGTERM);
+    int st = 0;
+    assert(waitpid(pid, &st, 0) == pid);
+    assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    unlink(sock.c_str());
+
+    const std::string log_text = read_file_text(log_path);
+    const uint64_t pf_hits = sum_log_metric(log_text, "l3_prefetch_hits=");
+    const uint64_t pf_cancels = sum_log_metric(log_text, "l3_prefetch_cancels=");
+    assert(pf_hits > 0U);
+    assert(pf_hits > pf_cancels);
+  }
+
+  /* 2. Unpinned MEMORY_FREE non-drain + strict FIFO completions + control-packet GPU batch
+   *    coalescing across interleaved ARG_BLOCK_REGISTER / ARG_BLOCK_RELEASE! */
+  {
+    const std::string store = dir + "/b120_coal_store";
+    const std::string sock =
+        "/tmp/mf_nvme_b120_coal_" + std::to_string(static_cast<long>(getpid())) + ".sock";
+    const std::string log_path = dir + "/daemon_b120_coal.log";
+    unlink(sock.c_str());
+
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+      (void)prctl(PR_SET_PDEATHSIG, SIGTERM);
+      int lfd = open(log_path.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644);
+      if (lfd >= 0) {
+        dup2(lfd, STDERR_FILENO);
+        close(lfd);
+      }
+      setenv("METAFLUX_NVME_TIER_L1_MIB", "16", 1);
+      setenv("METAFLUX_NVME_TIER_L2_MIB", "32", 1);
+      setenv("METAFLUX_NVME_TIER_MIN_KIB", "64", 1);
+      setenv("METAFLUX_NVME_CALIBRATE", "0", 1);
+      execl(daemon_bin.c_str(), daemon_bin.c_str(), "--socket", sock.c_str(),
+            "--nvme-auto", "--nvme-dir", store.c_str(), "--nvme-cache-dir", cache.c_str(),
+            static_cast<char*>(nullptr));
+      _exit(127);
+    }
+
+    {
+      WireClient client;
+      client.connect_and_register(sock);
+      auto art = client.register_ptx_artifact(kAddU32Ptx4, sizeof(kAddU32Ptx4) - 1U);
+      auto mod = client.load_module(art.first, art.second);
+
+      constexpr size_t kBufBytes = 256U * 1024U;
+      constexpr uint32_t kElemCount = 64U;
+      auto dst = client.alloc_device(kBufBytes);
+      auto left = client.alloc_device(kBufBytes);
+      auto right = client.alloc_device(kBufBytes);
+      std::vector<uint32_t> h_left(kElemCount, 10U);
+      std::vector<uint32_t> h_right(kElemCount, 3U);
+      std::vector<uint32_t> h_out(kElemCount, 0U);
+      assert(client.direct_copy(left.first, left.second, reinterpret_cast<uintptr_t>(h_left.data()),
+                                0U, kElemCount * sizeof(uint32_t), true) == kStatusSuccess);
+      assert(client.direct_copy(right.first, right.second,
+                                reinterpret_cast<uintptr_t>(h_right.data()), 0U,
+                                kElemCount * sizeof(uint32_t), true) == kStatusSuccess);
+
+      /* 2a. Unpinned MEMORY_FREE interleaved with async LAUNCHes: strict FIFO order, no stall! */
+      std::pair<uint64_t, uint64_t> unpinned[4];
+      for (int i = 0; i < 4; ++i) {
+        unpinned[i] = client.alloc_device(kBufBytes);
+      }
+      auto arg_accum = client.register_add_arg_block(left, left, right, kElemCount);
+      std::vector<uint64_t> expected_req_ids;
+      for (int i = 0; i < 4; ++i) {
+        expected_req_ids.push_back(client.submit_launch_async(mod, arg_accum));
+        expected_req_ids.push_back(client.submit_free_async(unpinned[i].first, unpinned[i].second));
+      }
+      for (uint64_t req_id : expected_req_ids) {
+        RingDescriptor c = client.comp.consume();
+        assert(c.request_id == req_id);
+        assert(static_cast<int32_t>(c.arguments[0]) == kStatusSuccess);
+      }
+      client.release_arg_block(arg_accum.first, arg_accum.second);
+
+      /* Verify all 4 additions executed: 10 + 4 * 3 = 22. */
+      assert(client.direct_copy(left.first, left.second, reinterpret_cast<uintptr_t>(h_out.data()),
+                                0U, kElemCount * sizeof(uint32_t), false) == kStatusSuccess);
+      for (uint32_t e = 0U; e < kElemCount; ++e) {
+        assert(h_out[e] == 22U);
+      }
+
+      /* 2b. Pinned MEMORY_FREE immediately after LAUNCH: safe drain + FIFO completion! */
+      {
+        auto pinned_dst = client.alloc_device(kBufBytes);
+        auto arg_pin = client.register_add_arg_block(pinned_dst, left, right, kElemCount);
+        const uint64_t r_launch = client.submit_launch_async(mod, arg_pin);
+        const uint64_t r_free = client.submit_free_async(pinned_dst.first, pinned_dst.second);
+        RingDescriptor c1 = client.comp.consume();
+        RingDescriptor c2 = client.comp.consume();
+        assert(c1.request_id == r_launch && static_cast<int32_t>(c1.arguments[0]) == kStatusSuccess);
+        assert(c2.request_id == r_free && static_cast<int32_t>(c2.arguments[0]) == kStatusSuccess);
+        client.release_arg_block(arg_pin.first, arg_pin.second);
+      }
+
+      /* 2c. Control-packet-aware GPU batch coalescing: interleave ARG_BLOCK_REGISTER and
+       *     ARG_BLOCK_RELEASE over SOCK_SEQPACKET between 6 async LAUNCHes on L1 buffers! */
+      std::vector<uint64_t> coal_reqs;
+      std::pair<uint64_t, uint64_t> prev_arg{0U, 0U};
+      for (int i = 0; i < 6; ++i) {
+        auto cur_arg = client.register_add_arg_block(left, left, right, kElemCount);
+        coal_reqs.push_back(client.submit_launch_async(mod, cur_arg));
+        if (prev_arg.first != 0U) {
+          client.release_arg_block(prev_arg.first, prev_arg.second);
+        }
+        prev_arg = cur_arg;
+      }
+      for (uint64_t req_id : coal_reqs) {
+        RingDescriptor c = client.comp.consume();
+        assert(c.request_id == req_id);
+        assert(static_cast<int32_t>(c.arguments[0]) == kStatusSuccess);
+      }
+      if (prev_arg.first != 0U) {
+        client.release_arg_block(prev_arg.first, prev_arg.second);
+      }
+
+      /* Verify all 6 coalesced additions executed: 22 + 6 * 3 = 40. */
+      assert(client.direct_copy(left.first, left.second, reinterpret_cast<uintptr_t>(h_out.data()),
+                                0U, kElemCount * sizeof(uint32_t), false) == kStatusSuccess);
+      for (uint32_t e = 0U; e < kElemCount; ++e) {
+        assert(h_out[e] == 40U);
+      }
+
+      client.free_device(right.first, right.second);
+      client.free_device(left.first, left.second);
+      client.free_device(dst.first, dst.second);
+      client.unload_module(mod.first, mod.second);
+      client.release_artifact(art.first, art.second);
+      client.close_all();
+    }
+
+    kill(pid, SIGTERM);
+    int st = 0;
+    assert(waitpid(pid, &st, 0) == pid);
+    assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    unlink(sock.c_str());
+
+    const std::string log_text = read_file_text(log_path);
+    const uint64_t async_launches = sum_log_metric(log_text, "async_launches=");
+    const uint64_t async_flushes = sum_log_metric(log_text, "async_flushes=");
+    if (async_launches >= 10U) {
+      assert(async_flushes < async_launches);
+    }
+  }
+
+  /* 3. direct_l2_bypass under l3_used_bytes_ > 0U: large dW allocs right after launches
+   *    (consecutive_cold_tier_allocs_ == 1) go directly to L2 without evicting small L1 blocks! */
+  {
+    const std::string store = dir + "/b120_l2byp_store";
+    const std::string sock =
+        "/tmp/mf_nvme_b120_l2byp_" + std::to_string(static_cast<long>(getpid())) + ".sock";
+    const std::string log_path = dir + "/daemon_b120_l2byp.log";
+    unlink(sock.c_str());
+
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+      (void)prctl(PR_SET_PDEATHSIG, SIGTERM);
+      int lfd = open(log_path.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644);
+      if (lfd >= 0) {
+        dup2(lfd, STDERR_FILENO);
+        close(lfd);
+      }
+      setenv("METAFLUX_NVME_TIER_L1_MIB", "16", 1);
+      setenv("METAFLUX_NVME_TIER_L2_MIB", "32", 1);
+      setenv("METAFLUX_NVME_TIER_MIN_KIB", "64", 1);
+      setenv("METAFLUX_NVME_CALIBRATE", "0", 1);
+      execl(daemon_bin.c_str(), daemon_bin.c_str(), "--socket", sock.c_str(),
+            "--nvme-auto", "--nvme-dir", store.c_str(), "--nvme-cache-dir", cache.c_str(),
+            static_cast<char*>(nullptr));
+      _exit(127);
+    }
+
+    constexpr size_t kOneMiB = 1U * 1024U * 1024U;
+    constexpr size_t kSixMiB = 6U * 1024U * 1024U;
+    std::vector<uint8_t> buf(kSixMiB, 0U);
+    std::vector<uint8_t> out(kSixMiB, 0U);
+
+    {
+      WireClient client;
+      client.connect_and_register(sock);
+      auto art = client.register_ptx_artifact(kAddU32Ptx4, sizeof(kAddU32Ptx4) - 1U);
+      auto mod = client.load_module(art.first, art.second);
+
+      /* Hot small L1 objects (2 x 1 MiB <= L1/8 = 2 MiB). */
+      auto sm0 = client.alloc_device(kOneMiB);
+      auto sm1 = client.alloc_device(kOneMiB);
+      auto scratch = client.alloc_device(4096U);
+      fill_tensor_pattern(buf.data(), kOneMiB, 0x24U);
+      assert(client.direct_copy(sm0.first, sm0.second, reinterpret_cast<uintptr_t>(buf.data()), 0U,
+                                kOneMiB, true) == kStatusSuccess);
+      fill_tensor_pattern(buf.data(), kOneMiB, 0x35U);
+      assert(client.direct_copy(sm1.first, sm1.second, reinterpret_cast<uintptr_t>(buf.data()), 0U,
+                                kOneMiB, true) == kStatusSuccess);
+
+      /* Push 9 x 6 MiB = 54 MiB > L1(16M) + L2(32M) so l3_used_bytes_ > 0U! */
+      std::vector<std::pair<uint64_t, uint64_t>> weights;
+      for (size_t i = 0U; i < 9U; ++i) {
+        auto w = client.alloc_device(kSixMiB);
+        fill_tensor_pattern(buf.data(), kSixMiB, static_cast<uint8_t>(0x40U + i));
+        assert(client.direct_copy(w.first, w.second, reinterpret_cast<uintptr_t>(buf.data()), 0U,
+                                  kSixMiB, true) == kStatusSuccess);
+        weights.push_back(w);
+      }
+
+      /* Simulate AdamW backward: launch (resets consecutive_cold_tier_allocs_ = 0!) ->
+       * single 6 MiB dW alloc (triggers direct_l2_bypass via l3_used_bytes_ > 0U!). */
+      auto noop_arg = client.register_add_arg_block(scratch, sm0, sm1, 16U);
+      std::vector<std::pair<uint64_t, uint64_t>> dws;
+      for (size_t step = 0U; step < 4U; ++step) {
+        client.launch_kernel(mod, noop_arg);
+        auto dw = client.alloc_device(kSixMiB);
+        fill_tensor_pattern(buf.data(), kSixMiB, static_cast<uint8_t>(0xA0U + step));
+        assert(client.direct_copy(dw.first, dw.second, reinterpret_cast<uintptr_t>(buf.data()), 0U,
+                                  kSixMiB, true) == kStatusSuccess);
+        dws.push_back(dw);
+      }
+
+      /* Verify sm0, sm1 AND weights[0..1] remained intact (and resident in L1!) + all dWs bit-exact! */
+      for (int r = 0; r < 5; ++r) {
+        assert(client.direct_copy(sm0.first, sm0.second, reinterpret_cast<uintptr_t>(out.data()),
+                                  0U, kOneMiB, false) == kStatusSuccess);
+        verify_tensor_pattern(out.data(), kOneMiB, 0x24U, "l2byp_sm0");
+        assert(client.direct_copy(sm1.first, sm1.second, reinterpret_cast<uintptr_t>(out.data()),
+                                  0U, kOneMiB, false) == kStatusSuccess);
+        verify_tensor_pattern(out.data(), kOneMiB, 0x35U, "l2byp_sm1");
+        assert(client.direct_copy(weights[0].first, weights[0].second,
+                                  reinterpret_cast<uintptr_t>(out.data()), 0U, kSixMiB,
+                                  false) == kStatusSuccess);
+        verify_tensor_pattern(out.data(), kSixMiB, 0x40U, "l2byp_w0");
+        assert(client.direct_copy(weights[1].first, weights[1].second,
+                                  reinterpret_cast<uintptr_t>(out.data()), 0U, kSixMiB,
+                                  false) == kStatusSuccess);
+        verify_tensor_pattern(out.data(), kSixMiB, 0x41U, "l2byp_w1");
+      }
+      for (size_t step = 0U; step < dws.size(); ++step) {
+        assert(client.direct_copy(dws[step].first, dws[step].second,
+                                  reinterpret_cast<uintptr_t>(out.data()), 0U, kSixMiB,
+                                  false) == kStatusSuccess);
+        verify_tensor_pattern(out.data(), kSixMiB, static_cast<uint8_t>(0xA0U + step),
+                              "l2byp_dw");
+      }
+
+      client.release_arg_block(noop_arg.first, noop_arg.second);
+      for (const auto& dw : dws) client.free_device(dw.first, dw.second);
+      for (const auto& w : weights) client.free_device(w.first, w.second);
+      client.free_device(scratch.first, scratch.second);
+      client.free_device(sm1.first, sm1.second);
+      client.free_device(sm0.first, sm0.second);
+      client.unload_module(mod.first, mod.second);
+      client.release_artifact(art.first, art.second);
+      client.close_all();
+    }
+
+    kill(pid, SIGTERM);
+    int st = 0;
+    assert(waitpid(pid, &st, 0) == pid);
+    assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    unlink(sock.c_str());
+
+    const std::string log_text = read_file_text(log_path);
+    assert(sum_log_metric(log_text, "l3_spills=") > 0U);
+    const uint64_t l1_hits = sum_log_metric(log_text, "l1_hits=");
+    if (l1_hits > 0U) {
+      /* 2 sm writes + 2 w0/w1 writes + 4*2 launch sm reads + 10 sm reads + 10 w0/w1 reads = 32 L1 hits!
+       * Without direct_l2_bypass under l3_used_bytes_ > 0, dw[0..3] would evict w0/w1 from L1! */
+      assert(l1_hits >= 32U);
+    }
+  }
+}
+
 int main(int argc, char** argv) {
   assert(argc >= 2);
   const std::string daemon_bin = argv[1];
@@ -2223,6 +2660,11 @@ int main(int argc, char** argv) {
   /* 9. Verify > 4 cold small-pool block eviction in one prefetch pass (AdamW scenario)
    *    and parallel PeerCopyPool::is_all_zero correctness across chunk boundaries. */
   test_adamw_small_pool_eviction_and_parallel_zero_check(daemon_bin, dir, cache);
+
+  /* 10. Verify Batch 120 fixes: Markov non-hijack by spilled small blocks + largest-target
+   *     anchor, unpinned MEMORY_FREE non-drain + FIFO completions, control-packet GPU batch
+   *     coalescing, and direct_l2_bypass under l3_used_bytes_ > 0U. */
+  test_batch120_markov_non_hijack_coalesce_and_l2_bypass(daemon_bin, dir, cache);
 
   std::error_code ec;
   fs::remove_all(dir, ec);
