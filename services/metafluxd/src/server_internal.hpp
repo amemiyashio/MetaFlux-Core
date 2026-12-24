@@ -772,7 +772,9 @@ struct CompletedSpill final {
 // BEFORE calling NvmeTierSupervisor::put_tensor(); zero lock nesting with NvmePrefetcher::mu_.
 class NvmeSpiller final {
 public:
-  static constexpr std::size_t kMaxSlots = 36U;
+  static constexpr std::size_t kMaxSlots = 64U;
+  static constexpr std::uint64_t kMaxQueuedSpillBytes =
+      UINT64_C(576) * UINT64_C(1024) * UINT64_C(1024);
   static constexpr std::size_t kWorkerCount = 6U;
 
   NvmeSpiller() = default;
@@ -799,8 +801,19 @@ public:
   [[nodiscard]] std::size_t completed_slot_count() const noexcept {
     return completed_slots_.load(std::memory_order_acquire);
   }
-  [[nodiscard]] bool has_free_slot() const noexcept {
-    return active_slots_.load(std::memory_order_acquire) < max_slots_;
+  [[nodiscard]] std::uint64_t active_bytes() const noexcept {
+    return active_bytes_.load(std::memory_order_acquire);
+  }
+  [[nodiscard]] bool has_free_slot(std::uint64_t next_bytes = 0U) const noexcept {
+    const std::size_t active = active_slots_.load(std::memory_order_acquire);
+    if (active >= max_slots_) {
+      return false;
+    }
+    if (next_bytes > 0U && active > 0U &&
+        active_bytes_.load(std::memory_order_acquire) + next_bytes > kMaxQueuedSpillBytes) {
+      return false;
+    }
+    return true;
   }
 
   [[nodiscard]] bool enqueue(std::uint64_t object_id, std::uint32_t generation,
@@ -836,6 +849,10 @@ public:
 
 private:
   void worker_loop() noexcept;
+  void release_active_bytes_locked(std::uint64_t bytes) noexcept {
+    const std::uint64_t cur = active_bytes_.load(std::memory_order_relaxed);
+    active_bytes_.store((cur >= bytes) ? (cur - bytes) : 0U, std::memory_order_release);
+  }
 
   NvmeTierSupervisor* supervisor_ = nullptr;
   std::uint64_t incarnation_ = 0U;
@@ -846,6 +863,7 @@ private:
   std::uint64_t next_seq_ = 0U;
   std::atomic<std::size_t> active_slots_{0U};
   std::atomic<std::size_t> completed_slots_{0U};
+  std::atomic<std::uint64_t> active_bytes_{0U};
   const std::atomic<std::uint64_t>* last_read_ns_ = nullptr;
   const std::atomic<std::size_t>* prefetch_in_flight_ = nullptr;
 
@@ -1055,6 +1073,7 @@ struct Object final {
   std::uint64_t tier_last_touch_tick = 0U;
   std::uint64_t l1_demote_tick = 0U;
   std::uint64_t l3_markov_next_id = 0U;
+  std::uint64_t l3_markov_prev_id = 0U;
   std::int16_t l3_confirmed_stride = 0;
   bool nvme_spilled = false;
   bool nvme_dirty = false;
@@ -1284,6 +1303,7 @@ private:
   struct DeferredPrefetch final {
     std::uint32_t slot_idx = 0U;
     std::uint64_t object_id = 0U;
+    std::uint64_t prev_object_id = 0U;
     std::int64_t stride = 0;
     std::uint32_t streak = 0U;
     std::uint8_t arg_slot = 0U;
@@ -1329,14 +1349,17 @@ private:
       std::size_t active_stream_count, std::span<const std::uint64_t> exclude_ids,
       std::array<PrefetchCandidate, NvmePrefetcher::kMaxSlots>& candidates,
       std::size_t& cand_count, std::array<std::uint64_t, kKeepIdsCapacity>& keep_ids,
-      std::size_t& keep_count) noexcept;
+      std::size_t& keep_count, std::uint64_t prev_object_id = 0U,
+      std::uint32_t prev_anchor = 0U) noexcept;
   void enqueue_prefetch_candidates(
       std::span<const PrefetchCandidate> candidates, std::span<const std::uint64_t> keep_span,
       std::span<const std::uint64_t> exclude_ids, std::size_t active_stream_count,
-      std::size_t max_slots, std::size_t min_keep_in_flight) noexcept;
+      std::size_t max_slots, std::size_t min_keep_in_flight, bool allow_stale_evict = true,
+      bool pure_ro_streaming = false) noexcept;
   void maybe_schedule_prefetch(std::uint32_t cur_slot_idx, std::uint64_t current_object_id,
                                std::int64_t active_stride, std::uint32_t active_streak,
-                               bool allow_markov = true) noexcept;
+                               bool allow_markov = true,
+                               std::uint64_t prev_object_id = 0U) noexcept;
   void run_post_launch_prefetch(bool just_launched_async) noexcept;
   void record_first_spill_markov(Object& victim) noexcept;
   void invalidate_object_prefetch(std::uint64_t object_id, std::uint32_t generation) noexcept;

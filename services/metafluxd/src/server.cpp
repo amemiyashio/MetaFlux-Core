@@ -36,7 +36,7 @@ Session::Session(UniqueFd peer, ucred credentials, std::shared_ptr<CpuExecutionE
         oct_l2,
         UINT64_C(128) * UINT64_C(1024) * UINT64_C(1024),
         UINT64_C(1024) * UINT64_C(1024) * UINT64_C(1024));
-    l2_slab_pool_.configure(pool_cap, std::size_t{192U});
+    l2_slab_pool_.configure(pool_cap, std::size_t{256U});
     l1_resident_objects_.reserve(64U);
     l2_resident_objects_.reserve(64U);
     pending_post_launch_prefetch_.deferred_refs.reserve(8U);
@@ -220,16 +220,29 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
       }
     }
     if (markov_cands.size() > 1U) {
-      std::stable_sort(markov_cands.begin(), markov_cands.end(),
-                       [](const MarkovTargetCand& a, const MarkovTargetCand& b) {
-                         if (a.was_l3 != b.was_l3) {
-                           return a.was_l3;
-                         }
-                         if (a.was_spilled != b.was_spilled) {
-                           return a.was_spilled;
-                         }
-                         return a.logical_bytes > b.logical_bytes;
-                       });
+      std::size_t large_cand_count = 0U;
+      for (const auto& c : markov_cands) {
+        if (c.logical_bytes >= markov_min_bytes) {
+          ++large_cand_count;
+        }
+      }
+      if (large_cand_count >= 3U) {
+        std::stable_sort(markov_cands.begin(), markov_cands.end(),
+                         [](const MarkovTargetCand& a, const MarkovTargetCand& b) {
+                           return a.logical_bytes > b.logical_bytes;
+                         });
+      } else {
+        std::stable_sort(markov_cands.begin(), markov_cands.end(),
+                         [](const MarkovTargetCand& a, const MarkovTargetCand& b) {
+                           if (a.was_l3 != b.was_l3) {
+                             return a.was_l3;
+                           }
+                           if (a.was_spilled != b.was_spilled) {
+                             return a.was_spilled;
+                           }
+                           return a.logical_bytes > b.logical_bytes;
+                         });
+      }
     }
     const std::size_t target_n =
         std::min<std::size_t>(markov_cands.size(), LaunchGroupMarkov::kMaxTargets);

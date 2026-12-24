@@ -74,6 +74,7 @@ constexpr uint32_t kArgKindU32 = 1U;
 constexpr uint32_t kArgKindBuffer = 2U;
 constexpr uint32_t kArgBufRead = 1U;
 constexpr uint32_t kArgBufWrite = 2U;
+constexpr uint32_t kArgBufDiscard = 4U;
 constexpr int32_t kStatusSuccess = 0;
 constexpr int32_t kStatusInvalidArg = 8;
 
@@ -145,6 +146,16 @@ struct ArgEntryWire {
 struct AddArgBlockWire {
   ArgBlockHeaderWire header;
   ArgEntryWire entries[4];
+};
+
+struct Adamw4ArgBlockWire {
+  ArgBlockHeaderWire header;
+  ArgEntryWire entries[5];
+};
+
+struct CopyArgBlockWire {
+  ArgBlockHeaderWire header;
+  ArgEntryWire entries[3];
 };
 
 static_assert(offsetof(RegistryHeaderWire, lifecycle_fences_offset) == 88U);
@@ -646,6 +657,53 @@ struct WireClient {
     blk.entries[3] = {kArgKindU32, 0U, 0U, 0U, count};
     int fd = make_sealed_memfd(&blk, sizeof(blk));
     auto ref = send_control_with_fd(kControlArgBlockReg, kControlFlagPayloadFd, 1U, sizeof(blk), fd);
+    close(fd);
+    return ref;
+  }
+
+  std::pair<uint64_t, uint64_t> register_adamw4_arg_block(std::pair<uint64_t, uint64_t> w,
+                                                          std::pair<uint64_t, uint64_t> dw,
+                                                          std::pair<uint64_t, uint64_t> m,
+                                                          std::pair<uint64_t, uint64_t> v,
+                                                          uint32_t count) {
+    Adamw4ArgBlockWire blk{};
+    const size_t total_sz = sizeof(blk.header) + 5U * sizeof(blk.entries[0]);
+    blk.header.magic = kArgBlockMagic;
+    blk.header.abi_version = 1U;
+    blk.header.header_size = static_cast<uint32_t>(sizeof(blk.header));
+    blk.header.entry_size = static_cast<uint32_t>(sizeof(blk.entries[0]));
+    blk.header.entry_count = 5U;
+    blk.header.flags = 0U;
+    blk.header.total_size = total_sz;
+    const uint32_t rw = kArgBufRead | kArgBufWrite;
+    blk.entries[0] = {kArgKindBuffer, rw, w.first, w.second, 0U};
+    blk.entries[1] = {kArgKindBuffer, kArgBufRead, dw.first, dw.second, 0U};
+    blk.entries[2] = {kArgKindBuffer, rw, m.first, m.second, 0U};
+    blk.entries[3] = {kArgKindBuffer, rw, v.first, v.second, 0U};
+    blk.entries[4] = {kArgKindU32, 0U, 0U, 0U, count};
+    int fd = make_sealed_memfd(&blk, total_sz);
+    auto ref = send_control_with_fd(kControlArgBlockReg, kControlFlagPayloadFd, 1U, total_sz, fd);
+    close(fd);
+    return ref;
+  }
+
+  std::pair<uint64_t, uint64_t> register_discard_copy_arg_block(std::pair<uint64_t, uint64_t> dst,
+                                                                std::pair<uint64_t, uint64_t> src,
+                                                                uint32_t count) {
+    CopyArgBlockWire blk{};
+    const size_t total_sz = sizeof(blk.header) + 3U * sizeof(blk.entries[0]);
+    blk.header.magic = kArgBlockMagic;
+    blk.header.abi_version = 1U;
+    blk.header.header_size = static_cast<uint32_t>(sizeof(blk.header));
+    blk.header.entry_size = static_cast<uint32_t>(sizeof(blk.entries[0]));
+    blk.header.entry_count = 3U;
+    blk.header.flags = 0U;
+    blk.header.total_size = total_sz;
+    blk.entries[0] = {kArgKindBuffer, kArgBufWrite | kArgBufDiscard, dst.first, dst.second, 0U};
+    blk.entries[1] = {kArgKindBuffer, kArgBufRead, src.first, src.second, 0U};
+    blk.entries[2] = {kArgKindU32, 0U, 0U, 0U, count};
+    int fd = make_sealed_memfd(&blk, total_sz);
+    auto ref = send_control_with_fd(kControlArgBlockReg, kControlFlagPayloadFd, 1U, total_sz, fd);
     close(fd);
     return ref;
   }
@@ -1915,6 +1973,9 @@ static void test_l1_small_segment_retention_and_prefetch_slot_sizing(
         args[i] = client.register_add_arg_block(small_l2_seg, weights[i], weights[i], kElemCount);
       }
 
+      /* Allow initial async spills of weights[0..4] to settle on L3 before 5 us interpreter sweeps. */
+      usleep(40000);
+
       /* 3 epochs of non-monotonic jumps (even layers then odd layers -> stride detector alone
        * cannot predict the jump from 10->1 or 11->0, ONLY LaunchGroupMarkov learns it!). */
       const size_t order[kLayers] = {0, 2, 4, 6, 8, 10, 1, 3, 5, 7, 9, 11};
@@ -2200,6 +2261,10 @@ static void test_adamw_small_pool_eviction_and_parallel_zero_check(
                                   0U, kFourMiB, true) == kStatusSuccess);
         fillers.push_back(fref);
       }
+
+      /* Allow queued background spills of objs[1..9] to land on NVMe before readback/free can
+       * cancel kQueued slots under disk contention. */
+      usleep(60000);
 
       /* Read back every test object from L3 and verify exact byte preservation! */
       for (size_t idx = 0U; idx < objs.size(); ++idx) {
@@ -4005,6 +4070,10 @@ static void test_batch123_small_writeback_guard_cancel_elim_lba_order_and_15g_ad
                                   true) == kStatusSuccess);
       }
 
+      /* Allow queued background spills of T[1..9] to complete on disk before readback can
+       * cancel kQueued slots or borrow kWriting slots prior to raw kvstore.seg inspection. */
+      usleep(150000);
+
       /* Read back T[1..8] first so all their background spills have completed on disk, then
        * verify bit-exactness AND strictly monotonic LBA ordering in kvstore.seg! */
       for (size_t i = 1U; i <= 8U; ++i) {
@@ -4128,6 +4197,679 @@ static void test_batch123_small_writeback_guard_cancel_elim_lba_order_and_15g_ad
   }
 }
 
+static void test_batch124_p0_to_p3_adamw4_small_noevict_prev_markov_spiller64_and_light_l2(
+    const std::string& daemon_bin, const std::string& dir, const std::string& cache) {
+  static const char kAddU32Ptx8[] =
+      ".version 9.0\n"
+      ".target sm_70\n"
+      ".address_size 64\n"
+      ".visible .entry add_u32(\n"
+      "  .param .u64 destination,\n"
+      "  .param .u64 left,\n"
+      "  .param .u64 right,\n"
+      "  .param .u32 count\n"
+      ")\n"
+      "{\n"
+      "  .reg .pred %p;\n"
+      "  .reg .b32 %r<10>;\n"
+      "  .reg .b64 %rd<10>;\n"
+      "  ld.param.u64 %rd0, [destination];\n"
+      "  ld.param.u64 %rd1, [left];\n"
+      "  ld.param.u64 %rd2, [right];\n"
+      "  ld.param.u32 %r0, [count];\n"
+      "  mov.u32 %r1, %tid.x;\n"
+      "  mov.u32 %r2, %ctaid.x;\n"
+      "  mov.u32 %r3, %ntid.x;\n"
+      "  mad.lo.u32 %r4, %r2, %r3, %r1;\n"
+      "  setp.ge.u32 %p, %r4, %r0;\n"
+      "  @%p bra done;\n"
+      "  mul.wide.u32 %rd3, %r4, 4;\n"
+      "  add.u64 %rd4, %rd0, %rd3;\n"
+      "  add.u64 %rd5, %rd1, %rd3;\n"
+      "  add.u64 %rd6, %rd2, %rd3;\n"
+      "  ld.global.u32 %r5, [%rd5];\n"
+      "  ld.global.u32 %r6, [%rd6];\n"
+      "  add.u32 %r7, %r5, %r6;\n"
+      "  st.global.u32 [%rd4], %r7;\n"
+      "done:\n"
+      "  ret;\n"
+      "}\n";
+
+  static const char kAdamw4U32Ptx[] =
+      ".version 9.0\n"
+      ".target sm_70\n"
+      ".address_size 64\n"
+      ".visible .entry adamw4_u32(\n"
+      "  .param .u64 w,\n"
+      "  .param .u64 dw,\n"
+      "  .param .u64 m,\n"
+      "  .param .u64 v,\n"
+      "  .param .u32 count\n"
+      ")\n"
+      "{\n"
+      "  .reg .pred %p;\n"
+      "  .reg .b32 %r<16>;\n"
+      "  .reg .b64 %rd<12>;\n"
+      "  ld.param.u64 %rd0, [w];\n"
+      "  ld.param.u64 %rd1, [dw];\n"
+      "  ld.param.u64 %rd2, [m];\n"
+      "  ld.param.u64 %rd3, [v];\n"
+      "  ld.param.u32 %r0, [count];\n"
+      "  mov.u32 %r1, %tid.x;\n"
+      "  mov.u32 %r2, %ctaid.x;\n"
+      "  mov.u32 %r3, %ntid.x;\n"
+      "  mad.lo.u32 %r4, %r2, %r3, %r1;\n"
+      "  setp.ge.u32 %p, %r4, %r0;\n"
+      "  @%p bra done;\n"
+      "  mul.wide.u32 %rd4, %r4, 4;\n"
+      "  add.u64 %rd5, %rd0, %rd4;\n"
+      "  add.u64 %rd6, %rd1, %rd4;\n"
+      "  add.u64 %rd7, %rd2, %rd4;\n"
+      "  add.u64 %rd8, %rd3, %rd4;\n"
+      "  ld.global.u32 %r5, [%rd5];\n"
+      "  ld.global.u32 %r6, [%rd6];\n"
+      "  ld.global.u32 %r7, [%rd7];\n"
+      "  ld.global.u32 %r8, [%rd8];\n"
+      "  add.u32 %r9, %r5, %r6;\n"
+      "  add.u32 %r10, %r9, %r7;\n"
+      "  add.u32 %r11, %r10, %r8;\n"
+      "  mov.u32 %r12, 1;\n"
+      "  mov.u32 %r13, 2;\n"
+      "  add.u32 %r14, %r7, %r12;\n"
+      "  add.u32 %r15, %r8, %r13;\n"
+      "  st.global.u32 [%rd5], %r11;\n"
+      "  st.global.u32 [%rd7], %r14;\n"
+      "  st.global.u32 [%rd8], %r15;\n"
+      "done:\n"
+      "  ret;\n"
+      "}\n";
+
+  static const char kCopyIncU32Ptx[] =
+      ".version 9.0\n"
+      ".target sm_70\n"
+      ".address_size 64\n"
+      ".visible .entry copy_inc_u32(\n"
+      "  .param .u64 dst,\n"
+      "  .param .u64 src,\n"
+      "  .param .u32 count\n"
+      ")\n"
+      "{\n"
+      "  .reg .pred %p;\n"
+      "  .reg .b32 %r<9>;\n"
+      "  .reg .b64 %rd<8>;\n"
+      "  ld.param.u64 %rd0, [dst];\n"
+      "  ld.param.u64 %rd1, [src];\n"
+      "  ld.param.u32 %r0, [count];\n"
+      "  mov.u32 %r1, %tid.x;\n"
+      "  mov.u32 %r2, %ctaid.x;\n"
+      "  mov.u32 %r3, %ntid.x;\n"
+      "  mad.lo.u32 %r4, %r2, %r3, %r1;\n"
+      "  setp.ge.u32 %p, %r4, %r0;\n"
+      "  @%p bra done;\n"
+      "  mul.wide.u32 %rd2, %r4, 4;\n"
+      "  add.u64 %rd3, %rd0, %rd2;\n"
+      "  add.u64 %rd4, %rd1, %rd2;\n"
+      "  ld.global.u32 %r5, [%rd4];\n"
+      "  mov.u32 %r6, 1;\n"
+      "  add.u32 %r7, %r5, %r6;\n"
+      "  st.global.u32 [%rd3], %r7;\n"
+      "done:\n"
+      "  ret;\n"
+      "}\n";
+
+  /* 1. P0.1: 4-tensor fused_adamw heavy_group_cap=4 + stabilized markov_cands anchor order
+   *    (W[0] L2-resident at Backward->AdamW transition MUST NOT permute cur_anchor!). */
+  {
+    const std::string store = dir + "/b124_adamw4_store";
+    const std::string sock =
+        "/tmp/mf_nvme_b124_adamw4_" + std::to_string(static_cast<long>(getpid())) + ".sock";
+    const std::string log_path = dir + "/daemon_b124_adamw4.log";
+    unlink(sock.c_str());
+
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+      (void)prctl(PR_SET_PDEATHSIG, SIGTERM);
+      int lfd = open(log_path.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644);
+      if (lfd >= 0) {
+        dup2(lfd, STDERR_FILENO);
+        close(lfd);
+      }
+      unsetenv("METAFLUX_NVME_PREFETCH_SLOTS");
+      setenv("METAFLUX_NVME_QUOTA_GB", "2", 1);
+      setenv("METAFLUX_CPU_EXECUTION_MODE", "interpreter", 1);
+      setenv("METAFLUX_NVME_TIER_L1_MIB", "16", 1);
+      setenv("METAFLUX_NVME_TIER_L2_MIB", "128", 1);
+      setenv("METAFLUX_NVME_TIER_MIN_KIB", "64", 1);
+      setenv("METAFLUX_NVME_CALIBRATE", "0", 1);
+      execl(daemon_bin.c_str(), daemon_bin.c_str(), "--socket", sock.c_str(),
+            "--nvme-auto", "--nvme-dir", store.c_str(), "--nvme-cache-dir", cache.c_str(),
+            static_cast<char*>(nullptr));
+      _exit(127);
+    }
+#ifdef PR_SET_PTRACER
+    (void)prctl(PR_SET_PTRACER, static_cast<unsigned long>(pid), 0, 0, 0);
+#endif
+
+    constexpr size_t kSixteenMiB = 16U * 1024U * 1024U;
+    constexpr size_t kGroups = 12U; /* 12 * 64 MiB = 768 MiB > L2(128 MiB) + Spiller(576 MiB) */
+    constexpr uint32_t kElemCount = 16U;
+    std::vector<uint32_t> h16(kSixteenMiB / sizeof(uint32_t), 0U);
+
+    {
+      WireClient client;
+      client.connect_and_register(sock);
+      auto art = client.register_ptx_artifact(kAdamw4U32Ptx, sizeof(kAdamw4U32Ptx) - 1U);
+      auto mod = client.load_module(art.first, art.second);
+      auto l1_fill = client.alloc_device(kSixteenMiB);
+      h16[0] = 0x5555U;
+      assert(client.direct_copy(l1_fill.first, l1_fill.second,
+                                reinterpret_cast<uintptr_t>(h16.data()), 0U, kSixteenMiB,
+                                true) == kStatusSuccess);
+
+      std::vector<std::pair<uint64_t, uint64_t>> w(kGroups), dw(kGroups), m(kGroups), v(kGroups);
+      std::vector<std::pair<uint64_t, uint64_t>> args(kGroups);
+      for (size_t g = 0U; g < kGroups; ++g) {
+        w[g] = client.alloc_device(kSixteenMiB);
+        std::fill(h16.begin(), h16.begin() + kElemCount, static_cast<uint32_t>(100U + g));
+        h16[h16.size() - 1U] = static_cast<uint32_t>(0x1000U + g);
+        assert(client.direct_copy(w[g].first, w[g].second, reinterpret_cast<uintptr_t>(h16.data()),
+                                  0U, kSixteenMiB, true) == kStatusSuccess);
+
+        dw[g] = client.alloc_device(kSixteenMiB);
+        std::fill(h16.begin(), h16.begin() + kElemCount, static_cast<uint32_t>(10U + g));
+        h16[h16.size() - 1U] = static_cast<uint32_t>(0x2000U + g);
+        assert(client.direct_copy(dw[g].first, dw[g].second,
+                                  reinterpret_cast<uintptr_t>(h16.data()), 0U, kSixteenMiB,
+                                  true) == kStatusSuccess);
+
+        m[g] = client.alloc_device(kSixteenMiB);
+        std::fill(h16.begin(), h16.begin() + kElemCount, static_cast<uint32_t>(1U + g));
+        h16[h16.size() - 1U] = static_cast<uint32_t>(0x3000U + g);
+        assert(client.direct_copy(m[g].first, m[g].second, reinterpret_cast<uintptr_t>(h16.data()),
+                                  0U, kSixteenMiB, true) == kStatusSuccess);
+
+        v[g] = client.alloc_device(kSixteenMiB);
+        std::fill(h16.begin(), h16.begin() + kElemCount, static_cast<uint32_t>(2U + g));
+        h16[h16.size() - 1U] = static_cast<uint32_t>(0x4000U + g);
+        assert(client.direct_copy(v[g].first, v[g].second, reinterpret_cast<uintptr_t>(h16.data()),
+                                  0U, kSixteenMiB, true) == kStatusSuccess);
+
+        args[g] = client.register_adamw4_arg_block(w[g], dw[g], m[g], v[g], kElemCount);
+      }
+
+      /* 3 epochs: Epoch 0 learns [W, dW, m, v] groups; before each epoch allow background
+       * NvmeSpiller writes to finish on NVMe and pre-touch W[0] before Epochs 1 & 2 so W[0] is
+       * L2-resident while dW[0], m[0], v[0] are L3 (mimicking Backward->AdamW!).
+       * With heavy_group_cap=4 + stabilized anchor order, ALL 4 tensors of g+1 prefetch! */
+      uint32_t probe[kElemCount]{};
+      for (int ep = 0; ep < 3; ++ep) {
+        usleep(200000);
+        if (ep > 0) {
+          assert(client.direct_copy(w[0].first, w[0].second, reinterpret_cast<uintptr_t>(probe),
+                                    0U, sizeof(probe), false) == kStatusSuccess);
+        }
+        for (size_t g = 0U; g < kGroups; ++g) {
+          client.launch_kernel(mod, args[g]);
+        }
+      }
+
+      /* Verify bit-exact accumulated state across all 3 epochs for W[5], m[5], v[5]. */
+      uint32_t out_w[kElemCount]{}, out_m[kElemCount]{}, out_v[kElemCount]{};
+      assert(client.direct_copy(w[5].first, w[5].second, reinterpret_cast<uintptr_t>(out_w), 0U,
+                                sizeof(out_w), false) == kStatusSuccess);
+      assert(client.direct_copy(m[5].first, m[5].second, reinterpret_cast<uintptr_t>(out_m), 0U,
+                                sizeof(out_m), false) == kStatusSuccess);
+      assert(client.direct_copy(v[5].first, v[5].second, reinterpret_cast<uintptr_t>(out_v), 0U,
+                                sizeof(out_v), false) == kStatusSuccess);
+      /* g=5: w0=105, dw=15, m0=6, v0=7:
+       * ep0: w=105+15+6+7=133, m=7, v=9
+       * ep1: w=133+15+7+9=164, m=8, v=11
+       * ep2: w=164+15+8+11=198, m=9, v=13 */
+      for (uint32_t e = 0U; e < kElemCount; ++e) {
+        assert(out_w[e] == 198U);
+        assert(out_m[e] == 9U);
+        assert(out_v[e] == 13U);
+      }
+
+      for (size_t g = 0U; g < kGroups; ++g) {
+        client.release_arg_block(args[g].first, args[g].second);
+        client.free_device(v[g].first, v[g].second);
+        client.free_device(m[g].first, m[g].second);
+        client.free_device(dw[g].first, dw[g].second);
+        client.free_device(w[g].first, w[g].second);
+      }
+      client.free_device(l1_fill.first, l1_fill.second);
+      client.unload_module(mod.first, mod.second);
+      client.release_artifact(art.first, art.second);
+      client.close_all();
+    }
+
+    kill(pid, SIGTERM);
+    int st = 0;
+    assert(waitpid(pid, &st, 0) == pid);
+    assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    unlink(sock.c_str());
+
+    const std::string log_text = read_file_text(log_path);
+    const uint64_t l3_loads = sum_log_metric(log_text, "l3_loads=");
+    const uint64_t pf_hits = sum_log_metric(log_text, "l3_prefetch_hits=");
+    /* Under old heavy_group_cap=3, at most 3/4 (< 75%) of warm 4-tensor group L3 loads can hit!
+     * With heavy_group_cap=4 + stable anchor, >= 80% of all L3 loads MUST be prefetch hits! */
+    assert(l3_loads >= 80U);
+    assert(pf_hits >= 64U);
+    assert(pf_hits * 100U >= l3_loads * 80U);
+  }
+
+  /* 2. P0.2: small_dp (< markov_min_bytes) & empty cur_targets non-eviction of 16 MiB ready
+   *    weights + NvmePrefetcher::evict_stale_slot() highest-enqueue_seq victim priority! */
+  {
+    const std::string store = dir + "/b124_small_noevict_store";
+    const std::string sock =
+        "/tmp/mf_nvme_b124_smnoev_" + std::to_string(static_cast<long>(getpid())) + ".sock";
+    const std::string log_path = dir + "/daemon_b124_smnoev.log";
+    unlink(sock.c_str());
+
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+      (void)prctl(PR_SET_PDEATHSIG, SIGTERM);
+      int lfd = open(log_path.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644);
+      if (lfd >= 0) {
+        dup2(lfd, STDERR_FILENO);
+        close(lfd);
+      }
+      setenv("METAFLUX_NVME_QUOTA_GB", "2", 1);
+      setenv("METAFLUX_CPU_EXECUTION_MODE", "interpreter", 1);
+      setenv("METAFLUX_NVME_TIER_L1_MIB", "8", 1);
+      setenv("METAFLUX_NVME_TIER_L2_MIB", "128", 1);
+      setenv("METAFLUX_NVME_TIER_MIN_KIB", "64", 1);
+      setenv("METAFLUX_NVME_PREFETCH_SLOTS", "3", 1);
+      setenv("METAFLUX_NVME_CALIBRATE", "0", 1);
+      execl(daemon_bin.c_str(), daemon_bin.c_str(), "--socket", sock.c_str(),
+            "--nvme-auto", "--nvme-dir", store.c_str(), "--nvme-cache-dir", cache.c_str(),
+            static_cast<char*>(nullptr));
+      _exit(127);
+    }
+#ifdef PR_SET_PTRACER
+    (void)prctl(PR_SET_PTRACER, static_cast<unsigned long>(pid), 0, 0, 0);
+#endif
+
+    constexpr size_t kSixteenMiB = 16U * 1024U * 1024U;
+    constexpr size_t kTwoMiB = 2U * 1024U * 1024U;
+    constexpr size_t kCount = 10U;
+    constexpr uint32_t kElemCount = 16U;
+    std::vector<uint32_t> h16(kSixteenMiB / sizeof(uint32_t), 0U);
+
+    {
+      WireClient client;
+      client.connect_and_register(sock);
+      auto art_add = client.register_ptx_artifact(kAddU32Ptx8, sizeof(kAddU32Ptx8) - 1U);
+      auto mod_add = client.load_module(art_add.first, art_add.second);
+      auto art_cp = client.register_ptx_artifact(kCopyIncU32Ptx, sizeof(kCopyIncU32Ptx) - 1U);
+      auto mod_cp = client.load_module(art_cp.first, art_cp.second);
+      auto l1_fill = client.alloc_device(8U * 1024U * 1024U);
+      auto scratch = client.alloc_device(4096U);
+      auto discard_out = client.alloc_device(kTwoMiB);
+      h16[0] = 1U;
+      assert(client.direct_copy(l1_fill.first, l1_fill.second,
+                                reinterpret_cast<uintptr_t>(h16.data()), 0U, 8U * 1024U * 1024U,
+                                true) == kStatusSuccess);
+
+      std::vector<std::pair<uint64_t, uint64_t>> w(kCount), a(kCount);
+      std::vector<std::pair<uint64_t, uint64_t>> w_args(kCount), a_args(kCount);
+      for (size_t i = 0U; i < kCount; ++i) {
+        w[i] = client.alloc_device(kSixteenMiB);
+        std::fill(h16.begin(), h16.begin() + kElemCount, static_cast<uint32_t>(100U + i));
+        h16[h16.size() - 1U] = static_cast<uint32_t>(0x6000U + i);
+        assert(client.direct_copy(w[i].first, w[i].second, reinterpret_cast<uintptr_t>(h16.data()),
+                                  0U, kSixteenMiB, true) == kStatusSuccess);
+        w_args[i] = client.register_add_arg_block(scratch, w[i], w[i], kElemCount);
+      }
+      for (size_t i = 0U; i < kCount; ++i) {
+        a[i] = client.alloc_device(kTwoMiB);
+        std::fill(h16.begin(), h16.begin() + kElemCount, static_cast<uint32_t>(300U + i));
+        h16[kTwoMiB / sizeof(uint32_t) - 1U] = static_cast<uint32_t>(0x7000U + i);
+        assert(client.direct_copy(a[i].first, a[i].second, reinterpret_cast<uintptr_t>(h16.data()),
+                                  0U, kTwoMiB, true) == kStatusSuccess);
+        a_args[i] = client.register_discard_copy_arg_block(discard_out, a[i], kElemCount);
+      }
+      /* Separate alt pair X[0..1] for highest-enqueue_seq victim test: X[0] predicts ONLY X[1],
+       * so injecting X[0] forces exactly 1 evict_stale_slot (must evict W[4], keeping W[2]!). */
+      std::vector<std::pair<uint64_t, uint64_t>> x(2U), x_args(2U);
+      for (size_t i = 0U; i < 2U; ++i) {
+        x[i] = client.alloc_device(kSixteenMiB);
+        std::fill(h16.begin(), h16.begin() + kElemCount, static_cast<uint32_t>(500U + i));
+        h16[h16.size() - 1U] = static_cast<uint32_t>(0x8000U + i);
+        assert(client.direct_copy(x[i].first, x[i].second, reinterpret_cast<uintptr_t>(h16.data()),
+                                  0U, kSixteenMiB, true) == kStatusSuccess);
+        x_args[i] = client.register_add_arg_block(scratch, x[i], x[i], kElemCount);
+      }
+      usleep(120000); /* allow initial async spills of W[0..7] to settle on L3 */
+
+      /* Part 2a: Interleave 16 MiB W[i] launches (filling all 3 slots with W[i+1..i+3]) with
+       * 2 MiB DISCARD_V1 A[i] launches (empty cur_targets + cand < markov_min_bytes = 8 MiB).
+       * A[i] MUST NEVER cancel ready 16 MiB W[i+1..i+3] prefetch slots! */
+      for (int sweep = 0; sweep < 3; ++sweep) {
+        for (size_t i = 0U; i < kCount; ++i) {
+          client.launch_kernel(mod_add, w_args[i]);
+          client.launch_kernel(mod_cp, a_args[i]);
+        }
+      }
+      uint32_t out_u32[kElemCount]{};
+      assert(client.direct_copy(scratch.first, scratch.second,
+                                reinterpret_cast<uintptr_t>(out_u32), 0U, sizeof(out_u32),
+                                false) == kStatusSuccess);
+      for (uint32_t e = 0U; e < kElemCount; ++e) {
+        assert(out_u32[e] == 218U); /* 2 * (100 + 9) */
+      }
+
+      /* Part 2b: Highest-enqueue_seq evict_stale_slot priority: train X[0]->X[1], then fill
+       * all 3 prefetch slots with W[2] (oldest), W[3], W[4] (newest), inject X[0] to force
+       * 1 stale-slot eviction (must evict W[4], keeping W[2]!), then consume W[2] -> HIT! */
+      for (size_t i = 0U; i < 2U; ++i) {
+        client.launch_kernel(mod_add, x_args[i]);
+      }
+      for (int rep = 0; rep < 3; ++rep) {
+        /* Evict W[0..4] and X[0..1] to L3 via W[5..9]. */
+        for (size_t i = 5U; i < kCount; ++i) {
+          client.launch_kernel(mod_add, w_args[i]);
+        }
+        client.launch_kernel(mod_add, w_args[0]);
+        client.launch_kernel(mod_add, w_args[1]);
+        usleep(25000); /* allow W[2], W[3], W[4] to reach kReady */
+        client.launch_kernel(mod_add, x_args[0]); /* evicts furthest W[4], preserves W[2]! */
+        client.launch_kernel(mod_add, w_args[2]); /* W[2] MUST still hit! */
+      }
+
+      for (size_t i = 0U; i < 2U; ++i) {
+        client.release_arg_block(x_args[i].first, x_args[i].second);
+        client.free_device(x[i].first, x[i].second);
+      }
+      for (size_t i = 0U; i < kCount; ++i) {
+        client.release_arg_block(a_args[i].first, a_args[i].second);
+        client.release_arg_block(w_args[i].first, w_args[i].second);
+        client.free_device(a[i].first, a[i].second);
+        client.free_device(w[i].first, w[i].second);
+      }
+      client.free_device(discard_out.first, discard_out.second);
+      client.free_device(scratch.first, scratch.second);
+      client.free_device(l1_fill.first, l1_fill.second);
+      client.unload_module(mod_cp.first, mod_cp.second);
+      client.release_artifact(art_cp.first, art_cp.second);
+      client.unload_module(mod_add.first, mod_add.second);
+      client.release_artifact(art_add.first, art_add.second);
+      client.close_all();
+    }
+
+    kill(pid, SIGTERM);
+    int st = 0;
+    assert(waitpid(pid, &st, 0) == pid);
+    assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    unlink(sock.c_str());
+
+    const std::string log_text = read_file_text(log_path);
+    const uint64_t pf_hits = sum_log_metric(log_text, "l3_prefetch_hits=");
+    const uint64_t pf_cancels = sum_log_metric(log_text, "l3_prefetch_cancels=");
+    assert(pf_hits >= 25U);
+    assert(pf_hits > pf_cancels * 2U);
+  }
+
+  /* 3. P0.3: Fragmentation-proof Order-1 2-cycle reversal guard + bidirectional
+   *    l3_markov_prev_id walk (non-constant SlotTable gaps defeat stride completely!). */
+  {
+    const std::string store = dir + "/b124_prev_mk_store";
+    const std::string sock =
+        "/tmp/mf_nvme_b124_prevmk_" + std::to_string(static_cast<long>(getpid())) + ".sock";
+    const std::string log_path = dir + "/daemon_b124_prevmk.log";
+    unlink(sock.c_str());
+
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+      (void)prctl(PR_SET_PDEATHSIG, SIGTERM);
+      int lfd = open(log_path.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644);
+      if (lfd >= 0) {
+        dup2(lfd, STDERR_FILENO);
+        close(lfd);
+      }
+      setenv("METAFLUX_NVME_QUOTA_GB", "1", 1);
+      setenv("METAFLUX_CPU_EXECUTION_MODE", "interpreter", 1);
+      setenv("METAFLUX_NVME_TIER_L1_MIB", "2", 1);
+      setenv("METAFLUX_NVME_TIER_L2_MIB", "16", 1);
+      setenv("METAFLUX_NVME_TIER_MIN_KIB", "64", 1);
+      setenv("METAFLUX_NVME_PREFETCH_SLOTS", "4", 1);
+      setenv("METAFLUX_NVME_CALIBRATE", "0", 1);
+      execl(daemon_bin.c_str(), daemon_bin.c_str(), "--socket", sock.c_str(),
+            "--nvme-auto", "--nvme-dir", store.c_str(), "--nvme-cache-dir", cache.c_str(),
+            static_cast<char*>(nullptr));
+      _exit(127);
+    }
+#ifdef PR_SET_PTRACER
+    (void)prctl(PR_SET_PTRACER, static_cast<unsigned long>(pid), 0, 0, 0);
+#endif
+
+    constexpr size_t kTwoMiB = 2U * 1024U * 1024U;
+    constexpr size_t kLayers = 14U;
+    constexpr uint32_t kElemCount = 16U;
+    std::vector<uint32_t> h2(kTwoMiB / sizeof(uint32_t), 0U);
+
+    {
+      WireClient client;
+      client.connect_and_register(sock);
+      auto art = client.register_ptx_artifact(kAddU32Ptx8, sizeof(kAddU32Ptx8) - 1U);
+      auto mod = client.load_module(art.first, art.second);
+      auto l1_fill = client.alloc_device(kTwoMiB);
+      auto scratch = client.alloc_device(4096U);
+      h2[0] = 1U;
+      assert(client.direct_copy(l1_fill.first, l1_fill.second,
+                                reinterpret_cast<uintptr_t>(h2.data()), 0U, kTwoMiB,
+                                true) == kStatusSuccess);
+
+      /* Interleave irregular 1, 2, 3, 4 dummy 4 KiB slots between W[i] so SlotTable indices
+       * have strictly non-constant gaps (stride detector CANNOT predict!). */
+      std::vector<std::pair<uint64_t, uint64_t>> w(kLayers), dummies, args(kLayers);
+      for (size_t i = 0U; i < kLayers; ++i) {
+        w[i] = client.alloc_device(kTwoMiB);
+        std::fill(h2.begin(), h2.begin() + kElemCount, static_cast<uint32_t>(40U + i));
+        h2[h2.size() - 1U] = static_cast<uint32_t>(0x9000U + i);
+        assert(client.direct_copy(w[i].first, w[i].second, reinterpret_cast<uintptr_t>(h2.data()),
+                                  0U, kTwoMiB, true) == kStatusSuccess);
+        args[i] = client.register_add_arg_block(scratch, w[i], w[i], kElemCount);
+        const size_t pad = 1U + (i % 4U);
+        for (size_t p = 0U; p < pad; ++p) {
+          dummies.push_back(client.alloc_device(4096U));
+        }
+      }
+
+      /* Pass 1 Forward: builds l3_markov_next_id + l3_markov_prev_id + Order-1 W[i]->W[i+1]. */
+      usleep(50000); /* allow initial async spills to settle on L3 */
+      for (size_t i = 0U; i < kLayers; ++i) {
+        client.launch_kernel(mod, args[i]);
+      }
+      /* Pass 2 Reversed (Step 1 Backward!): Order-1 2-cycle guard + l3_markov_prev_id walk
+       * MUST prefetch W[k-1..k-4] despite irregular SlotTable fragmentation! */
+      for (size_t i = kLayers; i > 0U; --i) {
+        client.launch_kernel(mod, args[i - 1U]);
+      }
+
+      uint32_t out_u32[kElemCount]{};
+      assert(client.direct_copy(scratch.first, scratch.second,
+                                reinterpret_cast<uintptr_t>(out_u32), 0U, sizeof(out_u32),
+                                false) == kStatusSuccess);
+      for (uint32_t e = 0U; e < kElemCount; ++e) {
+        assert(out_u32[e] == 80U); /* 2 * 40 */
+      }
+
+      for (const auto& d : dummies) client.free_device(d.first, d.second);
+      for (size_t i = 0U; i < kLayers; ++i) {
+        client.release_arg_block(args[i].first, args[i].second);
+        client.free_device(w[i].first, w[i].second);
+      }
+      client.free_device(scratch.first, scratch.second);
+      client.free_device(l1_fill.first, l1_fill.second);
+      client.unload_module(mod.first, mod.second);
+      client.release_artifact(art.first, art.second);
+      client.close_all();
+    }
+
+    kill(pid, SIGTERM);
+    int st = 0;
+    assert(waitpid(pid, &st, 0) == pid);
+    assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    unlink(sock.c_str());
+
+    const std::string log_text = read_file_text(log_path);
+    const uint64_t l3_loads = sum_log_metric(log_text, "l3_loads=");
+    const uint64_t pf_hits = sum_log_metric(log_text, "l3_prefetch_hits=");
+    const uint64_t pf_cancels = sum_log_metric(log_text, "l3_prefetch_cancels=");
+    /* Pass 1 loads ~10-14; Pass 2 reversed loads ~7-10. Without l3_markov_prev_id, Pass 2
+     * gets 0 reverse hits. With bidirectional prev_id, total pf_hits >= 14 & cancels <= 4! */
+    assert(l3_loads >= 16U);
+    assert(pf_hits >= 14U);
+    assert(pf_cancels <= 4U);
+  }
+
+  /* 4. P1 & P3: Byte-capped 64-slot NvmeSpiller (> 36 small 2 MiB dirty blocks), 256-entry
+   *    L2SlabPool, evict_iter=48, and Light-L2 <= 32 MiB GPU batch coalescing (16 MiB launch
+   *    now coalesces instead of failing the old < 16 MiB L2/8 bug!). */
+  {
+    const std::string store = dir + "/b124_sp64_l2c_store";
+    const std::string sock =
+        "/tmp/mf_nvme_b124_sp64_" + std::to_string(static_cast<long>(getpid())) + ".sock";
+    const std::string log_path = dir + "/daemon_b124_sp64.log";
+    unlink(sock.c_str());
+
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+      (void)prctl(PR_SET_PDEATHSIG, SIGTERM);
+      int lfd = open(log_path.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644);
+      if (lfd >= 0) {
+        dup2(lfd, STDERR_FILENO);
+        close(lfd);
+      }
+      setenv("METAFLUX_NVME_QUOTA_GB", "2", 1);
+      setenv("METAFLUX_NVME_TIER_L1_MIB", "8", 1);
+      setenv("METAFLUX_NVME_TIER_L2_MIB", "128", 1);
+      setenv("METAFLUX_NVME_TIER_MIN_KIB", "64", 1);
+      setenv("METAFLUX_NVME_CALIBRATE", "0", 1);
+      execl(daemon_bin.c_str(), daemon_bin.c_str(), "--socket", sock.c_str(),
+            "--nvme-auto", "--nvme-dir", store.c_str(), "--nvme-cache-dir", cache.c_str(),
+            static_cast<char*>(nullptr));
+      _exit(127);
+    }
+#ifdef PR_SET_PTRACER
+    (void)prctl(PR_SET_PTRACER, static_cast<unsigned long>(pid), 0, 0, 0);
+#endif
+
+    constexpr size_t kSixteenMiB = 16U * 1024U * 1024U;
+    constexpr size_t kTwoMiB = 2U * 1024U * 1024U;
+    constexpr size_t kSmallCount = 56U; /* > 36 old kMaxSlots, 112 MiB << 576 MiB cap! */
+    constexpr size_t kLargeCount = 8U;  /* 128 MiB -> forces all 56 small blocks through spiller! */
+    constexpr uint32_t kElemCount = 16U;
+    std::vector<uint32_t> h16(kSixteenMiB / sizeof(uint32_t), 0U);
+    std::vector<uint32_t> rbuf(kTwoMiB / sizeof(uint32_t), 0U);
+
+    {
+      WireClient client;
+      client.connect_and_register(sock);
+      auto art = client.register_ptx_artifact(kAddU32Ptx8, sizeof(kAddU32Ptx8) - 1U);
+      auto mod = client.load_module(art.first, art.second);
+      auto l1_fill = client.alloc_device(8U * 1024U * 1024U);
+      h16[0] = 1U;
+      assert(client.direct_copy(l1_fill.first, l1_fill.second,
+                                reinterpret_cast<uintptr_t>(h16.data()), 0U, 8U * 1024U * 1024U,
+                                true) == kStatusSuccess);
+
+      /* P1: 56 x 2 MiB dirty blocks followed by 8 x 16 MiB dirty blocks -> exercises 64-slot
+       * byte-capped NvmeSpiller & 256-entry L2SlabPool with zero stalls or data loss! */
+      std::vector<std::pair<uint64_t, uint64_t>> smalls(kSmallCount);
+      for (size_t i = 0U; i < kSmallCount; ++i) {
+        smalls[i] = client.alloc_device(kTwoMiB);
+        h16[0] = 0xB1240000U | static_cast<uint32_t>(i);
+        h16[kTwoMiB / sizeof(uint32_t) - 1U] = static_cast<uint32_t>(0x3300U + i);
+        assert(client.direct_copy(smalls[i].first, smalls[i].second,
+                                  reinterpret_cast<uintptr_t>(h16.data()), 0U, kTwoMiB,
+                                  true) == kStatusSuccess);
+      }
+      std::vector<std::pair<uint64_t, uint64_t>> larges(kLargeCount);
+      for (size_t i = 0U; i < kLargeCount; ++i) {
+        larges[i] = client.alloc_device(kSixteenMiB);
+        std::fill(h16.begin(), h16.begin() + kElemCount, static_cast<uint32_t>(2U + i));
+        h16[h16.size() - 1U] = static_cast<uint32_t>(0x4400U + i);
+        assert(client.direct_copy(larges[i].first, larges[i].second,
+                                  reinterpret_cast<uintptr_t>(h16.data()), 0U, kSixteenMiB,
+                                  true) == kStatusSuccess);
+      }
+      /* Allow the 56 queued 2 MiB spills in the 64-slot NvmeSpiller to finish on NVMe before
+       * readback so reclaim_object does not cancel kQueued entries. */
+      usleep(120000);
+      /* Verify bit-exact readback of all 56 small blocks. */
+      for (size_t i = 0U; i < kSmallCount; ++i) {
+        rbuf[0] = 0U;
+        rbuf[rbuf.size() - 1U] = 0U;
+        assert(client.direct_copy(smalls[i].first, smalls[i].second,
+                                  reinterpret_cast<uintptr_t>(rbuf.data()), 0U, kTwoMiB,
+                                  false) == kStatusSuccess);
+        assert(rbuf[0] == (0xB1240000U | static_cast<uint32_t>(i)));
+        assert(rbuf[rbuf.size() - 1U] == static_cast<uint32_t>(0x3300U + i));
+      }
+
+      /* P3: Light-L2 <= 32 MiB GPU batch coalescing on 128 MiB L2: each launch pins a 16 MiB
+       * L2-resident slab (== L2 / 8, previously blocked by < L2 / 8!) + 2 MiB L2 slab = 18 MiB
+       * <= 32 MiB (L2 / 4). 12 async launches with 5 us gaps MUST coalesce! */
+      auto dst16 = larges[0];
+      auto src2 = smalls[0];
+      std::fill(h16.begin(), h16.begin() + kElemCount, 10U);
+      assert(client.direct_copy(dst16.first, dst16.second, reinterpret_cast<uintptr_t>(h16.data()),
+                                0U, kSixteenMiB, true) == kStatusSuccess);
+      std::fill(h16.begin(), h16.begin() + kElemCount, 3U);
+      assert(client.direct_copy(src2.first, src2.second, reinterpret_cast<uintptr_t>(h16.data()),
+                                0U, kTwoMiB, true) == kStatusSuccess);
+      auto c_arg = client.register_add_arg_block(dst16, dst16, src2, kElemCount);
+      std::vector<uint64_t> rids;
+      for (int k = 0; k < 12; ++k) {
+        rids.push_back(client.submit_launch_async(mod, c_arg));
+        usleep(5); /* exercised by 20 us light-L2 coalesce wait for <= 32 MiB */
+      }
+      for (uint64_t rid : rids) {
+        RingDescriptor c = client.comp.consume();
+        assert(c.request_id == rid && static_cast<int32_t>(c.arguments[0]) == kStatusSuccess);
+      }
+      uint32_t out_u32[kElemCount]{};
+      assert(client.direct_copy(dst16.first, dst16.second, reinterpret_cast<uintptr_t>(out_u32),
+                                0U, sizeof(out_u32), false) == kStatusSuccess);
+      for (uint32_t e = 0U; e < kElemCount; ++e) {
+        assert(out_u32[e] == 46U); /* 10 + 12 * 3 */
+      }
+
+      client.release_arg_block(c_arg.first, c_arg.second);
+      for (size_t i = 0U; i < kLargeCount; ++i) client.free_device(larges[i].first, larges[i].second);
+      for (size_t i = 0U; i < kSmallCount; ++i) client.free_device(smalls[i].first, smalls[i].second);
+      client.free_device(l1_fill.first, l1_fill.second);
+      client.unload_module(mod.first, mod.second);
+      client.release_artifact(art.first, art.second);
+      client.close_all();
+    }
+
+    kill(pid, SIGTERM);
+    int st = 0;
+    assert(waitpid(pid, &st, 0) == pid);
+    assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    unlink(sock.c_str());
+
+    const std::string log_text = read_file_text(log_path);
+    assert(sum_log_metric(log_text, "async_spills=") >= 48U);
+    assert(sum_log_metric(log_text, "l2_pool_hits=") > 0U);
+    const uint64_t async_launches = sum_log_metric(log_text, "async_launches=");
+    const uint64_t async_flushes = sum_log_metric(log_text, "async_flushes=");
+    if (async_launches >= 12U) {
+      assert(async_flushes < async_launches);
+    }
+  }
+}
+
 int main(int argc, char** argv) {
   assert(argc >= 2);
   const std::string daemon_bin = argv[1];
@@ -4232,6 +4974,14 @@ int main(int argc, char** argv) {
    *     monotonic LBA reservation + empty-store truncate + concurrency overrides (P2),
    *     light-L2 GPU batch coalescing (P3), and L2SlabPool 8x/192 + 2 MiB Backward prefetch (P4). */
   test_batch123_small_writeback_guard_cancel_elim_lba_order_and_15g_adamw(daemon_bin, dir, cache);
+
+  /* 14. Verify Batch 124 fixes: 4-tensor fused_adamw heavy_group_cap=4 + stable anchor (P0.1),
+   *     small_dp / empty cur_targets non-eviction + highest-seq evict_stale_slot (P0.2),
+   *     fragmentation-proof Order-1 2-cycle guard + bidirectional l3_markov_prev_id (P0.3),
+   *     byte-capped 64-slot NvmeSpiller + 256-entry L2SlabPool (P1), and light-L2 <= 32 MiB
+   *     GPU batch coalescing (P3). */
+  test_batch124_p0_to_p3_adamw4_small_noevict_prev_markov_spiller64_and_light_l2(
+      daemon_bin, dir, cache);
 
   std::error_code ec;
   fs::remove_all(dir, ec);
