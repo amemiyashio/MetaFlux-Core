@@ -27,16 +27,16 @@ Session::Session(UniqueFd peer, ucred credentials, std::shared_ptr<CpuExecutionE
   if (nvme_supervisor_ != nullptr && nvme_supervisor_->active()) {
     nvme_tier_enabled_ = true;
     nvme_policy_ = nvme_supervisor_->policy();
-    const std::uint64_t sext_l2 =
+    const std::uint64_t oct_l2 =
         (nvme_policy_.l2_budget_bytes >
-         std::numeric_limits<std::uint64_t>::max() / UINT64_C(6))
+         std::numeric_limits<std::uint64_t>::max() / UINT64_C(8))
             ? std::numeric_limits<std::uint64_t>::max()
-            : (nvme_policy_.l2_budget_bytes * UINT64_C(6));
+            : (nvme_policy_.l2_budget_bytes * UINT64_C(8));
     const std::uint64_t pool_cap = std::clamp<std::uint64_t>(
-        sext_l2,
+        oct_l2,
         UINT64_C(128) * UINT64_C(1024) * UINT64_C(1024),
         UINT64_C(1024) * UINT64_C(1024) * UINT64_C(1024));
-    l2_slab_pool_.configure(pool_cap, std::size_t{128U});
+    l2_slab_pool_.configure(pool_cap, std::size_t{192U});
     l1_resident_objects_.reserve(64U);
     l2_resident_objects_.reserve(64U);
     pending_post_launch_prefetch_.deferred_refs.reserve(8U);
@@ -295,12 +295,22 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
     }
     // Stash deferred prefetch refs; Phase 2 executes AFTER launch_async pushes
     // PendingGpuLaunch and flushes so GPU Launch i overlaps CPU retirement + prefetch i+1.
+    // Push large refs (>= markov_min_bytes) first; allow < markov_min_bytes objects that
+    // actually reloaded from L3 into deferred_refs with allow_markov = false (1-ahead stride
+    // prefetch only, keeping markov_cands strictly filtered to >= markov_min_bytes).
     for (const auto& ref : unique_refs) {
-      if (ref.deferred_prefetch.valid) {
-        if (has_large_markov_ref && ref.object->logical_byte_size < markov_min_bytes) {
-          continue;
-        }
+      if (ref.deferred_prefetch.valid &&
+          (!has_large_markov_ref || ref.object->logical_byte_size >= markov_min_bytes)) {
         pending_post_launch_prefetch_.deferred_refs.push_back(ref.deferred_prefetch);
+      }
+    }
+    if (has_large_markov_ref) {
+      for (const auto& ref : unique_refs) {
+        if (ref.deferred_prefetch.valid && ref.object->logical_byte_size < markov_min_bytes) {
+          DeferredPrefetch small_dp = ref.deferred_prefetch;
+          small_dp.allow_markov = false;
+          pending_post_launch_prefetch_.deferred_refs.push_back(small_dp);
+        }
       }
     }
   }

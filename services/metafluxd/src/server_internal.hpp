@@ -723,6 +723,7 @@ private:
   std::uint64_t incarnation_ = 0U;
   std::uint64_t session_id_ = 0U;
   std::size_t max_slots_ = 0U;
+  std::size_t max_active_readers_ = kWorkerCount;
   bool running_ = false;
   std::uint64_t reserved_bytes_ = 0U;
   std::uint64_t next_seq_ = 0U;
@@ -840,6 +841,7 @@ private:
   std::uint64_t incarnation_ = 0U;
   std::uint64_t session_id_ = 0U;
   std::size_t max_slots_ = 0U;
+  std::size_t max_active_writers_ = kWorkerCount;
   bool running_ = false;
   std::uint64_t next_seq_ = 0U;
   std::atomic<std::size_t> active_slots_{0U};
@@ -850,6 +852,10 @@ private:
   std::mutex mu_;
   std::condition_variable cv_worker_;
   std::condition_variable cv_session_;
+  std::mutex reserve_mu_;
+  std::condition_variable reserve_cv_;
+  std::uint64_t next_dispatch_seq_ = 0U;
+  std::uint64_t next_reserve_seq_ = 0U;
   bool stop_ = false;
   std::array<SpillSlot, kMaxSlots> slots_{};
   std::array<std::thread, kWorkerCount> workers_{};

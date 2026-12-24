@@ -210,9 +210,11 @@ std::uint64_t NvmeTierSupervisor::virtual_memory_capacity_bytes(
   return std::max<std::uint64_t>(default_capacity, cold_cap);
 }
 
-bool NvmeTierSupervisor::put_tensor(std::uint64_t incarnation, std::uint64_t session_id,
-                                    std::uint64_t object_id, std::uint32_t generation,
-                                    const void* data, std::uint64_t byte_count) {
+bool NvmeTierSupervisor::put_tensor_ordered(std::uint64_t incarnation, std::uint64_t session_id,
+                                            std::uint64_t object_id, std::uint32_t generation,
+                                            const void* data, std::uint64_t byte_count,
+                                            mf_kvstore_reserved_fn on_reserved,
+                                            void* on_reserved_ctx) {
   if (!active_ || !engine_ || data == nullptr || byte_count == 0U) {
     return false;
   }
@@ -228,9 +230,12 @@ bool NvmeTierSupervisor::put_tensor(std::uint64_t incarnation, std::uint64_t ses
   while (offset < byte_count) {
     const auto chunk_len = static_cast<std::uint32_t>(
         std::min<std::uint64_t>(byte_count - offset, kNvmeTensorChunkBytes));
+    const bool is_last_chunk = (offset + chunk_len >= byte_count);
     const mf_kv_key_v1 key =
         make_tensor_chunk_key(incarnation, session_id, object_id, generation, chunk_idx);
-    if (mf_kvstore_put_aligned(store, &key, bytes + offset, chunk_len) != MF_KV_OK) {
+    if (mf_kvstore_put_aligned_ex(store, &key, bytes + offset, chunk_len,
+                                  is_last_chunk ? on_reserved : nullptr,
+                                  is_last_chunk ? on_reserved_ctx : nullptr) != MF_KV_OK) {
       for (std::uint32_t prev = 0U; prev < chunk_idx; ++prev) {
         const mf_kv_key_v1 prev_key =
             make_tensor_chunk_key(incarnation, session_id, object_id, generation, prev);
@@ -242,6 +247,13 @@ bool NvmeTierSupervisor::put_tensor(std::uint64_t incarnation, std::uint64_t ses
     ++chunk_idx;
   }
   return true;
+}
+
+bool NvmeTierSupervisor::put_tensor(std::uint64_t incarnation, std::uint64_t session_id,
+                                    std::uint64_t object_id, std::uint32_t generation,
+                                    const void* data, std::uint64_t byte_count) {
+  return put_tensor_ordered(incarnation, session_id, object_id, generation, data, byte_count,
+                            nullptr, nullptr);
 }
 
 bool NvmeTierSupervisor::get_tensor(std::uint64_t incarnation, std::uint64_t session_id,

@@ -42,6 +42,10 @@ class NvmeTierSupervisor {
   /* Thread-safe 3-tier CUDA tensor spill / restore / erase over io_uring NVMe. */
   bool put_tensor(std::uint64_t incarnation, std::uint64_t session_id, std::uint64_t object_id,
                   std::uint32_t generation, const void* data, std::uint64_t byte_count);
+  bool put_tensor_ordered(std::uint64_t incarnation, std::uint64_t session_id,
+                          std::uint64_t object_id, std::uint32_t generation, const void* data,
+                          std::uint64_t byte_count, mf_kvstore_reserved_fn on_reserved,
+                          void* on_reserved_ctx);
   bool get_tensor(std::uint64_t incarnation, std::uint64_t session_id, std::uint64_t object_id,
                   std::uint32_t generation, void* out_data, std::uint64_t byte_count,
                   std::uint64_t out_buffer_cap = 0U);
