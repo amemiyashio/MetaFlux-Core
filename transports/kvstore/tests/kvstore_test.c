@@ -3182,6 +3182,412 @@ static void test_ephemeral_asymmetric_stripes_6w6r_and_16k_free_extents(void) {
   }
 }
 
+typedef struct {
+  mf_kvstore_t* store;
+  mf_kv_key_v1 key;
+  uint32_t len;
+  atomic_int* stop;
+  atomic_uint* reads_done;
+  atomic_int* failed;
+} eph_overlap_reader_ctx_t;
+
+static void* eph_overlap_reader_fn(void* arg) {
+  eph_overlap_reader_ctx_t* c = (eph_overlap_reader_ctx_t*)arg;
+  void* dst = NULL;
+  if (posix_memalign(&dst, 4096U, align_up_4k(c->len)) != 0 || dst == NULL) {
+    atomic_store(c->failed, 1);
+    return NULL;
+  }
+  while (!atomic_load(c->stop) && !atomic_load(c->failed)) {
+    uint32_t got_len = 0U;
+    int rc = mf_kvstore_get_aligned(c->store, &c->key, dst,
+                                    (uint32_t)align_up_4k(c->len), &got_len);
+    if (rc == MF_KV_OK) {
+      if (got_len != c->len || !verify_gen_pattern((const uint8_t*)dst, got_len)) {
+        atomic_store(c->failed, 1);
+        break;
+      }
+      atomic_fetch_add(c->reads_done, 1U);
+    } else if (rc != MF_KV_ERR_NOT_FOUND) {
+      atomic_store(c->failed, 1);
+      break;
+    }
+  }
+  free(dst);
+  return NULL;
+}
+
+static void test_batch122_ephemeral_coalesce_rewind_split_overlap_bypass(void) {
+  /* 1. Ephemeral free-extent coalescing & write_head tail rewind when entry_count > 0 */
+  {
+    char dir[256];
+    assert(make_temp_dir(dir, sizeof(dir), "b122coal") != NULL);
+
+    mf_nvme_optimal_config_v1 cfg =
+        make_test_cfg(MF_NVME_HEALTH_HEALTHY, MF_NVME_TIER_FULL_TIERED);
+    cfg.disk_quota_bytes = 96ULL * 1024ULL * 1024ULL;
+    cfg.daily_write_budget_bytes = 4096ULL * 1024ULL * 1024ULL;
+    mf_kvstore_opts_t opts;
+    mf_kvstore_opts_init_default(&opts, dir);
+    opts.explicit_config = &cfg;
+    opts.override_disk_quota_bytes = 96ULL * 1024ULL * 1024ULL;
+    opts.segment_cap_bytes = 96ULL * 1024ULL * 1024ULL;
+    opts.override_daily_write_budget_bytes = 4096ULL * 1024ULL * 1024ULL;
+    opts.ephemeral_no_crc = 1U;
+
+    mf_kvstore_t* store = NULL;
+    assert(mf_kvstore_open(&opts, &store) == MF_KV_OK);
+
+    const uint32_t k4M = 4U * 1024U * 1024U;
+    const uint32_t k8M = 8U * 1024U * 1024U;
+    const uint32_t k12M = 12U * 1024U * 1024U;
+    const uint32_t k16M = 16U * 1024U * 1024U;
+    void* src = NULL;
+    void* dst = NULL;
+    assert(posix_memalign(&src, 4096U, k16M) == 0 && src != NULL);
+    assert(posix_memalign(&dst, 4096U, k16M) == 0 && dst != NULL);
+
+    mf_kv_key_v1 k_anchor = mf_kvstore_make_key(MF_KV_NS_MOE_EXPERT, 0xB122ULL, "anc", 3, 0, 0, 0);
+    mf_kv_key_v1 k1 = mf_kvstore_make_key(MF_KV_NS_MOE_EXPERT, 0xB122ULL, "k1", 2, 1, 0, 0);
+    mf_kv_key_v1 k2 = mf_kvstore_make_key(MF_KV_NS_MOE_EXPERT, 0xB122ULL, "k2", 2, 2, 0, 0);
+    mf_kv_key_v1 k3 = mf_kvstore_make_key(MF_KV_NS_MOE_EXPERT, 0xB122ULL, "k3", 2, 3, 0, 0);
+    mf_kv_key_v1 k_big = mf_kvstore_make_key(MF_KV_NS_MOE_EXPERT, 0xB122ULL, "big", 3, 4, 0, 0);
+
+    /* Layout: anchor@[0..4M), k1@[4M..12M), k2@[12M..20M), k3@[20M..28M), write_head=28M */
+    fill_gen_pattern((uint8_t*)src, k4M, 0x11U);
+    assert(mf_kvstore_put_aligned(store, &k_anchor, src, k4M) == MF_KV_OK);
+    fill_gen_pattern((uint8_t*)src, k8M, 0x22U);
+    assert(mf_kvstore_put_aligned(store, &k1, src, k8M) == MF_KV_OK);
+    fill_gen_pattern((uint8_t*)src, k8M, 0x33U);
+    assert(mf_kvstore_put_aligned(store, &k2, src, k8M) == MF_KV_OK);
+    fill_gen_pattern((uint8_t*)src, k8M, 0x44U);
+    assert(mf_kvstore_put_aligned(store, &k3, src, k8M) == MF_KV_OK);
+
+    /* Erase k2, k1, k3 -> coalesces into [4M..28M) and rewinds write_head=4M while entry_count=1! */
+    assert(mf_kvstore_erase(store, &k2) == MF_KV_OK);
+    assert(mf_kvstore_erase(store, &k1) == MF_KV_OK);
+    assert(mf_kvstore_erase(store, &k3) == MF_KV_OK);
+
+    mf_kvstore_stats_t st;
+    mf_kvstore_get_stats(store, &st);
+    assert(st.entry_count == 1U);
+
+    /* Put 16 MiB k_big: MUST land at exact offset 4 MiB (rewound write_head)! */
+    fill_gen_pattern((uint8_t*)src, k16M, 0x7AU);
+    assert(mf_kvstore_put_aligned(store, &k_big, src, k16M) == MF_KV_OK);
+
+    char seg_path[512];
+    snprintf(seg_path, sizeof(seg_path), "%s/kvstore.seg", dir);
+    int sfd = open(seg_path, O_RDONLY);
+    assert(sfd >= 0);
+    uint8_t sample[64];
+    uint8_t expect[64];
+    assert(pread(sfd, sample, sizeof(sample), (off_t)k4M) == (ssize_t)sizeof(sample));
+    fill_gen_pattern(expect, sizeof(expect), 0x7AU);
+    assert(memcmp(sample, expect, sizeof(sample)) == 0);
+
+    /* Interior 3-way coalescing (left + middle + right) with live tail guard preventing rewind:
+     * Erase k_big (rewinds write_head=4M), lay out m1..m4 (4x4M) + tail (4M at 20M). */
+    assert(mf_kvstore_erase(store, &k_big) == MF_KV_OK);
+    mf_kv_key_v1 m[4];
+    for (uint32_t i = 0U; i < 4U; ++i) {
+      m[i] = mf_kvstore_make_key(MF_KV_NS_MOE_EXPERT, 0xB123ULL, "m", 1, i, 0, 0);
+      fill_gen_pattern((uint8_t*)src, k4M, (uint8_t)(0x50U + i));
+      assert(mf_kvstore_put_aligned(store, &m[i], src, k4M) == MF_KV_OK);
+    }
+    mf_kv_key_v1 k_tail = mf_kvstore_make_key(MF_KV_NS_MOE_EXPERT, 0xB123ULL, "tl", 2, 9, 0, 0);
+    fill_gen_pattern((uint8_t*)src, k4M, 0x99U);
+    assert(mf_kvstore_put_aligned(store, &k_tail, src, k4M) == MF_KV_OK);
+
+    /* Erase m[0]@[4M..8M), m[2]@[12M..16M), then m[1]@[8M..12M) -> 3-way merge into [4M..16M) = 12M! */
+    assert(mf_kvstore_erase(store, &m[0]) == MF_KV_OK);
+    assert(mf_kvstore_erase(store, &m[2]) == MF_KV_OK);
+    assert(mf_kvstore_erase(store, &m[1]) == MF_KV_OK);
+
+    mf_kv_key_v1 k_12 = mf_kvstore_make_key(MF_KV_NS_MOE_EXPERT, 0xB123ULL, "m12", 3, 10, 0, 0);
+    fill_gen_pattern((uint8_t*)src, k12M, 0xC3U);
+    assert(mf_kvstore_put_aligned(store, &k_12, src, k12M) == MF_KV_OK);
+    assert(pread(sfd, sample, sizeof(sample), (off_t)k4M) == (ssize_t)sizeof(sample));
+    fill_gen_pattern(expect, sizeof(expect), 0xC3U);
+    assert(memcmp(sample, expect, sizeof(sample)) == 0);
+    close(sfd);
+
+    /* Verify anchor, k_12, m[3], k_tail are all bit-exact! */
+    uint32_t got_len = 0U;
+    assert(mf_kvstore_get_aligned(store, &k_anchor, dst, k4M, &got_len) == MF_KV_OK);
+    fill_gen_pattern((uint8_t*)src, k4M, 0x11U);
+    assert(got_len == k4M && memcmp(src, dst, k4M) == 0);
+    assert(mf_kvstore_get_aligned(store, &k_12, dst, k12M, &got_len) == MF_KV_OK);
+    fill_gen_pattern((uint8_t*)src, k12M, 0xC3U);
+    assert(got_len == k12M && memcmp(src, dst, k12M) == 0);
+    assert(mf_kvstore_get_aligned(store, &m[3], dst, k4M, &got_len) == MF_KV_OK);
+    fill_gen_pattern((uint8_t*)src, k4M, 0x53U);
+    assert(got_len == k4M && memcmp(src, dst, k4M) == 0);
+    assert(mf_kvstore_get_aligned(store, &k_tail, dst, k4M, &got_len) == MF_KV_OK);
+    fill_gen_pattern((uint8_t*)src, k4M, 0x99U);
+    assert(got_len == k4M && memcmp(src, dst, k4M) == 0);
+
+    free(dst);
+    free(src);
+    mf_kvstore_close(store);
+    cleanup_dir(dir);
+  }
+
+  /* 2. Extent splitting in-place: coalesced 32 MiB hole split into 8M + 12M + 12M! */
+  {
+    char dir[256];
+    assert(make_temp_dir(dir, sizeof(dir), "b122split") != NULL);
+
+    mf_nvme_optimal_config_v1 cfg =
+        make_test_cfg(MF_NVME_HEALTH_HEALTHY, MF_NVME_TIER_FULL_TIERED);
+    cfg.disk_quota_bytes = 64ULL * 1024ULL * 1024ULL;
+    cfg.daily_write_budget_bytes = 4096ULL * 1024ULL * 1024ULL;
+    mf_kvstore_opts_t opts;
+    mf_kvstore_opts_init_default(&opts, dir);
+    opts.explicit_config = &cfg;
+    opts.override_disk_quota_bytes = 64ULL * 1024ULL * 1024ULL;
+    opts.segment_cap_bytes = 64ULL * 1024ULL * 1024ULL;
+    opts.override_daily_write_budget_bytes = 4096ULL * 1024ULL * 1024ULL;
+    opts.ephemeral_no_crc = 1U;
+
+    mf_kvstore_t* store = NULL;
+    assert(mf_kvstore_open(&opts, &store) == MF_KV_OK);
+
+    const uint32_t k4M = 4U * 1024U * 1024U;
+    const uint32_t k8M = 8U * 1024U * 1024U;
+    const uint32_t k12M = 12U * 1024U * 1024U;
+    const uint32_t k16M = 16U * 1024U * 1024U;
+    void* src = NULL;
+    void* dst = NULL;
+    assert(posix_memalign(&src, 4096U, k16M) == 0 && src != NULL);
+    assert(posix_memalign(&dst, 4096U, k16M) == 0 && dst != NULL);
+
+    mf_kv_key_v1 ka = mf_kvstore_make_key(MF_KV_NS_MOE_EXPERT, 0xB124ULL, "a", 1, 0, 0, 0);
+    mf_kv_key_v1 kb = mf_kvstore_make_key(MF_KV_NS_MOE_EXPERT, 0xB124ULL, "b", 1, 1, 0, 0);
+    mf_kv_key_v1 kg = mf_kvstore_make_key(MF_KV_NS_MOE_EXPERT, 0xB124ULL, "g", 1, 2, 0, 0);
+    mf_kv_key_v1 ks1 = mf_kvstore_make_key(MF_KV_NS_MOE_EXPERT, 0xB124ULL, "s1", 2, 3, 0, 0);
+    mf_kv_key_v1 ks2 = mf_kvstore_make_key(MF_KV_NS_MOE_EXPERT, 0xB124ULL, "s2", 2, 4, 0, 0);
+    mf_kv_key_v1 ks3 = mf_kvstore_make_key(MF_KV_NS_MOE_EXPERT, 0xB124ULL, "s3", 2, 5, 0, 0);
+
+    fill_gen_pattern((uint8_t*)src, k16M, 0x11U);
+    assert(mf_kvstore_put_aligned(store, &ka, src, k16M) == MF_KV_OK);
+    fill_gen_pattern((uint8_t*)src, k16M, 0x22U);
+    assert(mf_kvstore_put_aligned(store, &kb, src, k16M) == MF_KV_OK);
+    fill_gen_pattern((uint8_t*)src, k4M, 0x33U);
+    assert(mf_kvstore_put_aligned(store, &kg, src, k4M) == MF_KV_OK);
+
+    /* Free [0..32M) while guard@[32M..36M) stays live. */
+    assert(mf_kvstore_erase(store, &ka) == MF_KV_OK);
+    assert(mf_kvstore_erase(store, &kb) == MF_KV_OK);
+
+    /* Split [0..32M) -> s1@[0..8M), s2@[8M..20M), s3@[20M..32M)! */
+    fill_gen_pattern((uint8_t*)src, k8M, 0xA1U);
+    assert(mf_kvstore_put_aligned(store, &ks1, src, k8M) == MF_KV_OK);
+    fill_gen_pattern((uint8_t*)src, k12M, 0xB2U);
+    assert(mf_kvstore_put_aligned(store, &ks2, src, k12M) == MF_KV_OK);
+    fill_gen_pattern((uint8_t*)src, k12M, 0xC3U);
+    assert(mf_kvstore_put_aligned(store, &ks3, src, k12M) == MF_KV_OK);
+
+    char seg_path[512];
+    snprintf(seg_path, sizeof(seg_path), "%s/kvstore.seg", dir);
+    int sfd = open(seg_path, O_RDONLY);
+    assert(sfd >= 0);
+    uint8_t sample[64];
+    uint8_t expect[64];
+    assert(pread(sfd, sample, sizeof(sample), (off_t)0) == (ssize_t)sizeof(sample));
+    fill_gen_pattern(expect, sizeof(expect), 0xA1U);
+    assert(memcmp(sample, expect, sizeof(sample)) == 0);
+    assert(pread(sfd, sample, sizeof(sample), (off_t)k8M) == (ssize_t)sizeof(sample));
+    fill_gen_pattern(expect, sizeof(expect), 0xB2U);
+    assert(memcmp(sample, expect, sizeof(sample)) == 0);
+    assert(pread(sfd, sample, sizeof(sample), (off_t)(k8M + k12M)) == (ssize_t)sizeof(sample));
+    fill_gen_pattern(expect, sizeof(expect), 0xC3U);
+    assert(memcmp(sample, expect, sizeof(sample)) == 0);
+    assert(pread(sfd, sample, sizeof(sample), (off_t)(2ULL * k16M)) == (ssize_t)sizeof(sample));
+    fill_gen_pattern(expect, sizeof(expect), 0x33U);
+    assert(memcmp(sample, expect, sizeof(sample)) == 0);
+    close(sfd);
+
+    uint32_t got_len = 0U;
+    assert(mf_kvstore_get_aligned(store, &ks1, dst, k8M, &got_len) == MF_KV_OK && got_len == k8M);
+    fill_gen_pattern((uint8_t*)src, k8M, 0xA1U);
+    assert(memcmp(src, dst, k8M) == 0);
+    assert(mf_kvstore_get_aligned(store, &ks2, dst, k12M, &got_len) == MF_KV_OK && got_len == k12M);
+    fill_gen_pattern((uint8_t*)src, k12M, 0xB2U);
+    assert(memcmp(src, dst, k12M) == 0);
+    assert(mf_kvstore_get_aligned(store, &ks3, dst, k12M, &got_len) == MF_KV_OK && got_len == k12M);
+    fill_gen_pattern((uint8_t*)src, k12M, 0xC3U);
+    assert(memcmp(src, dst, k12M) == 0);
+    assert(mf_kvstore_get_aligned(store, &kg, dst, k4M, &got_len) == MF_KV_OK && got_len == k4M);
+    fill_gen_pattern((uint8_t*)src, k4M, 0x33U);
+    assert(memcmp(src, dst, k4M) == 0);
+
+    free(dst);
+    free(src);
+    mf_kvstore_close(store);
+    cleanup_dir(dir);
+  }
+
+  /* 3. Active-IO overlap bypass under concurrent 16 MiB reads + 4 MiB ephemeral write stripes */
+  {
+    char dir[256];
+    assert(make_temp_dir(dir, sizeof(dir), "b122ovb") != NULL);
+
+    mf_nvme_optimal_config_v1 cfg =
+        make_test_cfg(MF_NVME_HEALTH_HEALTHY, MF_NVME_TIER_FULL_TIERED);
+    cfg.disk_quota_bytes = 256ULL * 1024ULL * 1024ULL;
+    cfg.daily_write_budget_bytes = 4096ULL * 1024ULL * 1024ULL;
+    mf_kvstore_opts_t opts;
+    mf_kvstore_opts_init_default(&opts, dir);
+    opts.explicit_config = &cfg;
+    opts.override_disk_quota_bytes = 256ULL * 1024ULL * 1024ULL;
+    opts.segment_cap_bytes = 256ULL * 1024ULL * 1024ULL;
+    opts.override_daily_write_budget_bytes = 4096ULL * 1024ULL * 1024ULL;
+    opts.ephemeral_no_crc = 1U;
+
+    mf_kvstore_t* store = NULL;
+    assert(mf_kvstore_open(&opts, &store) == MF_KV_OK);
+
+    const uint32_t k16M = 16U * 1024U * 1024U;
+    const uint32_t k4M = 4U * 1024U * 1024U;
+    void* src = NULL;
+    void* dst = NULL;
+    assert(posix_memalign(&src, 4096U, k16M) == 0 && src != NULL);
+    assert(posix_memalign(&dst, 4096U, k16M) == 0 && dst != NULL);
+
+    mf_kv_key_v1 k_hot = mf_kvstore_make_key(MF_KV_NS_MOE_EXPERT, 0xB125ULL, "hot", 3, 0, 0, 0);
+    mf_kv_key_v1 k_guard = mf_kvstore_make_key(MF_KV_NS_MOE_EXPERT, 0xB125ULL, "grd", 3, 1, 0, 0);
+    fill_gen_pattern((uint8_t*)src, k16M, 0x41U);
+    assert(mf_kvstore_put_aligned(store, &k_hot, src, k16M) == MF_KV_OK);
+    fill_gen_pattern((uint8_t*)src, k4M, 0x82U);
+    assert(mf_kvstore_put_aligned(store, &k_guard, src, k4M) == MF_KV_OK);
+
+    atomic_int stop = 0;
+    atomic_int failed = 0;
+    atomic_uint reads_done = 0U;
+    eph_overlap_reader_ctx_t rctx[3];
+    pthread_t rth[3];
+    for (int r = 0; r < 3; ++r) {
+      rctx[r] = (eph_overlap_reader_ctx_t){store, k_hot, k16M, &stop, &reads_done, &failed};
+      assert(pthread_create(&rth[r], NULL, eph_overlap_reader_fn, &rctx[r]) == 0);
+    }
+
+    /* Wait until readers are actively hammering k_hot, then repeatedly erase k_hot and
+     * immediately write a new 16 MiB key (bypassing active-IO overlap to write_head cleanly!). */
+    for (int wait_it = 0; wait_it < 2000 && atomic_load(&reads_done) < 3U; ++wait_it) {
+      usleep(500);
+    }
+    mf_kv_key_v1 k_written[6];
+    for (uint32_t round = 0U; round < 6U; ++round) {
+      assert(mf_kvstore_erase(store, &k_hot) == MF_KV_OK);
+      k_written[round] = mf_kvstore_make_key(MF_KV_NS_MOE_EXPERT, 0xB126ULL, "ovw", 3, round, 0, 0);
+      fill_gen_pattern((uint8_t*)src, k16M, (uint8_t)(0xA0U + round));
+      assert(mf_kvstore_put_aligned(store, &k_written[round], src, k16M) == MF_KV_OK);
+      fill_gen_pattern((uint8_t*)src, k16M, (uint8_t)(0x41U + round + 1U));
+      assert(mf_kvstore_put_aligned(store, &k_hot, src, k16M) == MF_KV_OK);
+      usleep(1000);
+    }
+
+    atomic_store(&stop, 1);
+    for (int r = 0; r < 3; ++r) {
+      assert(pthread_join(rth[r], NULL) == 0);
+    }
+    assert(atomic_load(&failed) == 0);
+    assert(atomic_load(&reads_done) >= 3U);
+
+    uint32_t got_len = 0U;
+    for (uint32_t round = 0U; round < 6U; ++round) {
+      assert(mf_kvstore_get_aligned(store, &k_written[round], dst, k16M, &got_len) == MF_KV_OK);
+      fill_gen_pattern((uint8_t*)src, k16M, (uint8_t)(0xA0U + round));
+      assert(got_len == k16M && memcmp(src, dst, k16M) == 0);
+    }
+    assert(mf_kvstore_get_aligned(store, &k_guard, dst, k4M, &got_len) == MF_KV_OK);
+    fill_gen_pattern((uint8_t*)src, k4M, 0x82U);
+    assert(got_len == k4M && memcmp(src, dst, k4M) == 0);
+
+    free(dst);
+    free(src);
+    mf_kvstore_close(store);
+    cleanup_dir(dir);
+  }
+
+  /* 4. Persistent mode (ephemeral_no_crc == 0U): NO free-extent rewind/split, header+CRC intact */
+  {
+    char dir[256];
+    assert(make_temp_dir(dir, sizeof(dir), "b122per") != NULL);
+
+    mf_nvme_optimal_config_v1 cfg =
+        make_test_cfg(MF_NVME_HEALTH_HEALTHY, MF_NVME_TIER_FULL_TIERED);
+    cfg.disk_quota_bytes = 32ULL * 1024ULL * 1024ULL;
+    cfg.daily_write_budget_bytes = 256ULL * 1024ULL * 1024ULL;
+    mf_kvstore_opts_t opts;
+    mf_kvstore_opts_init_default(&opts, dir);
+    opts.explicit_config = &cfg;
+    opts.override_disk_quota_bytes = 32ULL * 1024ULL * 1024ULL;
+    opts.segment_cap_bytes = 32ULL * 1024ULL * 1024ULL;
+    opts.override_daily_write_budget_bytes = 256ULL * 1024ULL * 1024ULL;
+    assert(opts.ephemeral_no_crc == 0U);
+
+    mf_kvstore_t* store = NULL;
+    assert(mf_kvstore_open(&opts, &store) == MF_KV_OK);
+    assert(mf_kvstore_is_ephemeral(store) == 0);
+
+    const uint32_t k4M = 4U * 1024U * 1024U;
+    const uint64_t kRecStride = (uint64_t)k4M + 4096ULL;
+    void* src = NULL;
+    void* dst = NULL;
+    assert(posix_memalign(&src, 4096U, k4M) == 0 && src != NULL);
+    assert(posix_memalign(&dst, 4096U, k4M) == 0 && dst != NULL);
+
+    mf_kv_key_v1 kp0 = mf_kvstore_make_key(MF_KV_NS_KV_PREFIX, 0xB127ULL, "p0", 2, 0, 0, 1U);
+    mf_kv_key_v1 kp1 = mf_kvstore_make_key(MF_KV_NS_KV_PREFIX, 0xB127ULL, "p1", 2, 1, 0, 1U);
+    mf_kv_key_v1 kp2 = mf_kvstore_make_key(MF_KV_NS_KV_PREFIX, 0xB127ULL, "p2", 2, 2, 0, 1U);
+
+    fill_gen_pattern((uint8_t*)src, k4M, 0x21U);
+    assert(mf_kvstore_put_aligned(store, &kp0, src, k4M) == MF_KV_OK);
+    fill_gen_pattern((uint8_t*)src, k4M, 0x32U);
+    assert(mf_kvstore_put_aligned(store, &kp1, src, k4M) == MF_KV_OK);
+    /* Erase tail kp1: in persistent mode write_head MUST NOT rewind! */
+    assert(mf_kvstore_erase(store, &kp1) == MF_KV_OK);
+    fill_gen_pattern((uint8_t*)src, k4M, 0x43U);
+    assert(mf_kvstore_put_aligned(store, &kp2, src, k4M) == MF_KV_OK);
+    mf_kvstore_close(store);
+    store = NULL;
+
+    /* kp2 MUST be at offset 2 * kRecStride (with 'MFKV' header), NOT 1 * kRecStride! */
+    char seg_path[512];
+    snprintf(seg_path, sizeof(seg_path), "%s/kvstore.seg", dir);
+    int sfd = open(seg_path, O_RDONLY);
+    assert(sfd >= 0);
+    uint32_t magic = 0U;
+    uint8_t sample[64];
+    uint8_t expect[64];
+    assert(pread(sfd, &magic, sizeof(magic), (off_t)(2ULL * kRecStride)) == (ssize_t)sizeof(magic));
+    assert(magic == 0x4D464B56U); /* 'MFKV' */
+    assert(pread(sfd, sample, sizeof(sample), (off_t)(2ULL * kRecStride + 4096ULL)) ==
+           (ssize_t)sizeof(sample));
+    fill_gen_pattern(expect, sizeof(expect), 0x43U);
+    assert(memcmp(sample, expect, sizeof(sample)) == 0);
+    close(sfd);
+
+    /* Reopen and verify persistent index recovery & CRC32C readback of kp0 and kp2. */
+    assert(mf_kvstore_open(&opts, &store) == MF_KV_OK);
+    uint32_t got_len = 0U;
+    assert(mf_kvstore_get_aligned(store, &kp0, dst, k4M, &got_len) == MF_KV_OK);
+    fill_gen_pattern((uint8_t*)src, k4M, 0x21U);
+    assert(got_len == k4M && memcmp(src, dst, k4M) == 0);
+    assert(mf_kvstore_get_aligned(store, &kp2, dst, k4M, &got_len) == MF_KV_OK);
+    fill_gen_pattern((uint8_t*)src, k4M, 0x43U);
+    assert(got_len == k4M && memcmp(src, dst, k4M) == 0);
+    assert(mf_kvstore_contains(store, &kp1, NULL) == 0);
+
+    free(dst);
+    free(src);
+    mf_kvstore_close(store);
+    cleanup_dir(dir);
+  }
+}
+
 int main(void) {
   test_roundtrip_and_restart_persistence();
   test_quota_lru_and_tbw_budget_trip();
@@ -3203,6 +3609,7 @@ int main(void) {
   test_ephemeral_no_crc_mode_and_6r4w_stress();
   test_ephemeral_4mib_stripes_and_free_extent_reuse();
   test_ephemeral_asymmetric_stripes_6w6r_and_16k_free_extents();
+  test_batch122_ephemeral_coalesce_rewind_split_overlap_bypass();
   printf("metaflux.transport.kvstore.unit: ALL PASSED\n");
   return 0;
 }
