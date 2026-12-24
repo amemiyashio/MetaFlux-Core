@@ -4,6 +4,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/falloc.h>
 #include <linux/io_uring.h>
 #include <stdlib.h>
 #include <string.h>
@@ -526,4 +527,41 @@ int mf_os_preallocate_range(int fd, uint64_t offset, uint64_t len) {
     }
   }
   return -errno;
+}
+
+int mf_os_truncate(int fd, uint64_t byte_len) {
+  if (fd < 0) {
+    return -EINVAL;
+  }
+  if (byte_len > (uint64_t)INT64_MAX) {
+    return -EOVERFLOW;
+  }
+  while (ftruncate(fd, (off_t)byte_len) != 0) {
+    if (errno == EINTR) {
+      continue;
+    }
+    return -errno;
+  }
+  return 0;
+}
+
+int mf_os_punch_hole(int fd, uint64_t offset, uint64_t len) {
+  if (fd < 0 || len == 0U) {
+    return -EINVAL;
+  }
+  if (offset > (uint64_t)INT64_MAX || len > (uint64_t)INT64_MAX - offset) {
+    return -EOVERFLOW;
+  }
+#if defined(FALLOC_FL_PUNCH_HOLE) && defined(FALLOC_FL_KEEP_SIZE)
+  while (fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, (off_t)offset, (off_t)len) !=
+         0) {
+    if (errno == EINTR) {
+      continue;
+    }
+    return -errno;
+  }
+  return 0;
+#else
+  return -EOPNOTSUPP;
+#endif
 }

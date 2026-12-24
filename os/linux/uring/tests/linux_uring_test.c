@@ -194,9 +194,74 @@ static void test_uring_rw_roundtrip(void) {
   unlink(file_tmpl);
 }
 
+static void test_truncate_and_punch_hole(void) {
+  assert(mf_os_truncate(-1, 4096U) == -EINVAL);
+  assert(mf_os_truncate(0, UINT64_MAX) == -EOVERFLOW);
+  assert(mf_os_punch_hole(-1, 0U, 4096U) == -EINVAL);
+  assert(mf_os_punch_hole(0, 0U, 0U) == -EINVAL);
+  assert(mf_os_punch_hole(0, UINT64_MAX, 4096U) == -EOVERFLOW);
+
+  char tmpl[] = "mf_uring_trunc_hole_XXXXXX";
+  int tfd = mkstemp(tmpl);
+  assert(tfd >= 0);
+  close(tfd);
+
+  int fd = -1, used_direct = 0;
+  assert(mf_os_open_direct(tmpl, 1, &fd, &used_direct) == 0);
+  assert(fd >= 0);
+
+  const uint32_t kBlock = 65536U;
+  const uint64_t kTotal = (uint64_t)kBlock * 3ULL;
+  assert(mf_os_preallocate(fd, kTotal) == 0);
+
+  uint8_t* wbuf = (uint8_t*)mf_os_aligned_alloc(4096U, kTotal);
+  uint8_t* rbuf = (uint8_t*)mf_os_aligned_alloc(4096U, kTotal);
+  assert(wbuf != NULL && rbuf != NULL);
+  memset(wbuf, 0x3AU, kBlock);
+  memset(wbuf + kBlock, 0x5BU, kBlock);
+  memset(wbuf + (size_t)kBlock * 2U, 0x7CU, kBlock);
+  assert(pwrite(fd, wbuf, kTotal, 0) == (ssize_t)kTotal);
+
+  /* Punch middle 64 KiB hole while keeping file size unchanged. */
+  int ph_rc = mf_os_punch_hole(fd, kBlock, kBlock);
+  assert(ph_rc == 0 || ph_rc == -EOPNOTSUPP);
+  struct stat st;
+  assert(fstat(fd, &st) == 0 && (uint64_t)st.st_size == kTotal);
+  if (ph_rc == 0) {
+    memset(rbuf, 0xFF, kTotal);
+    assert(pread(fd, rbuf, kTotal, 0) == (ssize_t)kTotal);
+    for (uint32_t i = 0U; i < kBlock; ++i) {
+      assert(rbuf[i] == 0x3AU);
+      assert(rbuf[kBlock + i] == 0x00U);
+      assert(rbuf[(size_t)kBlock * 2U + i] == 0x7CU);
+    }
+  }
+
+  /* Partial truncate to 64 KiB preserves leading block and shrinks st_size. */
+  assert(mf_os_truncate(fd, kBlock) == 0);
+  assert(fstat(fd, &st) == 0 && (uint64_t)st.st_size == kBlock);
+  memset(rbuf, 0, kBlock);
+  assert(pread(fd, rbuf, kBlock, 0) == (ssize_t)kBlock);
+  for (uint32_t i = 0U; i < kBlock; ++i) {
+    assert(rbuf[i] == 0x3AU);
+  }
+
+  /* Truncate to 0 and cleanly re-preallocate. */
+  assert(mf_os_truncate(fd, 0ULL) == 0);
+  assert(fstat(fd, &st) == 0 && st.st_size == 0);
+  assert(mf_os_preallocate_range(fd, 0ULL, kBlock) == 0);
+  assert(fstat(fd, &st) == 0 && (uint64_t)st.st_size == kBlock);
+
+  mf_os_aligned_free(wbuf);
+  mf_os_aligned_free(rbuf);
+  close(fd);
+  unlink(tmpl);
+}
+
 int main(void) {
   test_hermetic_sysfs_probe();
   test_uring_rw_roundtrip();
+  test_truncate_and_punch_hole();
   printf("[PASS] metaflux.os.linux.uring.unit\n");
   return 0;
 }

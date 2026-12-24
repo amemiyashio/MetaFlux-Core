@@ -120,6 +120,8 @@ uint32_t mf_os_uring_drain_cq(mf_os_uring_t* ring, mf_os_uring_cqe_t* out_cqes, 
 int   mf_os_open_direct(const char* path, int create_rw, int* out_fd, int* out_used_direct);
 int   mf_os_preallocate(int fd, uint64_t byte_len);
 int   mf_os_preallocate_range(int fd, uint64_t offset, uint64_t len);
+int   mf_os_truncate(int fd, uint64_t byte_len);
+int   mf_os_punch_hole(int fd, uint64_t offset, uint64_t len);
 void* mf_os_aligned_alloc(size_t alignment, size_t size);
 void  mf_os_aligned_free(void* ptr);
 uint64_t mf_os_monotonic_ns(void);
