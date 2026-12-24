@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import gc as _gc
 import json
 import os
 from pathlib import Path
@@ -2801,6 +2802,154 @@ def run_application() -> int:
     ctc_il = torch.tensor([12, 12, 12], dtype=torch.long); ctc_tl = torch.tensor([2, 2, 2], dtype=torch.long)
     _b123_close("ctc_zero_inf", F.ctc_loss(ctc_lp.cuda(), ctc_tg.cuda(), ctc_il.cuda(), ctc_tl.cuda(), zero_infinity=True),
                 F.ctc_loss(ctc_lp, ctc_tg, ctc_il, ctc_tl, zero_infinity=True), 1e-4)
+
+    # 4m. Batch 124 General Compute & Dense Linear Algebra Closure (libcusolver.so.11 156-symbol shim,
+    #     BF16 CoopMat GEMM+Bias all 4 layouts, FMHA D=64 4-WG/CU bwd + D=128 causal, matrix_exp,
+    #     trapezoid(y, x), cartesian_prod, combinations)
+    b124_checked = 0
+
+    def _b124_close(name: str, got: torch.Tensor, ref: torch.Tensor, tol: float = 1e-3, rel: bool = False) -> None:
+        nonlocal b124_checked
+        g = got.detach().float().cpu() if got.is_cuda else got.detach().float()
+        c = ref.detach().float()
+        diff = (g - c).abs()
+        err = float(diff.max().item()) if diff.numel() > 0 else 0.0
+        if rel:
+            err /= max(float(c.abs().max().item()), 1e-6)
+        if err > tol:
+            raise AssertionError(f"Batch 124 {name} mismatch: err={err} > tol={tol}")
+        b124_checked += 1
+
+    torch.manual_seed(1240)
+    b124_a8 = torch.randn(8, 8)
+    b124_spd8 = b124_a8 @ b124_a8.T + torch.eye(8) * 4.0
+    b124_b8 = torch.randn(8, 4)
+    b124_spdb = torch.randn(3, 8, 8)
+    b124_spdb = b124_spdb @ b124_spdb.transpose(-1, -2) + torch.eye(8) * 5.0
+    _b124_close("cholesky_L", torch.linalg.cholesky(b124_spd8.cuda()), torch.linalg.cholesky(b124_spd8), 1e-4)
+    _b124_close("cholesky_U", torch.linalg.cholesky(b124_spd8.cuda(), upper=True), torch.linalg.cholesky(b124_spd8, upper=True), 1e-4)
+    _b124_close("cholesky_batched", torch.linalg.cholesky(b124_spdb.cuda()), torch.linalg.cholesky(b124_spdb), 1e-4)
+    chol_l_ex, chol_info_ok = torch.linalg.cholesky_ex(b124_spd8.cuda())
+    _b124_close("cholesky_ex_ok", chol_l_ex, torch.linalg.cholesky(b124_spd8), 1e-4)
+    if int(chol_info_ok.cpu().item()) != 0:
+        raise AssertionError(f"Batch 124 cholesky_ex SPD info != 0: {chol_info_ok}")
+    b124_checked += 1
+    non_spd = torch.eye(6); non_spd[3, 3] = -2.0
+    _, chol_info_bad = torch.linalg.cholesky_ex(non_spd.cuda())
+    if int(chol_info_bad.cpu().item()) != 4:
+        raise AssertionError(f"Batch 124 cholesky_ex non-SPD info expected 4, got {chol_info_bad.cpu().item()}")
+    b124_checked += 1
+    _b124_close("cholesky_solve", torch.cholesky_solve(b124_b8.cuda(), chol_l_ex), torch.cholesky_solve(b124_b8, torch.linalg.cholesky(b124_spd8)), 2e-4)
+    _b124_close("cholesky_inverse", torch.cholesky_inverse(chol_l_ex), torch.cholesky_inverse(torch.linalg.cholesky(b124_spd8)), 5e-4)
+
+    b124_qin = torch.randn(12, 8)
+    b124_qr_q, b124_qr_r = torch.linalg.qr(b124_qin.cuda(), mode="reduced")
+    _b124_close("qr_reduced_orth", b124_qr_q.T @ b124_qr_q, torch.eye(8), 2e-4)
+    _b124_close("qr_reduced_recon", b124_qr_q @ b124_qr_r, b124_qin, 2e-4)
+    b124_qc, b124_rc = torch.linalg.qr(b124_qin.cuda(), mode="complete")
+    _b124_close("qr_complete_orth", b124_qc.T @ b124_qc, torch.eye(12), 2e-4)
+    _b124_close("qr_complete_recon", b124_qc @ b124_rc, b124_qin, 2e-4)
+    _, b124_rr = torch.linalg.qr(b124_qin.cuda(), mode="r")
+    _b124_close("qr_mode_r", b124_rr.abs(), torch.linalg.qr(b124_qin, mode="r")[1].abs(), 2e-4)
+    b124_geq, b124_tau = torch.geqrf(b124_qin.cuda())
+    b124_qorg = torch.orgqr(b124_geq, b124_tau)
+    _b124_close("orgqr_orth", b124_qorg.T @ b124_qorg, torch.eye(8), 2e-4)
+    b124_c_l = torch.randn(12, 5); b124_c_r = torch.randn(5, 12)
+    _b124_close("ormqr_LN", torch.ormqr(b124_geq, b124_tau, b124_c_l.cuda(), left=True, transpose=False), b124_qc.cpu() @ b124_c_l, 2e-4)
+    _b124_close("ormqr_LT", torch.ormqr(b124_geq, b124_tau, b124_c_l.cuda(), left=True, transpose=True), b124_qc.cpu().T @ b124_c_l, 2e-4)
+    _b124_close("ormqr_RN", torch.ormqr(b124_geq, b124_tau, b124_c_r.cuda(), left=False, transpose=False), b124_c_r @ b124_qc.cpu(), 2e-4)
+    _b124_close("ormqr_RT", torch.ormqr(b124_geq, b124_tau, b124_c_r.cuda(), left=False, transpose=True), b124_c_r @ b124_qc.cpu().T, 2e-4)
+
+    b124_a32 = torch.randn(32, 32) * 0.1 + torch.eye(32) * 3.0
+    b124_a32_piv = torch.randn(32, 32) + torch.eye(32) * 0.5
+    b124_b32 = torch.randn(32, 4)
+    _b124_close("inv_32", torch.linalg.inv(b124_a32.cuda()), torch.linalg.inv(b124_a32), 5e-4)
+    _b124_close("inv_32_piv", torch.linalg.inv(b124_a32_piv.cuda()), torch.linalg.inv(b124_a32_piv), 5e-3)
+    _b124_close("solve_32", torch.linalg.solve(b124_a32.cuda(), b124_b32.cuda()), torch.linalg.solve(b124_a32, b124_b32), 5e-4)
+    b124_lu32, b124_piv32 = torch.linalg.lu_factor(b124_a32.cuda())
+    _b124_close("lu_solve_32", torch.linalg.lu_solve(b124_lu32, b124_piv32, b124_b32.cuda()), torch.linalg.solve(b124_a32, b124_b32), 5e-4)
+    b124_lu32_p, b124_piv32_p = torch.linalg.lu_factor(b124_a32_piv.cuda())
+    b124_b32_wide = torch.randn(32, 32)
+    _b124_close("lu_solve_32_piv_rhs32", torch.linalg.lu_solve(b124_lu32_p, b124_piv32_p, b124_b32_wide.cuda()), torch.linalg.solve(b124_a32_piv, b124_b32_wide), 5e-3)
+    b124_pb_u, b124_lb_u, b124_ub_u = torch.lu_unpack(torch.eye(4).unsqueeze(0).expand(2, 4, 4).contiguous().cuda(), torch.tensor([[4, 2, 3, 4], [2, 3, 4, 4]], dtype=torch.int32).cuda())
+    b124_pb_c, _, _ = torch.lu_unpack(torch.eye(4).unsqueeze(0).expand(2, 4, 4).contiguous(), torch.tensor([[4, 2, 3, 4], [2, 3, 4, 4]], dtype=torch.int32))
+    _b124_close("lu_unpack_batched_P", b124_pb_u, b124_pb_c, 0.0)
+    _b124_close("det_32", torch.linalg.det(b124_a32.cuda()), torch.linalg.det(b124_a32), 1e-3, rel=True)
+    b124_sg, b124_ldg = torch.linalg.slogdet(b124_a32.cuda()); b124_sc, b124_ldc = torch.linalg.slogdet(b124_a32)
+    _b124_close("slogdet_32_sign", b124_sg, b124_sc, 0.0)
+    _b124_close("slogdet_32_logabsdet", b124_ldg, b124_ldc, 5e-4)
+    b124_lsa = torch.randn(12, 6); b124_lsb = torch.randn(12, 3)
+    _b124_close("lstsq_12x6", torch.linalg.lstsq(b124_lsa.cuda(), b124_lsb.cuda()).solution, torch.linalg.lstsq(b124_lsa, b124_lsb).solution, 5e-4)
+
+    b124_wg, b124_vg = torch.linalg.eigh(b124_spd8.cuda(), UPLO="L")
+    b124_wc, _ = torch.linalg.eigh(b124_spd8, UPLO="L")
+    _b124_close("eigh_L_vals", b124_wg, b124_wc, 5e-4)
+    _b124_close("eigh_L_orth", b124_vg.T @ b124_vg, torch.eye(8), 5e-4)
+    _b124_close("eigh_L_recon", b124_vg @ torch.diag(b124_wg) @ b124_vg.T, b124_spd8, 1e-3)
+    _b124_close("eigh_U_vals", torch.linalg.eigh(b124_spd8.cuda(), UPLO="U")[0], b124_wc, 5e-4)
+    _b124_close("eigvalsh_L", torch.linalg.eigvalsh(b124_spd8.cuda()), b124_wc, 5e-4)
+    b124_wb, b124_vb = torch.linalg.eigh(b124_spdb.cuda())
+    _b124_close("eigh_batched_vals", b124_wb, torch.linalg.eigh(b124_spdb)[0], 1e-3)
+    _b124_close("eigh_batched_recon", b124_vb @ torch.diag_embed(b124_wb) @ b124_vb.transpose(-1, -2), b124_spdb, 2e-3)
+
+    for tag_s, mat_s in (("tall_10x6", torch.randn(10, 6)), ("sq_8x8", torch.randn(8, 8)), ("wide_6x10", torch.randn(6, 10))):
+        ug, sg, vhg = torch.linalg.svd(mat_s.cuda(), full_matrices=False)
+        _b124_close(f"svd_{tag_s}_S", sg, torch.linalg.svd(mat_s, full_matrices=False)[1], 5e-4)
+        _b124_close(f"svd_{tag_s}_recon", ug @ torch.diag(sg) @ vhg, mat_s, 1e-3)
+        ugf, _, vhgf = torch.linalg.svd(mat_s.cuda(), full_matrices=True)
+        _b124_close(f"svd_{tag_s}_Uorth", ugf.T @ ugf, torch.eye(mat_s.shape[0]), 5e-4)
+        _b124_close(f"svd_{tag_s}_Vorth", vhgf @ vhgf.T, torch.eye(mat_s.shape[1]), 5e-4)
+    b124_svdb = torch.randn(3, 8, 6)
+    ugb, sgb, vhgb = torch.linalg.svd(b124_svdb.cuda(), full_matrices=False)
+    _b124_close("svd_batched_S", sgb, torch.linalg.svd(b124_svdb, full_matrices=False)[1], 1e-3)
+    _b124_close("svd_batched_recon", ugb @ torch.diag_embed(sgb) @ vhgb, b124_svdb, 2e-3)
+    _b124_close("svdvals", torch.linalg.svdvals(b124_a8.cuda()), torch.linalg.svdvals(b124_a8), 5e-4)
+    b124_pin = torch.randn(10, 6)
+    _b124_close("pinv_10x6", torch.linalg.pinv(b124_pin.cuda()), torch.linalg.pinv(b124_pin), 2e-3)
+    b124_rk = int(torch.linalg.matrix_rank((torch.randn(8, 3) @ torch.randn(3, 8)).cuda()).cpu().item())
+    if b124_rk != 3:
+        raise AssertionError(f"Batch 124 matrix_rank expected 3, got {b124_rk}")
+    b124_checked += 1
+    _b124_close("cond_8", torch.linalg.cond(b124_spd8.cuda()), torch.linalg.cond(b124_spd8), 2e-3, rel=True)
+    _b124_close("matrix_norm_2", torch.linalg.matrix_norm(b124_a8.cuda(), ord=2), torch.linalg.matrix_norm(b124_a8, ord=2), 5e-4)
+    _b124_close("matrix_norm_neg2", torch.linalg.matrix_norm(b124_spd8.cuda(), ord=-2), torch.linalg.matrix_norm(b124_spd8, ord=-2), 5e-4)
+    _b124_close("matrix_norm_nuc", torch.linalg.matrix_norm(b124_a8.cuda(), ord="nuc"), torch.linalg.matrix_norm(b124_a8, ord="nuc"), 1e-3)
+    _b124_close("matrix_exp_8", torch.linalg.matrix_exp((b124_a8 * 0.25).cuda()), torch.linalg.matrix_exp(b124_a8 * 0.25), 1e-4)
+
+    b124_tpy = torch.randn(4, 16); b124_tpx = torch.linspace(0.0, 3.0, 16)
+    _b124_close("trapezoid_yx", torch.trapezoid(b124_tpy.cuda(), b124_tpx.cuda()), torch.trapezoid(b124_tpy, b124_tpx), 1e-4)
+    _b124_close("cartesian_prod", torch.cartesian_prod(torch.tensor([1, 2, 3]).cuda(), torch.tensor([4, 5]).cuda()),
+                torch.cartesian_prod(torch.tensor([1, 2, 3]), torch.tensor([4, 5])), 0.0)
+    b124_cb = torch.tensor([1, 2, 3, 4])
+    _b124_close("combinations_r2", torch.combinations(b124_cb.cuda(), r=2), torch.combinations(b124_cb, r=2), 0.0)
+    _b124_close("combinations_r2_wr", torch.combinations(b124_cb.cuda(), r=2, with_replacement=True),
+                torch.combinations(b124_cb, r=2, with_replacement=True), 0.0)
+
+    # BF16 CoopMat GEMM + Bias (all 4 layouts) & FMHA D=64 4-WG/CU bwd + D=128 causal fwd+bwd
+    ba_cm = (torch.randn(512, 512) * 0.05).to(torch.bfloat16)
+    bb_cm = (torch.randn(512, 512) * 0.05).to(torch.bfloat16)
+    bbias_cm = (torch.randn(512) * 0.1).to(torch.bfloat16)
+    _b124_close("bf16_coopmat_nn", ba_cm.cuda() @ bb_cm.cuda(), ba_cm.float() @ bb_cm.float(), 1.5e-1)
+    _b124_close("bf16_coopmat_tn", ba_cm.cuda().t() @ bb_cm.cuda(), ba_cm.float().t() @ bb_cm.float(), 1.5e-1)
+    _b124_close("bf16_coopmat_nt", ba_cm.cuda() @ bb_cm.cuda().t(), ba_cm.float() @ bb_cm.float().t(), 1.5e-1)
+    _b124_close("bf16_coopmat_tt", ba_cm.cuda().t() @ bb_cm.cuda().t(), ba_cm.float().t() @ bb_cm.float().t(), 1.5e-1)
+    _b124_close("bf16_coopmat_linear_bias", F.linear(ba_cm.cuda(), bb_cm.cuda(), bbias_cm.cuda()),
+                F.linear(ba_cm.float(), bb_cm.float(), bbias_cm.float()), 1.5e-1)
+    for dt_tag, dt_val, tol_f, tol_b in (("f16", torch.float16, 2e-2, 5e-2), ("bf16", torch.bfloat16, 5e-2, 1.5e-1)):
+        for hd_b in (64, 128):
+            q_b = (torch.randn(2, 4, 128, hd_b) * 0.3).to(dt_val)
+            k_b = (torch.randn(2, 4, 128, hd_b) * 0.3).to(dt_val)
+            v_b = (torch.randn(2, 4, 128, hd_b) * 0.3).to(dt_val)
+            go_b = (torch.randn(2, 4, 128, hd_b) * 0.3).to(dt_val)
+            qg = q_b.cuda().requires_grad_(True); kg = k_b.cuda().requires_grad_(True); vg = v_b.cuda().requires_grad_(True)
+            qc = q_b.float().requires_grad_(True); kc = k_b.float().requires_grad_(True); vc = v_b.float().requires_grad_(True)
+            og = F.scaled_dot_product_attention(qg, kg, vg, is_causal=True)
+            oc = F.scaled_dot_product_attention(qc, kc, vc, is_causal=True)
+            og.backward(go_b.cuda()); oc.backward(go_b.float())
+            _b124_close(f"sdpa_{dt_tag}_d{hd_b}_c1_fwd", og, oc, tol_f)
+            _b124_close(f"sdpa_{dt_tag}_d{hd_b}_c1_dq", qg.grad, qc.grad, tol_b)
+            _b124_close(f"sdpa_{dt_tag}_d{hd_b}_c1_dk", kg.grad, kc.grad, tol_b)
+            _b124_close(f"sdpa_{dt_tag}_d{hd_b}_c1_dv", vg.grad, vc.grad, tol_b)
     torch.cuda.empty_cache()
 
     # 5. Oversubscribed Multi-Step AdamW Training over 3-Tier L1/L2/NVMe (384 MiB, 768 MiB, 1.5 GiB, & 3.0 GiB fused)
@@ -2840,7 +2989,8 @@ def run_application() -> int:
             raise AssertionError(
                 f"Oversubscribed {depth * 64} MiB AdamW(fused={fused_flag}) loss did not decrease: {losses_out}"
             )
-        del mlp, opt, x_tr, t_tr
+        del mlp, opt, x_tr, t_tr, loss
+        _gc.collect()
         torch.cuda.empty_cache()
         return ms_out, losses_out
 
@@ -2937,6 +3087,7 @@ def run_application() -> int:
                 "b121_general_compute_cases": b121_checked,
                 "b122_general_compute_cases": b122_checked,
                 "b123_general_compute_cases": b123_checked,
+                "b124_general_compute_cases": b124_checked,
                 "diffusion_unet_losses": [round(v, 4) for v in unet_losses],
                 "top2_moe_dropout_losses": [round(v, 4) for v in moe_losses],
                 "oversub_adamw_384mib": {
