@@ -11922,7 +11922,7 @@ bool test_live_batch117_part_a_roofline(LiveVulkanGpu& gpu) {
         }
       }
     }
-    for (std::uint32_t cnt : {4093U, 4096U}) {
+    for (std::uint32_t cnt : {4093U, 4094U, 4096U}) {
       std::vector<float> cf(cnt);
       for (std::uint32_t i = 0U; i < cnt; ++i) cf[i] = det_val(i + 29U, 8.0f);
       auto bf = gpu.create_buf(4096U * 4U), bh = gpu.create_buf(4096U * 2U),
@@ -20380,6 +20380,77 @@ bool test_live_batch123_roofline_and_ops(LiveVulkanGpu& gpu) {
       if (!ok) { gpu.destroy_pipeline(p_cm); gpu.destroy_pipeline(p_old); return false; }
     }
 
+    // Batch 137 regression: BF16 +-Inf, NaN, Inf+(-Inf), Inf*0, and finite overflow parity
+    // across nn, tn, nt, tt fast paths and unaligned ^path_edge (PackHalf2x16 preserves +-Inf/NaN).
+    {
+      struct InfCfg { std::uint32_t M, N, K, ta, tb; const char* tag; };
+      const InfCfg icfgs[] = {
+          {64U, 64U, 64U, 0U, 0U, "nn"},
+          {64U, 64U, 64U, 1U, 0U, "tn"},
+          {64U, 64U, 64U, 0U, 1U, "nt"},
+          {64U, 64U, 64U, 1U, 1U, "tt"},
+          {63U, 17U, 33U, 0U, 0U, "edge"},
+      };
+      const float inf = std::numeric_limits<float>::infinity();
+      const float qnan = std::numeric_limits<float>::quiet_NaN();
+      for (const auto& ic : icfgs) {
+        const std::uint32_t lda = (ic.ta == 0U) ? ic.M : ic.K;
+        const std::uint32_t ldb = (ic.tb == 0U) ? ic.K : ic.N;
+        const std::uint32_t ldc = ic.M;
+        const std::uint32_t sA = lda * ((ic.ta == 0U) ? ic.K : ic.M);
+        const std::uint32_t sB = ldb * ((ic.tb == 0U) ? ic.N : ic.K);
+        const std::uint32_t sC = ldc * ic.N;
+        std::vector<float> A(sA, 0.0f), B(sB, 0.0f);
+        auto setA = [&](std::uint32_t r, std::uint32_t k, float v) {
+          A[(ic.ta == 0U) ? (r + k * lda) : (k + r * lda)] = v;
+        };
+        auto setB = [&](std::uint32_t k, std::uint32_t c, float v) {
+          B[(ic.tb == 0U) ? (k + c * ldb) : (c + k * ldb)] = v;
+        };
+        setA(0U, 0U, inf);   setB(0U, 0U, 1.0f);
+        setA(1U, 0U, -inf);  setB(0U, 1U, 1.0f);
+        setA(2U, 0U, inf);   setA(2U, 1U, -inf); setB(0U, 2U, 1.0f); setB(1U, 2U, 1.0f);
+        setA(3U, 0U, qnan);  setB(0U, 3U, 1.0f);
+        setA(4U, 0U, inf);   setA(4U, 1U, -inf); setB(0U, 4U, 1.0f); setB(1U, 4U, 2.0f);
+        setA(5U, 0U, quantize_dt(70000.0f, 1U));  setB(0U, 5U, quantize_dt(1.0f / 65504.0f, 1U));
+        setA(6U, 0U, quantize_dt(-1.0e20f, 1U));  setB(0U, 6U, quantize_dt(1.0f / 65504.0f, 1U));
+        setA(7U, 0U, inf);   setB(0U, 7U, 0.0f);
+        auto ab = pack_floats_dt(A, 1U), bb = pack_floats_dt(B, 1U);
+        auto bC = gpu.create_buf(sC * 2U), bA = gpu.create_buf(ab.size()), bB = gpu.create_buf(bb.size());
+        std::memcpy(bA.mapped, ab.data(), ab.size());
+        std::memcpy(bB.mapped, bb.data(), bb.size());
+        const std::uint32_t gx = ((ic.M + 63U) / 64U) * ((ic.N + 63U) / 64U);
+        ok = ok && gpu.dispatch(p_cm, {bC, bA, bB},
+                                {1U, ic.ta, ic.tb, ic.M, ic.N, ic.K, lda, ldb, ldc,
+                                 sA, sB, sC, f32_to_bits(1.0f)}, gx);
+        if (ok) {
+          std::vector<std::uint8_t> cr(sC * 2U);
+          std::memcpy(cr.data(), bC.mapped, cr.size());
+          const auto got = unpack_floats_dt(cr, sC, 1U);
+          const float g0 = got[0U + 0U * ldc];
+          const float g1 = got[1U + 1U * ldc];
+          const float g2 = got[2U + 2U * ldc];
+          const float g3 = got[3U + 3U * ldc];
+          const float g4 = got[4U + 4U * ldc];
+          const float g5 = got[5U + 5U * ldc];
+          const float g6 = got[6U + 6U * ldc];
+          const float g7 = got[7U + 7U * ldc];
+          if (!(std::isinf(g0) && g0 > 0.0f) || !(std::isinf(g1) && g1 < 0.0f) ||
+              !std::isnan(g2) || !std::isnan(g3) || !std::isnan(g4) ||
+              !std::isfinite(g5) || std::fabs(g5 - 1.0f) > 5e-2f ||
+              !std::isfinite(g6) || std::fabs(g6 + 1.0f) > 5e-2f ||
+              !std::isnan(g7)) {
+            std::cerr << "b137 batched_gemm_bf16_coopmat Inf/NaN MISMATCH (" << ic.tag << ")"
+                      << " g0=" << g0 << " g1=" << g1 << " g2=" << g2 << " g3=" << g3
+                      << " g4=" << g4 << " g5=" << g5 << " g6=" << g6 << " g7=" << g7 << "\n";
+            ok = false;
+          }
+        }
+        gpu.destroy_buf(bC); gpu.destroy_buf(bA); gpu.destroy_buf(bB);
+        if (!ok) { gpu.destroy_pipeline(p_cm); gpu.destroy_pipeline(p_old); return false; }
+      }
+    }
+
     // Live Radeon 780M DECODE BF16 4096x4096 M=16, 32, 64 benchmark (OLD vs NEW CoopMat)
     for (std::uint32_t dec_m : {16U, 32U, 64U}) {
       const std::uint32_t M = 4096U, N = dec_m, K = 4096U;
@@ -21384,7 +21455,7 @@ bool test_live_batch124_roofline_and_ops(LiveVulkanGpu& gpu) {
         const float g1 = got[1U + 1U * M];
         const float g2 = got[2U + 2U * M];
         const float g3 = got[3U + 3U * M];
-        const bool g2_ok = (std::isinf(g2) && g2 > 0.0f) || (std::isfinite(g2) && g2 > 6.0e4f);
+        const bool g2_ok = std::isinf(g2) && g2 > 0.0f;
         if (!std::isfinite(g0) || std::fabs(g0 - 1.0f) > 5e-2f ||
             !std::isfinite(g1) || std::fabs(g1 + 1.0f) > 5e-2f ||
             !g2_ok || !std::isnan(g3)) {
