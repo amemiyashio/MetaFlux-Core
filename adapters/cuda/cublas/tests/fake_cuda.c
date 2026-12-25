@@ -293,6 +293,15 @@ int cuMemsetD8_v2(unsigned long long dst_device, unsigned char uc, size_t n) {
     (void)memset(mf_fake_dev_mem + off, (int)uc, n);
     return 0;
   }
+  if (dst_device >= (unsigned long long)UINT64_C(0x60000000) &&
+      dst_device < (unsigned long long)(UINT64_C(0x60000000) + sizeof(mf_fake_large_mem))) {
+    const size_t off = (size_t)(dst_device - (unsigned long long)UINT64_C(0x60000000));
+    if (n > sizeof(mf_fake_large_mem) - off) {
+      return 1;
+    }
+    (void)memset(mf_fake_large_mem + off, (int)uc, n);
+    return 0;
+  }
   {
     const int slot = mf_fake_alloc_slot(dst_device);
     if (slot >= 0 && n <= sizeof(mf_fake_alloc_scratch[0])) {

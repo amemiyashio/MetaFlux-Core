@@ -1383,6 +1383,214 @@ int main(int argc, char** argv) {
           }
           free(h_mat);
         }
+        /* Batch 129: host L1/L2-hot spotrf (L/U + opposite-triangle + non-SPD info),
+           nopiv/piv sgetrf (L*U accuracy + singular info), and single-panel sgeqrf/sorgqr (64,96). */
+        {
+          float* h_a = (float*)calloc(96U * 96U, sizeof(float));
+          float* h_orig = (float*)calloc(96U * 96U, sizeof(float));
+          float* h_q = (float*)calloc(96U * 96U, sizeof(float));
+          float* h_tau = (float*)calloc(96U, sizeof(float));
+          int32_t h_info = -1;
+          if (h_a == NULL || h_orig == NULL || h_q == NULL || h_tau == NULL) {
+            free(h_a);
+            free(h_orig);
+            free(h_q);
+            free(h_tau);
+            (void)dlclose(cuda_dl);
+            return 55;
+          }
+          /* 1. spotrf n=64 LOWER & UPPER + bit-exact opposite triangle + non-SPD info=18 */
+          for (int uplo = 0; uplo <= 1; ++uplo) {
+            for (int c = 0; c < 64; ++c) {
+              for (int r = 0; r < 64; ++r) {
+                float v = (r == c) ? 16.0F : ((r - c == 1 || c - r == 1) ? 0.5F : 0.0F);
+                h_orig[(size_t)c * 64U + (size_t)r] = v;
+                h_a[(size_t)c * 64U + (size_t)r] = v;
+                if (uplo == 0 && r < c) {
+                  h_a[(size_t)c * 64U + (size_t)r] = 77.25F + (float)(c - r);
+                } else if (uplo == 1 && r > c) {
+                  h_a[(size_t)c * 64U + (size_t)r] = -33.5F - (float)(r - c);
+                }
+              }
+            }
+            if (p_htod(UINT64_C(0x60000000), h_a, 64U * 64U * sizeof(float)) != 0 ||
+                cusolverDnSpotrf(sh, uplo, 64, dev_large, 64, dev_work, 1, dev_info128) !=
+                    TEST_CUSOLVER_SUCCESS ||
+                p_dtoh(h_q, UINT64_C(0x60000000), 64U * 64U * sizeof(float)) != 0 ||
+                p_dtoh(&h_info, UINT64_C(0x60010400), sizeof(h_info)) != 0 || h_info != 0) {
+              free(h_a);
+              free(h_orig);
+              free(h_q);
+              free(h_tau);
+              (void)dlclose(cuda_dl);
+              return 55;
+            }
+            for (int c = 0; c < 64; ++c) {
+              for (int r = 0; r < 64; ++r) {
+                if ((uplo == 0 && r < c) || (uplo == 1 && r > c)) {
+                  if (h_q[(size_t)c * 64U + (size_t)r] != h_a[(size_t)c * 64U + (size_t)r]) {
+                    free(h_a);
+                    free(h_orig);
+                    free(h_q);
+                    free(h_tau);
+                    (void)dlclose(cuda_dl);
+                    return 56;
+                  }
+                } else {
+                  float sum = 0.0F;
+                  for (int k = 0; k < 64; ++k) {
+                    float a_rk = 0.0F;
+                    float a_ck = 0.0F;
+                    if (uplo == 0) {
+                      a_rk = (r >= k) ? h_q[(size_t)k * 64U + (size_t)r] : 0.0F;
+                      a_ck = (c >= k) ? h_q[(size_t)k * 64U + (size_t)c] : 0.0F;
+                    } else {
+                      a_rk = (k <= r) ? h_q[(size_t)r * 64U + (size_t)k] : 0.0F;
+                      a_ck = (k <= c) ? h_q[(size_t)c * 64U + (size_t)k] : 0.0F;
+                    }
+                    sum += a_rk * a_ck;
+                  }
+                  const float diff = sum - h_orig[(size_t)c * 64U + (size_t)r];
+                  if (diff > 1.0e-3F || diff < -1.0e-3F) {
+                    free(h_a);
+                    free(h_orig);
+                    free(h_q);
+                    free(h_tau);
+                    (void)dlclose(cuda_dl);
+                    return 56;
+                  }
+                }
+              }
+            }
+          }
+          h_a[17U * 64U + 17U] = -1.0F;
+          for (int c = 0; c < 64; ++c) {
+            for (int r = 0; r < 64; ++r) {
+              h_a[(size_t)c * 64U + (size_t)r] = (r == c) ? ((r == 17) ? -1.0F : 4.0F) : 0.0F;
+            }
+          }
+          if (p_htod(UINT64_C(0x60000000), h_a, 64U * 64U * sizeof(float)) != 0 ||
+              cusolverDnSpotrf(sh, 0, 64, dev_large, 64, dev_work, 1, dev_info128) !=
+                  TEST_CUSOLVER_SUCCESS ||
+              p_dtoh(&h_info, UINT64_C(0x60010400), sizeof(h_info)) != 0 || h_info != 18) {
+            free(h_a);
+            free(h_orig);
+            free(h_q);
+            free(h_tau);
+            (void)dlclose(cuda_dl);
+            return 57;
+          }
+          /* 2. sgetrf nopiv n=64 L*U accuracy + singular info=23 */
+          for (int c = 0; c < 64; ++c) {
+            for (int r = 0; r < 64; ++r) {
+              const float v = (r == c) ? 10.0F : (((r + 3 * c) % 7) - 3) * 0.1F;
+              h_orig[(size_t)c * 64U + (size_t)r] = v;
+              h_a[(size_t)c * 64U + (size_t)r] = v;
+            }
+          }
+          if (p_htod(UINT64_C(0x60000000), h_a, 64U * 64U * sizeof(float)) != 0 ||
+              cusolverDnSgetrf(sh, 64, 64, dev_large, 64, dev_work, NULL, dev_info128) !=
+                  TEST_CUSOLVER_SUCCESS ||
+              p_dtoh(h_q, UINT64_C(0x60000000), 64U * 64U * sizeof(float)) != 0 ||
+              p_dtoh(&h_info, UINT64_C(0x60010400), sizeof(h_info)) != 0 || h_info != 0) {
+            free(h_a);
+            free(h_orig);
+            free(h_q);
+            free(h_tau);
+            (void)dlclose(cuda_dl);
+            return 58;
+          }
+          for (int c = 0; c < 64; ++c) {
+            for (int r = 0; r < 64; ++r) {
+              float sum = 0.0F;
+              const int kmax = (r < c) ? r : c;
+              for (int k = 0; k <= kmax; ++k) {
+                const float l_rk = (r == k) ? 1.0F : h_q[(size_t)k * 64U + (size_t)r];
+                const float u_kc = h_q[(size_t)c * 64U + (size_t)k];
+                sum += l_rk * u_kc;
+              }
+              const float diff = sum - h_orig[(size_t)c * 64U + (size_t)r];
+              if (diff > 1.0e-3F || diff < -1.0e-3F) {
+                free(h_a);
+                free(h_orig);
+                free(h_q);
+                free(h_tau);
+                (void)dlclose(cuda_dl);
+                return 58;
+              }
+            }
+          }
+          for (int i = 0; i < 64; ++i) {
+            for (int j = 0; j < 64; ++j) {
+              h_a[(size_t)j * 64U + (size_t)i] = (i == j && i != 22) ? 3.0F : 0.0F;
+            }
+          }
+          if (p_htod(UINT64_C(0x60000000), h_a, 64U * 64U * sizeof(float)) != 0 ||
+              cusolverDnSgetrf(sh, 64, 64, dev_large, 64, dev_work, NULL, dev_info128) !=
+                  TEST_CUSOLVER_SUCCESS ||
+              p_dtoh(&h_info, UINT64_C(0x60010400), sizeof(h_info)) != 0 || h_info != 23) {
+            free(h_a);
+            free(h_orig);
+            free(h_q);
+            free(h_tau);
+            (void)dlclose(cuda_dl);
+            return 58;
+          }
+          /* 3. Single-panel sgeqrf + sorgqr at n=64 and n=96: verify Q^T*Q == I and Q*R == A */
+          for (int ni = 0; ni < 2; ++ni) {
+            const int qn = (ni == 0) ? 64 : 96;
+            const size_t qn_sz = (size_t)qn;
+            for (int c = 0; c < qn; ++c) {
+              for (int r = 0; r < qn; ++r) {
+                const float v = (r == c) ? 5.0F : (((r * 7 + c * 11) % 13) - 6) * 0.1F;
+                h_orig[(size_t)c * qn_sz + (size_t)r] = v;
+                h_a[(size_t)c * qn_sz + (size_t)r] = v;
+              }
+            }
+            if (p_htod(UINT64_C(0x60000000), h_a, qn_sz * qn_sz * sizeof(float)) != 0 ||
+                cusolverDnSgeqrf(sh, qn, qn, dev_large, qn, dev_tau128, dev_work, 1, dev_info128) !=
+                    TEST_CUSOLVER_SUCCESS ||
+                p_dtoh(h_a, UINT64_C(0x60000000), qn_sz * qn_sz * sizeof(float)) != 0 ||
+                cusolverDnSorgqr(sh, qn, qn, qn, dev_large, qn, dev_tau128, dev_work, 1,
+                                 dev_info128) != TEST_CUSOLVER_SUCCESS ||
+                p_dtoh(h_q, UINT64_C(0x60000000), qn_sz * qn_sz * sizeof(float)) != 0 ||
+                p_dtoh(&h_info, UINT64_C(0x60010400), sizeof(h_info)) != 0 || h_info != 0) {
+              free(h_a);
+              free(h_orig);
+              free(h_q);
+              free(h_tau);
+              (void)dlclose(cuda_dl);
+              return 59;
+            }
+            for (int c = 0; c < qn; ++c) {
+              for (int r = 0; r < qn; ++r) {
+                float qr_sum = 0.0F;
+                float qq_sum = 0.0F;
+                for (int k = 0; k <= c; ++k) {
+                  qr_sum += h_q[(size_t)k * qn_sz + (size_t)r] * h_a[(size_t)c * qn_sz + (size_t)k];
+                }
+                for (int k = 0; k < qn; ++k) {
+                  qq_sum += h_q[(size_t)r * qn_sz + (size_t)k] * h_q[(size_t)c * qn_sz + (size_t)k];
+                }
+                const float qr_diff = qr_sum - h_orig[(size_t)c * qn_sz + (size_t)r];
+                const float qq_diff = qq_sum - ((r == c) ? 1.0F : 0.0F);
+                if (qr_diff > 2.0e-3F || qr_diff < -2.0e-3F || qq_diff > 1.0e-3F ||
+                    qq_diff < -1.0e-3F) {
+                  free(h_a);
+                  free(h_orig);
+                  free(h_q);
+                  free(h_tau);
+                  (void)dlclose(cuda_dl);
+                  return 59;
+                }
+              }
+            }
+          }
+          free(h_a);
+          free(h_orig);
+          free(h_q);
+          free(h_tau);
+        }
         (void)dlclose(cuda_dl);
       }
       /* LU: Sgetrf (square & rectangular), Sgetrs, Xgetrf, Xgetrs */
