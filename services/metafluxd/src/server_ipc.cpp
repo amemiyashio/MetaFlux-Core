@@ -828,13 +828,64 @@ mf_shared_status_v1 PayloadMapping::map(UniqueFd fd, std::uint64_t expected_size
   return MF_SHARED_SUCCESS;
 }
 
+mf_shared_status_v1 PayloadMapping::map_inline_immutable(UniqueFd fd, std::uint64_t expected_size,
+                                                         PayloadMapping& out_mapping) noexcept {
+  struct stat attributes{};
+  if (!fd.valid() || expected_size == 0U || expected_size > kMaximumObjectSize ||
+      expected_size > std::numeric_limits<std::size_t>::max() ||
+      fstat(fd.get(), &attributes) != 0 || !S_ISREG(attributes.st_mode) ||
+      attributes.st_size < 0 || static_cast<std::uint64_t>(attributes.st_size) != expected_size) {
+    return MF_SHARED_INVALID_ARGUMENT;
+  }
+  const int seals = fcntl(fd.get(), F_GET_SEALS);
+  constexpr int kRequiredSeals = F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL | F_SEAL_WRITE;
+  if (seals < 0 || (seals & kRequiredSeals) != kRequiredSeals) {
+    return MF_SHARED_INVALID_ARGUMENT;
+  }
+  constexpr std::align_val_t kInlineAlignment{alignof(mf_argument_block_header_v1)};
+  const std::size_t total = static_cast<std::size_t>(expected_size);
+  auto* buffer = static_cast<std::uint8_t*>(::operator new(total, kInlineAlignment, std::nothrow));
+  if (buffer == nullptr) {
+    return MF_SHARED_RESOURCE_EXHAUSTED;
+  }
+  std::size_t offset = 0U;
+  while (offset < total) {
+    const ssize_t read_count =
+        pread(fd.get(), buffer + offset, total - offset, static_cast<off_t>(offset));
+    if (read_count < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      ::operator delete(buffer, total, kInlineAlignment);
+      return MF_SHARED_SYSTEM_ERROR;
+    }
+    if (read_count == 0) {
+      ::operator delete(buffer, total, kInlineAlignment);
+      return MF_SHARED_INVALID_ARGUMENT;
+    }
+    offset += static_cast<std::size_t>(read_count);
+  }
+  out_mapping.reset();
+  out_mapping.mapping_ = buffer;
+  out_mapping.size_ = expected_size;
+  out_mapping.writable_ = false;
+  out_mapping.is_inline_ = true;
+  return MF_SHARED_SUCCESS;
+}
+
 void PayloadMapping::reset() noexcept {
   if (mapping_ != nullptr && size_ <= std::numeric_limits<std::size_t>::max()) {
-    (void)munmap(mapping_, static_cast<std::size_t>(size_));
+    if (is_inline_) {
+      constexpr std::align_val_t kInlineAlignment{alignof(mf_argument_block_header_v1)};
+      ::operator delete(mapping_, static_cast<std::size_t>(size_), kInlineAlignment);
+    } else {
+      (void)munmap(mapping_, static_cast<std::size_t>(size_));
+    }
   }
   mapping_ = nullptr;
   size_ = 0;
   writable_ = false;
+  is_inline_ = false;
   fd_.reset();
 }
 

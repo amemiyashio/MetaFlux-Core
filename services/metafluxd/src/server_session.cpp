@@ -4559,7 +4559,6 @@ mf_shared_status_v1 Session::ensure_object_resident(
       }
       return MF_SHARED_SUCCESS;
     }
-    last_l3_read_ns_.store(monotonic_time_ns(), std::memory_order_relaxed);
     if (object.nvme_spill_in_flight) {
       L2SlabPool::Entry reclaimed_entry;
       bool wrote_ok = false;
@@ -4635,6 +4634,7 @@ mf_shared_status_v1 Session::ensure_object_resident(
       }
       return MF_SHARED_SYSTEM_ERROR;
     }
+    last_l3_read_ns_.store(monotonic_time_ns(), std::memory_order_relaxed);
     const std::uint64_t markov_min_bytes =
         std::max<std::uint64_t>(nvme_policy_.min_tier_bytes,
                                 nvme_policy_.l2_budget_bytes / UINT64_C(16));
@@ -5350,8 +5350,13 @@ ControlReply Session::control(const mf_client_control_request_v1& request, Uniqu
         status = MF_SHARED_INVALID_ARGUMENT;
         break;
       }
+      // Read small sealed immutable argument blocks via pread into a 64-byte-aligned heap
+      // buffer to avoid mmap/page-fault/munmap TLB shootdowns across daemon worker threads.
+      constexpr std::uint64_t kInlineArgumentBlockMaxBytes = UINT64_C(16384);
       PayloadMapping mapping;
-      status = PayloadMapping::map(std::move(payload), argument, false, true, mapping);
+      status = (argument > 0U && argument <= kInlineArgumentBlockMaxBytes)
+                   ? PayloadMapping::map_inline_immutable(std::move(payload), argument, mapping)
+                   : PayloadMapping::map(std::move(payload), argument, false, true, mapping);
       if (status == MF_SHARED_SUCCESS && mapping.size() >= sizeof(mf_argument_block_header_v1)) {
         const auto* header = reinterpret_cast<const mf_argument_block_header_v1*>(mapping.data());
         if (header->flags == MF_ARGUMENT_BLOCK_FLAG_COPY_REGION_V1 &&

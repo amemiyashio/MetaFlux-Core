@@ -251,7 +251,8 @@ public:
 
   PayloadMapping(PayloadMapping&& other) noexcept
       : fd_(std::move(other.fd_)), mapping_(std::exchange(other.mapping_, nullptr)),
-        size_(std::exchange(other.size_, 0U)), writable_(other.writable_) {}
+        size_(std::exchange(other.size_, 0U)), writable_(other.writable_),
+        is_inline_(std::exchange(other.is_inline_, false)) {}
 
   PayloadMapping& operator=(PayloadMapping&& other) noexcept {
     if (this != &other) {
@@ -260,6 +261,7 @@ public:
       mapping_ = std::exchange(other.mapping_, nullptr);
       size_ = std::exchange(other.size_, 0U);
       writable_ = other.writable_;
+      is_inline_ = std::exchange(other.is_inline_, false);
     }
     return *this;
   }
@@ -267,6 +269,9 @@ public:
   [[nodiscard]] static mf_shared_status_v1 map(UniqueFd fd, std::uint64_t expected_size,
                                                bool writable, bool immutable,
                                                PayloadMapping& out_mapping) noexcept;
+  [[nodiscard]] static mf_shared_status_v1
+  map_inline_immutable(UniqueFd fd, std::uint64_t expected_size,
+                       PayloadMapping& out_mapping) noexcept;
 
   [[nodiscard]] int fd() const noexcept { return fd_.get(); }
   [[nodiscard]] std::uint64_t size() const noexcept { return size_; }
@@ -284,6 +289,7 @@ private:
   void* mapping_ = nullptr;
   std::uint64_t size_ = 0;
   bool writable_ = false;
+  bool is_inline_ = false;
 };
 
 struct ProcessSnapshotPayload final {
