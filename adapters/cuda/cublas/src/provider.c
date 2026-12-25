@@ -442,6 +442,22 @@ static const char mf_cublas_batched_hgemm_ptx[] =
     "  ret;\n"
     "}\n";
 
+static const char mf_cublas_badd_axpby_ptx[] =
+    ".version 9.0\n"
+    ".target sm_70\n"
+    ".address_size 64\n"
+    ".visible .entry metaflux_cublas_badd_axpby(\n"
+    "  .param .u64 destination,\n"
+    "  .param .u64 left,\n"
+    "  .param .u64 right,\n"
+    "  .param .u32 count,\n"
+    "  .param .u32 dtype_id,\n"
+    "  .param .u32 beta_bits\n"
+    ")\n"
+    "{\n"
+    "  ret;\n"
+    "}\n";
+
 static int mf_cublas_trace_enabled(void) {
   static int enabled = -1;
   if (enabled < 0) {
@@ -933,6 +949,18 @@ cublasStatus_t cublasDestroy_v2(cublasHandle_t handle) {
         status = s;
       }
     }
+    if (current->badd_axpby_module != NULL) {
+      const cublasStatus_t s =
+          mf_cublas_map_driver_status(current->driver.module_unload(current->badd_axpby_module));
+      if (status == CUBLAS_STATUS_SUCCESS) {
+        status = s;
+      }
+    }
+    if (current->badd_scratch != (mf_cu_device_pointer)0 && current->driver.mem_free != NULL) {
+      (void)current->driver.mem_free(current->badd_scratch);
+      current->badd_scratch = (mf_cu_device_pointer)0;
+      current->badd_scratch_bytes = (size_t)0;
+    }
     if (current->dot_scratch != (mf_cu_device_pointer)0 && current->driver.mem_free != NULL) {
       (void)current->driver.mem_free(current->dot_scratch);
       current->dot_scratch = (mf_cu_device_pointer)0;
@@ -1369,6 +1397,70 @@ static cublasStatus_t mf_cublas_strided_batched_launch_locked(
                 : (is_f16 ? current->batched_hgemm_function : current->batched_sgemm_function),
         gx, 1U, 1U, bx, 1U, 1U, 0U, stream, params, NULL);
     return mf_cublas_map_driver_status(lres);
+  }
+}
+
+static cublasStatus_t mf_cublas_strided_batched_badd_locked(
+    struct cublasContext* current, cudaDataType_t dtype, uint32_t trans_left, uint32_t trans_right,
+    uint32_t m, uint32_t n, uint32_t k, uint32_t lda, uint32_t ldb, uint32_t ldc, uint32_t stride_a,
+    uint32_t stride_b, uint32_t stride_c, uint32_t batch_count, uint32_t alpha_bits,
+    uint32_t beta_bits, const void* a, const void* b, void* c, cudaStream_t stream) {
+  const size_t elem_size = (dtype == CUDA_R_16F || dtype == MF_CUDA_R_16BF) ? 2U : 4U;
+  const uint64_t total_elems = (uint64_t)batch_count * (uint64_t)m * (uint64_t)n;
+  /* Cap FP16/BF16 scratch-combine to <= 4 MiB so large batched matmuls avoid
+     extra DRAM bandwidth and double-rounding while F32 stays bit-exact up to 256 MiB. */
+  const size_t max_scratch_bytes =
+      (dtype == CUDA_R_16F || dtype == MF_CUDA_R_16BF)
+          ? (size_t)4U * (size_t)1024U * (size_t)1024U
+          : (size_t)256U * (size_t)1024U * (size_t)1024U;
+  const uint32_t dt_id =
+      (dtype == MF_CUDA_R_16BF) ? UINT32_C(1) : ((dtype == CUDA_R_16F) ? UINT32_C(2) : UINT32_C(0));
+  cublasStatus_t st = CUBLAS_STATUS_SUCCESS;
+  size_t need_bytes = 0U;
+
+  if (current->driver.mem_alloc == NULL || current->driver.mem_free == NULL ||
+      total_elems == UINT64_C(0) || total_elems > UINT32_MAX ||
+      total_elems > max_scratch_bytes / elem_size || beta_bits == UINT32_C(2143346349) ||
+      beta_bits == UINT32_C(2143338223)) {
+    return CUBLAS_STATUS_NOT_SUPPORTED;
+  }
+  need_bytes = (size_t)(total_elems * (uint64_t)elem_size);
+  if (current->badd_scratch == (mf_cu_device_pointer)0 ||
+      current->badd_scratch_bytes < need_bytes) {
+    mf_cu_device_pointer new_ptr = (mf_cu_device_pointer)0;
+    if (current->badd_scratch != (mf_cu_device_pointer)0) {
+      (void)current->driver.mem_free(current->badd_scratch);
+      current->badd_scratch = (mf_cu_device_pointer)0;
+      current->badd_scratch_bytes = (size_t)0;
+    }
+    st = mf_cublas_map_driver_status(current->driver.mem_alloc(&new_ptr, need_bytes));
+    if (st != CUBLAS_STATUS_SUCCESS || new_ptr == (mf_cu_device_pointer)0) {
+      return st != CUBLAS_STATUS_SUCCESS ? st : CUBLAS_STATUS_ALLOC_FAILED;
+    }
+    current->badd_scratch = new_ptr;
+    current->badd_scratch_bytes = need_bytes;
+  }
+  st = mf_cublas_prepare_custom_locked(
+      current, &current->badd_axpby_module, &current->badd_axpby_function,
+      MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F32_V1, mf_cublas_badd_axpby_ptx,
+      sizeof(mf_cublas_badd_axpby_ptx) - 1U, "metaflux_cublas_badd_axpby");
+  if (st != CUBLAS_STATUS_SUCCESS) {
+    return st;
+  }
+  st = mf_cublas_strided_batched_launch_locked(
+      current, dtype, trans_left, trans_right, m, n, k, lda, ldb, ldc, stride_a, stride_b, stride_c,
+      batch_count, alpha_bits, a, b, (void*)(uintptr_t)current->badd_scratch, stream);
+  if (st != CUBLAS_STATUS_SUCCESS) {
+    return st;
+  }
+  {
+    mf_cu_device_pointer ptrs[3] = {(mf_cu_device_pointer)(uintptr_t)c, current->badd_scratch,
+                                    (mf_cu_device_pointer)(uintptr_t)c};
+    uint32_t vals[3] = {(uint32_t)total_elems, dt_id, beta_bits};
+    void* params[6] = {&ptrs[0], &ptrs[1], &ptrs[2], &vals[0], &vals[1], &vals[2]};
+    const unsigned int gx = (unsigned int)((vals[0] + 127U) / 128U);
+    return mf_cublas_map_driver_status(current->driver.launch_kernel(
+        current->badd_axpby_function, gx, 1U, 1U, 128U, 1U, 1U, 0U, stream, params, NULL));
   }
 }
 
@@ -2099,16 +2191,29 @@ cublasStatus_t cublasLtMatmul(
     const size_t elem_bytes = (is_lt_f16 || is_lt_bf16) ? 2U : 4U;
     if (d->batch_count > 1 &&
         (uint32_t)operation->epilogue == (uint32_t)CUBLASLT_EPILOGUE_DEFAULT &&
-        beta_bits == UINT32_C(0) && alpha_bits != UINT32_C(0) &&
+        alpha_bits != UINT32_C(0) &&
         (eff_m >= UINT32_C(4) || eff_n >= UINT32_C(4) || inner >= UINT32_C(4)) &&
         eff_stride_left <= (int64_t)UINT32_MAX && eff_stride_right <= (int64_t)UINT32_MAX &&
         eff_stride_out <= (int64_t)UINT32_MAX &&
         (uint64_t)(uint32_t)d->batch_count * (uint64_t)eff_m * (uint64_t)eff_n <= UINT32_MAX) {
-      status = mf_cublas_strided_batched_launch_locked(
-          current, a->type, eff_transa, eff_transb, eff_m, eff_n, inner, eff_lda, eff_ldb, eff_ldd,
-          (uint32_t)eff_stride_left, (uint32_t)eff_stride_right, (uint32_t)eff_stride_out,
-          (uint32_t)d->batch_count, alpha_bits, eff_left_ptr, eff_right_ptr, d_pointer, stream);
-      goto done;
+      if (beta_bits == UINT32_C(0)) {
+        status = mf_cublas_strided_batched_launch_locked(
+            current, a->type, eff_transa, eff_transb, eff_m, eff_n, inner, eff_lda, eff_ldb, eff_ldd,
+            (uint32_t)eff_stride_left, (uint32_t)eff_stride_right, (uint32_t)eff_stride_out,
+            (uint32_t)d->batch_count, alpha_bits, eff_left_ptr, eff_right_ptr, d_pointer, stream);
+        goto done;
+      }
+      if (c_pointer == d_pointer && eff_ldd == eff_m &&
+          eff_stride_out == (int64_t)((uint64_t)eff_m * (uint64_t)eff_n)) {
+        status = mf_cublas_strided_batched_badd_locked(
+            current, a->type, eff_transa, eff_transb, eff_m, eff_n, inner, eff_lda, eff_ldb, eff_ldd,
+            (uint32_t)eff_stride_left, (uint32_t)eff_stride_right, (uint32_t)eff_stride_out,
+            (uint32_t)d->batch_count, alpha_bits, beta_bits, eff_left_ptr, eff_right_ptr, d_pointer,
+            stream);
+        if (status == CUBLAS_STATUS_SUCCESS) {
+          goto done;
+        }
+      }
     }
     if (is_lt_bf16) {
       status = mf_cublas_prepare_custom_locked(
@@ -2516,19 +2621,32 @@ cublasStatus_t cublasGemmStridedBatchedEx(
   }
   (void)memcpy(&alpha_f, &alpha_bits, sizeof(alpha_f));
   (void)memcpy(&beta_f, &beta_bits, sizeof(beta_f));
-  if (batchCount > 1 && beta_bits == UINT32_C(0) && alpha_bits != UINT32_C(0) &&
+  if (batchCount > 1 && alpha_bits != UINT32_C(0) &&
       (m >= 4 || n >= 4 || k >= 4) && strideA >= 0 && strideB >= 0 && strideC >= 0 &&
       strideA <= (long long int)UINT32_MAX && strideB <= (long long int)UINT32_MAX &&
       strideC <= (long long int)UINT32_MAX &&
       (uint64_t)(uint32_t)batchCount * (uint64_t)(uint32_t)m * (uint64_t)(uint32_t)n <=
           UINT32_MAX) {
-    status = mf_cublas_strided_batched_launch_locked(
-        current, a_type, transa == CUBLAS_OP_T ? UINT32_C(1) : UINT32_C(0),
-        transb == CUBLAS_OP_T ? UINT32_C(1) : UINT32_C(0), (uint32_t)m, (uint32_t)n, (uint32_t)k,
-        (uint32_t)lda, (uint32_t)ldb, (uint32_t)ldc, (uint32_t)strideA, (uint32_t)strideB,
-        (uint32_t)strideC, (uint32_t)batchCount, alpha_bits, a, b, c, current->stream);
-    if (status == CUBLAS_STATUS_SUCCESS) {
-      goto done;
+    if (beta_bits == UINT32_C(0)) {
+      status = mf_cublas_strided_batched_launch_locked(
+          current, a_type, transa == CUBLAS_OP_T ? UINT32_C(1) : UINT32_C(0),
+          transb == CUBLAS_OP_T ? UINT32_C(1) : UINT32_C(0), (uint32_t)m, (uint32_t)n, (uint32_t)k,
+          (uint32_t)lda, (uint32_t)ldb, (uint32_t)ldc, (uint32_t)strideA, (uint32_t)strideB,
+          (uint32_t)strideC, (uint32_t)batchCount, alpha_bits, a, b, c, current->stream);
+      if (status == CUBLAS_STATUS_SUCCESS) {
+        goto done;
+      }
+    } else if (ldc == m &&
+               strideC == (long long int)((uint64_t)(uint32_t)m * (uint64_t)(uint32_t)n)) {
+      status = mf_cublas_strided_batched_badd_locked(
+          current, a_type, transa == CUBLAS_OP_T ? UINT32_C(1) : UINT32_C(0),
+          transb == CUBLAS_OP_T ? UINT32_C(1) : UINT32_C(0), (uint32_t)m, (uint32_t)n, (uint32_t)k,
+          (uint32_t)lda, (uint32_t)ldb, (uint32_t)ldc, (uint32_t)strideA, (uint32_t)strideB,
+          (uint32_t)strideC, (uint32_t)batchCount, alpha_bits, beta_bits, a, b, c,
+          current->stream);
+      if (status == CUBLAS_STATUS_SUCCESS) {
+        goto done;
+      }
     }
   }
   {
@@ -2898,6 +3016,201 @@ cublasStatus_t mf_cublas_trsm_submit_locked(struct cublasContext* current, int s
       current->trsm_f32_function, grid_x, 1U, 1U, 128U, 1U, 1U, 0U, current->stream, params, NULL));
 }
 
+void mf_cublas_strsv_host(int uplo, int trans, int unit_diag, int n, int nrhs, const float* a,
+                          int lda, float* b, int ldb) {
+  const size_t ulda = (size_t)(uint32_t)lda;
+  const size_t uldb = (size_t)(uint32_t)ldb;
+  if (trans == 0) {
+    if (uplo == 0) {
+      int c = 0;
+      for (; c + 3 < nrhs; c += 4) {
+        float* b0 = b + (size_t)(uint32_t)c * uldb;
+        float* b1 = b0 + uldb;
+        float* b2 = b1 + uldb;
+        float* b3 = b2 + uldb;
+        for (int j = 0; j < n; ++j) {
+          const float* col_j = a + (size_t)(uint32_t)j * ulda;
+          float x0 = b0[j];
+          float x1 = b1[j];
+          float x2 = b2[j];
+          float x3 = b3[j];
+          if (unit_diag == 0) {
+            const float inv = 1.0F / col_j[j];
+            x0 *= inv;
+            x1 *= inv;
+            x2 *= inv;
+            x3 *= inv;
+            b0[j] = x0;
+            b1[j] = x1;
+            b2[j] = x2;
+            b3[j] = x3;
+          }
+          for (int i = j + 1; i < n; ++i) {
+            const float aij = col_j[i];
+            b0[i] -= aij * x0;
+            b1[i] -= aij * x1;
+            b2[i] -= aij * x2;
+            b3[i] -= aij * x3;
+          }
+        }
+      }
+      for (; c < nrhs; ++c) {
+        float* bc = b + (size_t)(uint32_t)c * uldb;
+        for (int j = 0; j < n; ++j) {
+          const float* col_j = a + (size_t)(uint32_t)j * ulda;
+          float xj = bc[j];
+          if (unit_diag == 0) {
+            xj /= col_j[j];
+            bc[j] = xj;
+          }
+          if (xj != 0.0F) {
+            for (int i = j + 1; i < n; ++i) {
+              bc[i] -= col_j[i] * xj;
+            }
+          }
+        }
+      }
+    } else {
+      int c = 0;
+      for (; c + 3 < nrhs; c += 4) {
+        float* b0 = b + (size_t)(uint32_t)c * uldb;
+        float* b1 = b0 + uldb;
+        float* b2 = b1 + uldb;
+        float* b3 = b2 + uldb;
+        for (int j = n - 1; j >= 0; --j) {
+          const float* col_j = a + (size_t)(uint32_t)j * ulda;
+          float x0 = b0[j];
+          float x1 = b1[j];
+          float x2 = b2[j];
+          float x3 = b3[j];
+          if (unit_diag == 0) {
+            const float inv = 1.0F / col_j[j];
+            x0 *= inv;
+            x1 *= inv;
+            x2 *= inv;
+            x3 *= inv;
+            b0[j] = x0;
+            b1[j] = x1;
+            b2[j] = x2;
+            b3[j] = x3;
+          }
+          for (int i = 0; i < j; ++i) {
+            const float aij = col_j[i];
+            b0[i] -= aij * x0;
+            b1[i] -= aij * x1;
+            b2[i] -= aij * x2;
+            b3[i] -= aij * x3;
+          }
+        }
+      }
+      for (; c < nrhs; ++c) {
+        float* bc = b + (size_t)(uint32_t)c * uldb;
+        for (int j = n - 1; j >= 0; --j) {
+          const float* col_j = a + (size_t)(uint32_t)j * ulda;
+          float xj = bc[j];
+          if (unit_diag == 0) {
+            xj /= col_j[j];
+            bc[j] = xj;
+          }
+          if (xj != 0.0F) {
+            for (int i = 0; i < j; ++i) {
+              bc[i] -= col_j[i] * xj;
+            }
+          }
+        }
+      }
+    }
+  } else if (uplo == 0) {
+    int c = 0;
+    for (; c + 3 < nrhs; c += 4) {
+      float* b0 = b + (size_t)(uint32_t)c * uldb;
+      float* b1 = b0 + uldb;
+      float* b2 = b1 + uldb;
+      float* b3 = b2 + uldb;
+      for (int j = n - 1; j >= 0; --j) {
+        const float* col_j = a + (size_t)(uint32_t)j * ulda;
+        float s0 = b0[j];
+        float s1 = b1[j];
+        float s2 = b2[j];
+        float s3 = b3[j];
+        for (int i = j + 1; i < n; ++i) {
+          const float aij = col_j[i];
+          s0 -= aij * b0[i];
+          s1 -= aij * b1[i];
+          s2 -= aij * b2[i];
+          s3 -= aij * b3[i];
+        }
+        if (unit_diag == 0) {
+          const float inv = 1.0F / col_j[j];
+          s0 *= inv;
+          s1 *= inv;
+          s2 *= inv;
+          s3 *= inv;
+        }
+        b0[j] = s0;
+        b1[j] = s1;
+        b2[j] = s2;
+        b3[j] = s3;
+      }
+    }
+    for (; c < nrhs; ++c) {
+      float* bc = b + (size_t)(uint32_t)c * uldb;
+      for (int j = n - 1; j >= 0; --j) {
+        const float* col_j = a + (size_t)(uint32_t)j * ulda;
+        float s = bc[j];
+        for (int i = j + 1; i < n; ++i) {
+          s -= col_j[i] * bc[i];
+        }
+        bc[j] = (unit_diag != 0) ? s : (s / col_j[j]);
+      }
+    }
+  } else {
+    int c = 0;
+    for (; c + 3 < nrhs; c += 4) {
+      float* b0 = b + (size_t)(uint32_t)c * uldb;
+      float* b1 = b0 + uldb;
+      float* b2 = b1 + uldb;
+      float* b3 = b2 + uldb;
+      for (int j = 0; j < n; ++j) {
+        const float* col_j = a + (size_t)(uint32_t)j * ulda;
+        float s0 = b0[j];
+        float s1 = b1[j];
+        float s2 = b2[j];
+        float s3 = b3[j];
+        for (int i = 0; i < j; ++i) {
+          const float aij = col_j[i];
+          s0 -= aij * b0[i];
+          s1 -= aij * b1[i];
+          s2 -= aij * b2[i];
+          s3 -= aij * b3[i];
+        }
+        if (unit_diag == 0) {
+          const float inv = 1.0F / col_j[j];
+          s0 *= inv;
+          s1 *= inv;
+          s2 *= inv;
+          s3 *= inv;
+        }
+        b0[j] = s0;
+        b1[j] = s1;
+        b2[j] = s2;
+        b3[j] = s3;
+      }
+    }
+    for (; c < nrhs; ++c) {
+      float* bc = b + (size_t)(uint32_t)c * uldb;
+      for (int j = 0; j < n; ++j) {
+        const float* col_j = a + (size_t)(uint32_t)j * ulda;
+        float s = bc[j];
+        for (int i = 0; i < j; ++i) {
+          s -= col_j[i] * bc[i];
+        }
+        bc[j] = (unit_diag != 0) ? s : (s / col_j[j]);
+      }
+    }
+  }
+}
+
 cublasStatus_t mf_cublas_trsm_blocked_locked(struct cublasContext* current, int side, int uplo,
                                              int trans, int diag, int m, int n, float alpha_val,
                                              uint32_t alpha_bits, const float* a, int lda, float* b,
@@ -2914,6 +3227,36 @@ cublasStatus_t mf_cublas_trsm_blocked_locked(struct cublasContext* current, int 
   if (k_a < 128 || alpha_val == 0.0F || m == 0 || n == 0) {
     return mf_cublas_trsm_submit_locked(current, side, uplo, trans, diag, m, n, alpha_bits, a, lda,
                                         b, ldb);
+  }
+  /* Host fast path for contiguous LEFT small-NRHS solves (128 <= m <= 512, n <= 64):
+     avoids 8-16 GPU TRSM+SGEMM launches for solve_ex / lstsq / triangular_solve. */
+  if (side == 0 && m >= 128 && m <= 512 && n >= 1 && n <= 64 && lda == m && ldb == m && a != b &&
+      (uint64_t)(uint32_t)m <= SIZE_MAX / ((uint64_t)(uint32_t)m * sizeof(float)) &&
+      (uint64_t)(uint32_t)m <= SIZE_MAX / ((uint64_t)(uint32_t)n * sizeof(float))) {
+    const size_t a_bytes = (size_t)(uint32_t)m * (size_t)(uint32_t)m * sizeof(float);
+    const size_t b_bytes = (size_t)(uint32_t)m * (size_t)(uint32_t)n * sizeof(float);
+    float* h_a = (float*)malloc(a_bytes);
+    float* h_b = (float*)malloc(b_bytes);
+    st = (h_a != NULL && h_b != NULL) ? CUBLAS_STATUS_SUCCESS : CUBLAS_STATUS_ALLOC_FAILED;
+    if (st == CUBLAS_STATUS_SUCCESS) {
+      st = mf_cublas_copy_dtoh_locked(current, h_a, (mf_cu_device_pointer)(uintptr_t)a, a_bytes);
+    }
+    if (st == CUBLAS_STATUS_SUCCESS) {
+      st = mf_cublas_copy_dtoh_locked(current, h_b, (mf_cu_device_pointer)(uintptr_t)b, b_bytes);
+    }
+    if (st == CUBLAS_STATUS_SUCCESS) {
+      if (alpha_val != 1.0F) {
+        const size_t total = (size_t)(uint32_t)m * (size_t)(uint32_t)n;
+        for (size_t i = 0U; i < total; ++i) {
+          h_b[i] *= alpha_val;
+        }
+      }
+      mf_cublas_strsv_host(uplo, is_trans, diag, m, n, h_a, m, h_b, m);
+      st = mf_cublas_copy_htod_locked(current, (mf_cu_device_pointer)(uintptr_t)b, h_b, b_bytes);
+    }
+    free(h_b);
+    free(h_a);
+    return st;
   }
   if (side == 0 && is_trans == 0 && uplo == 0) {
     /* LEFT LOWER N: L * X = alpha * B (forward). */

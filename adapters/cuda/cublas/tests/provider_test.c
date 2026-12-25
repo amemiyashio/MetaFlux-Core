@@ -1591,6 +1591,334 @@ int main(int argc, char** argv) {
           free(h_q);
           free(h_tau);
         }
+        /* Batch 130: checks 60..63 — batched beta!=0 badd_axpby, host strsm (128x5),
+           blocked spotrs + zero-roundtrip Xgetrf/Xgetrs (128x4), and host/blocked sormqr. */
+        {
+          const float alpha_b130 = 1.5F;
+          const float beta_b130 = 0.5F;
+          const float nan_tag_f = 0.0F;
+          uint32_t nan_tag_bits = UINT32_C(2143346349);
+          float bad_beta = nan_tag_f;
+          (void)memcpy(&bad_beta, &nan_tag_bits, sizeof(bad_beta));
+          /* 60. Batched beta!=0 badd_axpby (F32/F16/BF16) + magic-tag fallback */
+          if (cublasSgemmStridedBatched(handle, CUBLAS_OP_N, CUBLAS_OP_N, 8, 8, 8, &alpha_b130,
+                                        left, 8, 64, right, 8, 64, &beta_b130, output, 8, 64,
+                                        3) != CUBLAS_STATUS_SUCCESS ||
+              cublasGemmStridedBatchedEx(handle, CUBLAS_OP_N, CUBLAS_OP_N, 8, 8, 8, &alpha_b130,
+                                         left, CUDA_R_16F, 8, 64, right, CUDA_R_16F, 8, 64,
+                                         &beta_b130, output, CUDA_R_16F, 8, 64, 3,
+                                         CUBLAS_COMPUTE_32F, dummy_algo) != CUBLAS_STATUS_SUCCESS ||
+              cublasGemmStridedBatchedEx(handle, CUBLAS_OP_N, CUBLAS_OP_N, 8, 8, 8, &alpha_b130,
+                                         left, (cudaDataType_t)14, 8, 64, right,
+                                         (cudaDataType_t)14, 8, 64, &beta_b130, output,
+                                         (cudaDataType_t)14, 8, 64, 3, CUBLAS_COMPUTE_32F,
+                                         dummy_algo) != CUBLAS_STATUS_SUCCESS ||
+              cublasSgemmStridedBatched(handle, CUBLAS_OP_N, CUBLAS_OP_N, 8, 8, 8, &alpha_b130,
+                                        left, 8, 64, right, 8, 64, &beta_b130, output, 16, 128,
+                                        2) != CUBLAS_STATUS_SUCCESS ||
+              cublasSgemmStridedBatched(handle, CUBLAS_OP_N, CUBLAS_OP_N, 8, 8, 8, &alpha_b130,
+                                        left, 8, 64, right, 8, 64, &bad_beta, output, 8, 64,
+                                        2) != CUBLAS_STATUS_INVALID_VALUE) {
+            (void)dlclose(cuda_dl);
+            return 60;
+          }
+        }
+        {
+          /* 61. cublasStrsm_v2 host fast path (LEFT, m=128, n=5, L/U x N/T, unit/non-unit, alpha=2) */
+          float* h_a = (float*)calloc(128U * 128U, sizeof(float));
+          float* h_b = (float*)calloc(128U * 5U, sizeof(float));
+          float* h_x = (float*)calloc(128U * 5U, sizeof(float));
+          float* d_a = (float*)(uintptr_t)UINT64_C(0x60000000);
+          float* d_b = (float*)(uintptr_t)(UINT64_C(0x60000000) + 128U * 128U * 4U);
+          const float alpha2 = 2.0F;
+          if (h_a == NULL || h_b == NULL || h_x == NULL) {
+            free(h_a);
+            free(h_b);
+            free(h_x);
+            (void)dlclose(cuda_dl);
+            return 61;
+          }
+          for (int c = 0; c < 128; ++c) {
+            for (int r = 0; r < 128; ++r) {
+              h_a[(size_t)c * 128U + (size_t)r] =
+                  (r == c) ? 4.0F : (0.01F * (float)(((r * 13 + c * 7) % 11) - 5));
+            }
+          }
+          for (int c = 0; c < 5; ++c) {
+            for (int r = 0; r < 128; ++r) {
+              h_b[(size_t)c * 128U + (size_t)r] = 0.1F * (float)(((r + 3 * c) % 17) - 8);
+            }
+          }
+          for (int uplo = 0; uplo <= 1; ++uplo) {
+            for (int trans = 0; trans <= 1; ++trans) {
+              for (int diag = 0; diag <= 1; ++diag) {
+                if (p_htod((unsigned long long)(uintptr_t)d_a, h_a, 128U * 128U * 4U) != 0 ||
+                    p_htod((unsigned long long)(uintptr_t)d_b, h_b, 128U * 5U * 4U) != 0 ||
+                    cublasStrsm_v2(handle, 0, uplo, trans, diag, 128, 5, &alpha2, d_a, 128, d_b,
+                                   128) != CUBLAS_STATUS_SUCCESS ||
+                    p_dtoh(h_x, (unsigned long long)(uintptr_t)d_b, 128U * 5U * 4U) != 0) {
+                  free(h_a);
+                  free(h_b);
+                  free(h_x);
+                  (void)dlclose(cuda_dl);
+                  return 61;
+                }
+                for (int c = 0; c < 5; ++c) {
+                  for (int r = 0; r < 128; ++r) {
+                    float acc = 0.0F;
+                    for (int k = 0; k < 128; ++k) {
+                      float aik = 0.0F;
+                      const int ar = (trans == 0) ? r : k;
+                      const int ac = (trans == 0) ? k : r;
+                      if ((uplo == 0 && ar > ac) || (uplo == 1 && ar < ac)) {
+                        aik = h_a[(size_t)ac * 128U + (size_t)ar];
+                      } else if (ar == ac) {
+                        aik = (diag != 0) ? 1.0F : h_a[(size_t)ac * 128U + (size_t)ar];
+                      }
+                      acc += aik * h_x[(size_t)c * 128U + (size_t)k];
+                    }
+                    const float diff = acc - alpha2 * h_b[(size_t)c * 128U + (size_t)r];
+                    if (diff > 1e-3F || diff < -1e-3F) {
+                      free(h_a);
+                      free(h_b);
+                      free(h_x);
+                      (void)dlclose(cuda_dl);
+                      return 61;
+                    }
+                  }
+                }
+              }
+            }
+          }
+          free(h_a);
+          free(h_b);
+          free(h_x);
+        }
+        {
+          /* 62. cusolverDnXgetrf + Xgetrs (n=128, nrhs=4, OP_N/OP_T, zero-roundtrip ipiv)
+             and cusolverDnSpotrs (n=128, nrhs=128 blocked path). */
+          float* h_a = (float*)calloc(128U * 128U, sizeof(float));
+          float* h_lu = (float*)calloc(128U * 128U, sizeof(float));
+          float* h_b = (float*)calloc(128U * 4U, sizeof(float));
+          float* h_x = (float*)calloc(128U * 4U, sizeof(float));
+          float* d_a = (float*)(uintptr_t)UINT64_C(0x60000000);
+          float* d_b = (float*)(uintptr_t)(UINT64_C(0x60000000) + 128U * 128U * 4U);
+          int64_t* d_ip = (int64_t*)(uintptr_t)(UINT64_C(0x60000000) + 128U * 128U * 4U + 8192U);
+          int* d_inf = (int*)(uintptr_t)UINT64_C(0x50000000);
+          int32_t h_inf = -1;
+          if (h_a == NULL || h_lu == NULL || h_b == NULL || h_x == NULL) {
+            free(h_a);
+            free(h_lu);
+            free(h_b);
+            free(h_x);
+            (void)dlclose(cuda_dl);
+            return 62;
+          }
+          for (int c = 0; c < 128; ++c) {
+            for (int r = 0; r < 128; ++r) {
+              h_a[(size_t)c * 128U + (size_t)r] =
+                  (r == c) ? 5.0F : (0.02F * (float)(((r * 11 + c * 17) % 13) - 6));
+            }
+          }
+          for (int c = 0; c < 4; ++c) {
+            for (int r = 0; r < 128; ++r) {
+              h_b[(size_t)c * 128U + (size_t)r] = 0.2F * (float)(((r * 3 + c * 5) % 19) - 9);
+            }
+          }
+          if (p_htod((unsigned long long)(uintptr_t)d_a, h_a, 128U * 128U * 4U) != 0 ||
+              cusolverDnXgetrf(sh, sparams, 128, 128, CUDA_R_32F, d_a, 128, d_ip, CUDA_R_32F, NULL,
+                               0U, NULL, 0U, d_inf) != TEST_CUSOLVER_SUCCESS ||
+              p_dtoh(&h_inf, (unsigned long long)(uintptr_t)d_inf, sizeof(h_inf)) != 0 ||
+              h_inf != 0) {
+            free(h_a);
+            free(h_lu);
+            free(h_b);
+            free(h_x);
+            (void)dlclose(cuda_dl);
+            return 62;
+          }
+          for (int op = 0; op <= 1; ++op) {
+            const cublasOperation_t trans = (op == 0) ? CUBLAS_OP_N : CUBLAS_OP_T;
+            if (p_htod((unsigned long long)(uintptr_t)d_b, h_b, 128U * 4U * 4U) != 0 ||
+                cusolverDnXgetrs(sh, sparams, trans, 128, 4, CUDA_R_32F, d_a, 128, d_ip, CUDA_R_32F,
+                                 d_b, 128, d_inf) != TEST_CUSOLVER_SUCCESS ||
+                p_dtoh(h_x, (unsigned long long)(uintptr_t)d_b, 128U * 4U * 4U) != 0) {
+              free(h_a);
+              free(h_lu);
+              free(h_b);
+              free(h_x);
+              (void)dlclose(cuda_dl);
+              return 62;
+            }
+            for (int c = 0; c < 4; ++c) {
+              for (int r = 0; r < 128; ++r) {
+                float acc = 0.0F;
+                for (int k = 0; k < 128; ++k) {
+                  const float aij = (op == 0) ? h_a[(size_t)k * 128U + (size_t)r]
+                                              : h_a[(size_t)r * 128U + (size_t)k];
+                  acc += aij * h_x[(size_t)c * 128U + (size_t)k];
+                }
+                const float diff = acc - h_b[(size_t)c * 128U + (size_t)r];
+                if (diff > 1e-3F || diff < -1e-3F) {
+                  free(h_a);
+                  free(h_lu);
+                  free(h_b);
+                  free(h_x);
+                  (void)dlclose(cuda_dl);
+                  return 62;
+                }
+              }
+            }
+          }
+          /* Blocked spotrs (n=128, nrhs=128, lower & upper) */
+          if (cusolverDnSpotrs(sh, 0, 128, 128, d_a, 128, d_b, 128, d_inf) !=
+                  TEST_CUSOLVER_SUCCESS ||
+              cusolverDnSpotrs(sh, 1, 128, 128, d_a, 128, d_b, 128, d_inf) !=
+                  TEST_CUSOLVER_SUCCESS) {
+            free(h_a);
+            free(h_lu);
+            free(h_b);
+            free(h_x);
+            (void)dlclose(cuda_dl);
+            return 62;
+          }
+          free(h_a);
+          free(h_lu);
+          free(h_b);
+          free(h_x);
+        }
+        {
+          /* 63. cusolverDnSormqr host fast path (nq=64, w=5, k=4, L/R x N/T parity) +
+             blocked compact-WY path (m=64, n=65, k=4, LEFT x N/T). */
+          float* h_a = (float*)calloc(64U * 4U, sizeof(float));
+          float* h_tau = (float*)calloc(4U, sizeof(float));
+          float* h_c0 = (float*)calloc(64U * 65U, sizeof(float));
+          float* h_c = (float*)calloc(64U * 65U, sizeof(float));
+          float* h_ref = (float*)calloc(64U * 5U, sizeof(float));
+          float* d_a = (float*)(uintptr_t)UINT64_C(0x60000000);
+          float* d_tau = (float*)(uintptr_t)(UINT64_C(0x60000000) + 64U * 4U * 4U);
+          float* d_c = (float*)(uintptr_t)(UINT64_C(0x60000000) + 2048U);
+          int* d_inf = (int*)(uintptr_t)UINT64_C(0x50000000);
+          if (h_a == NULL || h_tau == NULL || h_c0 == NULL || h_c == NULL || h_ref == NULL) {
+            free(h_a);
+            free(h_tau);
+            free(h_c0);
+            free(h_c);
+            free(h_ref);
+            (void)dlclose(cuda_dl);
+            return 63;
+          }
+          for (int j = 0; j < 4; ++j) {
+            float nrm2 = 1.0F;
+            h_a[(size_t)j * 64U + (size_t)j] = 3.0F;
+            for (int r = j + 1; r < 64; ++r) {
+              const float v = 0.05F * (float)(((r * 7 + j * 13) % 9) - 4);
+              h_a[(size_t)j * 64U + (size_t)r] = v;
+              nrm2 += v * v;
+            }
+            h_tau[j] = 2.0F / nrm2;
+          }
+          for (int c = 0; c < 65; ++c) {
+            for (int r = 0; r < 64; ++r) {
+              h_c0[(size_t)c * 64U + (size_t)r] = 0.1F * (float)(((r + c * 5) % 13) - 6);
+            }
+          }
+          if (p_htod((unsigned long long)(uintptr_t)d_a, h_a, 64U * 4U * 4U) != 0 ||
+              p_htod((unsigned long long)(uintptr_t)d_tau, h_tau, 4U * 4U) != 0) {
+            free(h_a);
+            free(h_tau);
+            free(h_c0);
+            free(h_c);
+            free(h_ref);
+            (void)dlclose(cuda_dl);
+            return 63;
+          }
+          for (int side = 0; side <= 1; ++side) {
+            const int cm = (side == 0) ? 64 : 5;
+            const int cn = (side == 0) ? 5 : 64;
+            for (int op = 0; op <= 1; ++op) {
+              const cublasOperation_t trans = (op == 0) ? CUBLAS_OP_N : CUBLAS_OP_T;
+              const size_t cbytes = (size_t)cm * (size_t)cn * sizeof(float);
+              (void)memcpy(h_ref, h_c0, cbytes);
+              const int fwd = (side == 0) ? op : (1 - op);
+              for (int j = fwd ? 0 : 3; fwd ? (j < 4) : (j >= 0); j += (fwd ? 1 : -1)) {
+                const float tj = h_tau[j];
+                if (side == 0) {
+                  for (int c = 0; c < cn; ++c) {
+                    float d = h_ref[(size_t)c * (size_t)cm + (size_t)j];
+                    for (int r = j + 1; r < 64; ++r) {
+                      d += h_a[(size_t)j * 64U + (size_t)r] *
+                           h_ref[(size_t)c * (size_t)cm + (size_t)r];
+                    }
+                    const float w = tj * d;
+                    h_ref[(size_t)c * (size_t)cm + (size_t)j] -= w;
+                    for (int r = j + 1; r < 64; ++r) {
+                      h_ref[(size_t)c * (size_t)cm + (size_t)r] -=
+                          w * h_a[(size_t)j * 64U + (size_t)r];
+                    }
+                  }
+                } else {
+                  for (int r = 0; r < cm; ++r) {
+                    float d = h_ref[(size_t)j * (size_t)cm + (size_t)r];
+                    for (int c = j + 1; c < 64; ++c) {
+                      d += h_ref[(size_t)c * (size_t)cm + (size_t)r] *
+                           h_a[(size_t)j * 64U + (size_t)c];
+                    }
+                    const float w = tj * d;
+                    h_ref[(size_t)j * (size_t)cm + (size_t)r] -= w;
+                    for (int c = j + 1; c < 64; ++c) {
+                      h_ref[(size_t)c * (size_t)cm + (size_t)r] -=
+                          w * h_a[(size_t)j * 64U + (size_t)c];
+                    }
+                  }
+                }
+              }
+              if (p_htod((unsigned long long)(uintptr_t)d_c, h_c0, cbytes) != 0 ||
+                  cusolverDnSormqr(sh, side, trans, cm, cn, 4, d_a, 64, d_tau, d_c, cm, NULL, 0,
+                                   d_inf) != TEST_CUSOLVER_SUCCESS ||
+                  p_dtoh(h_c, (unsigned long long)(uintptr_t)d_c, cbytes) != 0) {
+                free(h_a);
+                free(h_tau);
+                free(h_c0);
+                free(h_c);
+                free(h_ref);
+                (void)dlclose(cuda_dl);
+                return 63;
+              }
+              for (size_t i = 0U; i < (size_t)cm * (size_t)cn; ++i) {
+                const float diff = h_c[i] - h_ref[i];
+                if (diff > 1e-5F || diff < -1e-5F) {
+                  free(h_a);
+                  free(h_tau);
+                  free(h_c0);
+                  free(h_c);
+                  free(h_ref);
+                  (void)dlclose(cuda_dl);
+                  return 63;
+                }
+              }
+            }
+          }
+          /* Blocked compact-WY path (width=65 > 64) */
+          if (p_htod((unsigned long long)(uintptr_t)d_c, h_c0, 64U * 65U * 4U) != 0 ||
+              cusolverDnSormqr(sh, 0, CUBLAS_OP_N, 64, 65, 4, d_a, 64, d_tau, d_c, 64, NULL, 0,
+                               d_inf) != TEST_CUSOLVER_SUCCESS ||
+              cusolverDnSormqr(sh, 0, CUBLAS_OP_T, 64, 65, 4, d_a, 64, d_tau, d_c, 64, NULL, 0,
+                               d_inf) != TEST_CUSOLVER_SUCCESS) {
+            free(h_a);
+            free(h_tau);
+            free(h_c0);
+            free(h_c);
+            free(h_ref);
+            (void)dlclose(cuda_dl);
+            return 63;
+          }
+          free(h_a);
+          free(h_tau);
+          free(h_c0);
+          free(h_c);
+          free(h_ref);
+        }
         (void)dlclose(cuda_dl);
       }
       /* LU: Sgetrf (square & rectangular), Sgetrs, Xgetrf, Xgetrs */

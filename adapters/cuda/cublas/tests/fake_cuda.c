@@ -63,6 +63,10 @@ int cuModuleGetFunction(void** function, void* module, const char* name) {
     *function = (void*)(uintptr_t)UINT64_C(0x46554e0c);
   } else if (strcmp(name, "metaflux_cufft_f32") == 0) {
     *function = (void*)(uintptr_t)UINT64_C(0x46554e0d);
+  } else if (strcmp(name, "metaflux_cublas_badd_axpby") == 0) {
+    *function = (void*)(uintptr_t)UINT64_C(0x46554e0e);
+  } else if (strcmp(name, "metaflux_cublas_strided_batched_hgemm_bf16") == 0) {
+    *function = (void*)(uintptr_t)UINT64_C(0x46554e0f);
   } else {
     return 1;
   }
@@ -628,8 +632,34 @@ int cuLaunchKernel(void* function, unsigned int grid_x, unsigned int grid_y, uns
       }
     }
   }
+  if (function == (void*)(uintptr_t)UINT64_C(0x46554e0e)) {
+    if (grid_y != 1U || grid_z != 1U || block_x != 128U || block_y != 1U || block_z != 1U ||
+        shared_memory_bytes != 0U || parameters == NULL || extra != NULL) {
+      return 1;
+    }
+    for (index = 0U; index < UINT32_C(6); ++index) {
+      if (parameters[index] == NULL) {
+        return 1;
+      }
+    }
+    {
+      const unsigned long long dst_p = *(const unsigned long long*)parameters[0];
+      const unsigned long long left_p = *(const unsigned long long*)parameters[1];
+      const unsigned long long right_p = *(const unsigned long long*)parameters[2];
+      const uint32_t count = *(const uint32_t*)parameters[3];
+      const uint32_t dt_id = *(const uint32_t*)parameters[4];
+      const uint32_t beta_bits = *(const uint32_t*)parameters[5];
+      return (dst_p != 0ULL && left_p != 0ULL && right_p != 0ULL && dst_p == right_p &&
+              left_p != dst_p && count > 0U && dt_id <= UINT32_C(2) &&
+              grid_x == (count + 127U) / 128U && beta_bits != UINT32_C(0) &&
+              beta_bits != UINT32_C(2143346349) && beta_bits != UINT32_C(2143338223))
+                 ? 0
+                 : 1;
+    }
+  }
   if (function == (void*)(uintptr_t)UINT64_C(0x46554e05) ||
-      function == (void*)(uintptr_t)UINT64_C(0x46554e06)) {
+      function == (void*)(uintptr_t)UINT64_C(0x46554e06) ||
+      function == (void*)(uintptr_t)UINT64_C(0x46554e0f)) {
     if (grid_y != 1U || grid_z != 1U || block_x != 128U || block_y != 1U || block_z != 1U ||
         shared_memory_bytes != 0U || parameters == NULL || extra != NULL) {
       return 1;

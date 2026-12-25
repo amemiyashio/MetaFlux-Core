@@ -108,6 +108,10 @@ struct cublasContext {
   mf_cu_function cusolver_dense_f32_function;
   mf_cu_module cufft_f32_module;
   mf_cu_function cufft_f32_function;
+  mf_cu_module badd_axpby_module;
+  mf_cu_function badd_axpby_function;
+  mf_cu_device_pointer badd_scratch;
+  size_t badd_scratch_bytes;
   mf_cu_device_pointer dot_scratch;
   mf_cu_device_pointer cusolver_scratch;
   size_t cusolver_scratch_bytes;
@@ -149,6 +153,8 @@ cublasStatus_t mf_cublas_trsm_blocked_locked(struct cublasContext* current, int 
                                              int trans, int diag, int m, int n, float alpha_val,
                                              uint32_t alpha_bits, const float* a, int lda, float* b,
                                              int ldb);
+void mf_cublas_strsv_host(int uplo, int trans, int unit_diag, int n, int nrhs, const float* a,
+                          int lda, float* b, int ldb);
 cublasStatus_t mf_cublas_launch_getrf_getrs_locked(
     struct cublasContext* current, mf_cu_device_pointer a_ptr, mf_cu_device_pointer b_ptr,
     mf_cu_device_pointer ipiv_ptr, mf_cu_device_pointer info_ptr, uint32_t batch_size,
