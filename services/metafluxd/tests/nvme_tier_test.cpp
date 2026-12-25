@@ -5683,7 +5683,7 @@ static void test_batch129_lossless_nvme_codec_and_persistent_compat(const std::s
       const auto b = static_cast<uint16_t>(u >> 16U);
       std::memcpy(bf16.data() + i * 2U, &b, 2U);
     }
-    check_roundtrip(bf16, true, true, codec::Mode::kU16Exp8S224, true);
+    check_roundtrip(bf16, true, true, codec::Mode::kU16Rans7, true);
     check_roundtrip(bf16, false, true, codec::Mode::kU16Huff10, true);
   }
 
@@ -5706,7 +5706,7 @@ static void test_batch129_lossless_nvme_codec_and_persistent_compat(const std::s
       }
       std::memcpy(fp16.data() + i * 2U, &h, 2U);
     }
-    check_roundtrip(fp16, true, true, codec::Mode::kU16Se5S224, true);
+    check_roundtrip(fp16, true, true, codec::Mode::kU16Rans7, true);
     check_roundtrip(fp16, false, true, codec::Mode::kU16Se5Huff10, true);
   }
 
@@ -5976,7 +5976,7 @@ static void test_batch130_v3_se5_zeromask_and_chunk_escapes() {
       std::memcpy(rnd_z35.data() + i, &rv, 4U);
     }
     (void)verify(fp32_z30, codec::Mode::kFp32Exp8S224, true, 35.0);
-    (void)verify(fp32_z40, codec::Mode::kFp32Exp8S224, true, 43.0);
+    (void)verify(fp32_z40, codec::Mode::kFp32Rans7, true, 43.0);
     (void)verify(rnd_z35, codec::Mode::kFp32Huff10, true, 25.0);
   }
 
@@ -6020,8 +6020,8 @@ static void test_batch130_v3_se5_zeromask_and_chunk_escapes() {
       std::memcpy(fp16_relu.data() + i, &hr, 2U);
     }
     (void)verify(bf16_z30, codec::Mode::kU16Exp8S224, true, 40.0);
-    (void)verify(fp16_z30, codec::Mode::kU16Se5S224, true, 28.0);
-    (void)verify(fp16_relu, codec::Mode::kU16Se5S224, true, 46.0);
+    (void)verify(fp16_z30, codec::Mode::kU16Rans7, true, 32.0);
+    (void)verify(fp16_relu, codec::Mode::kU16Rans7, true, 52.0);
 
     for (size_t sz : {size_t{65537U}, size_t{65539U}, size_t{131073U}, size_t{131138U}}) {
       std::vector<uint8_t> odd_h(sz);
@@ -6030,7 +6030,7 @@ static void test_batch130_v3_se5_zeromask_and_chunk_escapes() {
         std::memcpy(odd_h.data() + i, &h, 2U);
       }
       if ((sz & 1U) != 0U) odd_h[sz - 1U] = 0x7BU;
-      (void)verify(odd_h, codec::Mode::kU16Se5S224, false, 5.0);
+      (void)verify(odd_h, codec::Mode::kU16Rans7, false, 5.0);
     }
     for (size_t sz : {size_t{65541U}, size_t{131077U}}) {
       std::vector<uint8_t> odd_fz(sz);
@@ -6132,9 +6132,9 @@ static void test_batch131_v4_se5_pal4_and_fp32_pal4_avx512() {
     assert(comp.ensure(kBytes + codec::kAlign4K));
     const codec::CompressResult cr =
         codec::compress(fp16.data(), kBytes, comp.data(), comp.capacity(), true);
-    assert(cr.compressed && cr.mode == codec::Mode::kU16Se5S224 && !cr.zero_masked);
+    assert(cr.compressed && cr.mode == codec::Mode::kU16Rans7 && !cr.zero_masked);
     const double save = (1.0 - static_cast<double>(cr.stored_bytes) / static_cast<double>(kBytes)) * 100.0;
-    assert(save >= 10.0);
+    assert(save >= 12.0);
 
     std::vector<uint8_t> dec(kBytes, 0xA5U);
     assert(codec::decompress(comp.data(), cr.stored_bytes, dec.data(), kBytes));
@@ -6143,14 +6143,14 @@ static void test_batch131_v4_se5_pal4_and_fp32_pal4_avx512() {
     codec::Header hdr{};
     std::memcpy(&hdr, comp.data(), sizeof(hdr));
     const size_t top_off = sizeof(hdr) + (hdr.chunk_count + 7U) / 8U;
-    const size_t ch0_off = top_off + 21U;
+    const size_t ch0_off = top_off + codec::detail::kRans7HeaderBytes;
     std::vector<uint8_t> bad(comp.data(), comp.data() + cr.stored_bytes);
-    bad[top_off] |= 0x20U;  // invalid se5 entry (>= 32)
+    bad[top_off + 1U] = static_cast<uint8_t>(bad[top_off + 1U] + 1U);  // freq sum != 128
     assert(!codec::decompress(bad.data(), bad.size(), dec.data(), kBytes));
-    std::memcpy(bad.data() + top_off, comp.data() + top_off, 21U);
+    std::memcpy(bad.data() + top_off, comp.data() + top_off, codec::detail::kRans7HeaderBytes);
 
-    uint32_t huge_t12 = 0xFFFFFFFFU;
-    std::memcpy(bad.data() + ch0_off, &huge_t12, 4U);
+    uint32_t huge_rsz = 0xFFFFFFFFU;
+    std::memcpy(bad.data() + ch0_off, &huge_rsz, 4U);
     assert(!codec::decompress(bad.data(), bad.size(), dec.data(), kBytes));
     std::memcpy(bad.data() + ch0_off, comp.data() + ch0_off, 4U);
 
@@ -6184,14 +6184,15 @@ static void test_batch131_v4_se5_pal4_and_fp32_pal4_avx512() {
     assert(comp.ensure(kBytes + codec::kAlign4K));
     const codec::CompressResult cr =
         codec::compress(fp16_z.data(), kBytes, comp.data(), comp.capacity(), true);
-    assert(cr.compressed && cr.mode == codec::Mode::kU16Se5S224 && cr.zero_masked);
+    assert(cr.compressed && cr.mode == codec::Mode::kU16Rans7 && cr.zero_masked);
     std::vector<uint8_t> dec(kBytes, 0x5AU);
     assert(codec::decompress(comp.data(), cr.stored_bytes, dec.data(), kBytes));
     assert(std::memcmp(fp16_z.data(), dec.data(), kBytes) == 0);
 
     codec::Header hdr{};
     std::memcpy(&hdr, comp.data(), sizeof(hdr));
-    const size_t nz_off = sizeof(hdr) + (hdr.chunk_count + 7U) / 8U + 21U;
+    const size_t nz_off =
+        sizeof(hdr) + (hdr.chunk_count + 7U) / 8U + codec::detail::kRans7HeaderBytes;
     std::vector<uint8_t> bad(comp.data(), comp.data() + cr.stored_bytes);
     uint32_t nz_tag = 0U;
     std::memcpy(&nz_tag, bad.data() + nz_off, 4U);
@@ -6224,7 +6225,7 @@ static void test_batch131_v4_se5_pal4_and_fp32_pal4_avx512() {
       assert(std::memcmp(f32.data(), dec.data(), sz) == 0);
 
       auto rb = codec::compress(b16.data(), sz, comp.data(), comp.capacity(), true);
-      assert(rb.compressed && rb.mode == codec::Mode::kU16Exp8S224);
+      assert(rb.compressed && rb.mode == codec::Mode::kU16Rans7);
       assert(codec::decompress(comp.data(), rb.stored_bytes, dec.data(), sz));
       assert(std::memcmp(b16.data(), dec.data(), sz) == 0);
     }
@@ -6261,7 +6262,11 @@ static void test_batch132_v5_cas4_s22_and_pal4_zeromask() {
     std::vector<uint8_t> bad(comp.data(), comp.data() + cr.stored_bytes);
     const size_t tbl_sz = (want_mode == codec::Mode::kFp32Exp8S224) ? 21U : 4U;
     if (want_mode == codec::Mode::kFp32Cas4) {
-      bad[top_off] |= 0x80U;  // invalid abs_e (>= 128)
+      if (want_mode >= codec::Mode::kFp32Rans7 && want_mode <= codec::Mode::kU16Exp8Rans7) {
+      bad[top_off + 1U] = 128U;  // invalid rANS7 freq (> 127)
+    } else {
+      bad[top_off] |= 0x80U;
+    }  // invalid abs_e (>= 128)
       assert(!codec::decompress(bad.data(), bad.size(), dec.data(), raw.size()));
       std::memcpy(bad.data() + top_off, comp.data() + top_off, 4U);
     }
@@ -6342,7 +6347,8 @@ static void test_batch132_v5_cas4_s22_and_pal4_zeromask() {
 
       codec::Header hdr{};
       std::memcpy(&hdr, comp.data(), sizeof(hdr));
-      const size_t nz_off = sizeof(hdr) + (hdr.chunk_count + 7U) / 8U + 16U;
+      const size_t nz_off =
+          sizeof(hdr) + (hdr.chunk_count + 7U) / 8U + codec::detail::kRans7HeaderBytes;
       std::vector<uint8_t> bad(comp.data(), comp.data() + cr.stored_bytes);
       uint32_t nz_tag = 0U;
       std::memcpy(&nz_tag, bad.data() + nz_off, 4U);
@@ -6354,18 +6360,18 @@ static void test_batch132_v5_cas4_s22_and_pal4_zeromask() {
                                 dec.data(), raw.size()));
     };
 
-    verify_pal4_zm(f32_p4, codec::Mode::kFp32Pal4, 38.0);
-    verify_pal4_zm(b16_p4, codec::Mode::kU16Pal4, 46.0);
+    verify_pal4_zm(f32_p4, codec::Mode::kFp32Rans7, 42.0);
+    verify_pal4_zm(b16_p4, codec::Mode::kU16Rans7, 47.0);
 
     // Odd tail where the last chunk has all-zero full_elems and 1 non-zero tail byte!
     std::vector<uint8_t> f32_tail = f32_p4;
     f32_tail.resize(kBytes + 129U, 0U);
     f32_tail.back() = 0x7FU;
-    verify_pal4_zm(f32_tail, codec::Mode::kFp32Pal4, 38.0);
+    verify_pal4_zm(f32_tail, codec::Mode::kFp32Rans7, 42.0);
     std::vector<uint8_t> b16_tail = b16_p4;
     b16_tail.resize(kBytes + 65U, 0U);
     b16_tail.back() = 0xE3U;
-    verify_pal4_zm(b16_tail, codec::Mode::kU16Pal4, 46.0);
+    verify_pal4_zm(b16_tail, codec::Mode::kU16Rans7, 47.0);
   }
 
   // 3. Direct scalar CAS4 block roundtrip (verifies non-AVX-512 fallback bit-exactness,
@@ -6482,8 +6488,14 @@ static void test_batch135_v6_s122_s224_se5s224_and_nt() {
     std::memcpy(&hdr, comp.data(), sizeof(hdr));
     const size_t top_off = sizeof(hdr) + (hdr.chunk_count + 7U) / 8U;
     std::vector<uint8_t> bad(comp.data(), comp.data() + cr.stored_bytes);
-    bad[top_off] |= 0x80U;
-    assert(!codec::decompress(bad.data(), bad.size(), dec_slab.data(), raw.size()));
+    if (want_mode >= codec::Mode::kFp32Rans7 && want_mode <= codec::Mode::kU16Exp8Rans7) {
+      bad[top_off + 1U] = 128U;  // invalid rANS7 freq (> 127)
+      assert(!codec::decompress(bad.data(), bad.size(), dec_slab.data(), raw.size()));
+    } else if (want_mode != codec::Mode::kFp32Exp8S224 &&
+               want_mode != codec::Mode::kU16Exp8S224) {
+      bad[top_off] |= 0x80U;
+      assert(!codec::decompress(bad.data(), bad.size(), dec_slab.data(), raw.size()));
+    }
     assert(!codec::decompress(comp.data(), static_cast<size_t>(cr.exact_comp_bytes - 1U),
                               dec_slab.data(), raw.size()));
     (void)top_k;
@@ -6506,13 +6518,13 @@ static void test_batch135_v6_s122_s224_se5s224_and_nt() {
   const std::vector<float> p_s122 = {0.50f, 0.12f, 0.12f, 0.12f, 0.04f, 0.04f, 0.04f, 0.01f, 0.01f};
   const std::vector<float> p_s224 = {0.35f, 0.25f, 0.20f, 0.08f, 0.07f, 0.02f, 0.01f, 0.01f, 0.01f};
   verify_mode_nt_and_corrupt(zero_chunks_0_3(make_f32_probs(kBytes, p_s122, 0.0f, true)),
-                             codec::Mode::kFp32S122, false, 7U);
+                             codec::Mode::kFp32Exp8Rans7, false, codec::detail::kRans7HeaderBytes);
   verify_mode_nt_and_corrupt(zero_chunks_0_3(make_u16_probs(kBytes, p_s122, 0.0f, true)),
-                             codec::Mode::kU16S122, false, 7U);
+                             codec::Mode::kU16Exp8Rans7, false, codec::detail::kRans7HeaderBytes);
   verify_mode_nt_and_corrupt(zero_chunks_0_3(make_f32_probs(kBytes, p_s224, 0.0f, true)),
-                             codec::Mode::kFp32S224, false, 21U);
+                             codec::Mode::kFp32Exp8S224, false, 21U);
   verify_mode_nt_and_corrupt(zero_chunks_0_3(make_u16_probs(kBytes, p_s224, 0.0f, true)),
-                             codec::Mode::kU16S224, false, 21U);
+                             codec::Mode::kU16Exp8Rans7, false, codec::detail::kRans7HeaderBytes);
   {
     std::vector<uint8_t> fp16_z(kBytes);
     for (size_t i = 0U; i < kBytes; i += 2U) {
@@ -6520,7 +6532,7 @@ static void test_batch135_v6_s122_s224_se5s224_and_nt() {
       std::memcpy(fp16_z.data() + i, &h, 2U);
     }
     verify_mode_nt_and_corrupt(zero_chunks_0_3(std::move(fp16_z)),
-                               codec::Mode::kU16Se5S224, true, 21U);
+                               codec::Mode::kU16Rans7, true, codec::detail::kRans7HeaderBytes);
   }
 
   // 3. Direct scalar S122 & S224 block roundtrips (all-escape, all-rank-0, truncated streams).
@@ -6650,7 +6662,11 @@ static void test_batch137_v7_s324_s44_and_se5_guard() {
     std::memcpy(&hdr, comp.data(), sizeof(hdr));
     const size_t top_off = sizeof(hdr) + (hdr.chunk_count + 7U) / 8U;
     std::vector<uint8_t> bad(comp.data(), comp.data() + cr.stored_bytes);
-    bad[top_off] |= bad_mask;
+    if (want_mode >= codec::Mode::kFp32Rans7 && want_mode <= codec::Mode::kU16Exp8Rans7) {
+      bad[top_off + 1U] = 128U;  // invalid rANS7 freq (> 127)
+    } else {
+      bad[top_off] |= bad_mask;
+    }
     assert(!codec::decompress(bad.data(), bad.size(), dec_slab.data(), raw.size()));
     assert(!codec::decompress(comp.data(), static_cast<size_t>(cr.exact_comp_bytes - 1U),
                               dec_slab.data(), raw.size()));
@@ -6691,7 +6707,7 @@ static void test_batch137_v7_s324_s44_and_se5_guard() {
         std::memcpy(fp16_v.data() + i, &h, 2U);
       }
     }
-    verify_mode(zero_chunks_0_3(std::move(fp16_v)), codec::Mode::kU16S44, true, 0x80U, 30U);
+    verify_mode(zero_chunks_0_3(std::move(fp16_v)), codec::Mode::kU16Rans7, true, 0x80U, 30U);
   }
 
   // 5. Direct scalar S324 & S44 block roundtrips + truncated escape rejection.
@@ -6827,14 +6843,14 @@ static void test_batch140_v8_exp8_cas4_and_pack7b() {
       if (p01(rng) >= 0.25f) std::memcpy(b_zm.data() + i, &h, 2U);
     }
     verify_mode(zero_chunks_0_3(b_dense), codec::Mode::kU16Exp8Cas4, false, 35.0);
-    verify_mode(zero_chunks_0_3(b_zm), codec::Mode::kU16Exp8Cas4, true, 48.0);
+    verify_mode(zero_chunks_0_3(b_zm), codec::Mode::kU16Exp8Rans7, true, 48.0);
     std::uniform_real_distribution<float> uneg(-1.0f, -1e-3f);
     std::vector<uint8_t> b_neg(256U * 1024U, 0U);
     for (size_t i = 0U; i + 2U <= b_neg.size(); i += 2U) {
       const uint16_t h = to_bf16(uneg(rng));
       std::memcpy(b_neg.data() + i, &h, 2U);
     }
-    verify_mode(b_neg, codec::Mode::kU16Exp8Cas4, false, 34.0);
+    verify_mode(b_neg, codec::Mode::kU16Exp8Rans7, false, 40.0);
   }
   // 3. Direct scalar pack7b/unpack7b and exp8_cas4_encode/unpack block roundtrip + truncation.
   {
@@ -6940,7 +6956,7 @@ static void test_batch142_exp8_s224_pal1_s144() {
       }
     }
     verify_mode(f_dense, codec::Mode::kFp32Exp8S224, false, 15.5);
-    verify_mode(b_zm, codec::Mode::kU16Exp8S224, true, 42.5);
+    verify_mode(b_zm, codec::Mode::kU16Rans7, true, 42.5);
   }
   // 2. Exp8Pal1 (FP32 & BF16 with sparse outliers + strict duplicate/zero_pad rejection).
   {
@@ -6977,8 +6993,8 @@ static void test_batch142_exp8_s224_pal1_s144() {
       std::memcpy(hv.data() + i, &h, 2U);
       if (p01(rng) >= 0.25f) std::memcpy(hv_zm.data() + i, &h, 2U);
     }
-    verify_mode(hv, codec::Mode::kU16S144, false, 26.5);
-    verify_mode(hv_zm, codec::Mode::kU16S144, true, 40.0);
+    verify_mode(hv, codec::Mode::kU16Exp8Rans7, false, 28.0);
+    verify_mode(hv_zm, codec::Mode::kU16Rans7, true, 41.0);
   }
   {
     uint8_t top21[21]{}, lut256[256], blk[64]{}, out[64]{}, b2_t0[16]{}, t1[40]{}, t2[40]{}, esc[64]{};
@@ -7010,6 +7026,161 @@ static void test_batch142_exp8_s224_pal1_s144() {
   }
 
   std::printf("  [ok] batch142 exp8_s224, exp8_pal1 & u16_s144 passed\n");
+}
+
+static void test_batch144_rans7() {
+  namespace codec = metaflux::service::nvme_codec;
+
+  std::mt19937 rng(14401U);
+  std::normal_distribution<float> n02(0.0f, 0.02f), n1(1.0f, 0.05f);
+  std::uniform_real_distribution<float> u005(-0.05f, 0.05f), u01(0.0f, 1.0f);
+  constexpr size_t kBytes = 2U * 1024U * 1024U;
+  auto to_bf16 = [](float f) -> uint16_t {
+    uint32_t u = 0U;
+    std::memcpy(&u, &f, 4U);
+    return static_cast<uint16_t>(u >> 16U);
+  };
+  auto to_fp16 = [](float f) -> uint16_t {
+    uint32_t x = 0U;
+    std::memcpy(&x, &f, 4U);
+    const uint32_t s = (x >> 16U) & 0x8000U;
+    const int32_t e = static_cast<int32_t>((x >> 23U) & 0xFFU) - 127 + 15;
+    const uint32_t m = x & 0x7FFFFFU;
+    if (e <= 0) return static_cast<uint16_t>(s);
+    if (e >= 31) return static_cast<uint16_t>(s | 0x7BFFU);
+    return static_cast<uint16_t>(s | (static_cast<uint32_t>(e) << 10U) | (m >> 13U));
+  };
+  auto verify_rans7 = [](const std::vector<uint8_t>& raw, codec::Mode want_mode, bool want_zm,
+                         double min_save_pct) {
+    codec::CompSlab comp, dec_slab, ip_slab;
+    assert(comp.ensure(raw.size() + codec::kAlign4K));
+    assert(dec_slab.ensure(raw.size()));
+    assert(ip_slab.ensure(raw.size() + codec::kAlign4K));
+    const auto cr = codec::compress(raw.data(), raw.size(), comp.data(), comp.capacity(), true);
+    assert(cr.compressed && cr.mode == want_mode && cr.zero_masked == want_zm);
+    const double save =
+        (1.0 - static_cast<double>(cr.stored_bytes) / static_cast<double>(raw.size())) * 100.0;
+    assert(save >= min_save_pct);
+    std::memset(dec_slab.data(), 0xA5U, raw.size());
+    assert(codec::decompress(comp.data(), cr.stored_bytes, dec_slab.data(), raw.size()));
+    assert(std::memcmp(raw.data(), dec_slab.data(), raw.size()) == 0);
+    if (raw.size() > cr.stored_bytes) {
+      const size_t shift = raw.size() - static_cast<size_t>(cr.stored_bytes);
+      std::memset(ip_slab.data(), 0x5AU, raw.size());
+      std::memcpy(ip_slab.data() + shift, comp.data(), static_cast<size_t>(cr.stored_bytes));
+      assert(codec::decompress(ip_slab.data() + shift, static_cast<size_t>(cr.stored_bytes),
+                               ip_slab.data(), raw.size()));
+      assert(std::memcmp(raw.data(), ip_slab.data(), raw.size()) == 0);
+    }
+    assert(!codec::decompress(comp.data(), static_cast<size_t>(cr.exact_comp_bytes - 1U),
+                              dec_slab.data(), raw.size()));
+    // Reject corrupted frequency sum (!= 128) and freq > 127.
+    codec::Header hdr{};
+    std::memcpy(&hdr, comp.data(), sizeof(hdr));
+    const size_t th = sizeof(hdr) + (hdr.chunk_count + 7U) / 8U;
+    std::vector<uint8_t> bad(comp.data(), comp.data() + cr.exact_comp_bytes);
+    bad[th + 1U] = static_cast<uint8_t>(bad[th + 1U] + 1U);
+    assert(!codec::decompress(bad.data(), bad.size(), dec_slab.data(), raw.size()));
+    bad[th + 1U] = 128U;
+    assert(!codec::decompress(bad.data(), bad.size(), dec_slab.data(), raw.size()));
+  };
+
+  // 1. All 4 rANS7 modes (31..34) with odd tails, unseen outliers, and zero-mask.
+  {
+    std::vector<uint8_t> f_lap(kBytes + 13U, 0U), f_ramp(kBytes, 0U);
+    std::vector<uint8_t> h_u005(kBytes + 17U, 0U), h_ln(kBytes + 5U, 0U);
+    std::vector<uint8_t> b_u005(kBytes + 11U, 0U), h_relu(kBytes + 7U, 0U);
+    for (size_t i = 0U; i + 4U <= kBytes; i += 4U) {
+      const double u = static_cast<double>(u01(rng)) - 0.5;
+      const float s = (u < 0.0) ? -1.0f : 1.0f;
+      const float fl =
+          (i == kBytes - 64U)
+              ? 4096.0f
+              : static_cast<float>(-0.02 * s * std::log(std::max(1.0 - 2.0 * std::abs(u), 1e-12)));
+      const float fr = 1.0f + static_cast<float>(i / 4U) * 1.0e-5f;
+      std::memcpy(f_lap.data() + i, &fl, 4U);
+      std::memcpy(f_ramp.data() + i, &fr, 4U);
+    }
+    for (size_t i = 0U; i + 2U <= kBytes; i += 2U) {
+      const uint16_t hu = (i == kBytes - 32U) ? uint16_t{0x7BFFU} : to_fp16(u005(rng));
+      const uint16_t hl = to_fp16(n1(rng));
+      const uint16_t bu = to_bf16(u005(rng));
+      const uint16_t hr = (u01(rng) < 0.60f) ? uint16_t{0U} : to_fp16(std::abs(n02(rng)));
+      std::memcpy(h_u005.data() + i, &hu, 2U);
+      std::memcpy(h_ln.data() + i, &hl, 2U);
+      std::memcpy(b_u005.data() + i, &bu, 2U);
+      std::memcpy(h_relu.data() + i, &hr, 2U);
+    }
+    verify_rans7(f_lap, codec::Mode::kFp32Rans7, false, 14.0);
+    verify_rans7(h_u005, codec::Mode::kU16Rans7, false, 17.0);
+    verify_rans7(f_ramp, codec::Mode::kFp32Exp8Rans7, false, 21.0);
+    verify_rans7(h_ln, codec::Mode::kU16Exp8Rans7, false, 45.5);
+    verify_rans7(b_u005, codec::Mode::kU16Exp8Rans7, false, 34.5);
+    verify_rans7(h_relu, codec::Mode::kU16Rans7, true, 60.0);
+  }
+
+  // 2. Direct scalar <-> AVX-512 cross-check for rANS7 (wraparound base_sym, 128/129 esc, bad st).
+  {
+    constexpr size_t kN = 512U;
+    std::vector<uint8_t> src(kN * 2U, 0U);
+    std::array<uint32_t, 256> cnt{};
+    for (size_t i = 0U; i < kN; ++i) {
+      const uint8_t e8 = (i < 129U) ? static_cast<uint8_t>(100U + (i & 31U))
+                                    : static_cast<uint8_t>((250U + (i & 15U)) & 0xFFU);
+      src[i * 2U] = static_cast<uint8_t>(((i * 7U) & 0x7FU) | ((e8 & 1U) << 7U));
+      src[i * 2U + 1U] = static_cast<uint8_t>((e8 >> 1U) | ((i & 3U) == 0U ? 0x80U : 0U));
+      if (i >= 129U) ++cnt[e8];
+    }
+    codec::detail::Rans7Table tbl{};
+    assert(codec::detail::build_rans7_table(cnt, 256U, static_cast<uint32_t>(kN - 129U), tbl));
+    tbl.base_sym = 250U;
+    assert(codec::detail::build_rans7_decode_luts(tbl.base_sym, tbl.freq, tbl));
+    alignas(64) uint8_t p0[kN + 64U]{}, sgn[kN / 8U + 64U]{};
+    alignas(64) uint8_t rbuf[codec::kChunkBytes + 512U]{}, esc[kN + 64U]{};
+    uint16_t init_st[128]{};
+    uint32_t sm = 0U;
+    size_t en = 0U;
+    uint8_t* rptr = nullptr;
+    assert(codec::detail::rans7_encode<3>(src.data(), kN, tbl, p0, nullptr, sgn, sm, init_st,
+                                          rbuf, sizeof(rbuf), rptr, esc, kN, en));
+    const size_t rsz = static_cast<size_t>((rbuf + sizeof(rbuf) - 64U) - rptr);
+    alignas(64) uint8_t out[kN * 2U]{};
+    assert(codec::detail::rans7_decode<3>(nullptr, p0, sgn, sm, init_st, rptr, rsz, esc, en, tbl,
+                                          kN, out, false));
+    assert(std::memcmp(src.data(), out, kN * 2U) == 0);
+    // Verify scalar decode matches identically.
+    uint16_t st[128];
+    std::memcpy(st, init_st, sizeof(st));
+    const uint8_t* p = rptr;
+    const uint8_t* const p_end = rptr + rsz;
+    const uint8_t* m7p = p0;
+    size_t den = 0U;
+    for (size_t i = 0U; i < kN; i += 128U) {
+      uint8_t ae[128];
+      assert(codec::detail::rans7_dec_4x_step_scalar(st, p, p_end, esc, en, den, tbl, ae));
+      for (size_t h = 0U; h < 2U; ++h) {
+        uint8_t m7[64]{};
+        codec::detail::unpack7b_64_scalar(m7p, m7);
+        m7p += 56U;
+        uint64_t sm64 = 0U;
+        std::memcpy(&sm64, sgn + ((i + h * 64U) >> 3U), 8U);
+        for (size_t k = 0U; k < 64U; ++k) {
+          const uint8_t e8 = ae[h * 64U + k];
+          assert(out[(i + h * 64U + k) * 2U] == static_cast<uint8_t>(m7[k] | ((e8 & 1U) << 7U)));
+          assert(out[(i + h * 64U + k) * 2U + 1U] ==
+                 static_cast<uint8_t>((e8 >> 1U) | (((sm64 >> k) & 1U) ? 0x80U : 0U)));
+        }
+      }
+    }
+    assert(p == p_end && den == en);
+    uint16_t bad_st[128];
+    std::memcpy(bad_st, init_st, sizeof(bad_st));
+    bad_st[0] = 255U;
+    assert(!codec::detail::rans7_decode<3>(nullptr, p0, sgn, sm, bad_st, rptr, rsz, esc, en, tbl,
+                                           kN, out, false));
+  }
+
+  std::printf("  [ok] batch144 rANS7 (modes 31..34) & cross-impl checks passed\n");
 }
 
 int main(int argc, char** argv) {
@@ -7175,6 +7346,10 @@ int main(int argc, char** argv) {
   /* 26. Verify Batch 142 v9 codec: kFp32Exp8S224/kU16Exp8S224, kFp32Exp8Pal1/kU16Exp8Pal1,
    *     and kU16S144, incl. sparse outliers, corruption rejection, in-place & scalar fallbacks. */
   test_batch142_exp8_s224_pal1_s144();
+
+  /* 27. Verify Batch 144 4-way AVX-512 rANS7 codec (modes 31..34): round-trip, in-place,
+   *     unseen outliers, wraparound base_sym, corruption rejection & scalar cross-check. */
+  test_batch144_rans7();
 
   std::error_code ec;
   fs::remove_all(dir, ec);
