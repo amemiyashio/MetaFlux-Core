@@ -3759,6 +3759,102 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
                  (mm_lda & UINT32_C(3)) == UINT32_C(0) && (mm_ldb & UINT32_C(3)) == UINT32_C(0))))
             ? 1
             : 0;
+    /* Split small-N pure-bias FP16/BF16 F.linear (M=9..64, ep=4, beta=0, m/k>=1024) into 64x64
+       CoopMat GEMM + in-place column-broadcast bias add: avoids the 1.6-3.6x slower 64x128 bias
+       shader while keeping tiny LLM projections single-dispatch. */
+    if (with_bias != UINT32_C(0) && mm_ep == UINT32_C(4) && beta_f32_bits == UINT32_C(0) &&
+        alpha_f32_bits != UINT32_C(0) &&
+        (target_op == MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F16_V1 ||
+         target_op == MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_BF16_V1) &&
+        mm_m >= UINT32_C(1024) && mm_k >= UINT32_C(1024) && mm_n >= UINT32_C(9) &&
+        mm_n <= UINT32_C(64) && mm_ldc == mm_m && mm_tb == UINT32_C(0) &&
+        (mm_k & UINT32_C(31)) == UINT32_C(0) && (mm_lda & UINT32_C(7)) == UINT32_C(0) &&
+        (mm_ldb & UINT32_C(7)) == UINT32_C(0) &&
+        normalized_pointers[0] != normalized_pointers[1] &&
+        normalized_pointers[0] != normalized_pointers[2] &&
+        normalized_pointers[0] != normalized_pointers[3] &&
+        (uint64_t)mm_m * (uint64_t)mm_n <= UINT32_MAX && subphases != (mf_subphase_step*)0) {
+      const int is_bf16_sp =
+          (target_op == MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_BF16_V1) ? 1 : 0;
+      const uint32_t out_cnt = mm_m * mm_n;
+      mf_subphase_step* s0 = &subphases[0];
+      mf_subphase_step* s1 = &subphases[1];
+      (void)memset(s0, 0, sizeof(*s0));
+      s0->operation = target_op;
+      s0->ptx = is_bf16_sp ? mf_pytorch_baseline_general_batched_gemm_bf16_coopmat_ptx
+                           : mf_pytorch_baseline_general_batched_gemm_f16_ptx;
+      s0->ptx_size = is_bf16_sp
+                         ? (sizeof(mf_pytorch_baseline_general_batched_gemm_bf16_coopmat_ptx) - 1U)
+                         : (sizeof(mf_pytorch_baseline_general_batched_gemm_f16_ptx) - 1U);
+      s0->op_name = is_bf16_sp ? "general-batched-gemm-bf16-coopmat" : "general-batched-gemm-f16";
+      s0->buffer_count = UINT32_C(3);
+      s0->entry_total = UINT32_C(16);
+      s0->elem_count_idx = UINT32_C(3);
+      s0->elem_count = out_cnt;
+      s0->write_mask = UINT32_C(1);
+      s0->output_read = UINT32_C(0);
+      s0->overwrite_all_mask = UINT32_C(1);
+      s0->out_elem_size = UINT32_C(2);
+      s0->in_elem_size = UINT32_C(2);
+      s0->ptrs[0] = normalized_pointers[0];
+      s0->ptrs[1] = normalized_pointers[1];
+      s0->ptrs[2] = normalized_pointers[2];
+      s0->buf_elems[0] = output_span;
+      s0->buf_elems[1] = left_span;
+      s0->buf_elems[2] = right_span;
+      {
+        const uint32_t gvals[13] = {out_cnt, mm_ta, mm_tb, mm_m, mm_n, mm_k, mm_lda,
+                                    mm_ldb, mm_ldc, UINT32_C(0), UINT32_C(0), UINT32_C(0),
+                                    alpha_f32_bits};
+        for (uint32_t si = UINT32_C(0); si < UINT32_C(13); ++si) {
+          s0->kinds[UINT32_C(3) + si] = MF_CUDA_NORMALIZED_KIND_U32;
+          s0->scalars[UINT32_C(3) + si] = (uint64_t)gvals[si];
+        }
+      }
+      s0->block_x = UINT32_C(128);
+      s0->grid_x = ((mm_m + UINT32_C(63)) / UINT32_C(64)) *
+                   ((mm_n + UINT32_C(63)) / UINT32_C(64));
+
+      (void)memset(s1, 0, sizeof(*s1));
+      s1->operation = is_bf16_sp ? MF_CLIENT_KERNEL_REQUEST_OPERATION_ELEMENTWISE_ADD_BF16_V1
+                                 : MF_CLIENT_KERNEL_REQUEST_OPERATION_ELEMENTWISE_ADD_F16_V1;
+      s1->ptx = is_bf16_sp ? mf_pytorch_baseline_general_broadcast_add_bf16_ptx
+                           : mf_pytorch_baseline_general_broadcast_add_f16_ptx;
+      s1->ptx_size = is_bf16_sp
+                         ? (sizeof(mf_pytorch_baseline_general_broadcast_add_bf16_ptx) - 1U)
+                         : (sizeof(mf_pytorch_baseline_general_broadcast_add_f16_ptx) - 1U);
+      s1->op_name = is_bf16_sp ? "general-broadcast-add-bf16" : "general-broadcast-add-f16";
+      s1->buffer_count = UINT32_C(3);
+      s1->entry_total = UINT32_C(16);
+      s1->elem_count_idx = UINT32_C(3);
+      s1->elem_count = out_cnt;
+      s1->write_mask = UINT32_C(1);
+      s1->output_read = UINT32_C(1);
+      s1->overwrite_all_mask = UINT32_C(0);
+      s1->out_elem_size = UINT32_C(2);
+      s1->in_elem_size = UINT32_C(2);
+      s1->ptrs[0] = normalized_pointers[0];
+      s1->ptrs[1] = normalized_pointers[0];
+      s1->ptrs[2] = normalized_pointers[3];
+      s1->buf_elems[0] = output_span;
+      s1->buf_elems[1] = output_span;
+      s1->buf_elems[2] = mm_m;
+      {
+        const uint32_t bvals[13] = {out_cnt, UINT32_C(0x3f800000), mm_m, mm_n, UINT32_C(1),
+                                    UINT32_C(1), mm_m, UINT32_C(0), UINT32_C(0),
+                                    UINT32_C(1), UINT32_C(0), UINT32_C(0), UINT32_C(0)};
+        for (uint32_t si = UINT32_C(0); si < UINT32_C(13); ++si) {
+          s1->kinds[UINT32_C(3) + si] = MF_CUDA_NORMALIZED_KIND_U32;
+          s1->scalars[UINT32_C(3) + si] = (uint64_t)bvals[si];
+        }
+      }
+      s1->block_x = UINT32_C(128);
+      s1->grid_x = (out_cnt + UINT32_C(127)) / UINT32_C(128);
+      mt_is_lpnorm = 6;
+      mt_block_idx = UINT32_C(0);
+      mt_block_total = UINT32_C(2);
+      goto mt_next_block;
+    }
     const int bf16_coopmat_aligned =
         (target_op == MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_BF16_V1 &&
          mm_tb == UINT32_C(0) && (mm_k & UINT32_C(31)) == UINT32_C(0) &&
@@ -14805,11 +14901,7 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
           if (ph_coop != 0) {
             const int ph_d64 =
                 (K == UINT32_C(64) && (ph == UINT32_C(1) || mat_fuse_dkdv != 0)) ? 1 : 0;
-            const int ph_dq128 =
-                (K == UINT32_C(128) && ph == UINT32_C(1) &&
-                 ((base_flags & UINT32_C(1)) == UINT32_C(0) || gq_bshd != UINT32_C(0)))
-                    ? 1
-                    : 0;
+            const int ph_dq128 = (K == UINT32_C(128) && ph == UINT32_C(1)) ? 1 : 0;
             bs->ptx = ph_d64 != 0
                           ? mf_pytorch_baseline_general_fmha_bwd_coopmat_d64_ptx
                           : (ph_dq128 != 0
@@ -23020,11 +23112,7 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
               if (use_bwd_coopmat != 0) {
                 const int ph_d64 =
                     (D == UINT32_C(64) && (ph == UINT32_C(0) || fuse_dkdv != 0)) ? 1 : 0;
-                const int ph_dq128 =
-                    (D == UINT32_C(128) && ph == UINT32_C(0) &&
-                     ((base_flags & UINT32_C(1)) == UINT32_C(0) || gq_bshd != UINT32_C(0)))
-                        ? 1
-                        : 0;
+                const int ph_dq128 = (D == UINT32_C(128) && ph == UINT32_C(0)) ? 1 : 0;
                 bs->ptx = ph_d64 != 0
                               ? mf_pytorch_baseline_general_fmha_bwd_coopmat_d64_ptx
                               : (ph_dq128 != 0

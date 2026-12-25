@@ -15936,6 +15936,123 @@ int main(void) {
       }
     }
 
+    /* Batch 129 req 558: FP16/BF16 small-N pure-bias F.linear (M=9..64, ep=4, beta=0) splits
+       into 64x64 CoopMat GEMM + in-place column-broadcast bias add; guards fall back cleanly. */
+    {
+      CUmodule mm_f16_b129 = (CUmodule)0;
+      CUfunction fn_lt_f16_b129 = (CUfunction)0;
+      CUfunction fn_lt_bf16_b129 = (CUfunction)0;
+      CUdeviceptr d_b129_out = (CUdeviceptr)0, d_b129_a = (CUdeviceptr)0,
+                  d_b129_b = (CUdeviceptr)0, d_b129_bias = (CUdeviceptr)0;
+      uint8_t kreq_f16[MF_CLIENT_KERNEL_REQUEST_HEADER_SIZE_V1 + 1U];
+      uint32_t m1024 = 1024U, m64 = 64U, n32 = 32U, n8 = 8U, k1024 = 1024U, k64 = 64U;
+      uint32_t ta1 = 1U, tb0 = 0U;
+      uint32_t cnt_big = 32768U, cnt_32 = 2048U, cnt_8 = 512U;
+      uint32_t lda1024 = 1024U, ldb1024 = 1024U, ldc1024 = 1024U, ldc2048 = 2048U;
+      uint32_t lda64 = 64U, ldb64 = 64U, ldc64 = 64U;
+      uint32_t alpha1 = UINT32_C(0x3f800000), beta0 = UINT32_C(0);
+      uint32_t ep_bias = UINT32_C(4), ep_relu_bias = UINT32_C(6);
+      (void)memset(kreq_f16, 0, sizeof(kreq_f16));
+      mf_client_kernel_request_init_v1((mf_client_kernel_request_v1*)kreq_f16,
+                                       MF_CLIENT_KERNEL_REQUEST_PROFILE_BASELINE_V1,
+                                       MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F16_V1,
+                                       MF_CLIENT_KERNEL_REQUEST_KERNEL_IR_SCHEMA_VERSION_V1,
+                                       sizeof(kreq_f16));
+      kreq_f16[MF_CLIENT_KERNEL_REQUEST_HEADER_SIZE_V1] = UINT8_C(0x7f);
+      MF_TEST_REQUIRE(cuModuleLoadData(&mm_f16_b129, kreq_f16) == CUDA_SUCCESS &&
+                          cuModuleGetFunction(&fn_lt_f16_b129, mm_f16_b129,
+                                              "metaflux_cublas_lt_matmul_bias_f16") == CUDA_SUCCESS &&
+                          cuModuleGetFunction(&fn_lt_bf16_b129, mm_bf16_m122,
+                                              "metaflux_cublas_lt_matmul_bias_bf16") ==
+                              CUDA_SUCCESS &&
+                          cuMemAlloc_v2(&d_b129_out, 2048U * 32U * 2U) == CUDA_SUCCESS &&
+                          cuMemAlloc_v2(&d_b129_a, 1024U * 1024U * 2U) == CUDA_SUCCESS &&
+                          cuMemAlloc_v2(&d_b129_b, 1024U * 32U * 2U) == CUDA_SUCCESS &&
+                          cuMemAlloc_v2(&d_b129_bias, 1024U * 2U) == CUDA_SUCCESS,
+                      558);
+      {
+        void* p_split[16] = {&d_b129_out, &d_b129_a, &d_b129_b, &d_b129_bias,
+                             &cnt_big,    &ta1,      &tb0,      &m1024,
+                             &n32,        &k1024,    &lda1024,  &ldb1024,
+                             &ldc1024,    &alpha1,   &beta0,    &ep_bias};
+        void* p_small[16] = {&d_b129_out, &d_b129_a, &d_b129_b, &d_b129_bias,
+                             &cnt_32,     &ta1,      &tb0,      &m64,
+                             &n32,        &k64,      &lda64,    &ldb64,
+                             &ldc64,      &alpha1,   &beta0,    &ep_bias};
+        void* p_n8[16] = {&d_b129_out, &d_b129_a, &d_b129_b, &d_b129_bias,
+                          &cnt_8,      &ta1,      &tb0,      &m64,
+                          &n8,         &k64,      &lda64,    &ldb64,
+                          &ldc64,      &alpha1,   &beta0,    &ep_bias};
+        void* p_relu[16] = {&d_b129_out, &d_b129_a, &d_b129_b, &d_b129_bias,
+                            &cnt_big,    &ta1,      &tb0,      &m1024,
+                            &n32,        &k1024,    &lda1024,  &ldb1024,
+                            &ldc1024,    &alpha1,   &beta0,    &ep_relu_bias};
+        void* p_alias[16] = {&d_b129_out, &d_b129_a, &d_b129_b, &d_b129_out,
+                             &cnt_big,    &ta1,      &tb0,      &m1024,
+                             &n32,        &k1024,    &lda1024,  &ldb1024,
+                             &ldc1024,    &alpha1,   &beta0,    &ep_bias};
+        void* p_ldc[16] = {&d_b129_out, &d_b129_a, &d_b129_b, &d_b129_bias,
+                           &cnt_big,    &ta1,      &tb0,      &m1024,
+                           &n32,        &k1024,    &lda1024,  &ldb1024,
+                           &ldc2048,    &alpha1,   &beta0,    &ep_bias};
+        /* FP16 & BF16 split launches leave broadcast-add phase as latest arg block. */
+        MF_TEST_REQUIRE(cuLaunchKernel(fn_lt_f16_b129, 128U, 4U, 1U, 8U, 8U, 1U, 0U, st122, p_split,
+                                       (void**)0) == CUDA_SUCCESS &&
+                            mf_test_copy_latest_arg_block(&fixture, &hdr, entries) != 0 &&
+                            hdr.entry_count == UINT32_C(16) &&
+                            entries[3].value == UINT64_C(32768) &&
+                            entries[4].value == UINT64_C(0x3f800000) &&
+                            entries[5].value == UINT64_C(1024) &&
+                            entries[6].value == UINT64_C(32) &&
+                            entries[7].value == UINT64_C(1) &&
+                            entries[8].value == UINT64_C(1) &&
+                            entries[9].value == UINT64_C(1024) &&
+                            entries[12].value == UINT64_C(1) &&
+                            hdr.reserved[MF_ARGUMENT_BLOCK_LAUNCH_GRID_X_INDEX_V1] ==
+                                UINT64_C(256) &&
+                            hdr.reserved[MF_ARGUMENT_BLOCK_LAUNCH_BLOCK_X_INDEX_V1] == UINT64_C(128),
+                        558);
+        MF_TEST_REQUIRE(cuLaunchKernel(fn_lt_bf16_b129, 128U, 4U, 1U, 8U, 8U, 1U, 0U, st122,
+                                       p_split, (void**)0) == CUDA_SUCCESS &&
+                            mf_test_copy_latest_arg_block(&fixture, &hdr, entries) != 0 &&
+                            hdr.entry_count == UINT32_C(16) &&
+                            entries[3].value == UINT64_C(32768) &&
+                            entries[4].value == UINT64_C(0x3f800000) &&
+                            entries[5].value == UINT64_C(1024) &&
+                            entries[6].value == UINT64_C(32) &&
+                            entries[12].value == UINT64_C(1) &&
+                            hdr.reserved[MF_ARGUMENT_BLOCK_LAUNCH_GRID_X_INDEX_V1] == UINT64_C(256),
+                        558);
+        /* Guards: n=8 hits gemv-decode (0x125), small/ep=6/alias/ldc!=m keep 4-buffer bias path. */
+        MF_TEST_REQUIRE(cuLaunchKernel(fn_lt_f16_b129, 8U, 1U, 1U, 8U, 8U, 1U, 0U, st122, p_n8,
+                                       (void**)0) == CUDA_SUCCESS &&
+                            mf_test_copy_latest_arg_block(&fixture, &hdr, entries) != 0 &&
+                            entries[5].value == UINT64_C(0x125) &&
+                            cuLaunchKernel(fn_lt_f16_b129, 8U, 4U, 1U, 8U, 8U, 1U, 0U, st122,
+                                           p_small, (void**)0) == CUDA_SUCCESS &&
+                            mf_test_copy_latest_arg_block(&fixture, &hdr, entries) != 0 &&
+                            entries[15].value == UINT64_C(4) &&
+                            cuLaunchKernel(fn_lt_f16_b129, 128U, 4U, 1U, 8U, 8U, 1U, 0U, st122,
+                                           p_relu, (void**)0) == CUDA_SUCCESS &&
+                            mf_test_copy_latest_arg_block(&fixture, &hdr, entries) != 0 &&
+                            entries[15].value == UINT64_C(6) &&
+                            cuLaunchKernel(fn_lt_f16_b129, 128U, 4U, 1U, 8U, 8U, 1U, 0U, st122,
+                                           p_alias, (void**)0) == CUDA_SUCCESS &&
+                            mf_test_copy_latest_arg_block(&fixture, &hdr, entries) != 0 &&
+                            entries[15].value == UINT64_C(4) &&
+                            cuLaunchKernel(fn_lt_f16_b129, 128U, 4U, 1U, 8U, 8U, 1U, 0U, st122,
+                                           p_ldc, (void**)0) == CUDA_SUCCESS &&
+                            mf_test_copy_latest_arg_block(&fixture, &hdr, entries) != 0 &&
+                            entries[15].value == UINT64_C(4) &&
+                            cuMemFree_v2(d_b129_bias) == CUDA_SUCCESS &&
+                            cuMemFree_v2(d_b129_b) == CUDA_SUCCESS &&
+                            cuMemFree_v2(d_b129_a) == CUDA_SUCCESS &&
+                            cuMemFree_v2(d_b129_out) == CUDA_SUCCESS &&
+                            cuModuleUnload(mm_f16_b129) == CUDA_SUCCESS,
+                        558);
+      }
+    }
+
     MF_TEST_REQUIRE(cuModuleUnload(mm_bf16_m122) == CUDA_SUCCESS &&
                         cuModuleUnload(mm_f32_m122) == CUDA_SUCCESS &&
                         cuLibraryUnload(b122_lib) == CUDA_SUCCESS &&
