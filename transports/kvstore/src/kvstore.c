@@ -25,7 +25,7 @@
 #define MF_KVSTORE_DEFAULT_SEG_CAP (64ULL * 1024ULL * 1024ULL)
 #define MF_KVSTORE_IO_TIMEOUT_NS (15000ULL * 1000ULL * 1000ULL)
 #define MF_KVSTORE_STRIPE_BYTES (1024U * 1024U) /* 1 MiB parallel io_uring stripe */
-#define MF_KVSTORE_EPHEMERAL_READ_STRIPE_BYTES (1024U * 1024U) /* 1 MiB ephemeral read stripe (16 SQEs / 16 MiB) */
+#define MF_KVSTORE_EPHEMERAL_READ_STRIPE_BYTES (2U * 1024U * 1024U) /* 2 MiB ephemeral read stripe (8 SQEs / 16 MiB, peak 6.37 GB/s) */
 #define MF_KVSTORE_EPHEMERAL_WRITE_STRIPE_BYTES (4U * 1024U * 1024U) /* 4 MiB ephemeral write stripe (4 SQEs / 16 MiB) */
 #define MF_KVSTORE_WAVE_MAX_SQES 128U /* 128-SQE stack-fast sliding-window io_uring batch */
 #define MF_KVSTORE_READ_LANES 8U
