@@ -60,6 +60,24 @@ struct NvmeSpillerReserveGuard final {
   ~NvmeSpillerReserveGuard() { release(); }
 };
 
+struct NvmeSpillerDmaGuard final {
+  std::mutex* mu = nullptr;
+  std::condition_variable* cv = nullptr;
+  std::size_t* active = nullptr;
+  ~NvmeSpillerDmaGuard() noexcept {
+    if (mu == nullptr || cv == nullptr || active == nullptr) {
+      return;
+    }
+    {
+      std::lock_guard<std::mutex> lock(*mu);
+      if (*active > 0U) {
+        --(*active);
+      }
+    }
+    cv->notify_all();
+  }
+};
+
 extern "C" void nvme_spiller_on_reserved_cb(void* ctx) {
   if (ctx != nullptr) {
     static_cast<NvmeSpillerReserveGuard*>(ctx)->release();
@@ -777,6 +795,8 @@ void NvmeSpiller::start(NvmeTierSupervisor* supervisor, std::uint64_t incarnatio
   demand_read_waiter_ = demand_read_waiter;
   next_dispatch_seq_ = 0U;
   next_reserve_seq_ = 0U;
+  dma_active_ = 0U;
+  allowed_dma_writers_.store(max_active_writers_, std::memory_order_release);
   stop_ = false;
   const std::size_t target_workers = std::min<std::size_t>(max_active_writers_, max_slots_);
   try {
@@ -1361,7 +1381,15 @@ void NvmeSpiller::worker_loop() noexcept {
                   : (high_write_backlog ? std::size_t{3U} : std::size_t{2U});
           allowed_writers = std::min<std::size_t>(allowed_writers, recent_cap);
         }
-        if (writing >= allowed_writers) {
+        allowed_dma_writers_.store(allowed_writers, std::memory_order_release);
+        // Under spill_waiter or critical_write_backlog (without a demand-read waiter), allow
+        // spare writer threads to pre-compress queued tensors while DMA remains capped at
+        // allowed_writers via reserve_mu_ / dma_active_.
+        const std::size_t allowed_dispatch =
+            (!demand_read_waiter && (spill_waiter || critical_write_backlog))
+                ? max_active_writers_
+                : allowed_writers;
+        if (writing >= allowed_dispatch) {
           return false;
         }
         return true;
@@ -1398,13 +1426,30 @@ void NvmeSpiller::worker_loop() noexcept {
     // put_tensor_ordered(): on_reserved_cb advances next_reserve_seq_ right before Phase 2 DMA!
     {
       std::unique_lock<std::mutex> rlock(reserve_mu_);
-      reserve_cv_.wait(rlock, [this, my_seq]() { return next_reserve_seq_ == my_seq; });
+      reserve_cv_.wait(rlock, [this, my_seq]() {
+        if (next_reserve_seq_ != my_seq) {
+          return false;
+        }
+        std::size_t dma_cap = allowed_dma_writers_.load(std::memory_order_acquire);
+        if (demand_read_waiter_ != nullptr &&
+            demand_read_waiter_->load(std::memory_order_acquire) > 0U) {
+          dma_cap = std::min<std::size_t>(dma_cap, std::size_t{2U});
+        } else if (spill_waiter_active_.load(std::memory_order_acquire) == 0U &&
+                   prefetch_in_flight_ != nullptr &&
+                   prefetch_in_flight_->load(std::memory_order_acquire) > 0U) {
+          dma_cap = std::min<std::size_t>(dma_cap, std::size_t{3U});
+        }
+        dma_cap = std::max<std::size_t>(std::size_t{1U}, dma_cap);
+        return dma_active_ < dma_cap;
+      });
+      ++dma_active_;
     }
     // Both mu_ and reserve_mu_ are strictly UNLOCKED across NVMe write DMA (zero lock nesting).
     bool ok = false;
     std::uint32_t stored_bytes = 0U;
     const std::uint64_t write_t0 = monotonic_time_ns();
     {
+      NvmeSpillerDmaGuard dma_guard{&reserve_mu_, &reserve_cv_, &dma_active_};
       NvmeSpillerReserveGuard reserve_guard{&reserve_mu_, &reserve_cv_, &next_reserve_seq_, false};
       ok = (supervisor_ != nullptr && src_ptr != nullptr && logical_bytes > 0U) &&
            supervisor_->put_tensor_ordered(incarnation_, session_id_, obj_id, obj_gen, src_ptr,

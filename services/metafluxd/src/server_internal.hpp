@@ -964,6 +964,8 @@ private:
   std::condition_variable reserve_cv_;
   std::uint64_t next_dispatch_seq_ = 0U;
   std::uint64_t next_reserve_seq_ = 0U;
+  std::size_t dma_active_ = 0U;
+  std::atomic<std::size_t> allowed_dma_writers_{kWorkerCount};
   bool stop_ = false;
   std::array<SpillSlot, kMaxSlots> slots_{};
   std::array<std::thread, kWorkerCount> workers_{};
