@@ -2057,17 +2057,16 @@ bool valid_spirv16_turbo_codegen() {
       gemm_mod.mlir_text.find("!spirv.array<5120 x i32>") != std::string::npos ||
       gemm_mod.mlir_text.find(
           "to !spirv.coopmatrix<16x16xf16, Subgroup, MatrixAcc>") == std::string::npos ||
-      gemm_mod.mlir_text.find(
-          "!spirv.ptr<f16, StorageBuffer>, !spirv.coopmatrix<16x16xf16, Subgroup, MatrixAcc>") ==
-          std::string::npos ||
       gemm_mod.mlir_text.find("^ep_dir_a1:") == std::string::npos ||
       gemm_mod.mlir_text.find("^ep_dir_as:") == std::string::npos ||
+      gemm_mod.mlir_text.find("%dc_wb_a1") == std::string::npos ||
       gemm_mod.mlir_text.find("%wgs_rband") == std::string::npos ||
       gemm_mod.mlir_text.find("^ea_vec:") == std::string::npos ||
       gemm_mod.mlir_text.find("^eb_vec:") == std::string::npos ||
       gemm_mod.mlir_text.find("^pf_tn32:") == std::string::npos ||
+      gemm_mod.mlir_text.find("^pf_tt64:") == std::string::npos ||
       gemm_mod.mlir_text.find("%interior_k64") == std::string::npos ||
-      gemm_xor8_shuffles != 0U || gemm_shuffles != 64U || gemm_sg_barriers != 3U) {
+      gemm_xor8_shuffles != 0U || gemm_shuffles != 96U || gemm_sg_barriers != 9U) {
     std::cerr << "Turbo check failed for metaflux_general_gemm_f16: shuffles=" << gemm_shuffles
               << " xor8=" << gemm_xor8_shuffles << " sg_barriers=" << gemm_sg_barriers << '\n';
     return false;
@@ -2092,7 +2091,7 @@ bool valid_spirv16_turbo_codegen() {
       gemm_bias_mod.mlir_text.find("!spirv.array<2304 x vector<2xi32>>") == std::string::npos ||
       gemm_bias_mod.mlir_text.find("%ep_do_relu") == std::string::npos ||
       gemm_bias_mod.mlir_text.find("%ep_do_gelu") == std::string::npos ||
-      bias_sg_barriers != 3U) {
+      bias_sg_barriers != 9U) {
     std::cerr << "Turbo check failed for metaflux_general_gemm_bias_f16: sg_barriers="
               << bias_sg_barriers << '\n';
     return false;
@@ -14160,13 +14159,13 @@ bool test_live_batch119_roofline_and_ops(LiveVulkanGpu& gpu) {
     if (gpipe.pipe == VK_NULL_HANDLE || gbpipe.pipe == VK_NULL_HANDLE) return false;
     std::uint64_t sc = 0U, lds = 0U, vg = 0U;
     if (!gpu.inspect_pipeline_stats(gpipe, "b119-gemm-f16", &sc, &lds, true, &vg, true) ||
-        sc != 0U || lds != 27648U || (vg > 0U && vg > 240U)) {
+        sc != 0U || lds != 27648U || (vg > 0U && vg > 256U)) {
       std::cerr << "b119 gemm_f16 bad stats sc=" << sc << " lds=" << lds << " vg=" << vg << "\n";
       gpu.destroy_pipeline(gpipe); gpu.destroy_pipeline(gbpipe);
       return false;
     }
     if (!gpu.inspect_pipeline_stats(gbpipe, "b119-gemm-bias-f16", &sc, &lds, true, &vg, true) ||
-        sc != 0U || lds != 27648U || (vg > 0U && vg > 240U)) {
+        sc != 0U || lds != 27648U || (vg > 0U && vg > 256U)) {
       std::cerr << "b119 gemm_bias_f16 bad stats sc=" << sc << " lds=" << lds << " vg=" << vg << "\n";
       gpu.destroy_pipeline(gpipe); gpu.destroy_pipeline(gbpipe);
       return false;
