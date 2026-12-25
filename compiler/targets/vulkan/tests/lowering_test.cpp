@@ -2066,7 +2066,8 @@ bool valid_spirv16_turbo_codegen() {
       gemm_mod.mlir_text.find("^pf_tn32:") == std::string::npos ||
       gemm_mod.mlir_text.find("^pf_tt64:") == std::string::npos ||
       gemm_mod.mlir_text.find("%interior_k64") == std::string::npos ||
-      gemm_xor8_shuffles != 0U || gemm_shuffles != 220U || gemm_sg_barriers != 9U) {
+      gemm_mod.mlir_text.find("spirv.GroupNonUniformShuffle <Subgroup>") == std::string::npos ||
+      gemm_xor8_shuffles != 0U || gemm_shuffles != 284U || gemm_sg_barriers != 9U) {
     std::cerr << "Turbo check failed for metaflux_general_gemm_f16: shuffles=" << gemm_shuffles
               << " xor8=" << gemm_xor8_shuffles << " sg_barriers=" << gemm_sg_barriers << '\n';
     return false;
@@ -27304,6 +27305,229 @@ bool test_live_batch144_ufnt_ce_f16fwd(LiveVulkanGpu& gpu) {
   return ok;
 }
 
+bool test_live_batch145_uftn_odd_k_and_softmax(LiveVulkanGpu& gpu) {
+  bool ok = true;
+  auto write_raw_dt = [](const LiveVulkanGpu::Buffer& buf, const std::vector<float>& vals,
+                         std::uint32_t dt) {
+    const auto packed = pack_floats_dt(vals, dt);
+    std::memcpy(buf.mapped, packed.data(), packed.size());
+  };
+  auto read_dt = [](const LiveVulkanGpu::Buffer& buf, std::size_t n, std::uint32_t dt) {
+    const std::size_t eb = (dt == 0U) ? 4U : 2U;
+    std::vector<std::uint8_t> raw(n * eb);
+    std::memcpy(raw.data(), buf.mapped, raw.size());
+    return unpack_floats_dt(raw, n, dt);
+  };
+  // 1. uftn/ufnt/ufnn odd-ld Wave32 Shuffle + last-lane ext prefetch parity (f16 + bf16).
+  for (std::uint32_t dt : {2U, 1U}) {  // 2=f16, 1=bf16
+    if (!ok) break;
+    const char* kname =
+        (dt == 2U) ? "metaflux_general_gemm_f16" : "metaflux_general_gemm_bf16_coopmat";
+    SpirvLoweredModule gm{};
+    if (metaflux::backend::vulkan::lower_kernel(make_general_stub(kname, 3U, 11U), target(),
+                                                {128U, 1U, 1U}, &gm)
+            .status != LoweringStatus::success) {
+      std::cerr << "b145 gemm lower failed: " << kname << "\n";
+      return false;
+    }
+    auto gp = gpu.create_pipeline(gm.spirv_binary, gm.entry_point, 14U, true);
+    if (gp.pipe == VK_NULL_HANDLE) return false;
+    std::uint64_t sc = 0U, lds = 0U, sp = 0U;
+    ok = ok && gpu.inspect_pipeline_stats(gp, kname, &sc, &lds, false, nullptr, false, nullptr,
+                                          false, nullptr, &sp);
+    if (sc != 0U || sp != 0U) {
+      std::cerr << "b145 gemm bad stats " << kname << " sc=" << sc << " sp=" << sp << "\n";
+      ok = false;
+    }
+    struct GCase145 {
+      const char* tag;
+      std::uint32_t M, N, K, ta, tb, lda, ldb;
+    };
+    const GCase145 cases[] = {
+        {"tn_k65_ld65", 64U, 128U, 65U, 1U, 0U, 65U, 65U},
+        {"tn_k131_ld131", 128U, 256U, 131U, 1U, 0U, 131U, 131U},
+        {"tn_k133_mix_aodd", 64U, 128U, 133U, 1U, 0U, 133U, 136U},
+        {"tn_k135_mix_bodd", 64U, 128U, 135U, 1U, 0U, 136U, 135U},
+        {"tn_k194_ld194", 128U, 128U, 194U, 1U, 0U, 194U, 194U},
+        {"tn_k197_ld197", 128U, 128U, 197U, 1U, 0U, 197U, 197U},
+        {"tn_edge_65x131x131", 65U, 131U, 131U, 1U, 0U, 131U, 131U},
+        {"nt_k129_ld131", 64U, 131U, 129U, 0U, 1U, 64U, 131U},
+        {"nn_k130_ld65_131", 65U, 128U, 130U, 0U, 0U, 65U, 131U},
+        {"nn_k130_ld64_131", 64U, 128U, 130U, 0U, 0U, 64U, 131U},
+        {"tn_a_bt_50257", 64U, 128U, 50257U, 1U, 0U, 50257U, 50257U},
+        {"tn_a_bt_50258", 64U, 128U, 50258U, 1U, 0U, 50258U, 50258U},
+        {"tn_a_bt_50263", 64U, 128U, 50263U, 1U, 0U, 50263U, 50263U},
+    };
+    for (const auto& gc : cases) {
+      if (!ok) break;
+      const std::size_t sa = static_cast<std::size_t>(gc.ta ? gc.M : gc.K) * gc.lda;
+      const std::size_t sb = static_cast<std::size_t>(gc.tb ? gc.K : gc.N) * gc.ldb;
+      const std::size_t sc_n = static_cast<std::size_t>(gc.M) * gc.N;
+      const float amp = (gc.K > 4096U) ? 0.015f : 0.08f;
+      std::vector<float> A(sa), B(sb);
+      for (std::size_t i = 0U; i < sa; ++i) A[i] = quantize_dt(det_val(i + 19U, amp), dt);
+      for (std::size_t i = 0U; i < sb; ++i) B[i] = quantize_dt(det_val(i + 61U, amp), dt);
+      auto bC = gpu.create_buf(sc_n * 2U), bA = gpu.create_buf(sa * 2U),
+           bB = gpu.create_buf(sb * 2U);
+      write_raw_dt(bA, A, dt);
+      write_raw_dt(bB, B, dt);
+      const std::uint32_t gx = ((gc.M + 63U) / 64U) * ((gc.N + 127U) / 128U);
+      ok = ok && gpu.dispatch(gp, {bC, bA, bB},
+                              {static_cast<std::uint32_t>(sc_n), gc.ta, gc.tb, gc.M, gc.N, gc.K,
+                               gc.lda, gc.ldb, gc.M, f32_to_bits(1.0f), 0U},
+                              gx);
+      if (ok) {
+        const auto got = read_dt(bC, sc_n, dt);
+        float max_e = 0.0f;
+        const std::uint32_t cstep = (gc.K > 4096U) ? 17U : 11U;
+        const std::uint32_t rstep = (gc.K > 4096U) ? 13U : 7U;
+        for (std::uint32_t c = 0U; c < gc.N; c += cstep) {
+          for (std::uint32_t r = 0U; r < gc.M; r += rstep) {
+            double acc = 0.0;
+            for (std::uint32_t k = 0U; k < gc.K; ++k) {
+              const float av =
+                  gc.ta ? A[k + static_cast<std::size_t>(r) * gc.lda]
+                        : A[r + static_cast<std::size_t>(k) * gc.lda];
+              const float bv =
+                  gc.tb ? B[c + static_cast<std::size_t>(k) * gc.ldb]
+                        : B[k + static_cast<std::size_t>(c) * gc.ldb];
+              acc += static_cast<double>(av) * static_cast<double>(bv);
+            }
+            max_e = std::max(
+                max_e, std::fabs(got[r + static_cast<std::size_t>(c) * gc.M] -
+                                 static_cast<float>(acc)));
+          }
+        }
+        const float gtol = (dt == 2U) ? ((gc.K > 4096U) ? 0.05f : 0.03f)
+                                      : ((gc.K > 4096U) ? 0.12f : 0.08f);
+        if (!std::isfinite(max_e) || max_e > gtol) {
+          std::cerr << "b145 gemm MISMATCH " << kname << " " << gc.tag << " max_e=" << max_e
+                    << "\n";
+          ok = false;
+        }
+      }
+      gpu.destroy_buf(bC);
+      gpu.destroy_buf(bA);
+      gpu.destroy_buf(bB);
+    }
+    // Exact a @ b.t() shape (M=768, N=2048, K=50257, ta=1, tb=0, lda=50257, ldb=50257) parity.
+    if (ok) {
+      constexpr std::uint32_t M = 768U, N = 2048U, K = 50257U;
+      const std::size_t sa = static_cast<std::size_t>(M) * K;
+      const std::size_t sb = static_cast<std::size_t>(N) * K;
+      const std::size_t sc_n = static_cast<std::size_t>(M) * N;
+      std::vector<float> A(sa), B(sb);
+      for (std::size_t i = 0U; i < sa; ++i) A[i] = quantize_dt(det_val(i + 7U, 0.015f), dt);
+      for (std::size_t i = 0U; i < sb; ++i) B[i] = quantize_dt(det_val(i + 41U, 0.015f), dt);
+      auto bC = gpu.create_buf(sc_n * 2U), bA = gpu.create_buf(sa * 2U),
+           bB = gpu.create_buf(sb * 2U);
+      write_raw_dt(bA, A, dt);
+      write_raw_dt(bB, B, dt);
+      const std::uint32_t gx = ((M + 63U) / 64U) * ((N + 127U) / 128U);
+      ok = ok && gpu.dispatch(gp, {bC, bA, bB},
+                              {static_cast<std::uint32_t>(sc_n), 1U, 0U, M, N, K, K, K, M,
+                               f32_to_bits(1.0f), 0U},
+                              gx);
+      if (ok) {
+        const auto got = read_dt(bC, sc_n, dt);
+        float max_e = 0.0f;
+        const std::uint32_t cols[] = {0U, 127U, 128U, 1023U, 1919U, 2047U};
+        const std::uint32_t rows[] = {0U, 63U, 64U, 383U, 767U};
+        for (std::uint32_t c : cols) {
+          for (std::uint32_t r : rows) {
+            double acc = 0.0;
+            for (std::uint32_t k = 0U; k < K; ++k) {
+              acc += static_cast<double>(A[k + static_cast<std::size_t>(r) * K]) *
+                     static_cast<double>(B[k + static_cast<std::size_t>(c) * K]);
+            }
+            max_e = std::max(
+                max_e, std::fabs(got[r + static_cast<std::size_t>(c) * M] -
+                                 static_cast<float>(acc)));
+          }
+        }
+        const float gtol = (dt == 2U) ? 0.05f : 0.12f;
+        if (!std::isfinite(max_e) || max_e > gtol) {
+          std::cerr << "b145 a@bt TN 768x2048x50257 MISMATCH " << kname << " max_e=" << max_e
+                    << "\n";
+          ok = false;
+        }
+      }
+      gpu.destroy_buf(bC);
+      gpu.destroy_buf(bA);
+      gpu.destroy_buf(bB);
+    }
+    gpu.destroy_pipeline(gp);
+  }
+  // 2. softmax / log_softmax hoisted is_log parity (f16 + bf16, V=4096/32000/50257/50304).
+  for (std::uint32_t dt : {2U, 1U}) {
+    if (!ok) break;
+    const char* kname =
+        (dt == 2U) ? "metaflux_general_softmax_f16" : "metaflux_general_softmax_bf16";
+    SpirvLoweredModule sm{};
+    if (metaflux::backend::vulkan::lower_kernel(make_general_stub(kname, 2U, 3U), target(),
+                                                {128U, 1U, 1U}, &sm)
+            .status != LoweringStatus::success) {
+      std::cerr << "b145 softmax lower failed: " << kname << "\n";
+      return false;
+    }
+    auto sp_pipe = gpu.create_pipeline(sm.spirv_binary, sm.entry_point, 5U, true);
+    if (sp_pipe.pipe == VK_NULL_HANDLE) return false;
+    std::uint64_t sc = 0U, lds = 0U, sp = 0U;
+    ok = ok && gpu.inspect_pipeline_stats(sp_pipe, kname, &sc, &lds, false, nullptr, false,
+                                          nullptr, false, nullptr, &sp);
+    if (sc != 0U || sp != 0U) {
+      std::cerr << "b145 softmax bad stats " << kname << " sc=" << sc << " sp=" << sp << "\n";
+      ok = false;
+    }
+    const float stol = (dt == 2U) ? 8e-3f : 8e-2f;
+    for (std::uint32_t V : {4096U, 32000U, 50257U, 50304U}) {
+      if (!ok) break;
+      constexpr std::uint32_t M = 3U;
+      const std::size_t n = static_cast<std::size_t>(M) * V;
+      std::vector<float> x(n);
+      for (std::size_t i = 0U; i < n; ++i) x[i] = quantize_dt(det_val(i + 23U, 3.0f), dt);
+      auto b_dst = gpu.create_buf(n * 2U), b_src = gpu.create_buf(n * 2U);
+      write_raw_dt(b_src, x, dt);
+      for (std::uint32_t is_log : {0U, 1U}) {
+        ok = ok && gpu.dispatch(sp_pipe, {b_dst, b_src},
+                                {M | (is_log << 31U), V, static_cast<std::uint32_t>(n)}, M);
+        if (!ok) break;
+        const auto got = read_dt(b_dst, n, dt);
+        float max_e = 0.0f;
+        for (std::uint32_t r = 0U; r < M; ++r) {
+          double mx = -std::numeric_limits<double>::infinity();
+          for (std::uint32_t c = 0U; c < V; ++c) {
+            mx = std::max(mx, static_cast<double>(x[static_cast<std::size_t>(r) * V + c]));
+          }
+          double es = 0.0;
+          for (std::uint32_t c = 0U; c < V; ++c) {
+            es += std::exp(static_cast<double>(x[static_cast<std::size_t>(r) * V + c]) - mx);
+          }
+          const double lse = std::log(es);
+          for (std::uint32_t c = 0U; c < V; c += 37U) {
+            const double xv = static_cast<double>(x[static_cast<std::size_t>(r) * V + c]);
+            const float want = is_log ? static_cast<float>(xv - mx - lse)
+                                      : static_cast<float>(std::exp(xv - mx) / es);
+            max_e = std::max(max_e, std::fabs(got[static_cast<std::size_t>(r) * V + c] - want));
+          }
+        }
+        if (!std::isfinite(max_e) || max_e > stol) {
+          std::cerr << "b145 softmax MISMATCH " << kname << " V=" << V << " log=" << is_log
+                    << " max_e=" << max_e << "\n";
+          ok = false;
+        }
+      }
+      gpu.destroy_buf(b_dst);
+      gpu.destroy_buf(b_src);
+    }
+    gpu.destroy_pipeline(sp_pipe);
+  }
+  if (ok) {
+    std::cout << "  live GPU Batch 145 (uftn/ufnn Wave32 Shuffle odd-K, ufnt ext overlap, hoisted bf16/f16 softmax): PASSED\n";
+  }
+  return ok;
+}
+
 bool valid_live_gpu_numerical_parity() {
 #if METAFLUX_HAS_VULKAN_HEADER
   LiveVulkanGpu gpu{};
@@ -27317,6 +27541,9 @@ bool valid_live_gpu_numerical_parity() {
     return true;
   }
   std::cout << "Vulkan lowering live GPU parity on: " << gpu.dev_name << "\n";
+  if (const char* only = std::getenv("METAFLUX_B145_BENCH_ONLY"); only != nullptr && only[0] == '1') {
+    return test_live_batch145_uftn_odd_k_and_softmax(gpu);
+  }
   if (const char* only = std::getenv("METAFLUX_B144_BENCH_ONLY"); only != nullptr && only[0] == '1') {
     return test_live_batch144_ufnt_ce_f16fwd(gpu);
   }
@@ -27357,7 +27584,8 @@ bool valid_live_gpu_numerical_parity() {
          test_live_batch141_v50257_softmax_and_gemm(gpu) &&
          test_live_batch142_ufast_softmax_nll(gpu) &&
          test_live_batch143_m3_gemm_nll(gpu) &&
-         test_live_batch144_ufnt_ce_f16fwd(gpu);
+         test_live_batch144_ufnt_ce_f16fwd(gpu) &&
+         test_live_batch145_uftn_odd_k_and_softmax(gpu);
 #else
   return true;
 #endif
