@@ -692,6 +692,9 @@ public:
   [[nodiscard]] const std::atomic<std::size_t>* in_flight_counter() const noexcept {
     return &in_flight_reads_;
   }
+  [[nodiscard]] const std::atomic<std::size_t>* demand_wait_counter() const noexcept {
+    return &demand_wait_active_;
+  }
   [[nodiscard]] std::uint64_t wait_ns() const noexcept {
     return wait_ns_.load(std::memory_order_relaxed);
   }
@@ -738,6 +741,7 @@ private:
   std::uint64_t next_seq_ = 0U;
   std::atomic<std::size_t> active_slots_{0U};
   std::atomic<std::size_t> in_flight_reads_{0U};
+  std::atomic<std::size_t> demand_wait_active_{0U};
   std::atomic<std::uint64_t> wait_ns_{0U};
   std::atomic<std::uint64_t> read_ns_{0U};
 
@@ -798,7 +802,14 @@ public:
   void start(NvmeTierSupervisor* supervisor, std::uint64_t incarnation, std::uint64_t session_id,
              std::size_t max_slots = kMaxSlots,
              const std::atomic<std::uint64_t>* last_read_ns = nullptr,
-             const std::atomic<std::size_t>* prefetch_in_flight = nullptr) noexcept;
+             const std::atomic<std::size_t>* prefetch_in_flight = nullptr,
+             const std::atomic<std::size_t>* demand_read_waiter = nullptr) noexcept;
+  void wake_workers() noexcept {
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+    }
+    cv_worker_.notify_all();
+  }
   void stop_worker() noexcept;
   void clear_remaining_slots() noexcept;
   void shutdown() noexcept {
@@ -901,6 +912,7 @@ private:
   std::atomic<std::size_t> spill_waiter_active_{0U};
   const std::atomic<std::uint64_t>* last_read_ns_ = nullptr;
   const std::atomic<std::size_t>* prefetch_in_flight_ = nullptr;
+  const std::atomic<std::size_t>* demand_read_waiter_ = nullptr;
 
   std::mutex mu_;
   std::condition_variable cv_worker_;

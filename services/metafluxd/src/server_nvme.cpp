@@ -422,6 +422,7 @@ bool NvmeTierSupervisor::get_tensor(std::uint64_t incarnation, std::uint64_t ses
       const bool can_inplace =
           ((reinterpret_cast<std::uintptr_t>(bytes + offset) &
             (nvme_codec::kAlign4K - 1U)) == 0U) &&
+          ((chunk_len & (nvme_codec::kAlign4K - 1U)) == 0U) &&
           (chunk_len > aligned_hint) &&
           ((chunk_len - aligned_hint) >= nvme_codec::kChunkBytes * 2U);
       if (can_inplace) {

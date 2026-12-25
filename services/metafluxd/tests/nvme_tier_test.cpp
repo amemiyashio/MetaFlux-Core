@@ -6563,6 +6563,186 @@ static void test_batch135_v6_s122_s224_se5s224_and_nt() {
   std::printf("  [ok] batch135 v6 s122, s224, se5_s224, nt & bitmap preservation passed\n");
 }
 
+static void test_batch137_v7_s324_s44_and_se5_guard() {
+  namespace codec = metaflux::service::nvme_codec;
+
+  std::mt19937 rng(13701U);
+  std::uniform_real_distribution<float> p01(0.0f, 1.0f);
+  constexpr size_t kBytes = 2U * 1024U * 1024U;
+
+  auto zero_chunks_0_3 = [](std::vector<uint8_t> b) {
+    std::memset(b.data(), 0, codec::kChunkBytes);
+    std::memset(b.data() + 3U * codec::kChunkBytes, 0, codec::kChunkBytes);
+    return b;
+  };
+  auto to_fp16 = [](float f) -> uint16_t {
+    uint32_t u = 0U;
+    std::memcpy(&u, &f, 4U);
+    const uint32_t s = (u >> 31U) & 1U;
+    const int32_t e = static_cast<int32_t>((u >> 23U) & 0xFFU) - 127 + 15;
+    const uint32_t m = (u >> 13U) & 0x3FFU;
+    if (e >= 31) return static_cast<uint16_t>((s << 15U) | 0x7C00U);
+    if (e <= 0) return static_cast<uint16_t>(s << 15U);
+    return static_cast<uint16_t>((s << 15U) | (static_cast<uint32_t>(e) << 10U) | m);
+  };
+  auto to_bf16 = [](float f) -> uint16_t {
+    uint32_t u = 0U;
+    std::memcpy(&u, &f, 4U);
+    return static_cast<uint16_t>(u >> 16U);
+  };
+  auto make_f32_lognorm = [&](float sd_log, float zprob) {
+    std::lognormal_distribution<float> ld(-4.0f, sd_log);
+    std::vector<uint8_t> b(kBytes, 0U);
+    for (size_t i = 0U; i + 4U <= kBytes; i += 4U) {
+      if (zprob <= 0.0f || p01(rng) >= zprob) {
+        const float s = (rng() & 1U) ? 1.0f : -1.0f;
+        const float v = s * std::clamp(ld(rng), 1e-24f, 1e10f);
+        std::memcpy(b.data() + i, &v, 4U);
+      }
+    }
+    return b;
+  };
+  auto make_f16_lognorm = [&](float sd_log) {
+    std::lognormal_distribution<float> ld(-4.0f, sd_log);
+    std::vector<uint8_t> b(kBytes, 0U);
+    for (size_t i = 0U; i + 2U <= kBytes; i += 2U) {
+      const float s = (rng() & 1U) ? 1.0f : -1.0f;
+      const uint16_t h = to_fp16(s * std::clamp(ld(rng), 1e-4f, 6e4f));
+      std::memcpy(b.data() + i, &h, 2U);
+    }
+    return b;
+  };
+  auto make_bf16_lognorm = [&](float sd_log) {
+    std::lognormal_distribution<float> ld(-4.0f, sd_log);
+    std::vector<uint8_t> b(kBytes, 0U);
+    for (size_t i = 0U; i + 2U <= kBytes; i += 2U) {
+      const float s = (rng() & 1U) ? 1.0f : -1.0f;
+      const uint16_t h = to_bf16(s * std::clamp(ld(rng), 1e-16f, 1e6f));
+      std::memcpy(b.data() + i, &h, 2U);
+    }
+    return b;
+  };
+  auto verify_mode = [](const std::vector<uint8_t>& raw, codec::Mode want_mode, bool want_zm,
+                        uint8_t bad_mask, size_t top_k) {
+    codec::CompSlab comp, dec_slab, ip_slab;
+    assert(comp.ensure(raw.size() + codec::kAlign4K));
+    assert(dec_slab.ensure(raw.size()));
+    assert(ip_slab.ensure(raw.size() + codec::kAlign4K));
+    const auto cr = codec::compress(raw.data(), raw.size(), comp.data(), comp.capacity(), true);
+    assert(cr.compressed && cr.mode == want_mode && cr.zero_masked == want_zm);
+    std::memset(dec_slab.data(), 0xA5U, raw.size());
+    assert(codec::decompress(comp.data(), cr.stored_bytes, dec_slab.data(), raw.size()));
+    assert(std::memcmp(raw.data(), dec_slab.data(), raw.size()) == 0);
+
+    if (raw.size() > cr.stored_bytes) {
+      const size_t shift = raw.size() - static_cast<size_t>(cr.stored_bytes);
+      std::memset(ip_slab.data(), 0x5AU, raw.size());
+      std::memcpy(ip_slab.data() + shift, comp.data(), static_cast<size_t>(cr.stored_bytes));
+      assert(codec::decompress(ip_slab.data() + shift, static_cast<size_t>(cr.stored_bytes),
+                               ip_slab.data(), raw.size()));
+      assert(std::memcmp(raw.data(), ip_slab.data(), raw.size()) == 0);
+    }
+
+    codec::Header hdr{};
+    std::memcpy(&hdr, comp.data(), sizeof(hdr));
+    const size_t top_off = sizeof(hdr) + (hdr.chunk_count + 7U) / 8U;
+    std::vector<uint8_t> bad(comp.data(), comp.data() + cr.stored_bytes);
+    bad[top_off] |= bad_mask;
+    assert(!codec::decompress(bad.data(), bad.size(), dec_slab.data(), raw.size()));
+    assert(!codec::decompress(comp.data(), static_cast<size_t>(cr.exact_comp_bytes - 1U),
+                              dec_slab.data(), raw.size()));
+    (void)top_k;
+    return cr;
+  };
+
+  // 1. Wide FP32 S324/S44 (dense + zero-masked + zero chunks).
+  verify_mode(zero_chunks_0_3(make_f32_lognorm(3.5f, 0.0f)), codec::Mode::kFp32S324, false, 0x80U,
+              25U);
+  verify_mode(zero_chunks_0_3(make_f32_lognorm(3.5f, 0.20f)), codec::Mode::kFp32S324, true, 0x80U,
+              25U);
+  verify_mode(zero_chunks_0_3(make_f32_lognorm(5.5f, 0.0f)), codec::Mode::kFp32S44, false, 0x80U,
+              30U);
+
+  // 2. Wide BF16 SE5 guard: MUST select kU16S324 (not SE5) with >= 20% savings!
+  {
+    const auto bf_wide = zero_chunks_0_3(make_bf16_lognorm(3.5f));
+    const auto cr = verify_mode(bf_wide, codec::Mode::kU16S324, false, 0x80U, 25U);
+    const double save =
+        (1.0 - static_cast<double>(cr.stored_bytes) / static_cast<double>(kBytes)) * 100.0;
+    assert(save >= 20.0);
+  }
+
+  // 3. Wide FP16 SE5_S324 & SE5_S44 replacing slow Huffman fallback.
+  verify_mode(zero_chunks_0_3(make_f16_lognorm(1.8f)), codec::Mode::kU16Se5S324, false, 0x20U,
+              25U);
+  verify_mode(zero_chunks_0_3(make_f16_lognorm(2.5f)), codec::Mode::kU16Se5S44, false, 0x20U,
+              30U);
+
+  // 4. Direct FP16 AdamW-like U16_S44 (dense/ZM) roundtrip.
+  {
+    std::lognormal_distribution<float> ld(-9.0f, 1.5f);
+    std::vector<uint8_t> fp16_v(kBytes, 0U);
+    for (size_t i = 0U; i + 2U <= kBytes; i += 2U) {
+      if (p01(rng) >= 0.35f) {
+        const uint16_t h = to_fp16(std::clamp(ld(rng), 1e-5f, 6e4f));
+        std::memcpy(fp16_v.data() + i, &h, 2U);
+      }
+    }
+    verify_mode(zero_chunks_0_3(std::move(fp16_v)), codec::Mode::kU16S44, true, 0x80U, 30U);
+  }
+
+  // 5. Direct scalar S324 & S44 block roundtrips + truncated escape rejection.
+  {
+    uint8_t enc128[128], dec64[64]{};
+    std::memset(enc128, 25U, sizeof(enc128));
+    for (uint8_t r = 0U; r < 25U; ++r) {
+      const auto sym = static_cast<uint8_t>(0x20U + r * 3U);
+      enc128[sym] = r;
+      dec64[r] = sym;
+    }
+    uint8_t ae[64]{}, out_ae[64]{}, t0l[16]{}, t0h[8]{}, t1[64]{}, t2[64]{}, esc[64]{};
+    for (int i = 0; i < 64; ++i) {
+      ae[i] = (i & 1) ? dec64[24] : static_cast<uint8_t>(0x01U + static_cast<unsigned>(i));
+    }
+    uint8_t *t1p = t1, *t2p = t2;
+    size_t en = 0U, den = 0U;
+    codec::detail::s324_pack_block_scalar(ae, enc128, t0l, t0h, t1p, t2p, esc, en);
+    const uint8_t *r1p = t1, *r2p = t2;
+    assert(codec::detail::s324_unpack_block_scalar(t0l, t0h, r1p, t1p, r2p, t2p, esc, en, den,
+                                                   dec64, out_ae));
+    assert(r1p == t1p && r2p == t2p && den == en && std::memcmp(ae, out_ae, 64U) == 0);
+    r1p = t1;
+    r2p = t2;
+    den = 0U;
+    assert(!codec::detail::s324_unpack_block_scalar(t0l, t0h, r1p, t1p, r2p, t2p - 1, esc, en, den,
+                                                    dec64, out_ae));
+  }
+  {
+    uint8_t enc128[128], dec64[64]{};
+    std::memset(enc128, 30U, sizeof(enc128));
+    for (uint8_t r = 0U; r < 30U; ++r) {
+      const auto sym = static_cast<uint8_t>(0x10U + r * 3U);
+      enc128[sym] = r;
+      dec64[r] = sym;
+    }
+    uint8_t ae[64]{}, out_ae[64]{}, t0[32]{}, t1[64]{}, esc[64]{};
+    for (int i = 0; i < 64; ++i) {
+      ae[i] = (i & 1) ? dec64[29] : static_cast<uint8_t>(0x01U + static_cast<unsigned>(i));
+    }
+    uint8_t* t1p = t1;
+    size_t en = 0U, den = 0U;
+    codec::detail::s44_pack_block_scalar(ae, enc128, t0, t1p, esc, en);
+    const uint8_t* r1p = t1;
+    assert(codec::detail::s44_unpack_block_scalar(t0, r1p, t1p, esc, en, den, dec64, out_ae));
+    assert(r1p == t1p && den == en && std::memcmp(ae, out_ae, 64U) == 0);
+    r1p = t1;
+    den = 0U;
+    assert(!codec::detail::s44_unpack_block_scalar(t0, r1p, t1p - 1, esc, en, den, dec64, out_ae));
+  }
+
+  std::printf("  [ok] batch137 v7 s324, s44, se5_s324/s44 & wide bf16 guard passed\n");
+}
+
 int main(int argc, char** argv) {
   assert(argc >= 2);
   const std::string daemon_bin = argv[1];
@@ -6714,6 +6894,10 @@ int main(int argc, char** argv) {
   /* 23. Verify Batch 135 v6 codec: kU16Se5S224, kFp32S122/kU16S122, kFp32S224/kU16S224,
    *     all-zero 2 MiB NT bitmap preservation, in-place decode, corruption & scalar fallbacks. */
   test_batch135_v6_s122_s224_se5s224_and_nt();
+
+  /* 24. Verify Batch 137 v7 codec: kFp32S324/S44, kU16S324/S44, kU16Se5S324/S44,
+   *     wide BF16 SE5 guard, in-place decode, corruption rejection & scalar fallbacks. */
+  test_batch137_v7_s324_s44_and_se5_guard();
 
   std::error_code ec;
   fs::remove_all(dir, ec);

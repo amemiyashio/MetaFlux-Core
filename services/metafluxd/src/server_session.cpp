@@ -332,6 +332,14 @@ bool NvmePrefetcher::try_claim(std::uint64_t object_id, std::uint32_t generation
         lock.lock();
       }
       if (s.state == PrefetchState::kLoading) {
+        struct DemandWaitGuard final {
+          std::atomic<std::size_t>* counter;
+          explicit DemandWaitGuard(std::atomic<std::size_t>* c) noexcept : counter(c) {
+            counter->fetch_add(1U, std::memory_order_acq_rel);
+          }
+          ~DemandWaitGuard() { counter->fetch_sub(1U, std::memory_order_release); }
+        };
+        const DemandWaitGuard dw_guard{&demand_wait_active_};
         const std::uint64_t wait_t0 = monotonic_time_ns();
         cv_session_.wait(lock, [&]() { return s.state != PrefetchState::kLoading; });
         wait_ns_.fetch_add(monotonic_time_ns() - wait_t0, std::memory_order_relaxed);
@@ -723,7 +731,8 @@ void NvmePrefetcher::worker_loop() noexcept {
 void NvmeSpiller::start(NvmeTierSupervisor* supervisor, std::uint64_t incarnation,
                         std::uint64_t session_id, std::size_t max_slots,
                         const std::atomic<std::uint64_t>* last_read_ns,
-                        const std::atomic<std::size_t>* prefetch_in_flight) noexcept {
+                        const std::atomic<std::size_t>* prefetch_in_flight,
+                        const std::atomic<std::size_t>* demand_read_waiter) noexcept {
   if (running_ || supervisor == nullptr || max_slots == 0U) {
     return;
   }
@@ -738,6 +747,7 @@ void NvmeSpiller::start(NvmeTierSupervisor* supervisor, std::uint64_t incarnatio
                                                UINT64_C(4096));
   last_read_ns_ = last_read_ns;
   prefetch_in_flight_ = prefetch_in_flight;
+  demand_read_waiter_ = demand_read_waiter;
   next_dispatch_seq_ = 0U;
   next_reserve_seq_ = 0U;
   stop_ = false;
@@ -1293,13 +1303,22 @@ void NvmeSpiller::worker_loop() noexcept {
             }
           }
         }
+        const bool demand_read_waiter =
+            (demand_read_waiter_ != nullptr &&
+             demand_read_waiter_->load(std::memory_order_acquire) > 0U);
         const bool spill_waiter =
             (spill_waiter_active_.load(std::memory_order_acquire) > 0U);
         const bool critical_write_backlog =
             (pending_bytes >= (max_queued_spill_bytes_ / UINT64_C(2))) ||
             (pending_total >= (max_slots_ / std::size_t{2U}));
         std::size_t allowed_writers = max_active_writers_;
-        if (spill_waiter || critical_write_backlog) {
+        if (demand_read_waiter) {
+          // Critical-path session thread is stalled waiting on an in-flight prefetch read:
+          // cap concurrent writers (2 under critical backlog, 1 otherwise) to cut SSD R/W
+          // interference without stalling write drain.
+          allowed_writers = std::min<std::size_t>(
+              allowed_writers, critical_write_backlog ? std::size_t{2U} : std::size_t{1U});
+        } else if (spill_waiter || critical_write_backlog) {
           // Hold 4 concurrent writers while the session is blocked waiting on eviction OR
           // while the spill queue is >= 50% full (avoids 4 -> 2/3 -> 4 oscillation on
           // every wait_one_completed() wakeup and drains bulk load tails faster!).
@@ -2011,9 +2030,13 @@ bool Session::try_claim_prefetch(std::uint64_t object_id, std::uint32_t generati
   std::array<L2SlabPool::Entry, NvmePrefetcher::kMaxSlots> reclaimed{};
   std::size_t reclaimed_count = 0U;
   std::uint64_t cancels = 0U;
+  const std::uint64_t wait_before = nvme_prefetcher_.wait_ns();
   const bool hit = nvme_prefetcher_.try_claim(object_id, generation, out, reclaimed,
                                               reclaimed_count, cancels,
                                               &Session::flush_gpu_before_nvme_wait, this);
+  if (nvme_prefetcher_.wait_ns() != wait_before && nvme_spiller_.enabled()) {
+    nvme_spiller_.wake_workers();
+  }
   record_prefetch_cancels(cancels);
   for (std::size_t i = 0U; i < reclaimed_count; ++i) {
     recycle_l2_entry(std::move(reclaimed[i]));
@@ -2689,7 +2712,8 @@ void Session::enqueue_prefetch_candidates(
       if (!nvme_spiller_.enabled()) {
         nvme_spiller_.start(nvme_supervisor_, view_id_.daemon_incarnation, process_session_id_,
                             NvmeSpiller::kMaxSlots, &last_l3_read_ns_,
-                            nvme_prefetcher_.in_flight_counter());
+                            nvme_prefetcher_.in_flight_counter(),
+                            nvme_prefetcher_.demand_wait_counter());
       }
       for (std::size_t evict_iter = 0U;
            evict_iter < 48U &&
@@ -3294,6 +3318,7 @@ void Session::run_post_launch_prefetch(bool just_launched_async) noexcept {
         candidates[cand_count] = PrefetchCandidate{
             .id = obj->id,
             .generation = static_cast<std::uint32_t>(obj->generation),
+            .nvme_stored_bytes = obj->nvme_stored_bytes,
             .logical_bytes = obj->logical_byte_size,
         };
         cand_total_bytes += obj->logical_byte_size;
@@ -3926,7 +3951,8 @@ void Session::evict_l2_to_l3(std::uint64_t needed_bytes, std::uint64_t exclude_i
       if (!nvme_spiller_.enabled()) {
         nvme_spiller_.start(nvme_supervisor_, view_id_.daemon_incarnation, process_session_id_,
                             NvmeSpiller::kMaxSlots, &last_l3_read_ns_,
-                            nvme_prefetcher_.in_flight_counter());
+                            nvme_prefetcher_.in_flight_counter(),
+                            nvme_prefetcher_.demand_wait_counter());
       }
       if (nvme_spiller_.enabled()) {
         while (!nvme_spiller_.has_free_slot(sz)) {
@@ -4103,7 +4129,8 @@ void Session::proactive_writeback_cold_dirty_l2(std::span<const std::uint64_t> e
     if (!nvme_spiller_.enabled()) {
       nvme_spiller_.start(nvme_supervisor_, view_id_.daemon_incarnation, process_session_id_,
                           NvmeSpiller::kMaxSlots, &last_l3_read_ns_,
-                          nvme_prefetcher_.in_flight_counter());
+                          nvme_prefetcher_.in_flight_counter(),
+                          nvme_prefetcher_.demand_wait_counter());
       if (!nvme_spiller_.enabled()) {
         return;
       }
