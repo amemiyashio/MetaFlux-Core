@@ -145,11 +145,12 @@ bool NvmeTierSupervisor::start_from_environment() {
       policy_.min_tier_bytes = val * UINT64_C(1024);
     }
   }
-  /* Auto-enable lossless codec only when L2 >= 128 MiB (pf_slots >= 6 hides CPU decode latency);
-   * smaller L2 tiers (pf_slots = 2) stay raw DMA unless METAFLUX_NVME_COMPRESS=1 is explicit. */
+  /* Auto-enable lossless codec when L2 >= 64 MiB: under v5 (S22/Cas4/S24 + in-place decode),
+   * even 2-slot L2=64 MiB beats raw DMA across load (+6.5%) and read passes (+4% to +44%).
+   * Smaller L2 tiers (< 64 MiB) stay raw DMA unless METAFLUX_NVME_COMPRESS=1 is explicit. */
   {
     constexpr std::uint64_t kAutoCompressMinL2Bytes =
-        UINT64_C(128) * UINT64_C(1024) * UINT64_C(1024);
+        UINT64_C(64) * UINT64_C(1024) * UINT64_C(1024);
     compress_enabled_ = (!has_http && !env_is_zero("METAFLUX_NVME_COMPRESS") &&
                          (env_is_one("METAFLUX_NVME_COMPRESS") ||
                           policy_.l2_budget_bytes >= kAutoCompressMinL2Bytes));
@@ -416,8 +417,38 @@ bool NvmeTierSupervisor::get_tensor(std::uint64_t incarnation, std::uint64_t ses
     std::uint32_t got_len = 0U;
     if (single_chunk && compress_enabled_ && hint_stored_bytes > 0U &&
         hint_stored_bytes < chunk_len) {
-      // Zero-extra-copy compressed read: DMA stored_bytes straight into thread-local CompSlab,
-      // release DMA-active accounting immediately, then decompress into caller's L2 slab!
+      const std::uint64_t aligned_hint =
+          nvme_codec::detail::align_up_u64(hint_stored_bytes, nvme_codec::kAlign4K);
+      const bool can_inplace =
+          ((reinterpret_cast<std::uintptr_t>(bytes + offset) &
+            (nvme_codec::kAlign4K - 1U)) == 0U) &&
+          (chunk_len > aligned_hint) &&
+          ((chunk_len - aligned_hint) >= nvme_codec::kChunkBytes * 2U);
+      if (can_inplace) {
+        // Zero-CompSlab in-place compressed read: DMA stored_bytes into the tail of the
+        // caller's 4 KiB-aligned L2 slab, release DMA-active accounting immediately, then
+        // decompress forward in-place (stage_if_overlap handles the final <= 128 KiB tail).
+        const std::uint64_t shift = chunk_len - aligned_hint;
+        if (mf_kvstore_get_aligned(store, &key, bytes + offset + shift,
+                                   static_cast<std::uint32_t>(aligned_hint),
+                                   &got_len) != MF_KV_OK ||
+            got_len != hint_stored_bytes) {
+          return false;
+        }
+        dma_guard.fire();
+        const std::uint64_t t0 = codec_now_ns();
+        const bool ok = nvme_codec::decompress(bytes + offset + shift, got_len,
+                                               bytes + offset, chunk_len);
+        codec_dec_ns_.fetch_add(codec_now_ns() - t0, std::memory_order_relaxed);
+        if (!ok) {
+          return false;
+        }
+        codec_comp_gets_.fetch_add(1U, std::memory_order_relaxed);
+        offset += chunk_len;
+        ++chunk_idx;
+        continue;
+      }
+      // Fallback for tiny savings (< 128 KiB) or unaligned destination.
       nvme_codec::CompSlab& slab = thread_local_comp_slab();
       if (!slab.ensure(hint_stored_bytes)) {
         return false;

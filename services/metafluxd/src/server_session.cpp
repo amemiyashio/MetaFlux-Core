@@ -2480,7 +2480,7 @@ void Session::enqueue_prefetch_candidates(
           ? std::min<std::size_t>(
                 max_slots,
                 (nvme_policy_.l2_budget_bytes >= UINT64_C(256) * UINT64_C(1024) * UINT64_C(1024))
-                    ? std::size_t{8U}
+                    ? std::size_t{12U}
                     : std::size_t{6U})
           : std::size_t{2U};
   const std::size_t retire_pf_limit = std::min<std::size_t>(
@@ -2817,9 +2817,10 @@ void Session::enqueue_prefetch_candidates(
           spill_entry.device_buffer = std::move(victim->device_buffer);
           bool already_done = false;
           bool wrote_ok = false;
+          std::uint32_t stored_bytes = 0U;
           if (nvme_spiller_.promote_borrowed_to_evict(
                   victim->id, static_cast<std::uint32_t>(victim->generation), spill_entry,
-                  already_done, wrote_ok)) {
+                  already_done, wrote_ok, &stored_bytes)) {
             if (!already_done) {
               record_first_spill_markov(*victim);
               victim->memory_tier = MemoryTier::kL3Nvme;
@@ -2836,6 +2837,7 @@ void Session::enqueue_prefetch_candidates(
               victim->nvme_spilled = true;
               victim->nvme_dirty = false;
               victim->nvme_zero_backed = false;
+              victim->nvme_stored_bytes = stored_bytes;
               victim->memory_tier = MemoryTier::kL3Nvme;
               track_l2_exit(victim);
               l2_used_bytes_ = (l2_used_bytes_ >= vsz) ? (l2_used_bytes_ - vsz) : 0U;

@@ -659,13 +659,13 @@ struct PrefetchSlot final {
   L2SlabPool::Entry entry;
 };
 
-// Safe 2-8 slot background lookahead async NVMe prefetcher.
+// Safe 2-12 slot background lookahead async NVMe prefetcher.
 // Thread-safety invariant: worker_ NEVER touches Session::objects_, runtime_session_,
 // L2SlabPool, DeviceBuffer::reset(), or AnonymousHostSlab::reset(), and drops mu_
 // BEFORE calling NvmeTierSupervisor::get_tensor().
 class NvmePrefetcher final {
 public:
-  static constexpr std::size_t kMaxSlots = 8U;
+  static constexpr std::size_t kMaxSlots = 12U;
   static constexpr std::size_t kWorkerCount = 8U;
 
   NvmePrefetcher() = default;
