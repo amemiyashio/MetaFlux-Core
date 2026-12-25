@@ -17158,6 +17158,304 @@ int main(void) {
                                 cuMemFree_v2(dn_f32) == CUDA_SUCCESS,
                             566);
           }
+          /* 567: Batch 145 W3 regressions:
+             (a) Zero-copy ufnt odd-ldb (lmhead_wgrad_nt_50257: M=768, N=50257, K=2048,
+                 lda=768, ldb=50257) emits 1 launch with entry_count==14 & ldb==50257 (no B-pad).
+             (b) bit5 fused nll_bwd + logsm_bwd:
+                 - AMP f32 -> cast(f32->f16) (0 launches) -> logsm_bwd(f16) emits 1 launch
+                   with flags==0x73 (bit0|bit1|bit4|bit5|bit6), grid_x==512, buf[1]=logp;
+                   survives unrelated write without clearing consumed_by_cast.
+                 - Direct f32 weighted -> logsm_bwd(f32) emits 1 launch with flags==0x27
+                   (bit0|bit1|bit2|bit5), grid_x==512, arg4=weights.
+                 - Direct bf16 -> logsm_bwd(bf16) emits 1 launch with flags==0x23
+                   (bit0|bit1|bit5), grid_x==512.
+                 - Flush of consumed_by_cast==1 emits bit6 (0x53) for cast_dst16 (no 4-step cast).
+             (c) bit6 16b->f32 nll_fwd:
+                 - cast(f16->f32) defers (0 launches);
+                 - nll_loss_fwd(f32) consuming dst_f32 reads src_16b directly with flags==0x52
+                   (bit1|bit4|bit6), grid_x==1;
+                 - DtoH of dst_f32 later materializes general-cast-16b-to-f32 with vec8 (0x4). */
+          {
+            CUfunction fn_nll_f_f32 = (CUfunction)0;
+            CUfunction fn_nll_rb_f32 = (CUfunction)0;
+            CUfunction fn_nll_rb_bf16 = (CUfunction)0;
+            CUfunction fn_cast_to_f16 = (CUfunction)0;
+            CUfunction fn_cast_16_f32 = (CUfunction)0;
+            CUfunction fn_lsm_b_f32 = (CUfunction)0;
+            CUfunction fn_lsm_b_f16 = (CUfunction)0;
+            CUfunction fn_lsm_b_bf16 = (CUfunction)0;
+            CUfunction fn_bf_mm_b145 = (CUfunction)0;
+            CUdeviceptr d_f32 = (CUdeviceptr)0, d_16 = (CUdeviceptr)0, d_lp = (CUdeviceptr)0;
+            CUdeviceptr d_dx = (CUdeviceptr)0, d_go = (CUdeviceptr)0, d_tgt = (CUdeviceptr)0;
+            CUdeviceptr d_tw = (CUdeviceptr)0, d_wt = (CUdeviceptr)0, d_loss = (CUdeviceptr)0;
+            CUdeviceptr d_other = (CUdeviceptr)0;
+            CUdeviceptr dw_c = (CUdeviceptr)0, dw_a = (CUdeviceptr)0, dw_b = (CUdeviceptr)0;
+            const uint32_t nf = UINT32_C(512), nc = UINT32_C(2048);
+            const uint32_t n_tot = nf * nc;
+            const size_t wm_m = (size_t)768U, wm_n = (size_t)50257U, wm_k = (size_t)2048U;
+            MF_TEST_REQUIRE(
+                cuModuleGetFunction(
+                    &fn_nll_f_f32, mod_b132,
+                    "_ZN2at6native39_GLOBAL__N__5cd812b1_7_Loss_cu_5b0651e138nll_loss_forward_reduce_cuda_kernel_2dIfflEEvPT_S4_PKS3_PKT1_S6_bllll") ==
+                    CUDA_SUCCESS &&
+                    cuModuleGetFunction(
+                        &fn_nll_rb_f32, mod_b132,
+                        "_ZN2at6native37nll_loss_backward_reduce_cuda_kernel_2dIflEEvPT_PKS1_PKlS4_S4_bll") ==
+                        CUDA_SUCCESS &&
+                    cuModuleGetFunction(
+                        &fn_nll_rb_bf16, mod_b132,
+                        "_ZN2at6native39_GLOBAL__N__5cd812b1_7_Loss_cu_5b0651e139nll_loss_backward_reduce_cuda_kernel_2dIN3c108BFloat16ElEEvPT_PKS5_PKT0_S8_S8_biill") ==
+                        CUDA_SUCCESS &&
+                    cuModuleGetFunction(
+                        &fn_cast_to_f16, mod_b132,
+                        "_ZN2at6native29vectorized_elementwise_kernelILi4EZZNS0_24float16_copy_kernel_cudaERNS_18TensorIteratorBaseEENKUlvE_clEvEUlfE_St5arrayIPcLm2EEEEviT0_T1_") ==
+                        CUDA_SUCCESS &&
+                    cuModuleGetFunction(
+                        &fn_cast_16_f32, mod_b132,
+                        "_ZN2at6native27unrolled_elementwise_kernelIZZZNS0_23direct_copy_kernel_cudaERNS_18TensorIteratorBaseEENKUlvE1_clEvENKUlvE5_clEvEUlfE_St5arrayIPcLm2EELi4E23TrivialOffsetCalculatorILi1EjESB_NS0_6memory12LoadWithCastILi1EEENSC_13StoreWithCastILi1EEEEEviT_T0_T2_T3_T4_T5_") ==
+                        CUDA_SUCCESS &&
+                    cuModuleGetFunction(
+                        &fn_lsm_b_f32, mod_b132,
+                        "_ZN2at6native43_GLOBAL__N__b6de9c8c_10_SoftMax_cu_9f978f6320cunn_SoftMaxBackwardILi4EfffNS1_26LogSoftMaxBackwardEpilogueEEEvPT0_PKT2_S8_l") ==
+                        CUDA_SUCCESS &&
+                    cuModuleGetFunction(
+                        &fn_lsm_b_f16, mod_b132,
+                        "_ZN2at6native43_GLOBAL__N__b6de9c8c_10_SoftMax_cu_9f978f6320cunn_SoftMaxBackwardILi8EN3c104HalfEfS4_NS1_26LogSoftMaxBackwardEpilogueEEEvPT0_PKT2_SA_l") ==
+                        CUDA_SUCCESS &&
+                    cuModuleGetFunction(
+                        &fn_lsm_b_bf16, mod_b132,
+                        "_ZN2at6native43_GLOBAL__N__b6de9c8c_10_SoftMax_cu_9f978f6320cunn_SoftMaxBackwardILi8EN3c108BFloat16EfS4_NS1_26LogSoftMaxBackwardEpilogueEEEvPT0_PKT2_SA_l") ==
+                        CUDA_SUCCESS &&
+                    cuModuleGetFunction(&fn_bf_mm_b145, mm_bf16_m122,
+                                        "metaflux_cublas_hgemm_bf16") == CUDA_SUCCESS &&
+                    cuMemAlloc_v2(&d_f32, (size_t)n_tot * 4U) == CUDA_SUCCESS &&
+                    cuMemAlloc_v2(&d_16, (size_t)n_tot * 2U) == CUDA_SUCCESS &&
+                    cuMemAlloc_v2(&d_lp, (size_t)n_tot * 4U) == CUDA_SUCCESS &&
+                    cuMemAlloc_v2(&d_dx, (size_t)n_tot * 4U) == CUDA_SUCCESS &&
+                    cuMemAlloc_v2(&d_go, 64U) == CUDA_SUCCESS &&
+                    cuMemAlloc_v2(&d_tgt, (size_t)nf * 8U) == CUDA_SUCCESS &&
+                    cuMemAlloc_v2(&d_tw, 64U) == CUDA_SUCCESS &&
+                    cuMemAlloc_v2(&d_wt, (size_t)nc * 4U) == CUDA_SUCCESS &&
+                    cuMemAlloc_v2(&d_loss, 64U) == CUDA_SUCCESS &&
+                    cuMemAlloc_v2(&d_other, 64U) == CUDA_SUCCESS &&
+                    cuMemAlloc_v2(&dw_c, wm_m * wm_n * 2U) == CUDA_SUCCESS &&
+                    cuMemAlloc_v2(&dw_a, wm_m * wm_k * 2U) == CUDA_SUCCESS &&
+                    cuMemAlloc_v2(&dw_b, wm_n * wm_k * 2U) == CUDA_SUCCESS,
+                567);
+            /* (a) Zero-copy ufnt odd-ldb: 1 launch, entry_count==14, ldb==50257. */
+            {
+              uint64_t pc = (uint64_t)dw_c, pa = (uint64_t)dw_a, pb = (uint64_t)dw_b;
+              uint32_t m_v = (uint32_t)wm_m, n_v = (uint32_t)wm_n, k_v = (uint32_t)wm_k;
+              uint32_t ta0 = 0U, tb1 = 1U, cnt = m_v * n_v;
+              uint32_t gm_alpha1 = UINT32_C(0x3f800000), gm_beta0 = 0U;
+              void* p_wg[14] = {&pc, &pa, &pb, &cnt, &ta0, &tb1, &m_v, &n_v, &k_v,
+                                &m_v, &n_v, &m_v, &gm_alpha1, &gm_beta0};
+              const uint32_t reg_b =
+                  atomic_load_explicit(&fixture.argument_register_calls, memory_order_acquire);
+              MF_TEST_REQUIRE(
+                  cuLaunchKernel(fn_bf_mm_b145, 96U, 6283U, 1U, 8U, 8U, 1U, 0U, st122, p_wg,
+                                 (void**)0) == CUDA_SUCCESS,
+                  567);
+              const uint32_t reg_a =
+                  atomic_load_explicit(&fixture.argument_register_calls, memory_order_acquire);
+              MF_TEST_REQUIRE(mf_test_copy_latest_arg_block(&fixture, &hdr, entries) != 0, 567);
+              if (reg_a != reg_b + UINT32_C(1) || hdr.entry_count != UINT32_C(14) ||
+                  entries[10].value != UINT64_C(50257)) {
+                fprintf(stderr, "567a diag: reg_d=%u ec=%u e9=%llu e10=%llu\n", reg_a - reg_b,
+                        hdr.entry_count, (unsigned long long)entries[9].value,
+                        (unsigned long long)entries[10].value);
+              }
+              MF_TEST_REQUIRE(reg_a == reg_b + UINT32_C(1) && hdr.entry_count == UINT32_C(14) &&
+                                  entries[10].value == UINT64_C(50257),
+                              567);
+            }
+            /* (b) bit5 fused nll_bwd + logsm_bwd (AMP + direct f32 weighted + direct bf16 + flush). */
+            {
+              uint64_t p_f32 = (uint64_t)d_f32, p_16 = (uint64_t)d_16, p_lp = (uint64_t)d_lp;
+              uint64_t p_dx = (uint64_t)d_dx, p_go = (uint64_t)d_go, p_tgt = (uint64_t)d_tgt;
+              uint64_t p_tw = (uint64_t)d_tw, p_wt = (uint64_t)d_wt, p_null = UINT64_C(0);
+              uint8_t sa = UINT8_C(1);
+              int32_t nf32 = (int32_t)nf, nc32 = (int32_t)nc, st32 = (int32_t)nc;
+              int64_t ign = INT64_C(-100), dim_l = (int64_t)nc;
+              uint32_t z_off = 0U, n_el = n_tot;
+              void* pr_amp[10] = {&p_f32, &p_go, &p_tgt, &p_null, &p_tw,
+                                  &sa,    &nf32, &nc32,  &st32,   &ign};
+              void* pr_wt[10] = {&p_f32, &p_go, &p_tgt, &p_wt, &p_tw,
+                                 &sa,    &nf32, &nc32,  &st32, &ign};
+              void* pr_bf16[10] = {&p_16, &p_go, &p_tgt, &p_null, &p_tw,
+                                   &sa,   &nf32, &nc32,  &st32,   &ign};
+              void* cast_ptrs[2] = {(void*)(uintptr_t)p_16, (void*)(uintptr_t)p_f32};
+              void* p_cast[3] = {&n_el, &z_off, cast_ptrs};
+              void* p_lsm_amp[4] = {&p_dx, &p_lp, &p_16, &dim_l};
+              void* p_lsm_dir[4] = {&p_dx, &p_lp, &p_f32, &dim_l};
+              void* p_lsm_bf[4] = {&p_dx, &p_lp, &p_16, &dim_l};
+              /* AMP: nll_bwd(f32) + cast(f32->f16) emit 0 launches; unrelated H2D leaves
+                 consumed_by_cast intact; logsm_bwd(f16) emits 1 launch with flags==0x73. */
+              const uint32_t zero_u32 = 0U;
+              MF_TEST_REQUIRE(cuStreamSynchronize(st122) == CUDA_SUCCESS, 567);
+              const uint32_t reg0 =
+                  atomic_load_explicit(&fixture.argument_register_calls, memory_order_acquire);
+              MF_TEST_REQUIRE(
+                  cuLaunchKernel(fn_nll_rb_f32, 1U, 1U, 1U, 32U, 1U, 1U, 0U, (CUstream)0, pr_amp,
+                                 (void**)0) == CUDA_SUCCESS &&
+                      cuLaunchKernel(fn_cast_to_f16, 1U, 1U, 1U, 128U, 1U, 1U, 0U, (CUstream)0,
+                                     p_cast, (void**)0) == CUDA_SUCCESS &&
+                      cuMemcpyHtoD_v2(d_other, &zero_u32, sizeof(zero_u32)) == CUDA_SUCCESS &&
+                      atomic_load_explicit(&fixture.argument_register_calls,
+                                           memory_order_acquire) == reg0 &&
+                      cuLaunchKernel(fn_lsm_b_f16, nf, 1U, 1U, 128U, 1U, 1U, 0U, (CUstream)0,
+                                     p_lsm_amp, (void**)0) == CUDA_SUCCESS &&
+                      atomic_load_explicit(&fixture.argument_register_calls,
+                                           memory_order_acquire) == reg0 + UINT32_C(1) &&
+                      mf_test_copy_latest_arg_block(&fixture, &hdr, entries) != 0 &&
+                      hdr.entry_count == UINT32_C(9) &&
+                      hdr.reserved[MF_ARGUMENT_BLOCK_LAUNCH_GRID_X_INDEX_V1] == (uint64_t)nf &&
+                      entries[8].value == UINT64_C(0x73),
+                  567);
+              /* Direct f32 weighted -> logsm_bwd(f32): 1 launch, flags==0x27. */
+              const uint32_t reg1 =
+                  atomic_load_explicit(&fixture.argument_register_calls, memory_order_acquire);
+              MF_TEST_REQUIRE(
+                  cuLaunchKernel(fn_nll_rb_f32, 1U, 1U, 1U, 32U, 1U, 1U, 0U, (CUstream)0, pr_wt,
+                                 (void**)0) == CUDA_SUCCESS &&
+                      atomic_load_explicit(&fixture.argument_register_calls,
+                                           memory_order_acquire) == reg1 &&
+                      cuLaunchKernel(fn_lsm_b_f32, nf, 1U, 1U, 128U, 1U, 1U, 0U, (CUstream)0,
+                                     p_lsm_dir, (void**)0) == CUDA_SUCCESS &&
+                      atomic_load_explicit(&fixture.argument_register_calls,
+                                           memory_order_acquire) == reg1 + UINT32_C(1) &&
+                      mf_test_copy_latest_arg_block(&fixture, &hdr, entries) != 0 &&
+                      hdr.entry_count == UINT32_C(9) &&
+                      hdr.reserved[MF_ARGUMENT_BLOCK_LAUNCH_GRID_X_INDEX_V1] == (uint64_t)nf &&
+                      entries[8].value == UINT64_C(0x27),
+                  567);
+              /* Direct bf16 -> logsm_bwd(bf16): 1 launch, flags==0x23. */
+              const uint32_t reg2 =
+                  atomic_load_explicit(&fixture.argument_register_calls, memory_order_acquire);
+              MF_TEST_REQUIRE(
+                  cuLaunchKernel(fn_nll_rb_bf16, 1U, 1U, 1U, 32U, 1U, 1U, 0U, (CUstream)0, pr_bf16,
+                                 (void**)0) == CUDA_SUCCESS &&
+                      atomic_load_explicit(&fixture.argument_register_calls,
+                                           memory_order_acquire) == reg2 &&
+                      cuLaunchKernel(fn_lsm_b_bf16, nf, 1U, 1U, 128U, 1U, 1U, 0U, (CUstream)0,
+                                     p_lsm_bf, (void**)0) == CUDA_SUCCESS &&
+                      atomic_load_explicit(&fixture.argument_register_calls,
+                                           memory_order_acquire) == reg2 + UINT32_C(1) &&
+                      mf_test_copy_latest_arg_block(&fixture, &hdr, entries) != 0 &&
+                      hdr.entry_count == UINT32_C(9) &&
+                      hdr.reserved[MF_ARGUMENT_BLOCK_LAUNCH_GRID_X_INDEX_V1] == (uint64_t)nf &&
+                      entries[8].value == UINT64_C(0x23),
+                  567);
+              /* Flush of consumed_by_cast==1 materializes cast_dst16 via bit6 (0x53),
+                 and dst_f32 via f32 (0x03) — 2 launches total (no 4-step cast!). */
+              const uint32_t reg3 =
+                  atomic_load_explicit(&fixture.argument_register_calls, memory_order_acquire);
+              uint32_t tmp_w = 0U;
+              MF_TEST_REQUIRE(
+                  cuLaunchKernel(fn_nll_rb_f32, 1U, 1U, 1U, 32U, 1U, 1U, 0U, (CUstream)0, pr_amp,
+                                 (void**)0) == CUDA_SUCCESS &&
+                      cuLaunchKernel(fn_cast_to_f16, 1U, 1U, 1U, 128U, 1U, 1U, 0U, (CUstream)0,
+                                     p_cast, (void**)0) == CUDA_SUCCESS &&
+                      cuMemcpyDtoH_v2(&tmp_w, d_16, sizeof(tmp_w)) == CUDA_SUCCESS &&
+                      atomic_load_explicit(&fixture.argument_register_calls,
+                                           memory_order_acquire) == reg3 + UINT32_C(2) &&
+                      mf_test_copy_prev_arg_block(&fixture, &hdr, entries) != 0 &&
+                      hdr.entry_count == UINT32_C(9) && entries[8].value == UINT64_C(0x53) &&
+                      mf_test_copy_latest_arg_block(&fixture, &hdr, entries) != 0 &&
+                      hdr.entry_count == UINT32_C(9) && entries[8].value == UINT64_C(0x03),
+                  567);
+            }
+            /* (c) bit6 16b->f32 nll_fwd: cast(f16->f32) defers, nll_fwd reads src_16b directly
+               with flags==0x52, and later DtoH of dst_f32 materializes vec8 cast (0x4). */
+            {
+              uint64_t p_f32 = (uint64_t)d_f32, p_16 = (uint64_t)d_16;
+              uint64_t p_loss = (uint64_t)d_loss, p_tw = (uint64_t)d_tw;
+              uint64_t p_tgt = (uint64_t)d_tgt, p_null = UINT64_C(0);
+              uint8_t sa = UINT8_C(1), dt_half = UINT8_C(5);
+              int64_t nf64 = (int64_t)nf, nc64 = (int64_t)nc, st64 = (int64_t)nc;
+              int64_t ign = INT64_C(-100);
+              uint32_t n_el = n_tot, z_off = 0U;
+              void* c_ptrs[2] = {(void*)(uintptr_t)p_f32, (void*)(uintptr_t)p_16};
+              void* p_c16[6] = {&n_el, &z_off, c_ptrs, &z_off, &z_off, &dt_half};
+              void* p_nf[10] = {&p_loss, &p_tw, &p_f32, &p_tgt, &p_null,
+                                &sa,     &nf64, &nc64,  &st64,  &ign};
+              uint32_t tmp_v = 0U;
+              const uint32_t reg_c =
+                  atomic_load_explicit(&fixture.argument_register_calls, memory_order_acquire);
+              MF_TEST_REQUIRE(
+                  cuLaunchKernel(fn_cast_16_f32, 1U, 1U, 1U, 128U, 1U, 1U, 0U, (CUstream)0, p_c16,
+                                 (void**)0) == CUDA_SUCCESS &&
+                      atomic_load_explicit(&fixture.argument_register_calls,
+                                           memory_order_acquire) == reg_c &&
+                      cuLaunchKernel(fn_nll_f_f32, 1U, 1U, 1U, 128U, 1U, 1U, 0U, (CUstream)0, p_nf,
+                                     (void**)0) == CUDA_SUCCESS &&
+                      atomic_load_explicit(&fixture.argument_register_calls,
+                                           memory_order_acquire) == reg_c + UINT32_C(1) &&
+                      mf_test_copy_latest_arg_block(&fixture, &hdr, entries) != 0 &&
+                      hdr.entry_count == UINT32_C(9) &&
+                      hdr.reserved[MF_ARGUMENT_BLOCK_LAUNCH_GRID_X_INDEX_V1] == UINT64_C(1) &&
+                      entries[8].value == UINT64_C(0x52) &&
+                      cuMemcpyDtoH_v2(&tmp_v, d_f32, sizeof(tmp_v)) == CUDA_SUCCESS &&
+                      atomic_load_explicit(&fixture.argument_register_calls,
+                                           memory_order_acquire) == reg_c + UINT32_C(2) &&
+                      mf_test_copy_latest_arg_block(&fixture, &hdr, entries) != 0 &&
+                      hdr.entry_count == UINT32_C(4) && (entries[3].value & UINT64_C(0x4)) != 0U,
+                  567);
+              /* Also verify PyTorch caching-allocator split case: cast(f16->f32 into d_f32) ->
+                 nll_fwd(d_f32) -> nll_bwd(d_dx) -> cast(f32->f16 into d_f32!) -> logsm_bwd(f16)
+                 discards dead lp_f32 and emits exactly 2 launches (0x52 fwd + 0x73 bwd). */
+              {
+                uint64_t p_dx = (uint64_t)d_dx, p_go = (uint64_t)d_go, p_lp = (uint64_t)d_lp;
+                uint64_t p_loss2 = (uint64_t)d_other;
+                uint8_t dt_half2 = UINT8_C(5);
+                int32_t nf32 = (int32_t)nf, nc32 = (int32_t)nc, st32 = (int32_t)nc;
+                int64_t dim_l = (int64_t)nc;
+                void* p_nf2[10] = {&p_loss2, &p_tw, &p_f32, &p_tgt, &p_null,
+                                   &sa,      &nf64, &nc64,  &st64,  &ign};
+                void* c_in[2] = {(void*)(uintptr_t)p_f32, (void*)(uintptr_t)p_16};
+                void* p_c_in[6] = {&n_el, &z_off, c_in, &z_off, &z_off, &dt_half2};
+                void* p_nb[10] = {&p_dx, &p_go, &p_tgt, &p_null, &p_tw,
+                                  &sa,   &nf32, &nc32,  &st32,   &ign};
+                void* c_out[2] = {(void*)(uintptr_t)p_f32, (void*)(uintptr_t)p_dx};
+                void* p_c_out[3] = {&n_el, &z_off, c_out};
+                void* p_lsm_a[4] = {&p_16, &p_lp, &p_f32, &dim_l};
+                const uint32_t reg_s =
+                    atomic_load_explicit(&fixture.argument_register_calls, memory_order_acquire);
+                MF_TEST_REQUIRE(
+                    cuLaunchKernel(fn_cast_16_f32, 1U, 1U, 1U, 128U, 1U, 1U, 0U, (CUstream)0, p_c_in,
+                                   (void**)0) == CUDA_SUCCESS &&
+                        cuLaunchKernel(fn_nll_f_f32, 1U, 1U, 1U, 128U, 1U, 1U, 0U, (CUstream)0,
+                                       p_nf2, (void**)0) == CUDA_SUCCESS &&
+                        cuLaunchKernel(fn_nll_rb_f32, 1U, 1U, 1U, 32U, 1U, 1U, 0U, (CUstream)0,
+                                       p_nb, (void**)0) == CUDA_SUCCESS &&
+                        cuLaunchKernel(fn_cast_to_f16, 1U, 1U, 1U, 128U, 1U, 1U, 0U, (CUstream)0,
+                                       p_c_out, (void**)0) == CUDA_SUCCESS &&
+                        cuLaunchKernel(fn_lsm_b_f16, nf, 1U, 1U, 128U, 1U, 1U, 0U, (CUstream)0,
+                                       p_lsm_a, (void**)0) == CUDA_SUCCESS &&
+                        atomic_load_explicit(&fixture.argument_register_calls,
+                                             memory_order_acquire) == reg_s + UINT32_C(2) &&
+                        mf_test_copy_prev_arg_block(&fixture, &hdr, entries) != 0 &&
+                        hdr.entry_count == UINT32_C(9) && entries[8].value == UINT64_C(0x52) &&
+                        mf_test_copy_latest_arg_block(&fixture, &hdr, entries) != 0 &&
+                        hdr.entry_count == UINT32_C(9) && entries[8].value == UINT64_C(0x73),
+                    567);
+              }
+            }
+            MF_TEST_REQUIRE(cuMemFree_v2(dw_b) == CUDA_SUCCESS &&
+                                cuMemFree_v2(dw_a) == CUDA_SUCCESS &&
+                                cuMemFree_v2(dw_c) == CUDA_SUCCESS &&
+                                cuMemFree_v2(d_other) == CUDA_SUCCESS &&
+                                cuMemFree_v2(d_loss) == CUDA_SUCCESS &&
+                                cuMemFree_v2(d_wt) == CUDA_SUCCESS &&
+                                cuMemFree_v2(d_tw) == CUDA_SUCCESS &&
+                                cuMemFree_v2(d_tgt) == CUDA_SUCCESS &&
+                                cuMemFree_v2(d_go) == CUDA_SUCCESS &&
+                                cuMemFree_v2(d_dx) == CUDA_SUCCESS &&
+                                cuMemFree_v2(d_lp) == CUDA_SUCCESS &&
+                                cuMemFree_v2(d_16) == CUDA_SUCCESS &&
+                                cuMemFree_v2(d_f32) == CUDA_SUCCESS,
+                            567);
+          }
           MF_TEST_REQUIRE(cuMemFree_v2(dt2) == CUDA_SUCCESS &&
                               cuMemFree_v2(dv2) == CUDA_SUCCESS &&
                               cuMemFree_v2(dm2) == CUDA_SUCCESS &&
