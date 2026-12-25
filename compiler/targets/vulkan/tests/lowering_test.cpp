@@ -23891,9 +23891,13 @@ bool test_live_batch128_linalg(LiveVulkanGpu& gpu) {
   ok = ok && check_stats(p_lu, "b128-cublas-getrf-getrs-f32");
 
   auto bDum = gpu.create_buf(64U);
-  const std::vector<std::uint32_t> sizes = run_bench
-                                               ? std::vector<std::uint32_t>{32U, 64U, 128U, 256U}
-                                               : std::vector<std::uint32_t>{17U, 32U, 33U, 64U, 128U, 256U};
+  const bool run_n512 =
+      std::getenv("METAFLUX_B128_N512") != nullptr &&
+      std::getenv("METAFLUX_B128_N512")[0] == '1';
+  const std::vector<std::uint32_t> sizes =
+      run_n512 ? std::vector<std::uint32_t>{256U, 512U}
+               : (run_bench ? std::vector<std::uint32_t>{32U, 64U, 128U, 256U}
+                            : std::vector<std::uint32_t>{17U, 32U, 33U, 64U, 128U, 256U});
 
   auto make_sym = [&](std::uint32_t n, std::uint32_t lda, std::uint32_t seed) {
     std::vector<float> A(static_cast<std::size_t>(lda) * n, 0.0f);
