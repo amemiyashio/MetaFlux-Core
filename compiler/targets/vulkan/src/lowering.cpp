@@ -8062,16 +8062,17 @@ std::string build_general_gemm_f16_coopmat_spirv_mlir(const compiler::Kernel& ke
       << "  spirv.GlobalVariable @shA : " << wgA << "\n"
       << "  spirv.GlobalVariable @shB : " << wgB << "\n";
   out << "  spirv.GlobalVariable @arg0_v4 bind(0, 0) : " << sbV4 << "\n"
-      << "  spirv.GlobalVariable @arg1_v4 bind(0, 1) : " << sbV4 << "\n"
-      << "  spirv.GlobalVariable @arg2_v4 bind(0, 2) : " << sbV4 << "\n";
+      << "  spirv.GlobalVariable @arg1_v4 bind(0, 1) {non_writable} : " << sbV4 << "\n"
+      << "  spirv.GlobalVariable @arg2_v4 bind(0, 2) {non_writable} : " << sbV4 << "\n";
   if (with_bias) {
-    out << "  spirv.GlobalVariable @arg3_v4 bind(0, 3) : " << sbV4 << "\n";
+    out << "  spirv.GlobalVariable @arg3_v4 bind(0, 3) {non_writable} : " << sbV4 << "\n";
   }
   for (std::size_t i = 0U; i < b; ++i) {
-    out << "  spirv.GlobalVariable @arg" << i << " bind(0, " << i << ") : " << sbElem << "\n";
+    out << "  spirv.GlobalVariable @arg" << i << " bind(0, " << i << ")"
+        << (i == 0U ? "" : " {non_writable}") << " : " << sbElem << "\n";
   }
   for (std::size_t i = b; i < total_args; ++i) {
-    out << "  spirv.GlobalVariable @arg" << i << " bind(0, " << i << ") : " << sbI32 << "\n";
+    out << "  spirv.GlobalVariable @arg" << i << " bind(0, " << i << ") {non_writable, restrict} : " << sbI32 << "\n";
   }
   out << "  spirv.func " << fn_sym << "() \"None\" {\n";
   for (int r = 0; r < 2; ++r) {
@@ -8837,18 +8838,26 @@ std::string build_general_gemm_f16_coopmat_spirv_mlir(const compiler::Kernel& ke
   // straight-line ks=0..3 CoopMat loop with full 128B global loads hoisted behind all 32 WMMAs.
   // Supports ALL 4 transpose modes (tn64, nn64, nt64, tt64) for K >= 64 && K % 64 == 0!
   auto emit_fast_loop_k64 = [&](const std::string& lp, bool is_ta, bool is_tb) {
+    // For tn64 (is_ta && !is_tb), load consecutive rows/cols per wave (row_g = tid>>3, step +16*ld)
+    // instead of 4-row stride ({0,4,8,12} -> 4*6144 = 24 KiB = 6*4 KiB aliasing all 4 lanes to 0 mod 4K).
+    // Consecutive rows halve 4 KiB L1/L2 set conflict on 3072/2048/4096 strides with zero extra ops/VGPRs.
+    const bool row_c1 = (is_ta && !is_tb);
     out << "        %" << lp << "_lda2 = spirv.ShiftLeftLogical %lda_v, %c1 : i32, i32\n"
         << "        %" << lp << "_lda16 = spirv.ShiftLeftLogical %lda_v, %c4 : i32, i32\n"
         << "        %" << lp << "_lda32 = spirv.ShiftLeftLogical %lda_v, %c5 : i32, i32\n"
         << "        %" << lp << "_ldb2 = spirv.ShiftLeftLogical %ldb_v, %c1 : i32, i32\n"
         << "        %" << lp << "_ldb8 = spirv.ShiftLeftLogical %ldb_v, %c3 : i32, i32\n"
+        << "        %" << lp << "_ldb16 = spirv.ShiftLeftLogical %ldb_v, %c4 : i32, i32\n"
         << "        %" << lp << "_ldb64 = spirv.ShiftLeftLogical %ldb_v, %c6 : i32, i32\n";
     if (is_ta) {
-      // Interleave 4 consecutive rows (+1*lda, NO +32*lda jump) across full 128B K=64 cache line.
       out << "        %" << lp << "_akv = spirv.BitwiseAnd %tid, %c7 : i32\n"
-          << "        %" << lp << "_arow_t = spirv.ShiftRightLogical %tid, %c3 : i32, i32\n"
-          << "        %" << lp << "_arow_g = spirv.ShiftLeftLogical %" << lp << "_arow_t, %c2 : i32, i32\n"
-          << "        %" << lp << "_ak2 = spirv.ShiftLeftLogical %" << lp << "_akv, %c1 : i32, i32\n"
+          << "        %" << lp << "_arow_t = spirv.ShiftRightLogical %tid, %c3 : i32, i32\n";
+      if (row_c1) {
+        out << "        %" << lp << "_arow_g = spirv.IAdd %" << lp << "_arow_t, %c0 : i32\n";
+      } else {
+        out << "        %" << lp << "_arow_g = spirv.ShiftLeftLogical %" << lp << "_arow_t, %c2 : i32, i32\n";
+      }
+      out << "        %" << lp << "_ak2 = spirv.ShiftLeftLogical %" << lp << "_akv, %c1 : i32, i32\n"
           << "        %" << lp << "_agr0 = spirv.IAdd %row0, %" << lp << "_arow_g : i32\n"
           << "        %" << lp << "_ago0 = spirv.IMul %" << lp << "_agr0, %lda_v : i32\n"
           << "        %" << lp << "_ga0 = spirv.IAdd %" << lp << "_ago0, %" << lp << "_akv : i32\n"
@@ -8878,11 +8887,14 @@ std::string build_general_gemm_f16_coopmat_spirv_mlir(const compiler::Kernel& ke
           << "        %" << lp << "_gastep = spirv.ShiftLeftLogical %lda_v, %c6 : i32, i32\n";
     }
     if (!is_tb) {
-      // Interleave 4 consecutive B cols per half across full 128B K=64 cache line.
       out << "        %" << lp << "_bkv = spirv.BitwiseAnd %tid, %c7 : i32\n"
-          << "        %" << lp << "_bcol_t = spirv.ShiftRightLogical %tid, %c3 : i32, i32\n"
-          << "        %" << lp << "_bcol_g = spirv.ShiftLeftLogical %" << lp << "_bcol_t, %c2 : i32, i32\n"
-          << "        %" << lp << "_bk2 = spirv.ShiftLeftLogical %" << lp << "_bkv, %c1 : i32, i32\n"
+          << "        %" << lp << "_bcol_t = spirv.ShiftRightLogical %tid, %c3 : i32, i32\n";
+      if (row_c1) {
+        out << "        %" << lp << "_bcol_g = spirv.IAdd %" << lp << "_bcol_t, %c0 : i32\n";
+      } else {
+        out << "        %" << lp << "_bcol_g = spirv.ShiftLeftLogical %" << lp << "_bcol_t, %c2 : i32, i32\n";
+      }
+      out << "        %" << lp << "_bk2 = spirv.ShiftLeftLogical %" << lp << "_bkv, %c1 : i32, i32\n"
           << "        %" << lp << "_bgc0 = spirv.IAdd %col0, %" << lp << "_bcol_g : i32\n"
           << "        %" << lp << "_bgo0 = spirv.IMul %" << lp << "_bgc0, %ldb_v : i32\n"
           << "        %" << lp << "_gb0_raw = spirv.IAdd %" << lp << "_bgo0, %" << lp << "_bkv : i32\n"
@@ -8951,7 +8963,7 @@ std::string build_general_gemm_f16_coopmat_spirv_mlir(const compiler::Kernel& ke
 
     auto emit_k64_loads_a = [&](const std::string& tag, const std::string& base_ga, int half) {
       const std::string p = lp + "_" + tag;
-      const std::string a_step = is_ta ? "%lda_v" : ("%" + lp + "_lda16");
+      const std::string a_step = is_ta ? (row_c1 ? ("%" + lp + "_lda16") : "%lda_v") : ("%" + lp + "_lda16");
       if (half == 0) {
         out << "          %" << p << "_ga1 = spirv.IAdd " << base_ga << ", " << a_step << " : i32\n"
             << "          %" << p << "_ap0 = spirv.AccessChain %pA_v4[%c0, " << base_ga << "] : " << sbV4 << ", i32, i32 -> !spirv.ptr<vector<4xi32>, StorageBuffer>\n"
@@ -8959,7 +8971,7 @@ std::string build_general_gemm_f16_coopmat_spirv_mlir(const compiler::Kernel& ke
             << "          %" << p << "_av0 = spirv.Load \"StorageBuffer\" %" << p << "_ap0 : vector<4xi32>\n"
             << "          %" << p << "_av1 = spirv.Load \"StorageBuffer\" %" << p << "_ap1 : vector<4xi32>\n";
       } else {
-        const std::string a2_step = is_ta ? ("%" + lp + "_lda2") : ("%" + lp + "_lda32");
+        const std::string a2_step = is_ta ? (row_c1 ? ("%" + lp + "_lda32") : ("%" + lp + "_lda2")) : ("%" + lp + "_lda32");
         out << "          %" << p << "_ga2 = spirv.IAdd " << base_ga << ", " << a2_step << " : i32\n"
             << "          %" << p << "_ga3 = spirv.IAdd %" << p << "_ga2, " << a_step << " : i32\n"
             << "          %" << p << "_ap2 = spirv.AccessChain %pA_v4[%c0, %" << p << "_ga2] : " << sbV4 << ", i32, i32 -> !spirv.ptr<vector<4xi32>, StorageBuffer>\n"
@@ -8970,7 +8982,7 @@ std::string build_general_gemm_f16_coopmat_spirv_mlir(const compiler::Kernel& ke
     };
     auto emit_k64_loads_b = [&](const std::string& tag, const std::string& base_gb, int half) {
       const std::string p = lp + "_" + tag;
-      const std::string b_step = is_tb ? ("%" + lp + "_ldb2") : "%ldb_v";
+      const std::string b_step = is_tb ? ("%" + lp + "_ldb2") : (row_c1 ? ("%" + lp + "_ldb16") : "%ldb_v");
       const std::string b_half = is_tb ? ("%" + lp + "_ldb8") : ("%" + lp + "_ldb64");
       if (half == 0) {
         out << "          %" << p << "_gb1 = spirv.IAdd " << base_gb << ", " << b_step << " : i32\n"
@@ -9022,7 +9034,18 @@ std::string build_general_gemm_f16_coopmat_spirv_mlir(const compiler::Kernel& ke
     auto emit_k64_write_a = [&](const std::string& tag, int half) {
       const std::string p = lp + "_" + tag;
       if (is_ta) {
-        if (half == 0) {
+        if (row_c1) {
+          if (half == 0) {
+            out << "          %" << p << "_sao1 = spirv.IAdd %" << lp << "_sa_base, %c272 : i32\n";
+            emit_write_v4_contig(p + "_sa0", "%shA_base", wgA, "%" + lp + "_sa_base");
+            emit_write_v4_contig(p + "_sa1", "%shA_base", wgA, "%" + p + "_sao1");
+          } else {
+            out << "          %" << p << "_sao2 = spirv.IAdd %" << lp << "_sa_base, %c544 : i32\n"
+                << "          %" << p << "_sao3 = spirv.IAdd %" << lp << "_sa_base, %c816 : i32\n";
+            emit_write_v4_contig(p + "_sa2", "%shA_base", wgA, "%" + p + "_sao2");
+            emit_write_v4_contig(p + "_sa3", "%shA_base", wgA, "%" + p + "_sao3");
+          }
+        } else if (half == 0) {
           out << "          %" << p << "_sao1 = spirv.IAdd %" << lp << "_sa_base, %c17 : i32\n";
           emit_write_v4_contig(p + "_sa0", "%shA_base", wgA, "%" + lp + "_sa_base");
           emit_write_v4_contig(p + "_sa1", "%shA_base", wgA, "%" + p + "_sao1");
@@ -9076,7 +9099,26 @@ std::string build_general_gemm_f16_coopmat_spirv_mlir(const compiler::Kernel& ke
     auto emit_k64_write_b = [&](const std::string& tag, int half) {
       const std::string p = lp + "_" + tag;
       if (!is_tb) {
-        if (half == 0) {
+        if (row_c1) {
+          if (half == 0) {
+            out << "          %" << p << "_sbo1 = spirv.IAdd %" << lp << "_sb_base, %c272 : i32\n"
+                << "          %" << p << "_sbo2 = spirv.IAdd %" << lp << "_sb_base, %c544 : i32\n"
+                << "          %" << p << "_sbo3 = spirv.IAdd %" << lp << "_sb_base, %c816 : i32\n";
+            emit_write_v4_contig(p + "_sb0", "%shB_base", wgB, "%" + lp + "_sb_base");
+            emit_write_v4_contig(p + "_sb1", "%shB_base", wgB, "%" + p + "_sbo1");
+            emit_write_v4_contig(p + "_sb2", "%shB_base", wgB, "%" + p + "_sbo2");
+            emit_write_v4_contig(p + "_sb3", "%shB_base", wgB, "%" + p + "_sbo3");
+          } else {
+            out << "          %" << p << "_sbo4 = spirv.IAdd %" << lp << "_sb_base, %c1088 : i32\n"
+                << "          %" << p << "_sbo5 = spirv.IAdd %" << p << "_sbo4, %c272 : i32\n"
+                << "          %" << p << "_sbo6 = spirv.IAdd %" << p << "_sbo4, %c544 : i32\n"
+                << "          %" << p << "_sbo7 = spirv.IAdd %" << p << "_sbo4, %c816 : i32\n";
+            emit_write_v4_contig(p + "_sb4", "%shB_base", wgB, "%" + p + "_sbo4");
+            emit_write_v4_contig(p + "_sb5", "%shB_base", wgB, "%" + p + "_sbo5");
+            emit_write_v4_contig(p + "_sb6", "%shB_base", wgB, "%" + p + "_sbo6");
+            emit_write_v4_contig(p + "_sb7", "%shB_base", wgB, "%" + p + "_sbo7");
+          }
+        } else if (half == 0) {
           out << "          %" << p << "_sbo1 = spirv.IAdd %" << lp << "_sb_base, %c17 : i32\n"
               << "          %" << p << "_sbo2 = spirv.IAdd %" << lp << "_sb_base, %c34 : i32\n"
               << "          %" << p << "_sbo3 = spirv.IAdd %" << lp << "_sb_base, %c51 : i32\n";
@@ -10108,16 +10150,17 @@ std::string build_general_gemm_f32_bf16_spirv_mlir(const compiler::Kernel& kerne
       << "  spirv.GlobalVariable @shA : " << wgArr << "\n"
       << "  spirv.GlobalVariable @shB : " << wgArr << "\n"
       << "  spirv.GlobalVariable @arg0_v bind(0, 0) : " << sbOutVec << "\n"
-      << "  spirv.GlobalVariable @arg1_v bind(0, 1) : " << sbInVec << "\n"
-      << "  spirv.GlobalVariable @arg2_v bind(0, 2) : " << sbInVec << "\n";
+      << "  spirv.GlobalVariable @arg1_v bind(0, 1) {non_writable} : " << sbInVec << "\n"
+      << "  spirv.GlobalVariable @arg2_v bind(0, 2) {non_writable} : " << sbInVec << "\n";
   if (with_bias) {
-    out << "  spirv.GlobalVariable @arg3_v bind(0, 3) : " << sbOutVec << "\n";
+    out << "  spirv.GlobalVariable @arg3_v bind(0, 3) {non_writable} : " << sbOutVec << "\n";
   }
   for (std::size_t i = 0U; i < b; ++i) {
-    out << "  spirv.GlobalVariable @arg" << i << " bind(0, " << i << ") : " << sbElem << "\n";
+    out << "  spirv.GlobalVariable @arg" << i << " bind(0, " << i << ")"
+        << (i == 0U ? "" : " {non_writable}") << " : " << sbElem << "\n";
   }
   for (std::size_t i = b; i < total_args; ++i) {
-    out << "  spirv.GlobalVariable @arg" << i << " bind(0, " << i << ") : " << sbI32 << "\n";
+    out << "  spirv.GlobalVariable @arg" << i << " bind(0, " << i << ") {non_writable, restrict} : " << sbI32 << "\n";
   }
   out << "  spirv.func " << fn_sym << "() \"None\" {\n";
   for (int r = 0; r < 2; ++r) {
@@ -13860,13 +13903,14 @@ std::string build_general_batched_gemm_f16_coopmat_spirv_mlir(const compiler::Ke
       << "  spirv.GlobalVariable @__builtin_var_WorkgroupId__ built_in(\"WorkgroupId\") : !spirv.ptr<vector<3xi32>, Input>\n"
       << "  spirv.GlobalVariable @shA : " << wgArr << "\n"
       << "  spirv.GlobalVariable @shB : " << wgArr << "\n"
-      << "  spirv.GlobalVariable @arg1_v4 bind(0, 1) : " << sbV4 << "\n"
-      << "  spirv.GlobalVariable @arg2_v4 bind(0, 2) : " << sbV4 << "\n";
+      << "  spirv.GlobalVariable @arg1_v4 bind(0, 1) {non_writable} : " << sbV4 << "\n"
+      << "  spirv.GlobalVariable @arg2_v4 bind(0, 2) {non_writable} : " << sbV4 << "\n";
   for (std::size_t i = 0U; i < 3U; ++i) {
-    out << "  spirv.GlobalVariable @arg" << i << " bind(0, " << i << ") : " << sbF16 << "\n";
+    out << "  spirv.GlobalVariable @arg" << i << " bind(0, " << i << ")"
+        << (i == 0U ? "" : " {non_writable}") << " : " << sbF16 << "\n";
   }
   for (std::size_t i = 3U; i < 16U; ++i) {
-    out << "  spirv.GlobalVariable @arg" << i << " bind(0, " << i << ") : " << sbI32 << "\n";
+    out << "  spirv.GlobalVariable @arg" << i << " bind(0, " << i << ") {non_writable, restrict} : " << sbI32 << "\n";
   }
   out << "  spirv.func " << fn_sym << "() \"None\" {\n";
   for (int r = 0; r < 2; ++r) {
@@ -15464,13 +15508,14 @@ std::string build_general_batched_gemm_bf16_coopmat_spirv_mlir(const compiler::K
       << "  spirv.GlobalVariable @shA : " << wgArr << "\n"
       << "  spirv.GlobalVariable @shB : " << wgArr << "\n"
       << "  spirv.GlobalVariable @arg0_v4 bind(0, 0) : " << sbV4 << "\n"
-      << "  spirv.GlobalVariable @arg1_v4 bind(0, 1) : " << sbV4 << "\n"
-      << "  spirv.GlobalVariable @arg2_v4 bind(0, 2) : " << sbV4 << "\n";
+      << "  spirv.GlobalVariable @arg1_v4 bind(0, 1) {non_writable} : " << sbV4 << "\n"
+      << "  spirv.GlobalVariable @arg2_v4 bind(0, 2) {non_writable} : " << sbV4 << "\n";
   for (std::size_t i = 0U; i < 3U; ++i) {
-    out << "  spirv.GlobalVariable @arg" << i << " bind(0, " << i << ") : " << sbI16 << "\n";
+    out << "  spirv.GlobalVariable @arg" << i << " bind(0, " << i << ")"
+        << (i == 0U ? "" : " {non_writable}") << " : " << sbI16 << "\n";
   }
   for (std::size_t i = 3U; i < 16U; ++i) {
-    out << "  spirv.GlobalVariable @arg" << i << " bind(0, " << i << ") : " << sbI32 << "\n";
+    out << "  spirv.GlobalVariable @arg" << i << " bind(0, " << i << ") {non_writable, restrict} : " << sbI32 << "\n";
   }
   out << "  spirv.func " << fn_sym << "() \"None\" {\n";
   for (int r = 0; r < 2; ++r) {
@@ -19007,16 +19052,17 @@ std::string build_general_fmha_fwd_coopmat_spirv_mlir(const compiler::Kernel& ke
       << "  spirv.GlobalVariable @arg0_f16 bind(0, 0) : " << sbF16 << "\n"
       << "  spirv.GlobalVariable @arg0_v4 bind(0, 0) : " << sbV4 << "\n"
       << "  spirv.GlobalVariable @arg1_f32 bind(0, 1) : " << sbF32 << "\n"
-      << "  spirv.GlobalVariable @arg2_v4 bind(0, 2) : " << sbV4 << "\n"
-      << "  spirv.GlobalVariable @arg3_v4 bind(0, 3) : " << sbV4 << "\n"
-      << "  spirv.GlobalVariable @arg4_v4 bind(0, 4) : " << sbV4 << "\n"
-      << "  spirv.GlobalVariable @arg5_f16 bind(0, 5) : " << sbF16 << "\n"
-      << "  spirv.GlobalVariable @arg5_u4 bind(0, 5) : " << sbV4 << "\n";
+      << "  spirv.GlobalVariable @arg2_v4 bind(0, 2) {non_writable} : " << sbV4 << "\n"
+      << "  spirv.GlobalVariable @arg3_v4 bind(0, 3) {non_writable} : " << sbV4 << "\n"
+      << "  spirv.GlobalVariable @arg4_v4 bind(0, 4) {non_writable} : " << sbV4 << "\n"
+      << "  spirv.GlobalVariable @arg5_f16 bind(0, 5) {non_writable} : " << sbF16 << "\n"
+      << "  spirv.GlobalVariable @arg5_u4 bind(0, 5) {non_writable} : " << sbV4 << "\n";
   for (std::size_t i = 0U; i < 6U; ++i) {
-    out << "  spirv.GlobalVariable @arg" << i << " bind(0, " << i << ") : " << sbI16 << "\n";
+    out << "  spirv.GlobalVariable @arg" << i << " bind(0, " << i << ")"
+        << (i < 2U ? "" : " {non_writable}") << " : " << sbI16 << "\n";
   }
   for (std::size_t i = 6U; i < 16U; ++i) {
-    out << "  spirv.GlobalVariable @arg" << i << " bind(0, " << i << ") : " << sbI32 << "\n";
+    out << "  spirv.GlobalVariable @arg" << i << " bind(0, " << i << ") {non_writable, restrict} : " << sbI32 << "\n";
   }
 
   out << "  spirv.func " << fn_sym << "() \"None\" {\n";
@@ -21133,16 +21179,17 @@ std::string build_general_fmha_fwd_coopmat_d64_spirv_mlir(const compiler::Kernel
       << "  spirv.GlobalVariable @arg0_f16 bind(0, 0) : " << sbF16 << "\n"
       << "  spirv.GlobalVariable @arg0_v4 bind(0, 0) : " << sbV4 << "\n"
       << "  spirv.GlobalVariable @arg1_f32 bind(0, 1) : " << sbF32 << "\n"
-      << "  spirv.GlobalVariable @arg2_v4 bind(0, 2) : " << sbV4 << "\n"
-      << "  spirv.GlobalVariable @arg3_v4 bind(0, 3) : " << sbV4 << "\n"
-      << "  spirv.GlobalVariable @arg4_v4 bind(0, 4) : " << sbV4 << "\n"
-      << "  spirv.GlobalVariable @arg5_f16 bind(0, 5) : " << sbF16 << "\n"
-      << "  spirv.GlobalVariable @arg5_u4 bind(0, 5) : " << sbV4 << "\n";
+      << "  spirv.GlobalVariable @arg2_v4 bind(0, 2) {non_writable} : " << sbV4 << "\n"
+      << "  spirv.GlobalVariable @arg3_v4 bind(0, 3) {non_writable} : " << sbV4 << "\n"
+      << "  spirv.GlobalVariable @arg4_v4 bind(0, 4) {non_writable} : " << sbV4 << "\n"
+      << "  spirv.GlobalVariable @arg5_f16 bind(0, 5) {non_writable} : " << sbF16 << "\n"
+      << "  spirv.GlobalVariable @arg5_u4 bind(0, 5) {non_writable} : " << sbV4 << "\n";
   for (std::size_t i = 0U; i < 6U; ++i) {
-    out << "  spirv.GlobalVariable @arg" << i << " bind(0, " << i << ") : " << sbI16 << "\n";
+    out << "  spirv.GlobalVariable @arg" << i << " bind(0, " << i << ")"
+        << (i < 2U ? "" : " {non_writable}") << " : " << sbI16 << "\n";
   }
   for (std::size_t i = 6U; i < 16U; ++i) {
-    out << "  spirv.GlobalVariable @arg" << i << " bind(0, " << i << ") : " << sbI32 << "\n";
+    out << "  spirv.GlobalVariable @arg" << i << " bind(0, " << i << ") {non_writable, restrict} : " << sbI32 << "\n";
   }
 
   out << "  spirv.func " << fn_sym << "() \"None\" {\n";
@@ -22745,23 +22792,25 @@ std::string build_general_fmha_bwd_coopmat_spirv_mlir(const compiler::Kernel& ke
       << "  spirv.GlobalVariable @shDel : " << wg32F << "\n"
       << "  spirv.GlobalVariable @arg0_f16 bind(0, 0) : " << sbF16 << "\n"
       << "  spirv.GlobalVariable @arg0_v4 bind(0, 0) : " << sbV4 << "\n"
-      << "  spirv.GlobalVariable @arg1_f16 bind(0, 1) : " << sbF16 << "\n"
-      << "  spirv.GlobalVariable @arg1_v4 bind(0, 1) : " << sbV4 << "\n"
-      << "  spirv.GlobalVariable @arg2_f16 bind(0, 2) : " << sbF16 << "\n"
-      << "  spirv.GlobalVariable @arg2_v4 bind(0, 2) : " << sbV4 << "\n"
-      << "  spirv.GlobalVariable @arg3_v4 bind(0, 3) : " << sbV4 << "\n"
-      << "  spirv.GlobalVariable @arg3_f16 bind(0, 3) : " << sbF16 << "\n"
-      << "  spirv.GlobalVariable @arg4_f16 bind(0, 4) : " << sbF16 << "\n"
-      << "  spirv.GlobalVariable @arg4_v4 bind(0, 4) : " << sbV4 << "\n"
-      << "  spirv.GlobalVariable @arg5_f32 bind(0, 5) : " << sbF32 << "\n"
-      << "  spirv.GlobalVariable @arg6_f32 bind(0, 6) : " << sbF32 << "\n"
+      << "  spirv.GlobalVariable @arg1_f16 bind(0, 1) {non_writable} : " << sbF16 << "\n"
+      << "  spirv.GlobalVariable @arg1_v4 bind(0, 1) {non_writable} : " << sbV4 << "\n"
+      << "  spirv.GlobalVariable @arg2_f16 bind(0, 2) {non_writable} : " << sbF16 << "\n"
+      << "  spirv.GlobalVariable @arg2_v4 bind(0, 2) {non_writable} : " << sbV4 << "\n"
+      << "  spirv.GlobalVariable @arg3_v4 bind(0, 3) {non_writable} : " << sbV4 << "\n"
+      << "  spirv.GlobalVariable @arg3_f16 bind(0, 3) {non_writable} : " << sbF16 << "\n"
+      << "  spirv.GlobalVariable @arg4_f16 bind(0, 4) {non_writable} : " << sbF16 << "\n"
+      << "  spirv.GlobalVariable @arg4_v4 bind(0, 4) {non_writable} : " << sbV4 << "\n"
+      << "  spirv.GlobalVariable @arg5_f32 bind(0, 5) {non_writable} : " << sbF32 << "\n"
+      << "  spirv.GlobalVariable @arg6_f32 bind(0, 6) {non_writable} : " << sbF32 << "\n"
       << "  spirv.GlobalVariable @arg7_f16 bind(0, 7) : " << sbF16 << "\n"
       << "  spirv.GlobalVariable @arg7_v4 bind(0, 7) : " << sbV4 << "\n";
   for (std::size_t i = 0U; i < 8U; ++i) {
-    out << "  spirv.GlobalVariable @arg" << i << " bind(0, " << i << ") : " << sbI16 << "\n";
+    const bool ro = (i >= 1U && i <= 6U);
+    out << "  spirv.GlobalVariable @arg" << i << " bind(0, " << i << ")"
+        << (ro ? " {non_writable}" : "") << " : " << sbI16 << "\n";
   }
   for (std::size_t i = 8U; i < 16U; ++i) {
-    out << "  spirv.GlobalVariable @arg" << i << " bind(0, " << i << ") : " << sbI32 << "\n";
+    out << "  spirv.GlobalVariable @arg" << i << " bind(0, " << i << ") {non_writable, restrict} : " << sbI32 << "\n";
   }
 
   out << "  spirv.func " << fn_sym << "() \"None\" {\n";
@@ -25192,23 +25241,25 @@ std::string build_general_fmha_bwd_coopmat_d64_spirv_mlir(const compiler::Kernel
       << "  spirv.GlobalVariable @shDel : " << wg32F << "\n"
       << "  spirv.GlobalVariable @arg0_f16 bind(0, 0) : " << sbF16 << "\n"
       << "  spirv.GlobalVariable @arg0_v4 bind(0, 0) : " << sbV4 << "\n"
-      << "  spirv.GlobalVariable @arg1_f16 bind(0, 1) : " << sbF16 << "\n"
-      << "  spirv.GlobalVariable @arg1_v4 bind(0, 1) : " << sbV4 << "\n"
-      << "  spirv.GlobalVariable @arg2_f16 bind(0, 2) : " << sbF16 << "\n"
-      << "  spirv.GlobalVariable @arg2_v4 bind(0, 2) : " << sbV4 << "\n"
-      << "  spirv.GlobalVariable @arg3_v4 bind(0, 3) : " << sbV4 << "\n"
-      << "  spirv.GlobalVariable @arg3_f16 bind(0, 3) : " << sbF16 << "\n"
-      << "  spirv.GlobalVariable @arg4_f16 bind(0, 4) : " << sbF16 << "\n"
-      << "  spirv.GlobalVariable @arg4_v4 bind(0, 4) : " << sbV4 << "\n"
-      << "  spirv.GlobalVariable @arg5_f32 bind(0, 5) : " << sbF32 << "\n"
-      << "  spirv.GlobalVariable @arg6_f32 bind(0, 6) : " << sbF32 << "\n"
+      << "  spirv.GlobalVariable @arg1_f16 bind(0, 1) {non_writable} : " << sbF16 << "\n"
+      << "  spirv.GlobalVariable @arg1_v4 bind(0, 1) {non_writable} : " << sbV4 << "\n"
+      << "  spirv.GlobalVariable @arg2_f16 bind(0, 2) {non_writable} : " << sbF16 << "\n"
+      << "  spirv.GlobalVariable @arg2_v4 bind(0, 2) {non_writable} : " << sbV4 << "\n"
+      << "  spirv.GlobalVariable @arg3_v4 bind(0, 3) {non_writable} : " << sbV4 << "\n"
+      << "  spirv.GlobalVariable @arg3_f16 bind(0, 3) {non_writable} : " << sbF16 << "\n"
+      << "  spirv.GlobalVariable @arg4_f16 bind(0, 4) {non_writable} : " << sbF16 << "\n"
+      << "  spirv.GlobalVariable @arg4_v4 bind(0, 4) {non_writable} : " << sbV4 << "\n"
+      << "  spirv.GlobalVariable @arg5_f32 bind(0, 5) {non_writable} : " << sbF32 << "\n"
+      << "  spirv.GlobalVariable @arg6_f32 bind(0, 6) {non_writable} : " << sbF32 << "\n"
       << "  spirv.GlobalVariable @arg7_f16 bind(0, 7) : " << sbF16 << "\n"
       << "  spirv.GlobalVariable @arg7_v4 bind(0, 7) : " << sbV4 << "\n";
   for (std::size_t i = 0U; i < 8U; ++i) {
-    out << "  spirv.GlobalVariable @arg" << i << " bind(0, " << i << ") : " << sbI16 << "\n";
+    const bool ro = (i >= 1U && i <= 6U);
+    out << "  spirv.GlobalVariable @arg" << i << " bind(0, " << i << ")"
+        << (ro ? " {non_writable}" : "") << " : " << sbI16 << "\n";
   }
   for (std::size_t i = 8U; i < 16U; ++i) {
-    out << "  spirv.GlobalVariable @arg" << i << " bind(0, " << i << ") : " << sbI32 << "\n";
+    out << "  spirv.GlobalVariable @arg" << i << " bind(0, " << i << ") {non_writable, restrict} : " << sbI32 << "\n";
   }
 
   out << "  spirv.func " << fn_sym << "() \"None\" {\n";
@@ -28819,7 +28870,7 @@ std::string build_general_im2col_col2im_spirv_mlir(const compiler::Kernel& kerne
       << "  spirv.GlobalVariable @arg1_u2 bind(0, 1) : " << sbV2I32 << "\n"
       << "  spirv.GlobalVariable @arg1 bind(0, 1) : " << sbI16 << "\n";
   for (std::size_t i = 2U; i < 16U; ++i) {
-    out << "  spirv.GlobalVariable @arg" << i << " bind(0, " << i << ") : " << sbI32 << "\n";
+    out << "  spirv.GlobalVariable @arg" << i << " bind(0, " << i << ") {non_writable, restrict} : " << sbI32 << "\n";
   }
 
   out << "  spirv.func " << fn_sym << "() \"None\" {\n"
@@ -31495,7 +31546,7 @@ std::string build_general_pool2d_spirv_mlir(const compiler::Kernel& kernel) {
       << "  spirv.GlobalVariable @arg3 bind(0, 3) : " << sbI16 << "\n"
       << "  spirv.GlobalVariable @arg3_i32 bind(0, 3) : " << sbI32Arr << "\n";
   for (std::size_t i = 4U; i < 16U; ++i) {
-    out << "  spirv.GlobalVariable @arg" << i << " bind(0, " << i << ") : " << sbI32 << "\n";
+    out << "  spirv.GlobalVariable @arg" << i << " bind(0, " << i << ") {non_writable, restrict} : " << sbI32 << "\n";
   }
 
   out << "  spirv.func " << fn_sym << "() \"None\" {\n"
@@ -38978,7 +39029,7 @@ std::string build_general_rng_spirv_mlir(const compiler::Kernel& kernel) {
       << "  spirv.GlobalVariable @arg2 bind(0, 2) : " << sbI16 << "\n"
       << "  spirv.GlobalVariable @arg3 bind(0, 3) : " << sbI8 << "\n";
   for (std::size_t i = 4U; i < 16U; ++i) {
-    out << "  spirv.GlobalVariable @arg" << i << " bind(0, " << i << ") : " << sbI32 << "\n";
+    out << "  spirv.GlobalVariable @arg" << i << " bind(0, " << i << ") {non_writable, restrict} : " << sbI32 << "\n";
   }
 
   out << "  spirv.func " << fn_sym << "() \"None\" {\n"
@@ -39762,7 +39813,7 @@ std::string build_general_index_spirv_mlir(const compiler::Kernel& kernel) {
       << "  spirv.GlobalVariable @arg3 bind(0, 3) : " << sbI16 << "\n"
       << "  spirv.GlobalVariable @arg3_i32 bind(0, 3) : " << sbI32Arr << "\n";
   for (std::size_t i = 4U; i < 16U; ++i) {
-    out << "  spirv.GlobalVariable @arg" << i << " bind(0, " << i << ") : " << sbI32 << "\n";
+    out << "  spirv.GlobalVariable @arg" << i << " bind(0, " << i << ") {non_writable, restrict} : " << sbI32 << "\n";
   }
 
   out << "  spirv.func " << fn_sym << "() \"None\" {\n"
@@ -43537,12 +43588,12 @@ std::string build_general_lpnorm_f32_spirv_mlir(const compiler::Kernel& kernel) 
       << "  spirv.GlobalVariable @__builtin_var_WorkgroupId__ built_in(\"WorkgroupId\") : !spirv.ptr<vector<3xi32>, Input>\n"
       << "  spirv.GlobalVariable @shRed : " << wgRed << "\n"
       << "  spirv.GlobalVariable @arg0 bind(0, 0) : " << sbF32 << "\n"
-      << "  spirv.GlobalVariable @arg1 bind(0, 1) : " << sbF32 << "\n"
-      << "  spirv.GlobalVariable @arg1_v4 bind(0, 1) : " << sbV4 << "\n"
-      << "  spirv.GlobalVariable @arg2 bind(0, 2) : " << sbI32 << "\n"
-      << "  spirv.GlobalVariable @arg3 bind(0, 3) : " << sbI32 << "\n"
-      << "  spirv.GlobalVariable @arg4 bind(0, 4) : " << sbI32 << "\n"
-      << "  spirv.GlobalVariable @arg5 bind(0, 5) : " << sbI32 << "\n"
+      << "  spirv.GlobalVariable @arg1 bind(0, 1) {non_writable} : " << sbF32 << "\n"
+      << "  spirv.GlobalVariable @arg1_v4 bind(0, 1) {non_writable} : " << sbV4 << "\n"
+      << "  spirv.GlobalVariable @arg2 bind(0, 2) {non_writable, restrict} : " << sbI32 << "\n"
+      << "  spirv.GlobalVariable @arg3 bind(0, 3) {non_writable, restrict} : " << sbI32 << "\n"
+      << "  spirv.GlobalVariable @arg4 bind(0, 4) {non_writable, restrict} : " << sbI32 << "\n"
+      << "  spirv.GlobalVariable @arg5 bind(0, 5) {non_writable, restrict} : " << sbI32 << "\n"
       << "  spirv.func " << fn_sym << "() \"None\" {\n"
       << "    %v_k = spirv.Variable : !spirv.ptr<i32, Function>\n"
       << "    %v_acc = spirv.Variable : !spirv.ptr<f32, Function>\n"
@@ -43950,16 +44001,18 @@ std::string build_general_fused_adam_spirv_mlir(const compiler::Kernel& kernel) 
       << "  spirv.GlobalVariable @__builtin_var_LocalInvocationId__ built_in(\"LocalInvocationId\") : !spirv.ptr<vector<3xi32>, Input>\n"
       << "  spirv.GlobalVariable @__builtin_var_WorkgroupId__ built_in(\"WorkgroupId\") : !spirv.ptr<vector<3xi32>, Input>\n";
   for (std::size_t i = 0U; i < 9U; ++i) {
-    out << "  spirv.GlobalVariable @arg" << i << "_f32 bind(0, " << i << ") : " << sbF32 << "\n"
-        << "  spirv.GlobalVariable @arg" << i << " bind(0, " << i << ") : " << sbI16 << "\n";
+    const bool ro = (i == 1U || i >= 5U);
+    const char* const nw = ro ? " {non_writable}" : "";
+    out << "  spirv.GlobalVariable @arg" << i << "_f32 bind(0, " << i << ")" << nw << " : " << sbF32 << "\n"
+        << "  spirv.GlobalVariable @arg" << i << " bind(0, " << i << ")" << nw << " : " << sbI16 << "\n";
     if (i < 5U) {
-      out << "  spirv.GlobalVariable @arg" << i << "_v4 bind(0, " << i << ") : " << sbV4 << "\n"
-          << "  spirv.GlobalVariable @arg" << i << "_v4i bind(0, " << i << ") : " << sbV4I << "\n"
-          << "  spirv.GlobalVariable @arg" << i << "_v2i bind(0, " << i << ") : " << sbV2I << "\n";
+      out << "  spirv.GlobalVariable @arg" << i << "_v4 bind(0, " << i << ")" << nw << " : " << sbV4 << "\n"
+          << "  spirv.GlobalVariable @arg" << i << "_v4i bind(0, " << i << ")" << nw << " : " << sbV4I << "\n"
+          << "  spirv.GlobalVariable @arg" << i << "_v2i bind(0, " << i << ")" << nw << " : " << sbV2I << "\n";
     }
   }
   for (std::size_t i = 9U; i < 16U; ++i) {
-    out << "  spirv.GlobalVariable @arg" << i << " bind(0, " << i << ") : " << sbI32 << "\n";
+    out << "  spirv.GlobalVariable @arg" << i << " bind(0, " << i << ") {non_writable, restrict} : " << sbI32 << "\n";
   }
   out << "  spirv.func " << fn_sym << "() \"None\" {\n"
       << "    %v_skip = spirv.Variable : !spirv.ptr<i1, Function>\n"
@@ -44850,7 +44903,7 @@ std::string build_general_bwd_elem_spirv_mlir(const compiler::Kernel& kernel, bo
     }
   }
   for (std::size_t i = 4U; i < 7U; ++i) {
-    out << "  spirv.GlobalVariable @arg" << i << " bind(0, " << i << ") : " << sbI32 << "\n";
+    out << "  spirv.GlobalVariable @arg" << i << " bind(0, " << i << ") {non_writable, restrict} : " << sbI32 << "\n";
   }
   out << "  spirv.func " << fn_sym << "() \"None\" {\n"
       << "    %v_out = spirv.Variable : !spirv.ptr<f32, Function>\n"
@@ -49749,17 +49802,18 @@ std::string build_general_norm_spirv_mlir(const compiler::Kernel& kernel, bool i
       << "  spirv.GlobalVariable @shX : " << wgX << "\n"
       << "  spirv.GlobalVariable @shRed : " << wgRed << "\n";
   for (std::size_t i = 0U; i < 4U; ++i) {
-    out << "  spirv.GlobalVariable @arg" << i << " bind(0, " << i << ") : " << sbElem << "\n"
-        << "  spirv.GlobalVariable @arg" << i << "_v bind(0, " << i << ") : " << sbVec << "\n";
+    const char* const nw = (i >= 2U) ? " {non_writable}" : "";
+    out << "  spirv.GlobalVariable @arg" << i << " bind(0, " << i << ")" << nw << " : " << sbElem << "\n"
+        << "  spirv.GlobalVariable @arg" << i << "_v bind(0, " << i << ")" << nw << " : " << sbVec << "\n";
     if (is_16bit) {
-      out << "  spirv.GlobalVariable @arg" << i << "_v8 bind(0, " << i << ") : " << sbVec8 << "\n";
+      out << "  spirv.GlobalVariable @arg" << i << "_v8 bind(0, " << i << ")" << nw << " : " << sbVec8 << "\n";
     }
   }
-  out << "  spirv.GlobalVariable @arg4 bind(0, 4) : " << sbI32 << "\n"
-      << "  spirv.GlobalVariable @arg5 bind(0, 5) : " << sbScalarF32 << "\n"
-      << "  spirv.GlobalVariable @arg6 bind(0, 6) : " << sbI32 << "\n"
-      << "  spirv.GlobalVariable @arg7 bind(0, 7) : " << sbI32 << "\n"
-      << "  spirv.GlobalVariable @arg8 bind(0, 8) : " << sbI32 << "\n"
+  out << "  spirv.GlobalVariable @arg4 bind(0, 4) {non_writable, restrict} : " << sbI32 << "\n"
+      << "  spirv.GlobalVariable @arg5 bind(0, 5) {non_writable, restrict} : " << sbScalarF32 << "\n"
+      << "  spirv.GlobalVariable @arg6 bind(0, 6) {non_writable, restrict} : " << sbI32 << "\n"
+      << "  spirv.GlobalVariable @arg7 bind(0, 7) {non_writable, restrict} : " << sbI32 << "\n"
+      << "  spirv.GlobalVariable @arg8 bind(0, 8) {non_writable, restrict} : " << sbI32 << "\n"
       << "  spirv.func " << fn_sym << "() \"None\" {\n"
       << "    %v_j = spirv.Variable : !spirv.ptr<i32, Function>\n"
       << "    %v_acc = spirv.Variable : !spirv.ptr<f32, Function>\n"
@@ -51134,9 +51188,9 @@ std::string build_general_softmax_spirv_mlir(const compiler::Kernel& kernel, boo
       << "  spirv.GlobalVariable @arg0_v bind(0, 0) : " << sbVec << "\n"
       << "  spirv.GlobalVariable @arg1 bind(0, 1) : " << sbElem << "\n"
       << "  spirv.GlobalVariable @arg1_v bind(0, 1) : " << sbVec << "\n"
-      << "  spirv.GlobalVariable @arg2 bind(0, 2) : " << sbI32 << "\n"
-      << "  spirv.GlobalVariable @arg3 bind(0, 3) : " << sbI32 << "\n"
-      << "  spirv.GlobalVariable @arg4 bind(0, 4) : " << sbI32 << "\n"
+      << "  spirv.GlobalVariable @arg2 bind(0, 2) {non_writable, restrict} : " << sbI32 << "\n"
+      << "  spirv.GlobalVariable @arg3 bind(0, 3) {non_writable, restrict} : " << sbI32 << "\n"
+      << "  spirv.GlobalVariable @arg4 bind(0, 4) {non_writable, restrict} : " << sbI32 << "\n"
       << "  spirv.func " << fn_sym << "() \"None\" {\n"
       << "    %v_j = spirv.Variable : !spirv.ptr<i32, Function>\n"
       << "    %v_m = spirv.Variable : !spirv.ptr<f32, Function>\n"
@@ -52238,9 +52292,9 @@ std::string build_general_softmax_bwd_spirv_mlir(const compiler::Kernel& kernel,
       << "  spirv.GlobalVariable @arg1_v bind(0, 1) : " << sbVec << "\n"
       << "  spirv.GlobalVariable @arg2 bind(0, 2) : " << sbElem << "\n"
       << "  spirv.GlobalVariable @arg2_v bind(0, 2) : " << sbVec << "\n"
-      << "  spirv.GlobalVariable @arg3 bind(0, 3) : " << sbI32 << "\n"
-      << "  spirv.GlobalVariable @arg4 bind(0, 4) : " << sbI32 << "\n"
-      << "  spirv.GlobalVariable @arg5 bind(0, 5) : " << sbI32 << "\n"
+      << "  spirv.GlobalVariable @arg3 bind(0, 3) {non_writable, restrict} : " << sbI32 << "\n"
+      << "  spirv.GlobalVariable @arg4 bind(0, 4) {non_writable, restrict} : " << sbI32 << "\n"
+      << "  spirv.GlobalVariable @arg5 bind(0, 5) {non_writable, restrict} : " << sbI32 << "\n"
       << "  spirv.func " << fn_sym << "() \"None\" {\n"
       << "    %v_j = spirv.Variable : !spirv.ptr<i32, Function>\n"
       << "    %v_acc = spirv.Variable : !spirv.ptr<f64, Function>\n"
@@ -53086,12 +53140,12 @@ std::string build_general_nll_loss_spirv_mlir(const compiler::Kernel& kernel, bo
       << "  spirv.GlobalVariable @arg0_v bind(0, 0) : " << sbVec << "\n"
       << "  spirv.GlobalVariable @arg1 bind(0, 1) : " << sbVal << "\n"
       << "  spirv.GlobalVariable @arg2 bind(0, 2) : " << sbVal << "\n"
-      << "  spirv.GlobalVariable @arg3 bind(0, 3) : " << sbI32Arr << "\n"
-      << "  spirv.GlobalVariable @arg4 bind(0, 4) : " << sbVal << "\n"
-      << "  spirv.GlobalVariable @arg5 bind(0, 5) : " << sbI32 << "\n"
-      << "  spirv.GlobalVariable @arg6 bind(0, 6) : " << sbI32 << "\n"
-      << "  spirv.GlobalVariable @arg7 bind(0, 7) : " << sbI32 << "\n"
-      << "  spirv.GlobalVariable @arg8 bind(0, 8) : " << sbI32 << "\n"
+      << "  spirv.GlobalVariable @arg3 bind(0, 3) {non_writable, restrict} : " << sbI32Arr << "\n"
+      << "  spirv.GlobalVariable @arg4 bind(0, 4) {non_writable, restrict} : " << sbVal << "\n"
+      << "  spirv.GlobalVariable @arg5 bind(0, 5) {non_writable, restrict} : " << sbI32 << "\n"
+      << "  spirv.GlobalVariable @arg6 bind(0, 6) {non_writable, restrict} : " << sbI32 << "\n"
+      << "  spirv.GlobalVariable @arg7 bind(0, 7) {non_writable, restrict} : " << sbI32 << "\n"
+      << "  spirv.GlobalVariable @arg8 bind(0, 8) {non_writable, restrict} : " << sbI32 << "\n"
       << "  spirv.func " << fn_sym << "() \"None\" {\n"
       << "    %v_ri = spirv.Variable : !spirv.ptr<i32, Function>\n"
       << "    %v_ls = spirv.Variable : !spirv.ptr<f64, Function>\n"
@@ -53639,16 +53693,16 @@ std::string build_general_norm_bwd_spirv_mlir(const compiler::Kernel& kernel, bo
   if (is_16bit) {
     out << "  spirv.GlobalVariable @arg3_v8 bind(0, 3) : !spirv.ptr<!spirv.struct<(!spirv.rtarray<vector<4xi32>, stride=16> [0])>, StorageBuffer>\n";
   }
-  out << "  spirv.GlobalVariable @arg4 bind(0, 4) : " << sbVal << "\n"
-      << "  spirv.GlobalVariable @arg4_v bind(0, 4) : " << sbVec << "\n";
+  out << "  spirv.GlobalVariable @arg4 bind(0, 4) {non_writable} : " << sbVal << "\n"
+      << "  spirv.GlobalVariable @arg4_v bind(0, 4) {non_writable} : " << sbVec << "\n";
   if (is_16bit) {
-    out << "  spirv.GlobalVariable @arg4_f32 bind(0, 4) : " << sbF32 << "\n";
+    out << "  spirv.GlobalVariable @arg4_f32 bind(0, 4) {non_writable} : " << sbF32 << "\n";
   }
-  out << "  spirv.GlobalVariable @arg5 bind(0, 5) : " << sbI32 << "\n"
-      << "  spirv.GlobalVariable @arg6 bind(0, 6) : " << sbI32 << "\n"
-      << "  spirv.GlobalVariable @arg7 bind(0, 7) : " << sbScalarF32 << "\n"
-      << "  spirv.GlobalVariable @arg8 bind(0, 8) : " << sbI32 << "\n"
-      << "  spirv.GlobalVariable @arg9 bind(0, 9) : " << sbI32 << "\n"
+  out << "  spirv.GlobalVariable @arg5 bind(0, 5) {non_writable, restrict} : " << sbI32 << "\n"
+      << "  spirv.GlobalVariable @arg6 bind(0, 6) {non_writable, restrict} : " << sbI32 << "\n"
+      << "  spirv.GlobalVariable @arg7 bind(0, 7) {non_writable, restrict} : " << sbScalarF32 << "\n"
+      << "  spirv.GlobalVariable @arg8 bind(0, 8) {non_writable, restrict} : " << sbI32 << "\n"
+      << "  spirv.GlobalVariable @arg9 bind(0, 9) {non_writable, restrict} : " << sbI32 << "\n"
       << "  spirv.func " << fn_sym << "() \"None\" {\n"
       << "    %v_j = spirv.Variable : !spirv.ptr<i32, Function>\n"
       << "    %v_r = spirv.Variable : !spirv.ptr<i32, Function>\n"
@@ -56388,7 +56442,7 @@ std::string build_general_cdist_spirv_mlir(const compiler::Kernel& kernel) {
       << "  spirv.GlobalVariable @arg3_f32 bind(0, 3) : " << sbF32 << "\n"
       << "  spirv.GlobalVariable @arg3 bind(0, 3) : " << sbI16 << "\n";
   for (std::size_t i = 4U; i < 16U; ++i) {
-    out << "  spirv.GlobalVariable @arg" << i << " bind(0, " << i << ") : " << sbI32 << "\n";
+    out << "  spirv.GlobalVariable @arg" << i << " bind(0, " << i << ") {non_writable, restrict} : " << sbI32 << "\n";
   }
 
   out << "  spirv.func " << fn_sym << "() \"None\" {\n"
@@ -57358,8 +57412,8 @@ std::string build_general_act_spirv_mlir(const compiler::Kernel& kernel, bool is
     out << "  spirv.GlobalVariable @arg0_v8 bind(0, 0) : " << sbV8 << "\n"
         << "  spirv.GlobalVariable @arg1_v8 bind(0, 1) : " << sbV8 << "\n";
   }
-  out << "  spirv.GlobalVariable @arg2 bind(0, 2) : " << sbI32 << "\n"
-      << "  spirv.GlobalVariable @arg3 bind(0, 3) : " << sbI32 << "\n"
+  out << "  spirv.GlobalVariable @arg2 bind(0, 2) {non_writable, restrict} : " << sbI32 << "\n"
+      << "  spirv.GlobalVariable @arg3 bind(0, 3) {non_writable, restrict} : " << sbI32 << "\n"
       << "  spirv.func " << fn_sym << "() \"None\" {\n"
       << "    %v_o0 = spirv.Variable : !spirv.ptr<f32, Function>\n"
       << "    %v_o1 = spirv.Variable : !spirv.ptr<f32, Function>\n"
@@ -57798,8 +57852,8 @@ std::string build_general_cast_16b_spirv_mlir(const compiler::Kernel& kernel, bo
     out << "  spirv.GlobalVariable @arg0 bind(0, 0) : " << sbI16 << "\n"
         << "  spirv.GlobalVariable @arg0_v2 bind(0, 0) : " << sbV2I << "\n"
         << "  spirv.GlobalVariable @arg0_v4 bind(0, 0) : " << sbV4I << "\n"
-        << "  spirv.GlobalVariable @arg1 bind(0, 1) : " << sbF32 << "\n"
-        << "  spirv.GlobalVariable @arg1_v4 bind(0, 1) : " << sbV4F << "\n";
+        << "  spirv.GlobalVariable @arg1 bind(0, 1) {non_writable} : " << sbF32 << "\n"
+        << "  spirv.GlobalVariable @arg1_v4 bind(0, 1) {non_writable} : " << sbV4F << "\n";
   } else {
     out << "  spirv.GlobalVariable @arg0 bind(0, 0) : " << sbF32 << "\n"
         << "  spirv.GlobalVariable @arg0_v4 bind(0, 0) : " << sbV4F << "\n"
@@ -57808,8 +57862,8 @@ std::string build_general_cast_16b_spirv_mlir(const compiler::Kernel& kernel, bo
         << "  spirv.GlobalVariable @arg1_v2 bind(0, 1) {non_writable} : " << sbV2I << "\n"
         << "  spirv.GlobalVariable @arg1_v4 bind(0, 1) {non_writable} : " << sbV4I << "\n";
   }
-  out << "  spirv.GlobalVariable @arg2 bind(0, 2)" << (f32_to_16b ? "" : " {non_writable, restrict}") << " : " << sbI32 << "\n"
-      << "  spirv.GlobalVariable @arg3 bind(0, 3)" << (f32_to_16b ? "" : " {non_writable, restrict}") << " : " << sbI32 << "\n"
+  out << "  spirv.GlobalVariable @arg2 bind(0, 2) {non_writable, restrict} : " << sbI32 << "\n"
+      << "  spirv.GlobalVariable @arg3 bind(0, 3) {non_writable, restrict} : " << sbI32 << "\n"
       << "  spirv.func " << fn_sym << "() \"None\" {\n";
   if (f32_to_16b) {
     out << "    %v_sp_f = spirv.Variable : !spirv.ptr<f32, Function>\n"
@@ -58256,7 +58310,7 @@ std::string build_general_strided_copy_spirv_mlir(const compiler::Kernel& kernel
       << "  spirv.GlobalVariable @arg1 bind(0, 1) : " << sbBuf << "\n"
       << "  spirv.GlobalVariable @arg1_v4 bind(0, 1) : " << sbV4I << "\n";
   for (std::size_t i = 2U; i < 16U; ++i) {
-    out << "  spirv.GlobalVariable @arg" << i << " bind(0, " << i << ") : " << sbI32 << "\n";
+    out << "  spirv.GlobalVariable @arg" << i << " bind(0, " << i << ") {non_writable, restrict} : " << sbI32 << "\n";
   }
   out << "  spirv.func " << fn_sym << "() \"None\" {\n"
       << "    %v_d = spirv.Variable : !spirv.ptr<i32, Function>\n"
@@ -58816,7 +58870,7 @@ std::string build_general_gemv_decode_spirv_mlir(const compiler::Kernel& kernel)
       << "  spirv.GlobalVariable @arg3_f16 bind(0, 3) : " << sbF16 << "\n"
       << "  spirv.GlobalVariable @arg3 bind(0, 3) : " << sbI16 << "\n";
   for (std::size_t i = 4U; i < 16U; ++i) {
-    out << "  spirv.GlobalVariable @arg" << i << " bind(0, " << i << ") : " << sbI32 << "\n";
+    out << "  spirv.GlobalVariable @arg" << i << " bind(0, " << i << ") {non_writable, restrict} : " << sbI32 << "\n";
   }
 
   out << "  spirv.func " << fn_sym << "() \"None\" {\n";
@@ -60525,11 +60579,11 @@ std::string build_general_embedding_bwd_spirv_mlir(const compiler::Kernel& kerne
       << "  spirv.GlobalVariable @sh_m : " << wgM << "\n"
       << "  spirv.GlobalVariable @sh_any : " << wgAny << "\n"
       << "  spirv.GlobalVariable @arg0 bind(0, 0) : " << sbF << "\n"
-      << "  spirv.GlobalVariable @arg1 bind(0, 1) : " << sbF << "\n"
-      << "  spirv.GlobalVariable @arg2 bind(0, 2) : " << sbI32A << "\n"
-      << "  spirv.GlobalVariable @arg2_v4 bind(0, 2) : " << sbV4I << "\n";
+      << "  spirv.GlobalVariable @arg1 bind(0, 1) {non_writable} : " << sbF << "\n"
+      << "  spirv.GlobalVariable @arg2 bind(0, 2) {non_writable} : " << sbI32A << "\n"
+      << "  spirv.GlobalVariable @arg2_v4 bind(0, 2) {non_writable} : " << sbV4I << "\n";
   for (std::size_t i = 3U; i < 7U; ++i) {
-    out << "  spirv.GlobalVariable @arg" << i << " bind(0, " << i << ") : " << sbI32 << "\n";
+    out << "  spirv.GlobalVariable @arg" << i << " bind(0, " << i << ") {non_writable, restrict} : " << sbI32 << "\n";
   }
 
   auto emit_load_f = [&](const std::string& pfx, const std::string& idx_ssa,
@@ -68908,7 +68962,7 @@ std::string build_general_elem_16b_spirv_mlir(const compiler::Kernel& kernel, bo
         << "  spirv.GlobalVariable @arg" << i << "_v4 bind(0, " << i << ") : " << sbV4I << "\n";
   }
   for (std::size_t i = 3U; i < 6U; ++i) {
-    out << "  spirv.GlobalVariable @arg" << i << " bind(0, " << i << ") : " << sbI32 << "\n";
+    out << "  spirv.GlobalVariable @arg" << i << " bind(0, " << i << ") {non_writable, restrict} : " << sbI32 << "\n";
   }
   out << "  spirv.func " << fn_sym << "() \"None\" {\n"
       << "    %c0 = spirv.Constant 0 : i32\n"
