@@ -1910,23 +1910,32 @@ mf_backend_status_v1 UniQueue::wait_timeline_locked(std::uint64_t target_timelin
       prof = &wait_profiles_[victim];
       prof->key = batch_key;
       prof->streak = 0U;
+      prof->oversleeps = 0U;
       prof->ema_ns = 0U;
       prof->last_use = tick;
     }
   }
 
-  auto update_wait_ema = [&](std::uint64_t dt_ns, bool overslept) {
+  auto update_wait_ema = [&](std::uint64_t dt_ns, bool overslept, bool after_presleep_wait) {
     if (prof == nullptr) {
       return;
     }
     if (overslept) {
       prof->ema_ns = (prof->ema_ns * 7U) >> 3U;
-      if (prof->streak > 2U) {
+      if (prof->oversleeps < 64U) {
+        ++prof->oversleeps;
+      }
+      // Require sustained oversleeps before disabling pre-sleep; avoids sawtooth oscillation
+      // into 200 us spin timeout + vkWaitSemaphores after a single jitter spike.
+      if (prof->oversleeps >= 3U && prof->streak > 2U) {
         prof->streak = 2U;
       }
       return;
     }
-    if (prof->ema_ns == 0U || dt_ns < (prof->ema_ns >> 1U) || dt_ns > (prof->ema_ns << 1U)) {
+    prof->oversleeps = 0U;
+    const std::uint64_t hi_thresh =
+        after_presleep_wait ? (prof->ema_ns << 2U) : (prof->ema_ns << 1U);
+    if (prof->ema_ns == 0U || dt_ns < (prof->ema_ns >> 1U) || dt_ns > hi_thresh) {
       prof->ema_ns = dt_ns;
       prof->streak = 1U;
     } else {
@@ -1937,8 +1946,8 @@ mf_backend_status_v1 UniQueue::wait_timeline_locked(std::uint64_t target_timelin
     }
   };
 
+  bool did_presleep = false;
   if (cur_spin_us > 0U && can_use_host_fence) {
-    bool did_presleep = false;
     bool skip_spin = false;
     std::uint64_t spin_ns =
         std::min<std::uint64_t>(static_cast<std::uint64_t>(cur_spin_us) * 1000ULL, eff_timeout);
@@ -1952,7 +1961,7 @@ mf_backend_status_v1 UniQueue::wait_timeline_locked(std::uint64_t target_timelin
         // poll fence_mapped_ (eliminating DRM IRQ / futex / C-state exit latency).
         const std::uint64_t lead_ns =
             (prof->ema_ns <= 10000000ULL)
-                ? std::clamp<std::uint64_t>(prof->ema_ns >> 4U, 200000ULL, 400000ULL)
+                ? std::clamp<std::uint64_t>(prof->ema_ns >> 4U, 200000ULL, 500000ULL)
                 : std::clamp<std::uint64_t>(prof->ema_ns >> 5U, 400000ULL, 1200000ULL);
         const std::uint64_t sleep_ns =
             std::min<std::uint64_t>(prof->ema_ns - lead_ns, eff_timeout >> 1U);
@@ -1966,8 +1975,14 @@ mf_backend_status_v1 UniQueue::wait_timeline_locked(std::uint64_t target_timelin
           std::this_thread::sleep_for(std::chrono::nanoseconds(sleep_ns));
 #endif
           did_presleep = true;
+          // Scale jitter spin margin above lead_ns so burst jitter on steady 0.5-10 ms batches
+          // (e.g. 1.5->2.2 ms layers, 6.3->7.5 ms lm_head) avoids vkWaitSemaphores latency
+          // without adding spin on steady hits or spinning forever on long (>10 ms) batches.
           const std::uint64_t min_spin_ns =
-              (prof->ema_ns <= 10000000ULL) ? 600000ULL : (lead_ns << 1U);
+              (prof->ema_ns <= 10000000ULL)
+                  ? (lead_ns +
+                     std::clamp<std::uint64_t>(prof->ema_ns >> 1U, 700000ULL, 1500000ULL))
+                  : (lead_ns << 1U);
           spin_ns = std::min<std::uint64_t>(std::max<std::uint64_t>(spin_ns, min_spin_ns),
                                             eff_timeout);
         }
@@ -1987,7 +2002,7 @@ mf_backend_status_v1 UniQueue::wait_timeline_locked(std::uint64_t target_timelin
           const auto done_t = std::chrono::steady_clock::now();
           const std::uint64_t dt_ns = static_cast<std::uint64_t>(
               std::chrono::duration_cast<std::chrono::nanoseconds>(done_t - wait_t0).count());
-          update_wait_ema(dt_ns, did_presleep && iter == 0U);
+          update_wait_ema(dt_ns, did_presleep && iter == 0U, false);
           device_.completed_work_items.store(
               device_.committed_work_items.load(std::memory_order_relaxed),
               std::memory_order_relaxed);
@@ -2041,7 +2056,7 @@ mf_backend_status_v1 UniQueue::wait_timeline_locked(std::uint64_t target_timelin
     const auto done_t = std::chrono::steady_clock::now();
     const std::uint64_t dt_ns = static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(done_t - wait_t0).count());
-    update_wait_ema(dt_ns, false);
+    update_wait_ema(dt_ns, false, did_presleep);
     if (target_timeline > completed_timeline_) {
       completed_timeline_ = target_timeline;
     }

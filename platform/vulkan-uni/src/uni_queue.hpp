@@ -316,6 +316,7 @@ private:
   struct WaitProfile {
     std::uint32_t key = 0U;
     std::uint32_t streak = 0U;
+    std::uint32_t oversleeps = 0U;
     std::uint64_t ema_ns = 0U;
     std::uint64_t last_use = 0U;
   };
