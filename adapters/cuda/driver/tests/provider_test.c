@@ -15890,6 +15890,49 @@ int main(void) {
           free(h_in);
           free(h_out);
         }
+
+        /* (j) Batch 128: memset temporal (< 8 MiB) vs AVX2 NT (>= 8 MiB) unaligned byte-exact. */
+        {
+          const size_t small_sz = (size_t)(4U * 1024U * 1024U + 19U);
+          const size_t large_sz = (size_t)(8U * 1024U * 1024U + 37U);
+          CUdeviceptr d_ms = (CUdeviceptr)0;
+          uint8_t* h_chk = (uint8_t*)malloc(large_sz);
+          size_t bi = (size_t)0;
+          int ok_small = 1;
+          int ok_large = 1;
+          MF_TEST_REQUIRE(h_chk != (uint8_t*)0 &&
+                              cuMemAlloc_v2(&d_ms, large_sz + (size_t)64U) == CUDA_SUCCESS,
+                          557);
+          (void)memset(h_chk, 0, large_sz);
+          MF_TEST_REQUIRE(cuMemsetD8Async(d_ms + (CUdeviceptr)11U, 0x5CU, small_sz, st122) ==
+                                  CUDA_SUCCESS &&
+                              cuStreamSynchronize(st122) == CUDA_SUCCESS &&
+                              cuMemcpyDtoH_v2(h_chk, d_ms + (CUdeviceptr)11U, small_sz) ==
+                                  CUDA_SUCCESS,
+                          557);
+          for (bi = (size_t)0; bi < small_sz; ++bi) {
+            if (h_chk[bi] != (uint8_t)0x5CU) {
+              ok_small = 0;
+              break;
+            }
+          }
+          (void)memset(h_chk, 0, large_sz);
+          MF_TEST_REQUIRE(ok_small != 0 &&
+                              cuMemsetD8Async(d_ms + (CUdeviceptr)13U, 0xC3U, large_sz, st122) ==
+                                  CUDA_SUCCESS &&
+                              cuStreamSynchronize(st122) == CUDA_SUCCESS &&
+                              cuMemcpyDtoH_v2(h_chk, d_ms + (CUdeviceptr)13U, large_sz) ==
+                                  CUDA_SUCCESS,
+                          557);
+          for (bi = (size_t)0; bi < large_sz; ++bi) {
+            if (h_chk[bi] != (uint8_t)0xC3U) {
+              ok_large = 0;
+              break;
+            }
+          }
+          MF_TEST_REQUIRE(ok_large != 0 && cuMemFree_v2(d_ms) == CUDA_SUCCESS, 557);
+          free(h_chk);
+        }
       }
     }
 

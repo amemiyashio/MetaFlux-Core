@@ -1088,7 +1088,8 @@ static CUresult mf_cuda_copy_impl(uint32_t direction, CUdeviceptr destination_de
     }
   }
   /* 4-slot 16 MiB registered memfd H2D staging ring with bump-allocator packing:
-     - Uses AVX2 non-temporal streaming stores/fills for >= 1 MiB to avoid RFO & L3 thrash.
+     - Uses temporal memset for < 8 MiB (zero source RFO; stays L3-warm for daemon reads) and
+       AVX2 non-temporal streaming stores for copies >= 1 MiB / fills >= 8 MiB.
      - Prefers registered kHostMemory memfd (avoiding process_vm_readv double-copy for async).
      - Async H2D & staged memset: packs 1 B .. 16 MiB into active slot at 64B alignment.
      - Sync H2D uses direct_host_copy (single 8-thread daemon pass, zero staging copy) when
@@ -1235,7 +1236,8 @@ static CUresult mf_cuda_copy_impl(uint32_t direction, CUdeviceptr destination_de
           uint8_t* stage_dst = (uint8_t*)slot->payload.mapping + stage_offset;
           if (fill_mode != UINT32_C(0)) {
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-            if ((uint64_t)bytes >= MF_CUDA_H2D_STAGE_MIN_BYTES && mf_cuda_cpu_supports_avx2() != 0) {
+            if ((uint64_t)bytes >= (UINT64_C(8) * UINT64_C(1024) * UINT64_C(1024)) &&
+                mf_cuda_cpu_supports_avx2() != 0) {
               mf_cuda_fill_avx2_nt(stage_dst, fill_byte, bytes);
             } else
 #endif
