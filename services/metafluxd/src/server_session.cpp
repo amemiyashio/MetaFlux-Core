@@ -2932,8 +2932,14 @@ void Session::enqueue_prefetch_candidates(
         --pf_wide_cooldown_enqueues_;
       }
       if (pf_window_enqueued_ >= UINT64_C(32)) {
-        if (pf_window_cancels_ * UINT64_C(8) >= pf_window_enqueued_) {
-          pf_wide_cooldown_enqueues_ = UINT64_C(64);
+        if (pf_window_cancels_ * UINT64_C(10) >= pf_window_enqueued_) {
+          pf_wide_cooldown_enqueues_ = UINT64_C(64) * pf_wide_backoff_mult_;
+          pf_wide_backoff_mult_ =
+              std::min<std::uint64_t>(pf_wide_backoff_mult_ * UINT64_C(2), UINT64_C(8));
+        } else if (pf_window_cancels_ == 0U && pf_wide_cooldown_enqueues_ == 0U &&
+                   pf_wide_backoff_mult_ > UINT64_C(1)) {
+          pf_wide_backoff_mult_ =
+              std::max<std::uint64_t>(UINT64_C(1), pf_wide_backoff_mult_ / UINT64_C(2));
         }
         pf_window_enqueued_ = 0U;
         pf_window_cancels_ = 0U;
@@ -3480,10 +3486,12 @@ void Session::record_prefetch_cancels(std::uint64_t cancels) noexcept {
   }
   tier_stats_.l3_prefetch_cancels += cancels;
   pf_window_cancels_ += cancels;
-  if (cancels >= UINT64_C(4) ||
-      (pf_window_enqueued_ >= UINT64_C(16) &&
-       pf_window_cancels_ * UINT64_C(8) >= pf_window_enqueued_)) {
-    pf_wide_cooldown_enqueues_ = UINT64_C(64);
+  if (cancels >= UINT64_C(2) ||
+      (pf_window_enqueued_ >= UINT64_C(8) &&
+       pf_window_cancels_ * UINT64_C(10) >= pf_window_enqueued_)) {
+    pf_wide_cooldown_enqueues_ = UINT64_C(64) * pf_wide_backoff_mult_;
+    pf_wide_backoff_mult_ =
+        std::min<std::uint64_t>(pf_wide_backoff_mult_ * UINT64_C(2), UINT64_C(8));
     pf_window_enqueued_ = 0U;
     pf_window_cancels_ = 0U;
   }
