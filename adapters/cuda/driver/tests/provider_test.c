@@ -15759,12 +15759,13 @@ int main(void) {
                                          p_fp2, (void**)0) == CUDA_SUCCESS &&
                               mf_test_copy_latest_arg_block(&fixture, &b_hdr, b_ent) != 0 &&
                               b_hdr.entry_count == UINT32_C(16) &&
-                              /* Latest subphase is dv scatter (dst=bdv BSHD, src=BHSD). */
+                              /* Latest subphase is dv scatter (dst=bdv BSHD, src=BHSD),
+                                 packed 2x u16 -> u32 (strides halved). */
                               b_ent[0].object_id != UINT64_C(0) &&
-                              b_ent[9].value == UINT64_C(64) &&
-                              b_ent[10].value == UINT64_C(512) &&
-                              b_ent[13].value == UINT64_C(65536) &&
-                              b_ent[14].value == UINT64_C(64) &&
+                              b_ent[9].value == UINT64_C(32) &&
+                              b_ent[10].value == UINT64_C(256) &&
+                              b_ent[13].value == UINT64_C(32768) &&
+                              b_ent[14].value == UINT64_C(32) &&
                               cuMemFree_v2(bq) == CUDA_SUCCESS &&
                               cuMemFree_v2(bk) == CUDA_SUCCESS &&
                               cuMemFree_v2(bv) == CUDA_SUCCESS &&
@@ -16440,7 +16441,7 @@ int main(void) {
           (void)memset(m1, 0, sizeof(m1));
           (void)memcpy(m1 + 0U, &pp, 8U);
           (void)memcpy(m1 + 110U * 8U, &n_el, 8U);
-          (void)memcpy(m1 + 120U * 8U + 320U, &c0, 4U);
+          (void)memcpy(m1 + 220U * 8U + 320U, &c0, 4U);
           (void)memset(m2, 0, sizeof(m2));
           (void)memcpy(m2 + 0U, &mp, 8U);
           (void)memcpy(m2 + 64U * 8U, &gp, 8U);
