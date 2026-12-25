@@ -15832,6 +15832,64 @@ int main(void) {
                                       rel_before,
                           555);
         }
+
+        /* (i) Batch 127: >= 1 MiB AVX2 non-temporal staged async H2D/memset (unaligned src &
+           tail bytes) and direct_host_copy sync H2D byte-exact roundtrip. */
+        {
+          const size_t nt_bytes = (size_t)1048576U + (size_t)37U;
+          const size_t alloc_bytes = nt_bytes + (size_t)64U;
+          CUdeviceptr d_nt = (CUdeviceptr)0;
+          uint8_t* h_in = (uint8_t*)malloc(nt_bytes + (size_t)16U);
+          uint8_t* h_out = (uint8_t*)calloc(1U, nt_bytes);
+          size_t bi = (size_t)0;
+          int ok_copy = 1;
+          int ok_fill = 1;
+          MF_TEST_REQUIRE(h_in != (uint8_t*)0 && h_out != (uint8_t*)0 &&
+                              cuMemAlloc_v2(&d_nt, alloc_bytes) == CUDA_SUCCESS,
+                          556);
+          for (bi = (size_t)0; bi < nt_bytes; ++bi) {
+            h_in[bi + (size_t)3U] = (uint8_t)((bi * (size_t)37U + (size_t)11U) & (size_t)0xFFU);
+          }
+          MF_TEST_REQUIRE(cuMemcpyHtoDAsync_v2(d_nt, h_in + (size_t)3U, nt_bytes, st122) ==
+                                  CUDA_SUCCESS &&
+                              cuStreamSynchronize(st122) == CUDA_SUCCESS &&
+                              cuMemcpyDtoH_v2(h_out, d_nt, nt_bytes) == CUDA_SUCCESS,
+                          556);
+          for (bi = (size_t)0; bi < nt_bytes; ++bi) {
+            if (h_out[bi] != h_in[bi + (size_t)3U]) {
+              ok_copy = 0;
+              break;
+            }
+          }
+          (void)memset(h_out, 0, nt_bytes);
+          MF_TEST_REQUIRE(ok_copy != 0 &&
+                              cuMemcpyHtoD_v2(d_nt, h_in + (size_t)3U, nt_bytes) == CUDA_SUCCESS &&
+                              cuMemcpyDtoH_v2(h_out, d_nt, nt_bytes) == CUDA_SUCCESS,
+                          556);
+          for (bi = (size_t)0; bi < nt_bytes; ++bi) {
+            if (h_out[bi] != h_in[bi + (size_t)3U]) {
+              ok_copy = 0;
+              break;
+            }
+          }
+          (void)memset(h_out, 0, nt_bytes);
+          MF_TEST_REQUIRE(ok_copy != 0 &&
+                              cuMemsetD8Async(d_nt + (CUdeviceptr)7U, 0xA7U, nt_bytes - (size_t)19U,
+                                              st122) == CUDA_SUCCESS &&
+                              cuStreamSynchronize(st122) == CUDA_SUCCESS &&
+                              cuMemcpyDtoH_v2(h_out, d_nt + (CUdeviceptr)7U,
+                                              nt_bytes - (size_t)19U) == CUDA_SUCCESS,
+                          556);
+          for (bi = (size_t)0; bi < nt_bytes - (size_t)19U; ++bi) {
+            if (h_out[bi] != (uint8_t)0xA7U) {
+              ok_fill = 0;
+              break;
+            }
+          }
+          MF_TEST_REQUIRE(ok_fill != 0 && cuMemFree_v2(d_nt) == CUDA_SUCCESS, 556);
+          free(h_in);
+          free(h_out);
+        }
       }
     }
 

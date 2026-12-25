@@ -5,6 +5,9 @@
 #include "provider_internal.h"
 
 #include <sys/mman.h>
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#endif
 
 static CUresult mf_cuda_memory_control_status(uint32_t control_status) {
   switch (control_status) {
@@ -822,6 +825,82 @@ CUresult cuPointerGetAttributes(unsigned int numAttributes, CUpointer_attribute*
   return CUDA_SUCCESS;
 }
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+static int mf_cuda_cpu_supports_avx2(void) {
+  static atomic_int cached = -1;
+  int v = atomic_load_explicit(&cached, memory_order_relaxed);
+  if (v < 0) {
+    v = __builtin_cpu_supports("avx2") != 0 ? 1 : 0;
+    atomic_store_explicit(&cached, v, memory_order_relaxed);
+  }
+  return v;
+}
+
+__attribute__((target("avx2"))) static void mf_cuda_copy_avx2_nt(uint8_t* dst, const uint8_t* src,
+                                                                 size_t bytes) {
+  size_t i = (size_t)0;
+  const uintptr_t mis = (uintptr_t)dst & (uintptr_t)31U;
+  if (mis != (uintptr_t)0) {
+    size_t lead = (size_t)32U - (size_t)mis;
+    if (lead > bytes) {
+      lead = bytes;
+    }
+    (void)memcpy(dst, src, lead);
+    dst += lead;
+    src += lead;
+    bytes -= lead;
+  }
+  for (; i + (size_t)128U <= bytes; i += (size_t)128U) {
+    const __m256i v0 = _mm256_loadu_si256((const __m256i*)(const void*)(src + i));
+    const __m256i v1 = _mm256_loadu_si256((const __m256i*)(const void*)(src + i + (size_t)32U));
+    const __m256i v2 = _mm256_loadu_si256((const __m256i*)(const void*)(src + i + (size_t)64U));
+    const __m256i v3 = _mm256_loadu_si256((const __m256i*)(const void*)(src + i + (size_t)96U));
+    _mm256_stream_si256((__m256i*)(void*)(dst + i), v0);
+    _mm256_stream_si256((__m256i*)(void*)(dst + i + (size_t)32U), v1);
+    _mm256_stream_si256((__m256i*)(void*)(dst + i + (size_t)64U), v2);
+    _mm256_stream_si256((__m256i*)(void*)(dst + i + (size_t)96U), v3);
+  }
+  for (; i + (size_t)32U <= bytes; i += (size_t)32U) {
+    const __m256i v0 = _mm256_loadu_si256((const __m256i*)(const void*)(src + i));
+    _mm256_stream_si256((__m256i*)(void*)(dst + i), v0);
+  }
+  if (i < bytes) {
+    (void)memcpy(dst + i, src + i, bytes - i);
+  }
+  _mm_sfence();
+}
+
+__attribute__((target("avx2"))) static void mf_cuda_fill_avx2_nt(uint8_t* dst,
+                                                                 unsigned char fill_byte,
+                                                                 size_t bytes) {
+  const __m256i val = _mm256_set1_epi8((char)fill_byte);
+  size_t i = (size_t)0;
+  const uintptr_t mis = (uintptr_t)dst & (uintptr_t)31U;
+  if (mis != (uintptr_t)0) {
+    size_t lead = (size_t)32U - (size_t)mis;
+    if (lead > bytes) {
+      lead = bytes;
+    }
+    (void)memset(dst, (int)fill_byte, lead);
+    dst += lead;
+    bytes -= lead;
+  }
+  for (; i + (size_t)128U <= bytes; i += (size_t)128U) {
+    _mm256_stream_si256((__m256i*)(void*)(dst + i), val);
+    _mm256_stream_si256((__m256i*)(void*)(dst + i + (size_t)32U), val);
+    _mm256_stream_si256((__m256i*)(void*)(dst + i + (size_t)64U), val);
+    _mm256_stream_si256((__m256i*)(void*)(dst + i + (size_t)96U), val);
+  }
+  for (; i + (size_t)32U <= bytes; i += (size_t)32U) {
+    _mm256_stream_si256((__m256i*)(void*)(dst + i), val);
+  }
+  if (i < bytes) {
+    (void)memset(dst + i, (int)fill_byte, bytes - i);
+  }
+  _mm_sfence();
+}
+#endif
+
 static void mf_cuda_h2d_stage_try_retire_locked(mf_cuda_h2d_stage_slot* slot) {
   if (slot->last_request != UINT64_C(0) &&
       mf_cuda_request_pending_locked(slot->last_request) == 0) {
@@ -1009,16 +1088,19 @@ static CUresult mf_cuda_copy_impl(uint32_t direction, CUdeviceptr destination_de
     }
   }
   /* 4-slot 16 MiB registered memfd H2D staging ring with bump-allocator packing:
-     - Prefers registered kHostMemory memfd (avoiding process_vm_readv double-copy).
+     - Uses AVX2 non-temporal streaming stores/fills for >= 1 MiB to avoid RFO & L3 thrash.
+     - Prefers registered kHostMemory memfd (avoiding process_vm_readv double-copy for async).
      - Async H2D & staged memset: packs 1 B .. 16 MiB into active slot at 64B alignment.
-     - Sync H2D (1 MiB .. 16 MiB): all validation already passed synchronously above;
-       copies caller's host buffer into slot synchronously and submits with must_drain=0.
-     - Small sync H2D (< 1 MiB) stays on direct host copy to preserve acceptance contracts. */
+     - Sync H2D uses direct_host_copy (single 8-thread daemon pass, zero staging copy) when
+       negotiated; falls back to staged ring for 1..16 MiB when direct_host_copy is unavailable. */
   if (result == CUDA_SUCCESS && direction == MF_CUDA_COPY_H2D &&
       use_persistent_host == UINT32_C(0) && mf_cuda_global.cdev_active == UINT32_C(0) &&
       (uint64_t)bytes <= MF_CUDA_H2D_STAGE_MAX_BYTES &&
       (asynchronous != UINT32_C(0) || fill_mode != UINT32_C(0) ||
-       (uint64_t)bytes >= MF_CUDA_H2D_STAGE_MIN_BYTES)) {
+       ((uint64_t)bytes >= MF_CUDA_H2D_STAGE_MIN_BYTES &&
+        (mf_cuda_global.direct_host_copy_ready == UINT32_C(0) ||
+         (mf_cuda_global.transport.negotiated_capabilities & MF_CLIENT_CAP_DIRECT_HOST_COPY_V1) ==
+             UINT64_C(0))))) {
     const int can_copy_region =
         ((mf_cuda_global.transport.negotiated_capabilities & MF_CLIENT_CAP_COPY_REGION_V1) !=
          UINT64_C(0))
@@ -1152,9 +1234,28 @@ static CUresult mf_cuda_copy_impl(uint32_t direction, CUdeviceptr destination_de
         if (result == CUDA_SUCCESS) {
           uint8_t* stage_dst = (uint8_t*)slot->payload.mapping + stage_offset;
           if (fill_mode != UINT32_C(0)) {
-            (void)memset(stage_dst, (int)fill_byte, bytes);
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+            if ((uint64_t)bytes >= MF_CUDA_H2D_STAGE_MIN_BYTES && mf_cuda_cpu_supports_avx2() != 0) {
+              mf_cuda_fill_avx2_nt(stage_dst, fill_byte, bytes);
+            } else
+#endif
+            {
+              (void)memset(stage_dst, (int)fill_byte, bytes);
+            }
           } else {
-            (void)memcpy(stage_dst, source_host, bytes);
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+            const uintptr_t dst_addr = (uintptr_t)stage_dst;
+            const uintptr_t src_addr = (uintptr_t)source_host;
+            const int disjoint = (dst_addr >= src_addr) ? ((dst_addr - src_addr) >= bytes)
+                                                        : ((src_addr - dst_addr) >= bytes);
+            if ((uint64_t)bytes >= MF_CUDA_H2D_STAGE_MIN_BYTES && disjoint != 0 &&
+                mf_cuda_cpu_supports_avx2() != 0) {
+              mf_cuda_copy_avx2_nt(stage_dst, (const uint8_t*)source_host, bytes);
+            } else
+#endif
+            {
+              (void)memcpy(stage_dst, source_host, bytes);
+            }
           }
           staged_ring = ring;
           staged_slot = slot;
