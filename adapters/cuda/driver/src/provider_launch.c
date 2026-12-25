@@ -2083,12 +2083,12 @@ typedef struct mf_cuda_const_buf_slot {
   uint64_t runtime_ctx;
 } mf_cuda_const_buf_slot;
 
-static mf_cuda_const_buf_slot mf_cuda_const_bufs[2];
+static mf_cuda_const_buf_slot mf_cuda_const_bufs[1];
 
 static CUresult mf_cuda_const_buf_locked(uint32_t context_index, const mf_cuda_object* context,
                                          uint32_t slot_idx, size_t min_bytes, CUdeviceptr* out_ptr,
                                          uint32_t* out_fill_words) {
-  if (context == (const mf_cuda_object*)0 || slot_idx >= UINT32_C(2) || min_bytes == (size_t)0 ||
+  if (context == (const mf_cuda_object*)0 || slot_idx >= UINT32_C(1) || min_bytes == (size_t)0 ||
       out_ptr == (CUdeviceptr*)0 || out_fill_words == (uint32_t*)0) {
     return CUDA_ERROR_INVALID_VALUE;
   }
@@ -2189,13 +2189,6 @@ static CUresult mf_cuda_norm_zero_buf_locked(uint32_t context_index, const mf_cu
                                              size_t min_bytes, CUdeviceptr* out_ptr,
                                              uint32_t* out_fill_words) {
   return mf_cuda_const_buf_locked(context_index, context, UINT32_C(0), min_bytes, out_ptr,
-                                  out_fill_words);
-}
-
-static CUresult mf_cuda_ones_f16_buf_locked(uint32_t context_index, const mf_cuda_object* context,
-                                            size_t min_bytes, CUdeviceptr* out_ptr,
-                                            uint32_t* out_fill_words) {
-  return mf_cuda_const_buf_locked(context_index, context, UINT32_C(1), min_bytes, out_ptr,
                                   out_fill_words);
 }
 
@@ -14729,74 +14722,9 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
                   r_dst != r_src &&
                   mf_adam_ranges_overlap(r_dst, (uint64_t)num_outputs * (uint64_t)red_eb,
                                          r_src, (uint64_t)num_inputs * (uint64_t)num_outputs * (uint64_t)red_eb) == 0) {
-                /* Batch 136: For large FP16 [M, N].sum(dim=0) (e.g. Linear bias.grad),
-                   route to Wave32 CoopMat general-batched-gemm-f16 (C_cm[N,16] = g_cm[N,M] @ ones[M,16])
-                   + contiguous u32 col-0 copy (~2x faster microbench than norm-bwd mode 7; exact
-                   Inf/-Inf/NaN parity). BF16 stays on norm-bwd-bf16 mode 7 because bf16-coopmat
-                   clamps +/-Inf to +/-65536.0. */
-                if (red_dt == UINT32_C(2) &&
-                    num_inputs >= UINT32_C(256) && num_inputs <= UINT32_C(16384) &&
-                    num_outputs >= UINT32_C(256) && num_outputs <= UINT32_C(16384) &&
-                    (num_inputs & UINT32_C(31)) == UINT32_C(0) &&
-                    (num_outputs & UINT32_C(63)) == UINT32_C(0) &&
-                    (r_src & UINT64_C(15)) == UINT64_C(0) &&
-                    (r_dst & UINT64_C(3)) == UINT64_C(0) &&
-                    subphases != (mf_subphase_step*)0) {
-                  const size_t ones_bytes = (size_t)num_inputs * (size_t)16 * (size_t)2;
-                  const size_t out_bytes =
-                      (((size_t)num_outputs * (size_t)16 * (size_t)2) + (size_t)255) & ~(size_t)255;
-                  CUdeviceptr ones_buf = (CUdeviceptr)0;
-                  CUdeviceptr gemm_out = (CUdeviceptr)0;
-                  uint32_t ones_fill_words = UINT32_C(0);
-                  if (mf_cuda_ones_f16_buf_locked(context_index, context, ones_bytes,
-                                                  &ones_buf, &ones_fill_words) == CUDA_SUCCESS &&
-                      mf_cuda_bn_scratch_locked(context_index, context, out_bytes, &gemm_out) ==
-                          CUDA_SUCCESS) {
-                    uint32_t nsp = UINT32_C(0);
-                    if (ones_fill_words != UINT32_C(0)) {
-                      mf_subphase_init_fill_i32(&subphases[nsp++], (uint64_t)ones_buf,
-                                                UINT32_C(0x3c003c00), ones_fill_words);
-                    }
-                    mf_subphase_step* sg = &subphases[nsp++];
-                    (void)memset(sg, 0, sizeof(*sg));
-                    sg->operation = MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F16_V1;
-                    sg->ptx = mf_pytorch_baseline_general_batched_gemm_f16_ptx;
-                    sg->ptx_size =
-                        sizeof(mf_pytorch_baseline_general_batched_gemm_f16_ptx) - 1U;
-                    sg->op_name = "general-batched-gemm-f16";
-                    sg->buffer_count = UINT32_C(3);
-                    sg->entry_total = UINT32_C(16);
-                    sg->elem_count_idx = UINT32_C(3);
-                    sg->elem_count = num_outputs * UINT32_C(16);
-                    sg->write_mask = UINT32_C(1);
-                    sg->output_read = UINT32_C(0);
-                    sg->overwrite_all_mask = UINT32_C(0);
-                    sg->out_elem_size = UINT32_C(2);
-                    sg->in_elem_size = UINT32_C(2);
-                    sg->block_x = UINT32_C(128);
-                    sg->grid_x = (num_outputs + UINT32_C(63)) / UINT32_C(64);
-                    sg->ptrs[0] = (uint64_t)gemm_out;
-                    sg->ptrs[1] = r_src;
-                    sg->ptrs[2] = (uint64_t)ones_buf;
-                    sg->buf_elems[0] = num_outputs * UINT32_C(16);
-                    sg->buf_elems[1] = num_inputs * num_outputs;
-                    sg->buf_elems[2] = num_inputs * UINT32_C(16);
-                    const uint32_t gdesc[13] = {
-                        num_outputs * UINT32_C(16), UINT32_C(0), UINT32_C(0), num_outputs,
-                        UINT32_C(16), num_inputs, num_outputs, num_inputs, num_outputs,
-                        UINT32_C(0), UINT32_C(0), UINT32_C(0), UINT32_C(0x3f800000)};
-                    for (uint32_t si = UINT32_C(0); si < UINT32_C(13); ++si) {
-                      sg->kinds[UINT32_C(3) + si] = MF_CUDA_NORMALIZED_KIND_U32;
-                      sg->scalars[UINT32_C(3) + si] = (uint64_t)gdesc[si];
-                    }
-                    mf_subphase_init_copy_contig(&subphases[nsp++], r_dst, (uint64_t)gemm_out,
-                                                 num_outputs >> 1U, 0);
-                    mt_is_lpnorm = 6;
-                    mt_block_total = nsp;
-                    mt_block_idx = UINT32_C(0);
-                    goto mt_next_block;
-                  }
-                }
+                /* Batch 137: Route FP16/BF16/FP32 contiguous [M, N].sum(dim=0) to
+                   general-norm-bwd-{f32,bf16,f16} mode 7 (hmask=2, ^do_db_only 128-bit coalesced
+                   fast path, 2.3-3.1x faster than CoopMat batched-gemm-f16 + copy). */
                 CUdeviceptr nb_stats = (CUdeviceptr)0;
                 uint32_t nb_fill_words = UINT32_C(0);
                 if (mf_cuda_norm_zero_buf_locked(context_index, context,
