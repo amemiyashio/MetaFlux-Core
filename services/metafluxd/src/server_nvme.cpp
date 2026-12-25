@@ -373,7 +373,22 @@ bool NvmeTierSupervisor::get_tensor(std::uint64_t incarnation, std::uint64_t ses
                                     std::uint64_t object_id, std::uint32_t generation,
                                     void* out_data, std::uint64_t byte_count,
                                     std::uint64_t out_buffer_cap,
-                                    std::uint32_t hint_stored_bytes) {
+                                    std::uint32_t hint_stored_bytes,
+                                    void (*on_dma_done)(void*) noexcept,
+                                    void* on_dma_done_ctx) {
+  struct DmaDoneGuard final {
+    void (*fn)(void*) noexcept = nullptr;
+    void* ctx = nullptr;
+    bool fired = false;
+    void fire() noexcept {
+      if (!fired && fn != nullptr) {
+        fired = true;
+        fn(ctx);
+      }
+    }
+    ~DmaDoneGuard() { fire(); }
+  };
+  DmaDoneGuard dma_guard{on_dma_done, on_dma_done_ctx, false};
   if (!active_ || !engine_ || out_data == nullptr || byte_count == 0U) {
     return false;
   }
@@ -402,7 +417,7 @@ bool NvmeTierSupervisor::get_tensor(std::uint64_t incarnation, std::uint64_t ses
     if (single_chunk && compress_enabled_ && hint_stored_bytes > 0U &&
         hint_stored_bytes < chunk_len) {
       // Zero-extra-copy compressed read: DMA stored_bytes straight into thread-local CompSlab,
-      // then decompress directly into caller's L2 zero-copy slab!
+      // release DMA-active accounting immediately, then decompress into caller's L2 slab!
       nvme_codec::CompSlab& slab = thread_local_comp_slab();
       if (!slab.ensure(hint_stored_bytes)) {
         return false;
@@ -413,6 +428,7 @@ bool NvmeTierSupervisor::get_tensor(std::uint64_t incarnation, std::uint64_t ses
           got_len != hint_stored_bytes) {
         return false;
       }
+      dma_guard.fire();
       const std::uint64_t t0 = codec_now_ns();
       const bool ok = nvme_codec::decompress(slab.data(), got_len, bytes + offset, chunk_len);
       codec_dec_ns_.fetch_add(codec_now_ns() - t0, std::memory_order_relaxed);
@@ -426,6 +442,9 @@ bool NvmeTierSupervisor::get_tensor(std::uint64_t incarnation, std::uint64_t ses
     }
     if (mf_kvstore_get_aligned(store, &key, bytes + offset, chunk_cap, &got_len) != MF_KV_OK) {
       return false;
+    }
+    if (offset + chunk_len >= byte_count) {
+      dma_guard.fire();
     }
     if (got_len != chunk_len) {
       if (compress_enabled_ && got_len >= sizeof(nvme_codec::Header) && got_len < chunk_len) {

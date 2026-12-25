@@ -687,13 +687,30 @@ void NvmePrefetcher::worker_loop() noexcept {
       in_flight_reads_.fetch_add(1U, std::memory_order_acq_rel);
     }
     // mu_ is strictly UNLOCKED across NVMe DMA (zero lock nesting with io_mu / NvmeSpiller::mu_).
+    // Release in_flight_reads_ right after DMA finishes (BEFORE CPU codec decompress) so
+    // NvmeSpiller does not falsely throttle writes during pure CPU decompression!
+    struct DmaCounterGuard final {
+      std::atomic<std::size_t>* counter = nullptr;
+      bool released = false;
+      void release() noexcept {
+        if (!released && counter != nullptr) {
+          released = true;
+          counter->fetch_sub(1U, std::memory_order_acq_rel);
+        }
+      }
+      ~DmaCounterGuard() { release(); }
+    };
+    DmaCounterGuard dma_counter_guard{&in_flight_reads_, false};
+    const auto on_dma_done = [](void* ctx) noexcept {
+      static_cast<DmaCounterGuard*>(ctx)->release();
+    };
     const std::uint64_t read_t0 = monotonic_time_ns();
     const bool ok =
         (supervisor_ != nullptr && dst_ptr != nullptr && logical_bytes > 0U) &&
         supervisor_->get_tensor(incarnation_, session_id_, obj_id, obj_gen, dst_ptr, logical_bytes,
-                                mapped_cap, hint_stored_bytes);
+                                mapped_cap, hint_stored_bytes, on_dma_done, &dma_counter_guard);
     read_ns_.fetch_add(monotonic_time_ns() - read_t0, std::memory_order_relaxed);
-    in_flight_reads_.fetch_sub(1U, std::memory_order_acq_rel);
+    dma_counter_guard.release();
     {
       std::lock_guard<std::mutex> lock(mu_);
       PrefetchSlot& slot = slots_[chosen];

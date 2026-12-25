@@ -23,14 +23,14 @@
 namespace metaflux::service::nvme_codec {
 
 inline constexpr std::uint32_t kMagic = 0x43464D4EU;  // "NMFC"
-inline constexpr std::uint32_t kVersion = 3U;
+inline constexpr std::uint32_t kVersion = 4U;
 inline constexpr std::uint32_t kChunkShift = 16U;
 inline constexpr std::size_t kChunkBytes = std::size_t{1U} << kChunkShift;  // 64 KiB
 inline constexpr std::uint64_t kMinCompressBytes = UINT64_C(65536);
 inline constexpr std::uint32_t kHuffMaxBits = 10U;
 inline constexpr std::uint32_t kHuffTableSize = 1U << kHuffMaxBits;  // 1024
-inline constexpr std::uint32_t kHuffMultiBits = 12U;
-inline constexpr std::uint32_t kHuffMultiSize = 1U << kHuffMultiBits;  // 4096 (16 KiB, L1D-resident)
+inline constexpr std::uint32_t kHuffDec6Bits = 11U;
+inline constexpr std::uint32_t kHuffDec6Size = 1U << kHuffDec6Bits;  // 2048 x 8B = 16 KiB (L1D)
 inline constexpr std::size_t kMaxChunkEsc = 1024U;
 inline constexpr std::size_t kPackedLensBytes = 128U;
 inline constexpr std::size_t kPackedLens64Bytes = 32U;
@@ -53,6 +53,7 @@ enum class Mode : std::uint8_t {
   kFp32Pal4 = 4U,
   kU16Pal4 = 5U,
   kU16Se5Huff10 = 6U,
+  kU16Se5Pal4 = 7U,
 };
 
 struct Header final {
@@ -153,39 +154,43 @@ struct ChunkEsc final {
   std::uint8_t val = 0U;
 };
 
-// Build 12-bit 3-symbol LUT (16 KiB, fits in L1D) for branchless escape-free decode.
-// Entry layout: [s0:8][s1:8][s2:8][bits:4][cnt:4] (valid iff kraft == 1024 with zero escapes).
-inline void build_dec3_table(const HuffTables& tbl,
-                             std::array<std::uint32_t, kHuffMultiSize>& dec3) noexcept {
-  for (std::uint32_t x = 0U; x < kHuffMultiSize; ++x) {
-    const std::uint16_t e0 = tbl.dec[x & (kHuffTableSize - 1U)];
-    const std::uint32_t l0 = static_cast<std::uint32_t>(e0) >> 8U;
-    std::uint32_t s0 = static_cast<std::uint32_t>(e0) & 0xFFU;
-    std::uint32_t s1 = 0U;
-    std::uint32_t s2 = 0U;
-    std::uint32_t used = l0;
-    std::uint32_t cnt = 1U;
-    std::uint32_t rem_x = x >> l0;
-    if (used < kHuffMultiBits) {
-      const std::uint16_t e1 = tbl.dec[rem_x & (kHuffTableSize - 1U)];
-      const std::uint32_t l1 = static_cast<std::uint32_t>(e1) >> 8U;
-      if (l1 != 0U && used + l1 <= kHuffMultiBits) {
-        s1 = static_cast<std::uint32_t>(e1) & 0xFFU;
-        used += l1;
-        rem_x >>= l1;
-        cnt = 2U;
-        if (used < kHuffMultiBits) {
-          const std::uint16_t e2 = tbl.dec[rem_x & (kHuffTableSize - 1U)];
-          const std::uint32_t l2 = static_cast<std::uint32_t>(e2) >> 8U;
-          if (l2 != 0U && used + l2 <= kHuffMultiBits) {
-            s2 = static_cast<std::uint32_t>(e2) & 0xFFU;
-            used += l2;
-            cnt = 3U;
-          }
-        }
+// Build 11-bit up-to-6-symbol LUT (2048 x 8B = 16 KiB, L1D-resident, 2x faster build than 12b dec3).
+// Entry layout: [s0..s5:48][bits:8][cnt:8] (valid iff kraft == 1024 with zero escapes).
+inline void build_dec6_table(const HuffTables& tbl,
+                             std::array<std::uint64_t, kHuffDec6Size>& dec6) noexcept {
+  for (std::uint32_t x = 0U; x < kHuffDec6Size; ++x) {
+    std::uint64_t syms = 0U;
+    std::uint32_t used = 0U;
+    std::uint32_t cnt = 0U;
+    std::uint32_t rem_x = x;
+    while (cnt < 6U) {
+      const std::uint16_t e = tbl.dec[rem_x & (kHuffTableSize - 1U)];
+      const std::uint32_t l = static_cast<std::uint32_t>(e) >> 8U;
+      if (l == 0U || used + l > kHuffDec6Bits) {
+        break;
+      }
+      syms |= static_cast<std::uint64_t>(e & 0xFFU) << (cnt * 8U);
+      used += l;
+      rem_x >>= l;
+      ++cnt;
+      if (used >= kHuffDec6Bits) {
+        break;
       }
     }
-    dec3[x] = s0 | (s1 << 8U) | (s2 << 16U) | (used << 24U) | (cnt << 28U);
+    if (cnt == 0U) {
+      const std::uint16_t e = tbl.dec[x & (kHuffTableSize - 1U)];
+      syms = static_cast<std::uint64_t>(e & 0xFFU);
+      used = static_cast<std::uint32_t>(e) >> 8U;
+      cnt = 1U;
+    }
+    dec6[x] = syms | (static_cast<std::uint64_t>(used) << 48U) |
+              (static_cast<std::uint64_t>(cnt) << 56U);
+  }
+}
+
+inline void build_cl_table(const HuffTables& tbl, std::array<std::uint32_t, 256>& cl) noexcept {
+  for (std::size_t s = 0U; s < 256U; ++s) {
+    cl[s] = static_cast<std::uint32_t>(tbl.code[s]) | (static_cast<std::uint32_t>(tbl.len[s]) << 16U);
   }
 }
 
@@ -906,6 +911,360 @@ __attribute__((target("avx2"))) inline void u16_pal4_decode_avx2(
   }
 }
 
+__attribute__((target("avx512f,avx512bw,avx512vbmi"))) inline bool fp32_pal4_encode_avx512(
+    const std::uint8_t* src, std::size_t n_floats, std::uint32_t base_elem,
+    const std::uint8_t sym_to_code[256], std::uint8_t* dst_lo16, std::uint8_t* dst_b2,
+    std::uint8_t* dst_nib, std::uint32_t* esc_out, std::size_t& esc_count,
+    std::size_t esc_cap) noexcept {
+  const __m512i idx_lo0 = _mm512_set_epi16(
+      62, 60, 58, 56, 54, 52, 50, 48, 46, 44, 42, 40, 38, 36, 34, 32,
+      30, 28, 26, 24, 22, 20, 18, 16, 14, 12, 10, 8, 6, 4, 2, 0);
+  const __m512i idx_b2_0 = _mm512_set_epi8(
+      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+      126, 122, 118, 114, 110, 106, 102, 98, 94, 90, 86, 82, 78, 74, 70, 66,
+      62, 58, 54, 50, 46, 42, 38, 34, 30, 26, 22, 18, 14, 10, 6, 2);
+  const __m512i idx_b3_0 = _mm512_add_epi8(idx_b2_0, _mm512_set1_epi8(1));
+  const __m512i t0 = _mm512_loadu_si512(sym_to_code);
+  const __m512i t1 = _mm512_loadu_si512(sym_to_code + 64);
+  const __m512i t2 = _mm512_loadu_si512(sym_to_code + 128);
+  const __m512i t3 = _mm512_loadu_si512(sym_to_code + 192);
+  const __m512i m63 = _mm512_set1_epi8(0x3F);
+  const __m512i c64 = _mm512_set1_epi8(64);
+  const __m512i c15 = _mm512_set1_epi8(15);
+  const __m512i zero = _mm512_setzero_si512();
+  const __m512i ev_idx = _mm512_set_epi8(
+      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+      62, 60, 58, 56, 54, 52, 50, 48, 46, 44, 42, 40, 38, 36, 34, 32,
+      30, 28, 26, 24, 22, 20, 18, 16, 14, 12, 10, 8, 6, 4, 2, 0);
+  const __m512i od_idx = _mm512_add_epi8(ev_idx, _mm512_set1_epi8(1));
+  std::size_t i = 0U;
+  for (; i + 64U <= n_floats; i += 64U) {
+    const __m512i v0 = _mm512_loadu_si512(src + i * 4U);
+    const __m512i v1 = _mm512_loadu_si512(src + i * 4U + 64U);
+    const __m512i v2 = _mm512_loadu_si512(src + i * 4U + 128U);
+    const __m512i v3 = _mm512_loadu_si512(src + i * 4U + 192U);
+    _mm512_storeu_si512(dst_lo16 + i * 2U, _mm512_permutex2var_epi16(v0, idx_lo0, v1));
+    _mm512_storeu_si512(dst_lo16 + i * 2U + 64U, _mm512_permutex2var_epi16(v2, idx_lo0, v3));
+    const __m512i b2_lo = _mm512_permutex2var_epi8(v0, idx_b2_0, v1);
+    const __m512i b2_hi = _mm512_permutex2var_epi8(v2, idx_b2_0, v3);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst_b2 + i), _mm512_castsi512_si256(b2_lo));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst_b2 + i + 32U),
+                        _mm512_castsi512_si256(b2_hi));
+    const __m512i b3_lo = _mm512_permutex2var_epi8(v0, idx_b3_0, v1);
+    const __m512i b3_hi = _mm512_permutex2var_epi8(v2, idx_b3_0, v3);
+    const __m512i b3 = _mm512_inserti64x4(b3_lo, _mm512_castsi512_si256(b3_hi), 1);
+    const __m512i h_lo = _mm512_and_si512(b3, m63);
+    const __m512i r0 = _mm512_permutexvar_epi8(h_lo, t0);
+    const __m512i r1 = _mm512_permutexvar_epi8(h_lo, t1);
+    const __m512i r2 = _mm512_permutexvar_epi8(h_lo, t2);
+    const __m512i r3 = _mm512_permutexvar_epi8(h_lo, t3);
+    const __mmask64 m_hi = _mm512_test_epi8_mask(b3, c64);
+    const __mmask64 m_sg = _mm512_cmplt_epi8_mask(b3, zero);
+    const __m512i codes = _mm512_mask_blend_epi8(
+        m_sg, _mm512_mask_blend_epi8(m_hi, r0, r1), _mm512_mask_blend_epi8(m_hi, r2, r3));
+    std::uint64_t em = static_cast<std::uint64_t>(_mm512_cmpeq_epi8_mask(codes, c15));
+    while (__builtin_expect(em != 0U, 0)) {
+      const unsigned bit = static_cast<unsigned>(__builtin_ctzll(em));
+      if (esc_count >= esc_cap) return false;
+      esc_out[esc_count++] =
+          ((base_elem + static_cast<std::uint32_t>(i + bit)) << 8U) | src[(i + bit) * 4U + 3U];
+      em &= em - 1U;
+    }
+    const __m512i ev = _mm512_permutexvar_epi8(ev_idx, codes);
+    const __m512i od = _mm512_permutexvar_epi8(od_idx, codes);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst_nib + i / 2U),
+                        _mm512_castsi512_si256(_mm512_or_si512(ev, _mm512_slli_epi16(od, 4))));
+  }
+  if (i < n_floats) {
+    return fp32_pal4_encode_avx2(src + i * 4U, n_floats - i,
+                                 base_elem + static_cast<std::uint32_t>(i), sym_to_code,
+                                 dst_lo16 + i * 2U, dst_b2 + i, dst_nib + i / 2U, esc_out,
+                                 esc_count, esc_cap);
+  }
+  return true;
+}
+
+__attribute__((target("avx512f,avx512bw,avx512vbmi"))) inline void fp32_pal4_decode_avx512(
+    const std::uint8_t* lo16, const std::uint8_t* b2, const std::uint8_t* nib,
+    const std::uint8_t code_to_sym[16], std::size_t n_floats, std::uint8_t* dst) noexcept {
+  const __m512i dlut =
+      _mm512_broadcast_i32x4(_mm_loadu_si128(reinterpret_cast<const __m128i*>(code_to_sym)));
+  const __m512i m0f = _mm512_set1_epi8(0x0F);
+  const __m512i p_idx0 = _mm512_set_epi64(11, 10, 3, 2, 9, 8, 1, 0);
+  const __m512i p_idx1 = _mm512_set_epi64(15, 14, 7, 6, 13, 12, 5, 4);
+  std::size_t i = 0U;
+  for (; i + 64U <= n_floats; i += 64U) {
+    const __m256i pk = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(nib + i / 2U));
+    const __m512i pk_w = _mm512_cvtepu8_epi16(pk);
+    const __m512i codes =
+        _mm512_and_si512(_mm512_or_si512(pk_w, _mm512_slli_epi16(pk_w, 4)), m0f);
+    const __m512i b3 = _mm512_shuffle_epi8(dlut, codes);
+    const __m512i x2 = _mm512_loadu_si512(b2 + i);
+    const __m512i h_lo = _mm512_unpacklo_epi8(x2, b3);
+    const __m512i h_hi = _mm512_unpackhi_epi8(x2, b3);
+    const __m512i h0 = _mm512_permutex2var_epi64(h_lo, p_idx0, h_hi);
+    const __m512i h1 = _mm512_permutex2var_epi64(h_lo, p_idx1, h_hi);
+    const __m512i l0 = _mm512_loadu_si512(lo16 + i * 2U);
+    const __m512i l1 = _mm512_loadu_si512(lo16 + i * 2U + 64U);
+    const __m512i u00 = _mm512_unpacklo_epi16(l0, h0);
+    const __m512i u01 = _mm512_unpackhi_epi16(l0, h0);
+    _mm512_storeu_si512(dst + i * 4U, _mm512_permutex2var_epi64(u00, p_idx0, u01));
+    _mm512_storeu_si512(dst + i * 4U + 64U, _mm512_permutex2var_epi64(u00, p_idx1, u01));
+    const __m512i u10 = _mm512_unpacklo_epi16(l1, h1);
+    const __m512i u11 = _mm512_unpackhi_epi16(l1, h1);
+    _mm512_storeu_si512(dst + i * 4U + 128U, _mm512_permutex2var_epi64(u10, p_idx0, u11));
+    _mm512_storeu_si512(dst + i * 4U + 192U, _mm512_permutex2var_epi64(u10, p_idx1, u11));
+  }
+  if (i < n_floats) {
+    fp32_pal4_decode_avx2(lo16 + i * 2U, b2 + i, nib + i / 2U, code_to_sym, n_floats - i,
+                          dst + i * 4U);
+  }
+}
+
+__attribute__((target("avx512f,avx512bw,avx512vbmi"))) inline bool u16_pal4_encode_avx512(
+    const std::uint8_t* src, std::size_t n_elems, std::uint32_t base_elem,
+    const std::uint8_t sym_to_code[256], std::uint8_t* dst_lo, std::uint8_t* dst_nib,
+    std::uint32_t* esc_out, std::size_t& esc_count, std::size_t esc_cap) noexcept {
+  const __m512i idx_lo = _mm512_set_epi8(
+      126, 124, 122, 120, 118, 116, 114, 112, 110, 108, 106, 104, 102, 100, 98, 96,
+      94, 92, 90, 88, 86, 84, 82, 80, 78, 76, 74, 72, 70, 68, 66, 64,
+      62, 60, 58, 56, 54, 52, 50, 48, 46, 44, 42, 40, 38, 36, 34, 32,
+      30, 28, 26, 24, 22, 20, 18, 16, 14, 12, 10, 8, 6, 4, 2, 0);
+  const __m512i idx_hi = _mm512_add_epi8(idx_lo, _mm512_set1_epi8(1));
+  const __m512i t0 = _mm512_loadu_si512(sym_to_code);
+  const __m512i t1 = _mm512_loadu_si512(sym_to_code + 64);
+  const __m512i t2 = _mm512_loadu_si512(sym_to_code + 128);
+  const __m512i t3 = _mm512_loadu_si512(sym_to_code + 192);
+  const __m512i m63 = _mm512_set1_epi8(0x3F);
+  const __m512i c64 = _mm512_set1_epi8(64);
+  const __m512i c15 = _mm512_set1_epi8(15);
+  const __m512i zero = _mm512_setzero_si512();
+  const __m512i ev_idx = _mm512_set_epi8(
+      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+      62, 60, 58, 56, 54, 52, 50, 48, 46, 44, 42, 40, 38, 36, 34, 32,
+      30, 28, 26, 24, 22, 20, 18, 16, 14, 12, 10, 8, 6, 4, 2, 0);
+  const __m512i od_idx = _mm512_add_epi8(ev_idx, _mm512_set1_epi8(1));
+  std::size_t i = 0U;
+  for (; i + 64U <= n_elems; i += 64U) {
+    const __m512i v0 = _mm512_loadu_si512(src + i * 2U);
+    const __m512i v1 = _mm512_loadu_si512(src + i * 2U + 64U);
+    const __m512i l = _mm512_permutex2var_epi8(v0, idx_lo, v1);
+    const __m512i h = _mm512_permutex2var_epi8(v0, idx_hi, v1);
+    _mm512_storeu_si512(dst_lo + i, l);
+    const __m512i h_lo = _mm512_and_si512(h, m63);
+    const __m512i r0 = _mm512_permutexvar_epi8(h_lo, t0);
+    const __m512i r1 = _mm512_permutexvar_epi8(h_lo, t1);
+    const __m512i r2 = _mm512_permutexvar_epi8(h_lo, t2);
+    const __m512i r3 = _mm512_permutexvar_epi8(h_lo, t3);
+    const __mmask64 m_hi = _mm512_test_epi8_mask(h, c64);
+    const __mmask64 m_sg = _mm512_cmplt_epi8_mask(h, zero);
+    const __m512i codes = _mm512_mask_blend_epi8(
+        m_sg, _mm512_mask_blend_epi8(m_hi, r0, r1), _mm512_mask_blend_epi8(m_hi, r2, r3));
+    std::uint64_t em = static_cast<std::uint64_t>(_mm512_cmpeq_epi8_mask(codes, c15));
+    while (__builtin_expect(em != 0U, 0)) {
+      const unsigned bit = static_cast<unsigned>(__builtin_ctzll(em));
+      if (esc_count >= esc_cap) return false;
+      esc_out[esc_count++] =
+          ((base_elem + static_cast<std::uint32_t>(i + bit)) << 8U) | src[(i + bit) * 2U + 1U];
+      em &= em - 1U;
+    }
+    const __m512i ev = _mm512_permutexvar_epi8(ev_idx, codes);
+    const __m512i od = _mm512_permutexvar_epi8(od_idx, codes);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst_nib + i / 2U),
+                        _mm512_castsi512_si256(_mm512_or_si512(ev, _mm512_slli_epi16(od, 4))));
+  }
+  if (i < n_elems) {
+    return u16_pal4_encode_avx2(src + i * 2U, n_elems - i,
+                                base_elem + static_cast<std::uint32_t>(i), sym_to_code,
+                                dst_lo + i, dst_nib + i / 2U, esc_out, esc_count, esc_cap);
+  }
+  return true;
+}
+
+__attribute__((target("avx512f,avx512bw,avx512vbmi"))) inline void u16_pal4_decode_avx512(
+    const std::uint8_t* lo, const std::uint8_t* nib, const std::uint8_t code_to_sym[16],
+    std::size_t n_elems, std::uint8_t* dst) noexcept {
+  const __m512i dlut =
+      _mm512_broadcast_i32x4(_mm_loadu_si128(reinterpret_cast<const __m128i*>(code_to_sym)));
+  const __m512i m0f = _mm512_set1_epi8(0x0F);
+  const __m512i p_idx0 = _mm512_set_epi64(11, 10, 3, 2, 9, 8, 1, 0);
+  const __m512i p_idx1 = _mm512_set_epi64(15, 14, 7, 6, 13, 12, 5, 4);
+  std::size_t i = 0U;
+  for (; i + 64U <= n_elems; i += 64U) {
+    const __m512i l = _mm512_loadu_si512(lo + i);
+    const __m256i pk = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(nib + i / 2U));
+    const __m512i pk_w = _mm512_cvtepu8_epi16(pk);
+    const __m512i codes =
+        _mm512_and_si512(_mm512_or_si512(pk_w, _mm512_slli_epi16(pk_w, 4)), m0f);
+    const __m512i h = _mm512_shuffle_epi8(dlut, codes);
+    const __m512i u0 = _mm512_unpacklo_epi8(l, h);
+    const __m512i u1 = _mm512_unpackhi_epi8(l, h);
+    _mm512_storeu_si512(dst + i * 2U, _mm512_permutex2var_epi64(u0, p_idx0, u1));
+    _mm512_storeu_si512(dst + i * 2U + 64U, _mm512_permutex2var_epi64(u0, p_idx1, u1));
+  }
+  if (i < n_elems) {
+    u16_pal4_decode_avx2(lo + i, nib + i / 2U, code_to_sym, n_elems - i, dst + i * 2U);
+  }
+}
+
+__attribute__((target("avx512f,avx512bw,avx512vbmi,avx512vbmi2"))) inline std::size_t
+se5_pal4_encode_avx512(const std::uint8_t* __restrict src, std::size_t n_elems,
+                       const std::uint8_t enc_lut64[64], std::uint8_t* __restrict lo_out,
+                       std::uint8_t* __restrict m2_out, std::uint8_t* __restrict nib_out,
+                       std::uint8_t* __restrict esc_out) noexcept {
+  const __m512i idx_lo = _mm512_set_epi8(
+      126, 124, 122, 120, 118, 116, 114, 112, 110, 108, 106, 104, 102, 100, 98, 96,
+      94, 92, 90, 88, 86, 84, 82, 80, 78, 76, 74, 72, 70, 68, 66, 64,
+      62, 60, 58, 56, 54, 52, 50, 48, 46, 44, 42, 40, 38, 36, 34, 32,
+      30, 28, 26, 24, 22, 20, 18, 16, 14, 12, 10, 8, 6, 4, 2, 0);
+  const __m512i idx_hi = _mm512_add_epi8(idx_lo, _mm512_set1_epi8(1));
+  const __m512i lut = _mm512_loadu_si512(enc_lut64);
+  const __m512i m3f = _mm512_set1_epi8(0x3F);
+  const __m512i m03 = _mm512_set1_epi8(0x03);
+  const __m512i mb0 = _mm512_set1_epi32(0x00000003);
+  const __m512i mb1 = _mm512_set1_epi32(0x0000000C);
+  const __m512i mb2 = _mm512_set1_epi32(0x00000030);
+  const __m512i mb3 = _mm512_set1_epi32(0x000000C0);
+  const __m512i c15 = _mm512_set1_epi8(15);
+  const __m512i ev_idx = _mm512_set_epi8(
+      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+      62, 60, 58, 56, 54, 52, 50, 48, 46, 44, 42, 40, 38, 36, 34, 32,
+      30, 28, 26, 24, 22, 20, 18, 16, 14, 12, 10, 8, 6, 4, 2, 0);
+  const __m512i od_idx = _mm512_add_epi8(ev_idx, _mm512_set1_epi8(1));
+  std::size_t esc_n = 0U;
+  std::size_t i = 0U;
+  for (; i + 64U <= n_elems; i += 64U) {
+    const __m512i v0 = _mm512_loadu_si512(src + i * 2U);
+    const __m512i v1 = _mm512_loadu_si512(src + i * 2U + 64U);
+    _mm512_storeu_si512(lo_out + i, _mm512_permutex2var_epi8(v0, idx_lo, v1));
+    const __m512i h = _mm512_permutex2var_epi8(v0, idx_hi, v1);
+    const __m512i se5 = _mm512_and_si512(_mm512_srli_epi16(h, 2), m3f);
+    const __m512i h2 = _mm512_and_si512(h, m03);
+    const __m512i p = _mm512_or_si512(
+        _mm512_or_si512(_mm512_and_si512(h2, mb0),
+                        _mm512_and_si512(_mm512_srli_epi32(h2, 6), mb1)),
+        _mm512_or_si512(_mm512_and_si512(_mm512_srli_epi32(h2, 12), mb2),
+                        _mm512_and_si512(_mm512_srli_epi32(h2, 18), mb3)));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(m2_out + i / 4U), _mm512_cvtepi32_epi8(p));
+    const __m512i codes = _mm512_permutexvar_epi8(se5, lut);
+    const __mmask64 em = _mm512_cmpeq_epi8_mask(codes, c15);
+    if (em != 0U) {
+      const __m512i comp = _mm512_maskz_compress_epi8(em, se5);
+      const std::size_t cnt = static_cast<std::size_t>(__builtin_popcountll(em));
+      if (cnt <= 8U) {
+        std::memcpy(esc_out + esc_n, &comp, 8U);
+      } else {
+        _mm512_storeu_si512(esc_out + esc_n, comp);
+      }
+      esc_n += cnt;
+    }
+    const __m512i ev = _mm512_permutexvar_epi8(ev_idx, codes);
+    const __m512i od = _mm512_permutexvar_epi8(od_idx, codes);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(nib_out + i / 2U),
+                        _mm512_castsi512_si256(_mm512_or_si512(ev, _mm512_slli_epi16(od, 4))));
+  }
+  for (; i + 4U <= n_elems; i += 4U) {
+    std::uint8_t pk_m2 = 0U;
+    std::uint16_t pk_nib = 0U;
+    for (std::size_t k = 0U; k < 4U; ++k) {
+      lo_out[i + k] = src[(i + k) * 2U];
+      const std::uint8_t h = src[(i + k) * 2U + 1U];
+      const std::uint8_t se5 = static_cast<std::uint8_t>(h >> 2U);
+      const std::uint8_t code = enc_lut64[se5];
+      if (code == 15U) {
+        esc_out[esc_n++] = se5;
+      }
+      pk_m2 = static_cast<std::uint8_t>(pk_m2 | ((h & 0x03U) << (k * 2U)));
+      pk_nib = static_cast<std::uint16_t>(pk_nib | (static_cast<std::uint16_t>(code) << (k * 4U)));
+    }
+    m2_out[i / 4U] = pk_m2;
+    std::memcpy(nib_out + i / 2U, &pk_nib, 2U);
+  }
+  return esc_n;
+}
+
+__attribute__((target("avx512f,avx512bw,avx512vbmi,avx512vbmi2"))) inline bool
+se5_pal4_decode_avx512(const std::uint8_t* __restrict lo_in, const std::uint8_t* __restrict m2_in,
+                       const std::uint8_t* __restrict nib_in, const std::uint8_t* __restrict esc_in,
+                       std::size_t esc_total, const std::uint8_t dec_lut16[16],
+                       std::size_t n_elems, std::uint8_t* __restrict dst) noexcept {
+  const __m512i p_idx0 = _mm512_set_epi64(11, 10, 3, 2, 9, 8, 1, 0);
+  const __m512i p_idx1 = _mm512_set_epi64(15, 14, 7, 6, 13, 12, 5, 4);
+  const __m512i m03 = _mm512_set1_epi32(0x03);
+  const __m512i m0f = _mm512_set1_epi8(0x0F);
+  const __m512i mfc = _mm512_set1_epi8(static_cast<char>(0xFC));
+  const __m512i c15 = _mm512_set1_epi8(15);
+  const __m512i dlut =
+      _mm512_broadcast_i32x4(_mm_loadu_si128(reinterpret_cast<const __m128i*>(dec_lut16)));
+  std::size_t esc_n = 0U;
+  std::size_t i = 0U;
+  for (; i + 64U <= n_elems; i += 64U) {
+    const __m512i l = _mm512_loadu_si512(lo_in + i);
+    const __m256i pk = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(nib_in + i / 2U));
+    const __m512i pk_w = _mm512_cvtepu8_epi16(pk);
+    const __m512i codes =
+        _mm512_and_si512(_mm512_or_si512(pk_w, _mm512_slli_epi16(pk_w, 4)), m0f);
+    __m512i se5 = _mm512_shuffle_epi8(dlut, codes);
+    const __mmask64 em = _mm512_cmpeq_epi8_mask(codes, c15);
+    if (em != 0U) {
+      const std::size_t cnt = static_cast<std::size_t>(__builtin_popcountll(em));
+      if (cnt > esc_total - esc_n) {
+        return false;
+      }
+      __m512i ev = _mm512_setzero_si512();
+      if (cnt <= 8U && esc_total - esc_n >= 8U) {
+        std::uint64_t w = 0U;
+        std::memcpy(&w, esc_in + esc_n, 8U);
+        ev = _mm512_castsi128_si512(_mm_cvtsi64_si128(static_cast<long long>(w)));
+      } else if (esc_total - esc_n >= 64U) {
+        ev = _mm512_loadu_si512(esc_in + esc_n);
+      } else {
+        alignas(64) std::uint8_t tmp[64]{};
+        std::memcpy(tmp, esc_in + esc_n, cnt);
+        ev = _mm512_load_si512(tmp);
+      }
+      se5 = _mm512_mask_expand_epi8(se5, em, ev);
+      esc_n += cnt;
+    }
+    const __m128i c = _mm_loadu_si128(reinterpret_cast<const __m128i*>(m2_in + i / 4U));
+    const __m512i c32 = _mm512_cvtepu8_epi32(c);
+    const __m512i mm = _mm512_or_si512(
+        _mm512_or_si512(_mm512_and_si512(c32, m03),
+                        _mm512_slli_epi32(_mm512_and_si512(_mm512_srli_epi32(c32, 2), m03), 8)),
+        _mm512_or_si512(_mm512_slli_epi32(_mm512_and_si512(_mm512_srli_epi32(c32, 4), m03), 16),
+                        _mm512_slli_epi32(_mm512_and_si512(_mm512_srli_epi32(c32, 6), m03), 24)));
+    const __m512i h = _mm512_or_si512(_mm512_and_si512(_mm512_slli_epi16(se5, 2), mfc), mm);
+    const __m512i u0 = _mm512_unpacklo_epi8(l, h);
+    const __m512i u1 = _mm512_unpackhi_epi8(l, h);
+    _mm512_storeu_si512(dst + i * 2U, _mm512_permutex2var_epi64(u0, p_idx0, u1));
+    _mm512_storeu_si512(dst + i * 2U + 64U, _mm512_permutex2var_epi64(u0, p_idx1, u1));
+  }
+  for (; i + 4U <= n_elems; i += 4U) {
+    const std::uint8_t pk_m2 = m2_in[i / 4U];
+    std::uint16_t pk_nib = 0U;
+    std::memcpy(&pk_nib, nib_in + i / 2U, 2U);
+    for (std::size_t k = 0U; k < 4U; ++k) {
+      const auto code = static_cast<std::uint8_t>((pk_nib >> (k * 4U)) & 0x0FU);
+      std::uint8_t se5 = 0U;
+      if (code == 15U) {
+        if (esc_n >= esc_total) return false;
+        se5 = esc_in[esc_n++];
+      } else {
+        se5 = dec_lut16[code];
+      }
+      dst[(i + k) * 2U] = lo_in[i + k];
+      dst[(i + k) * 2U + 1U] =
+          static_cast<std::uint8_t>((static_cast<std::uint32_t>(se5) << 2U) |
+                                    ((pk_m2 >> (k * 2U)) & 0x03U));
+    }
+  }
+  return esc_n == esc_total;
+}
+
 __attribute__((target("avx2"))) inline void split_u16_avx2(const std::uint8_t* src,
                                                            std::size_t n_elems, std::uint8_t* lo,
                                                            std::uint8_t* hi) noexcept {
@@ -1195,6 +1554,10 @@ inline void join_fp16_se5(const std::uint8_t* lo, const std::uint8_t* m2, const 
                                            std::uint8_t* dst_nib, std::uint32_t* esc_out,
                                            std::size_t& esc_count, std::size_t esc_cap) noexcept {
 #if METAFLUX_NVME_CODEC_X86_SIMD
+  if (has_avx512vbmi()) {
+    return fp32_pal4_encode_avx512(src, n_floats, base_elem, sym_to_code, dst_lo16, dst_b2,
+                                   dst_nib, esc_out, esc_count, esc_cap);
+  }
   if (has_avx2()) {
     return fp32_pal4_encode_avx2(src, n_floats, base_elem, sym_to_code, dst_lo16, dst_b2, dst_nib,
                                  esc_out, esc_count, esc_cap);
@@ -1228,6 +1591,10 @@ inline void fp32_pal4_decode(const std::uint8_t* lo16, const std::uint8_t* b2,
                              const std::uint8_t* nib, const std::uint8_t code_to_sym[16],
                              std::size_t n_floats, std::uint8_t* dst) noexcept {
 #if METAFLUX_NVME_CODEC_X86_SIMD
+  if (has_avx512vbmi()) {
+    fp32_pal4_decode_avx512(lo16, b2, nib, code_to_sym, n_floats, dst);
+    return;
+  }
   if (has_avx2()) {
     fp32_pal4_decode_avx2(lo16, b2, nib, code_to_sym, n_floats, dst);
     return;
@@ -1253,6 +1620,10 @@ inline void fp32_pal4_decode(const std::uint8_t* lo16, const std::uint8_t* b2,
                                           std::uint32_t* esc_out, std::size_t& esc_count,
                                           std::size_t esc_cap) noexcept {
 #if METAFLUX_NVME_CODEC_X86_SIMD
+  if (has_avx512vbmi()) {
+    return u16_pal4_encode_avx512(src, n_elems, base_elem, sym_to_code, dst_lo, dst_nib, esc_out,
+                                  esc_count, esc_cap);
+  }
   if (has_avx2()) {
     return u16_pal4_encode_avx2(src, n_elems, base_elem, sym_to_code, dst_lo, dst_nib, esc_out,
                                 esc_count, esc_cap);
@@ -1282,6 +1653,10 @@ inline void u16_pal4_decode(const std::uint8_t* lo, const std::uint8_t* nib,
                             const std::uint8_t code_to_sym[16], std::size_t n_elems,
                             std::uint8_t* dst) noexcept {
 #if METAFLUX_NVME_CODEC_X86_SIMD
+  if (has_avx512vbmi()) {
+    u16_pal4_decode_avx512(lo, nib, code_to_sym, n_elems, dst);
+    return;
+  }
   if (has_avx2()) {
     u16_pal4_decode_avx2(lo, nib, code_to_sym, n_elems, dst);
     return;
@@ -1296,63 +1671,183 @@ inline void u16_pal4_decode(const std::uint8_t* lo, const std::uint8_t* nib,
   }
 }
 
-// Fast branchless 5-sym/flush encoder (keeps nb <= 7 before each group of 5 normal symbols,
-// Fast branchless 5-sym/flush encoder (keeps nb <= 7 before each group of 5 symbols so
-// 7 + 5 * 10 = 57 <= 64 bits). Rare out-of-table bytes emit dummy_sym in-stream and append
-// (uint16_t idx, uint8_t val) to chunk-local esc_out so EVERY chunk uses the fast no-escape
-// 4-stream interleaved 12-bit 3-symbol LUT decoder!
-[[nodiscard]] inline std::size_t huff_encode_block(const std::uint8_t* in, std::size_t n,
+// esc_out must have n_elems + 64 bytes slack for register-form vpcompressb 64B store.
+[[nodiscard]] inline std::size_t se5_pal4_encode(const std::uint8_t* src, std::size_t n_elems,
+                                                 const std::uint8_t enc_lut64[64],
+                                                 std::uint8_t* lo_out, std::uint8_t* m2_out,
+                                                 std::uint8_t* nib_out,
+                                                 std::uint8_t* esc_out) noexcept {
+#if METAFLUX_NVME_CODEC_X86_SIMD
+  if (has_avx512vbmi2()) {
+    return se5_pal4_encode_avx512(src, n_elems, enc_lut64, lo_out, m2_out, nib_out, esc_out);
+  }
+#endif
+  std::size_t esc_n = 0U;
+  for (std::size_t i = 0U; i < n_elems; i += 4U) {
+    std::uint8_t pk_m2 = 0U;
+    std::uint16_t pk_nib = 0U;
+    for (std::size_t k = 0U; k < 4U; ++k) {
+      lo_out[i + k] = src[(i + k) * 2U];
+      const std::uint8_t h = src[(i + k) * 2U + 1U];
+      const std::uint8_t se5 = static_cast<std::uint8_t>(h >> 2U);
+      const std::uint8_t code = enc_lut64[se5];
+      if (code == 15U) {
+        esc_out[esc_n++] = se5;
+      }
+      pk_m2 = static_cast<std::uint8_t>(pk_m2 | ((h & 0x03U) << (k * 2U)));
+      pk_nib = static_cast<std::uint16_t>(pk_nib | (static_cast<std::uint16_t>(code) << (k * 4U)));
+    }
+    m2_out[i / 4U] = pk_m2;
+    std::memcpy(nib_out + i / 2U, &pk_nib, 2U);
+  }
+  return esc_n;
+}
+
+[[nodiscard]] inline bool se5_pal4_decode(const std::uint8_t* lo_in, const std::uint8_t* m2_in,
+                                          const std::uint8_t* nib_in, const std::uint8_t* esc_in,
+                                          std::size_t esc_total, const std::uint8_t dec_lut16[16],
+                                          std::size_t n_elems, std::uint8_t* dst) noexcept {
+#if METAFLUX_NVME_CODEC_X86_SIMD
+  if (has_avx512vbmi2()) {
+    return se5_pal4_decode_avx512(lo_in, m2_in, nib_in, esc_in, esc_total, dec_lut16, n_elems, dst);
+  }
+#endif
+  std::size_t esc_n = 0U;
+  for (std::size_t i = 0U; i < n_elems; i += 4U) {
+    const std::uint8_t pk_m2 = m2_in[i / 4U];
+    std::uint16_t pk_nib = 0U;
+    std::memcpy(&pk_nib, nib_in + i / 2U, 2U);
+    for (std::size_t k = 0U; k < 4U; ++k) {
+      const auto code = static_cast<std::uint8_t>((pk_nib >> (k * 4U)) & 0x0FU);
+      std::uint8_t se5 = 0U;
+      if (code == 15U) {
+        if (esc_n >= esc_total) return false;
+        se5 = esc_in[esc_n++];
+      } else {
+        se5 = dec_lut16[code];
+      }
+      dst[(i + k) * 2U] = lo_in[i + k];
+      dst[(i + k) * 2U + 1U] =
+          static_cast<std::uint8_t>((static_cast<std::uint32_t>(se5) << 2U) |
+                                    ((pk_m2 >> (k * 2U)) & 0x03U));
+    }
+  }
+  return esc_n == esc_total;
+}
+
+// Branchless single-LUT 5-sym/flush encoder (nb <= 7 + 5*10 = 57 <= 64).
+// Zero conditional flush branches (eliminates random-entropy branch mispredicts!).
+[[nodiscard]] inline std::size_t huff_encode_block_noesc(const std::uint8_t* __restrict in,
+                                                         std::size_t n,
+                                                         const std::uint32_t* __restrict cl,
+                                                         std::uint8_t* __restrict out,
+                                                         std::size_t out_cap) noexcept {
+  std::uint64_t bitbuf = 0U;
+  std::uint32_t nbits = 0U;
+  std::uint8_t* ptr = out;
+  std::uint8_t* const limit = out + out_cap;
+  std::size_t i = 0U;
+  for (; i + 5U <= n; i += 5U) {
+    if (__builtin_expect(ptr + 8U > limit, 0)) {
+      return 0U;
+    }
+    const std::uint32_t v0 = cl[in[i]];
+    const std::uint32_t v1 = cl[in[i + 1U]];
+    const std::uint32_t v2 = cl[in[i + 2U]];
+    const std::uint32_t v3 = cl[in[i + 3U]];
+    const std::uint32_t v4 = cl[in[i + 4U]];
+    bitbuf |= static_cast<std::uint64_t>(v0 & 0xFFFFU) << nbits;
+    nbits += v0 >> 16U;
+    bitbuf |= static_cast<std::uint64_t>(v1 & 0xFFFFU) << nbits;
+    nbits += v1 >> 16U;
+    bitbuf |= static_cast<std::uint64_t>(v2 & 0xFFFFU) << nbits;
+    nbits += v2 >> 16U;
+    bitbuf |= static_cast<std::uint64_t>(v3 & 0xFFFFU) << nbits;
+    nbits += v3 >> 16U;
+    bitbuf |= static_cast<std::uint64_t>(v4 & 0xFFFFU) << nbits;
+    nbits += v4 >> 16U;
+    std::memcpy(ptr, &bitbuf, 8U);
+    const std::uint32_t bytes = nbits >> 3U;
+    ptr += bytes;
+    bitbuf >>= (bytes << 3U);
+    nbits &= 7U;
+  }
+  for (; i < n; ++i) {
+    if (ptr + 8U > limit) {
+      return 0U;
+    }
+    const std::uint32_t v = cl[in[i]];
+    bitbuf |= static_cast<std::uint64_t>(v & 0xFFFFU) << nbits;
+    nbits += v >> 16U;
+    std::memcpy(ptr, &bitbuf, 8U);
+    const std::uint32_t bytes = nbits >> 3U;
+    ptr += bytes;
+    bitbuf >>= (bytes << 3U);
+    nbits &= 7U;
+  }
+  if (nbits > 0U) {
+    if (ptr >= limit) {
+      return 0U;
+    }
+    *ptr++ = static_cast<std::uint8_t>(bitbuf);
+  }
+  return static_cast<std::size_t>(ptr - out);
+}
+
+[[nodiscard]] inline std::size_t huff_encode_block(const std::uint8_t* __restrict in, std::size_t n,
                                                    std::size_t base_idx, const HuffTables& tbl,
-                                                   std::uint8_t* out, std::size_t out_cap,
-                                                   ChunkEsc* esc_out,
+                                                   const std::uint32_t* __restrict cl,
+                                                   std::uint8_t* __restrict out,
+                                                   std::size_t out_cap, ChunkEsc* esc_out,
                                                    std::size_t& esc_count) noexcept {
   std::uint64_t bitbuf = 0U;
   std::uint32_t nbits = 0U;
   std::uint8_t* ptr = out;
   std::uint8_t* const limit = out + out_cap;
   const std::uint8_t dummy = tbl.dummy_sym;
-  const std::uint16_t dummy_code = tbl.code[dummy];
-  const std::uint32_t dummy_len = tbl.len[dummy];
+  const std::uint32_t dummy_cl = cl[dummy];
+  const std::uint64_t dummy_code = static_cast<std::uint64_t>(dummy_cl & 0xFFFFU);
+  const std::uint32_t dummy_len = dummy_cl >> 16U;
   std::size_t i = 0U;
   for (; i + 5U <= n; i += 5U) {
     if (__builtin_expect(ptr + 24U > limit, 0)) {
       return 0U;
     }
-    const std::uint32_t s0 = in[i];
-    const std::uint32_t s1 = in[i + 1U];
-    const std::uint32_t s2 = in[i + 2U];
-    const std::uint32_t s3 = in[i + 3U];
-    const std::uint32_t s4 = in[i + 4U];
-    const std::uint32_t l0 = tbl.len[s0];
-    const std::uint32_t l1 = tbl.len[s1];
-    const std::uint32_t l2 = tbl.len[s2];
-    const std::uint32_t l3 = tbl.len[s3];
-    const std::uint32_t l4 = tbl.len[s4];
+    const std::uint32_t v0 = cl[in[i]];
+    const std::uint32_t v1 = cl[in[i + 1U]];
+    const std::uint32_t v2 = cl[in[i + 2U]];
+    const std::uint32_t v3 = cl[in[i + 3U]];
+    const std::uint32_t v4 = cl[in[i + 4U]];
+    const std::uint32_t l0 = v0 >> 16U;
+    const std::uint32_t l1 = v1 >> 16U;
+    const std::uint32_t l2 = v2 >> 16U;
+    const std::uint32_t l3 = v3 >> 16U;
+    const std::uint32_t l4 = v4 >> 16U;
     if (__builtin_expect((((l0 - 1U) | (l1 - 1U) | (l2 - 1U) | (l3 - 1U) | (l4 - 1U)) < 16U), 1)) {
-      bitbuf |= static_cast<std::uint64_t>(tbl.code[s0]) << nbits;
+      bitbuf |= static_cast<std::uint64_t>(v0 & 0xFFFFU) << nbits;
       nbits += l0;
-      bitbuf |= static_cast<std::uint64_t>(tbl.code[s1]) << nbits;
+      bitbuf |= static_cast<std::uint64_t>(v1 & 0xFFFFU) << nbits;
       nbits += l1;
-      bitbuf |= static_cast<std::uint64_t>(tbl.code[s2]) << nbits;
+      bitbuf |= static_cast<std::uint64_t>(v2 & 0xFFFFU) << nbits;
       nbits += l2;
-      bitbuf |= static_cast<std::uint64_t>(tbl.code[s3]) << nbits;
+      bitbuf |= static_cast<std::uint64_t>(v3 & 0xFFFFU) << nbits;
       nbits += l3;
-      bitbuf |= static_cast<std::uint64_t>(tbl.code[s4]) << nbits;
+      bitbuf |= static_cast<std::uint64_t>(v4 & 0xFFFFU) << nbits;
       nbits += l4;
     } else {
       for (std::size_t k = 0U; k < 5U; ++k) {
         const std::uint8_t sym = in[i + k];
-        const std::uint32_t l = tbl.len[sym];
+        const std::uint32_t v = cl[sym];
+        const std::uint32_t l = v >> 16U;
         if (l != 0U) {
-          bitbuf |= static_cast<std::uint64_t>(tbl.code[sym]) << nbits;
+          bitbuf |= static_cast<std::uint64_t>(v & 0xFFFFU) << nbits;
           nbits += l;
         } else {
           if (esc_count >= kMaxChunkEsc) {
             return 0U;
           }
-          esc_out[esc_count++] =
-              ChunkEsc{static_cast<std::uint16_t>(base_idx + i + k), sym};
-          bitbuf |= static_cast<std::uint64_t>(dummy_code) << nbits;
+          esc_out[esc_count++] = ChunkEsc{static_cast<std::uint16_t>(base_idx + i + k), sym};
+          bitbuf |= dummy_code << nbits;
           nbits += dummy_len;
         }
       }
@@ -1368,16 +1863,17 @@ inline void u16_pal4_decode(const std::uint8_t* lo, const std::uint8_t* nib,
       return 0U;
     }
     const std::uint8_t sym = in[i];
-    const std::uint32_t l = tbl.len[sym];
+    const std::uint32_t v = cl[sym];
+    const std::uint32_t l = v >> 16U;
     if (__builtin_expect(l != 0U, 1)) {
-      bitbuf |= static_cast<std::uint64_t>(tbl.code[sym]) << nbits;
+      bitbuf |= static_cast<std::uint64_t>(v & 0xFFFFU) << nbits;
       nbits += l;
     } else {
       if (esc_count >= kMaxChunkEsc) {
         return 0U;
       }
       esc_out[esc_count++] = ChunkEsc{static_cast<std::uint16_t>(base_idx + i), sym};
-      bitbuf |= static_cast<std::uint64_t>(dummy_code) << nbits;
+      bitbuf |= dummy_code << nbits;
       nbits += dummy_len;
     }
     std::memcpy(ptr, &bitbuf, 8U);
@@ -1396,8 +1892,10 @@ inline void u16_pal4_decode(const std::uint8_t* lo, const std::uint8_t* nib,
 }
 
 [[nodiscard]] inline std::size_t huff4_encode(const std::uint8_t* in, std::size_t n,
-                                              const HuffTables& tbl, std::uint8_t* out,
-                                              std::size_t out_cap, ChunkEsc* esc_out,
+                                              const HuffTables& tbl,
+                                              const std::uint32_t* cl, bool no_esc_table,
+                                              std::uint8_t* out, std::size_t out_cap,
+                                              ChunkEsc* esc_out,
                                               std::size_t& esc_count) noexcept {
   esc_count = 0U;
   if (out_cap < 16U) {
@@ -1410,8 +1908,9 @@ inline void u16_pal4_decode(const std::uint8_t* lo, const std::uint8_t* nib,
     const std::size_t start = s * q;
     const std::size_t cnt = (s == 3U) ? (n - start) : q;
     const std::size_t sz =
-        huff_encode_block(in + start, cnt, start, tbl, out + off, out_cap - off, esc_out,
-                          esc_count);
+        no_esc_table ? huff_encode_block_noesc(in + start, cnt, cl, out + off, out_cap - off)
+                     : huff_encode_block(in + start, cnt, start, tbl, cl, out + off, out_cap - off,
+                                         esc_out, esc_count);
     if (sz == 0U) {
       return 0U;
     }
@@ -1422,10 +1921,10 @@ inline void u16_pal4_decode(const std::uint8_t* lo, const std::uint8_t* nib,
   return off;
 }
 
-// Fast 4-stream interleaved 12-bit 3-symbol LUT decoder (zero escape branches in hot loop!).
+// Fast 4-stream interleaved 11-bit up-to-6-symbol LUT decoder (zero escape branches in hot loop!).
 [[nodiscard]] __attribute__((noinline)) inline bool huff4_decode_noesc(
     const std::uint8_t* __restrict in, std::size_t in_size, const HuffTables& tbl,
-    const std::array<std::uint32_t, kHuffMultiSize>& dec3, std::uint8_t* __restrict out,
+    const std::array<std::uint64_t, kHuffDec6Size>& dec6, std::uint8_t* __restrict out,
     std::size_t n) noexcept {
   if (in_size < 16U) {
     return false;
@@ -1460,18 +1959,19 @@ inline void u16_pal4_decode(const std::uint8_t* lo, const std::uint8_t* nib,
 
   std::uint64_t b0 = 0U, b1 = 0U, b2 = 0U, b3 = 0U;
   std::uint64_t n0 = 0U, n1 = 0U, n2 = 0U, n3 = 0U;
-  const std::uint32_t* __restrict dtbl = dec3.data();
-  constexpr std::uint32_t kMask12 = kHuffMultiSize - 1U;
+  const std::uint64_t* __restrict dtbl = dec6.data();
+  constexpr std::uint32_t kMask11 = kHuffDec6Size - 1U;
+  constexpr std::size_t kGuard = 5U * 6U + 8U;
 
-  if (lens[0] >= 8U && lens[1] >= 8U && lens[2] >= 8U && lens[3] >= 8U && q >= 16U) {
+  if (lens[0] >= 8U && lens[1] >= 8U && lens[2] >= 8U && lens[3] >= 8U && q >= kGuard) {
     const std::uint8_t* const pe0 = e0 - 8U;
     const std::uint8_t* const pe1 = e1 - 8U;
     const std::uint8_t* const pe2 = e2 - 8U;
     const std::uint8_t* const pe3 = e3 - 8U;
-    std::uint8_t* const dl0 = de0 - 16U;
-    std::uint8_t* const dl1 = de1 - 16U;
-    std::uint8_t* const dl2 = de2 - 16U;
-    std::uint8_t* const dl3 = de3 - 16U;
+    std::uint8_t* const dl0 = de0 - kGuard;
+    std::uint8_t* const dl1 = de1 - kGuard;
+    std::uint8_t* const dl2 = de2 - kGuard;
+    std::uint8_t* const dl3 = de3 - kGuard;
 
     while (p0 <= pe0 && p1 <= pe1 && p2 <= pe2 && p3 <= pe3 && d0 <= dl0 && d1 <= dl1 && d2 <= dl2 &&
            d3 <= dl3) {
@@ -1494,29 +1994,29 @@ inline void u16_pal4_decode(const std::uint8_t* lo, const std::uint8_t* nib,
       n3 |= 56U;
 
       std::uint64_t c0 = 0U, c1 = 0U, c2 = 0U, c3 = 0U;
-      for (int k = 0; k < 4; ++k) {
-        const std::uint32_t v0 = dtbl[b0 & kMask12];
-        const std::uint32_t v1 = dtbl[b1 & kMask12];
-        const std::uint32_t v2 = dtbl[b2 & kMask12];
-        const std::uint32_t v3 = dtbl[b3 & kMask12];
-        const std::uint32_t k0 = (v0 >> 24U) & 0xFU;
-        const std::uint32_t k1 = (v1 >> 24U) & 0xFU;
-        const std::uint32_t k2 = (v2 >> 24U) & 0xFU;
-        const std::uint32_t k3 = (v3 >> 24U) & 0xFU;
-        std::memcpy(d0, &v0, 4U);
-        d0 += v0 >> 28U;
+      for (int k = 0; k < 5; ++k) {
+        const std::uint64_t v0 = dtbl[b0 & kMask11];
+        const std::uint64_t v1 = dtbl[b1 & kMask11];
+        const std::uint64_t v2 = dtbl[b2 & kMask11];
+        const std::uint64_t v3 = dtbl[b3 & kMask11];
+        const std::uint32_t k0 = static_cast<std::uint32_t>(v0 >> 48U) & 0xFFU;
+        const std::uint32_t k1 = static_cast<std::uint32_t>(v1 >> 48U) & 0xFFU;
+        const std::uint32_t k2 = static_cast<std::uint32_t>(v2 >> 48U) & 0xFFU;
+        const std::uint32_t k3 = static_cast<std::uint32_t>(v3 >> 48U) & 0xFFU;
+        std::memcpy(d0, &v0, 8U);
+        d0 += v0 >> 56U;
         b0 >>= k0;
         c0 += k0;
-        std::memcpy(d1, &v1, 4U);
-        d1 += v1 >> 28U;
+        std::memcpy(d1, &v1, 8U);
+        d1 += v1 >> 56U;
         b1 >>= k1;
         c1 += k1;
-        std::memcpy(d2, &v2, 4U);
-        d2 += v2 >> 28U;
+        std::memcpy(d2, &v2, 8U);
+        d2 += v2 >> 56U;
         b2 >>= k2;
         c2 += k2;
-        std::memcpy(d3, &v3, 4U);
-        d3 += v3 >> 28U;
+        std::memcpy(d3, &v3, 8U);
+        d3 += v3 >> 56U;
         b3 >>= k3;
         c3 += k3;
       }
@@ -1660,7 +2160,9 @@ inline void u16_pal4_decode(const std::uint8_t* lo, const std::uint8_t* nib,
     const double h_fp32 = detail::estimate_entropy_bits(eff_f32, 256U, tot_f32);
     const double h_u16 = detail::estimate_entropy_bits(eff_u16, 256U, tot_u16);
     const double h_se5 = detail::estimate_entropy_bits(eff_se5, 64U, tot_u16);
+    const double cov_f32_15 = detail::top_k_coverage(eff_f32, 256U, tot_f32, 15U);
     const double cov_u16_15 = detail::top_k_coverage(eff_u16, 256U, tot_u16, 15U);
+    const double cov_se5_15 = detail::top_k_coverage(eff_se5, 64U, tot_u16, 15U);
 
     const double ratio_fp32 =
         zmask_f32 ? ((1.0 + (1.0 - zrate_f32) * (24.0 + h_fp32)) / 32.0) : ((24.0 + h_fp32) / 32.0);
@@ -1672,36 +2174,37 @@ inline void u16_pal4_decode(const std::uint8_t* lo, const std::uint8_t* nib,
     // FP16 detection: high byte has ~2 uniform mantissa bits at [1:0] (h_u16 - h_se5 >= 1.70)
     // and doesn't collapse into a 15-entry BF16 palette.
     const bool prefer_se5 = (cov_u16_15 < 0.97) && ((h_u16 - h_se5) >= 1.70);
+    const bool use_se5_pal4 = prefer_se5 && prefer_fast && (cov_se5_15 >= 0.965);
     const double best_u16_ratio = prefer_se5 ? ratio_se5 : ratio_u16;
     constexpr double kMaxDenseRatio = 0.94;
 
     if (prefer_fast) {
-      // Speed-first + ratio-first:
-      // - Fast 4s-interl-12b kFp32Huff10 beats kFp32Pal4 on ratio (16.4% vs 12.4%), outlier speed
-      //   (12+ vs 7.5 GB/s), and 2T EffR (8.0 vs 7.7 GB/s)!
-      // - With kFlagZeroMask, FP32/U16 zero-heavy tensors jump to 38-56% saved!
-      // - For dense BF16 (cov15 >= 0.97, zrate < 14%), kU16Pal4 is 18 GB/s 1T decode at 24.9% save
-      //   while kU16Huff10 is 6.6 GB/s 1T decode at 33.0% save (faster on 2T+!). Prefer kU16Huff10
-      //   only when zero-masked or !prefer_fast, keep kU16Pal4 on dense BF16 when 1T speed matters
-      //   most? Wait: 2T kU16Huff10 (10.0 GB/s) > kU16Pal4 (8.95 GB/s) and saves +8.1% more!
-      //   Keep kU16Pal4 only when cov15>=0.97 && !zmask_u16 && (n / 2U) <= kMaxPalEscElem? Let's
-      //   actually pick based on measured end-to-end results: use kU16Huff10 when zmask_u16,
-      //   else kU16Pal4 for dense BF16, kFp32Huff10 for FP32, kU16Se5Huff10 for FP16.
       if (best_u16_ratio <= kMaxDenseRatio && best_u16_ratio + 0.02 < ratio_fp32) {
         if (!zmask_u16 && cov_u16_15 >= 0.97 && (n / 2U) <= kMaxPalEscElem) {
           mode = Mode::kU16Pal4;
           use_zero_mask = false;
+        } else if (use_se5_pal4) {
+          mode = Mode::kU16Se5Pal4;
+          use_zero_mask = zmask_u16;
         } else {
           mode = prefer_se5 ? Mode::kU16Se5Huff10 : Mode::kU16Huff10;
           use_zero_mask = zmask_u16;
         }
       } else if (ratio_fp32 <= kMaxDenseRatio) {
-        mode = Mode::kFp32Huff10;
-        use_zero_mask = zmask_f32;
+        if (!zmask_f32 && cov_f32_15 >= 0.985 && (n / 4U) <= kMaxPalEscElem) {
+          mode = Mode::kFp32Pal4;
+          use_zero_mask = false;
+        } else {
+          mode = Mode::kFp32Huff10;
+          use_zero_mask = zmask_f32;
+        }
       } else if (best_u16_ratio <= kMaxDenseRatio) {
         if (!zmask_u16 && cov_u16_15 >= 0.97 && (n / 2U) <= kMaxPalEscElem) {
           mode = Mode::kU16Pal4;
           use_zero_mask = false;
+        } else if (use_se5_pal4) {
+          mode = Mode::kU16Se5Pal4;
+          use_zero_mask = zmask_u16;
         } else {
           mode = prefer_se5 ? Mode::kU16Se5Huff10 : Mode::kU16Huff10;
           use_zero_mask = zmask_u16;
@@ -1828,6 +2331,99 @@ inline void u16_pal4_decode(const std::uint8_t* lo, const std::uint8_t* nib,
       out_off += esc_bytes;
       hdr_flags = static_cast<std::uint16_t>(hdr_flags | kFlagHasEscapes);
     }
+  } else if (mode == Mode::kU16Se5Pal4) {
+    constexpr std::size_t kPalSize = 16U;
+    if (out_off + kPalSize > cap_limit) return res;
+    std::uint8_t sym_to_code[256]{};
+    std::uint8_t code_to_sym[16]{};
+    detail::build_top_palette(use_zero_mask ? cnt_se5_nz : cnt_se5, 64U, kPalSize - 1U,
+                              sym_to_code, code_to_sym);
+    std::memcpy(out_buf + out_off, code_to_sym, kPalSize);
+    out_off += kPalSize;
+
+    alignas(64) std::uint8_t nz_tmp[kChunkBytes + 64U];
+    alignas(64) std::uint8_t mask_tmp[kChunkBytes / 16U + 16U];
+    alignas(64) std::uint8_t esc_tmp[kChunkBytes / 2U + 64U];
+    for (std::size_t c = 0U; c < n_chunks; ++c) {
+      const std::size_t off = c * kChunkBytes;
+      const std::size_t cbytes = std::min<std::size_t>(kChunkBytes, n - off);
+      if (detail::is_all_zero_chunk(in + off, cbytes)) {
+        bitmap[c >> 3U] = static_cast<std::uint8_t>(bitmap[c >> 3U] | (1U << (c & 7U)));
+        ++zero_chunks;
+        continue;
+      }
+      const std::uint8_t* work_ptr = in + off;
+      std::size_t work_elems = cbytes / 2U;
+      std::size_t tail_bytes = cbytes - work_elems * 2U;
+      const std::uint8_t* tail_src = in + off + work_elems * 2U;
+
+      if (use_zero_mask) {
+        const std::size_t full_elems = (work_elems / 32U) * 32U;
+        if (full_elems == 0U) {
+          if (out_off + 4U + cbytes > cap_limit) return res;
+          const std::uint32_t tag = kChunkDenseNoMask;
+          std::memcpy(out_buf + out_off, &tag, 4U);
+          std::memcpy(out_buf + out_off + 4U, in + off, cbytes);
+          out_off += 4U + cbytes;
+          continue;
+        }
+        tail_bytes = cbytes - full_elems * 2U;
+        tail_src = in + off + full_elems * 2U;
+        const std::size_t mask_bytes = full_elems / 8U;
+        const std::size_t nz_elems =
+            detail::u16_zero_compress(in + off, full_elems, mask_tmp, nz_tmp);
+        if ((full_elems - nz_elems) * 2U > mask_bytes) {
+          if (out_off + 4U + mask_bytes > cap_limit) return res;
+          const auto tag = static_cast<std::uint32_t>(nz_elems);
+          std::memcpy(out_buf + out_off, &tag, 4U);
+          std::memcpy(out_buf + out_off + 4U, mask_tmp, mask_bytes);
+          out_off += 4U + mask_bytes;
+          work_ptr = nz_tmp;
+          work_elems = nz_elems;
+        } else {
+          if (out_off + 4U > cap_limit) return res;
+          const std::uint32_t tag = kChunkDenseNoMask;
+          std::memcpy(out_buf + out_off, &tag, 4U);
+          out_off += 4U;
+          work_ptr = in + off;
+          work_elems = full_elems;
+        }
+      }
+
+      const std::size_t pal_elems = work_elems & ~std::size_t{3U};
+      const std::size_t rem_bytes = (work_elems - pal_elems) * 2U;
+      if (pal_elems < 16U) {
+        const std::size_t raw_bytes_chunk = work_elems * 2U + tail_bytes;
+        if (out_off + raw_bytes_chunk > cap_limit) return res;
+        if (work_elems > 0U) std::memcpy(out_buf + out_off, work_ptr, work_elems * 2U);
+        if (tail_bytes > 0U) std::memcpy(out_buf + out_off + work_elems * 2U, tail_src, tail_bytes);
+        out_off += raw_bytes_chunk;
+        continue;
+      }
+      const std::size_t fixed_sz = pal_elems + pal_elems / 4U + pal_elems / 2U;
+      if (out_off + 4U + fixed_sz + rem_bytes + tail_bytes > cap_limit) return res;
+      const std::size_t esc_n = detail::se5_pal4_encode(
+          work_ptr, pal_elems, sym_to_code, out_buf + out_off + 4U,
+          out_buf + out_off + 4U + pal_elems,
+          out_buf + out_off + 4U + pal_elems + pal_elems / 4U, esc_tmp);
+      if (out_off + 4U + fixed_sz + esc_n + rem_bytes + tail_bytes > cap_limit) return res;
+      const auto ec32 = static_cast<std::uint32_t>(esc_n);
+      std::memcpy(out_buf + out_off, &ec32, 4U);
+      std::size_t wr = out_off + 4U + fixed_sz;
+      if (esc_n > 0U) {
+        std::memcpy(out_buf + wr, esc_tmp, esc_n);
+        wr += esc_n;
+      }
+      if (rem_bytes > 0U) {
+        std::memcpy(out_buf + wr, work_ptr + pal_elems * 2U, rem_bytes);
+        wr += rem_bytes;
+      }
+      if (tail_bytes > 0U) {
+        std::memcpy(out_buf + wr, tail_src, tail_bytes);
+        wr += tail_bytes;
+      }
+      out_off = wr;
+    }
   } else {
     const bool is_se5 = (mode == Mode::kU16Se5Huff10);
     const std::size_t elem_size = (mode == Mode::kFp32Huff10) ? 4U : 2U;
@@ -1852,6 +2448,8 @@ inline void u16_pal4_decode(const std::uint8_t* lo, const std::uint8_t* nib,
       out_off += kPackedLensBytes;
     }
 
+    alignas(64) std::array<std::uint32_t, 256> cl{};
+    detail::build_cl_table(tbl, cl);
     alignas(64) std::uint8_t hi_tmp[kChunkBytes / 2U + 64U];
     alignas(64) std::uint8_t nz_tmp[kChunkBytes + 64U];
     alignas(64) std::uint8_t mask_tmp[kChunkBytes / 16U + 16U];
@@ -1949,8 +2547,8 @@ inline void u16_pal4_decode(const std::uint8_t* lo, const std::uint8_t* nib,
       const std::size_t huff_out_cap = cap_limit - (out_off + raw_plane + 4U);
       std::size_t esc_count = 0U;
       const std::size_t csz = detail::huff4_encode(
-          hi_tmp, huff_in_elems, tbl, out_buf + out_off + raw_plane + 4U, huff_out_cap, esc_buf,
-          esc_count);
+          hi_tmp, huff_in_elems, tbl, cl.data(), is_se5, out_buf + out_off + raw_plane + 4U,
+          huff_out_cap, esc_buf, esc_count);
       const std::size_t esc_tail_bytes = (esc_count > 0U) ? (2U + esc_count * 3U) : 0U;
       if (csz == 0U || csz + esc_tail_bytes >= raw_sym_bytes || csz > kChunkSizeMask ||
           csz + esc_tail_bytes > huff_out_cap) {
@@ -1983,8 +2581,9 @@ inline void u16_pal4_decode(const std::uint8_t* lo, const std::uint8_t* nib,
   const std::uint64_t exact = static_cast<std::uint64_t>(out_off);
   const std::uint64_t bucket =
       (exact >= kReuseBucketMinBytes)
-          ? ((mode == Mode::kFp32Pal4 || mode == Mode::kU16Pal4) ? UINT64_C(16384)
-                                                                 : kReuseBucketBytes)
+          ? ((mode == Mode::kFp32Pal4 || mode == Mode::kU16Pal4 || mode == Mode::kU16Se5Pal4)
+                 ? UINT64_C(16384)
+                 : kReuseBucketBytes)
           : kAlign4K;
   const std::uint64_t stored = detail::align_up_u64(exact, bucket);
   const std::uint64_t min_savings =
@@ -2039,12 +2638,13 @@ inline void u16_pal4_decode(const std::uint8_t* lo, const std::uint8_t* nib,
   }
   const auto mode = static_cast<Mode>(hdr.mode);
   if (mode != Mode::kZeroBitmap && mode != Mode::kFp32Huff10 && mode != Mode::kU16Huff10 &&
-      mode != Mode::kFp32Pal4 && mode != Mode::kU16Pal4 && mode != Mode::kU16Se5Huff10) {
+      mode != Mode::kFp32Pal4 && mode != Mode::kU16Pal4 && mode != Mode::kU16Se5Huff10 &&
+      mode != Mode::kU16Se5Pal4) {
     return false;
   }
   const bool use_zero_mask = (hdr.flags & kFlagZeroMask) != 0U;
-  if (use_zero_mask &&
-      (mode != Mode::kFp32Huff10 && mode != Mode::kU16Huff10 && mode != Mode::kU16Se5Huff10)) {
+  if (use_zero_mask && (mode != Mode::kFp32Huff10 && mode != Mode::kU16Huff10 &&
+                        mode != Mode::kU16Se5Huff10 && mode != Mode::kU16Se5Pal4)) {
     return false;
   }
   const std::size_t n = static_cast<std::size_t>(hdr.raw_bytes);
@@ -2148,6 +2748,101 @@ inline void u16_pal4_decode(const std::uint8_t* lo, const std::uint8_t* nib,
     return in_off == comp_end;
   }
 
+  if (mode == Mode::kU16Se5Pal4) {
+    constexpr std::size_t kPalSize = 16U;
+    if (kPalSize > comp_end - in_off) return false;
+    std::uint8_t code_to_sym[16]{};
+    std::memcpy(code_to_sym, in + in_off, kPalSize);
+    in_off += kPalSize;
+    alignas(64) std::uint8_t nz_tmp[kChunkBytes + 64U];
+    for (std::size_t c = 0U; c < n_chunks; ++c) {
+      const std::size_t off = c * kChunkBytes;
+      const std::size_t cbytes = std::min<std::size_t>(kChunkBytes, n - off);
+      if ((bitmap[c >> 3U] & (1U << (c & 7U))) != 0U) {
+        std::memset(dst + off, 0, cbytes);
+        continue;
+      }
+      std::size_t full_elems = cbytes / 2U;
+      std::size_t tail_bytes = cbytes - full_elems * 2U;
+      std::size_t work_elems = full_elems;
+      const std::uint8_t* mask_ptr = nullptr;
+      std::size_t mask_bytes = 0U;
+      std::uint8_t* work_dst = dst + off;
+
+      if (use_zero_mask) {
+        full_elems = ((cbytes / 2U) / 32U) * 32U;
+        tail_bytes = cbytes - full_elems * 2U;
+        if (4U > comp_end - in_off) return false;
+        std::uint32_t nz_tag = 0U;
+        std::memcpy(&nz_tag, in + in_off, 4U);
+        in_off += 4U;
+        if (full_elems == 0U) {
+          if (nz_tag != kChunkDenseNoMask || cbytes > comp_end - in_off) return false;
+          std::memcpy(dst + off, in + in_off, cbytes);
+          in_off += cbytes;
+          continue;
+        }
+        if (nz_tag != kChunkDenseNoMask) {
+          work_elems = static_cast<std::size_t>(nz_tag);
+          if (work_elems > full_elems) return false;
+          mask_bytes = full_elems / 8U;
+          if (mask_bytes > comp_end - in_off) return false;
+          mask_ptr = in + in_off;
+          in_off += mask_bytes;
+          work_dst = nz_tmp;
+        } else {
+          work_elems = full_elems;
+        }
+      }
+
+      const std::size_t pal_elems = work_elems & ~std::size_t{3U};
+      const std::size_t rem_bytes = (work_elems - pal_elems) * 2U;
+      if (pal_elems < 16U) {
+        const std::size_t raw_chunk = work_elems * 2U + tail_bytes;
+        if (raw_chunk > comp_end - in_off) return false;
+        if (work_elems > 0U) std::memcpy(work_dst, in + in_off, work_elems * 2U);
+        if (tail_bytes > 0U) {
+          std::memcpy(dst + off + full_elems * 2U, in + in_off + work_elems * 2U, tail_bytes);
+        }
+        in_off += raw_chunk;
+      } else {
+        const std::size_t fixed_sz = pal_elems + pal_elems / 4U + pal_elems / 2U;
+        if (4U + fixed_sz + rem_bytes + tail_bytes > comp_end - in_off) return false;
+        std::uint32_t esc_n = 0U;
+        std::memcpy(&esc_n, in + in_off, 4U);
+        if (static_cast<std::size_t>(esc_n) >
+                comp_end - in_off - 4U - fixed_sz - rem_bytes - tail_bytes ||
+            static_cast<std::size_t>(esc_n) > pal_elems) {
+          return false;
+        }
+        const std::uint8_t* lo_in = in + in_off + 4U;
+        const std::uint8_t* m2_in = lo_in + pal_elems;
+        const std::uint8_t* nib_in = m2_in + pal_elems / 4U;
+        const std::uint8_t* esc_in = nib_in + pal_elems / 2U;
+        if (!detail::se5_pal4_decode(lo_in, m2_in, nib_in, esc_in, esc_n, code_to_sym, pal_elems,
+                                     work_dst)) {
+          return false;
+        }
+        std::size_t rd = in_off + 4U + fixed_sz + esc_n;
+        if (rem_bytes > 0U) {
+          std::memcpy(work_dst + pal_elems * 2U, in + rd, rem_bytes);
+          rd += rem_bytes;
+        }
+        if (tail_bytes > 0U) {
+          std::memcpy(dst + off + full_elems * 2U, in + rd, tail_bytes);
+          rd += tail_bytes;
+        }
+        in_off = rd;
+      }
+      if (mask_ptr != nullptr) {
+        if (!detail::u16_zero_expand(mask_ptr, nz_tmp, work_elems, full_elems, dst + off)) {
+          return false;
+        }
+      }
+    }
+    return in_off == comp_end;
+  }
+
   const bool is_se5 = (mode == Mode::kU16Se5Huff10);
   const std::size_t elem_size = (mode == Mode::kFp32Huff10) ? 4U : 2U;
   detail::HuffTables tbl{};
@@ -2167,8 +2862,8 @@ inline void u16_pal4_decode(const std::uint8_t* lo, const std::uint8_t* nib,
     in_off += kPackedLensBytes;
   }
 
-  alignas(64) std::array<std::uint32_t, kHuffMultiSize> dec3{};
-  detail::build_dec3_table(tbl, dec3);
+  alignas(64) std::array<std::uint64_t, kHuffDec6Size> dec6{};
+  detail::build_dec6_table(tbl, dec6);
   alignas(64) std::uint8_t hi_tmp[kChunkBytes / 2U + 64U];
   alignas(64) std::uint8_t nz_tmp[kChunkBytes + 64U];
 
@@ -2247,7 +2942,7 @@ inline void u16_pal4_decode(const std::uint8_t* lo, const std::uint8_t* nib,
         if (csz != huff_in_elems) return false;
         hi_ptr = huff_src;
       } else {
-        if (!detail::huff4_decode_noesc(huff_src, csz, tbl, dec3, hi_tmp, huff_in_elems)) {
+        if (!detail::huff4_decode_noesc(huff_src, csz, tbl, dec6, hi_tmp, huff_in_elems)) {
           return false;
         }
         if (!no_esc) {

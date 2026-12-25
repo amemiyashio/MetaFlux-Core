@@ -60,7 +60,9 @@ class NvmeTierSupervisor {
                           std::uint32_t* out_stored_bytes = nullptr);
   bool get_tensor(std::uint64_t incarnation, std::uint64_t session_id, std::uint64_t object_id,
                   std::uint32_t generation, void* out_data, std::uint64_t byte_count,
-                  std::uint64_t out_buffer_cap = 0U, std::uint32_t hint_stored_bytes = 0U);
+                  std::uint64_t out_buffer_cap = 0U, std::uint32_t hint_stored_bytes = 0U,
+                  void (*on_dma_done)(void*) noexcept = nullptr,
+                  void* on_dma_done_ctx = nullptr);
   void erase_tensor(std::uint64_t incarnation, std::uint64_t session_id, std::uint64_t object_id,
                     std::uint32_t generation, std::uint64_t byte_count);
 
