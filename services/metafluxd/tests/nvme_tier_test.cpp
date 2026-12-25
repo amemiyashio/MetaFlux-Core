@@ -5657,7 +5657,7 @@ static void test_batch129_lossless_nvme_codec_and_persistent_compat(const std::s
     check_roundtrip(sparse, false, true, codec::Mode::kZeroBitmap, true);
   }
 
-  // 3. Compressible FP32 Gaussian (kFp32Pal4 AVX-512VBMI fast & kFp32Huff10 huff) with outliers.
+  // 3. Compressible FP32 Gaussian (kFp32Cas4 AVX-512VBMI2 fast & kFp32Huff10 huff) with outliers.
   {
     constexpr size_t kBytes = 4U * 1024U * 1024U;
     std::vector<uint8_t> fp32(kBytes);
@@ -5668,11 +5668,11 @@ static void test_batch129_lossless_nvme_codec_and_persistent_compat(const std::s
       }
       std::memcpy(fp32.data() + i * 4U, &f, 4U);
     }
-    check_roundtrip(fp32, true, true, codec::Mode::kFp32Pal4, true);
+    check_roundtrip(fp32, true, true, codec::Mode::kFp32Cas4, true);
     check_roundtrip(fp32, false, true, codec::Mode::kFp32Huff10, true);
   }
 
-  // 4. Compressible BF16 Gaussian (kU16Pal4 fast & kU16Huff10 huff) with outliers.
+  // 4. Compressible BF16 Gaussian (kU16Cas4 fast & kU16Huff10 huff) with outliers.
   {
     constexpr size_t kBytes = 4U * 1024U * 1024U;
     std::vector<uint8_t> bf16(kBytes);
@@ -5683,11 +5683,11 @@ static void test_batch129_lossless_nvme_codec_and_persistent_compat(const std::s
       const auto b = static_cast<uint16_t>(u >> 16U);
       std::memcpy(bf16.data() + i * 2U, &b, 2U);
     }
-    check_roundtrip(bf16, true, true, codec::Mode::kU16Pal4, true);
+    check_roundtrip(bf16, true, true, codec::Mode::kU16Cas4, true);
     check_roundtrip(bf16, false, true, codec::Mode::kU16Huff10, true);
   }
 
-  // 5. Compressible FP16 Gaussian (kU16Se5Pal4 fast & kU16Se5Huff10 huff).
+  // 5. Compressible FP16 Gaussian (kU16Se5S22 fast & kU16Se5Huff10 huff).
   {
     constexpr size_t kBytes = 4U * 1024U * 1024U;
     std::vector<uint8_t> fp16(kBytes);
@@ -5706,7 +5706,7 @@ static void test_batch129_lossless_nvme_codec_and_persistent_compat(const std::s
       }
       std::memcpy(fp16.data() + i * 2U, &h, 2U);
     }
-    check_roundtrip(fp16, true, true, codec::Mode::kU16Se5Pal4, true);
+    check_roundtrip(fp16, true, true, codec::Mode::kU16Se5S22, true);
     check_roundtrip(fp16, false, true, codec::Mode::kU16Se5Huff10, true);
   }
 
@@ -5733,7 +5733,7 @@ static void test_batch129_lossless_nvme_codec_and_persistent_compat(const std::s
       for (size_t i = (sz & ~size_t{3U}); i < sz; ++i) {
         odd[i] = static_cast<uint8_t>((i * 131U) & 0xFFU);
       }
-      check_roundtrip(odd, true, true, codec::Mode::kFp32Pal4, true);
+      check_roundtrip(odd, true, true, codec::Mode::kFp32Cas4, true);
       check_roundtrip(odd, false, true, codec::Mode::kFp32Huff10, true);
     }
     std::vector<uint8_t> small(4096U, 0U);
@@ -5928,11 +5928,12 @@ static void test_batch130_v3_se5_zeromask_and_chunk_escapes() {
     assert(codec::decompress(comp.data(), cr.stored_bytes, dec.data(), raw.size()));
     assert(std::memcmp(raw.data(), dec.data(), raw.size()) == 0);
 
-    // Reject stale v3 header, unknown flag, invalid flag+mode combo, and truncation.
+    // Reject stale v4 header, unknown flag, deprecated kFlagHasEscapes, invalid flag+mode combo,
+    // and truncation.
     std::vector<uint8_t> bad(comp.data(), comp.data() + cr.stored_bytes);
     codec::Header hdr{};
     std::memcpy(&hdr, bad.data(), sizeof(hdr));
-    hdr.version = 3U;
+    hdr.version = 4U;
     std::memcpy(bad.data(), &hdr, sizeof(hdr));
     assert(!codec::decompress(bad.data(), bad.size(), dec.data(), raw.size()));
 
@@ -5941,8 +5942,12 @@ static void test_batch130_v3_se5_zeromask_and_chunk_escapes() {
     std::memcpy(bad.data(), &hdr, sizeof(hdr));
     assert(!codec::decompress(bad.data(), bad.size(), dec.data(), raw.size()));
 
+    hdr.flags = codec::kFlagHasEscapes;
+    std::memcpy(bad.data(), &hdr, sizeof(hdr));
+    assert(!codec::decompress(bad.data(), bad.size(), dec.data(), raw.size()));
+
     hdr.flags = codec::kFlagZeroMask;
-    hdr.mode = static_cast<uint8_t>(codec::Mode::kFp32Pal4);
+    hdr.mode = static_cast<uint8_t>(codec::Mode::kZeroBitmap);
     std::memcpy(bad.data(), &hdr, sizeof(hdr));
     assert(!codec::decompress(bad.data(), bad.size(), dec.data(), raw.size()));
 
@@ -5970,12 +5975,12 @@ static void test_batch130_v3_se5_zeromask_and_chunk_escapes() {
       std::memcpy(fp32_z40.data() + i, &f40, 4U);
       std::memcpy(rnd_z35.data() + i, &rv, 4U);
     }
-    (void)verify(fp32_z30, codec::Mode::kFp32Huff10, true, 35.0);
-    (void)verify(fp32_z40, codec::Mode::kFp32Huff10, true, 43.0);
+    (void)verify(fp32_z30, codec::Mode::kFp32Cas4, true, 35.0);
+    (void)verify(fp32_z40, codec::Mode::kFp32Cas4, true, 43.0);
     (void)verify(rnd_z35, codec::Mode::kFp32Huff10, true, 25.0);
   }
 
-  // 2. Corrupt ZeroMask nz_tag & popcnt mismatch rejection.
+  // 2. Corrupt ZeroMask nz_tag & popcnt mismatch rejection (tested via prefer_fast=false Huff10).
   {
     std::vector<uint8_t> fp32_z30(256U * 1024U);
     for (size_t i = 0U; i < fp32_z30.size(); i += 4U) {
@@ -5985,8 +5990,8 @@ static void test_batch130_v3_se5_zeromask_and_chunk_escapes() {
     codec::CompSlab comp;
     assert(comp.ensure(fp32_z30.size() + codec::kAlign4K));
     const codec::CompressResult cr =
-        codec::compress(fp32_z30.data(), fp32_z30.size(), comp.data(), comp.capacity(), true);
-    assert(cr.compressed && cr.zero_masked);
+        codec::compress(fp32_z30.data(), fp32_z30.size(), comp.data(), comp.capacity(), false);
+    assert(cr.compressed && cr.mode == codec::Mode::kFp32Huff10 && cr.zero_masked);
     std::vector<uint8_t> dec(fp32_z30.size());
     std::vector<uint8_t> bad(comp.data(), comp.data() + cr.stored_bytes);
     codec::Header hdr{};
@@ -6014,9 +6019,9 @@ static void test_batch130_v3_se5_zeromask_and_chunk_escapes() {
       std::memcpy(fp16_z30.data() + i, &h, 2U);
       std::memcpy(fp16_relu.data() + i, &hr, 2U);
     }
-    (void)verify(bf16_z30, codec::Mode::kU16Huff10, true, 40.0);
-    (void)verify(fp16_z30, codec::Mode::kU16Se5Pal4, true, 28.0);
-    (void)verify(fp16_relu, codec::Mode::kU16Se5Pal4, true, 46.0);
+    (void)verify(bf16_z30, codec::Mode::kU16Cas4, true, 40.0);
+    (void)verify(fp16_z30, codec::Mode::kU16Se5S22, true, 28.0);
+    (void)verify(fp16_relu, codec::Mode::kU16Se5S22, true, 46.0);
 
     for (size_t sz : {size_t{65537U}, size_t{65539U}, size_t{131073U}, size_t{131138U}}) {
       std::vector<uint8_t> odd_h(sz);
@@ -6025,7 +6030,7 @@ static void test_batch130_v3_se5_zeromask_and_chunk_escapes() {
         std::memcpy(odd_h.data() + i, &h, 2U);
       }
       if ((sz & 1U) != 0U) odd_h[sz - 1U] = 0x7BU;
-      (void)verify(odd_h, codec::Mode::kU16Se5Pal4, false, 5.0);
+      (void)verify(odd_h, codec::Mode::kU16Se5S22, false, 5.0);
     }
     for (size_t sz : {size_t{65541U}, size_t{131077U}}) {
       std::vector<uint8_t> odd_fz(sz);
@@ -6034,7 +6039,7 @@ static void test_batch130_v3_se5_zeromask_and_chunk_escapes() {
         std::memcpy(odd_fz.data() + i, &f, 4U);
       }
       for (size_t i = (sz & ~size_t{3U}); i < sz; ++i) odd_fz[i] = static_cast<uint8_t>(i & 0xFFU);
-      (void)verify(odd_fz, codec::Mode::kFp32Huff10, true, 25.0);
+      (void)verify(odd_fz, codec::Mode::kFp32Cas4, true, 25.0);
     }
   }
 
@@ -6045,7 +6050,7 @@ static void test_batch130_v3_se5_zeromask_and_chunk_escapes() {
       const float f = (p01(rng) < 0.005f) ? (n100(rng) * 100.0f) : n002(rng);
       std::memcpy(fp32_out.data() + i, &f, 4U);
     }
-    (void)verify(fp32_out, codec::Mode::kFp32Pal4, false, 10.0);
+    (void)verify(fp32_out, codec::Mode::kFp32Cas4, false, 10.0);
 
     // Corrupt a Huff10 chunk's escape tail: esc_count == 0, esc_count > kMaxChunkEsc, and oob idx.
     codec::CompSlab comp;
@@ -6116,7 +6121,7 @@ static void test_batch131_v4_se5_pal4_and_fp32_pal4_avx512() {
   std::uniform_real_distribution<float> p01(0.0f, 1.0f);
   constexpr size_t kBytes = 2U * 1024U * 1024U;
 
-  // 1. Dense FP16 kU16Se5Pal4 + corrupt esc_n rejection + truncation safety.
+  // 1. Dense FP16 kU16Se5S22 + corrupt t2_sz / esc_n / sign_mode / top rejection + truncation.
   {
     std::vector<uint8_t> fp16(kBytes);
     for (size_t i = 0U; i < kBytes; i += 2U) {
@@ -6127,7 +6132,7 @@ static void test_batch131_v4_se5_pal4_and_fp32_pal4_avx512() {
     assert(comp.ensure(kBytes + codec::kAlign4K));
     const codec::CompressResult cr =
         codec::compress(fp16.data(), kBytes, comp.data(), comp.capacity(), true);
-    assert(cr.compressed && cr.mode == codec::Mode::kU16Se5Pal4 && !cr.zero_masked);
+    assert(cr.compressed && cr.mode == codec::Mode::kU16Se5S22 && !cr.zero_masked);
     const double save = (1.0 - static_cast<double>(cr.stored_bytes) / static_cast<double>(kBytes)) * 100.0;
     assert(save >= 10.0);
 
@@ -6135,18 +6140,27 @@ static void test_batch131_v4_se5_pal4_and_fp32_pal4_avx512() {
     assert(codec::decompress(comp.data(), cr.stored_bytes, dec.data(), kBytes));
     assert(std::memcmp(fp16.data(), dec.data(), kBytes) == 0);
 
-    // Corrupt chunk 0 esc_n -> oversized & mismatched values must be rejected.
     codec::Header hdr{};
     std::memcpy(&hdr, comp.data(), sizeof(hdr));
-    const size_t esc_off = sizeof(hdr) + (hdr.chunk_count + 7U) / 8U + 16U;
+    const size_t top_off = sizeof(hdr) + (hdr.chunk_count + 7U) / 8U;
+    const size_t ch0_off = top_off + 6U;
     std::vector<uint8_t> bad(comp.data(), comp.data() + cr.stored_bytes);
-    uint32_t orig_en = 0U;
-    std::memcpy(&orig_en, bad.data() + esc_off, 4U);
-    uint32_t huge_en = 40000U;
-    std::memcpy(bad.data() + esc_off, &huge_en, 4U);
+    bad[top_off] |= 0x20U;  // invalid se5 entry (>= 32)
     assert(!codec::decompress(bad.data(), bad.size(), dec.data(), kBytes));
-    uint32_t bad_en = orig_en + 1U;
-    std::memcpy(bad.data() + esc_off, &bad_en, 4U);
+    std::memcpy(bad.data() + top_off, comp.data() + top_off, 6U);
+
+    uint32_t huge_t2 = 99999U;
+    std::memcpy(bad.data() + ch0_off, &huge_t2, 4U);
+    assert(!codec::decompress(bad.data(), bad.size(), dec.data(), kBytes));
+    std::memcpy(bad.data() + ch0_off, comp.data() + ch0_off, 4U);
+
+    uint32_t orig_ew = 0U;
+    std::memcpy(&orig_ew, bad.data() + ch0_off + 4U, 4U);
+    uint32_t bad_sm = (3U << codec::kSignModeShift) | (orig_ew & codec::kChunkSizeMask);
+    std::memcpy(bad.data() + ch0_off + 4U, &bad_sm, 4U);
+    assert(!codec::decompress(bad.data(), bad.size(), dec.data(), kBytes));
+    uint32_t bad_en = orig_ew + 1U;
+    std::memcpy(bad.data() + ch0_off + 4U, &bad_en, 4U);
     assert(!codec::decompress(bad.data(), bad.size(), dec.data(), kBytes));
     assert(!codec::decompress(comp.data(), static_cast<size_t>(cr.exact_comp_bytes - 1U),
                               dec.data(), kBytes));
@@ -6159,7 +6173,7 @@ static void test_batch131_v4_se5_pal4_and_fp32_pal4_avx512() {
     assert(std::memcmp(fp16.data(), dec.data(), kBytes) == 0);
   }
 
-  // 2. Zero-masked FP16 kU16Se5Pal4 + corrupt nz_tag rejection.
+  // 2. Zero-masked FP16 kU16Se5S22 + corrupt nz_tag rejection.
   {
     std::vector<uint8_t> fp16_z(kBytes);
     for (size_t i = 0U; i < kBytes; i += 2U) {
@@ -6170,14 +6184,14 @@ static void test_batch131_v4_se5_pal4_and_fp32_pal4_avx512() {
     assert(comp.ensure(kBytes + codec::kAlign4K));
     const codec::CompressResult cr =
         codec::compress(fp16_z.data(), kBytes, comp.data(), comp.capacity(), true);
-    assert(cr.compressed && cr.mode == codec::Mode::kU16Se5Pal4 && cr.zero_masked);
+    assert(cr.compressed && cr.mode == codec::Mode::kU16Se5S22 && cr.zero_masked);
     std::vector<uint8_t> dec(kBytes, 0x5AU);
     assert(codec::decompress(comp.data(), cr.stored_bytes, dec.data(), kBytes));
     assert(std::memcmp(fp16_z.data(), dec.data(), kBytes) == 0);
 
     codec::Header hdr{};
     std::memcpy(&hdr, comp.data(), sizeof(hdr));
-    const size_t nz_off = sizeof(hdr) + (hdr.chunk_count + 7U) / 8U + 16U;
+    const size_t nz_off = sizeof(hdr) + (hdr.chunk_count + 7U) / 8U + 6U;
     std::vector<uint8_t> bad(comp.data(), comp.data() + cr.stored_bytes);
     uint32_t nz_tag = 0U;
     std::memcpy(&nz_tag, bad.data() + nz_off, 4U);
@@ -6186,7 +6200,7 @@ static void test_batch131_v4_se5_pal4_and_fp32_pal4_avx512() {
     assert(!codec::decompress(bad.data(), bad.size(), dec.data(), kBytes));
   }
 
-  // 3. AVX-512 -> AVX2 tail delegation on FP32 kFp32Pal4 and BF16 kU16Pal4 (odd tails).
+  // 3. Odd tail handling on FP32 kFp32Cas4 and BF16 kU16Cas4.
   {
     for (size_t sz : {size_t{65536U + 64U}, size_t{65536U + 96U}, size_t{131072U + 129U}}) {
       std::vector<uint8_t> f32(sz), b16(sz), dec(sz);
@@ -6205,18 +6219,172 @@ static void test_batch131_v4_se5_pal4_and_fp32_pal4_avx512() {
       codec::CompSlab comp;
       assert(comp.ensure(sz + codec::kAlign4K));
       auto rf = codec::compress(f32.data(), sz, comp.data(), comp.capacity(), true);
-      assert(rf.compressed && rf.mode == codec::Mode::kFp32Pal4);
+      assert(rf.compressed && rf.mode == codec::Mode::kFp32Cas4);
       assert(codec::decompress(comp.data(), rf.stored_bytes, dec.data(), sz));
       assert(std::memcmp(f32.data(), dec.data(), sz) == 0);
 
       auto rb = codec::compress(b16.data(), sz, comp.data(), comp.capacity(), true);
-      assert(rb.compressed && rb.mode == codec::Mode::kU16Pal4);
+      assert(rb.compressed && rb.mode == codec::Mode::kU16Cas4);
       assert(codec::decompress(comp.data(), rb.stored_bytes, dec.data(), sz));
       assert(std::memcmp(b16.data(), dec.data(), sz) == 0);
     }
   }
 
-  std::printf("  [ok] batch131 v4 se5_pal4 & avx512 pal4 tail delegation passed\n");
+  std::printf("  [ok] batch131 v5 se5_s22 & cas4 tail delegation passed\n");
+}
+
+static void test_batch132_v5_cas4_s22_and_pal4_zeromask() {
+  namespace codec = metaflux::service::nvme_codec;
+
+  std::mt19937 rng(13201U);
+  std::normal_distribution<float> n002(0.0f, 0.02f);
+  std::uniform_real_distribution<float> p01(0.0f, 1.0f);
+  constexpr size_t kBytes = 2U * 1024U * 1024U;
+
+  auto check_bad_cas4 = [](const std::vector<uint8_t>& raw, codec::Mode want_mode, bool want_zm,
+                           double min_save_pct) {
+    codec::CompSlab comp;
+    assert(comp.ensure(raw.size() + codec::kAlign4K));
+    const auto cr = codec::compress(raw.data(), raw.size(), comp.data(), comp.capacity(), true);
+    assert(cr.compressed && cr.mode == want_mode && cr.zero_masked == want_zm);
+    const double save =
+        (1.0 - static_cast<double>(cr.stored_bytes) / static_cast<double>(raw.size())) * 100.0;
+    assert(save >= min_save_pct);
+
+    std::vector<uint8_t> dec(raw.size(), 0x5AU);
+    assert(codec::decompress(comp.data(), cr.stored_bytes, dec.data(), raw.size()));
+    assert(std::memcmp(raw.data(), dec.data(), raw.size()) == 0);
+
+    codec::Header hdr{};
+    std::memcpy(&hdr, comp.data(), sizeof(hdr));
+    const size_t top_off = sizeof(hdr) + (hdr.chunk_count + 7U) / 8U;
+    std::vector<uint8_t> bad(comp.data(), comp.data() + cr.stored_bytes);
+    bad[top_off] |= 0x80U;  // invalid abs_e (>= 128)
+    assert(!codec::decompress(bad.data(), bad.size(), dec.data(), raw.size()));
+    std::memcpy(bad.data() + top_off, comp.data() + top_off, 4U);
+
+    if (!want_zm) {
+      const size_t ch0_off = top_off + 4U;
+      uint32_t huge_aux = 99999U;
+      std::memcpy(bad.data() + ch0_off, &huge_aux, 4U);
+      assert(!codec::decompress(bad.data(), bad.size(), dec.data(), raw.size()));
+      std::memcpy(bad.data() + ch0_off, comp.data() + ch0_off, 4U);
+
+      uint32_t orig_ew = 0U;
+      std::memcpy(&orig_ew, bad.data() + ch0_off + 4U, 4U);
+      uint32_t bad_sm = (3U << codec::kSignModeShift) | (orig_ew & codec::kChunkSizeMask);
+      std::memcpy(bad.data() + ch0_off + 4U, &bad_sm, 4U);
+      assert(!codec::decompress(bad.data(), bad.size(), dec.data(), raw.size()));
+    }
+    assert(!codec::decompress(comp.data(), static_cast<size_t>(cr.exact_comp_bytes - 1U),
+                              dec.data(), raw.size()));
+  };
+
+  // 1. All-positive (sign_mode=0), all-negative (sign_mode=1), and single-chunk outlier flip.
+  {
+    std::vector<uint8_t> pos(kBytes), neg(kBytes), mixed_one(kBytes);
+    for (size_t i = 0U; i < kBytes; i += 4U) {
+      const float f = std::fabs(n002(rng)) + 1.0e-5f;
+      const float fn = -f;
+      std::memcpy(pos.data() + i, &f, 4U);
+      std::memcpy(neg.data() + i, &fn, 4U);
+      std::memcpy(mixed_one.data() + i, &f, 4U);
+    }
+    const float outlier = -42.5f;
+    std::memcpy(mixed_one.data() + 3U * codec::kChunkBytes + 12U, &outlier, 4U);
+    check_bad_cas4(pos, codec::Mode::kFp32Cas4, false, 16.5);
+    check_bad_cas4(neg, codec::Mode::kFp32Cas4, false, 16.5);
+    check_bad_cas4(mixed_one, codec::Mode::kFp32Cas4, false, 16.0);
+  }
+
+  // 2. Flat-12 sparse FP32 (kFp32Pal4+ZM) and BF16 (kU16Pal4+ZM), including dense chunk 0
+  //    (kChunkDenseNoMask path) and odd misaligned tail where full_elems are all zero!
+  {
+    std::vector<uint8_t> f32_p4(kBytes), b16_p4(kBytes);
+    for (size_t i = 0U; i < kBytes; i += 4U) {
+      const bool dense_chunk0 = (i < codec::kChunkBytes);
+      if (!dense_chunk0 && p01(rng) < 0.40f) {
+        std::memset(f32_p4.data() + i, 0, 4U);
+      } else {
+        const uint32_t hi = 0x38U + (static_cast<uint32_t>(rng()) % 12U);
+        const uint32_t w = (hi << 24U) | (static_cast<uint32_t>(rng()) & 0x00FFFFFFU);
+        std::memcpy(f32_p4.data() + i, &w, 4U);
+      }
+    }
+    for (size_t i = 0U; i < kBytes; i += 2U) {
+      const bool dense_chunk0 = (i < codec::kChunkBytes);
+      if (!dense_chunk0 && p01(rng) < 0.40f) {
+        std::memset(b16_p4.data() + i, 0, 2U);
+      } else {
+        const auto hi = static_cast<uint16_t>(0x38U + (static_cast<uint32_t>(rng()) % 12U));
+        const auto w = static_cast<uint16_t>((static_cast<uint32_t>(hi) << 8U) |
+                                             (static_cast<uint32_t>(rng()) & 0xFFU));
+        std::memcpy(b16_p4.data() + i, &w, 2U);
+      }
+    }
+
+    auto verify_pal4_zm = [](const std::vector<uint8_t>& raw, codec::Mode want_mode,
+                             double min_save_pct) {
+      codec::CompSlab comp;
+      assert(comp.ensure(raw.size() + codec::kAlign4K));
+      const auto cr = codec::compress(raw.data(), raw.size(), comp.data(), comp.capacity(), true);
+      assert(cr.compressed && cr.mode == want_mode && cr.zero_masked);
+      const double save =
+          (1.0 - static_cast<double>(cr.stored_bytes) / static_cast<double>(raw.size())) * 100.0;
+      assert(save >= min_save_pct);
+
+      std::vector<uint8_t> dec(raw.size(), 0xA5U);
+      assert(codec::decompress(comp.data(), cr.stored_bytes, dec.data(), raw.size()));
+      assert(std::memcmp(raw.data(), dec.data(), raw.size()) == 0);
+
+      codec::Header hdr{};
+      std::memcpy(&hdr, comp.data(), sizeof(hdr));
+      const size_t nz_off = sizeof(hdr) + (hdr.chunk_count + 7U) / 8U + 16U;
+      std::vector<uint8_t> bad(comp.data(), comp.data() + cr.stored_bytes);
+      uint32_t nz_tag = 0U;
+      std::memcpy(&nz_tag, bad.data() + nz_off, 4U);
+      assert(nz_tag == codec::kChunkDenseNoMask);  // chunk 0 stayed dense!
+      nz_tag = 12345U;
+      std::memcpy(bad.data() + nz_off, &nz_tag, 4U);
+      assert(!codec::decompress(bad.data(), bad.size(), dec.data(), raw.size()));
+      assert(!codec::decompress(comp.data(), static_cast<size_t>(cr.exact_comp_bytes - 1U),
+                                dec.data(), raw.size()));
+    };
+
+    verify_pal4_zm(f32_p4, codec::Mode::kFp32Pal4, 38.0);
+    verify_pal4_zm(b16_p4, codec::Mode::kU16Pal4, 46.0);
+
+    // Odd tail where the last chunk has all-zero full_elems and 1 non-zero tail byte!
+    std::vector<uint8_t> f32_tail = f32_p4;
+    f32_tail.resize(kBytes + 129U, 0U);
+    f32_tail.back() = 0x7FU;
+    verify_pal4_zm(f32_tail, codec::Mode::kFp32Pal4, 38.0);
+    std::vector<uint8_t> b16_tail = b16_p4;
+    b16_tail.resize(kBytes + 65U, 0U);
+    b16_tail.back() = 0xE3U;
+    verify_pal4_zm(b16_tail, codec::Mode::kU16Pal4, 46.0);
+  }
+
+  // 3. Direct scalar CAS4 block roundtrip (verifies non-AVX-512 fallback bit-exactness,
+  //    including all-64-mismatch aux=24B boundary case).
+  {
+    const uint8_t top[4]{0x70U, 0x71U, 0x72U, 0x73U};
+    uint8_t ae[64]{}, out_ae[64]{}, aux[32]{}, esc[64]{};
+    for (int k = 0; k < 64; ++k) {
+      ae[k] = static_cast<uint8_t>(0x10 + k);  // every element escapes -> c0=c1=c2=c3=64!
+    }
+    uint64_t m0 = 0U;
+    size_t aux_sz = 0U, esc_n = 0U;
+    codec::detail::cas4_encode_block_scalar(ae, top, m0, aux, aux_sz, esc, esc_n);
+    assert(aux_sz == 24U && esc_n == 64U);
+    size_t aux_off = 0U, dec_en = 0U;
+    assert(codec::detail::cas4_decode_block_scalar(m0, aux, aux_sz, aux_off, esc, esc_n, dec_en,
+                                                   top, out_ae));
+    assert(aux_off == aux_sz && dec_en == esc_n);
+    assert(std::memcmp(ae, out_ae, 64U) == 0);
+  }
+
+  std::printf("  [ok] batch132 v5 cas4, s22, pal4+zm & scalar fallback passed\n");
 }
 
 int main(int argc, char** argv) {
@@ -6359,9 +6527,13 @@ int main(int argc, char** argv) {
    *     FP32/BF16/FP16 + kChunkFlagRaw random fallback, odd tails, and chunk-local escape safety. */
   test_batch130_v3_se5_zeromask_and_chunk_escapes();
 
-  /* 21. Verify Batch 131 v4 codec extensions: AVX-512VBMI kU16Se5Pal4 (dense + zero-masked +
-   *     corruption rejection), kFp32Pal4 & kU16Pal4 tail delegation, and prefer_fast=false Huff10. */
+  /* 21. Verify Batch 131/132 v5 codec extensions: AVX-512VBMI2 kU16Se5S22 (dense + zero-masked +
+   *     corruption rejection), kFp32Cas4 & kU16Cas4 odd tail delegation, and prefer_fast=false Huff10. */
   test_batch131_v4_se5_pal4_and_fp32_pal4_avx512();
+
+  /* 22. Verify Batch 132 v5 codec: kFp32Cas4 sign_mode 0/1/2 + corrupt rejection,
+   *     kFp32Pal4+ZM & kU16Pal4+ZM (dense chunk 0 + odd zero-full tail), and scalar CAS4 fallback. */
+  test_batch132_v5_cas4_s22_and_pal4_zeromask();
 
   std::error_code ec;
   fs::remove_all(dir, ec);
