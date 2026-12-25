@@ -76,7 +76,10 @@ int cuModuleGetFunction(void** function, void* module, const char* name) {
 static uint8_t mf_fake_alloc_scratch[8][256] = {{0}};
 static int mf_fake_alloc_live[8] = {0};
 static uint8_t mf_fake_dev_mem[4096] = {0};
-static uint8_t mf_fake_large_mem[131072] = {0};
+static uint8_t mf_fake_large_mem[2U * 1024U * 1024U] = {0};
+static uint32_t mf_fake_slaswp_calls = 0U;
+
+unsigned int mf_fake_get_slaswp_calls(void) { return mf_fake_slaswp_calls; }
 
 static int mf_fake_alloc_slot(unsigned long long dptr) {
   for (uint32_t i = UINT32_C(0); i < UINT32_C(8); ++i) {
@@ -269,7 +272,6 @@ int cuMemcpyHtoD_v2(unsigned long long dst_device, const void* src_host, size_t 
       if (byte_count <= sizeof(mf_fake_large_mem)) {
         return 0;
       }
-      return 1;
     }
   }
   return (byte_count <= sizeof(mf_fake_alloc_scratch[0])) ? 0 : 1;
@@ -464,6 +466,14 @@ int cuLaunchKernel(void* function, unsigned int grid_x, unsigned int grid_y, uns
           const size_t off = (size_t)(ipiv_addr - (unsigned long long)UINT64_C(0x50000000));
           (void)memcpy(mf_fake_dev_mem + off, &idx_val, sizeof(idx_val));
         }
+        return 0;
+      }
+      if (mode == UINT32_C(7)) {
+        if (flags != UINT32_C(7) || batch != 1U || nrhs + ldb > lda || ldb == 0U ||
+            grid_x != (n + 255U) / 256U) {
+          return 1;
+        }
+        ++mf_fake_slaswp_calls;
         return 0;
       }
       return 1;

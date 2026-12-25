@@ -2301,6 +2301,70 @@ int main(int argc, char** argv) {
       }
     }
   }
+  /* Batch 133: check 64 — cusolverDnSgetrf n=576 (>512) with heavy pivoting routes trailing
+     slab swaps through GPU slaswp mode 7 (batch=1, flags=7, grid_x=(ncols+255)/256). */
+  {
+    void* cdl = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
+    void* solv_dl = dlopen("./libcusolver.so.11", RTLD_NOW | RTLD_LOCAL);
+    if (solv_dl == NULL) {
+      solv_dl = dlopen("./libmetaflux-cublas-provider.so.1", RTLD_NOW | RTLD_LOCAL);
+    }
+    if (cdl != NULL && solv_dl != NULL) {
+      typedef int (*fn_cs_create)(void**);
+      typedef int (*fn_cs_destroy)(void*);
+      typedef int (*fn_cs_sgetrf)(void*, int, int, float*, int, float*, int*, int*);
+      typedef int (*fn_htod)(unsigned long long, const void*, size_t);
+      typedef unsigned int (*fn_get_sw)(void);
+      fn_cs_create p_create = NULL;
+      fn_cs_destroy p_destroy = NULL;
+      fn_cs_sgetrf p_sgetrf = NULL;
+      fn_htod p_htod = NULL;
+      fn_get_sw p_get_sw = NULL;
+      void* ch = NULL;
+      const int n576 = 576;
+      const size_t mat_b = (size_t)n576 * (size_t)n576 * sizeof(float);
+      float* h_m = (float*)calloc((size_t)n576 * (size_t)n576, sizeof(float));
+      void* sym_c = dlsym(solv_dl, "cusolverDnCreate");
+      void* sym_d = dlsym(solv_dl, "cusolverDnDestroy");
+      void* sym_g = dlsym(solv_dl, "cusolverDnSgetrf");
+      void* sym_h = dlsym(cdl, "cuMemcpyHtoD_v2");
+      void* sym_sw = dlsym(cdl, "mf_fake_get_slaswp_calls");
+      (void)memcpy(&p_create, &sym_c, sizeof(p_create));
+      (void)memcpy(&p_destroy, &sym_d, sizeof(p_destroy));
+      (void)memcpy(&p_sgetrf, &sym_g, sizeof(p_sgetrf));
+      (void)memcpy(&p_htod, &sym_h, sizeof(p_htod));
+      (void)memcpy(&p_get_sw, &sym_sw, sizeof(p_get_sw));
+      if (p_create != NULL && p_destroy != NULL && p_sgetrf != NULL && p_htod != NULL &&
+          h_m != NULL && p_create(&ch) == 0) {
+        /* Anti-diagonal matrix forces pivoting on every panel k=0..511. */
+        for (int c = 0; c < n576; ++c) {
+          h_m[(size_t)c * (size_t)n576 + (size_t)(n576 - 1 - c)] = 2.0F;
+          h_m[(size_t)c * (size_t)n576 + (size_t)c] = 0.5F;
+        }
+        float* d_a = (float*)(uintptr_t)UINT64_C(0x60000000);
+        int* d_ipiv = (int*)(uintptr_t)UINT64_C(0x50000000);
+        int* d_info = (int*)(uintptr_t)UINT64_C(0x50004000);
+        const unsigned int sw_before = (p_get_sw != NULL) ? p_get_sw() : 0U;
+        if (p_htod((unsigned long long)(uintptr_t)d_a, h_m, mat_b) != 0 ||
+            p_sgetrf(ch, n576, n576, d_a, n576, NULL, d_ipiv, d_info) != 0 ||
+            p_get_sw == NULL || p_get_sw() <= sw_before) {
+          free(h_m);
+          (void)p_destroy(ch);
+          (void)dlclose(solv_dl);
+          (void)dlclose(cdl);
+          return 64;
+        }
+        (void)p_destroy(ch);
+      }
+      free(h_m);
+    }
+    if (solv_dl != NULL) {
+      (void)dlclose(solv_dl);
+    }
+    if (cdl != NULL) {
+      (void)dlclose(cdl);
+    }
+  }
   if (cublasLtMatmulPreferenceDestroy(lt_preference) != CUBLAS_STATUS_SUCCESS ||
       cublasLtMatmulPreferenceDestroy(lt_preference) != CUBLAS_STATUS_INVALID_VALUE ||
       cublasLtMatrixLayoutDestroy(lt_left_layout) != CUBLAS_STATUS_SUCCESS ||
