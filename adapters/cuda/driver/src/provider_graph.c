@@ -464,6 +464,18 @@ CUresult mf_cuda_stream_begin_capture(CUstream stream, CUstreamCaptureMode mode)
   if (result != CUDA_SUCCESS) {
     return result;
   }
+  if (mf_cuda_adam_ph_has_any() != 0 && mf_cuda_queue_lock(UINT32_C(0)) == CUDA_SUCCESS) {
+    mf_cuda_object* cap_ctx = (mf_cuda_object*)0;
+    uint32_t cap_ctx_idx = UINT32_C(0);
+    if (mf_cuda_require_locked() == CUDA_SUCCESS &&
+        mf_cuda_current_locked(&cap_ctx_idx, &cap_ctx) == CUDA_SUCCESS) {
+      result = mf_cuda_adam_ph_flush_all_locked(cap_ctx_idx, cap_ctx);
+    }
+    mf_cuda_queue_unlock();
+    if (result != CUDA_SUCCESS) {
+      return result;
+    }
+  }
   graph = mf_cuda_graph_alloc(context_index, context_generation);
   if (graph == (mf_cuda_graph_t*)0) {
     return CUDA_ERROR_OUT_OF_MEMORY;
@@ -1082,6 +1094,9 @@ static CUresult mf_cuda_graph_replay_launch_nodes(const mf_cuda_graph_node_t* no
   if (result == CUDA_SUCCESS) {
     result = mf_cuda_stream_scope_locked(context_index, context, stream_record, per_thread_default,
                                          &stream_index, &stream_generation, &stream_last_request);
+  }
+  if (result == CUDA_SUCCESS && mf_cuda_adam_ph_has_any() != 0) {
+    result = mf_cuda_adam_ph_flush_all_locked(context_index, context);
   }
   for (index = start_index; result == CUDA_SUCCESS && index < end_index; ++index) {
     const mf_cuda_graph_launch_node* launch = &nodes[index].u.launch;

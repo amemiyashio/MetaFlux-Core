@@ -775,4 +775,15 @@ void* mf_cuda_graph_proc_lookup(const char* symbol, int cuda_version, cuuint64_t
 void mf_cuda_module_reset_test_state_locked(void);
 #endif
 
+/* Foreach AdamW peephole fusion & lazy temp guards (provider_launch.c). */
+int mf_cuda_adam_ph_has_pending(void);
+int mf_cuda_adam_ph_has_any(void);
+CUresult mf_cuda_adam_ph_flush_locked(uint32_t context_index, mf_cuda_object* context);
+CUresult mf_cuda_adam_ph_flush_all_locked(uint32_t context_index, mf_cuda_object* context);
+CUresult mf_cuda_adam_ph_sync_copy_locked(uint32_t context_index, mf_cuda_object* context,
+                                          uint32_t direction, uint64_t dst_addr,
+                                          uint64_t src_addr, uint64_t bytes);
+CUresult mf_cuda_adam_ph_on_free_locked(uint32_t context_index, mf_cuda_object* context,
+                                        uint64_t addr, uint64_t bytes);
+
 #endif

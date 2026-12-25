@@ -766,6 +766,16 @@ CUresult cuCtxSynchronize(void) {
   uint32_t index = 0;
   mf_cuda_object* context = (mf_cuda_object*)0;
   CUresult result = CUDA_SUCCESS;
+  if (mf_cuda_adam_ph_has_pending() != 0 && mf_cuda_queue_lock(UINT32_C(0)) == CUDA_SUCCESS) {
+    if (mf_cuda_require_locked() == CUDA_SUCCESS &&
+        mf_cuda_current_locked(&index, &context) == CUDA_SUCCESS) {
+      result = mf_cuda_adam_ph_flush_locked(index, context);
+    }
+    mf_cuda_queue_unlock();
+    if (result != CUDA_SUCCESS) {
+      return result;
+    }
+  }
   mf_cuda_lock();
   result = mf_cuda_require_locked();
   if (result == CUDA_SUCCESS) {

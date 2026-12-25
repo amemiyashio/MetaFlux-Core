@@ -363,6 +363,16 @@ CUresult cuMemFree_v2(CUdeviceptr device_pointer) {
   if (device_pointer == (CUdeviceptr)0) {
     return CUDA_SUCCESS;
   }
+  if (mf_cuda_adam_ph_has_any() != 0 && mf_cuda_queue_lock(UINT32_C(0)) == CUDA_SUCCESS) {
+    if (mf_cuda_require_locked() == CUDA_SUCCESS &&
+        mf_cuda_current_locked(&context_index, &context) == CUDA_SUCCESS &&
+        mf_cuda_memory_locked(device_pointer, (size_t)0, &memory, &offset) == CUDA_SUCCESS &&
+        offset == UINT64_C(0)) {
+      (void)mf_cuda_adam_ph_on_free_locked(context_index, context, (uint64_t)device_pointer,
+                                           memory->size);
+    }
+    mf_cuda_queue_unlock();
+  }
   mf_cuda_lock();
   result = mf_cuda_require_locked();
   if (result == CUDA_SUCCESS) {
@@ -1001,6 +1011,11 @@ static CUresult mf_cuda_copy_impl(uint32_t direction, CUdeviceptr destination_de
       mf_cuda_queue_unlock();
       return result;
     }
+  }
+  if (result == CUDA_SUCCESS && mf_cuda_adam_ph_has_any() != 0) {
+    result = mf_cuda_adam_ph_sync_copy_locked(context_index, context, (uint32_t)direction,
+                                              (uint64_t)destination_device,
+                                              (uint64_t)source_device, (uint64_t)bytes);
   }
   /* Coherent UMA / pinned host in-process copy path: when both endpoints have
      direct CPU-visible pointers (H2D into managed/pinned, D2H from managed/pinned,
@@ -1651,6 +1666,11 @@ static CUresult mf_cuda_memset_d8(CUdeviceptr dst_device, unsigned char value, s
   int can_stage_fill = 0;
   if (result == CUDA_SUCCESS && !mf_cuda_memory_accessible_in_context(memory, context_index)) {
     result = CUDA_ERROR_INVALID_CONTEXT;
+  }
+  if (result == CUDA_SUCCESS && mf_cuda_adam_ph_has_any() != 0) {
+    result = mf_cuda_adam_ph_sync_copy_locked(context_index, context, MF_CUDA_COPY_H2D,
+                                              (uint64_t)dst_device, UINT64_C(0),
+                                              (uint64_t)count);
   }
   if (result == CUDA_SUCCESS && count > (size_t)0) {
     const int has_host_ptr = (memory->host_ptr != (void*)0) ? 1 : 0;
@@ -2439,6 +2459,9 @@ static CUresult mf_cuda_stream_synchronize(CUstream stream, uint32_t per_thread_
                                           stream_record->generation) != 0) {
       result = CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED;
     }
+  }
+  if (result == CUDA_SUCCESS && mf_cuda_adam_ph_has_pending() != 0) {
+    result = mf_cuda_adam_ph_flush_locked(context_index, context);
   }
   if (result == CUDA_SUCCESS) {
     result = mf_cuda_drain_through_locked(target_request);
