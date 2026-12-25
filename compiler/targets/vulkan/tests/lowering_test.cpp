@@ -10159,7 +10159,9 @@ bool test_live_norm_fwd(LiveVulkanGpu& gpu) {
     bool has_g, has_b;
   };
   const std::vector<Shape> shapes = {
-      {4U, 4096U, true, true},   // LDS-cached vec4 (1 global read!)
+      {4U, 768U, true, true},    // Pure-register vec8 (16-bit) / vec4 (f32)
+      {3U, 764U, true, true},    // Pure-register vec4 fallback
+      {4U, 4096U, true, true},   // LDS-cached vec4/vec8 (1 global read!)
       {3U, 5120U, true, true},   // Streaming vec4 (> 4096)
       {5U, 137U, true, false},   // LDS-cached scalar tail
       {2U, 4101U, false, false}, // Streaming scalar tail, no affine
@@ -10772,6 +10774,8 @@ bool test_live_norm_bwd(LiveVulkanGpu& gpu) {
     };
     const std::vector<Shape> shapes = {
         {4U, 256U},  // LDS + stats + dgamma/dbeta + legacy mode 2/3
+        {37U, 768U}, // Fast 32-row unroll + 8-row tail + odd-row tail (^do_cf_v8 & ^do_db_only)
+        {5U, 765U},  // Odd cols scalar fallback (^dbo_sc) + rows < 8
         {3U, 4096U}, // LDS full capacity
         {2U, 5120U}, // Streaming > 4096
     };
@@ -10894,6 +10898,29 @@ bool test_live_norm_bwd(LiveVulkanGpu& gpu) {
             std::cerr << "live " << v.name << " mode=" << (6U + is_rms) << " fast dg/db MISMATCH cols="
                       << sh.cols << " eg=" << eg << " eb=" << eb_err << "\n";
             ok = false;
+          }
+        }
+
+        // (b2) Mode 7, hmask=2: 1-buffer sum(dim=0) fast path (^do_db_only) ignoring arg3/arg4.
+        if (ok && !is_rms) {
+          std::memset(b_db.mapped, 0, b_db.size);
+          std::memset(b_stats.mapped, 0x7F, b_stats.size);
+          ok = ok && gpu.dispatch(pipe, {b_dummy, b_db, b_dy, b_dy, b_stats},
+                                  {sh.rows, sh.cols, f32_to_bits(eps), 2U, 7U}, gx_col);
+          if (ok) {
+            std::vector<std::uint8_t> rb(b_db.size);
+            std::memcpy(rb.data(), b_db.mapped, rb.size());
+            const auto got_db = unpack_floats_dt(rb, sh.cols, v.dt);
+            float eb_only = 0.0f;
+            for (std::uint32_t j = 0U; j < sh.cols; ++j) {
+              eb_only = std::max(eb_only,
+                                 std::fabs(got_db[j] - quantize_dt(static_cast<float>(ref_db[j]), v.dt)));
+            }
+            if (eb_only > tol) {
+              std::cerr << "live " << v.name << " mode=7 hm=2 sum0 MISMATCH rows=" << sh.rows
+                        << " cols=" << sh.cols << " eb=" << eb_only << "\n";
+              ok = false;
+            }
           }
         }
 
@@ -11673,6 +11700,41 @@ bool test_live_batch117_part_a_roofline(LiveVulkanGpu& gpu) {
           }
         }
       }
+      if (ok && v.dt != 0U) {
+        // Auto-vec8 (4096) & odd tail (4093) parity under scalar flags (mode=0, 1).
+        for (std::uint32_t cnt : {4093U, 4096U}) {
+          std::vector<float> ax(cnt);
+          for (std::uint32_t i = 0U; i < cnt; ++i) ax[i] = quantize_dt(det_val(i + 3U, 4.0f), v.dt);
+          auto axb = pack_floats_dt(ax, v.dt);
+          auto bd = gpu.create_buf(axb.size()), bs = gpu.create_buf(axb.size());
+          std::memcpy(bs.mapped, axb.data(), axb.size());
+          const std::uint32_t gx = (cnt + 127U) / 128U;
+          for (std::uint32_t mode : {0U, 1U}) {
+            std::memset(bd.mapped, 0, axb.size());
+            ok = ok && gpu.dispatch(pipe, {bd, bs}, {cnt, mode}, gx);
+            if (ok) {
+              std::vector<std::uint8_t> raw(axb.size());
+              std::memcpy(raw.data(), bd.mapped, raw.size());
+              const auto got = unpack_floats_dt(raw, cnt, v.dt);
+              for (std::uint32_t i = 0U; i < cnt && ok; ++i) {
+                const double x = ax[i];
+                const double ref_d =
+                    (mode == 0U) ? (0.5 * x * (1.0 + std::erf(x * 0.7071067811865475)))
+                                 : (0.5 * x * (1.0 + std::tanh(0.7978845608028654 * (x + 0.044715 * x * x * x))));
+                const float ref = quantize_dt(static_cast<float>(ref_d), v.dt);
+                if (std::fabs(got[i] - ref) > std::max(tol, std::fabs(ref) * tol)) {
+                  std::cerr << "live " << v.name << " auto-vec8 MISMATCH cnt=" << cnt
+                            << " mode=" << mode << " i=" << i << " got=" << got[i]
+                            << " ref=" << ref << "\n";
+                  ok = false;
+                }
+              }
+            }
+          }
+          gpu.destroy_buf(bd);
+          gpu.destroy_buf(bs);
+        }
+      }
       gpu.destroy_buf(b_dst);
       gpu.destroy_buf(b_src);
       gpu.destroy_pipeline(pipe);
@@ -11859,6 +11921,43 @@ bool test_live_batch117_part_a_roofline(LiveVulkanGpu& gpu) {
           }
         }
       }
+    }
+    for (std::uint32_t cnt : {4093U, 4096U}) {
+      std::vector<float> cf(cnt);
+      for (std::uint32_t i = 0U; i < cnt; ++i) cf[i] = det_val(i + 29U, 8.0f);
+      auto bf = gpu.create_buf(4096U * 4U), bh = gpu.create_buf(4096U * 2U),
+           bo = gpu.create_buf(4096U * 4U);
+      std::memcpy(bf.mapped, cf.data(), cnt * 4U);
+      for (std::uint32_t is_bf : {0U, 1U}) {
+        for (std::uint32_t vflag : {0U, 2U, 4U}) {
+          if (vflag != 0U && (cnt & 7U) != 0U) continue;
+          const std::uint32_t gx = (vflag == 4U) ? (cnt + 1023U) / 1024U
+                                 : (vflag == 2U) ? (cnt + 511U) / 512U
+                                                 : (cnt + 127U) / 128U;
+          std::memset(bh.mapped, 0xAA, 4096U * 2U);
+          std::memset(bo.mapped, 0xAA, 4096U * 4U);
+          ok = ok && gpu.dispatch(p_to, {bh, bf}, {cnt, is_bf | vflag}, gx);
+          ok = ok && gpu.dispatch(p_from, {bo, bh}, {cnt, is_bf | vflag}, gx);
+          if (ok) {
+            std::vector<std::uint16_t> gh(cnt);
+            std::vector<float> gf(cnt);
+            std::memcpy(gh.data(), bh.mapped, cnt * 2U);
+            std::memcpy(gf.data(), bo.mapped, cnt * 4U);
+            for (std::uint32_t i = 0U; i < cnt && ok; ++i) {
+              const std::uint16_t eh = is_bf ? f32_to_bf16(cf[i]) : f32_to_f16(cf[i]);
+              const float ef = is_bf ? bf16_to_f32(eh) : f16_to_f32(eh);
+              if (gh[i] != eh || f32_to_bits(gf[i]) != f32_to_bits(ef)) {
+                std::cerr << "live cast_16b tail MISMATCH cnt=" << cnt << " is_bf=" << is_bf
+                          << " vflag=" << vflag << " i=" << i << "\n";
+                ok = false;
+              }
+            }
+          }
+        }
+      }
+      gpu.destroy_buf(bf);
+      gpu.destroy_buf(bh);
+      gpu.destroy_buf(bo);
     }
     gpu.destroy_buf(b_f);
     gpu.destroy_buf(b_h);
