@@ -1431,10 +1431,19 @@ void NvmeSpiller::worker_loop() noexcept {
           return false;
         }
         std::size_t dma_cap = allowed_dma_writers_.load(std::memory_order_acquire);
+        const std::size_t act_slots = active_slots_.load(std::memory_order_acquire);
+        const std::size_t done_slots = completed_slots_.load(std::memory_order_acquire);
+        const std::size_t pending_slots = (act_slots > done_slots) ? (act_slots - done_slots) : 0U;
+        const bool critical_backlog =
+            (active_bytes_.load(std::memory_order_acquire) >=
+             (max_queued_spill_bytes_ / UINT64_C(2))) ||
+            (pending_slots >= (max_slots_ / std::size_t{2U}));
         if (demand_read_waiter_ != nullptr &&
             demand_read_waiter_->load(std::memory_order_acquire) > 0U) {
-          dma_cap = std::min<std::size_t>(dma_cap, std::size_t{2U});
-        } else if (spill_waiter_active_.load(std::memory_order_acquire) == 0U &&
+          dma_cap = std::min<std::size_t>(
+              dma_cap, critical_backlog ? std::size_t{2U} : std::size_t{1U});
+        } else if (!critical_backlog &&
+                   spill_waiter_active_.load(std::memory_order_acquire) == 0U &&
                    prefetch_in_flight_ != nullptr &&
                    prefetch_in_flight_->load(std::memory_order_acquire) > 0U) {
           dma_cap = std::min<std::size_t>(dma_cap, std::size_t{3U});
