@@ -2014,7 +2014,7 @@ bool Session::try_claim_prefetch(std::uint64_t object_id, std::uint32_t generati
   const bool hit = nvme_prefetcher_.try_claim(object_id, generation, out, reclaimed,
                                               reclaimed_count, cancels,
                                               &Session::flush_gpu_before_nvme_wait, this);
-  tier_stats_.l3_prefetch_cancels += cancels;
+  record_prefetch_cancels(cancels);
   for (std::size_t i = 0U; i < reclaimed_count; ++i) {
     recycle_l2_entry(std::move(reclaimed[i]));
   }
@@ -2477,11 +2477,13 @@ void Session::enqueue_prefetch_candidates(
   }
   const std::size_t base_retire_pf_limit =
       (pure_ro_streaming && nvme_policy_.l2_budget_bytes >= kLargeL2BudgetThresholdBytes)
-          ? std::min<std::size_t>(
-                max_slots,
-                (nvme_policy_.l2_budget_bytes >= UINT64_C(256) * UINT64_C(1024) * UINT64_C(1024))
-                    ? std::size_t{12U}
-                    : std::size_t{6U})
+          ? effective_wide_prefetch_cap(
+                std::min<std::size_t>(
+                    max_slots,
+                    (nvme_policy_.l2_budget_bytes >= UINT64_C(256) * UINT64_C(1024) * UINT64_C(1024))
+                        ? std::size_t{12U}
+                        : std::size_t{6U}),
+                pure_ro_streaming)
           : std::size_t{2U};
   const std::size_t retire_pf_limit = std::min<std::size_t>(
       max_slots, std::max<std::size_t>(base_retire_pf_limit, active_stream_count));
@@ -2504,7 +2506,7 @@ void Session::enqueue_prefetch_candidates(
       L2SlabPool::Entry stale_entry;
       std::uint64_t cancels = 0U;
       if (nvme_prefetcher_.evict_stale_slot(keep_span, stale_entry, cancels)) {
-        tier_stats_.l3_prefetch_cancels += cancels;
+        record_prefetch_cancels(cancels);
         recycle_l2_entry(std::move(stale_entry));
       } else {
         break;
@@ -2672,7 +2674,7 @@ void Session::enqueue_prefetch_candidates(
         if (!nvme_prefetcher_.evict_stale_slot(keep_span, stale_entry, cancels)) {
           break;
         }
-        tier_stats_.l3_prefetch_cancels += cancels;
+        record_prefetch_cancels(cancels);
         recycle_l2_entry(std::move(stale_entry));
       }
     }
@@ -2925,6 +2927,17 @@ void Session::enqueue_prefetch_candidates(
     if (nvme_prefetcher_.enqueue(cand.id, cand.generation, cand.logical_bytes, entry,
                                  cand.nvme_stored_bytes)) {
       ++tier_stats_.l3_prefetch_enqueued;
+      ++pf_window_enqueued_;
+      if (pf_wide_cooldown_enqueues_ > 0U) {
+        --pf_wide_cooldown_enqueues_;
+      }
+      if (pf_window_enqueued_ >= UINT64_C(32)) {
+        if (pf_window_cancels_ * UINT64_C(8) >= pf_window_enqueued_) {
+          pf_wide_cooldown_enqueues_ = UINT64_C(64);
+        }
+        pf_window_enqueued_ = 0U;
+        pf_window_cancels_ = 0U;
+      }
     } else {
       recycle_l2_entry(std::move(entry));
     }
@@ -2977,6 +2990,7 @@ void Session::maybe_schedule_prefetch(std::uint32_t cur_slot_idx, std::uint64_t 
       pure_ro_streaming = true;
     }
   }
+  effective_max_slots = effective_wide_prefetch_cap(effective_max_slots, pure_ro_streaming);
   std::size_t active_stream_count = 0U;
   if (active_streak >= 1U && active_stride != 0) {
     for (const StrideStream& s : stride_streams_) {
@@ -3195,6 +3209,7 @@ void Session::run_post_launch_prefetch(bool just_launched_async) noexcept {
                                  (UINT64_C(16) * UINT64_C(1024) * UINT64_C(1024))));
     effective_max_slots = std::min<std::size_t>(effective_max_slots, heavy_group_cap);
   }
+  effective_max_slots = effective_wide_prefetch_cap(effective_max_slots, pure_ro_streaming);
   std::uint64_t markov_covered_arg_slots = 0U;
   if (!prefer_clean_seq_markov && pending_post_launch_prefetch_.cur_anchor != 0U) {
     constexpr std::size_t kMaxGroupHops = 12U;
@@ -3459,6 +3474,32 @@ void Session::run_post_launch_prefetch(bool just_launched_async) noexcept {
       std::span<const std::uint64_t>(wb_exclude.data(), wb_exclude_count));
 }
 
+void Session::record_prefetch_cancels(std::uint64_t cancels) noexcept {
+  if (cancels == 0U) {
+    return;
+  }
+  tier_stats_.l3_prefetch_cancels += cancels;
+  pf_window_cancels_ += cancels;
+  if (cancels >= UINT64_C(4) ||
+      (pf_window_enqueued_ >= UINT64_C(16) &&
+       pf_window_cancels_ * UINT64_C(8) >= pf_window_enqueued_)) {
+    pf_wide_cooldown_enqueues_ = UINT64_C(64);
+    pf_window_enqueued_ = 0U;
+    pf_window_cancels_ = 0U;
+  }
+}
+
+std::size_t Session::effective_wide_prefetch_cap(std::size_t max_slots,
+                                                 bool pure_ro_streaming) const noexcept {
+  constexpr std::uint64_t kWidePrefetchMinL2Bytes =
+      UINT64_C(256) * UINT64_C(1024) * UINT64_C(1024);
+  if (pure_ro_streaming && nvme_policy_.l2_budget_bytes >= kWidePrefetchMinL2Bytes &&
+      pf_wide_cooldown_enqueues_ == 0U) {
+    return max_slots;
+  }
+  return std::min<std::size_t>(max_slots, NvmePrefetcher::kWorkerCount);
+}
+
 void Session::invalidate_object_prefetch(std::uint64_t object_id,
                                          std::uint32_t generation) noexcept {
   if (nvme_prefetcher_.active_slot_count() == 0U) {
@@ -3468,7 +3509,7 @@ void Session::invalidate_object_prefetch(std::uint64_t object_id,
   std::size_t count = 0U;
   std::uint64_t cancels = 0U;
   nvme_prefetcher_.invalidate(object_id, generation, reclaimed, count, cancels);
-  tier_stats_.l3_prefetch_cancels += cancels;
+  record_prefetch_cancels(cancels);
   for (std::size_t i = 0U; i < count; ++i) {
     recycle_l2_entry(std::move(reclaimed[i]));
   }
@@ -3482,7 +3523,7 @@ void Session::cancel_and_reclaim_all_prefetches() noexcept {
   std::size_t count = 0U;
   std::uint64_t cancels = 0U;
   nvme_prefetcher_.cancel_all(reclaimed, count, cancels);
-  tier_stats_.l3_prefetch_cancels += cancels;
+  record_prefetch_cancels(cancels);
   for (std::size_t i = 0U; i < count; ++i) {
     recycle_l2_entry(std::move(reclaimed[i]));
   }
@@ -3770,7 +3811,7 @@ void Session::evict_l2_to_l3(std::uint64_t needed_bytes, std::uint64_t exclude_i
         std::uint64_t cancels = 0U;
         if (nvme_prefetcher_.evict_one_slot(evicted_entry, cancels,
                                             &Session::flush_gpu_before_nvme_wait, this)) {
-          tier_stats_.l3_prefetch_cancels += cancels;
+          record_prefetch_cancels(cancels);
           recycle_l2_entry(std::move(evicted_entry));
           continue;
         }
