@@ -3190,10 +3190,16 @@ int mf_kvstore_put_aligned_ex(mf_kvstore_t* store, const mf_kv_key_v1* key,
   }
 
   uint64_t new_live_bytes = 0ULL;
+  uint64_t old_freed_off = 0ULL;
+  uint32_t old_freed_len = 0U;
   if (reuse_in_place) {
     slot = existing;
   } else {
-    if (existing >= 0) evict_entry_locked(store, (uint32_t)existing);
+    if (existing >= 0) {
+      old_freed_off = store->entries[existing].offset;
+      old_freed_len = store->entries[existing].aligned_len;
+      evict_entry_locked(store, (uint32_t)existing);
+    }
     if (write_off < store->max_extent_end) {
       evict_overlapping_locked(store, write_off, aligned_len);
     }
@@ -3233,6 +3239,12 @@ int mf_kvstore_put_aligned_ex(mf_kvstore_t* store, const mf_kv_key_v1* key,
   }
   kv_begin_write_dma_locked(store, wlane, key, write_off, aligned_len,
                             new_live_bytes, slot);
+  /* Reclaim overwritten different-size ephemeral extent into free_extents AFTER
+   * write_active guards the new [write_off, write_off + aligned_len) extent! */
+  if (!reuse_in_place && store->ephemeral_no_crc && old_freed_len > 0U) {
+    kv_free_extents_push_locked(store, old_freed_off, old_freed_len);
+    kv_free_extents_invalidate_range_locked(store, write_off, aligned_len);
+  }
   pthread_mutex_unlock(&store->mu);
   if (no_header && on_reserved != NULL) {
     on_reserved(on_reserved_ctx);

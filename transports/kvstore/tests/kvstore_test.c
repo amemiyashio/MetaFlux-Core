@@ -4589,6 +4589,76 @@ static void test_batch127_2mib_ephemeral_read_stripe_and_persistent_compat(void)
   }
 }
 
+static void test_batch134_ephemeral_overwrite_reclaims_extents(void) {
+  char tmpl[512];
+  char* dir = make_temp_dir(tmpl, sizeof(tmpl), "b134_ow");
+  assert(dir != NULL);
+
+  mf_nvme_optimal_config_v1 cfg =
+      make_test_cfg(MF_NVME_HEALTH_HEALTHY, MF_NVME_TIER_FULL_TIERED);
+  cfg.read_qd = 64U;
+  cfg.write_qd = 64U;
+  cfg.disk_quota_bytes = 64ULL * 1024ULL * 1024ULL;
+  cfg.daily_write_budget_bytes = 4096ULL * 1024ULL * 1024ULL;
+  mf_kvstore_opts_t opts;
+  mf_kvstore_opts_init_default(&opts, dir);
+  opts.explicit_config = &cfg;
+  opts.segment_cap_bytes = cfg.disk_quota_bytes;
+  opts.ephemeral_no_crc = 1U;
+
+  mf_kvstore_t* store = NULL;
+  assert(mf_kvstore_open(&opts, &store) == MF_KV_OK);
+
+  const uint32_t kMax = 2U * 1024U * 1024U;
+  void* src = NULL;
+  void* dst = NULL;
+  assert(posix_memalign(&src, 4096U, kMax) == 0);
+  assert(posix_memalign(&dst, 4096U, kMax) == 0);
+
+  /* Overwrite 4 keys 40 times with alternating different sizes (shrink & grow):
+   * 80 MiB total written across 64 MiB segment. Without reclaiming overwritten
+   * extents, write_head would wrap and evict the cold anchor key k_anc! */
+  mf_kv_key_v1 k_anc = mf_kvstore_make_key(MF_KV_NS_MOE_EXPERT, 0xB134ULL, "anc", 3, 0, 0, 0);
+  fill_gen_pattern((uint8_t*)src, 1024U * 1024U, 0xA1U);
+  assert(mf_kvstore_put_aligned(store, &k_anc, src, 1024U * 1024U) == MF_KV_OK);
+
+  mf_kv_key_v1 keys[4];
+  uint32_t last_sz[4] = {0U, 0U, 0U, 0U};
+  uint8_t last_pat[4] = {0U, 0U, 0U, 0U};
+  for (int i = 0; i < 4; ++i) {
+    char name[16];
+    snprintf(name, sizeof(name), "ow_%d", i);
+    keys[i] = mf_kvstore_make_key(MF_KV_NS_MOE_EXPERT, 0xB134ULL, name, strlen(name), 0, 0, 0);
+  }
+  for (int step = 0; step < 40; ++step) {
+    for (int i = 0; i < 4; ++i) {
+      const uint32_t sz =
+          ((step + i) % 3 == 0) ? (1536U * 1024U)
+          : (((step + i) % 3 == 1) ? (1408U * 1024U) : (1600U * 1024U));
+      const uint8_t pat = (uint8_t)(0x10U + (uint32_t)step * 3U + (uint32_t)i);
+      fill_gen_pattern((uint8_t*)src, sz, pat);
+      assert(mf_kvstore_put_aligned(store, &keys[i], src, sz) == MF_KV_OK);
+      last_sz[i] = sz;
+      last_pat[i] = pat;
+    }
+  }
+  uint32_t got = 0U;
+  /* Cold anchor must still be present and bit-identical! */
+  assert(mf_kvstore_get_aligned(store, &k_anc, dst, kMax, &got) == MF_KV_OK);
+  fill_gen_pattern((uint8_t*)src, 1024U * 1024U, 0xA1U);
+  assert(got == 1024U * 1024U && memcmp(src, dst, 1024U * 1024U) == 0);
+  for (int i = 0; i < 4; ++i) {
+    assert(mf_kvstore_get_aligned(store, &keys[i], dst, kMax, &got) == MF_KV_OK);
+    fill_gen_pattern((uint8_t*)src, last_sz[i], last_pat[i]);
+    assert(got == last_sz[i] && memcmp(src, dst, last_sz[i]) == 0);
+  }
+
+  free(dst);
+  free(src);
+  mf_kvstore_close(store);
+  cleanup_dir(dir);
+}
+
 int main(void) {
   test_roundtrip_and_restart_persistence();
   test_quota_lru_and_tbw_budget_trip();
@@ -4616,6 +4686,7 @@ int main(void) {
   test_batch125_wave_read_erase_no_scan_and_ext_segregation();
   test_batch126_tail_rewind_gate_and_partial_exec_sync();
   test_batch127_2mib_ephemeral_read_stripe_and_persistent_compat();
+  test_batch134_ephemeral_overwrite_reclaims_extents();
   printf("metaflux.transport.kvstore.unit: ALL PASSED\n");
   return 0;
 }
