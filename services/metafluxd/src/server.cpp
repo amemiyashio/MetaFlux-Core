@@ -459,6 +459,9 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
           launch_group_markov_.record(
               LaunchGroupKey{0U, last_launch_anchor_id_, last_launch_group_sig_}, cur_span,
               group_sig);
+        } else {
+          launch_group_markov_.observe_order1(last_launch_anchor_id_, last_launch_group_sig_,
+                                              cur_span, group_sig);
         }
         prev_launch_anchor_id_ = last_launch_anchor_id_;
         last_launch_anchor_id_ = cur_anchor;

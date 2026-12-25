@@ -1244,10 +1244,14 @@ void NvmeSpiller::worker_loop() noexcept {
         }
         const bool spill_waiter =
             (spill_waiter_active_.load(std::memory_order_acquire) > 0U);
+        const bool critical_write_backlog =
+            (pending_bytes >= (max_queued_spill_bytes_ / UINT64_C(2))) ||
+            (pending_total >= (max_slots_ / std::size_t{2U}));
         std::size_t allowed_writers = max_active_writers_;
-        if (spill_waiter) {
-          // Relax mixed R+W writer throttling to 4 when the session is actively blocked
-          // waiting on eviction (avoids 6-writer TLC GC cliffs while cutting read+write stalls).
+        if (spill_waiter || critical_write_backlog) {
+          // Hold 4 concurrent writers while the session is blocked waiting on eviction OR
+          // while the spill queue is >= 50% full (avoids 4 -> 2/3 -> 4 oscillation on
+          // every wait_one_completed() wakeup and drains bulk load tails faster!).
           allowed_writers = std::min<std::size_t>(allowed_writers, std::size_t{4U});
         } else if (prefetch_reading) {
           const std::size_t read_active_cap =

@@ -933,6 +933,8 @@ public:
     std::array<std::uint64_t, kMaxTargets> targets{};
     std::uint32_t lru_tick = 0U;
     std::uint8_t target_count = 0U;
+    std::uint8_t order1_mismatches = 0U;
+    std::uint8_t order1_matches = 0U;
     bool valid = false;
   };
 
@@ -966,6 +968,43 @@ public:
     return false;
   }
 
+  void observe_order1(std::uint32_t cur_anchor, std::uint32_t group_sig,
+                      std::span<const std::uint64_t> targets,
+                      std::uint32_t next_group_sig) noexcept {
+    if (cur_anchor == 0U || targets.empty() || order1_entries_ == nullptr) {
+      return;
+    }
+    const LaunchGroupKey key{0U, cur_anchor, group_sig};
+    Entry* hit = find_exact(order1_entries_.get(), kOrder1Sets, key);
+    if (hit == nullptr) {
+      return;
+    }
+    const std::size_t count = std::min<std::size_t>(targets.size(), kMaxTargets);
+    bool same = (hit->next_group_sig == next_group_sig && hit->target_count == count);
+    if (same) {
+      for (std::size_t i = 0U; i < count; ++i) {
+        if (hit->targets[i] != targets[i]) {
+          same = false;
+          break;
+        }
+      }
+    }
+    if (same) {
+      if (hit->order1_mismatches < 2U) {
+        hit->order1_mismatches = 0U;
+        hit->order1_matches = 0U;
+      } else if (++hit->order1_matches >= 2U) {
+        hit->order1_mismatches = 0U;
+        hit->order1_matches = 0U;
+      }
+    } else {
+      hit->order1_matches = 0U;
+      if (hit->order1_mismatches < std::numeric_limits<std::uint8_t>::max()) {
+        ++hit->order1_mismatches;
+      }
+    }
+  }
+
   void record(const LaunchGroupKey& key, std::span<const std::uint64_t> targets,
               std::uint32_t next_group_sig) noexcept {
     if (key.cur_anchor == 0U || targets.empty()) {
@@ -981,11 +1020,13 @@ public:
     const std::uint32_t tick = ++clock_;
     std::size_t victim = base;
     bool found_empty = false;
+    bool existing_match = false;
     std::uint32_t oldest = std::numeric_limits<std::uint32_t>::max();
     for (std::size_t w = 0U; w < kWays; ++w) {
       Entry& e = table[base + w];
       if (e.valid && e.key == key) {
         victim = base + w;
+        existing_match = true;
         break;
       }
       if (!e.valid) {
@@ -999,9 +1040,34 @@ public:
       }
     }
     Entry& dst = table[victim];
+    const std::size_t count = std::min<std::size_t>(targets.size(), kMaxTargets);
+    if (!is_order2 && existing_match) {
+      bool same = (dst.next_group_sig == next_group_sig && dst.target_count == count);
+      if (same) {
+        for (std::size_t i = 0U; i < count; ++i) {
+          if (dst.targets[i] != targets[i]) {
+            same = false;
+            break;
+          }
+        }
+      }
+      if (same) {
+        if (dst.order1_mismatches < 2U || ++dst.order1_matches >= 2U) {
+          dst.order1_mismatches = 0U;
+          dst.order1_matches = 0U;
+        }
+      } else {
+        dst.order1_matches = 0U;
+        if (dst.order1_mismatches < std::numeric_limits<std::uint8_t>::max()) {
+          ++dst.order1_mismatches;
+        }
+      }
+    } else {
+      dst.order1_mismatches = 0U;
+      dst.order1_matches = 0U;
+    }
     dst.key = key;
     dst.next_group_sig = next_group_sig;
-    const std::size_t count = std::min<std::size_t>(targets.size(), kMaxTargets);
     for (std::size_t i = 0U; i < count; ++i) {
       dst.targets[i] = targets[i];
     }
@@ -1029,7 +1095,7 @@ public:
     if (order1_entries_ != nullptr) {
       if (Entry* hit = find_exact(order1_entries_.get(), kOrder1Sets,
                                   LaunchGroupKey{0U, cur_anchor, group_sig});
-          hit != nullptr) {
+          hit != nullptr && hit->order1_mismatches < 2U) {
         hit->lru_tick = ++clock_;
         return LookupResult{hit, false};
       }

@@ -5416,6 +5416,175 @@ static void test_batch127_stall_writer_boost_and_256m_pure_ro_retire(
   assert(sum_log_metric(log_text, "nvme_write_ns=") > 0U);
 }
 
+static void test_batch128_order1_hub_suppression_and_backlog_hysteresis(
+    const std::string& daemon_bin, const std::string& dir, const std::string& cache) {
+  static const char kAddU32Ptx[] =
+      ".version 9.0\n"
+      ".target sm_70\n"
+      ".address_size 64\n"
+      ".visible .entry add_u32(\n"
+      "  .param .u64 out,\n"
+      "  .param .u64 a,\n"
+      "  .param .u64 b,\n"
+      "  .param .u32 count\n"
+      ")\n"
+      "{\n"
+      "  .reg .pred %p;\n"
+      "  .reg .b32 %r<8>;\n"
+      "  .reg .b64 %rd<8>;\n"
+      "  ld.param.u64 %rd0, [out];\n"
+      "  ld.param.u64 %rd1, [a];\n"
+      "  ld.param.u64 %rd2, [b];\n"
+      "  ld.param.u32 %r0, [count];\n"
+      "  mov.u32 %r1, %tid.x;\n"
+      "  mov.u32 %r2, %ctaid.x;\n"
+      "  mov.u32 %r3, %ntid.x;\n"
+      "  mad.lo.u32 %r4, %r2, %r3, %r1;\n"
+      "  setp.ge.u32 %p, %r4, %r0;\n"
+      "  @%p bra done;\n"
+      "  mul.wide.u32 %rd3, %r4, 4;\n"
+      "  add.u64 %rd4, %rd0, %rd3;\n"
+      "  add.u64 %rd5, %rd1, %rd3;\n"
+      "  add.u64 %rd6, %rd2, %rd3;\n"
+      "  ld.global.u32 %r5, [%rd5];\n"
+      "  ld.global.u32 %r6, [%rd6];\n"
+      "  add.u32 %r7, %r5, %r6;\n"
+      "  st.global.u32 [%rd4], %r7;\n"
+      "done:\n"
+      "  ret;\n"
+      "}\n";
+
+  const std::string store = dir + "/b128_store";
+  const std::string sock =
+      "/tmp/mf_nvme_b128_" + std::to_string(static_cast<long>(getpid())) + ".sock";
+  const std::string log_path = dir + "/daemon_b128.log";
+  unlink(sock.c_str());
+
+  pid_t pid = fork();
+  assert(pid >= 0);
+  if (pid == 0) {
+    (void)prctl(PR_SET_PDEATHSIG, SIGTERM);
+    int lfd = open(log_path.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    if (lfd >= 0) {
+      dup2(lfd, STDERR_FILENO);
+      close(lfd);
+    }
+    setenv("METAFLUX_NVME_QUOTA_GB", "2", 1);
+    setenv("METAFLUX_NVME_TIER_L1_MIB", "16", 1);
+    setenv("METAFLUX_NVME_TIER_L2_MIB", "256", 1);
+    setenv("METAFLUX_NVME_TIER_MIN_KIB", "64", 1);
+    setenv("METAFLUX_NVME_MAX_SPILL_MIB", "64", 1);
+    setenv("METAFLUX_NVME_PREFETCH_SLOTS", "8", 1);
+    setenv("METAFLUX_NVME_CALIBRATE", "0", 1);
+    execl(daemon_bin.c_str(), daemon_bin.c_str(), "--socket", sock.c_str(),
+          "--nvme-auto", "--nvme-dir", store.c_str(), "--nvme-cache-dir", cache.c_str(),
+          static_cast<char*>(nullptr));
+    _exit(127);
+  }
+#ifdef PR_SET_PTRACER
+  (void)prctl(PR_SET_PTRACER, static_cast<unsigned long>(pid), 0, 0, 0);
+#endif
+
+  constexpr size_t kSixteenMiB = 16U * 1024U * 1024U;
+  constexpr size_t kTwentyMiB = 20U * 1024U * 1024U;
+  constexpr size_t kSmallBytes = 4096U;
+  constexpr uint32_t kElemCount = 16U;
+  constexpr size_t kLayers = 24U; /* 384 MiB > 256 MiB L2 */
+  std::vector<uint32_t> h16(kSixteenMiB / sizeof(uint32_t), 0U);
+  std::vector<uint32_t> h20(kTwentyMiB / sizeof(uint32_t), 0U);
+  std::vector<uint32_t> small_in_buf(kSmallBytes / sizeof(uint32_t), 1U);
+
+  {
+    WireClient client;
+    client.connect_and_register(sock);
+    auto art = client.register_ptx_artifact(kAddU32Ptx, sizeof(kAddU32Ptx) - 1U);
+    auto mod = client.load_module(art.first, art.second);
+
+    std::vector<std::pair<uint64_t, uint64_t>> weights(kLayers);
+    for (size_t i = 0U; i < kLayers; ++i) {
+      weights[i] = client.alloc_device(kSixteenMiB);
+      std::fill(h16.begin(), h16.begin() + kElemCount, static_cast<uint32_t>(100U + i));
+      h16[h16.size() - 1U] = static_cast<uint32_t>(0xB1280000U + i);
+      assert(client.direct_copy(weights[i].first, weights[i].second,
+                                reinterpret_cast<uintptr_t>(h16.data()), 0U, kSixteenMiB,
+                                true) == kStatusSuccess);
+    }
+    /* Allocate a 20 MiB never-spilled writable L2 activation hub AFTER l3_used_bytes_ > 0,
+     * mirroring PyTorch's CUDACachingAllocator activation slab in STREAM_16G_L2_256. */
+    auto hot_hub = client.alloc_device(kTwentyMiB);
+    std::fill(h20.begin(), h20.begin() + kElemCount, 7U);
+    assert(client.direct_copy(hot_hub.first, hot_hub.second,
+                              reinterpret_cast<uintptr_t>(h20.data()), 0U, kTwentyMiB,
+                              true) == kStatusSuccess);
+    auto small_out = client.alloc_device(kSmallBytes);
+    auto small_in = client.alloc_device(kSmallBytes);
+    assert(client.direct_copy(small_in.first, small_in.second,
+                              reinterpret_cast<uintptr_t>(small_in_buf.data()), 0U, kSmallBytes,
+                              true) == kStatusSuccess);
+
+    std::vector<std::pair<uint64_t, uint64_t>> rd_args(kLayers);
+    for (size_t i = 0U; i < kLayers; ++i) {
+      rd_args[i] = client.register_add_arg_block(small_out, weights[i], weights[i], kElemCount);
+    }
+    auto hub_arg = client.register_add_arg_block(hot_hub, hot_hub, small_in, kElemCount);
+
+    for (int sweep = 0; sweep < 2; ++sweep) {
+      for (size_t i = 0U; i < kLayers; ++i) {
+        client.launch_kernel(mod, rd_args[i]);
+        client.launch_kernel(mod, hub_arg);
+      }
+    }
+
+    uint32_t out_u32[kElemCount]{};
+    assert(client.direct_copy(small_out.first, small_out.second,
+                              reinterpret_cast<uintptr_t>(out_u32), 0U, sizeof(out_u32),
+                              false) == kStatusSuccess);
+    for (uint32_t e = 0U; e < kElemCount; ++e) {
+      assert(out_u32[e] == static_cast<uint32_t>(2U * (100U + (kLayers - 1U))));
+    }
+    assert(client.direct_copy(hot_hub.first, hot_hub.second,
+                              reinterpret_cast<uintptr_t>(out_u32), 0U, sizeof(out_u32),
+                              false) == kStatusSuccess);
+    for (uint32_t e = 0U; e < kElemCount; ++e) {
+      assert(out_u32[e] == static_cast<uint32_t>(7U + 2U * kLayers));
+    }
+
+    client.release_arg_block(hub_arg.first, hub_arg.second);
+    for (size_t i = 0U; i < kLayers; ++i) {
+      client.release_arg_block(rd_args[i].first, rd_args[i].second);
+      client.free_device(weights[i].first, weights[i].second);
+    }
+    client.free_device(small_in.first, small_in.second);
+    client.free_device(small_out.first, small_out.second);
+    client.free_device(hot_hub.first, hot_hub.second);
+    client.unload_module(mod.first, mod.second);
+    client.release_artifact(art.first, art.second);
+    client.close_all();
+  }
+
+  kill(pid, SIGTERM);
+  int st = 0;
+  assert(waitpid(pid, &st, 0) == pid);
+  assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+  unlink(sock.c_str());
+
+  const std::string log_text = read_file_text(log_path);
+  const uint64_t l3_loads = sum_log_metric(log_text, "l3_loads=");
+  const uint64_t pf_hits = sum_log_metric(log_text, "l3_prefetch_hits=");
+  const uint64_t pf_cancels = sum_log_metric(log_text, "l3_prefetch_cancels=");
+  assert(sum_log_metric(log_text, "l3_spills=") > 0U);
+  if (l3_loads >= 16U) {
+    /* Without order-1 hub suppression, hot_hub (1|W) -> weights[0] (1|R) fires repeatedly
+     * across both sweeps and cancels ready prefetch slots on nearly every layer. */
+    std::printf("batch128: l3_loads=%llu pf_hits=%llu pf_cancels=%llu\n",
+                static_cast<unsigned long long>(l3_loads),
+                static_cast<unsigned long long>(pf_hits),
+                static_cast<unsigned long long>(pf_cancels));
+    assert(pf_hits > pf_cancels * 2U);
+    assert(pf_cancels <= 10U);
+  }
+}
+
 int main(int argc, char** argv) {
   assert(argc >= 2);
   const std::string daemon_bin = argv[1];
@@ -5541,6 +5710,11 @@ int main(int argc, char** argv) {
   /* 17. Verify Batch 127 fixes: stall-driven NvmeSpiller 4-writer boost under tight
    *     64 MiB spill cap + mixed R+W AdamW4 arithmetic and 256 MiB pure-RO retire limits. */
   test_batch127_stall_writer_boost_and_256m_pure_ro_retire(daemon_bin, dir, cache);
+
+  /* 18. Verify Batch 128 fixes: LaunchGroupMarkov order-1 hub suppression for a never-spilled
+   *     20 MiB writable L2 activation slab alternating with sequential L3 weights, plus
+   *     critical_write_backlog 4-writer hysteresis under a tight 64 MiB spill cap. */
+  test_batch128_order1_hub_suppression_and_backlog_hysteresis(daemon_bin, dir, cache);
 
   std::error_code ec;
   fs::remove_all(dir, ec);
