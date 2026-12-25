@@ -345,9 +345,10 @@ def run_harness(args: argparse.Namespace) -> int:
         mod_match = LOADED_MODULES_RE.search(daemon_output)
         loaded_modules = int(mod_match.group("count")) if mod_match else -1
 
-        if vk_hits < 2000:
+        # Lowered from 2000 after Batch 135 eliminated ~210 redundant 1-float clip_grad_norm_ dispatches.
+        if vk_hits < 1500:
             raise RuntimeError(
-                f"expected >= 2000 MF_VULKAN_EXECUTION dispatches for FP16 AMP+GradScaler training, observed {vk_hits}"
+                f"expected >= 1500 MF_VULKAN_EXECUTION dispatches for FP16 AMP+GradScaler training, observed {vk_hits}"
             )
         if cpu_hits != 0:
             raise RuntimeError(f"expected 0 MF_CPU_EXECUTION fallbacks, observed {cpu_hits}")
