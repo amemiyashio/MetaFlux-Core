@@ -25208,6 +25208,201 @@ bool test_live_batch138_smem_and_tn_row_c1(LiveVulkanGpu& gpu) {
   }
   return ok;
 }
+
+bool test_live_batch139_lpnorm_smem_and_gemm(LiveVulkanGpu& gpu) {
+  bool ok = true;
+  // 1. Verify {non_writable, restrict} on scalar parameter SSBOs and no unsafe `restrict`
+  //    on aliasable tensor bindings across the 15 newly swept Batch 139 builders.
+  auto check_mlir = [&](const char* name, std::size_t n_buf, std::size_t n_sc,
+                        const std::vector<std::size_t>& f32_sc,
+                        std::size_t sc_begin, std::size_t sc_end,
+                        const std::vector<std::size_t>& no_restrict_b) {
+    Kernel k = make_general_stub(name, n_buf, n_sc);
+    for (std::size_t fi : f32_sc) k.parameters[n_buf + fi].kind = ParameterKind::ScalarF32;
+    SpirvLoweredModule mod{};
+    if (metaflux::backend::vulkan::lower_kernel(k, target(), {128U, 1U, 1U}, &mod).status !=
+        LoweringStatus::success) {
+      std::cerr << "b139 lower failed: " << name << "\n";
+      return false;
+    }
+    for (std::size_t si = sc_begin; si < sc_end; ++si) {
+      const std::string pat = "bind(0, " + std::to_string(si) + ") {non_writable, restrict}";
+      if (mod.mlir_text.find(pat) == std::string::npos) {
+        std::cerr << "b139 missing SMEM scalar attr in " << name << ": " << pat << "\n";
+        return false;
+      }
+    }
+    for (std::size_t bi : no_restrict_b) {
+      const std::string pat = "bind(0, " + std::to_string(bi) + ") {non_writable, restrict}";
+      if (mod.mlir_text.find(pat) != std::string::npos) {
+        std::cerr << "b139 unsafe restrict on tensor arg in " << name << ": " << pat << "\n";
+        return false;
+      }
+    }
+    return true;
+  };
+  ok = ok && check_mlir("metaflux_general_batched_gemm_f32", 3U, 13U, {}, 3U, 16U, {0U, 1U, 2U});
+  ok = ok && check_mlir("metaflux_general_fmha_fwd", 6U, 10U, {}, 6U, 16U, {0U, 1U, 2U, 3U, 4U, 5U});
+  ok = ok && check_mlir("metaflux_general_fmha_bwd", 8U, 8U, {}, 8U, 16U, {0U, 1U, 2U, 3U, 4U, 5U, 6U, 7U});
+  ok = ok && check_mlir("metaflux_general_fmha_bwd_dq_coopmat", 8U, 8U, {}, 8U, 16U, {0U, 1U, 2U, 3U, 4U, 5U, 6U, 7U});
+  ok = ok && check_mlir("metaflux_general_batchnorm", 11U, 5U, {}, 11U, 16U, {0U, 1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U, 9U, 10U});
+  ok = ok && check_mlir("metaflux_general_topk", 3U, 13U, {}, 3U, 16U, {0U, 1U, 2U});
+  ok = ok && check_mlir("metaflux_general_rnn_cell", 8U, 8U, {}, 8U, 16U, {0U, 1U, 2U, 3U, 4U, 5U, 6U, 7U});
+  ok = ok && check_mlir("silu_f32", 2U, 3U, {0U, 1U}, 2U, 5U, {0U, 1U});
+  ok = ok && check_mlir("metaflux_cublas_trsm_f32", 2U, 6U, {}, 2U, 8U, {0U, 1U});
+  ok = ok && check_mlir("metaflux_general_embedding_bag_w", 5U, 8U, {}, 5U, 13U, {0U, 1U, 2U, 3U, 4U});
+  ok = ok && check_mlir("metaflux_cublas_getrf_getrs_f32", 4U, 6U, {}, 4U, 10U, {0U, 1U, 2U, 3U});
+  ok = ok && check_mlir("metaflux_general_embed_bwd_sorted", 8U, 8U, {}, 8U, 16U, {0U, 1U, 2U, 3U, 4U, 5U, 6U, 7U});
+  ok = ok && check_mlir("metaflux_cublas_geqrf_f32", 4U, 6U, {}, 4U, 10U, {0U, 1U, 2U, 3U});
+  ok = ok && check_mlir("metaflux_cufft_f32", 4U, 6U, {}, 4U, 10U, {0U, 1U, 2U, 3U});
+  ok = ok && check_mlir("metaflux_cusolver_dense_f32", 4U, 6U, {}, 4U, 10U, {0U, 1U, 2U, 3U});
+
+  // 2. Live GPU lpnorm_f32 LocalSize=256 4x-unrolled large-count (>4*256*4=4096) & NaN parity.
+  {
+    SpirvLoweredModule m{};
+    if (metaflux::backend::vulkan::lower_kernel(
+            make_general_stub("metaflux_general_lpnorm_f32", 2U, 4U), target(), {128U, 1U, 1U}, &m)
+            .status != LoweringStatus::success) {
+      return false;
+    }
+    if (m.mlir_text.find("\"LocalSize\", 256, 1, 1") == std::string::npos) {
+      std::cerr << "b139 lpnorm_f32 expected LocalSize 256\n";
+      return false;
+    }
+    auto p = gpu.create_pipeline(m.spirv_binary, m.entry_point, 6U, true);
+    if (p.pipe == VK_NULL_HANDLE) return false;
+    std::uint64_t scratch = 0U, lds = 0U, vgprs = 0U, cs = 0U, sg = 0U, spills = 0U;
+    ok = ok && gpu.inspect_pipeline_stats(p, "b139-lpnorm-f32", &scratch, &lds, false, &vgprs,
+                                          false, &cs, false, &sg, &spills);
+    if (scratch != 0U || spills != 0U || lds > 1024U) {
+      std::cerr << "b139 lpnorm_f32 bad stats scratch=" << scratch << " spills=" << spills
+                << " lds=" << lds << "\n";
+      ok = false;
+    }
+    constexpr std::uint32_t kCnt = 20003U;
+    std::vector<float> src_h(kCnt, 0.0f);
+    for (std::uint32_t i = 0U; i < kCnt; ++i) src_h[i] = det_val(i + 19U, 1.25f);
+    auto b_src = gpu.create_buf(static_cast<std::size_t>(kCnt) * 4U);
+    auto b_dst = gpu.create_buf(256U * 4U);
+    std::memcpy(b_src.mapped, src_h.data(), static_cast<std::size_t>(kCnt) * 4U);
+    for (std::uint32_t W : {1U, 16U, 64U}) {
+      const std::uint32_t aux = (W - 1U) << 16U;
+      for (std::uint32_t mode = 0U; mode <= 4U && ok; ++mode) {
+        if (mode == 4U) {
+          for (std::uint32_t i = 0U; i < kCnt; ++i) src_h[i] = std::fabs(src_h[i]);
+          std::memcpy(b_src.mapped, src_h.data(), static_cast<std::size_t>(kCnt) * 4U);
+        }
+        double ref = 0.0;
+        for (std::uint32_t i = 0U; i < kCnt; ++i) {
+          const double x = src_h[i];
+          if (mode <= 1U) ref += x * x;
+          else if (mode == 2U) ref += std::fabs(x);
+          else if (mode == 3U) ref = std::max(ref, std::fabs(x));
+          else ref += x;
+        }
+        if ((mode == 1U || mode == 4U) && W == 1U) ref = std::sqrt(ref);
+        ok = ok && gpu.dispatch(p, {b_dst, b_src}, {kCnt, 0U, mode, aux}, W);
+        if (ok) {
+          std::vector<float> got(W);
+          std::memcpy(got.data(), b_dst.mapped, W * 4U);
+          double comb = 0.0;
+          for (std::uint32_t w = 0U; w < W; ++w) {
+            comb = (mode == 3U) ? std::max(comb, static_cast<double>(got[w]))
+                                : (comb + static_cast<double>(got[w]));
+          }
+          const float tol = std::max(1e-3f, static_cast<float>(std::fabs(ref)) * 1e-4f);
+          if (std::fabs(static_cast<float>(comb) - static_cast<float>(ref)) > tol) {
+            std::cerr << "b139 lpnorm_f32 large MISMATCH W=" << W << " mode=" << mode
+                      << " got=" << comb << " ref=" << ref << "\n";
+            ok = false;
+          }
+        }
+        if (mode == 4U) {
+          for (std::uint32_t i = 0U; i < kCnt; ++i) src_h[i] = det_val(i + 19U, 1.25f);
+          std::memcpy(b_src.mapped, src_h.data(), static_cast<std::size_t>(kCnt) * 4U);
+        }
+      }
+      // NaN deep inside the 4x-unrolled loop (index 10001).
+      if (ok) {
+        src_h[10001U] = std::numeric_limits<float>::quiet_NaN();
+        std::memcpy(b_src.mapped, src_h.data(), static_cast<std::size_t>(kCnt) * 4U);
+        ok = ok && gpu.dispatch(p, {b_dst, b_src}, {kCnt, 0U, 3U, aux}, W);
+        std::vector<float> got(W);
+        std::memcpy(got.data(), b_dst.mapped, W * 4U);
+        bool saw_nan = false;
+        for (float v : got) saw_nan = saw_nan || std::isnan(v);
+        if (ok && !saw_nan) {
+          std::cerr << "b139 lpnorm_f32 4x Linf NaN failed W=" << W << "\n";
+          ok = false;
+        }
+        src_h[10001U] = det_val(10001U + 19U, 1.25f);
+        std::memcpy(b_src.mapped, src_h.data(), static_cast<std::size_t>(kCnt) * 4U);
+      }
+    }
+    gpu.destroy_buf(b_src);
+    gpu.destroy_buf(b_dst);
+    gpu.destroy_pipeline(p);
+  }
+
+  // 3. Live GPU NN64 (row_c1_b) and TT64 (row_c1_a) K=3072 parity (FP16 & BF16 CoopMat).
+  for (int dt_i = 0; dt_i < 2; ++dt_i) {
+    const std::uint32_t dt = (dt_i == 0) ? 2U : 1U;
+    const char* kname = (dt_i == 0) ? "metaflux_general_gemm_f16" : "metaflux_general_gemm_bf16_coopmat";
+    constexpr std::uint32_t M = 64U, N = 128U, K = 3072U;
+    SpirvLoweredModule m{};
+    if (metaflux::backend::vulkan::lower_kernel(make_general_stub(kname, 3U, 11U), target(),
+                                                {128U, 1U, 1U}, &m).status != LoweringStatus::success) {
+      return false;
+    }
+    auto p = gpu.create_pipeline(m.spirv_binary, m.entry_point, 14U, true);
+    if (p.pipe == VK_NULL_HANDLE) return false;
+    std::vector<float> A(static_cast<std::size_t>(M) * K), B(static_cast<std::size_t>(K) * N);
+    for (std::size_t i = 0U; i < A.size(); ++i) A[i] = quantize_dt(det_val(i + 23U, 0.05f), dt);
+    for (std::size_t i = 0U; i < B.size(); ++i) B[i] = quantize_dt(det_val(i + 157U, 0.05f), dt);
+    auto ab = pack_floats_dt(A, dt), bb = pack_floats_dt(B, dt);
+    auto bC = gpu.create_buf(static_cast<std::size_t>(M) * N * 2U),
+         bA = gpu.create_buf(ab.size()), bB = gpu.create_buf(bb.size());
+    std::memcpy(bA.mapped, ab.data(), ab.size());
+    std::memcpy(bB.mapped, bb.data(), bb.size());
+    for (std::uint32_t mode = 0U; mode < 2U; ++mode) {
+      const std::uint32_t ta = (mode == 0U) ? 0U : 1U;
+      const std::uint32_t tb = (mode == 0U) ? 0U : 1U;
+      const std::uint32_t lda = ta ? K : M;
+      const std::uint32_t ldb = tb ? N : K;
+      ok = ok && gpu.dispatch(p, {bC, bA, bB}, {M * N, ta, tb, M, N, K, lda, ldb, M, f32_to_bits(1.0f), 0U}, 1U);
+      if (ok) {
+        std::vector<std::uint8_t> cr(static_cast<std::size_t>(M) * N * 2U);
+        std::memcpy(cr.data(), bC.mapped, cr.size());
+        const auto got = unpack_floats_dt(cr, static_cast<std::size_t>(M) * N, dt);
+        float max_e = 0.0f;
+        for (std::uint32_t c = 0U; c < N; c += 7U) {
+          for (std::uint32_t r = 0U; r < M; r += 5U) {
+            double acc = 0.0;
+            for (std::uint32_t k = 0U; k < K; ++k) {
+              const float av = ta ? A[k + static_cast<std::size_t>(r) * K]
+                                  : A[r + static_cast<std::size_t>(k) * M];
+              const float bv = tb ? B[c + static_cast<std::size_t>(k) * N]
+                                  : B[k + static_cast<std::size_t>(c) * K];
+              acc += static_cast<double>(av) * static_cast<double>(bv);
+            }
+            max_e = std::max(max_e, std::fabs(got[r + static_cast<std::size_t>(c) * M] - static_cast<float>(acc)));
+          }
+        }
+        if (max_e > 0.03f) {
+          std::cerr << "b139 gemm K=3072 parity mismatch " << kname << " ta=" << ta
+                    << " tb=" << tb << " max_e=" << max_e << "\n";
+          ok = false;
+        }
+      }
+    }
+    gpu.destroy_buf(bC); gpu.destroy_buf(bA); gpu.destroy_buf(bB);
+    gpu.destroy_pipeline(p);
+  }
+  if (ok) {
+    std::cout << "  live GPU Batch 139 (15-builder SMEM sweep, lpnorm LocalSize=256 4x ILP + NaN, NN64/TT64 row_c1 K=3072): PASSED\n";
+  }
+  return ok;
+}
 #endif
 
 } // namespace
@@ -25250,7 +25445,8 @@ bool valid_live_gpu_numerical_parity() {
          test_live_batch124_roofline_and_ops(gpu) && test_live_batch125_roofline_and_ops(gpu) &&
          test_live_batch126_roofline_and_ops(gpu) && test_live_batch127_parity(gpu) &&
          test_live_batch127_bench(gpu) && test_live_batch128_linalg(gpu) &&
-         test_live_batch138_smem_and_tn_row_c1(gpu);
+         test_live_batch138_smem_and_tn_row_c1(gpu) &&
+         test_live_batch139_lpnorm_smem_and_gemm(gpu);
 #else
   return true;
 #endif
