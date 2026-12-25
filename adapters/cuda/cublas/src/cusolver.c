@@ -1274,8 +1274,7 @@ static cusolverStatus_t mf_cusolver_sgetrf_impl_locked(struct cublasContext* cur
     /* Host L1/L2-hot LU for contiguous square matrices:
        - devIpiv == NULL (nopiv): n <= 512 (beats GPU/blocked 1.53-23.6x).
        - devIpiv != NULL (piv):   n <= 384 (beats blocked NB=64; GPU TRSM+SGEMM wins >= 512). */
-    if (((want_piv == 0 && n >= 64 && n <= 512) || (want_piv != 0 && n >= 64 && n <= 384)) &&
-        lda == n &&
+    if (n >= 64 && n <= 512 && lda == n &&
         (uint64_t)(uint32_t)n <= SIZE_MAX / ((uint64_t)(uint32_t)n * sizeof(float))) {
       const uint32_t un = (uint32_t)n;
       const size_t mat_bytes = (size_t)un * (size_t)un * sizeof(float);
@@ -1450,7 +1449,7 @@ static cusolverStatus_t mf_cusolver_sgetrf_impl_locked(struct cublasContext* cur
       }
       return st;
     }
-    if (want_piv != 0 && n > 384 && lda == n &&
+    if (want_piv != 0 && n > 512 && lda == n &&
         (uint64_t)(uint32_t)n * (uint64_t)(uint32_t)n <= UINT32_MAX &&
         (uint64_t)(uint32_t)n <= SIZE_MAX / ((uint64_t)(uint32_t)n * sizeof(float))) {
       const int nb = 64;
@@ -1469,17 +1468,22 @@ static cusolverStatus_t mf_cusolver_sgetrf_impl_locked(struct cublasContext* cur
         const float neg_one = -1.0F;
         const float one = 1.0F;
         int32_t first_info = 0;
+        int any_deferred_swap = 0;
         for (int k = 0; st == CUSOLVER_STATUS_SUCCESS && k < n; k += nb) {
           const int jb = (n - k < nb) ? (n - k) : nb;
           const int rem = n - k - jb;
           const size_t col_k_off = (size_t)(uint32_t)k * (size_t)un;
-          const size_t slab_bytes = (size_t)(uint32_t)(n - k) * (size_t)un * sizeof(float);
+          const size_t panel_bytes = (size_t)(uint32_t)jb * (size_t)un * sizeof(float);
           const mf_cu_device_pointer a_col_k = a_ptr + col_k_off * sizeof(float);
+          /* Pull panel columns only; pull trailing right columns lazily iff a row swap occurs. */
           st = mf_cusolver_from_cublas(
-              mf_cublas_copy_dtoh_locked(cur, h_buf + col_k_off, a_col_k, slab_bytes));
+              mf_cublas_copy_dtoh_locked(cur, h_buf + col_k_off, a_col_k, panel_bytes));
           if (st != CUSOLVER_STATUS_SUCCESS) {
             break;
           }
+          int swap_j[64];
+          int swap_p[64];
+          int n_swaps = 0;
           /* Factor panel A[k:n, k:k+jb] with partial pivoting across full remaining rows. */
           for (int j = k; j < k + jb; ++j) {
             float* col_j = h_buf + (size_t)(uint32_t)j * (size_t)un;
@@ -1494,6 +1498,9 @@ static cusolverStatus_t mf_cusolver_sgetrf_impl_locked(struct cublasContext* cur
             }
             h_ipiv[j] = (int32_t)(piv + 1);
             if (piv != j) {
+              swap_j[n_swaps] = j;
+              swap_p[n_swaps] = piv;
+              ++n_swaps;
               for (int c = k; c < k + jb; ++c) {
                 float* col_c = h_buf + (size_t)(uint32_t)c * (size_t)un;
                 const float tmp = col_c[j];
@@ -1542,21 +1549,36 @@ static cusolverStatus_t mf_cusolver_sgetrf_impl_locked(struct cublasContext* cur
               }
             }
           }
-          /* Apply panel pivots column-major to trailing right columns k+jb..n-1. */
-          for (int c = k + jb; c < n; ++c) {
-            float* col_c = h_buf + (size_t)(uint32_t)c * (size_t)un;
-            for (int j = k; j < k + jb; ++j) {
-              const int p = (int)h_ipiv[j] - 1;
-              if (p != j) {
-                const float tmp = col_c[j];
-                col_c[j] = col_c[p];
-                col_c[p] = tmp;
-              }
-            }
+          if (n_swaps > 0 && k > 0) {
+            any_deferred_swap = 1;
           }
           if (rem > 0) {
-            st = mf_cusolver_from_cublas(
-                mf_cublas_copy_htod_locked(cur, a_col_k, h_buf + col_k_off, slab_bytes));
+            const size_t right_off = (size_t)(uint32_t)(k + jb) * (size_t)un;
+            const size_t right_bytes = (size_t)(uint32_t)rem * (size_t)un * sizeof(float);
+            const mf_cu_device_pointer a_right = a_ptr + right_off * sizeof(float);
+            if (n_swaps > 0) {
+              st = mf_cusolver_from_cublas(
+                  mf_cublas_copy_dtoh_locked(cur, h_buf + right_off, a_right, right_bytes));
+              if (st != CUSOLVER_STATUS_SUCCESS) {
+                break;
+              }
+              for (int c = k + jb; c < n; ++c) {
+                float* col_c = h_buf + (size_t)(uint32_t)c * (size_t)un;
+                for (int si = 0; si < n_swaps; ++si) {
+                  const int sj = swap_j[si];
+                  const int sp = swap_p[si];
+                  const float tmp = col_c[sj];
+                  col_c[sj] = col_c[sp];
+                  col_c[sp] = tmp;
+                }
+              }
+              st = mf_cusolver_from_cublas(
+                  mf_cublas_copy_htod_locked(cur, a_col_k, h_buf + col_k_off,
+                                             panel_bytes + right_bytes));
+            } else {
+              st = mf_cusolver_from_cublas(
+                  mf_cublas_copy_htod_locked(cur, a_col_k, h_buf + col_k_off, panel_bytes));
+            }
             if (st == CUSOLVER_STATUS_SUCCESS) {
               const mf_cu_device_pointer w_kk = a_col_k + (uint64_t)(uint32_t)k * sizeof(float);
               const float* w_kk_f = (const float*)(uintptr_t)w_kk;
@@ -1573,26 +1595,29 @@ static cusolverStatus_t mf_cusolver_sgetrf_impl_locked(struct cublasContext* cur
               }
             }
           } else {
-            /* Final panel: pull left columns once, apply all deferred left swaps, upload A. */
-            if (k > 0) {
+            /* Final panel: skip pulling/pushing left columns when no panel after k=0 pivoted. */
+            if (k > 0 && any_deferred_swap != 0) {
               st = mf_cusolver_from_cublas(
                   mf_cublas_copy_dtoh_locked(cur, h_buf, a_ptr, col_k_off * sizeof(float)));
-            }
-            if (st == CUSOLVER_STATUS_SUCCESS) {
-              for (int c = 0; c < k; ++c) {
-                float* col_c = h_buf + (size_t)(uint32_t)c * (size_t)un;
-                const int p_end = ((c / nb) + 1) * nb;
-                for (int j = p_end; j < n; ++j) {
-                  const int p = (int)h_ipiv[j] - 1;
-                  if (p != j) {
-                    const float tmp = col_c[j];
-                    col_c[j] = col_c[p];
-                    col_c[p] = tmp;
+              if (st == CUSOLVER_STATUS_SUCCESS) {
+                for (int c = 0; c < k; ++c) {
+                  float* col_c = h_buf + (size_t)(uint32_t)c * (size_t)un;
+                  const int p_end = ((c / nb) + 1) * nb;
+                  for (int j = p_end; j < n; ++j) {
+                    const int p = (int)h_ipiv[j] - 1;
+                    if (p != j) {
+                      const float tmp = col_c[j];
+                      col_c[j] = col_c[p];
+                      col_c[p] = tmp;
+                    }
                   }
                 }
+                st = mf_cusolver_from_cublas(
+                    mf_cublas_copy_htod_locked(cur, a_ptr, h_buf, mat_bytes));
               }
+            } else {
               st = mf_cusolver_from_cublas(
-                  mf_cublas_copy_htod_locked(cur, a_ptr, h_buf, mat_bytes));
+                  mf_cublas_copy_htod_locked(cur, a_col_k, h_buf + col_k_off, panel_bytes));
             }
           }
         }
