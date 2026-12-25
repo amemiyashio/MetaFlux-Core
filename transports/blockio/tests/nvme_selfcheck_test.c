@@ -206,6 +206,24 @@ static void test_live_selfcheck_and_cache_reuse(void) {
   assert(cfg2.chunk_bytes == cfg1.chunk_bytes);
   assert(cfg2.dma_mode == cfg1.dma_mode);
 
+  /* Pass 4: stale cached fixed_buffer_budget_bytes (e.g. legacy 2048 KiB JSON with matching
+   * fingerprint) MUST refresh from live RLIMIT_MEMLOCK without forcing recalibration. */
+  mf_nvme_optimal_config_v1 stale_cfg = cfg1;
+  stale_cfg.use_fixed_buffers = 0U;
+  stale_cfg.fixed_buffer_budget_bytes =
+      (cfg1.fixed_buffer_budget_bytes > cfg1.chunk_bytes * 2U)
+          ? (cfg1.chunk_bytes * 2U)
+          : 0U;
+  assert(mf_nvme_profile_cache_save(rep1.cache_path, &rep1.device, &rep1.metrics,
+                                    &stale_cfg) == 0);
+  mf_nvme_optimal_config_v1 cfg3;
+  mf_nvme_selfcheck_report_v1 rep3;
+  assert(mf_nvme_resolve_runtime_config(&opts, &cfg3, &rep3) == 0);
+  assert(rep3.from_cache == 1U);
+  assert(rep3.calibration_ran == 0U);
+  assert(cfg3.use_fixed_buffers == cfg1.use_fixed_buffers);
+  assert(cfg3.fixed_buffer_budget_bytes == cfg1.fixed_buffer_budget_bytes);
+
   char rm_cmd[512];
   snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf '%s'", dir);
   assert(system(rm_cmd) == 0);

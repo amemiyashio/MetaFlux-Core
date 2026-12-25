@@ -376,6 +376,26 @@ int mf_nvme_resolve_runtime_config(const mf_nvme_resolve_opts_t* opts,
                 ? (b.max_daily_write_bytes / 2ULL)
                 : b.max_daily_write_bytes;
       }
+      /* Refresh fixed-buffer budget from live RLIMIT_MEMLOCK (matching
+       * mf_nvme_analyze_optimal_config) so stale cached JSON budgets update cleanly. */
+      uint64_t ring_need = (uint64_t)rep.config.chunk_bytes * (uint64_t)rep.config.read_qd;
+      const uint64_t slab_target = UINT64_C(64) * 1024ULL * 1024ULL;
+      if (ring_need < slab_target) {
+        ring_need = slab_target;
+      }
+      uint64_t mlock_budget = (rep.device.rlimit_memlock_bytes == UINT64_MAX)
+                                  ? ring_need
+                                  : (rep.device.rlimit_memlock_bytes / 2ULL);
+      if (rep.config.io_engine == MF_NVME_ENGINE_IO_URING &&
+          mlock_budget >= (uint64_t)rep.config.chunk_bytes * 2ULL) {
+        uint64_t cap = (ring_need < mlock_budget) ? ring_need : mlock_budget;
+        cap = (cap / (uint64_t)rep.config.chunk_bytes) * (uint64_t)rep.config.chunk_bytes;
+        rep.config.use_fixed_buffers = 1U;
+        rep.config.fixed_buffer_budget_bytes = (cap > UINT32_MAX) ? UINT32_MAX : (uint32_t)cap;
+      } else {
+        rep.config.use_fixed_buffers = 0U;
+        rep.config.fixed_buffer_budget_bytes = 0U;
+      }
     }
   }
 
