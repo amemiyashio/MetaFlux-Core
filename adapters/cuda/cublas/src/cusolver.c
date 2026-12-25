@@ -1082,6 +1082,14 @@ MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnSgetrf_bufferSize(cusolverDnHandle_
   return status;
 }
 
+static float mf_cusolver_absf(float x) {
+  uint32_t bits = UINT32_C(0);
+  (void)memcpy(&bits, &x, sizeof(bits));
+  bits &= UINT32_C(0x7fffffff);
+  (void)memcpy(&x, &bits, sizeof(x));
+  return x;
+}
+
 static cusolverStatus_t mf_cusolver_sgetrf_locked(struct cublasContext* cur, int m, int n, float* A,
                                                   int lda, int* devIpiv, int* devInfo) {
   if (m < 0 || n < 0 || lda < (m > 0 ? m : 1) || devInfo == NULL) {
@@ -1103,6 +1111,200 @@ static cusolverStatus_t mf_cusolver_sgetrf_locked(struct cublasContext* cur, int
         (devIpiv != NULL) ? (mf_cu_device_pointer)(uintptr_t)devIpiv : info_ptr;
     if (a_tot > UINT32_MAX) {
       return CUSOLVER_STATUS_INVALID_VALUE;
+    }
+    /* Right-looking blocked GPU LU for contiguous square n >= 128: keeps panel factorizations
+       compact while offloading trailing TRSM + SGEMM updates to GPU BLAS-3. */
+    if (n >= 128 && lda == n && (uint64_t)(uint32_t)n * (uint64_t)(uint32_t)n <= UINT32_MAX &&
+        (uint64_t)(uint32_t)n <= SIZE_MAX / ((uint64_t)(uint32_t)n * sizeof(float))) {
+      const int nb = (devIpiv == NULL) ? ((n >= 512) ? 64 : 32) : 64;
+      const uint32_t un = (uint32_t)n;
+      const size_t mat_bytes = (size_t)un * (size_t)un * sizeof(float);
+      if (devIpiv == NULL) {
+        mf_cu_device_pointer p_info = (mf_cu_device_pointer)0;
+        cusolverStatus_t st = mf_cusolver_ensure_scratch_locked(
+            cur, &cur->cusolver_scratch, &cur->cusolver_scratch_bytes, 256U, &p_info);
+        if (st == CUSOLVER_STATUS_SUCCESS) {
+          const float neg_one = -1.0F;
+          const float one = 1.0F;
+          int32_t first_info = 0;
+          for (int k = 0; st == CUSOLVER_STATUS_SUCCESS && k < n; k += nb) {
+            const int jb = (n - k < nb) ? (n - k) : nb;
+            const int rem = n - k - jb;
+            const mf_cu_device_pointer w_kk =
+                a_ptr + ((uint64_t)(uint32_t)k * (uint64_t)un + (uint64_t)(uint32_t)k) *
+                            sizeof(float);
+            st = mf_cusolver_from_cublas(mf_cublas_launch_getrf_getrs_locked(
+                cur, w_kk, w_kk, p_info, p_info, UINT32_C(1), UINT32_C(8), (uint32_t)jb,
+                UINT32_C(0), un, UINT32_C(0), 1U));
+            if (st == CUSOLVER_STATUS_SUCCESS) {
+              int32_t h_info = 0;
+              st = mf_cusolver_from_cublas(
+                  mf_cublas_copy_dtoh_locked(cur, &h_info, p_info, sizeof(h_info)));
+              if (st == CUSOLVER_STATUS_SUCCESS && h_info > 0) {
+                first_info = (int32_t)k + h_info;
+                break;
+              }
+            }
+            if (st == CUSOLVER_STATUS_SUCCESS && rem > 0) {
+              const float* w_kk_f = (const float*)(uintptr_t)w_kk;
+              float* w_21_f = (float*)(uintptr_t)(w_kk + (uint64_t)(uint32_t)jb * sizeof(float));
+              float* w_12_f = (float*)(uintptr_t)(w_kk + (uint64_t)(uint32_t)jb * (uint64_t)un *
+                                                             sizeof(float));
+              float* w_22_f = w_12_f + (uint32_t)jb;
+              st = mf_cusolver_from_cublas(mf_cublas_trsm_submit_locked(
+                  cur, 1, 1, CUBLAS_OP_N, 0, rem, jb, UINT32_C(0x3f800000), w_kk_f, n, w_21_f, n));
+              if (st == CUSOLVER_STATUS_SUCCESS) {
+                st = mf_cusolver_from_cublas(mf_cublas_trsm_submit_locked(
+                    cur, 0, 0, CUBLAS_OP_N, 1, jb, rem, UINT32_C(0x3f800000), w_kk_f, n, w_12_f,
+                    n));
+              }
+              if (st == CUSOLVER_STATUS_SUCCESS) {
+                st = mf_cusolver_from_cublas(mf_cublas_sgemm_submit_locked(
+                    cur, CUBLAS_OP_N, CUBLAS_OP_N, rem, rem, jb, &neg_one, w_21_f, n, w_12_f, n,
+                    &one, w_22_f, n));
+              }
+            }
+          }
+          if (st == CUSOLVER_STATUS_SUCCESS) {
+            st = mf_cusolver_from_cublas(
+                mf_cublas_copy_htod_locked(cur, info_ptr, &first_info, sizeof(first_info)));
+          }
+        }
+        return st;
+      }
+      {
+        int32_t stack_ipiv[256];
+        int32_t* h_ipiv =
+            (n <= 256) ? stack_ipiv : (int32_t*)malloc((size_t)un * sizeof(int32_t));
+        float* h_buf = (float*)malloc(mat_bytes);
+        cusolverStatus_t st =
+            (h_ipiv != NULL && h_buf != NULL) ? CUSOLVER_STATUS_SUCCESS
+                                              : CUSOLVER_STATUS_ALLOC_FAILED;
+        const float neg_one = -1.0F;
+        const float one = 1.0F;
+        int32_t first_info = 0;
+        for (int k = 0; st == CUSOLVER_STATUS_SUCCESS && k < n; k += nb) {
+          const int jb = (n - k < nb) ? (n - k) : nb;
+          const int rem = n - k - jb;
+          const size_t col_k_off = (size_t)(uint32_t)k * (size_t)un;
+          const size_t slab_bytes = (size_t)(uint32_t)(n - k) * (size_t)un * sizeof(float);
+          const mf_cu_device_pointer a_col_k = a_ptr + col_k_off * sizeof(float);
+          st = mf_cusolver_from_cublas(
+              mf_cublas_copy_dtoh_locked(cur, h_buf + col_k_off, a_col_k, slab_bytes));
+          if (st != CUSOLVER_STATUS_SUCCESS) {
+            break;
+          }
+          /* Factor panel A[k:n, k:k+jb] with partial pivoting across full remaining rows. */
+          for (int j = k; j < k + jb; ++j) {
+            float* col_j = h_buf + (size_t)(uint32_t)j * (size_t)un;
+            int piv = j;
+            float best = mf_cusolver_absf(col_j[j]);
+            for (int r = j + 1; r < n; ++r) {
+              const float av = mf_cusolver_absf(col_j[r]);
+              if (av > best) {
+                best = av;
+                piv = r;
+              }
+            }
+            h_ipiv[j] = (int32_t)(piv + 1);
+            if (piv != j) {
+              for (int c = k; c < k + jb; ++c) {
+                float* col_c = h_buf + (size_t)(uint32_t)c * (size_t)un;
+                const float tmp = col_c[j];
+                col_c[j] = col_c[piv];
+                col_c[piv] = tmp;
+              }
+            }
+            {
+              const float diag = col_j[j];
+              if (diag == 0.0F) {
+                if (first_info == 0) {
+                  first_info = (int32_t)(j + 1);
+                }
+                continue;
+              }
+              for (int r = j + 1; r < n; ++r) {
+                col_j[r] /= diag;
+              }
+              for (int c = j + 1; c < k + jb; ++c) {
+                float* col_c = h_buf + (size_t)(uint32_t)c * (size_t)un;
+                const float u_jc = col_c[j];
+                if (u_jc != 0.0F) {
+                  for (int r = j + 1; r < n; ++r) {
+                    col_c[r] -= col_j[r] * u_jc;
+                  }
+                }
+              }
+            }
+          }
+          /* Apply panel pivots column-major to trailing right columns k+jb..n-1. */
+          for (int c = k + jb; c < n; ++c) {
+            float* col_c = h_buf + (size_t)(uint32_t)c * (size_t)un;
+            for (int j = k; j < k + jb; ++j) {
+              const int p = (int)h_ipiv[j] - 1;
+              if (p != j) {
+                const float tmp = col_c[j];
+                col_c[j] = col_c[p];
+                col_c[p] = tmp;
+              }
+            }
+          }
+          if (rem > 0) {
+            st = mf_cusolver_from_cublas(
+                mf_cublas_copy_htod_locked(cur, a_col_k, h_buf + col_k_off, slab_bytes));
+            if (st == CUSOLVER_STATUS_SUCCESS) {
+              const mf_cu_device_pointer w_kk = a_col_k + (uint64_t)(uint32_t)k * sizeof(float);
+              const float* w_kk_f = (const float*)(uintptr_t)w_kk;
+              float* w_21_f = (float*)(uintptr_t)(w_kk + (uint64_t)(uint32_t)jb * sizeof(float));
+              float* w_12_f = (float*)(uintptr_t)(w_kk + (uint64_t)(uint32_t)jb * (uint64_t)un *
+                                                             sizeof(float));
+              float* w_22_f = w_12_f + (uint32_t)jb;
+              st = mf_cusolver_from_cublas(mf_cublas_trsm_submit_locked(
+                  cur, 0, 0, CUBLAS_OP_N, 1, jb, rem, UINT32_C(0x3f800000), w_kk_f, n, w_12_f, n));
+              if (st == CUSOLVER_STATUS_SUCCESS) {
+                st = mf_cusolver_from_cublas(mf_cublas_sgemm_submit_locked(
+                    cur, CUBLAS_OP_N, CUBLAS_OP_N, rem, rem, jb, &neg_one, w_21_f, n, w_12_f, n,
+                    &one, w_22_f, n));
+              }
+            }
+          } else {
+            /* Final panel: pull left columns once, apply all deferred left swaps, upload A. */
+            if (k > 0) {
+              st = mf_cusolver_from_cublas(
+                  mf_cublas_copy_dtoh_locked(cur, h_buf, a_ptr, col_k_off * sizeof(float)));
+            }
+            if (st == CUSOLVER_STATUS_SUCCESS) {
+              for (int c = 0; c < k; ++c) {
+                float* col_c = h_buf + (size_t)(uint32_t)c * (size_t)un;
+                const int p_end = ((c / nb) + 1) * nb;
+                for (int j = p_end; j < n; ++j) {
+                  const int p = (int)h_ipiv[j] - 1;
+                  if (p != j) {
+                    const float tmp = col_c[j];
+                    col_c[j] = col_c[p];
+                    col_c[p] = tmp;
+                  }
+                }
+              }
+              st = mf_cusolver_from_cublas(
+                  mf_cublas_copy_htod_locked(cur, a_ptr, h_buf, mat_bytes));
+            }
+          }
+        }
+        if (st == CUSOLVER_STATUS_SUCCESS) {
+          st = mf_cusolver_from_cublas(
+              mf_cublas_copy_htod_locked(cur, ipiv_ptr, h_ipiv, (size_t)un * sizeof(int32_t)));
+        }
+        if (st == CUSOLVER_STATUS_SUCCESS) {
+          st = mf_cusolver_from_cublas(
+              mf_cublas_copy_htod_locked(cur, info_ptr, &first_info, sizeof(first_info)));
+        }
+        free(h_buf);
+        if (h_ipiv != stack_ipiv) {
+          free(h_ipiv);
+        }
+        return st;
+      }
     }
     return mf_cusolver_from_cublas(mf_cublas_launch_getrf_getrs_locked(
         cur, a_ptr, a_ptr, ipiv_ptr, info_ptr, UINT32_C(1), flags, (uint32_t)n, UINT32_C(0),
@@ -1250,6 +1452,81 @@ static cusolverStatus_t mf_cusolver_sgetrs_locked(struct cublasContext* cur,
     const uint32_t flags = (trans == CUBLAS_OP_N) ? UINT32_C(1) : UINT32_C(2);
     if (a_tot > UINT32_MAX || b_tot > UINT32_MAX) {
       return CUSOLVER_STATUS_INVALID_VALUE;
+    }
+    /* For n >= 128, replace single-WG Wave32 sgetrs with host bulk row permutation +
+       blocked GPU BLAS-3 triangular solves (TRSM + SGEMM). */
+    if (n >= 128 && b_tot <= UINT64_C(16777216) &&
+        (uint64_t)(uint32_t)n <= SIZE_MAX / sizeof(int32_t) &&
+        b_tot <= SIZE_MAX / sizeof(float)) {
+      const size_t b_bytes = (size_t)(b_tot * sizeof(float));
+      const size_t ipiv_bytes = (size_t)(uint32_t)n * sizeof(int32_t);
+      const mf_cu_device_pointer b_ptr = (mf_cu_device_pointer)(uintptr_t)B;
+      const mf_cu_device_pointer ipiv_ptr = (mf_cu_device_pointer)(uintptr_t)devIpiv;
+      int32_t stack_ipiv[256];
+      int32_t* h_ipiv = (n <= 256) ? stack_ipiv : (int32_t*)malloc(ipiv_bytes);
+      float* h_b = (float*)malloc(b_bytes);
+      st = (h_ipiv != NULL && h_b != NULL) ? CUSOLVER_STATUS_SUCCESS : CUSOLVER_STATUS_ALLOC_FAILED;
+      if (st == CUSOLVER_STATUS_SUCCESS) {
+        st = mf_cusolver_from_cublas(mf_cublas_copy_dtoh_locked(cur, h_ipiv, ipiv_ptr, ipiv_bytes));
+      }
+      if (st == CUSOLVER_STATUS_SUCCESS && trans == CUBLAS_OP_N) {
+        st = mf_cusolver_from_cublas(mf_cublas_copy_dtoh_locked(cur, h_b, b_ptr, b_bytes));
+        if (st == CUSOLVER_STATUS_SUCCESS) {
+          for (int c = 0; c < nrhs; ++c) {
+            float* col = h_b + (size_t)(uint32_t)c * (size_t)(uint32_t)ldb;
+            for (int i = 0; i < n; ++i) {
+              const int p = (int)h_ipiv[i] - 1;
+              if (p != i && p >= 0 && p < n) {
+                const float tmp = col[i];
+                col[i] = col[p];
+                col[p] = tmp;
+              }
+            }
+          }
+          st = mf_cusolver_from_cublas(mf_cublas_copy_htod_locked(cur, b_ptr, h_b, b_bytes));
+        }
+        if (st == CUSOLVER_STATUS_SUCCESS) {
+          st = mf_cusolver_from_cublas(mf_cublas_trsm_blocked_locked(
+              cur, 0, 0, CUBLAS_OP_N, 1, n, nrhs, 1.0F, UINT32_C(0x3f800000), A, lda, B, ldb));
+        }
+        if (st == CUSOLVER_STATUS_SUCCESS) {
+          st = mf_cusolver_from_cublas(mf_cublas_trsm_blocked_locked(
+              cur, 0, 1, CUBLAS_OP_N, 0, n, nrhs, 1.0F, UINT32_C(0x3f800000), A, lda, B, ldb));
+        }
+      } else if (st == CUSOLVER_STATUS_SUCCESS) {
+        st = mf_cusolver_from_cublas(mf_cublas_trsm_blocked_locked(
+            cur, 0, 1, CUBLAS_OP_T, 0, n, nrhs, 1.0F, UINT32_C(0x3f800000), A, lda, B, ldb));
+        if (st == CUSOLVER_STATUS_SUCCESS) {
+          st = mf_cusolver_from_cublas(mf_cublas_trsm_blocked_locked(
+              cur, 0, 0, CUBLAS_OP_T, 1, n, nrhs, 1.0F, UINT32_C(0x3f800000), A, lda, B, ldb));
+        }
+        if (st == CUSOLVER_STATUS_SUCCESS) {
+          st = mf_cusolver_from_cublas(mf_cublas_copy_dtoh_locked(cur, h_b, b_ptr, b_bytes));
+        }
+        if (st == CUSOLVER_STATUS_SUCCESS) {
+          for (int c = 0; c < nrhs; ++c) {
+            float* col = h_b + (size_t)(uint32_t)c * (size_t)(uint32_t)ldb;
+            for (int i = n - 1; i >= 0; --i) {
+              const int p = (int)h_ipiv[i] - 1;
+              if (p != i && p >= 0 && p < n) {
+                const float tmp = col[i];
+                col[i] = col[p];
+                col[p] = tmp;
+              }
+            }
+          }
+          st = mf_cusolver_from_cublas(mf_cublas_copy_htod_locked(cur, b_ptr, h_b, b_bytes));
+        }
+      }
+      free(h_b);
+      if (h_ipiv != stack_ipiv) {
+        free(h_ipiv);
+      }
+      if (st == CUSOLVER_STATUS_SUCCESS) {
+        st = mf_cusolver_from_cublas(mf_cublas_zero_device_bytes_locked(
+            cur, (mf_cu_device_pointer)(uintptr_t)devInfo, sizeof(int32_t)));
+      }
+      return st;
     }
     st = mf_cusolver_from_cublas(mf_cublas_launch_getrf_getrs_locked(
         cur, (mf_cu_device_pointer)(uintptr_t)A, (mf_cu_device_pointer)(uintptr_t)B,
@@ -1480,6 +1757,78 @@ MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnSgeqrf_bufferSize(cusolverDnHandle_
   return status;
 }
 
+static float mf_cusolver_sqrtf(float x) {
+  if (x <= 0.0F) {
+    return 0.0F;
+  }
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+  {
+    float r = 0.0F;
+    __asm__("sqrtss %1, %0" : "=x"(r) : "x"(x));
+    return r;
+  }
+#else
+  {
+    double d = (double)x;
+    double g = d > 1.0 ? d : 1.0;
+    for (int i = 0; i < 60; ++i) {
+      const double nxt = 0.5 * (g + d / g);
+      if (nxt == g) {
+        break;
+      }
+      g = nxt;
+    }
+    return (float)g;
+  }
+#endif
+}
+
+static void mf_cusolver_build_wy_v_t(const float* h_panel, int ld_panel, int row_off,
+                                     const float* h_tau_k, int m_rem, int jb, float* h_v,
+                                     float* h_t) {
+  const size_t t_bytes = (size_t)(uint32_t)jb * (size_t)(uint32_t)jb * sizeof(float);
+  for (int j = 0; j < jb; ++j) {
+    float* vcol = h_v + (size_t)(uint32_t)j * (size_t)(uint32_t)m_rem;
+    const float* pcol = h_panel + (size_t)(uint32_t)j * (size_t)(uint32_t)ld_panel +
+                        (size_t)(uint32_t)row_off;
+    for (int r = 0; r < j; ++r) {
+      vcol[r] = 0.0F;
+    }
+    vcol[j] = 1.0F;
+    if (j + 1 < m_rem) {
+      (void)memcpy(vcol + j + 1, pcol + j + 1, (size_t)(uint32_t)(m_rem - j - 1) * sizeof(float));
+    }
+  }
+  (void)memset(h_t, 0, t_bytes);
+  for (int j = 0; j < jb; ++j) {
+    const float tj = h_tau_k[j];
+    float* tcol = h_t + (size_t)(uint32_t)j * (size_t)(uint32_t)jb;
+    if (tj == 0.0F) {
+      continue;
+    }
+    {
+      const float* vj = h_v + (size_t)(uint32_t)j * (size_t)(uint32_t)m_rem;
+      for (int i = 0; i < j; ++i) {
+        const float* vi = h_v + (size_t)(uint32_t)i * (size_t)(uint32_t)m_rem;
+        float sum = vi[j];
+        for (int r = j + 1; r < m_rem; ++r) {
+          sum += vi[r] * vj[r];
+        }
+        tcol[i] = -tj * sum;
+      }
+      for (int i = 0; i < j; ++i) {
+        float sum = h_t[(size_t)(uint32_t)i * (size_t)(uint32_t)jb + (size_t)(uint32_t)i] *
+                    tcol[i];
+        for (int c = i + 1; c < j; ++c) {
+          sum += h_t[(size_t)(uint32_t)c * (size_t)(uint32_t)jb + (size_t)(uint32_t)i] * tcol[c];
+        }
+        tcol[i] = sum;
+      }
+      tcol[j] = tj;
+    }
+  }
+}
+
 static cusolverStatus_t mf_cusolver_sgeqrf_locked(struct cublasContext* cur, int m, int n, float* A,
                                                   int lda, float* tau, int* devInfo) {
   if (m < 0 || n < 0 || lda < (m > 0 ? m : 1) || devInfo == NULL) {
@@ -1497,6 +1846,157 @@ static cusolverStatus_t mf_cusolver_sgeqrf_locked(struct cublasContext* cur, int
     const uint64_t a_tot = (uint64_t)(uint32_t)lda * (uint64_t)(uint32_t)n;
     if (a_tot > UINT32_MAX) {
       return CUSOLVER_STATUS_INVALID_VALUE;
+    }
+    /* Blocked compact-WY Householder QR for contiguous m >= 128 && n >= 128: keeps panel
+       sgeqr2 + slarft compact and offloads trailing Q_panel^T * A_2 updates to 3 GPU SGEMMs. */
+    if (m >= 128 && n >= 128 && lda == m &&
+        (uint64_t)(uint32_t)m <= (SIZE_MAX - 1024U) / (64U * sizeof(float)) &&
+        (uint64_t)(uint32_t)n <= (SIZE_MAX - 1024U) / (128U * sizeof(float))) {
+      const int nb = 64;
+      const uint32_t um = (uint32_t)m;
+      const uint32_t un = (uint32_t)n;
+      const size_t panel_cap = (size_t)um * (size_t)(uint32_t)nb * sizeof(float);
+      const size_t v_off = (size_t)0;
+      const size_t t_off = (panel_cap + 255U) & ~(size_t)255U;
+      const size_t t_cap = (size_t)(uint32_t)nb * (size_t)(uint32_t)nb * sizeof(float);
+      const size_t w_off = (t_off + t_cap + 255U) & ~(size_t)255U;
+      const size_t w_cap = (size_t)(uint32_t)nb * (size_t)un * sizeof(float);
+      const size_t w2_off = (w_off + w_cap + 255U) & ~(size_t)255U;
+      const size_t scr_bytes = w2_off + w_cap;
+      mf_cu_device_pointer scr = (mf_cu_device_pointer)0;
+      float stack_tau[256];
+      float* h_tau = (kmin <= UINT32_C(256)) ? stack_tau : (float*)malloc((size_t)kmin * sizeof(float));
+      float* h_panel = (float*)malloc(panel_cap);
+      float* h_v = (float*)malloc(panel_cap);
+      float* h_t = (float*)malloc(t_cap);
+      cusolverStatus_t st =
+          (h_tau != NULL && h_panel != NULL && h_v != NULL && h_t != NULL)
+              ? CUSOLVER_STATUS_SUCCESS
+              : CUSOLVER_STATUS_ALLOC_FAILED;
+      if (st == CUSOLVER_STATUS_SUCCESS) {
+        st = mf_cusolver_ensure_scratch_locked(
+            cur, &cur->cusolver_scratch, &cur->cusolver_scratch_bytes, scr_bytes, &scr);
+      }
+      if (st == CUSOLVER_STATUS_SUCCESS) {
+        const mf_cu_device_pointer a_ptr = (mf_cu_device_pointer)(uintptr_t)A;
+        const mf_cu_device_pointer tau_ptr = (mf_cu_device_pointer)(uintptr_t)tau;
+        const float* v_dev = (const float*)(uintptr_t)(scr + (mf_cu_device_pointer)v_off);
+        const float* t_dev = (const float*)(uintptr_t)(scr + (mf_cu_device_pointer)t_off);
+        float* w_dev = (float*)(uintptr_t)(scr + (mf_cu_device_pointer)w_off);
+        float* w2_dev = (float*)(uintptr_t)(scr + (mf_cu_device_pointer)w2_off);
+        const float one = 1.0F;
+        const float zero = 0.0F;
+        const float neg_one = -1.0F;
+        for (int k = 0; st == CUSOLVER_STATUS_SUCCESS && k < (int)kmin; k += nb) {
+          const int jb = ((int)kmin - k < nb) ? ((int)kmin - k) : nb;
+          const int m_rem = m - k;
+          const int rem = n - k - jb;
+          const size_t p_bytes = (size_t)um * (size_t)(uint32_t)jb * sizeof(float);
+          const mf_cu_device_pointer a_col_k =
+              a_ptr + (uint64_t)(uint32_t)k * (uint64_t)um * sizeof(float);
+          st = mf_cusolver_from_cublas(mf_cublas_copy_dtoh_locked(cur, h_panel, a_col_k, p_bytes));
+          if (st != CUSOLVER_STATUS_SUCCESS) {
+            break;
+          }
+          /* Unblocked Householder QR (sgeqr2) on panel A[k:m, k:k+jb]. */
+          for (int j = 0; j < jb; ++j) {
+            const int r0 = k + j;
+            const int len = m - r0;
+            float* x = h_panel + (size_t)(uint32_t)j * (size_t)um + (size_t)(uint32_t)r0;
+            float max_tail = 0.0F;
+            for (int i = 1; i < len; ++i) {
+              const float av = mf_cusolver_absf(x[i]);
+              if (av > max_tail) {
+                max_tail = av;
+              }
+            }
+            if (len <= 1 || max_tail == 0.0F) {
+              h_tau[k + j] = 0.0F;
+              continue;
+            }
+            {
+              const float alpha = x[0];
+              const float aabs = mf_cusolver_absf(alpha);
+              const float scale_max = (aabs > max_tail) ? aabs : max_tail;
+              const float inv_max = 1.0F / scale_max;
+              float ssq = 0.0F;
+              for (int i = 0; i < len; ++i) {
+                const float s = x[i] * inv_max;
+                ssq += s * s;
+              }
+              const float norm = scale_max * mf_cusolver_sqrtf(ssq);
+              const float beta = (alpha >= 0.0F) ? -norm : norm;
+              const float tau_j = (beta - alpha) / beta;
+              const float inv_denom = 1.0F / (alpha - beta);
+              x[0] = beta;
+              for (int i = 1; i < len; ++i) {
+                x[i] *= inv_denom;
+              }
+              h_tau[k + j] = tau_j;
+              /* Apply H_j to remaining panel columns j+1..jb-1. */
+              for (int c = j + 1; c < jb; ++c) {
+                float* yc = h_panel + (size_t)(uint32_t)c * (size_t)um + (size_t)(uint32_t)r0;
+                float dot = yc[0];
+                for (int i = 1; i < len; ++i) {
+                  dot += x[i] * yc[i];
+                }
+                const float wt = tau_j * dot;
+                yc[0] -= wt;
+                for (int i = 1; i < len; ++i) {
+                  yc[i] -= wt * x[i];
+                }
+              }
+            }
+          }
+          st = mf_cusolver_from_cublas(mf_cublas_copy_htod_locked(cur, a_col_k, h_panel, p_bytes));
+          if (st == CUSOLVER_STATUS_SUCCESS && rem > 0) {
+            const size_t v_bytes = (size_t)(uint32_t)m_rem * (size_t)(uint32_t)jb * sizeof(float);
+            const size_t t_bytes = (size_t)(uint32_t)jb * (size_t)(uint32_t)jb * sizeof(float);
+            mf_cusolver_build_wy_v_t(h_panel, m, k, h_tau + k, m_rem, jb, h_v, h_t);
+            st = mf_cusolver_from_cublas(
+                mf_cublas_copy_htod_locked(cur, scr + (mf_cu_device_pointer)v_off, h_v, v_bytes));
+            if (st == CUSOLVER_STATUS_SUCCESS) {
+              st = mf_cusolver_from_cublas(
+                  mf_cublas_copy_htod_locked(cur, scr + (mf_cu_device_pointer)t_off, h_t, t_bytes));
+            }
+            if (st == CUSOLVER_STATUS_SUCCESS) {
+              float* a2_dev = (float*)(uintptr_t)(a_ptr + ((uint64_t)(uint32_t)(k + jb) *
+                                                               (uint64_t)um +
+                                                           (uint64_t)(uint32_t)k) *
+                                                              sizeof(float));
+              /* A2 <- (I - V * T^T * V^T) * A2 via 3 GPU SGEMMs. */
+              st = mf_cusolver_from_cublas(mf_cublas_sgemm_submit_locked(
+                  cur, CUBLAS_OP_T, CUBLAS_OP_N, jb, rem, m_rem, &one, v_dev, m_rem, a2_dev, m,
+                  &zero, w_dev, jb));
+              if (st == CUSOLVER_STATUS_SUCCESS) {
+                st = mf_cusolver_from_cublas(mf_cublas_sgemm_submit_locked(
+                    cur, CUBLAS_OP_T, CUBLAS_OP_N, jb, rem, jb, &one, t_dev, jb, w_dev, jb, &zero,
+                    w2_dev, jb));
+              }
+              if (st == CUSOLVER_STATUS_SUCCESS) {
+                st = mf_cusolver_from_cublas(mf_cublas_sgemm_submit_locked(
+                    cur, CUBLAS_OP_N, CUBLAS_OP_N, m_rem, rem, jb, &neg_one, v_dev, m_rem, w2_dev,
+                    jb, &one, a2_dev, m));
+              }
+            }
+          }
+        }
+        if (st == CUSOLVER_STATUS_SUCCESS) {
+          st = mf_cusolver_from_cublas(
+              mf_cublas_copy_htod_locked(cur, tau_ptr, h_tau, (size_t)kmin * sizeof(float)));
+        }
+        if (st == CUSOLVER_STATUS_SUCCESS) {
+          st = mf_cusolver_from_cublas(mf_cublas_zero_device_bytes_locked(
+              cur, (mf_cu_device_pointer)(uintptr_t)devInfo, sizeof(int32_t)));
+        }
+      }
+      free(h_t);
+      free(h_v);
+      free(h_panel);
+      if (h_tau != stack_tau) {
+        free(h_tau);
+      }
+      return st;
     }
     return mf_cusolver_from_cublas(mf_cublas_launch_geqrf_locked(
         cur, (mf_cu_device_pointer)(uintptr_t)A, (mf_cu_device_pointer)(uintptr_t)tau,
@@ -1623,6 +2123,161 @@ MF_CUBLAS_ABI_API cusolverStatus_t cusolverDnSorgqr(cusolverDnHandle_t handle, i
   }
   if (A == NULL || (k > 0 && tau == NULL)) {
     status = CUSOLVER_STATUS_INVALID_VALUE;
+    goto done;
+  }
+  /* Backward blocked compact-WY QR accumulation (sorgqr) for contiguous m >= 128 && n >= 128. */
+  if (m >= 128 && n >= 128 && k >= 1 && lda == m &&
+      (uint64_t)(uint32_t)m <= (SIZE_MAX - 1024U) / (64U * sizeof(float)) &&
+      (uint64_t)(uint32_t)n <= (SIZE_MAX - 1024U) / (128U * sizeof(float))) {
+    const int nb = 64;
+    const uint32_t um = (uint32_t)m;
+    const uint32_t un = (uint32_t)n;
+    const size_t panel_cap = (size_t)um * (size_t)(uint32_t)nb * sizeof(float);
+    const size_t v_off = (size_t)0;
+    const size_t t_off = (panel_cap + 255U) & ~(size_t)255U;
+    const size_t t_cap = (size_t)(uint32_t)nb * (size_t)(uint32_t)nb * sizeof(float);
+    const size_t w_off = (t_off + t_cap + 255U) & ~(size_t)255U;
+    const size_t w_cap = (size_t)(uint32_t)nb * (size_t)un * sizeof(float);
+    const size_t w2_off = (w_off + w_cap + 255U) & ~(size_t)255U;
+    const size_t scr_bytes = w2_off + w_cap;
+    mf_cu_device_pointer scr = (mf_cu_device_pointer)0;
+    float stack_tau[256];
+    float* h_tau = (k <= 256) ? stack_tau : (float*)malloc((size_t)(uint32_t)k * sizeof(float));
+    float* h_panel = (float*)malloc(panel_cap);
+    float* h_v = (float*)malloc(panel_cap);
+    float* h_t = (float*)malloc(t_cap);
+    cusolverStatus_t st =
+        (h_tau != NULL && h_panel != NULL && h_v != NULL && h_t != NULL)
+            ? CUSOLVER_STATUS_SUCCESS
+            : CUSOLVER_STATUS_ALLOC_FAILED;
+    if (st == CUSOLVER_STATUS_SUCCESS) {
+      st = mf_cusolver_ensure_scratch_locked(
+          cur, &cur->cusolver_scratch, &cur->cusolver_scratch_bytes, scr_bytes, &scr);
+    }
+    if (st == CUSOLVER_STATUS_SUCCESS) {
+      const mf_cu_device_pointer a_ptr = (mf_cu_device_pointer)(uintptr_t)A;
+      st = mf_cusolver_from_cublas(mf_cublas_copy_dtoh_locked(
+          cur, h_tau, (mf_cu_device_pointer)(uintptr_t)tau, (size_t)(uint32_t)k * sizeof(float)));
+      if (st == CUSOLVER_STATUS_SUCCESS && n > k) {
+        const size_t tail_bytes = (size_t)um * (size_t)(uint32_t)(n - k) * sizeof(float);
+        float* h_tail = (float*)calloc(1U, tail_bytes);
+        if (h_tail == NULL) {
+          st = CUSOLVER_STATUS_ALLOC_FAILED;
+        } else {
+          for (int c = k; c < n; ++c) {
+            h_tail[(size_t)(uint32_t)(c - k) * (size_t)um + (size_t)(uint32_t)c] = 1.0F;
+          }
+          st = mf_cusolver_from_cublas(mf_cublas_copy_htod_locked(
+              cur, a_ptr + (uint64_t)(uint32_t)k * (uint64_t)um * sizeof(float), h_tail,
+              tail_bytes));
+          free(h_tail);
+        }
+      }
+      if (st == CUSOLVER_STATUS_SUCCESS) {
+        const float* v_dev = (const float*)(uintptr_t)(scr + (mf_cu_device_pointer)v_off);
+        const float* t_dev = (const float*)(uintptr_t)(scr + (mf_cu_device_pointer)t_off);
+        float* w_dev = (float*)(uintptr_t)(scr + (mf_cu_device_pointer)w_off);
+        float* w2_dev = (float*)(uintptr_t)(scr + (mf_cu_device_pointer)w2_off);
+        const float one = 1.0F;
+        const float zero = 0.0F;
+        const float neg_one = -1.0F;
+        for (int p = ((k - 1) / nb) * nb; st == CUSOLVER_STATUS_SUCCESS && p >= 0; p -= nb) {
+          const int jb = (k - p < nb) ? (k - p) : nb;
+          const int m_rem = m - p;
+          const int rem = n - p - jb;
+          const size_t p_bytes = (size_t)um * (size_t)(uint32_t)jb * sizeof(float);
+          const mf_cu_device_pointer a_col_p =
+              a_ptr + (uint64_t)(uint32_t)p * (uint64_t)um * sizeof(float);
+          st = mf_cusolver_from_cublas(mf_cublas_copy_dtoh_locked(cur, h_panel, a_col_p, p_bytes));
+          if (st != CUSOLVER_STATUS_SUCCESS) {
+            break;
+          }
+          if (rem > 0) {
+            const size_t v_bytes = (size_t)(uint32_t)m_rem * (size_t)(uint32_t)jb * sizeof(float);
+            const size_t t_bytes = (size_t)(uint32_t)jb * (size_t)(uint32_t)jb * sizeof(float);
+            mf_cusolver_build_wy_v_t(h_panel, m, p, h_tau + p, m_rem, jb, h_v, h_t);
+            st = mf_cusolver_from_cublas(
+                mf_cublas_copy_htod_locked(cur, scr + (mf_cu_device_pointer)v_off, h_v, v_bytes));
+            if (st == CUSOLVER_STATUS_SUCCESS) {
+              st = mf_cusolver_from_cublas(
+                  mf_cublas_copy_htod_locked(cur, scr + (mf_cu_device_pointer)t_off, h_t, t_bytes));
+            }
+            if (st == CUSOLVER_STATUS_SUCCESS) {
+              float* q2_dev = (float*)(uintptr_t)(a_ptr + ((uint64_t)(uint32_t)(p + jb) *
+                                                               (uint64_t)um +
+                                                           (uint64_t)(uint32_t)p) *
+                                                              sizeof(float));
+              /* Q2 <- (I - V * T * V^T) * Q2 via 3 GPU SGEMMs. */
+              st = mf_cusolver_from_cublas(mf_cublas_sgemm_submit_locked(
+                  cur, CUBLAS_OP_T, CUBLAS_OP_N, jb, rem, m_rem, &one, v_dev, m_rem, q2_dev, m,
+                  &zero, w_dev, jb));
+              if (st == CUSOLVER_STATUS_SUCCESS) {
+                st = mf_cusolver_from_cublas(mf_cublas_sgemm_submit_locked(
+                    cur, CUBLAS_OP_N, CUBLAS_OP_N, jb, rem, jb, &one, t_dev, jb, w_dev, jb, &zero,
+                    w2_dev, jb));
+              }
+              if (st == CUSOLVER_STATUS_SUCCESS) {
+                st = mf_cusolver_from_cublas(mf_cublas_sgemm_submit_locked(
+                    cur, CUBLAS_OP_N, CUBLAS_OP_N, m_rem, rem, jb, &neg_one, v_dev, m_rem, w2_dev,
+                    jb, &one, q2_dev, m));
+              }
+            }
+          }
+          /* Form panel Q[0:m, p:p+jb] = H_p * ... * H_{p+jb-1} * [0; I_jb; 0] via sorg2r. */
+          if (st == CUSOLVER_STATUS_SUCCESS) {
+            for (int j = jb - 1; j >= 0; --j) {
+              const int r0 = p + j;
+              const int len = m - r0;
+              float* vj = h_panel + (size_t)(uint32_t)j * (size_t)um + (size_t)(uint32_t)r0;
+              const float tj = h_tau[r0];
+              for (int c = j + 1; c < jb; ++c) {
+                float* qc = h_panel + (size_t)(uint32_t)c * (size_t)um + (size_t)(uint32_t)r0;
+                float dot = 0.0F;
+                if (tj != 0.0F) {
+                  for (int i = 1; i < len; ++i) {
+                    dot += vj[i] * qc[i];
+                  }
+                  const float wt = tj * dot;
+                  qc[0] = -wt;
+                  for (int i = 1; i < len; ++i) {
+                    qc[i] -= wt * vj[i];
+                  }
+                } else {
+                  qc[0] = 0.0F;
+                }
+              }
+              if (tj != 0.0F) {
+                vj[0] = 1.0F - tj;
+                for (int i = 1; i < len; ++i) {
+                  vj[i] *= -tj;
+                }
+              } else {
+                vj[0] = 1.0F;
+                for (int i = 1; i < len; ++i) {
+                  vj[i] = 0.0F;
+                }
+              }
+              if (r0 > 0) {
+                (void)memset(h_panel + (size_t)(uint32_t)j * (size_t)um, 0,
+                             (size_t)(uint32_t)r0 * sizeof(float));
+              }
+            }
+            st = mf_cusolver_from_cublas(mf_cublas_copy_htod_locked(cur, a_col_p, h_panel, p_bytes));
+          }
+        }
+        if (st == CUSOLVER_STATUS_SUCCESS) {
+          st = mf_cusolver_from_cublas(mf_cublas_zero_device_bytes_locked(
+              cur, (mf_cu_device_pointer)(uintptr_t)info, sizeof(int32_t)));
+        }
+      }
+    }
+    free(h_t);
+    free(h_v);
+    free(h_panel);
+    if (h_tau != stack_tau) {
+      free(h_tau);
+    }
+    status = st;
     goto done;
   }
   if ((uint32_t)lda > UINT32_C(0xFFFF) || (uint32_t)k > UINT32_C(0xFFFF)) {

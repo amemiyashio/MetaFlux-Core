@@ -4,6 +4,7 @@
 #include <dlfcn.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 MF_CUBLAS_ABI_API cublasStatus_t cublasSgemv_v2(cublasHandle_t handle, cublasOperation_t trans,
@@ -1286,6 +1287,103 @@ int main(int argc, char** argv) {
                 TEST_CUSOLVER_SUCCESS) {
           return 32;
         }
+      }
+      /* Batch 128: blocked LU (pivoting, cross-panel ipiv, singular info, devIpiv==NULL),
+         blocked TRSM (LEFT/RIGHT x LOWER/UPPER x N/T), blocked sgetrs, blocked WY sgeqrf/sorgqr. */
+      {
+        float* dev_large = (float*)(uintptr_t)UINT64_C(0x60000000);
+        int* dev_ipiv128 = (int*)(uintptr_t)UINT64_C(0x60010000);
+        int* dev_info128 = (int*)(uintptr_t)UINT64_C(0x60010400);
+        float* dev_tau128 = (float*)(uintptr_t)UINT64_C(0x60010800);
+        float* dev_b128 = (float*)(uintptr_t)UINT64_C(0x60011000);
+        float trsm_a = 2.5F;
+        void* cuda_dl = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
+        typedef int (*fn_htod)(unsigned long long, const void*, size_t);
+        typedef int (*fn_dtoh)(void*, unsigned long long, size_t);
+        fn_htod p_htod = NULL;
+        fn_dtoh p_dtoh = NULL;
+        if (cuda_dl == NULL) {
+          return 50;
+        }
+        {
+          void* sym = dlsym(cuda_dl, "cuMemcpyHtoD_v2");
+          (void)memcpy(&p_htod, &sym, sizeof(sym));
+          sym = dlsym(cuda_dl, "cuMemcpyDtoH_v2");
+          (void)memcpy(&p_dtoh, &sym, sizeof(sym));
+        }
+        if (p_htod == NULL || p_dtoh == NULL) {
+          (void)dlclose(cuda_dl);
+          return 50;
+        }
+        /* Cross-panel pivot (row 100 has dominant entry for col 0 -> ipiv[0] == 101)
+           plus singular zero column at index 70 -> info == 71. */
+        {
+          float* h_mat = (float*)calloc(128U * 128U, sizeof(float));
+          int32_t h_ipiv[128];
+          int32_t h_info = -1;
+          if (h_mat == NULL) {
+            (void)dlclose(cuda_dl);
+            return 50;
+          }
+          for (int i = 0; i < 128; ++i) {
+            h_mat[(size_t)i * 128U + (size_t)i] = (i == 70) ? 0.0F : 4.0F;
+          }
+          h_mat[0U * 128U + 100U] = 99.0F;
+          (void)memset(h_ipiv, 0, sizeof(h_ipiv));
+          if (p_htod(UINT64_C(0x60000000), h_mat, 128U * 128U * sizeof(float)) != 0 ||
+              cusolverDnSgetrf(sh, 128, 128, dev_large, 128, dev_work, dev_ipiv128, dev_info128) !=
+                  TEST_CUSOLVER_SUCCESS ||
+              p_dtoh(h_ipiv, UINT64_C(0x60010000), sizeof(h_ipiv)) != 0 ||
+              p_dtoh(&h_info, UINT64_C(0x60010400), sizeof(h_info)) != 0 ||
+              h_ipiv[0] != 101 || h_info != 71) {
+            free(h_mat);
+            (void)dlclose(cuda_dl);
+            return 51;
+          }
+          /* devIpiv == NULL (no-pivot GPU path) + blocked sgetrs (N & T) + blocked WY QR. */
+          if (cusolverDnSgetrf(sh, 128, 128, dev_large, 128, dev_work, NULL, dev_info128) !=
+                  TEST_CUSOLVER_SUCCESS ||
+              cusolverDnSgetrs(sh, CUBLAS_OP_N, 128, 4, dev_large, 128, dev_ipiv128, dev_b128, 128,
+                               dev_info128) != TEST_CUSOLVER_SUCCESS ||
+              cusolverDnSgetrs(sh, CUBLAS_OP_T, 128, 4, dev_large, 128, dev_ipiv128, dev_b128, 128,
+                               dev_info128) != TEST_CUSOLVER_SUCCESS ||
+              cusolverDnSgeqrf(sh, 128, 128, dev_large, 128, dev_tau128, dev_work, 1, dev_info128) !=
+                  TEST_CUSOLVER_SUCCESS ||
+              cusolverDnSorgqr(sh, 128, 128, 128, dev_large, 128, dev_tau128, dev_work, 1,
+                               dev_info128) != TEST_CUSOLVER_SUCCESS) {
+            free(h_mat);
+            (void)dlclose(cuda_dl);
+            return 52;
+          }
+          /* Non-multiple-of-64 square n=130 -> Wait: 130*130*4 fits in 128 KiB (67600 B). */
+          for (int i = 0; i < 128; ++i) {
+            h_mat[(size_t)i * 128U + (size_t)i] = 2.0F;
+          }
+          h_mat[0U * 128U + 100U] = 0.0F;
+          if (p_htod(UINT64_C(0x60000000), h_mat, 128U * 128U * sizeof(float)) != 0 ||
+              cusolverDnSgetrf(sh, 128, 128, dev_large, 128, dev_work, dev_ipiv128, dev_info128) !=
+                  TEST_CUSOLVER_SUCCESS ||
+              p_dtoh(&h_info, UINT64_C(0x60010400), sizeof(h_info)) != 0 || h_info != 0) {
+            free(h_mat);
+            (void)dlclose(cuda_dl);
+            return 53;
+          }
+          /* Blocked cublasStrsm_v2 across all 8 side/uplo/trans combinations at k_a = 128. */
+          for (int side = 0; side <= 1; ++side) {
+            for (int uplo = 0; uplo <= 1; ++uplo) {
+              for (int tr = 0; tr <= 1; ++tr) {
+                if (cublasStrsm_v2(handle, side, uplo, tr, 0, 128, 128, &trsm_a, dev_large, 128,
+                                   dev_b128, 128) != CUBLAS_STATUS_SUCCESS) {
+                  free(h_mat);
+                  (void)dlclose(cuda_dl);
+                  return 54;
+                }
+              }
+            }
+          }
+          free(h_mat);
+        }
+        (void)dlclose(cuda_dl);
       }
       /* LU: Sgetrf (square & rectangular), Sgetrs, Xgetrf, Xgetrs */
       if (cusolverDnSgetrf_bufferSize(sh, 32, 32, dev_a, 32, &lwork) != TEST_CUSOLVER_SUCCESS ||

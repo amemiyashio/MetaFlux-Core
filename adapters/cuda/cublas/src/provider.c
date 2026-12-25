@@ -2898,6 +2898,163 @@ cublasStatus_t mf_cublas_trsm_submit_locked(struct cublasContext* current, int s
       current->trsm_f32_function, grid_x, 1U, 1U, 128U, 1U, 1U, 0U, current->stream, params, NULL));
 }
 
+cublasStatus_t mf_cublas_trsm_blocked_locked(struct cublasContext* current, int side, int uplo,
+                                             int trans, int diag, int m, int n, float alpha_val,
+                                             uint32_t alpha_bits, const float* a, int lda, float* b,
+                                             int ldb) {
+  const int k_a = (side == 0) ? m : n;
+  const int nb = 64;
+  const int is_trans = (trans != 0) ? 1 : 0;
+  const uint32_t ua_ld = (uint32_t)lda;
+  const uint32_t ub_ld = (uint32_t)ldb;
+  const float neg_one = -1.0F;
+  const float one = 1.0F;
+  cublasStatus_t st = CUBLAS_STATUS_SUCCESS;
+
+  if (k_a < 128 || alpha_val == 0.0F || m == 0 || n == 0) {
+    return mf_cublas_trsm_submit_locked(current, side, uplo, trans, diag, m, n, alpha_bits, a, lda,
+                                        b, ldb);
+  }
+  if (side == 0 && is_trans == 0 && uplo == 0) {
+    /* LEFT LOWER N: L * X = alpha * B (forward). */
+    for (int k = 0; st == CUBLAS_STATUS_SUCCESS && k < m; k += nb) {
+      const int jb = (m - k < nb) ? (m - k) : nb;
+      const int rem = m - k - jb;
+      const uint32_t pa = (k == 0) ? alpha_bits : UINT32_C(0x3f800000);
+      const float pb = (k == 0) ? alpha_val : one;
+      const float* a_kk = a + (size_t)(uint32_t)k * (size_t)ua_ld + (size_t)(uint32_t)k;
+      float* b_k = b + (size_t)(uint32_t)k;
+      st = mf_cublas_trsm_submit_locked(current, 0, 0, CUBLAS_OP_N, diag, jb, n, pa, a_kk, lda, b_k,
+                                        ldb);
+      if (st == CUBLAS_STATUS_SUCCESS && rem > 0) {
+        st = mf_cublas_sgemm_submit_locked(current, CUBLAS_OP_N, CUBLAS_OP_N, rem, n, jb, &neg_one,
+                                           a_kk + (uint32_t)jb, lda, b_k, ldb, &pb,
+                                           b_k + (uint32_t)jb, ldb);
+      }
+    }
+  } else if (side == 0 && is_trans == 0) {
+    /* LEFT UPPER N: U * X = alpha * B (backward). */
+    const int k_last = ((m - 1) / nb) * nb;
+    for (int k = k_last; st == CUBLAS_STATUS_SUCCESS && k >= 0; k -= nb) {
+      const int jb = (m - k < nb) ? (m - k) : nb;
+      const uint32_t pa = (k == k_last) ? alpha_bits : UINT32_C(0x3f800000);
+      const float pb = (k == k_last) ? alpha_val : one;
+      const float* a_kk = a + (size_t)(uint32_t)k * (size_t)ua_ld + (size_t)(uint32_t)k;
+      float* b_k = b + (size_t)(uint32_t)k;
+      st = mf_cublas_trsm_submit_locked(current, 0, 1, CUBLAS_OP_N, diag, jb, n, pa, a_kk, lda, b_k,
+                                        ldb);
+      if (st == CUBLAS_STATUS_SUCCESS && k > 0) {
+        st = mf_cublas_sgemm_submit_locked(current, CUBLAS_OP_N, CUBLAS_OP_N, k, n, jb, &neg_one,
+                                           a + (size_t)(uint32_t)k * (size_t)ua_ld, lda, b_k, ldb,
+                                           &pb, b, ldb);
+      }
+    }
+  } else if (side == 0 && uplo == 1) {
+    /* LEFT UPPER T: U^T * X = alpha * B (forward). */
+    for (int k = 0; st == CUBLAS_STATUS_SUCCESS && k < m; k += nb) {
+      const int jb = (m - k < nb) ? (m - k) : nb;
+      const int rem = m - k - jb;
+      const uint32_t pa = (k == 0) ? alpha_bits : UINT32_C(0x3f800000);
+      const float pb = (k == 0) ? alpha_val : one;
+      const float* a_kk = a + (size_t)(uint32_t)k * (size_t)ua_ld + (size_t)(uint32_t)k;
+      float* b_k = b + (size_t)(uint32_t)k;
+      st = mf_cublas_trsm_submit_locked(current, 0, 1, CUBLAS_OP_T, diag, jb, n, pa, a_kk, lda, b_k,
+                                        ldb);
+      if (st == CUBLAS_STATUS_SUCCESS && rem > 0) {
+        st = mf_cublas_sgemm_submit_locked(
+            current, CUBLAS_OP_T, CUBLAS_OP_N, rem, n, jb, &neg_one,
+            a_kk + (size_t)(uint32_t)jb * (size_t)ua_ld, lda, b_k, ldb, &pb, b_k + (uint32_t)jb,
+            ldb);
+      }
+    }
+  } else if (side == 0) {
+    /* LEFT LOWER T: L^T * X = alpha * B (backward). */
+    const int k_last = ((m - 1) / nb) * nb;
+    for (int k = k_last; st == CUBLAS_STATUS_SUCCESS && k >= 0; k -= nb) {
+      const int jb = (m - k < nb) ? (m - k) : nb;
+      const uint32_t pa = (k == k_last) ? alpha_bits : UINT32_C(0x3f800000);
+      const float pb = (k == k_last) ? alpha_val : one;
+      const float* a_kk = a + (size_t)(uint32_t)k * (size_t)ua_ld + (size_t)(uint32_t)k;
+      float* b_k = b + (size_t)(uint32_t)k;
+      st = mf_cublas_trsm_submit_locked(current, 0, 0, CUBLAS_OP_T, diag, jb, n, pa, a_kk, lda, b_k,
+                                        ldb);
+      if (st == CUBLAS_STATUS_SUCCESS && k > 0) {
+        st = mf_cublas_sgemm_submit_locked(current, CUBLAS_OP_T, CUBLAS_OP_N, k, n, jb, &neg_one,
+                                           a + (size_t)(uint32_t)k, lda, b_k, ldb, &pb, b, ldb);
+      }
+    }
+  } else if (is_trans == 0 && uplo == 0) {
+    /* RIGHT LOWER N: X * L = alpha * B (backward). */
+    const int k_last = ((n - 1) / nb) * nb;
+    for (int k = k_last; st == CUBLAS_STATUS_SUCCESS && k >= 0; k -= nb) {
+      const int jb = (n - k < nb) ? (n - k) : nb;
+      const uint32_t pa = (k == k_last) ? alpha_bits : UINT32_C(0x3f800000);
+      const float pb = (k == k_last) ? alpha_val : one;
+      const float* a_kk = a + (size_t)(uint32_t)k * (size_t)ua_ld + (size_t)(uint32_t)k;
+      float* b_k = b + (size_t)(uint32_t)k * (size_t)ub_ld;
+      st = mf_cublas_trsm_submit_locked(current, 1, 0, CUBLAS_OP_N, diag, m, jb, pa, a_kk, lda, b_k,
+                                        ldb);
+      if (st == CUBLAS_STATUS_SUCCESS && k > 0) {
+        st = mf_cublas_sgemm_submit_locked(current, CUBLAS_OP_N, CUBLAS_OP_N, m, k, jb, &neg_one,
+                                           b_k, ldb, a + (size_t)(uint32_t)k, lda, &pb, b, ldb);
+      }
+    }
+  } else if (is_trans == 0) {
+    /* RIGHT UPPER N: X * U = alpha * B (forward). */
+    for (int k = 0; st == CUBLAS_STATUS_SUCCESS && k < n; k += nb) {
+      const int jb = (n - k < nb) ? (n - k) : nb;
+      const int rem = n - k - jb;
+      const uint32_t pa = (k == 0) ? alpha_bits : UINT32_C(0x3f800000);
+      const float pb = (k == 0) ? alpha_val : one;
+      const float* a_kk = a + (size_t)(uint32_t)k * (size_t)ua_ld + (size_t)(uint32_t)k;
+      float* b_k = b + (size_t)(uint32_t)k * (size_t)ub_ld;
+      st = mf_cublas_trsm_submit_locked(current, 1, 1, CUBLAS_OP_N, diag, m, jb, pa, a_kk, lda, b_k,
+                                        ldb);
+      if (st == CUBLAS_STATUS_SUCCESS && rem > 0) {
+        st = mf_cublas_sgemm_submit_locked(
+            current, CUBLAS_OP_N, CUBLAS_OP_N, m, rem, jb, &neg_one, b_k, ldb,
+            a_kk + (size_t)(uint32_t)jb * (size_t)ua_ld, lda, &pb,
+            b_k + (size_t)(uint32_t)jb * (size_t)ub_ld, ldb);
+      }
+    }
+  } else if (uplo == 1) {
+    /* RIGHT UPPER T: X * U^T = alpha * B (backward). */
+    const int k_last = ((n - 1) / nb) * nb;
+    for (int k = k_last; st == CUBLAS_STATUS_SUCCESS && k >= 0; k -= nb) {
+      const int jb = (n - k < nb) ? (n - k) : nb;
+      const uint32_t pa = (k == k_last) ? alpha_bits : UINT32_C(0x3f800000);
+      const float pb = (k == k_last) ? alpha_val : one;
+      const float* a_kk = a + (size_t)(uint32_t)k * (size_t)ua_ld + (size_t)(uint32_t)k;
+      float* b_k = b + (size_t)(uint32_t)k * (size_t)ub_ld;
+      st = mf_cublas_trsm_submit_locked(current, 1, 1, CUBLAS_OP_T, diag, m, jb, pa, a_kk, lda, b_k,
+                                        ldb);
+      if (st == CUBLAS_STATUS_SUCCESS && k > 0) {
+        st = mf_cublas_sgemm_submit_locked(current, CUBLAS_OP_N, CUBLAS_OP_T, m, k, jb, &neg_one,
+                                           b_k, ldb, a + (size_t)(uint32_t)k * (size_t)ua_ld, lda,
+                                           &pb, b, ldb);
+      }
+    }
+  } else {
+    /* RIGHT LOWER T: X * L^T = alpha * B (forward). */
+    for (int k = 0; st == CUBLAS_STATUS_SUCCESS && k < n; k += nb) {
+      const int jb = (n - k < nb) ? (n - k) : nb;
+      const int rem = n - k - jb;
+      const uint32_t pa = (k == 0) ? alpha_bits : UINT32_C(0x3f800000);
+      const float pb = (k == 0) ? alpha_val : one;
+      const float* a_kk = a + (size_t)(uint32_t)k * (size_t)ua_ld + (size_t)(uint32_t)k;
+      float* b_k = b + (size_t)(uint32_t)k * (size_t)ub_ld;
+      st = mf_cublas_trsm_submit_locked(current, 1, 0, CUBLAS_OP_T, diag, m, jb, pa, a_kk, lda, b_k,
+                                        ldb);
+      if (st == CUBLAS_STATUS_SUCCESS && rem > 0) {
+        st = mf_cublas_sgemm_submit_locked(current, CUBLAS_OP_N, CUBLAS_OP_T, m, rem, jb, &neg_one,
+                                           b_k, ldb, a_kk + (uint32_t)jb, lda, &pb,
+                                           b_k + (size_t)(uint32_t)jb * (size_t)ub_ld, ldb);
+      }
+    }
+  }
+  return st;
+}
+
 MF_CUBLAS_ABI_API cublasStatus_t cublasStrsm_v2(cublasHandle_t handle, int side, int uplo,
                                                 int trans, int diag, int m, int n,
                                                 const float* alpha, const float* A, int lda,
@@ -2938,8 +3095,8 @@ MF_CUBLAS_ABI_API cublasStatus_t cublasStrsm_v2(cublasHandle_t handle, int side,
   if (alpha_val != 0.0F) {
     (void)memcpy(&alpha_bits, &alpha_val, sizeof(alpha_bits));
   }
-  status = mf_cublas_trsm_submit_locked(current, side, uplo, trans, diag, m, n, alpha_bits, A, lda,
-                                        B, ldb);
+  status = mf_cublas_trsm_blocked_locked(current, side, uplo, trans, diag, m, n, alpha_val,
+                                         alpha_bits, A, lda, B, ldb);
 done:
   (void)pthread_mutex_unlock(&mf_cublas_mutex);
   return status;

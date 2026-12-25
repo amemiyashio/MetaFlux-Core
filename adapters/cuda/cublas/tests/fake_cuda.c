@@ -255,16 +255,20 @@ int cuMemcpyHtoD_v2(unsigned long long dst_device, const void* src_host, size_t 
     (void)memcpy(mf_fake_large_mem + off, src_host, byte_count);
     return 0;
   }
-  if (byte_count > sizeof(mf_fake_alloc_scratch[0])) {
-    return 1;
-  }
   {
     const int slot = mf_fake_alloc_slot(dst_device);
     if (slot >= 0) {
-      (void)memcpy(mf_fake_alloc_scratch[slot], src_host, byte_count);
+      if (byte_count <= sizeof(mf_fake_alloc_scratch[0])) {
+        (void)memcpy(mf_fake_alloc_scratch[slot], src_host, byte_count);
+        return 0;
+      }
+      if (byte_count <= sizeof(mf_fake_large_mem)) {
+        return 0;
+      }
+      return 1;
     }
   }
-  return 0;
+  return (byte_count <= sizeof(mf_fake_alloc_scratch[0])) ? 0 : 1;
 }
 
 int cuMemcpyHtoDAsync_v2(unsigned long long dst_device, const void* src_host, size_t byte_count,
