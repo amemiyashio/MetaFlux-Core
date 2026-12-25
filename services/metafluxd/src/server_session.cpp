@@ -266,7 +266,8 @@ bool NvmePrefetcher::has_object(std::uint64_t object_id, std::uint32_t generatio
 }
 
 bool NvmePrefetcher::enqueue(std::uint64_t object_id, std::uint32_t generation,
-                             std::uint64_t logical_bytes, L2SlabPool::Entry& entry) noexcept {
+                             std::uint64_t logical_bytes, L2SlabPool::Entry& entry,
+                             std::uint32_t hint_stored_bytes) noexcept {
   if (!running_ || max_slots_ == 0U || !entry.slab.valid() || logical_bytes == 0U) {
     return false;
   }
@@ -294,6 +295,7 @@ bool NvmePrefetcher::enqueue(std::uint64_t object_id, std::uint32_t generation,
     slot.state = PrefetchState::kQueued;
     slot.object_id = object_id;
     slot.object_generation = generation;
+    slot.nvme_stored_bytes = hint_stored_bytes;
     slot.logical_bytes = logical_bytes;
     slot.enqueue_seq = ++next_seq_;
     slot.cancelled = false;
@@ -639,6 +641,7 @@ void NvmePrefetcher::worker_loop() noexcept {
     std::size_t chosen = kMaxSlots;
     std::uint64_t obj_id = 0U;
     std::uint32_t obj_gen = 0U;
+    std::uint32_t hint_stored_bytes = 0U;
     void* dst_ptr = nullptr;
     std::uint64_t logical_bytes = 0U;
     std::uint64_t mapped_cap = 0U;
@@ -677,6 +680,7 @@ void NvmePrefetcher::worker_loop() noexcept {
       slot.state = PrefetchState::kLoading;
       obj_id = slot.object_id;
       obj_gen = slot.object_generation;
+      hint_stored_bytes = slot.nvme_stored_bytes;
       dst_ptr = slot.entry.slab.data();
       logical_bytes = slot.logical_bytes;
       mapped_cap = slot.entry.slab.mapped_size();
@@ -687,7 +691,7 @@ void NvmePrefetcher::worker_loop() noexcept {
     const bool ok =
         (supervisor_ != nullptr && dst_ptr != nullptr && logical_bytes > 0U) &&
         supervisor_->get_tensor(incarnation_, session_id_, obj_id, obj_gen, dst_ptr, logical_bytes,
-                                mapped_cap);
+                                mapped_cap, hint_stored_bytes);
     read_ns_.fetch_add(monotonic_time_ns() - read_t0, std::memory_order_relaxed);
     in_flight_reads_.fetch_sub(1U, std::memory_order_acq_rel);
     {
@@ -891,9 +895,13 @@ bool NvmeSpiller::enqueue_writeback(std::uint64_t object_id, std::uint32_t gener
 
 bool NvmeSpiller::promote_borrowed_to_evict(std::uint64_t object_id, std::uint32_t generation,
                                             L2SlabPool::Entry& entry, bool& out_already_done,
-                                            bool& out_wrote_ok) noexcept {
+                                            bool& out_wrote_ok,
+                                            std::uint32_t* out_stored_bytes) noexcept {
   out_already_done = false;
   out_wrote_ok = false;
+  if (out_stored_bytes != nullptr) {
+    *out_stored_bytes = 0U;
+  }
   if (active_slots_.load(std::memory_order_acquire) == 0U || !entry.slab.valid()) {
     return false;
   }
@@ -919,11 +927,15 @@ bool NvmeSpiller::promote_borrowed_to_evict(std::uint64_t object_id, std::uint32
     // Already kDone or kFailed: reap slot atomically; caller retains entry to recycle or restore.
     out_already_done = true;
     out_wrote_ok = (s.state == SpillState::kDone);
+    if (out_stored_bytes != nullptr && out_wrote_ok) {
+      *out_stored_bytes = s.stored_bytes;
+    }
     const std::uint64_t freed_bytes = s.logical_bytes;
     s.entry.reset();
     s.state = SpillState::kEmpty;
     s.object_id = 0U;
     s.object_generation = 0U;
+    s.stored_bytes = 0U;
     s.logical_bytes = 0U;
     s.enqueue_seq = 0U;
     s.borrowed = false;
@@ -951,6 +963,7 @@ void NvmeSpiller::reap_completed(std::array<CompletedSpill, kMaxSlots>& out_comp
         CompletedSpill& dst = out_completed[out_count++];
         dst.object_id = s.object_id;
         dst.object_generation = s.object_generation;
+        dst.stored_bytes = (s.state == SpillState::kDone) ? s.stored_bytes : 0U;
         dst.logical_bytes = s.logical_bytes;
         dst.succeeded = (s.state == SpillState::kDone);
         dst.was_borrowed = s.borrowed;
@@ -961,6 +974,7 @@ void NvmeSpiller::reap_completed(std::array<CompletedSpill, kMaxSlots>& out_comp
       s.state = SpillState::kEmpty;
       s.object_id = 0U;
       s.object_generation = 0U;
+      s.stored_bytes = 0U;
       s.logical_bytes = 0U;
       s.enqueue_seq = 0U;
       s.borrowed = false;
@@ -1028,6 +1042,7 @@ bool NvmeSpiller::wait_one_completed(CompletedSpill& out_completed,
   const std::uint64_t freed_bytes = s.logical_bytes;
   out_completed.object_id = s.object_id;
   out_completed.object_generation = s.object_generation;
+  out_completed.stored_bytes = (s.state == SpillState::kDone) ? s.stored_bytes : 0U;
   out_completed.logical_bytes = s.logical_bytes;
   out_completed.succeeded = (s.state == SpillState::kDone);
   out_completed.was_borrowed = s.borrowed;
@@ -1035,6 +1050,7 @@ bool NvmeSpiller::wait_one_completed(CompletedSpill& out_completed,
   s.state = SpillState::kEmpty;
   s.object_id = 0U;
   s.object_generation = 0U;
+  s.stored_bytes = 0U;
   s.logical_bytes = 0U;
   s.enqueue_seq = 0U;
   s.borrowed = false;
@@ -1049,9 +1065,13 @@ bool NvmeSpiller::reclaim_object(std::uint64_t object_id, std::uint32_t generati
                                  L2SlabPool::Entry& out_entry, bool& out_wrote_ok,
                                  bool allow_borrow, bool& out_borrowed,
                                  void (*before_wait)(void*) noexcept,
-                                 void* before_wait_ctx) noexcept {
+                                 void* before_wait_ctx,
+                                 std::uint32_t* out_stored_bytes) noexcept {
   out_wrote_ok = false;
   out_borrowed = false;
+  if (out_stored_bytes != nullptr) {
+    *out_stored_bytes = 0U;
+  }
   if (active_slots_.load(std::memory_order_acquire) == 0U) {
     return false;
   }
@@ -1071,6 +1091,7 @@ bool NvmeSpiller::reclaim_object(std::uint64_t object_id, std::uint32_t generati
       s.state = SpillState::kEmpty;
       s.object_id = 0U;
       s.object_generation = 0U;
+      s.stored_bytes = 0U;
       s.logical_bytes = 0U;
       s.enqueue_seq = 0U;
       s.borrowed = false;
@@ -1107,6 +1128,9 @@ bool NvmeSpiller::reclaim_object(std::uint64_t object_id, std::uint32_t generati
     // Now guaranteed kDone or kFailed; intact RAM slab is returned with 0-byte NVMe read!
     const std::uint64_t freed_bytes = s.logical_bytes;
     out_wrote_ok = (s.state == SpillState::kDone);
+    if (out_stored_bytes != nullptr && out_wrote_ok) {
+      *out_stored_bytes = s.stored_bytes;
+    }
     if (!s.borrowed) {
       out_entry = std::move(s.entry);
     }
@@ -1114,6 +1138,7 @@ bool NvmeSpiller::reclaim_object(std::uint64_t object_id, std::uint32_t generati
     s.state = SpillState::kEmpty;
     s.object_id = 0U;
     s.object_generation = 0U;
+    s.stored_bytes = 0U;
     s.logical_bytes = 0U;
     s.enqueue_seq = 0U;
     s.borrowed = false;
@@ -1129,8 +1154,12 @@ bool NvmeSpiller::reclaim_object(std::uint64_t object_id, std::uint32_t generati
 bool NvmeSpiller::wait_borrowed_complete(std::uint64_t object_id, std::uint32_t generation,
                                          bool& out_wrote_ok,
                                          void (*before_wait)(void*) noexcept,
-                                         void* before_wait_ctx) noexcept {
+                                         void* before_wait_ctx,
+                                         std::uint32_t* out_stored_bytes) noexcept {
   out_wrote_ok = false;
+  if (out_stored_bytes != nullptr) {
+    *out_stored_bytes = 0U;
+  }
   if (active_slots_.load(std::memory_order_acquire) == 0U) {
     return false;
   }
@@ -1150,6 +1179,7 @@ bool NvmeSpiller::wait_borrowed_complete(std::uint64_t object_id, std::uint32_t 
       s.state = SpillState::kEmpty;
       s.object_id = 0U;
       s.object_generation = 0U;
+      s.stored_bytes = 0U;
       s.logical_bytes = 0U;
       s.enqueue_seq = 0U;
       s.borrowed = false;
@@ -1175,10 +1205,14 @@ bool NvmeSpiller::wait_borrowed_complete(std::uint64_t object_id, std::uint32_t 
     }
     const std::uint64_t freed_bytes = s.logical_bytes;
     out_wrote_ok = (s.state == SpillState::kDone);
+    if (out_stored_bytes != nullptr && out_wrote_ok) {
+      *out_stored_bytes = s.stored_bytes;
+    }
     s.entry.reset();
     s.state = SpillState::kEmpty;
     s.object_id = 0U;
     s.object_generation = 0U;
+    s.stored_bytes = 0U;
     s.logical_bytes = 0U;
     s.enqueue_seq = 0U;
     s.borrowed = false;
@@ -1290,6 +1324,13 @@ void NvmeSpiller::worker_loop() noexcept {
       logical_bytes = slot.logical_bytes;
       my_seq = next_dispatch_seq_++;
     }
+    // Compress in FULL PARALLEL across all 6 writer threads BEFORE waiting on reserve_mu_!
+    std::uint32_t precomp_bytes = 0U;
+    const void* precomp_ptr = nullptr;
+    if (supervisor_ != nullptr && src_ptr != nullptr && logical_bytes > 0U &&
+        supervisor_->compress_enabled()) {
+      precomp_ptr = supervisor_->try_compress_chunk(src_ptr, logical_bytes, precomp_bytes);
+    }
     // Serialize Phase 1 LBA reservation strictly by my_seq with ZERO locks held across
     // put_tensor_ordered(): on_reserved_cb advances next_reserve_seq_ right before Phase 2 DMA!
     {
@@ -1298,18 +1339,21 @@ void NvmeSpiller::worker_loop() noexcept {
     }
     // Both mu_ and reserve_mu_ are strictly UNLOCKED across NVMe write DMA (zero lock nesting).
     bool ok = false;
+    std::uint32_t stored_bytes = 0U;
     const std::uint64_t write_t0 = monotonic_time_ns();
     {
       NvmeSpillerReserveGuard reserve_guard{&reserve_mu_, &reserve_cv_, &next_reserve_seq_, false};
       ok = (supervisor_ != nullptr && src_ptr != nullptr && logical_bytes > 0U) &&
            supervisor_->put_tensor_ordered(incarnation_, session_id_, obj_id, obj_gen, src_ptr,
                                            logical_bytes, &nvme_spiller_on_reserved_cb,
-                                           &reserve_guard);
+                                           &reserve_guard, precomp_ptr, precomp_bytes,
+                                           &stored_bytes);
     }
     write_ns_.fetch_add(monotonic_time_ns() - write_t0, std::memory_order_relaxed);
     std::size_t remaining_queued = 0U;
     {
       std::lock_guard<std::mutex> lock(mu_);
+      slots_[chosen].stored_bytes = ok ? stored_bytes : 0U;
       slots_[chosen].state = ok ? SpillState::kDone : SpillState::kFailed;
       completed_slots_.fetch_add(1U, std::memory_order_release);
       for (std::size_t i = 0U; i < max_slots_; ++i) {
@@ -1627,6 +1671,7 @@ void Session::erase_object_nvme(Object& object) noexcept {
   object.nvme_dirty = false;
   object.nvme_zero_backed = false;
   object.nvme_lazy_alloc = false;
+  object.nvme_stored_bytes = 0U;
 }
 
 void Session::account_tier_release(const Object& object) noexcept {
@@ -2041,6 +2086,7 @@ void Session::collect_ref_prefetch_candidates(
     candidates[cand_count] = PrefetchCandidate{
         .id = obj.id,
         .generation = static_cast<std::uint32_t>(obj.generation),
+        .nvme_stored_bytes = obj.nvme_stored_bytes,
         .logical_bytes = obj.logical_byte_size,
     };
     if (keep_count < keep_ids.size()) {
@@ -2517,9 +2563,10 @@ void Session::enqueue_prefetch_candidates(
         spill_entry.device_buffer = std::move(sized_borrowed->device_buffer);
         bool already_done = false;
         bool wrote_ok = false;
+        std::uint32_t stored_bytes = 0U;
         if (nvme_spiller_.promote_borrowed_to_evict(
                 sized_borrowed->id, static_cast<std::uint32_t>(sized_borrowed->generation),
-                spill_entry, already_done, wrote_ok)) {
+                spill_entry, already_done, wrote_ok, &stored_bytes)) {
           if (!already_done) {
             record_first_spill_markov(*sized_borrowed);
             sized_borrowed->memory_tier = MemoryTier::kL3Nvme;
@@ -2536,6 +2583,7 @@ void Session::enqueue_prefetch_candidates(
             sized_borrowed->nvme_spilled = true;
             sized_borrowed->nvme_dirty = false;
             sized_borrowed->nvme_zero_backed = false;
+            sized_borrowed->nvme_stored_bytes = stored_bytes;
             sized_borrowed->memory_tier = MemoryTier::kL3Nvme;
             track_l2_exit(sized_borrowed);
             l2_used_bytes_ = (l2_used_bytes_ >= vsz) ? (l2_used_bytes_ - vsz) : 0U;
@@ -2804,6 +2852,7 @@ void Session::enqueue_prefetch_candidates(
           victim->nvme_zero_backed = true;
           victim->nvme_spilled = true;
           victim->nvme_dirty = false;
+          victim->nvme_stored_bytes = 0U;
           ++tier_stats_.nvme_zero_elided_writes;
           L2SlabPool::Entry recycled;
           recycled.slab = std::move(victim->l2_host_slab);
@@ -2854,7 +2903,8 @@ void Session::enqueue_prefetch_candidates(
     if (!acquire_l2_entry(cand.logical_bytes, entry)) {
       break;
     }
-    if (nvme_prefetcher_.enqueue(cand.id, cand.generation, cand.logical_bytes, entry)) {
+    if (nvme_prefetcher_.enqueue(cand.id, cand.generation, cand.logical_bytes, entry,
+                                 cand.nvme_stored_bytes)) {
       ++tier_stats_.l3_prefetch_enqueued;
     } else {
       recycle_l2_entry(std::move(entry));
@@ -3434,6 +3484,7 @@ void Session::apply_completed_spill(CompletedSpill& cs, bool* out_any_failed) no
         obj->nvme_spilled = true;
         obj->nvme_dirty = false;
         obj->nvme_zero_backed = false;
+        obj->nvme_stored_bytes = cs.stored_bytes;
         ++tier_stats_.l3_spills;
         ++tier_stats_.async_spills;
       } else {
@@ -3448,6 +3499,7 @@ void Session::apply_completed_spill(CompletedSpill& cs, bool* out_any_failed) no
       obj->nvme_spilled = true;
       obj->nvme_dirty = false;
       obj->nvme_zero_backed = false;
+      obj->nvme_stored_bytes = cs.stored_bytes;
       ++tier_stats_.l3_spills;
       ++tier_stats_.async_spills;
       recycle_l2_entry(std::move(cs.entry));
@@ -3734,9 +3786,10 @@ void Session::evict_l2_to_l3(std::uint64_t needed_bytes, std::uint64_t exclude_i
       spill_entry.device_buffer = std::move(victim->device_buffer);
       bool already_done = false;
       bool wrote_ok = false;
+      std::uint32_t stored_bytes = 0U;
       if (nvme_spiller_.promote_borrowed_to_evict(
               victim->id, static_cast<std::uint32_t>(victim->generation), spill_entry,
-              already_done, wrote_ok)) {
+              already_done, wrote_ok, &stored_bytes)) {
         if (!already_done) {
           record_first_spill_markov(*victim);
           victim->memory_tier = MemoryTier::kL3Nvme;
@@ -3752,6 +3805,7 @@ void Session::evict_l2_to_l3(std::uint64_t needed_bytes, std::uint64_t exclude_i
           victim->nvme_spilled = true;
           victim->nvme_dirty = false;
           victim->nvme_zero_backed = false;
+          victim->nvme_stored_bytes = stored_bytes;
           victim->memory_tier = MemoryTier::kL3Nvme;
           track_l2_exit(victim);
           l2_used_bytes_ = (l2_used_bytes_ >= sz) ? (l2_used_bytes_ - sz) : 0U;
@@ -3788,6 +3842,7 @@ void Session::evict_l2_to_l3(std::uint64_t needed_bytes, std::uint64_t exclude_i
       victim->nvme_zero_backed = true;
       victim->nvme_spilled = true;
       victim->nvme_dirty = false;
+      victim->nvme_stored_bytes = 0U;
       ++tier_stats_.nvme_zero_elided_writes;
       L2SlabPool::Entry recycled;
       recycled.slab = std::move(victim->l2_host_slab);
@@ -3839,9 +3894,11 @@ void Session::evict_l2_to_l3(std::uint64_t needed_bytes, std::uint64_t exclude_i
 
     flush_gpu_batch_if_dirty();
     const std::uint64_t wt0 = monotonic_time_ns();
+    std::uint32_t stored_bytes = 0U;
     const bool put_ok = nvme_supervisor_->put_tensor(
         view_id_.daemon_incarnation, process_session_id_, victim->id,
-        static_cast<std::uint32_t>(victim->generation), victim->l2_host_slab.data(), sz);
+        static_cast<std::uint32_t>(victim->generation), victim->l2_host_slab.data(), sz,
+        &stored_bytes);
     tier_stats_.nvme_write_ns += monotonic_time_ns() - wt0;
     if (!put_ok) {
       break;
@@ -3850,6 +3907,7 @@ void Session::evict_l2_to_l3(std::uint64_t needed_bytes, std::uint64_t exclude_i
     victim->nvme_spilled = true;
     victim->nvme_dirty = false;
     victim->nvme_zero_backed = false;
+    victim->nvme_stored_bytes = stored_bytes;
     ++tier_stats_.l3_spills;
     L2SlabPool::Entry recycled;
     recycled.slab = std::move(victim->l2_host_slab);
@@ -3970,6 +4028,7 @@ void Session::proactive_writeback_cold_dirty_l2(std::span<const std::uint64_t> e
       obj->nvme_zero_backed = true;
       obj->nvme_spilled = true;
       obj->nvme_dirty = false;
+      obj->nvme_stored_bytes = 0U;
       ++tier_stats_.nvme_zero_elided_writes;
       continue;
     }
@@ -4015,12 +4074,14 @@ mf_shared_status_v1 Session::ensure_object_resident(
     if (object.nvme_spill_in_flight && object.memory_tier == MemoryTier::kL2ZeroCopy) {
       // Wait for borrowed background O_DIRECT spill write to finish reading slab before mutating!
       bool wrote_ok = false;
+      std::uint32_t stored_bytes = 0U;
       if (nvme_spiller_.wait_borrowed_complete(
               object.id, static_cast<std::uint32_t>(object.generation), wrote_ok,
-              &Session::flush_gpu_before_nvme_wait, this)) {
+              &Session::flush_gpu_before_nvme_wait, this, &stored_bytes)) {
         object.nvme_spill_in_flight = false;
         if (wrote_ok) {
           object.nvme_spilled = true;
+          object.nvme_stored_bytes = stored_bytes;
           ++tier_stats_.l3_spills;
           ++tier_stats_.async_spills;
         }
@@ -4037,6 +4098,7 @@ mf_shared_status_v1 Session::ensure_object_resident(
       if (object.nvme_zero_backed) {
         object.nvme_zero_backed = false;
         object.nvme_spilled = false;
+        object.nvme_stored_bytes = 0U;
       }
       object.nvme_lazy_alloc = false;
       object.nvme_dirty = true;
@@ -4255,11 +4317,16 @@ mf_shared_status_v1 Session::ensure_object_resident(
       bool reclaimed_spill = false;
       if (object.nvme_spill_in_flight) {
         bool wrote_ok = false;
-        if (nvme_spiller_.cancel_and_reclaim(object.id, obj_gen, entry, wrote_ok,
-                                             &Session::flush_gpu_before_nvme_wait, this)) {
+        bool borrowed_unused = false;
+        std::uint32_t stored_bytes = 0U;
+        if (nvme_spiller_.reclaim_object(object.id, obj_gen, entry, wrote_ok,
+                                         /*allow_borrow=*/false, borrowed_unused,
+                                         &Session::flush_gpu_before_nvme_wait, this,
+                                         &stored_bytes)) {
           object.nvme_spill_in_flight = false;
           if (wrote_ok) {
             object.nvme_spilled = true;
+            object.nvme_stored_bytes = stored_bytes;
             ++tier_stats_.l3_spills;
             ++tier_stats_.async_spills;
           }
@@ -4290,6 +4357,7 @@ mf_shared_status_v1 Session::ensure_object_resident(
       if (object.nvme_zero_backed) {
         object.nvme_zero_backed = false;
         object.nvme_spilled = false;
+        object.nvme_stored_bytes = 0U;
       }
       object.nvme_lazy_alloc = false;
       object.nvme_dirty = true;
@@ -4371,9 +4439,11 @@ mf_shared_status_v1 Session::ensure_object_resident(
       L2SlabPool::Entry reclaimed_entry;
       bool wrote_ok = false;
       bool borrowed = false;
+      std::uint32_t stored_bytes = 0U;
       if (nvme_spiller_.reclaim_object(object.id, obj_gen, reclaimed_entry, wrote_ok,
                                        /*allow_borrow=*/!for_write, borrowed,
-                                       &Session::flush_gpu_before_nvme_wait, this)) {
+                                       &Session::flush_gpu_before_nvme_wait, this,
+                                       &stored_bytes)) {
         object.l2_host_slab = std::move(reclaimed_entry.slab);
         object.device_buffer = std::move(reclaimed_entry.device_buffer);
         object.memory_tier = MemoryTier::kL2ZeroCopy;
@@ -4383,6 +4453,7 @@ mf_shared_status_v1 Session::ensure_object_resident(
           if (wrote_ok) {
             object.nvme_spilled = true;
             object.nvme_dirty = for_write;
+            object.nvme_stored_bytes = stored_bytes;
             ++tier_stats_.l3_spills;
             ++tier_stats_.async_spills;
           } else {
@@ -4487,7 +4558,7 @@ mf_shared_status_v1 Session::ensure_object_resident(
       const std::uint64_t rt0 = monotonic_time_ns();
       const bool get_ok = nvme_supervisor_->get_tensor(
           view_id_.daemon_incarnation, process_session_id_, object.id, obj_gen,
-          entry.slab.data(), sz, entry.slab.mapped_size());
+          entry.slab.data(), sz, entry.slab.mapped_size(), object.nvme_stored_bytes);
       tier_stats_.nvme_read_ns += monotonic_time_ns() - rt0;
       if (!get_ok) {
         recycle_l2_entry(std::move(entry));

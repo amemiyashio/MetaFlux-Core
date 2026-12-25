@@ -1,6 +1,7 @@
 #ifndef METAFLUX_SERVICE_SERVER_NVME_HPP
 #define METAFLUX_SERVICE_SERVER_NVME_HPP
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -34,21 +35,32 @@ class NvmeTierSupervisor {
   void stop();
 
   bool active() const { return active_; }
+  bool compress_enabled() const noexcept { return compress_enabled_; }
   uint16_t http_port() const { return http_port_; }
   std::string summary() const;
   NvmeTierPolicy policy() const { return policy_; }
   std::uint64_t virtual_memory_capacity_bytes(std::uint64_t default_capacity) const;
 
+  /* Attempts lossless ephemeral compression of a single <= 32 MiB chunk into a
+   * thread-local 4 KiB-aligned O_DIRECT buffer so callers (e.g. NvmeSpiller workers)
+   * can compress in parallel BEFORE taking the LBA reservation turn.
+   * Returns nullptr when bypassed/incompressible (out_stored_bytes = 0). */
+  const void* try_compress_chunk(const void* data, std::uint64_t byte_count,
+                                 std::uint32_t& out_stored_bytes) noexcept;
+
   /* Thread-safe 3-tier CUDA tensor spill / restore / erase over io_uring NVMe. */
   bool put_tensor(std::uint64_t incarnation, std::uint64_t session_id, std::uint64_t object_id,
-                  std::uint32_t generation, const void* data, std::uint64_t byte_count);
+                  std::uint32_t generation, const void* data, std::uint64_t byte_count,
+                  std::uint32_t* out_stored_bytes = nullptr);
   bool put_tensor_ordered(std::uint64_t incarnation, std::uint64_t session_id,
                           std::uint64_t object_id, std::uint32_t generation, const void* data,
                           std::uint64_t byte_count, mf_kvstore_reserved_fn on_reserved,
-                          void* on_reserved_ctx);
+                          void* on_reserved_ctx, const void* precomp_data = nullptr,
+                          std::uint32_t precomp_bytes = 0U,
+                          std::uint32_t* out_stored_bytes = nullptr);
   bool get_tensor(std::uint64_t incarnation, std::uint64_t session_id, std::uint64_t object_id,
                   std::uint32_t generation, void* out_data, std::uint64_t byte_count,
-                  std::uint64_t out_buffer_cap = 0U);
+                  std::uint64_t out_buffer_cap = 0U, std::uint32_t hint_stored_bytes = 0U);
   void erase_tensor(std::uint64_t incarnation, std::uint64_t session_id, std::uint64_t object_id,
                     std::uint32_t generation, std::uint64_t byte_count);
 
@@ -62,6 +74,15 @@ class NvmeTierSupervisor {
   NvmeTierPolicy policy_{};
   uint16_t http_port_ = 0;
   bool active_ = false;
+  bool compress_enabled_ = false;
+  std::atomic<std::uint64_t> codec_raw_in_bytes_{0U};
+  std::atomic<std::uint64_t> codec_stored_out_bytes_{0U};
+  std::atomic<std::uint64_t> codec_comp_puts_{0U};
+  std::atomic<std::uint64_t> codec_raw_puts_{0U};
+  std::atomic<std::uint64_t> codec_comp_gets_{0U};
+  std::atomic<std::uint64_t> codec_zero_chunks_{0U};
+  std::atomic<std::uint64_t> codec_enc_ns_{0U};
+  std::atomic<std::uint64_t> codec_dec_ns_{0U};
 };
 
 /* CLI helper for `metafluxd --nvme-check [--json]`. */

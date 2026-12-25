@@ -652,6 +652,7 @@ struct PrefetchSlot final {
   PrefetchState state = PrefetchState::kEmpty;
   std::uint64_t object_id = 0U;
   std::uint32_t object_generation = 0U;
+  std::uint32_t nvme_stored_bytes = 0U;
   std::uint64_t logical_bytes = 0U;
   std::uint64_t enqueue_seq = 0U;
   bool cancelled = false;
@@ -700,7 +701,8 @@ public:
 
   [[nodiscard]] bool has_object(std::uint64_t object_id, std::uint32_t generation) noexcept;
   [[nodiscard]] bool enqueue(std::uint64_t object_id, std::uint32_t generation,
-                             std::uint64_t logical_bytes, L2SlabPool::Entry& entry) noexcept;
+                             std::uint64_t logical_bytes, L2SlabPool::Entry& entry,
+                             std::uint32_t hint_stored_bytes = 0U) noexcept;
   [[nodiscard]] bool try_claim(std::uint64_t object_id, std::uint32_t generation,
                                L2SlabPool::Entry& out_entry,
                                std::array<L2SlabPool::Entry, kMaxSlots>& out_reclaimed,
@@ -759,6 +761,7 @@ struct SpillSlot final {
   SpillState state = SpillState::kEmpty;
   std::uint64_t object_id = 0U;
   std::uint32_t object_generation = 0U;
+  std::uint32_t stored_bytes = 0U;
   std::uint64_t logical_bytes = 0U;
   std::uint64_t enqueue_seq = 0U;
   bool borrowed = false;
@@ -769,6 +772,7 @@ struct SpillSlot final {
 struct CompletedSpill final {
   std::uint64_t object_id = 0U;
   std::uint32_t object_generation = 0U;
+  std::uint32_t stored_bytes = 0U;
   std::uint64_t logical_bytes = 0U;
   bool succeeded = false;
   bool was_borrowed = false;
@@ -847,7 +851,8 @@ public:
                                        const void* raw_src_ptr) noexcept;
   [[nodiscard]] bool promote_borrowed_to_evict(std::uint64_t object_id, std::uint32_t generation,
                                                L2SlabPool::Entry& entry, bool& out_already_done,
-                                               bool& out_wrote_ok) noexcept;
+                                               bool& out_wrote_ok,
+                                               std::uint32_t* out_stored_bytes = nullptr) noexcept;
   void reap_completed(std::array<CompletedSpill, kMaxSlots>& out_completed,
                       std::size_t& out_count) noexcept;
   [[nodiscard]] bool wait_one_completed(CompletedSpill& out_completed,
@@ -857,11 +862,13 @@ public:
                                     L2SlabPool::Entry& out_entry, bool& out_wrote_ok,
                                     bool allow_borrow, bool& out_borrowed,
                                     void (*before_wait)(void*) noexcept = nullptr,
-                                    void* before_wait_ctx = nullptr) noexcept;
+                                    void* before_wait_ctx = nullptr,
+                                    std::uint32_t* out_stored_bytes = nullptr) noexcept;
   [[nodiscard]] bool wait_borrowed_complete(std::uint64_t object_id, std::uint32_t generation,
                                             bool& out_wrote_ok,
                                             void (*before_wait)(void*) noexcept = nullptr,
-                                            void* before_wait_ctx = nullptr) noexcept;
+                                            void* before_wait_ctx = nullptr,
+                                            std::uint32_t* out_stored_bytes = nullptr) noexcept;
   [[nodiscard]] bool cancel_and_reclaim(std::uint64_t object_id, std::uint32_t generation,
                                         L2SlabPool::Entry& out_entry, bool& out_wrote_ok,
                                         void (*before_wait)(void*) noexcept = nullptr,
@@ -1163,6 +1170,7 @@ struct Object final {
   std::uint64_t logical_byte_size = 0U;
   std::uint32_t tier_pin_count = 0U;
   std::uint32_t tier_touch_count = 0U;
+  std::uint32_t nvme_stored_bytes = 0U;
   std::uint64_t tier_lru_tick = 0U;
   std::uint64_t tier_last_touch_tick = 0U;
   std::uint64_t l1_demote_tick = 0U;
@@ -1415,6 +1423,7 @@ private:
   struct PrefetchCandidate final {
     std::uint64_t id = 0U;
     std::uint32_t generation = 0U;
+    std::uint32_t nvme_stored_bytes = 0U;
     std::uint64_t logical_bytes = 0U;
   };
   struct PendingPostLaunchPrefetch final {

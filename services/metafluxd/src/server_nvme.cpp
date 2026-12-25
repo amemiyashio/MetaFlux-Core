@@ -1,6 +1,8 @@
 #include "server_nvme.hpp"
+#include "nvme_codec.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
@@ -53,6 +55,23 @@ static bool env_is_one(const char* name) {
   return v != nullptr && std::strcmp(v, "1") == 0;
 }
 
+static bool env_is_zero(const char* name) {
+  const char* v = std::getenv(name);
+  return v != nullptr && std::strcmp(v, "0") == 0;
+}
+
+static std::uint64_t codec_now_ns() noexcept {
+  return static_cast<std::uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count());
+}
+
+static nvme_codec::CompSlab& thread_local_comp_slab() noexcept {
+  thread_local nvme_codec::CompSlab slab;
+  return slab;
+}
+
 static std::string resolve_default_nvme_dir() {
   std::string dir;
   if (env_nonempty("METAFLUX_NVME_DIR", dir)) return dir;
@@ -98,6 +117,14 @@ bool NvmeTierSupervisor::start_from_environment() {
   }
 
   active_ = true;
+  codec_raw_in_bytes_.store(0U, std::memory_order_relaxed);
+  codec_stored_out_bytes_.store(0U, std::memory_order_relaxed);
+  codec_comp_puts_.store(0U, std::memory_order_relaxed);
+  codec_raw_puts_.store(0U, std::memory_order_relaxed);
+  codec_comp_gets_.store(0U, std::memory_order_relaxed);
+  codec_zero_chunks_.store(0U, std::memory_order_relaxed);
+  codec_enc_ns_.store(0U, std::memory_order_relaxed);
+  codec_dec_ns_.store(0U, std::memory_order_relaxed);
   {
     const mf_nvme_optimal_config_v1 opt = engine_->optimal_config();
     policy_ = NvmeTierPolicy{};
@@ -117,6 +144,15 @@ bool NvmeTierSupervisor::start_from_environment() {
     if (env_u64("METAFLUX_NVME_TIER_MIN_KIB", val) && val > 0U) {
       policy_.min_tier_bytes = val * UINT64_C(1024);
     }
+  }
+  /* Auto-enable lossless codec only when L2 >= 128 MiB (pf_slots >= 6 hides CPU decode latency);
+   * smaller L2 tiers (pf_slots = 2) stay raw DMA unless METAFLUX_NVME_COMPRESS=1 is explicit. */
+  {
+    constexpr std::uint64_t kAutoCompressMinL2Bytes =
+        UINT64_C(128) * UINT64_C(1024) * UINT64_C(1024);
+    compress_enabled_ = (!has_http && !env_is_zero("METAFLUX_NVME_COMPRESS") &&
+                         (env_is_one("METAFLUX_NVME_COMPRESS") ||
+                          policy_.l2_budget_bytes >= kAutoCompressMinL2Bytes));
   }
   std::cerr << "metafluxd: " << engine_->summary_line() << '\n';
 
@@ -172,10 +208,21 @@ void NvmeTierSupervisor::stop_locked() {
               << " live-bytes=" << st.live_bytes << " hits=" << st.hit_count
               << " misses=" << st.miss_count << " puts=" << st.put_count
               << '\n';
+    std::cerr << "metafluxd: nvme-codec enabled=" << (compress_enabled_ ? 1 : 0)
+              << " raw_in=" << codec_raw_in_bytes_.load(std::memory_order_relaxed)
+              << " stored_out=" << codec_stored_out_bytes_.load(std::memory_order_relaxed)
+              << " comp_puts=" << codec_comp_puts_.load(std::memory_order_relaxed)
+              << " raw_puts=" << codec_raw_puts_.load(std::memory_order_relaxed)
+              << " comp_gets=" << codec_comp_gets_.load(std::memory_order_relaxed)
+              << " zero_chunks=" << codec_zero_chunks_.load(std::memory_order_relaxed)
+              << " enc_ns=" << codec_enc_ns_.load(std::memory_order_relaxed)
+              << " dec_ns=" << codec_dec_ns_.load(std::memory_order_relaxed)
+              << '\n';
     engine_->shutdown();
     engine_.reset();
   }
   active_ = false;
+  compress_enabled_ = false;
 }
 
 std::string NvmeTierSupervisor::summary() const {
@@ -210,11 +257,42 @@ std::uint64_t NvmeTierSupervisor::virtual_memory_capacity_bytes(
   return std::max<std::uint64_t>(default_capacity, cold_cap);
 }
 
+const void* NvmeTierSupervisor::try_compress_chunk(const void* data, std::uint64_t byte_count,
+                                                   std::uint32_t& out_stored_bytes) noexcept {
+  out_stored_bytes = 0U;
+  if (!active_ || !compress_enabled_ || data == nullptr ||
+      byte_count < nvme_codec::kMinCompressBytes || byte_count > kNvmeTensorChunkBytes) {
+    return nullptr;
+  }
+  nvme_codec::CompSlab& slab = thread_local_comp_slab();
+  if (!slab.ensure(static_cast<std::size_t>(byte_count))) {
+    return nullptr;
+  }
+  const std::uint64_t t0 = codec_now_ns();
+  const nvme_codec::CompressResult cr =
+      nvme_codec::compress(data, byte_count, slab.data(), slab.capacity(), /*prefer_fast=*/true);
+  codec_enc_ns_.fetch_add(codec_now_ns() - t0, std::memory_order_relaxed);
+  if (!cr.compressed || cr.stored_bytes == 0U || cr.stored_bytes >= byte_count ||
+      cr.stored_bytes > std::numeric_limits<std::uint32_t>::max()) {
+    return nullptr;
+  }
+  if (cr.zero_chunks > 0U) {
+    codec_zero_chunks_.fetch_add(cr.zero_chunks, std::memory_order_relaxed);
+  }
+  out_stored_bytes = static_cast<std::uint32_t>(cr.stored_bytes);
+  return slab.data();
+}
+
 bool NvmeTierSupervisor::put_tensor_ordered(std::uint64_t incarnation, std::uint64_t session_id,
                                             std::uint64_t object_id, std::uint32_t generation,
                                             const void* data, std::uint64_t byte_count,
                                             mf_kvstore_reserved_fn on_reserved,
-                                            void* on_reserved_ctx) {
+                                            void* on_reserved_ctx, const void* precomp_data,
+                                            std::uint32_t precomp_bytes,
+                                            std::uint32_t* out_stored_bytes) {
+  if (out_stored_bytes != nullptr) {
+    *out_stored_bytes = 0U;
+  }
   if (!active_ || !engine_ || data == nullptr || byte_count == 0U) {
     return false;
   }
@@ -225,15 +303,36 @@ bool NvmeTierSupervisor::put_tensor_ordered(std::uint64_t incarnation, std::uint
     return false;
   }
   const auto* bytes = static_cast<const std::uint8_t*>(data);
+  const bool single_chunk = (byte_count <= kNvmeTensorChunkBytes);
   std::uint64_t offset = 0U;
   std::uint32_t chunk_idx = 0U;
+  std::uint32_t recorded_stored_bytes = 0U;
   while (offset < byte_count) {
     const auto chunk_len = static_cast<std::uint32_t>(
         std::min<std::uint64_t>(byte_count - offset, kNvmeTensorChunkBytes));
     const bool is_last_chunk = (offset + chunk_len >= byte_count);
     const mf_kv_key_v1 key =
         make_tensor_chunk_key(incarnation, session_id, object_id, generation, chunk_idx);
-    if (mf_kvstore_put_aligned_ex(store, &key, bytes + offset, chunk_len,
+    const void* write_ptr = bytes + offset;
+    std::uint32_t write_len = chunk_len;
+    bool chunk_compressed = false;
+    if (compress_enabled_) {
+      if (single_chunk && precomp_data != nullptr && precomp_bytes > 0U &&
+          precomp_bytes < chunk_len) {
+        write_ptr = precomp_data;
+        write_len = precomp_bytes;
+        chunk_compressed = true;
+      } else if (precomp_data == nullptr && chunk_len >= nvme_codec::kMinCompressBytes) {
+        std::uint32_t comp_len = 0U;
+        if (const void* cptr = try_compress_chunk(bytes + offset, chunk_len, comp_len);
+            cptr != nullptr && comp_len > 0U && comp_len < chunk_len) {
+          write_ptr = cptr;
+          write_len = comp_len;
+          chunk_compressed = true;
+        }
+      }
+    }
+    if (mf_kvstore_put_aligned_ex(store, &key, write_ptr, write_len,
                                   is_last_chunk ? on_reserved : nullptr,
                                   is_last_chunk ? on_reserved_ctx : nullptr) != MF_KV_OK) {
       for (std::uint32_t prev = 0U; prev < chunk_idx; ++prev) {
@@ -243,23 +342,38 @@ bool NvmeTierSupervisor::put_tensor_ordered(std::uint64_t incarnation, std::uint
       }
       return false;
     }
+    codec_raw_in_bytes_.fetch_add(chunk_len, std::memory_order_relaxed);
+    codec_stored_out_bytes_.fetch_add(write_len, std::memory_order_relaxed);
+    if (chunk_compressed) {
+      codec_comp_puts_.fetch_add(1U, std::memory_order_relaxed);
+      if (single_chunk) {
+        recorded_stored_bytes = write_len;
+      }
+    } else {
+      codec_raw_puts_.fetch_add(1U, std::memory_order_relaxed);
+    }
     offset += chunk_len;
     ++chunk_idx;
+  }
+  if (out_stored_bytes != nullptr) {
+    *out_stored_bytes = recorded_stored_bytes;
   }
   return true;
 }
 
 bool NvmeTierSupervisor::put_tensor(std::uint64_t incarnation, std::uint64_t session_id,
                                     std::uint64_t object_id, std::uint32_t generation,
-                                    const void* data, std::uint64_t byte_count) {
+                                    const void* data, std::uint64_t byte_count,
+                                    std::uint32_t* out_stored_bytes) {
   return put_tensor_ordered(incarnation, session_id, object_id, generation, data, byte_count,
-                            nullptr, nullptr);
+                            nullptr, nullptr, nullptr, 0U, out_stored_bytes);
 }
 
 bool NvmeTierSupervisor::get_tensor(std::uint64_t incarnation, std::uint64_t session_id,
                                     std::uint64_t object_id, std::uint32_t generation,
                                     void* out_data, std::uint64_t byte_count,
-                                    std::uint64_t out_buffer_cap) {
+                                    std::uint64_t out_buffer_cap,
+                                    std::uint32_t hint_stored_bytes) {
   if (!active_ || !engine_ || out_data == nullptr || byte_count == 0U) {
     return false;
   }
@@ -270,6 +384,7 @@ bool NvmeTierSupervisor::get_tensor(std::uint64_t incarnation, std::uint64_t ses
   auto* bytes = static_cast<std::uint8_t*>(out_data);
   const std::uint64_t total_cap =
       (out_buffer_cap >= byte_count) ? out_buffer_cap : byte_count;
+  const bool single_chunk = (byte_count <= kNvmeTensorChunkBytes);
   std::uint64_t offset = 0U;
   std::uint32_t chunk_idx = 0U;
   while (offset < byte_count) {
@@ -284,9 +399,51 @@ bool NvmeTierSupervisor::get_tensor(std::uint64_t incarnation, std::uint64_t ses
     const mf_kv_key_v1 key =
         make_tensor_chunk_key(incarnation, session_id, object_id, generation, chunk_idx);
     std::uint32_t got_len = 0U;
-    if (mf_kvstore_get_aligned(store, &key, bytes + offset, chunk_cap, &got_len) != MF_KV_OK ||
-        got_len != chunk_len) {
+    if (single_chunk && compress_enabled_ && hint_stored_bytes > 0U &&
+        hint_stored_bytes < chunk_len) {
+      // Zero-extra-copy compressed read: DMA stored_bytes straight into thread-local CompSlab,
+      // then decompress directly into caller's L2 zero-copy slab!
+      nvme_codec::CompSlab& slab = thread_local_comp_slab();
+      if (!slab.ensure(hint_stored_bytes)) {
+        return false;
+      }
+      if (mf_kvstore_get_aligned(store, &key, slab.data(),
+                                 static_cast<std::uint32_t>(slab.capacity()),
+                                 &got_len) != MF_KV_OK ||
+          got_len != hint_stored_bytes) {
+        return false;
+      }
+      const std::uint64_t t0 = codec_now_ns();
+      const bool ok = nvme_codec::decompress(slab.data(), got_len, bytes + offset, chunk_len);
+      codec_dec_ns_.fetch_add(codec_now_ns() - t0, std::memory_order_relaxed);
+      if (!ok) {
+        return false;
+      }
+      codec_comp_gets_.fetch_add(1U, std::memory_order_relaxed);
+      offset += chunk_len;
+      ++chunk_idx;
+      continue;
+    }
+    if (mf_kvstore_get_aligned(store, &key, bytes + offset, chunk_cap, &got_len) != MF_KV_OK) {
       return false;
+    }
+    if (got_len != chunk_len) {
+      if (compress_enabled_ && got_len >= sizeof(nvme_codec::Header) && got_len < chunk_len) {
+        nvme_codec::CompSlab& slab = thread_local_comp_slab();
+        if (!slab.ensure(chunk_len)) {
+          return false;
+        }
+        const std::uint64_t t0 = codec_now_ns();
+        const bool ok = nvme_codec::decompress(bytes + offset, got_len, slab.data(), chunk_len);
+        codec_dec_ns_.fetch_add(codec_now_ns() - t0, std::memory_order_relaxed);
+        if (!ok) {
+          return false;
+        }
+        std::memcpy(bytes + offset, slab.data(), chunk_len);
+        codec_comp_gets_.fetch_add(1U, std::memory_order_relaxed);
+      } else {
+        return false;
+      }
     }
     offset += chunk_len;
     ++chunk_idx;

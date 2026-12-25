@@ -26,10 +26,13 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <random>
 #include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
+
+#include "../src/nvme_codec.hpp"
 
 namespace fs = std::filesystem;
 
@@ -4035,6 +4038,8 @@ static void test_batch123_small_writeback_guard_cancel_elim_lba_order_and_15g_ad
       setenv("METAFLUX_NVME_MAX_ACTIVE_WRITERS", "3", 1);
       setenv("METAFLUX_NVME_MAX_ACTIVE_READERS", "3", 1);
       setenv("METAFLUX_NVME_CALIBRATE", "0", 1);
+      /* Raw kvstore.seg LBA-stride check inspects uncompressed bytes at slot * 16 MiB. */
+      setenv("METAFLUX_NVME_COMPRESS", "0", 1);
       execl(daemon_bin.c_str(), daemon_bin.c_str(), "--socket", sock.c_str(),
             "--nvme-auto", "--nvme-dir", store.c_str(), "--nvme-cache-dir", cache.c_str(),
             static_cast<char*>(nullptr));
@@ -5585,6 +5590,309 @@ static void test_batch128_order1_hub_suppression_and_backlog_hysteresis(
   }
 }
 
+static void test_batch129_lossless_nvme_codec_and_persistent_compat(const std::string& daemon_bin,
+                                                                   const std::string& dir,
+                                                                   const std::string& cache) {
+  namespace codec = metaflux::service::nvme_codec;
+
+  auto check_roundtrip = [](const std::vector<uint8_t>& raw, bool prefer_fast, bool expect_comp,
+                            codec::Mode required_mode, bool check_mode) {
+    codec::CompSlab comp_slab;
+    const size_t comp_cap = std::max<size_t>(raw.size(), codec::kMinCompressBytes) + codec::kAlign4K;
+    assert(comp_slab.ensure(comp_cap));
+    const codec::CompressResult cr =
+        codec::compress(raw.data(), raw.size(), comp_slab.data(), comp_slab.capacity(), prefer_fast);
+    assert(cr.compressed == expect_comp);
+    if (!expect_comp) {
+      return;
+    }
+    if (check_mode) {
+      assert(cr.mode == required_mode);
+    }
+    assert(cr.stored_bytes > 0U && cr.stored_bytes < raw.size());
+    assert((cr.stored_bytes & (codec::kAlign4K - 1U)) == 0U);
+    assert(cr.exact_comp_bytes <= cr.stored_bytes);
+
+    std::vector<uint8_t> decoded(raw.size(), 0xA5U);
+    assert(codec::decompress(comp_slab.data(), cr.stored_bytes, decoded.data(), raw.size()));
+    assert(std::memcmp(raw.data(), decoded.data(), raw.size()) == 0);
+
+    // Corruption rejection: flipped magic, truncated comp_bytes, and wrong raw_bytes must fail.
+    if (cr.stored_bytes >= sizeof(codec::Header)) {
+      std::vector<uint8_t> bad(comp_slab.data(), comp_slab.data() + cr.stored_bytes);
+      bad[0] ^= 0xFFU;
+      assert(!codec::decompress(bad.data(), bad.size(), decoded.data(), raw.size()));
+      assert(!codec::decompress(comp_slab.data(), cr.stored_bytes, decoded.data(), raw.size() + 1U));
+      if (cr.exact_comp_bytes > 16U) {
+        assert(!codec::decompress(comp_slab.data(), static_cast<size_t>(cr.exact_comp_bytes - 1U),
+                                  decoded.data(), raw.size()));
+      }
+    }
+  };
+
+  std::mt19937 rng(12901U);
+  std::normal_distribution<float> nd(0.0f, 0.02f);
+
+  // 1. All-zero buffers (64 KiB & 4 MiB) -> compressed dramatically with zero chunks elided.
+  {
+    std::vector<uint8_t> z64(65536U, 0U);
+    std::vector<uint8_t> z4m(4U * 1024U * 1024U, 0U);
+    check_roundtrip(z64, true, true, codec::Mode::kRaw, false);
+    check_roundtrip(z4m, true, true, codec::Mode::kRaw, false);
+    check_roundtrip(z4m, false, true, codec::Mode::kRaw, false);
+  }
+
+  // 2. Sparse / partial-zero incompressible random bytes (50% all-zero 64 KiB chunks -> ZeroBitmap).
+  {
+    std::vector<uint8_t> sparse(4U * 1024U * 1024U, 0U);
+    for (size_t c = 0U; c < sparse.size() / codec::kChunkBytes; ++c) {
+      if ((c & 1U) != 0U) {
+        for (size_t i = 0U; i < codec::kChunkBytes; i += 4U) {
+          const uint32_t v = static_cast<uint32_t>(rng());
+          std::memcpy(sparse.data() + c * codec::kChunkBytes + i, &v, 4U);
+        }
+      }
+    }
+    check_roundtrip(sparse, true, true, codec::Mode::kZeroBitmap, true);
+    check_roundtrip(sparse, false, true, codec::Mode::kZeroBitmap, true);
+  }
+
+  // 3. Compressible FP32 Gaussian (with rare out-of-palette outliers exercising kFlagHasEscapes)
+  //    in both fast (kFp32Pal4) and huff (kFp32Huff10) modes.
+  {
+    constexpr size_t kBytes = 4U * 1024U * 1024U;
+    std::vector<uint8_t> fp32(kBytes);
+    for (size_t i = 0U; i < kBytes / 4U; ++i) {
+      float f = nd(rng);
+      if (i % 13337U == 0U) {
+        f = (i % 2U == 0U) ? 12345.5f : -1.0e-18f;
+      }
+      std::memcpy(fp32.data() + i * 4U, &f, 4U);
+    }
+    check_roundtrip(fp32, true, true, codec::Mode::kFp32Pal4, true);
+    check_roundtrip(fp32, false, true, codec::Mode::kFp32Huff10, true);
+  }
+
+  // 4. Compressible BF16 Gaussian (kU16Pal4 fast & kU16Huff10 huff) with outliers.
+  {
+    constexpr size_t kBytes = 4U * 1024U * 1024U;
+    std::vector<uint8_t> bf16(kBytes);
+    for (size_t i = 0U; i < kBytes / 2U; ++i) {
+      const float f = (i % 21001U == 0U) ? 9876.0f : nd(rng);
+      uint32_t u = 0U;
+      std::memcpy(&u, &f, 4U);
+      const auto b = static_cast<uint16_t>(u >> 16U);
+      std::memcpy(bf16.data() + i * 2U, &b, 2U);
+    }
+    check_roundtrip(bf16, true, true, codec::Mode::kU16Pal4, true);
+    check_roundtrip(bf16, false, true, codec::Mode::kU16Huff10, true);
+  }
+
+  // 5. Compressible FP16 Gaussian (routes to kU16Huff10 in both modes).
+  {
+    constexpr size_t kBytes = 4U * 1024U * 1024U;
+    std::vector<uint8_t> fp16(kBytes);
+    for (size_t i = 0U; i < kBytes / 2U; ++i) {
+      const float f = nd(rng);
+      uint32_t u = 0U;
+      std::memcpy(&u, &f, 4U);
+      const uint32_t s = (u >> 31U) & 1U;
+      const int32_t e = static_cast<int32_t>((u >> 23U) & 0xFFU) - 127 + 15;
+      const uint32_t m = (u >> 13U) & 0x3FFU;
+      uint16_t h = 0U;
+      if (e >= 31) {
+        h = static_cast<uint16_t>((s << 15U) | 0x7C00U);
+      } else if (e > 0) {
+        h = static_cast<uint16_t>((s << 15U) | (static_cast<uint32_t>(e) << 10U) | m);
+      }
+      std::memcpy(fp16.data() + i * 2U, &h, 2U);
+    }
+    check_roundtrip(fp16, true, true, codec::Mode::kU16Huff10, true);
+    check_roundtrip(fp16, false, true, codec::Mode::kU16Huff10, true);
+  }
+
+  // 6. Incompressible random bytes -> immediate bypass (compressed == false).
+  {
+    std::vector<uint8_t> rnd(1024U * 1024U);
+    for (size_t i = 0U; i < rnd.size(); i += 4U) {
+      const uint32_t v = static_cast<uint32_t>(rng());
+      std::memcpy(rnd.data() + i, &v, 4U);
+    }
+    check_roundtrip(rnd, true, false, codec::Mode::kRaw, false);
+    check_roundtrip(rnd, false, false, codec::Mode::kRaw, false);
+  }
+
+  // 7. Misaligned tail lengths (65537, 65539, 131073, 131089, 262145) + < 64 KiB bypass.
+  {
+    for (size_t sz : {size_t{65537U}, size_t{65539U}, size_t{131073U}, size_t{131089U},
+                      size_t{262145U}}) {
+      std::vector<uint8_t> odd(sz);
+      for (size_t i = 0U; i + 4U <= sz; i += 4U) {
+        const float f = nd(rng);
+        std::memcpy(odd.data() + i, &f, 4U);
+      }
+      for (size_t i = (sz & ~size_t{3U}); i < sz; ++i) {
+        odd[i] = static_cast<uint8_t>((i * 131U) & 0xFFU);
+      }
+      check_roundtrip(odd, true, true, codec::Mode::kFp32Pal4, true);
+      check_roundtrip(odd, false, true, codec::Mode::kFp32Huff10, true);
+    }
+    std::vector<uint8_t> small(4096U, 0U);
+    check_roundtrip(small, true, false, codec::Mode::kRaw, false);
+  }
+
+  // 8. Live ephemeral daemon integration: verify FP32 Gaussian tensors compress & restore
+  //    bit-identically across L2->L3->L2 roundtrip, AND mixed incompressible raw bypass works.
+  {
+    const std::string store = dir + "/b129_ephem_store";
+    const std::string sock =
+        "/tmp/mf_nvme_b129e_" + std::to_string(static_cast<long>(getpid())) + ".sock";
+    const std::string log_path = dir + "/b129_ephem.log";
+    std::error_code ec;
+    fs::remove_all(store, ec);
+    fs::create_directories(store, ec);
+    unlink(sock.c_str());
+
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+      (void)prctl(PR_SET_PDEATHSIG, SIGTERM);
+      int lfd = open(log_path.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0644);
+      if (lfd >= 0) {
+        dup2(lfd, STDERR_FILENO);
+        close(lfd);
+      }
+      setenv("METAFLUX_NVME_AUTO", "1", 1);
+      setenv("METAFLUX_NVME_DIR", store.c_str(), 1);
+      setenv("METAFLUX_NVME_CACHE_DIR", cache.c_str(), 1);
+      setenv("METAFLUX_NVME_CALIBRATE", "0", 1);
+      setenv("METAFLUX_NVME_QUOTA_GB", "1", 1);
+      setenv("METAFLUX_NVME_TIER_L1_MIB", "1", 1);
+      setenv("METAFLUX_NVME_TIER_L2_MIB", "4", 1);
+      setenv("METAFLUX_NVME_TIER_MIN_KIB", "64", 1);
+      setenv("METAFLUX_NVME_COMPRESS", "1", 1);
+      execl(daemon_bin.c_str(), daemon_bin.c_str(), "--socket", sock.c_str(),
+            static_cast<char*>(nullptr));
+      _exit(127);
+    }
+#ifdef PR_SET_PTRACER
+    (void)prctl(PR_SET_PTRACER, static_cast<unsigned long>(pid), 0, 0, 0);
+#endif
+
+    {
+      WireClient client;
+      client.connect_and_register(sock);
+      constexpr uint64_t kBytes = 1024U * 1024U;
+      constexpr size_t kCount = 8U;
+      std::vector<std::vector<uint8_t>> originals(kCount, std::vector<uint8_t>(kBytes));
+      std::vector<std::pair<uint64_t, uint64_t>> objs(kCount);
+      for (size_t i = 0U; i < kCount; ++i) {
+        if (i == kCount - 1U) {
+          for (size_t b = 0U; b < kBytes; b += 4U) {
+            const uint32_t v = static_cast<uint32_t>(rng());
+            std::memcpy(originals[i].data() + b, &v, 4U);
+          }
+        } else {
+          for (size_t b = 0U; b < kBytes; b += 4U) {
+            const float f = nd(rng);
+            std::memcpy(originals[i].data() + b, &f, 4U);
+          }
+        }
+        objs[i] = client.alloc_device(kBytes);
+        assert(client.direct_copy(objs[i].first, objs[i].second,
+                                  reinterpret_cast<uintptr_t>(originals[i].data()), 0U, kBytes,
+                                  true) == kStatusSuccess);
+      }
+      std::vector<uint8_t> got(kBytes, 0x5AU);
+      for (size_t i = 0U; i < kCount; ++i) {
+        assert(client.direct_copy(objs[i].first, objs[i].second,
+                                  reinterpret_cast<uintptr_t>(got.data()), 0U, kBytes,
+                                  false) == kStatusSuccess);
+        assert(std::memcmp(got.data(), originals[i].data(), kBytes) == 0);
+      }
+      for (size_t i = 0U; i < kCount; ++i) {
+        client.free_device(objs[i].first, objs[i].second);
+      }
+    }
+
+    kill(pid, SIGTERM);
+    int st = 0;
+    assert(waitpid(pid, &st, 0) == pid);
+    assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    unlink(sock.c_str());
+
+    const std::string log_text = read_file_text(log_path);
+    assert(log_text.find("metafluxd: nvme-codec enabled=1") != std::string::npos);
+    const uint64_t comp_puts = sum_log_metric(log_text, "comp_puts=");
+    const uint64_t raw_puts = sum_log_metric(log_text, "raw_puts=");
+    const uint64_t raw_in = sum_log_metric(log_text, "raw_in=");
+    const uint64_t stored_out = sum_log_metric(log_text, "stored_out=");
+    assert(comp_puts >= 1U);
+    assert(raw_puts >= 1U);
+    assert(stored_out < raw_in);
+    std::printf("batch129: comp_puts=%llu raw_puts=%llu raw_in=%llu stored_out=%llu\n",
+                static_cast<unsigned long long>(comp_puts),
+                static_cast<unsigned long long>(raw_puts),
+                static_cast<unsigned long long>(raw_in),
+                static_cast<unsigned long long>(stored_out));
+    fs::remove_all(store, ec);
+    unlink(log_path.c_str());
+  }
+
+  // 9. Persistent HTTP KV_PREFIX mode must keep ephemeral compression disabled (enabled=0).
+  {
+    const std::string store = dir + "/b129_http_store";
+    const std::string sock =
+        "/tmp/mf_nvme_b129h_" + std::to_string(static_cast<long>(getpid())) + ".sock";
+    const std::string log_path = dir + "/b129_http.log";
+    const uint16_t http_port = pick_free_port();
+    std::error_code ec;
+    fs::remove_all(store, ec);
+    fs::create_directories(store, ec);
+    unlink(sock.c_str());
+
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+      (void)prctl(PR_SET_PDEATHSIG, SIGTERM);
+      int lfd = open(log_path.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0644);
+      if (lfd >= 0) {
+        dup2(lfd, STDERR_FILENO);
+        close(lfd);
+      }
+      setenv("METAFLUX_NVME_CALIBRATE", "0", 1);
+      const std::string port_str = std::to_string(http_port);
+      execl(daemon_bin.c_str(), daemon_bin.c_str(), "--socket", sock.c_str(), "--nvme-auto",
+            "--nvme-dir", store.c_str(), "--nvme-cache-dir", cache.c_str(), "--nvme-http-port",
+            port_str.c_str(), static_cast<char*>(nullptr));
+      _exit(127);
+    }
+
+    std::string body;
+    bool ready = false;
+    for (int i = 0; i < 80; ++i) {
+      if (http_get(http_port, "/v1/nvme/status", body)) {
+        ready = true;
+        break;
+      }
+      usleep(50000);
+    }
+    assert(ready);
+    kill(pid, SIGTERM);
+    int st = 0;
+    assert(waitpid(pid, &st, 0) == pid);
+    assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    unlink(sock.c_str());
+
+    const std::string log_text = read_file_text(log_path);
+    assert(log_text.find("metafluxd: nvme-codec enabled=0") != std::string::npos);
+    fs::remove_all(store, ec);
+    unlink(log_path.c_str());
+  }
+
+  std::printf("  [ok] batch129 lossless nvme codec & persistent compat passed\n");
+}
+
 int main(int argc, char** argv) {
   assert(argc >= 2);
   const std::string daemon_bin = argv[1];
@@ -5715,6 +6023,11 @@ int main(int argc, char** argv) {
    *     20 MiB writable L2 activation slab alternating with sequential L3 weights, plus
    *     critical_write_backlog 4-writer hysteresis under a tight 64 MiB spill cap. */
   test_batch128_order1_hub_suppression_and_backlog_hysteresis(daemon_bin, dir, cache);
+
+  /* 19. Verify Batch 129 lossless ephemeral NVMe codec roundtrips (all-zero, sparse zero-bitmap,
+   *     FP32/BF16/FP16 Palette4 & Huff10, outlier escapes, incompressible bypass, misaligned tails,
+   *     corruption rejection, live daemon spill/restore, and persistent HTTP KV_PREFIX opt-out). */
+  test_batch129_lossless_nvme_codec_and_persistent_compat(daemon_bin, dir, cache);
 
   std::error_code ec;
   fs::remove_all(dir, ec);
