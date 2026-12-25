@@ -665,6 +665,41 @@ struct PrefetchSlot final {
 // BEFORE calling NvmeTierSupervisor::get_tensor().
 class NvmePrefetcher final {
 public:
+  enum class ClaimStatus : std::uint8_t {
+    kMiss = 0U,
+    kReady = 1U,
+    kQueued = 2U,
+  };
+
+  class DemandReadGuard final {
+  public:
+    explicit DemandReadGuard(NvmePrefetcher* pf) noexcept : pf_(pf) {
+      if (pf_ != nullptr) {
+        pf_->demand_wait_active_.fetch_add(1U, std::memory_order_acq_rel);
+        pf_->in_flight_reads_.fetch_add(1U, std::memory_order_acq_rel);
+        dma_active_ = true;
+      }
+    }
+    DemandReadGuard(const DemandReadGuard&) = delete;
+    DemandReadGuard& operator=(const DemandReadGuard&) = delete;
+    void release_dma() noexcept {
+      if (dma_active_ && pf_ != nullptr) {
+        dma_active_ = false;
+        pf_->in_flight_reads_.fetch_sub(1U, std::memory_order_acq_rel);
+      }
+    }
+    ~DemandReadGuard() {
+      release_dma();
+      if (pf_ != nullptr) {
+        pf_->demand_wait_active_.fetch_sub(1U, std::memory_order_release);
+      }
+    }
+
+  private:
+    NvmePrefetcher* pf_ = nullptr;
+    bool dma_active_ = false;
+  };
+
   static constexpr std::size_t kMaxSlots = 12U;
   static constexpr std::size_t kWorkerCount = 8U;
 
@@ -706,13 +741,13 @@ public:
   [[nodiscard]] bool enqueue(std::uint64_t object_id, std::uint32_t generation,
                              std::uint64_t logical_bytes, L2SlabPool::Entry& entry,
                              std::uint32_t hint_stored_bytes = 0U) noexcept;
-  [[nodiscard]] bool try_claim(std::uint64_t object_id, std::uint32_t generation,
-                               L2SlabPool::Entry& out_entry,
-                               std::array<L2SlabPool::Entry, kMaxSlots>& out_reclaimed,
-                               std::size_t& out_reclaimed_count,
-                               std::uint64_t& out_cancels,
-                               void (*before_wait)(void*) noexcept = nullptr,
-                               void* before_wait_ctx = nullptr) noexcept;
+  [[nodiscard]] ClaimStatus try_claim(std::uint64_t object_id, std::uint32_t generation,
+                                      L2SlabPool::Entry& out_entry,
+                                      std::array<L2SlabPool::Entry, kMaxSlots>& out_reclaimed,
+                                      std::size_t& out_reclaimed_count,
+                                      void (*before_wait)(void*) noexcept = nullptr,
+                                      void* before_wait_ctx = nullptr,
+                                      bool* out_waited = nullptr) noexcept;
   void reap_failed(std::array<L2SlabPool::Entry, kMaxSlots>& out_reclaimed,
                    std::size_t& out_reclaimed_count) noexcept;
   [[nodiscard]] bool evict_stale_slot(std::span<const std::uint64_t> keep_ids,
@@ -748,6 +783,7 @@ private:
   std::mutex mu_;
   std::condition_variable cv_worker_;
   std::condition_variable cv_session_;
+  std::size_t session_waiters_ = 0U;
   bool stop_ = false;
   std::array<PrefetchSlot, kMaxSlots> slots_{};
   std::array<std::thread, kWorkerCount> workers_{};
@@ -917,6 +953,7 @@ private:
   std::mutex mu_;
   std::condition_variable cv_worker_;
   std::condition_variable cv_session_;
+  std::size_t session_waiters_ = 0U;
   std::mutex reserve_mu_;
   std::condition_variable reserve_cv_;
   std::uint64_t next_dispatch_seq_ = 0U;
@@ -1464,8 +1501,9 @@ private:
                                  std::uint8_t arg_slot, bool multi_tensor_launch,
                                  std::int64_t& out_stride, std::uint32_t& out_streak) noexcept;
   void reap_failed_prefetches() noexcept;
-  [[nodiscard]] bool try_claim_prefetch(std::uint64_t object_id, std::uint32_t generation,
-                                        L2SlabPool::Entry& out) noexcept;
+  [[nodiscard]] NvmePrefetcher::ClaimStatus try_claim_prefetch(std::uint64_t object_id,
+                                                               std::uint32_t generation,
+                                                               L2SlabPool::Entry& out) noexcept;
   void collect_ref_prefetch_candidates(
       std::uint32_t cur_slot_idx, std::uint64_t current_object_id, std::int64_t active_stride,
       std::uint32_t active_streak, bool allow_markov, std::size_t max_slots,

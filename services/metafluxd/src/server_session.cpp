@@ -307,16 +307,16 @@ bool NvmePrefetcher::enqueue(std::uint64_t object_id, std::uint32_t generation,
   return true;
 }
 
-bool NvmePrefetcher::try_claim(std::uint64_t object_id, std::uint32_t generation,
-                               L2SlabPool::Entry& out_entry,
-                               std::array<L2SlabPool::Entry, kMaxSlots>& out_reclaimed,
-                               std::size_t& out_reclaimed_count,
-                               std::uint64_t& out_cancels,
-                               void (*before_wait)(void*) noexcept,
-                               void* before_wait_ctx) noexcept {
+NvmePrefetcher::ClaimStatus NvmePrefetcher::try_claim(
+    std::uint64_t object_id, std::uint32_t generation, L2SlabPool::Entry& out_entry,
+    std::array<L2SlabPool::Entry, kMaxSlots>& out_reclaimed, std::size_t& out_reclaimed_count,
+    void (*before_wait)(void*) noexcept, void* before_wait_ctx, bool* out_waited) noexcept {
   out_reclaimed_count = 0U;
+  if (out_waited != nullptr) {
+    *out_waited = false;
+  }
   if (active_slots_.load(std::memory_order_acquire) == 0U) {
-    return false;
+    return ClaimStatus::kMiss;
   }
   std::unique_lock<std::mutex> lock(mu_);
   for (std::size_t i = 0U; i < max_slots_; ++i) {
@@ -339,9 +339,14 @@ bool NvmePrefetcher::try_claim(std::uint64_t object_id, std::uint32_t generation
           }
           ~DemandWaitGuard() { counter->fetch_sub(1U, std::memory_order_release); }
         };
+        if (out_waited != nullptr) {
+          *out_waited = true;
+        }
         const DemandWaitGuard dw_guard{&demand_wait_active_};
         const std::uint64_t wait_t0 = monotonic_time_ns();
+        ++session_waiters_;
         cv_session_.wait(lock, [&]() { return s.state != PrefetchState::kLoading; });
+        --session_waiters_;
         wait_ns_.fetch_add(monotonic_time_ns() - wait_t0, std::memory_order_relaxed);
       }
     }
@@ -356,10 +361,22 @@ bool NvmePrefetcher::try_claim(std::uint64_t object_id, std::uint32_t generation
       s.cancelled = false;
       reserved_bytes_ = (reserved_bytes_ >= bytes) ? (reserved_bytes_ - bytes) : 0U;
       active_slots_.fetch_sub(1U, std::memory_order_release);
-      return true;
+      return ClaimStatus::kReady;
     }
-    if (s.state == PrefetchState::kQueued) {
-      ++out_cancels;
+    if (s.state == PrefetchState::kQueued && !s.cancelled) {
+      // Zero-cancel direct handoff: prediction was accurate but worker had not started
+      // reading yet. Steal the already-reserved slab directly onto the session thread
+      // (no false cancel, no wide-prefetch backoff, no extra eviction/pool bounce).
+      out_entry = std::move(s.entry);
+      s.state = PrefetchState::kEmpty;
+      s.object_id = 0U;
+      s.object_generation = 0U;
+      s.logical_bytes = 0U;
+      s.enqueue_seq = 0U;
+      s.cancelled = false;
+      reserved_bytes_ = (reserved_bytes_ >= bytes) ? (reserved_bytes_ - bytes) : 0U;
+      active_slots_.fetch_sub(1U, std::memory_order_release);
+      return ClaimStatus::kQueued;
     }
     if (out_reclaimed_count < kMaxSlots) {
       out_reclaimed[out_reclaimed_count++] = std::move(s.entry);
@@ -374,9 +391,9 @@ bool NvmePrefetcher::try_claim(std::uint64_t object_id, std::uint32_t generation
     s.cancelled = false;
     reserved_bytes_ = (reserved_bytes_ >= bytes) ? (reserved_bytes_ - bytes) : 0U;
     active_slots_.fetch_sub(1U, std::memory_order_release);
-    return false;
+    return ClaimStatus::kMiss;
   }
-  return false;
+  return ClaimStatus::kMiss;
 }
 
 void NvmePrefetcher::reap_failed(std::array<L2SlabPool::Entry, kMaxSlots>& out_reclaimed,
@@ -536,7 +553,9 @@ bool NvmePrefetcher::evict_one_slot(L2SlabPool::Entry& out_reclaimed,
     }
     if (s.state == PrefetchState::kLoading) {
       const std::uint64_t wait_t0 = monotonic_time_ns();
+      ++session_waiters_;
       cv_session_.wait(lock, [&]() { return s.state != PrefetchState::kLoading; });
+      --session_waiters_;
       wait_ns_.fetch_add(monotonic_time_ns() - wait_t0, std::memory_order_relaxed);
     }
   }
@@ -579,7 +598,9 @@ void NvmePrefetcher::invalidate(std::uint64_t object_id, std::uint32_t generatio
       continue;
     }
     if (s.state == PrefetchState::kLoading) {
+      ++session_waiters_;
       cv_session_.wait(lock, [&]() { return s.state != PrefetchState::kLoading; });
+      --session_waiters_;
     }
     const bool was_cancelled = s.cancelled;
     const std::uint64_t bytes = s.logical_bytes;
@@ -621,7 +642,9 @@ void NvmePrefetcher::cancel_all(std::array<L2SlabPool::Entry, kMaxSlots>& out_re
       continue;
     }
     if (s.state == PrefetchState::kLoading) {
+      ++session_waiters_;
       cv_session_.wait(lock, [&]() { return s.state != PrefetchState::kLoading; });
+      --session_waiters_;
     }
     const bool was_cancelled = s.cancelled;
     const std::uint64_t bytes = s.logical_bytes;
@@ -719,12 +742,16 @@ void NvmePrefetcher::worker_loop() noexcept {
                                 mapped_cap, hint_stored_bytes, on_dma_done, &dma_counter_guard);
     read_ns_.fetch_add(monotonic_time_ns() - read_t0, std::memory_order_relaxed);
     dma_counter_guard.release();
+    bool notify_session = false;
     {
       std::lock_guard<std::mutex> lock(mu_);
       PrefetchSlot& slot = slots_[chosen];
       slot.state = (ok && !slot.cancelled) ? PrefetchState::kReady : PrefetchState::kFailed;
+      notify_session = (session_waiters_ > 0U);
     }
-    cv_session_.notify_all();
+    if (notify_session) {
+      cv_session_.notify_all();
+    }
   }
 }
 
@@ -1056,7 +1083,9 @@ bool NvmeSpiller::wait_one_completed(CompletedSpill& out_completed,
     const std::uint64_t wait_t0 = monotonic_time_ns();
     {
       SpillWaiterGuard waiter_guard(&spill_waiter_active_, &cv_worker_);
+      ++session_waiters_;
       cv_session_.wait(lock, [&]() { return find_completed() < max_slots_ || !has_pending_work(); });
+      --session_waiters_;
     }
     wait_ns_.fetch_add(monotonic_time_ns() - wait_t0, std::memory_order_relaxed);
     idx = find_completed();
@@ -1147,7 +1176,9 @@ bool NvmeSpiller::reclaim_object(std::uint64_t object_id, std::uint32_t generati
         const std::uint64_t wait_t0 = monotonic_time_ns();
         {
           SpillWaiterGuard waiter_guard(&spill_waiter_active_, &cv_worker_);
+          ++session_waiters_;
           cv_session_.wait(lock, [&]() { return s.state != SpillState::kWriting; });
+          --session_waiters_;
         }
         wait_ns_.fetch_add(monotonic_time_ns() - wait_t0, std::memory_order_relaxed);
       }
@@ -1225,7 +1256,9 @@ bool NvmeSpiller::wait_borrowed_complete(std::uint64_t object_id, std::uint32_t 
         const std::uint64_t wait_t0 = monotonic_time_ns();
         {
           SpillWaiterGuard waiter_guard(&spill_waiter_active_, &cv_worker_);
+          ++session_waiters_;
           cv_session_.wait(lock, [&]() { return s.state != SpillState::kWriting; });
+          --session_waiters_;
         }
         wait_ns_.fetch_add(monotonic_time_ns() - wait_t0, std::memory_order_relaxed);
       }
@@ -1313,15 +1346,9 @@ void NvmeSpiller::worker_loop() noexcept {
             (pending_total >= (max_slots_ / std::size_t{2U}));
         std::size_t allowed_writers = max_active_writers_;
         if (demand_read_waiter) {
-          // Critical-path session thread is stalled waiting on an in-flight prefetch read:
-          // cap concurrent writers (2 under critical backlog, 1 otherwise) to cut SSD R/W
-          // interference without stalling write drain.
           allowed_writers = std::min<std::size_t>(
               allowed_writers, critical_write_backlog ? std::size_t{2U} : std::size_t{1U});
         } else if (spill_waiter || critical_write_backlog) {
-          // Hold 4 concurrent writers while the session is blocked waiting on eviction OR
-          // while the spill queue is >= 50% full (avoids 4 -> 2/3 -> 4 oscillation on
-          // every wait_one_completed() wakeup and drains bulk load tails faster!).
           allowed_writers = std::min<std::size_t>(allowed_writers, std::size_t{4U});
         } else if (prefetch_reading) {
           const std::size_t read_active_cap =
@@ -1387,6 +1414,7 @@ void NvmeSpiller::worker_loop() noexcept {
     }
     write_ns_.fetch_add(monotonic_time_ns() - write_t0, std::memory_order_relaxed);
     std::size_t remaining_queued = 0U;
+    bool notify_session = false;
     {
       std::lock_guard<std::mutex> lock(mu_);
       slots_[chosen].stored_bytes = ok ? stored_bytes : 0U;
@@ -1397,13 +1425,16 @@ void NvmeSpiller::worker_loop() noexcept {
           ++remaining_queued;
         }
       }
+      notify_session = (session_waiters_ > 0U);
     }
     if (remaining_queued >= 2U) {
       cv_worker_.notify_all();
     } else {
       cv_worker_.notify_one();
     }
-    cv_session_.notify_all();
+    if (notify_session) {
+      cv_session_.notify_all();
+    }
   }
 }
 
@@ -2022,26 +2053,25 @@ void Session::reap_failed_prefetches() noexcept {
   }
 }
 
-bool Session::try_claim_prefetch(std::uint64_t object_id, std::uint32_t generation,
-                                 L2SlabPool::Entry& out) noexcept {
+NvmePrefetcher::ClaimStatus Session::try_claim_prefetch(std::uint64_t object_id,
+                                                         std::uint32_t generation,
+                                                         L2SlabPool::Entry& out) noexcept {
   if (nvme_prefetcher_.active_slot_count() == 0U) {
-    return false;
+    return NvmePrefetcher::ClaimStatus::kMiss;
   }
   std::array<L2SlabPool::Entry, NvmePrefetcher::kMaxSlots> reclaimed{};
   std::size_t reclaimed_count = 0U;
-  std::uint64_t cancels = 0U;
-  const std::uint64_t wait_before = nvme_prefetcher_.wait_ns();
-  const bool hit = nvme_prefetcher_.try_claim(object_id, generation, out, reclaimed,
-                                              reclaimed_count, cancels,
-                                              &Session::flush_gpu_before_nvme_wait, this);
-  if (nvme_prefetcher_.wait_ns() != wait_before && nvme_spiller_.enabled()) {
+  bool waited = false;
+  const NvmePrefetcher::ClaimStatus status =
+      nvme_prefetcher_.try_claim(object_id, generation, out, reclaimed, reclaimed_count,
+                                 &Session::flush_gpu_before_nvme_wait, this, &waited);
+  if (waited && nvme_spiller_.enabled()) {
     nvme_spiller_.wake_workers();
   }
-  record_prefetch_cancels(cancels);
   for (std::size_t i = 0U; i < reclaimed_count; ++i) {
     recycle_l2_entry(std::move(reclaimed[i]));
   }
-  return hit;
+  return status;
 }
 
 void Session::record_first_spill_markov(Object& victim) noexcept {
@@ -4635,26 +4665,46 @@ mf_shared_status_v1 Session::ensure_object_resident(
                               active_stride, active_streak);
 
     L2SlabPool::Entry entry;
-    if (try_claim_prefetch(object.id, obj_gen, entry)) {
+    const NvmePrefetcher::ClaimStatus claim_st = try_claim_prefetch(object.id, obj_gen, entry);
+    if (claim_st == NvmePrefetcher::ClaimStatus::kReady) {
       ++tier_stats_.l3_prefetch_hits;
       if (l2_used_bytes_ + nvme_prefetcher_.reserved_bytes() + sz > nvme_policy_.l2_budget_bytes) {
         evict_l2_to_l3(sz, object.id);
       }
     } else {
-      if (for_write) {
-        invalidate_object_prefetch(object.id, obj_gen);
-      }
-      evict_l2_to_l3(sz, object.id);
-      if (!acquire_l2_entry(sz, entry)) {
-        return MF_SHARED_RESOURCE_EXHAUSTED;
+      if (claim_st == NvmePrefetcher::ClaimStatus::kQueued) {
+        // Reused the prefetcher's already-reserved slab directly; evict only if over budget.
+        if (l2_used_bytes_ + nvme_prefetcher_.reserved_bytes() + sz >
+            nvme_policy_.l2_budget_bytes) {
+          evict_l2_to_l3(sz, object.id);
+        }
+      } else {
+        if (for_write) {
+          invalidate_object_prefetch(object.id, obj_gen);
+        }
+        evict_l2_to_l3(sz, object.id);
+        if (!acquire_l2_entry(sz, entry)) {
+          return MF_SHARED_RESOURCE_EXHAUSTED;
+        }
       }
       // Flush queued GPU work right before a synchronous NVMe read so GPU stays busy!
       flush_gpu_batch_if_dirty();
-      const std::uint64_t rt0 = monotonic_time_ns();
-      const bool get_ok = nvme_supervisor_->get_tensor(
-          view_id_.daemon_incarnation, process_session_id_, object.id, obj_gen,
-          entry.slab.data(), sz, entry.slab.mapped_size(), object.nvme_stored_bytes);
-      tier_stats_.nvme_read_ns += monotonic_time_ns() - rt0;
+      bool get_ok = false;
+      {
+        NvmePrefetcher::DemandReadGuard dr_guard{&nvme_prefetcher_};
+        const auto on_dma_done = [](void* ctx) noexcept {
+          static_cast<NvmePrefetcher::DemandReadGuard*>(ctx)->release_dma();
+        };
+        const std::uint64_t rt0 = monotonic_time_ns();
+        get_ok = nvme_supervisor_->get_tensor(
+            view_id_.daemon_incarnation, process_session_id_, object.id, obj_gen,
+            entry.slab.data(), sz, entry.slab.mapped_size(), object.nvme_stored_bytes,
+            on_dma_done, &dr_guard);
+        tier_stats_.nvme_read_ns += monotonic_time_ns() - rt0;
+      }
+      if (nvme_spiller_.enabled()) {
+        nvme_spiller_.wake_workers();
+      }
       if (!get_ok) {
         recycle_l2_entry(std::move(entry));
         return MF_SHARED_SYSTEM_ERROR;
