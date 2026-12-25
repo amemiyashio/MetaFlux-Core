@@ -2637,10 +2637,12 @@ bool valid_spirv16_turbo_codegen() {
       SpirvLoweredModule scm{};
       if (metaflux::backend::vulkan::lower_kernel(make_stub(sn, sc_p), target(), {128U, 1U, 1U}, &scm)
               .status != LoweringStatus::success ||
-          scm.mlir_text.find(", Workgroup>") != std::string::npos ||
           scm.mlir_text.find("@arg0_v4") == std::string::npos ||
           scm.mlir_text.find("^fast1d:") == std::string::npos ||
-          scm.reflection.has_workgroup_storage) {
+          scm.mlir_text.find("^v4_6d:") == std::string::npos ||
+          scm.mlir_text.find("^v4_4d:") == std::string::npos ||
+          scm.mlir_text.find("^xpose2d:") == std::string::npos ||
+          !scm.reflection.has_workgroup_storage) {
         std::cerr << "Turbo check failed for " << sn << "\n";
         return false;
       }
@@ -11056,9 +11058,12 @@ bool test_live_strided_copy_6d(LiveVulkanGpu& gpu) {
     }
     auto pipe = gpu.create_pipeline(mod.spirv_binary, mod.entry_point, 16U, false);
     if (pipe.pipe == VK_NULL_HANDLE) return false;
-    std::uint64_t scratch = 0U, lds = 0U;
-    if (!gpu.inspect_pipeline_stats(pipe, name, &scratch, &lds) || scratch != 0U || lds != 0U) {
-      std::cerr << "live " << name << ": bad RADV stats scratch=" << scratch << " lds=" << lds << "\n";
+    std::uint64_t scratch = 0U, lds = 0U, spills = 0U;
+    if (!gpu.inspect_pipeline_stats(pipe, name, &scratch, &lds, false, nullptr, false, nullptr,
+                                    false, nullptr, &spills) ||
+        scratch != 0U || spills != 0U || lds > 5120U) {
+      std::cerr << "live " << name << ": bad RADV stats scratch=" << scratch << " spills=" << spills
+                << " lds=" << lds << "\n";
       gpu.destroy_pipeline(pipe);
       return false;
     }
@@ -11118,12 +11123,80 @@ bool test_live_strided_copy_6d(LiveVulkanGpu& gpu) {
         }
       }
     }
+    // Batch 135: verify vec4_inner 6D (qkv_5d->bhsd), vec4_inner 4D (bhsd->bshd),
+    // padded 32x33 LDS 2D transpose (aligned + odd edge), and batched 3D transpose.
+    {
+      struct CopyCase {
+        const char* label;
+        std::uint32_t total;
+        std::array<std::uint32_t, 13> args; // a3..a15
+      };
+      const std::uint32_t d_in = is_u16 ? 16U : 8U;
+      const CopyCase ccases[] = {
+          {"v4_6d", 2U * 8U * 3U * 4U * d_in,
+           {5U | 256U, d_in, 8U, 4U, 2U, 3U, 1U, 4U * d_in, 0U, 1U, 12U * d_in, d_in,
+            96U * d_in}},
+          {"v4_4d", 2U * 4U * 8U * d_in,
+           {4U, d_in, 4U, 8U, 2U, 1U, d_in, 4U * d_in, 32U * d_in, 1U, 8U * d_in, d_in,
+            32U * d_in}},
+          {"xp_aligned", 64U * 96U,
+           {2U, 64U, 96U, 1U, 1U, 1U, 64U, 0U, 0U, 96U, 1U, 0U, 0U}},
+          {"xp_edge", 73U * 41U,
+           {2U, 73U, 41U, 1U, 1U, 1U, 73U, 0U, 0U, 41U, 1U, 0U, 0U}},
+          {"xp_batch3d", 3U * 48U * 64U,
+           {3U, 48U, 64U, 3U, 1U, 1U, 48U, 3072U, 0U, 64U, 1U, 3072U, 0U}},
+      };
+      for (const auto& cc : ccases) {
+        auto bd = gpu.create_buf(cc.total * elem_b);
+        auto bs = gpu.create_buf(cc.total * elem_b);
+        std::vector<std::uint8_t> hsrc(cc.total * elem_b);
+        for (std::size_t i = 0U; i < hsrc.size(); ++i)
+          hsrc[i] = static_cast<std::uint8_t>((i * 131U + 29U) & 0xFFU);
+        std::memcpy(bs.mapped, hsrc.data(), hsrc.size());
+        std::vector<std::uint32_t> sc{cc.total};
+        for (auto v : cc.args) sc.push_back(v);
+        ok = ok && gpu.dispatch(pipe, {bd, bs}, sc, (cc.total + 127U) / 128U);
+        if (ok) {
+          const bool is_6d = (cc.args[0] & 0x100U) != 0U;
+          const std::uint32_t s0 = std::max(1U, cc.args[1]), s1 = std::max(1U, cc.args[2]),
+                              s2 = std::max(1U, cc.args[3]), s3 = std::max(1U, cc.args[4]),
+                              s4 = std::max(1U, cc.args[5]);
+          for (std::uint32_t tid = 0U; tid < cc.total && ok; ++tid) {
+            std::uint32_t di = tid, ri = tid, r = tid;
+            if (is_6d) {
+              const std::uint32_t k0 = r % s0; r /= s0;
+              const std::uint32_t k1 = r % s1; r /= s1;
+              const std::uint32_t k2 = r % s2; r /= s2;
+              const std::uint32_t k3 = r % s3; r /= s3;
+              const std::uint32_t k4 = r % s4;
+              const std::uint32_t k5 = r / s4;
+              ri = k0 * cc.args[9] + k1 * cc.args[10] + k2 * cc.args[11] + k3 * cc.args[12] +
+                   k4 * cc.args[7] + k5 * cc.args[8];
+            } else {
+              const std::uint32_t x0 = r % s0; r /= s0;
+              const std::uint32_t x1 = r % s1; r /= s1;
+              const std::uint32_t x2 = r % s2;
+              const std::uint32_t x3 = r / s2;
+              di = x0 * cc.args[5] + x1 * cc.args[6] + x2 * cc.args[7] + x3 * cc.args[8];
+              ri = x0 * cc.args[9] + x1 * cc.args[10] + x2 * cc.args[11] + x3 * cc.args[12];
+            }
+            if (std::memcmp(static_cast<const std::uint8_t*>(bd.mapped) + di * elem_b,
+                            hsrc.data() + ri * elem_b, elem_b) != 0) {
+              std::cerr << "live " << name << " " << cc.label << " MISMATCH tid=" << tid << "\n";
+              ok = false;
+            }
+          }
+        }
+        gpu.destroy_buf(bd);
+        gpu.destroy_buf(bs);
+      }
+    }
     gpu.destroy_buf(b_dst);
     gpu.destroy_buf(b_src);
     gpu.destroy_pipeline(pipe);
   }
   if (ok) {
-    std::cout << "  live GPU metaflux_general_strided_copy_{u32,u16} (6D contig_dst_6d permuted copy, 0 B LDS, 0 spills): PASSED\n";
+    std::cout << "  live GPU metaflux_general_strided_copy_{u32,u16} (6D + vec4_inner + 32x33 LDS transpose, 0 spills): PASSED\n";
   }
   return ok;
 }
@@ -11806,10 +11879,12 @@ bool test_live_batch117_part_a_roofline(LiveVulkanGpu& gpu) {
     }
     auto pipe = gpu.create_pipeline(mod.spirv_binary, mod.entry_point, 16U, true);
     if (pipe.pipe == VK_NULL_HANDLE) return false;
-    std::uint64_t scratch = 0U, lds = 0U, vgprs = 0U;
-    if (!gpu.inspect_pipeline_stats(pipe, name, &scratch, &lds, false, &vgprs) ||
-        scratch != 0U || lds != 0U || (vgprs > 0U && vgprs > 48U)) {
-      std::cerr << "live " << name << ": bad RADV stats vgprs=" << vgprs << "\n";
+    std::uint64_t scratch = 0U, lds = 0U, vgprs = 0U, spills = 0U;
+    if (!gpu.inspect_pipeline_stats(pipe, name, &scratch, &lds, false, &vgprs, false, nullptr,
+                                    false, nullptr, &spills) ||
+        scratch != 0U || spills != 0U || lds > 5120U || (vgprs > 0U && vgprs > 48U)) {
+      std::cerr << "live " << name << ": bad RADV stats vgprs=" << vgprs << " lds=" << lds
+                << " spills=" << spills << "\n";
       gpu.destroy_pipeline(pipe);
       return false;
     }
@@ -22355,6 +22430,10 @@ bool test_live_batch124_roofline_and_ops(LiveVulkanGpu& gpu) {
       struct EmbCase { std::uint32_t ni, d, vocab, pad; };
       const EmbCase ecases[] = {
           {2048U, 768U, 4096U, 0xFFFFFFFFU},
+          {512U, 768U, 512U, 0xFFFFFFFFU},
+          {513U, 768U, 256U, 5U},
+          {256U, 768U, 128U, 5U},
+          {255U, 768U, 128U, 5U},
           {127U, 13U, 31U, 5U},
       };
       for (const auto& ec : ecases) {
