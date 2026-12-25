@@ -822,6 +822,12 @@ public:
   [[nodiscard]] std::uint64_t write_ns() const noexcept {
     return write_ns_.load(std::memory_order_relaxed);
   }
+  [[nodiscard]] std::size_t spill_waiter_count() const noexcept {
+    return spill_waiter_active_.load(std::memory_order_acquire);
+  }
+  [[nodiscard]] const std::atomic<std::size_t>* spill_waiter_counter() const noexcept {
+    return &spill_waiter_active_;
+  }
   [[nodiscard]] bool has_free_slot(std::uint64_t next_bytes = 0U) const noexcept {
     const std::size_t active = active_slots_.load(std::memory_order_acquire);
     if (active >= max_slots_) {
@@ -885,6 +891,7 @@ private:
   std::atomic<std::uint64_t> active_bytes_{0U};
   std::atomic<std::uint64_t> wait_ns_{0U};
   std::atomic<std::uint64_t> write_ns_{0U};
+  std::atomic<std::size_t> spill_waiter_active_{0U};
   const std::atomic<std::uint64_t>* last_read_ns_ = nullptr;
   const std::atomic<std::size_t>* prefetch_in_flight_ = nullptr;
 

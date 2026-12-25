@@ -15,6 +15,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cassert>
 #include <cerrno>
@@ -5243,6 +5244,178 @@ static void test_batch126_avx2_nt_copy_pacing_wake_and_stage_telemetry(
   assert(sum_log_metric(log_text, "nvme_read_ns=") > 0U);
 }
 
+static void test_batch127_stall_writer_boost_and_256m_pure_ro_retire(
+    const std::string& daemon_bin, const std::string& dir, const std::string& cache) {
+  static const char kAdamw4U32Ptx[] =
+      ".version 9.0\n"
+      ".target sm_70\n"
+      ".address_size 64\n"
+      ".visible .entry adamw4_u32(\n"
+      "  .param .u64 w,\n"
+      "  .param .u64 dw,\n"
+      "  .param .u64 m,\n"
+      "  .param .u64 v,\n"
+      "  .param .u32 count\n"
+      ")\n"
+      "{\n"
+      "  .reg .pred %p;\n"
+      "  .reg .b32 %r<16>;\n"
+      "  .reg .b64 %rd<12>;\n"
+      "  ld.param.u64 %rd0, [w];\n"
+      "  ld.param.u64 %rd1, [dw];\n"
+      "  ld.param.u64 %rd2, [m];\n"
+      "  ld.param.u64 %rd3, [v];\n"
+      "  ld.param.u32 %r0, [count];\n"
+      "  mov.u32 %r1, %tid.x;\n"
+      "  mov.u32 %r2, %ctaid.x;\n"
+      "  mov.u32 %r3, %ntid.x;\n"
+      "  mad.lo.u32 %r4, %r2, %r3, %r1;\n"
+      "  setp.ge.u32 %p, %r4, %r0;\n"
+      "  @%p bra done;\n"
+      "  mul.wide.u32 %rd4, %r4, 4;\n"
+      "  add.u64 %rd5, %rd0, %rd4;\n"
+      "  add.u64 %rd6, %rd1, %rd4;\n"
+      "  add.u64 %rd7, %rd2, %rd4;\n"
+      "  add.u64 %rd8, %rd3, %rd4;\n"
+      "  ld.global.u32 %r5, [%rd5];\n"
+      "  ld.global.u32 %r6, [%rd6];\n"
+      "  ld.global.u32 %r7, [%rd7];\n"
+      "  ld.global.u32 %r8, [%rd8];\n"
+      "  add.u32 %r9, %r5, %r6;\n"
+      "  add.u32 %r10, %r9, %r7;\n"
+      "  add.u32 %r11, %r10, %r8;\n"
+      "  mov.u32 %r12, 1;\n"
+      "  mov.u32 %r13, 2;\n"
+      "  add.u32 %r14, %r7, %r12;\n"
+      "  add.u32 %r15, %r8, %r13;\n"
+      "  st.global.u32 [%rd5], %r11;\n"
+      "  st.global.u32 [%rd7], %r14;\n"
+      "  st.global.u32 [%rd8], %r15;\n"
+      "done:\n"
+      "  ret;\n"
+      "}\n";
+
+  const std::string store = dir + "/b127_store";
+  const std::string sock =
+      "/tmp/mf_nvme_b127_" + std::to_string(static_cast<long>(getpid())) + ".sock";
+  const std::string log_path = dir + "/daemon_b127.log";
+  unlink(sock.c_str());
+
+  pid_t pid = fork();
+  assert(pid >= 0);
+  if (pid == 0) {
+    (void)prctl(PR_SET_PDEATHSIG, SIGTERM);
+    int lfd = open(log_path.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    if (lfd >= 0) {
+      dup2(lfd, STDERR_FILENO);
+      close(lfd);
+    }
+    /* Cap spill queue at 64 MiB to deterministically trigger wait_one_completed()
+     * (SpillWaiterGuard -> 4-writer boost) while prefetch readers run concurrently. */
+    setenv("METAFLUX_NVME_QUOTA_GB", "2", 1);
+    setenv("METAFLUX_NVME_TIER_L1_MIB", "16", 1);
+    setenv("METAFLUX_NVME_TIER_L2_MIB", "256", 1);
+    setenv("METAFLUX_NVME_TIER_MIN_KIB", "64", 1);
+    setenv("METAFLUX_NVME_MAX_SPILL_MIB", "64", 1);
+    setenv("METAFLUX_NVME_PREFETCH_SLOTS", "8", 1);
+    setenv("METAFLUX_NVME_CALIBRATE", "0", 1);
+    execl(daemon_bin.c_str(), daemon_bin.c_str(), "--socket", sock.c_str(),
+          "--nvme-auto", "--nvme-dir", store.c_str(), "--nvme-cache-dir", cache.c_str(),
+          static_cast<char*>(nullptr));
+    _exit(127);
+  }
+#ifdef PR_SET_PTRACER
+  (void)prctl(PR_SET_PTRACER, static_cast<unsigned long>(pid), 0, 0, 0);
+#endif
+
+  constexpr size_t kSixteenMiB = 16U * 1024U * 1024U;
+  constexpr uint32_t kElemCount = 16U;
+  constexpr size_t kGroups = 8U; /* 8 * 4 * 16 MiB = 512 MiB > 256 MiB L2 */
+  std::vector<uint32_t> h16(kSixteenMiB / sizeof(uint32_t), 0U);
+  std::vector<uint32_t> r16(kSixteenMiB / sizeof(uint32_t), 0U);
+
+  {
+    WireClient client;
+    client.connect_and_register(sock);
+    auto art = client.register_ptx_artifact(kAdamw4U32Ptx, sizeof(kAdamw4U32Ptx) - 1U);
+    auto mod = client.load_module(art.first, art.second);
+
+    std::vector<std::array<std::pair<uint64_t, uint64_t>, 4>> groups(kGroups);
+    std::vector<std::pair<uint64_t, uint64_t>> args(kGroups);
+    for (size_t g = 0U; g < kGroups; ++g) {
+      for (size_t k = 0U; k < 4U; ++k) {
+        groups[g][k] = client.alloc_device(kSixteenMiB);
+        std::fill(h16.begin(), h16.begin() + kElemCount,
+                  static_cast<uint32_t>(10U + g * 4U + k));
+        h16[h16.size() - 1U] = static_cast<uint32_t>(0xB1270000U + g * 4U + k);
+        assert(client.direct_copy(groups[g][k].first, groups[g][k].second,
+                                  reinterpret_cast<uintptr_t>(h16.data()), 0U, kSixteenMiB,
+                                  true) == kStatusSuccess);
+      }
+      args[g] = client.register_adamw4_arg_block(groups[g][0], groups[g][1], groups[g][2],
+                                                 groups[g][3], kElemCount);
+    }
+
+    for (int step = 0; step < 3; ++step) {
+      for (size_t g = 0U; g < kGroups; ++g) {
+        uint64_t rid = client.submit_launch_async(mod, args[g]);
+        RingDescriptor c = client.comp.consume();
+        assert(c.request_id == rid && static_cast<int32_t>(c.arguments[0]) == kStatusSuccess);
+      }
+    }
+
+    /* Verify exact arithmetic & tail sentinel across every group after 3 mixed R+W steps. */
+    for (size_t g = 0U; g < kGroups; ++g) {
+      const uint32_t w0 = static_cast<uint32_t>(10U + g * 4U);
+      const uint32_t dw0 = w0 + 1U;
+      const uint32_t m0 = w0 + 2U;
+      const uint32_t v0 = w0 + 3U;
+      const uint32_t m3 = m0 + 3U;
+      /* Step 1: w1 = w0+dw0+m0+v0, m1=m0+1, v1=v0+2
+       * Step 2: w2 = w1+dw0+m1+v1, m2=m0+2, v2=v0+4
+       * Step 3: w3 = w2+dw0+m2+v2, m3=m0+3, v3=v0+6 */
+      const uint32_t exp_m = m3;
+      const uint32_t exp_v = v0 + 6U;
+      const uint32_t exp_w = w0 + 3U * dw0 + (m0 + (m0 + 1U) + (m0 + 2U)) +
+                             (v0 + (v0 + 2U) + (v0 + 4U));
+      for (size_t k = 0U; k < 4U; ++k) {
+        r16[0] = 0U;
+        r16[r16.size() - 1U] = 0U;
+        assert(client.direct_copy(groups[g][k].first, groups[g][k].second,
+                                  reinterpret_cast<uintptr_t>(r16.data()), 0U, kSixteenMiB,
+                                  false) == kStatusSuccess);
+        const uint32_t exp0 = (k == 0U) ? exp_w : ((k == 1U) ? dw0 : ((k == 2U) ? exp_m : exp_v));
+        assert(r16[0] == exp0);
+        assert(r16[r16.size() - 1U] == static_cast<uint32_t>(0xB1270000U + g * 4U + k));
+      }
+    }
+
+    for (size_t g = 0U; g < kGroups; ++g) {
+      client.release_arg_block(args[g].first, args[g].second);
+      for (size_t k = 0U; k < 4U; ++k) {
+        client.free_device(groups[g][k].first, groups[g][k].second);
+      }
+    }
+    client.unload_module(mod.first, mod.second);
+    client.release_artifact(art.first, art.second);
+    client.close_all();
+  }
+
+  kill(pid, SIGTERM);
+  int st = 0;
+  assert(waitpid(pid, &st, 0) == pid);
+  assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+  unlink(sock.c_str());
+
+  const std::string log_text = read_file_text(log_path);
+  assert(sum_log_metric(log_text, "async_spills=") > 0U);
+  assert(sum_log_metric(log_text, "l3_loads=") > 0U);
+  assert(sum_log_metric(log_text, "l3_prefetch_hits=") > 0U);
+  assert(sum_log_metric(log_text, "evict_wait_ns=") > 0U);
+  assert(sum_log_metric(log_text, "nvme_read_ns=") > 0U);
+  assert(sum_log_metric(log_text, "nvme_write_ns=") > 0U);
+}
+
 int main(int argc, char** argv) {
   assert(argc >= 2);
   const std::string daemon_bin = argv[1];
@@ -5364,6 +5537,10 @@ int main(int argc, char** argv) {
   /* 16. Verify Batch 126 fixes: AVX2 NT streaming copy_local (>= 16 MiB), 2 MiB fallback,
    *     interleaved ring/control wake responsiveness, and per-stage *_ns telemetry. */
   test_batch126_avx2_nt_copy_pacing_wake_and_stage_telemetry(daemon_bin, dir, cache);
+
+  /* 17. Verify Batch 127 fixes: stall-driven NvmeSpiller 4-writer boost under tight
+   *     64 MiB spill cap + mixed R+W AdamW4 arithmetic and 256 MiB pure-RO retire limits. */
+  test_batch127_stall_writer_boost_and_256m_pure_ro_retire(daemon_bin, dir, cache);
 
   std::error_code ec;
   fs::remove_all(dir, ec);

@@ -66,6 +66,28 @@ extern "C" void nvme_spiller_on_reserved_cb(void* ctx) {
   }
 }
 
+struct SpillWaiterGuard final {
+  std::atomic<std::size_t>* active = nullptr;
+  std::condition_variable* cv_worker = nullptr;
+  explicit SpillWaiterGuard(std::atomic<std::size_t>* a,
+                            std::condition_variable* cv) noexcept
+      : active(a), cv_worker(cv) {
+    if (active != nullptr) {
+      const std::size_t prev = active->fetch_add(1U, std::memory_order_acq_rel);
+      if (prev == 0U && cv_worker != nullptr) {
+        cv_worker->notify_all();
+      }
+    }
+  }
+  SpillWaiterGuard(const SpillWaiterGuard&) = delete;
+  SpillWaiterGuard& operator=(const SpillWaiterGuard&) = delete;
+  ~SpillWaiterGuard() {
+    if (active != nullptr) {
+      active->fetch_sub(1U, std::memory_order_release);
+    }
+  }
+};
+
 } // namespace
 
 void L2SlabPool::configure(std::uint64_t max_bytes, std::size_t max_entries) noexcept {
@@ -991,7 +1013,10 @@ bool NvmeSpiller::wait_one_completed(CompletedSpill& out_completed,
       lock.lock();
     }
     const std::uint64_t wait_t0 = monotonic_time_ns();
-    cv_session_.wait(lock, [&]() { return find_completed() < max_slots_ || !has_pending_work(); });
+    {
+      SpillWaiterGuard waiter_guard(&spill_waiter_active_, &cv_worker_);
+      cv_session_.wait(lock, [&]() { return find_completed() < max_slots_ || !has_pending_work(); });
+    }
     wait_ns_.fetch_add(monotonic_time_ns() - wait_t0, std::memory_order_relaxed);
     idx = find_completed();
     if (idx >= max_slots_) {
@@ -1072,7 +1097,10 @@ bool NvmeSpiller::reclaim_object(std::uint64_t object_id, std::uint32_t generati
       }
       if (s.state == SpillState::kWriting) {
         const std::uint64_t wait_t0 = monotonic_time_ns();
-        cv_session_.wait(lock, [&]() { return s.state != SpillState::kWriting; });
+        {
+          SpillWaiterGuard waiter_guard(&spill_waiter_active_, &cv_worker_);
+          cv_session_.wait(lock, [&]() { return s.state != SpillState::kWriting; });
+        }
         wait_ns_.fetch_add(monotonic_time_ns() - wait_t0, std::memory_order_relaxed);
       }
     }
@@ -1138,7 +1166,10 @@ bool NvmeSpiller::wait_borrowed_complete(std::uint64_t object_id, std::uint32_t 
       }
       if (s.state == SpillState::kWriting) {
         const std::uint64_t wait_t0 = monotonic_time_ns();
-        cv_session_.wait(lock, [&]() { return s.state != SpillState::kWriting; });
+        {
+          SpillWaiterGuard waiter_guard(&spill_waiter_active_, &cv_worker_);
+          cv_session_.wait(lock, [&]() { return s.state != SpillState::kWriting; });
+        }
         wait_ns_.fetch_add(monotonic_time_ns() - wait_t0, std::memory_order_relaxed);
       }
     }
@@ -1211,8 +1242,14 @@ void NvmeSpiller::worker_loop() noexcept {
             }
           }
         }
+        const bool spill_waiter =
+            (spill_waiter_active_.load(std::memory_order_acquire) > 0U);
         std::size_t allowed_writers = max_active_writers_;
-        if (prefetch_reading) {
+        if (spill_waiter) {
+          // Relax mixed R+W writer throttling to 4 when the session is actively blocked
+          // waiting on eviction (avoids 6-writer TLC GC cliffs while cutting read+write stalls).
+          allowed_writers = std::min<std::size_t>(allowed_writers, std::size_t{4U});
+        } else if (prefetch_reading) {
           const std::size_t read_active_cap =
               high_write_backlog ? std::size_t{3U} : std::size_t{2U};
           allowed_writers = std::min<std::size_t>(allowed_writers, read_active_cap);
@@ -2373,7 +2410,11 @@ void Session::enqueue_prefetch_candidates(
   }
   const std::size_t base_retire_pf_limit =
       (pure_ro_streaming && nvme_policy_.l2_budget_bytes >= kLargeL2BudgetThresholdBytes)
-          ? std::min<std::size_t>(max_slots, std::size_t{6U})
+          ? std::min<std::size_t>(
+                max_slots,
+                (nvme_policy_.l2_budget_bytes >= UINT64_C(256) * UINT64_C(1024) * UINT64_C(1024))
+                    ? std::size_t{8U}
+                    : std::size_t{6U})
           : std::size_t{2U};
   const std::size_t retire_pf_limit = std::min<std::size_t>(
       max_slots, std::max<std::size_t>(base_retire_pf_limit, active_stream_count));
@@ -2540,7 +2581,11 @@ void Session::enqueue_prefetch_candidates(
       const bool allow_blocking_retire =
           (nvme_prefetcher_.active_slot_count() < std::size_t{2U}) ||
           (!in_flight_launches_.empty() && in_flight_launches_.front().flushed &&
-           nvme_prefetcher_.active_slot_count() < std::size_t{4U});
+           nvme_prefetcher_.active_slot_count() <
+               ((pure_ro_streaming &&
+                 nvme_policy_.l2_budget_bytes >= UINT64_C(256) * UINT64_C(1024) * UINT64_C(1024))
+                    ? std::size_t{6U}
+                    : std::size_t{4U}));
       if (has_pinned_clean && allow_blocking_retire &&
           nvme_prefetcher_.active_slot_count() < retire_pf_limit &&
           in_flight_launches_.size() > min_keep_in_flight && retire_oldest_in_flight_launch()) {
