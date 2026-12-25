@@ -3180,6 +3180,42 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
   if (result == CUDA_SUCCESS &&
       mf_module_kernel_operation[function_record->aux] ==
           MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F32_V1 &&
+      strcmp(mf_function_names[function_index], "metaflux_cublas_badd_axpby") == 0) {
+    /* cuBLAS batched epilogue combine: dst = left + beta * right via
+       general-bwd-elem-{f32,bf16,f16} mode 0 (auto-vectorized vec4 when aligned). */
+    uint64_t dst_ptr = UINT64_C(0);
+    uint64_t left_ptr = UINT64_C(0);
+    uint64_t right_ptr = UINT64_C(0);
+    uint32_t count = UINT32_C(0);
+    uint32_t dt_id = UINT32_C(0);
+    uint32_t beta_bits = UINT32_C(0);
+    for (uint32_t pi = UINT32_C(0); pi < UINT32_C(6); ++pi) {
+      if (kernel_parameters[pi] == (void*)0) {
+        mf_cuda_queue_unlock();
+        return CUDA_ERROR_INVALID_VALUE;
+      }
+    }
+    (void)memcpy(&dst_ptr, kernel_parameters[0], sizeof(dst_ptr));
+    (void)memcpy(&left_ptr, kernel_parameters[1], sizeof(left_ptr));
+    (void)memcpy(&right_ptr, kernel_parameters[2], sizeof(right_ptr));
+    (void)memcpy(&count, kernel_parameters[3], sizeof(count));
+    (void)memcpy(&dt_id, kernel_parameters[4], sizeof(dt_id));
+    (void)memcpy(&beta_bits, kernel_parameters[5], sizeof(beta_bits));
+    if (dst_ptr == UINT64_C(0) || left_ptr == UINT64_C(0) || right_ptr == UINT64_C(0) ||
+        count == UINT32_C(0) || dt_id > UINT32_C(2)) {
+      mf_cuda_queue_unlock();
+      return CUDA_ERROR_INVALID_VALUE;
+    }
+    mf_subphase_init_bwd_elem(&subphases[0], dt_id, dst_ptr, left_ptr, right_ptr, right_ptr, count,
+                              UINT32_C(0), beta_bits);
+    mt_is_lpnorm = 6;
+    mt_block_total = UINT32_C(1);
+    mt_block_idx = UINT32_C(0);
+    goto mt_next_block;
+  }
+  if (result == CUDA_SUCCESS &&
+      mf_module_kernel_operation[function_record->aux] ==
+          MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F32_V1 &&
       strcmp(mf_function_names[function_index], "metaflux_cublas_trsm_f32") == 0) {
     /* cuBLAS Strsm f32 dispatch: 2 buffer ptrs [B, A] + 6 u32 scalars
        [flags, m, n, lda, ldb, alpha_bits]. */

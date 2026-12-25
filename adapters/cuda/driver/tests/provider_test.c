@@ -16051,6 +16051,69 @@ int main(void) {
                             cuModuleUnload(mm_f16_b129) == CUDA_SUCCESS,
                         558);
       }
+      /* Batch 130 (req 559): metaflux_cublas_badd_axpby routes f32/bf16/f16 to
+         general-bwd-elem mode 0 with automatic vec4 vectorization. */
+      {
+        static const char k_badd_axpby_ptx[] =
+            ".version 9.0\n"
+            ".target sm_70\n"
+            ".address_size 64\n"
+            ".visible .entry metaflux_cublas_badd_axpby(\n"
+            "  .param .u64 destination,\n"
+            "  .param .u64 left,\n"
+            "  .param .u64 right,\n"
+            "  .param .u32 count,\n"
+            "  .param .u32 dtype_id,\n"
+            "  .param .u32 beta_bits\n"
+            ") { ret; }\n";
+        uint8_t kreq_b130[MF_CLIENT_KERNEL_REQUEST_HEADER_SIZE_V1 + sizeof(k_badd_axpby_ptx) - 1U];
+        CUmodule mod_b130 = (CUmodule)0;
+        CUfunction fn_b130 = (CUfunction)0;
+        CUdeviceptr d_b130_c = (CUdeviceptr)0;
+        CUdeviceptr d_b130_tmp = (CUdeviceptr)0;
+        uint32_t cnt_b130 = UINT32_C(2048);
+        uint32_t cnt_zero = UINT32_C(0);
+        uint32_t dt_b130 = UINT32_C(0);
+        uint32_t dt_bad = UINT32_C(3);
+        uint32_t beta_b130 = UINT32_C(0x3f000000);
+        void* p_b130[6] = {&d_b130_c, &d_b130_tmp, &d_b130_c, &cnt_b130, &dt_b130, &beta_b130};
+        void* p_bad_dt[6] = {&d_b130_c, &d_b130_tmp, &d_b130_c, &cnt_b130, &dt_bad, &beta_b130};
+        void* p_zero[6] = {&d_b130_c, &d_b130_tmp, &d_b130_c, &cnt_zero, &dt_b130, &beta_b130};
+        (void)memset(kreq_b130, 0, sizeof(kreq_b130));
+        mf_client_kernel_request_init_v1((mf_client_kernel_request_v1*)kreq_b130,
+                                         MF_CLIENT_KERNEL_REQUEST_PROFILE_BASELINE_V1,
+                                         MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F32_V1,
+                                         MF_CLIENT_KERNEL_REQUEST_KERNEL_IR_SCHEMA_VERSION_V1,
+                                         sizeof(kreq_b130));
+        (void)memcpy(kreq_b130 + MF_CLIENT_KERNEL_REQUEST_HEADER_SIZE_V1, k_badd_axpby_ptx,
+                     sizeof(k_badd_axpby_ptx) - 1U);
+        MF_TEST_REQUIRE(cuModuleLoadData(&mod_b130, kreq_b130) == CUDA_SUCCESS &&
+                            cuModuleGetFunction(&fn_b130, mod_b130, "metaflux_cublas_badd_axpby") ==
+                                CUDA_SUCCESS &&
+                            cuMemAlloc_v2(&d_b130_c, (size_t)2048U * 4U) == CUDA_SUCCESS &&
+                            cuMemAlloc_v2(&d_b130_tmp, (size_t)2048U * 4U) == CUDA_SUCCESS,
+                        559);
+        for (dt_b130 = UINT32_C(0); dt_b130 <= UINT32_C(2); ++dt_b130) {
+          MF_TEST_REQUIRE(cuLaunchKernel(fn_b130, 16U, 1U, 1U, 128U, 1U, 1U, 0U, st122, p_b130,
+                                         (void**)0) == CUDA_SUCCESS &&
+                              mf_test_copy_latest_arg_block(&fixture, &hdr, entries) != 0 &&
+                              hdr.entry_count == UINT32_C(7) &&
+                              entries[4].value == UINT64_C(2048) &&
+                              entries[5].value == UINT64_C(0x01000000) &&
+                              entries[6].value == UINT64_C(0x3f000000) &&
+                              hdr.reserved[MF_ARGUMENT_BLOCK_LAUNCH_GRID_X_INDEX_V1] ==
+                                  UINT64_C(4),
+                          559);
+        }
+        MF_TEST_REQUIRE(cuLaunchKernel(fn_b130, 16U, 1U, 1U, 128U, 1U, 1U, 0U, st122, p_bad_dt,
+                                       (void**)0) == CUDA_ERROR_INVALID_VALUE &&
+                            cuLaunchKernel(fn_b130, 1U, 1U, 1U, 128U, 1U, 1U, 0U, st122, p_zero,
+                                           (void**)0) == CUDA_ERROR_INVALID_VALUE &&
+                            cuMemFree_v2(d_b130_tmp) == CUDA_SUCCESS &&
+                            cuMemFree_v2(d_b130_c) == CUDA_SUCCESS &&
+                            cuModuleUnload(mod_b130) == CUDA_SUCCESS,
+                        559);
+      }
     }
 
     MF_TEST_REQUIRE(cuModuleUnload(mm_bf16_m122) == CUDA_SUCCESS &&
