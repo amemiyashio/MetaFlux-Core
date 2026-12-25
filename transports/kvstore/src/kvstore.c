@@ -519,6 +519,7 @@ struct mf_kvstore {
   /* Ephemeral free-extent reuse pool sorted ascending by offset (protected under mu) */
   mf_kv_free_extent_t free_extents[MF_KVSTORE_MAX_FREE_EXTENTS];
   uint32_t free_extent_count;
+  uint64_t free_extent_max_len; /* conservative upper bound on any free extent length */
   uint8_t tail_rewind_blocked;
 };
 
@@ -672,6 +673,7 @@ static int kv_entry_overlaps_locked(const mf_kvstore_t* s, uint64_t off,
 
 static void kv_free_extents_clear_locked(mf_kvstore_t* s) {
   s->free_extent_count = 0U;
+  s->free_extent_max_len = 0ULL;
   s->tail_rewind_blocked = 0U;
 }
 
@@ -817,6 +819,9 @@ static void kv_free_extents_push_locked(mf_kvstore_t* s, uint64_t offset,
           : 0;
   if (merge_left && merge_right) {
     s->free_extents[lo - 1U].aligned_len += push_len + s->free_extents[lo].aligned_len;
+    if (s->free_extents[lo - 1U].aligned_len > s->free_extent_max_len) {
+      s->free_extent_max_len = s->free_extents[lo - 1U].aligned_len;
+    }
     if (lo + 1U < s->free_extent_count) {
       memmove(&s->free_extents[lo], &s->free_extents[lo + 1U],
               (size_t)(s->free_extent_count - 1U - lo) *
@@ -825,9 +830,15 @@ static void kv_free_extents_push_locked(mf_kvstore_t* s, uint64_t offset,
     s->free_extent_count--;
   } else if (merge_left) {
     s->free_extents[lo - 1U].aligned_len += push_len;
+    if (s->free_extents[lo - 1U].aligned_len > s->free_extent_max_len) {
+      s->free_extent_max_len = s->free_extents[lo - 1U].aligned_len;
+    }
   } else if (merge_right) {
     s->free_extents[lo].offset = offset;
     s->free_extents[lo].aligned_len += push_len;
+    if (s->free_extents[lo].aligned_len > s->free_extent_max_len) {
+      s->free_extent_max_len = s->free_extents[lo].aligned_len;
+    }
   } else {
     if (s->free_extent_count == MF_KVSTORE_MAX_FREE_EXTENTS) {
       if (offset + push_len == s->write_head &&
@@ -856,15 +867,18 @@ static void kv_free_extents_push_locked(mf_kvstore_t* s, uint64_t offset,
     }
     s->free_extents[lo].offset = offset;
     s->free_extents[lo].aligned_len = push_len;
+    if (push_len > s->free_extent_max_len) {
+      s->free_extent_max_len = push_len;
+    }
   }
   kv_free_extents_rewind_tail_locked(s);
 }
 
-static int kv_find_free_extent_locked(const mf_kvstore_t* s,
+static int kv_find_free_extent_locked(mf_kvstore_t* s,
                                       uint64_t aligned_len,
                                       uint64_t* out_offset) {
   if (!s->ephemeral_no_crc || aligned_len == 0ULL || aligned_len > UINT32_MAX ||
-      s->free_extent_count == 0U) {
+      s->free_extent_count == 0U || aligned_len > s->free_extent_max_len) {
     return 0;
   }
   const uint64_t kLargeExtentBytes = 4ULL * 1024ULL * 1024ULL;
@@ -875,8 +889,12 @@ static int kv_find_free_extent_locked(const mf_kvstore_t* s,
   uint64_t best_large_split_len = UINT64_MAX;
   int first_exact_overlap = -1;
   int first_larger_overlap = -1;
+  uint64_t scan_max_len = 0ULL;
   for (uint32_t i = 0U; i < s->free_extent_count; ++i) {
     const mf_kv_free_extent_t* fe = &s->free_extents[i];
+    if (fe->aligned_len > scan_max_len) {
+      scan_max_len = fe->aligned_len;
+    }
     if (fe->aligned_len < aligned_len) continue;
     if (fe->offset > s->segment_cap_bytes ||
         aligned_len > s->segment_cap_bytes - fe->offset) {
@@ -904,6 +922,7 @@ static int kv_find_free_extent_locked(const mf_kvstore_t* s,
       first_larger_overlap = (int)i;
     }
   }
+  s->free_extent_max_len = scan_max_len;
   if (best_split_idx >= 0) {
     *out_offset = s->free_extents[best_split_idx].offset;
     return 1;
