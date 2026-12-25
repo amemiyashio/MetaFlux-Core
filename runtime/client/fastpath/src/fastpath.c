@@ -437,6 +437,10 @@ static int mf_client_ring_is_writable(const mf_client_ring_v1* ring) {
 
 static void mf_client_ring_wake(uint32_t* waiter_count, uint32_t* wake_sequence,
                                 uint64_t* doorbell_count) {
+  /* Full Store-Load barrier pairs with mf_client_ring_register_waiter()'s seq_cst CAS
+   * so the producer never observes waiter_count == 0 after a consumer entered futex wait
+   * (eliminates rare 100-500 us missed-wake timeouts on idle/cold ring transitions). */
+  mf_atomic_thread_fence_seq_cst();
   if (mf_atomic_load_u32_acquire(waiter_count) != UINT32_C(0)) {
     (void)mf_atomic_fetch_add_u32_acq_rel(wake_sequence, UINT32_C(1));
     (void)mf_atomic_fetch_add_u64_acq_rel(doorbell_count, UINT64_C(1));
