@@ -1454,7 +1454,7 @@ static cusolverStatus_t mf_cusolver_sgetrf_impl_locked(struct cublasContext* cur
         (uint64_t)(uint32_t)n <= SIZE_MAX / ((uint64_t)(uint32_t)n * sizeof(float))) {
       const int nb = 64;
       const uint32_t un = (uint32_t)n;
-      const int gpu_defer_left = (n > 1024) ? 1 : 0;
+      const int gpu_defer_left = (n > 2048) ? 1 : 0;
       const size_t h_buf_bytes =
           (gpu_defer_left != 0) ? ((size_t)(uint32_t)nb * (size_t)un * sizeof(float))
                                 : ((size_t)un * (size_t)un * sizeof(float));
@@ -1614,8 +1614,8 @@ static cusolverStatus_t mf_cusolver_sgetrf_impl_locked(struct cublasContext* cur
           }
         }
         /* Apply deferred left-slab swaps in exact panel order:
-           - n <= 1024: CPU L3 swap (avoids uncoalesced small-n DRAM thrash).
-           - n > 1024:  deferred GPU slaswp mode 7 burst (avoids 9-16+ MB DtoH/HtoD). */
+           - n <= 2048: CPU L3 1-pass swap (<=16 MiB, beats uncoalesced DRAM passes).
+           - n > 2048:  deferred GPU slaswp mode 7 burst (avoids >36 MiB DtoH/HtoD). */
         if (st == CUSOLVER_STATUS_SUCCESS && any_deferred_swap != 0) {
           if (gpu_defer_left != 0) {
             for (int pidx = 1; st == CUSOLVER_STATUS_SUCCESS && pidx < n_panels; ++pidx) {
