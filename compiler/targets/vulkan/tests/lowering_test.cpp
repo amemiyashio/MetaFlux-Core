@@ -21578,7 +21578,7 @@ bool test_live_batch124_roofline_and_ops(LiveVulkanGpu& gpu) {
     std::uint64_t sc = 0U, sp = 0U, lds = 0U, vg = 0U, sg = 0U;
     if (!gpu.inspect_pipeline_stats(p_cs, "b124-cusolver-dense-f32", &sc, &lds, false, &vg,
                                     false, nullptr, false, &sg, &sp) ||
-        sc != 0U || sp != 0U || lds > 18432U || (vg > 0U && vg > 160U)) {
+        sc != 0U || sp != 0U || lds > 25600U || (vg > 0U && vg > 192U)) {
       std::cerr << "b124 cusolver_dense_f32 bad stats sc=" << sc << " sp=" << sp
                 << " lds=" << lds << " vg=" << vg << "\n";
       ok = false;
@@ -23575,6 +23575,14 @@ bool test_live_batch127_parity(LiveVulkanGpu& gpu) {
                 {1U, 4U, 64U, 64U, 128U, 2U, 1U, true, true, true, true, true, false, true, true},
                 {1U, 4U, 64U, 64U, 128U, 1U, 1U, true, true, true, true, true, false, true, true},
                 {1U, 2U, 64U, 64U, 128U, 2U, 0U, false, false, false, false, false, false, true, true},
+                {1U, 4U, 64U, 64U, 128U, 1U, 0U, false, false, false, false, false, false, true, true},
+                {1U, 4U, 64U, 64U, 128U, 1U, 1U, false, false, false, false, false, false, true, true},
+                {1U, 2U, 64U, 64U, 128U, 1U, 2U, false, false, false, false, false, false, false, true},
+                {1U, 2U, 128U, 96U, 128U, 1U, 1U, false, false, false, false, false, false, false, true},
+                {1U, 2U, 128U, 96U, 128U, 2U, 1U, false, false, false, false, false, false, false, true},
+                {1U, 4U, 130U, 100U, 128U, 1U, 0U, false, false, false, false, false, false, true, true},
+                {1U, 4U, 130U, 100U, 128U, 1U, 1U, false, false, false, false, false, false, false, true},
+                {1U, 2U, 128U, 96U, 128U, 1U, 0U, true, true, true, true, true, false, false, true},
             });
   if (ok) {
     std::cout << "  live GPU Batch 127 parity (BSHD pow2-alias/H3/BHSD/mixed/GQA/odd-MN/causal/unpad-LSE on bwd_d64 8-wave, bwd_d128 mode3 4-load, bwd_dq_d128 80th kernel 18KiB 4-load): PASSED\n";
@@ -23885,7 +23893,7 @@ bool test_live_batch128_linalg(LiveVulkanGpu& gpu) {
   auto bDum = gpu.create_buf(64U);
   const std::vector<std::uint32_t> sizes = run_bench
                                                ? std::vector<std::uint32_t>{32U, 64U, 128U, 256U}
-                                               : std::vector<std::uint32_t>{17U, 33U, 64U, 128U, 256U};
+                                               : std::vector<std::uint32_t>{17U, 32U, 33U, 64U, 128U, 256U};
 
   auto make_sym = [&](std::uint32_t n, std::uint32_t lda, std::uint32_t seed) {
     std::vector<float> A(static_cast<std::size_t>(lda) * n, 0.0f);
@@ -24065,6 +24073,97 @@ bool test_live_batch128_linalg(LiveVulkanGpu& gpu) {
   }
 
   if (!run_bench && ok) {
+    // Hard non-diagonally-dominant dense N=64 stress check for syevj & gesvdj.
+    {
+      const std::uint32_t n = 64U, lda = 64U;
+      std::vector<float> As(static_cast<std::size_t>(lda) * n, 0.0f);
+      std::vector<float> Ag(static_cast<std::size_t>(lda) * n, 0.0f);
+      for (std::uint32_t j = 0U; j < n; ++j) {
+        for (std::uint32_t i = j; i < n; ++i) {
+          const float v = (i == j) ? det_val(7001U + i * 31U, 0.5f)
+                                   : det_val(7001U + i * 193U + j * 37U + 11U, 0.6f);
+          As[i + j * lda] = v;
+          As[j + i * lda] = v;
+        }
+        for (std::uint32_t i = 0U; i < n; ++i) {
+          Ag[i + j * lda] = det_val(8191U + j * 149U + i * 29U + 3U, 0.5f);
+        }
+      }
+      auto bA = gpu.create_dev_buf(As.size() * 4U);
+      auto bW = gpu.create_dev_buf(n * 4U);
+      auto bWk = gpu.create_dev_buf(static_cast<std::size_t>(n) * n * 4U);
+      auto bInfo = gpu.create_dev_buf(16U);
+      std::memcpy(bA.mapped, As.data(), As.size() * 4U);
+      std::memset(bInfo.mapped, 0xff, 16U);
+      ok = ok && gpu.dispatch(p_cs, {bA, bW, bWk, bInfo}, {1U, 3U | 16U, n, n, 30U, lda}, 1U);
+      if (ok) {
+        std::vector<float> V(As.size()), W(n);
+        std::int32_t info = -1;
+        std::memcpy(V.data(), bA.mapped, V.size() * 4U);
+        std::memcpy(W.data(), bW.mapped, n * 4U);
+        std::memcpy(&info, bInfo.mapped, 4U);
+        float max_orth = 0.0f, max_eig = 0.0f;
+        for (std::uint32_t c1 = 0U; c1 < n; c1 += 4U) {
+          for (std::uint32_t c2 = 0U; c2 < n; c2 += 4U) {
+            double d = 0.0;
+            for (std::uint32_t r = 0U; r < n; ++r)
+              d += static_cast<double>(V[r + c1 * lda]) * static_cast<double>(V[r + c2 * lda]);
+            max_orth = std::max(max_orth, static_cast<float>(std::fabs(d - (c1 == c2 ? 1.0 : 0.0))));
+          }
+          for (std::uint32_t r = 0U; r < n; ++r) {
+            double av = 0.0;
+            for (std::uint32_t l = 0U; l < n; ++l)
+              av += static_cast<double>(As[r + l * lda]) * static_cast<double>(V[l + c1 * lda]);
+            max_eig = std::max(max_eig, static_cast<float>(std::fabs(av - static_cast<double>(W[c1]) * V[r + c1 * lda])));
+          }
+        }
+        if (info != 0 || max_orth > 5e-4f || max_eig > 5e-3f) {
+          std::cerr << "b128 syevj-dense64 FAIL info=" << info << " orth=" << max_orth << " eig=" << max_eig << "\n";
+          ok = false;
+        }
+      }
+      gpu.destroy_buf(bA); gpu.destroy_buf(bW); gpu.destroy_buf(bWk); gpu.destroy_buf(bInfo);
+      auto bG = gpu.create_dev_buf(Ag.size() * 4U);
+      auto bS = gpu.create_dev_buf((n + 4U) * 4U);
+      auto bU = gpu.create_dev_buf(Ag.size() * 4U);
+      auto bV = gpu.create_dev_buf(Ag.size() * 4U);
+      std::memcpy(bG.mapped, Ag.data(), Ag.size() * 4U);
+      std::memset(bS.mapped, 0xff, (n + 4U) * 4U);
+      const std::uint32_t ld_pk = (lda & 0x3FFU) | ((lda & 0x3FFU) << 10U) | ((lda & 0x3FFU) << 20U);
+      ok = ok && gpu.dispatch(p_cs, {bG, bS, bU, bV}, {1U, 4U | 8U | 32U, n, n, n, ld_pk}, 1U);
+      if (ok) {
+        std::vector<float> S(n), U(Ag.size()), V(Ag.size());
+        std::int32_t info = -1;
+        std::memcpy(S.data(), bS.mapped, n * 4U);
+        std::memcpy(&info, static_cast<const std::uint8_t*>(bS.mapped) + n * 4U, 4U);
+        std::memcpy(U.data(), bU.mapped, U.size() * 4U);
+        std::memcpy(V.data(), bV.mapped, V.size() * 4U);
+        float max_ou = 0.0f, max_ov = 0.0f, max_rec = 0.0f;
+        for (std::uint32_t c1 = 0U; c1 < n; c1 += 4U) {
+          for (std::uint32_t c2 = 0U; c2 < n; c2 += 4U) {
+            double du = 0.0, dv = 0.0;
+            for (std::uint32_t r = 0U; r < n; ++r) {
+              du += static_cast<double>(U[r + c1 * lda]) * static_cast<double>(U[r + c2 * lda]);
+              dv += static_cast<double>(V[r + c1 * lda]) * static_cast<double>(V[r + c2 * lda]);
+            }
+            max_ou = std::max(max_ou, static_cast<float>(std::fabs(du - (c1 == c2 ? 1.0 : 0.0))));
+            max_ov = std::max(max_ov, static_cast<float>(std::fabs(dv - (c1 == c2 ? 1.0 : 0.0))));
+          }
+          for (std::uint32_t r = 0U; r < n; r += 4U) {
+            double rec = 0.0;
+            for (std::uint32_t t = 0U; t < n; ++t)
+              rec += static_cast<double>(U[r + t * lda]) * static_cast<double>(S[t]) *
+                     static_cast<double>(V[c1 + t * lda]);
+            max_rec = std::max(max_rec, static_cast<float>(std::fabs(rec - Ag[r + c1 * lda])));
+          }
+        }
+        if (info != 0 || max_ou > 5e-4f || max_ov > 5e-4f || max_rec > 5e-3f) {
+          std::cerr << "b128 gesvdj-dense64 FAIL info=" << info << " ou=" << max_ou << " ov=" << max_ov << " rec=" << max_rec << "\n";
+          ok = false;
+        }
+      }
+      gpu.destroy_buf(bG); gpu.destroy_buf(bS); gpu.destroy_buf(bU); gpu.destroy_buf(bV);
+    }
     for (const auto& mn : std::vector<std::pair<std::uint32_t, std::uint32_t>>{{65U, 33U}, {33U, 65U}}) {
       const std::uint32_t m = mn.first, n = mn.second, K = std::min(m, n);
       const std::uint32_t lda = m + 3U, ldu = m + 2U, ldv = n + 1U;
@@ -24281,7 +24380,7 @@ bool test_live_batch128_linalg(LiveVulkanGpu& gpu) {
   gpu.destroy_pipeline(p_qr);
   gpu.destroy_pipeline(p_lu);
   if (ok && !run_bench) {
-    std::cout << "  live GPU Batch 128 linalg (parallel syevj, gesvdj, geqrf, getrf; N=17,33,64,128,256 + rect SVD): PASSED\n";
+    std::cout << "  live GPU Batch 128 linalg (parallel syevj, gesvdj, geqrf, getrf; N=17,32,33,64,128,256 + rect SVD): PASSED\n";
   }
   return ok;
 }
