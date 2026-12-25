@@ -706,6 +706,9 @@ CUresult mf_cuda_copy_replay(uint32_t direction, CUdeviceptr destination_device,
                              void* destination_host, CUdeviceptr source_device,
                              const void* source_host, size_t bytes, CUstream stream,
                              uint32_t per_thread_default);
+CUresult mf_cuda_h2d_async_locked(uint32_t context_index, mf_cuda_object* context,
+                                  CUdeviceptr destination_device, const void* source_host,
+                                  size_t bytes, CUstream stream, uint32_t per_thread_default);
 CUresult mf_cuda_event_record_with_flags(CUevent event, CUstream stream, unsigned int flags);
 CUresult mf_cuda_event_record_with_flags_ptsz(CUevent event, CUstream stream, unsigned int flags);
 CUresult mf_cuda_memcpy(CUdeviceptr dst, CUdeviceptr src, size_t byte_count);

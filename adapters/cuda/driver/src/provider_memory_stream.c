@@ -919,12 +919,11 @@ static void mf_cuda_h2d_stage_try_retire_locked(mf_cuda_h2d_stage_slot* slot) {
   }
 }
 
-static CUresult mf_cuda_copy_impl(uint32_t direction, CUdeviceptr destination_device,
-                                  void* destination_host, CUdeviceptr source_device,
-                                  const void* source_host, size_t bytes, CUstream stream,
-                                  uint32_t asynchronous, uint32_t per_thread_default,
-                                  uint32_t fill_mode, unsigned char fill_byte) {
-  uint32_t context_index = 0;
+static CUresult mf_cuda_copy_impl_core_locked(
+    uint32_t context_index, mf_cuda_object* context, uint32_t direction,
+    CUdeviceptr destination_device, void* destination_host, CUdeviceptr source_device,
+    const void* source_host, size_t bytes, CUstream stream, uint32_t asynchronous,
+    uint32_t per_thread_default, uint32_t fill_mode, unsigned char fill_byte) {
   uint64_t destination_offset = 0;
   uint64_t source_offset = 0;
   uint64_t host_id = 0;
@@ -943,7 +942,6 @@ static CUresult mf_cuda_copy_impl(uint32_t direction, CUdeviceptr destination_de
   uint32_t must_drain = UINT32_C(0);
   uint32_t memory_indices[2] = {MF_CUDA_INDEX_NONE, MF_CUDA_INDEX_NONE};
   uint32_t memory_generations[2] = {UINT32_C(0), UINT32_C(0)};
-  mf_cuda_object* context = (mf_cuda_object*)0;
   mf_cuda_object* stream_record = (mf_cuda_object*)0;
   mf_cuda_object* destination_memory = (mf_cuda_object*)0;
   mf_cuda_object* source_memory = (mf_cuda_object*)0;
@@ -961,25 +959,7 @@ static CUresult mf_cuda_copy_impl(uint32_t direction, CUdeviceptr destination_de
   CUresult result = CUDA_SUCCESS;
   mf_cuda_payload_initialize_empty(&host_payload);
   mf_cuda_pending_initialize(&pending);
-  if (bytes == (size_t)0) {
-    return CUDA_SUCCESS;
-  }
-  if ((direction == MF_CUDA_COPY_H2D && fill_mode == UINT32_C(0) &&
-       source_host == (const void*)0) ||
-      (direction == MF_CUDA_COPY_D2H && destination_host == (void*)0)) {
-    return CUDA_ERROR_INVALID_VALUE;
-  }
-  result = mf_cuda_queue_lock(UINT32_C(0));
-  if (result != CUDA_SUCCESS) {
-    return result;
-  }
-  result = mf_cuda_require_locked();
-  if (result == CUDA_SUCCESS) {
-    result = mf_cuda_current_locked(&context_index, &context);
-  }
-  if (result == CUDA_SUCCESS) {
-    result = mf_cuda_stream_locked(stream, context_index, &stream_record);
-  }
+  result = mf_cuda_stream_locked(stream, context_index, &stream_record);
   if (result == CUDA_SUCCESS) {
     result = mf_cuda_stream_scope_locked(context_index, context, stream_record, per_thread_default,
                                          &pending.stream_index, &pending.stream_generation,
@@ -1008,7 +988,6 @@ static CUresult mf_cuda_copy_impl(uint32_t direction, CUdeviceptr destination_de
     if (captured != UINT32_C(0)) {
       mf_client_payload_close_v1(&host_payload);
       (void)stream_last_request;
-      mf_cuda_queue_unlock();
       return result;
     }
   }
@@ -1047,7 +1026,6 @@ static CUresult mf_cuda_copy_impl(uint32_t direction, CUdeviceptr destination_de
       }
     }
     mf_client_payload_close_v1(&host_payload);
-    mf_cuda_queue_unlock();
     return result;
   }
   /* Mixed D2D where one side is CPU-mapped host/managed memory and the other is
@@ -1297,7 +1275,6 @@ static CUresult mf_cuda_copy_impl(uint32_t direction, CUdeviceptr destination_de
   }
   if (result == CUDA_SUCCESS && fill_mode != UINT32_C(0) && use_staged_h2d == UINT32_C(0)) {
     mf_client_payload_close_v1(&host_payload);
-    mf_cuda_queue_unlock();
     return CUDA_ERROR_NOT_SUPPORTED;
   }
   if (result == CUDA_SUCCESS && use_persistent_host == UINT32_C(0) &&
@@ -1516,6 +1493,53 @@ static CUresult mf_cuda_copy_impl(uint32_t direction, CUdeviceptr destination_de
   }
   mf_client_payload_close_v1(&host_payload);
   (void)stream_last_request;
+  return result;
+}
+
+CUresult mf_cuda_h2d_async_locked(uint32_t context_index, mf_cuda_object* context,
+                                  CUdeviceptr destination_device, const void* source_host,
+                                  size_t bytes, CUstream stream, uint32_t per_thread_default) {
+  if (bytes == (size_t)0) {
+    return CUDA_SUCCESS;
+  }
+  if (context == (mf_cuda_object*)0 || source_host == (const void*)0) {
+    return CUDA_ERROR_INVALID_VALUE;
+  }
+  return mf_cuda_copy_impl_core_locked(context_index, context, MF_CUDA_COPY_H2D, destination_device,
+                                       (void*)0, (CUdeviceptr)0, source_host, bytes, stream,
+                                       UINT32_C(1), per_thread_default, UINT32_C(0), UINT8_C(0));
+}
+
+static CUresult mf_cuda_copy_impl(uint32_t direction, CUdeviceptr destination_device,
+                                  void* destination_host, CUdeviceptr source_device,
+                                  const void* source_host, size_t bytes, CUstream stream,
+                                  uint32_t asynchronous, uint32_t per_thread_default,
+                                  uint32_t fill_mode, unsigned char fill_byte) {
+  uint32_t context_index = 0;
+  mf_cuda_object* context = (mf_cuda_object*)0;
+  CUresult result = CUDA_SUCCESS;
+  if (bytes == (size_t)0) {
+    return CUDA_SUCCESS;
+  }
+  if ((direction == MF_CUDA_COPY_H2D && fill_mode == UINT32_C(0) &&
+       source_host == (const void*)0) ||
+      (direction == MF_CUDA_COPY_D2H && destination_host == (void*)0)) {
+    return CUDA_ERROR_INVALID_VALUE;
+  }
+  result = mf_cuda_queue_lock(UINT32_C(0));
+  if (result != CUDA_SUCCESS) {
+    return result;
+  }
+  result = mf_cuda_require_locked();
+  if (result == CUDA_SUCCESS) {
+    result = mf_cuda_current_locked(&context_index, &context);
+  }
+  if (result == CUDA_SUCCESS) {
+    result = mf_cuda_copy_impl_core_locked(context_index, context, direction, destination_device,
+                                           destination_host, source_device, source_host, bytes,
+                                           stream, asynchronous, per_thread_default, fill_mode,
+                                           fill_byte);
+  }
   mf_cuda_queue_unlock();
   return result;
 }
