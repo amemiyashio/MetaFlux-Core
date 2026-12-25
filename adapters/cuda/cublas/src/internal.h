@@ -109,6 +109,10 @@ struct cublasContext {
   mf_cu_module cufft_f32_module;
   mf_cu_function cufft_f32_function;
   mf_cu_device_pointer dot_scratch;
+  mf_cu_device_pointer cusolver_scratch;
+  size_t cusolver_scratch_bytes;
+  mf_cu_device_pointer cusolver_ipiv32;
+  size_t cusolver_ipiv32_bytes;
   struct cublasContext* next;
 };
 
@@ -134,6 +138,10 @@ cublasStatus_t mf_cublas_copy_dtod_async_locked(struct cublasContext* current,
 cublasStatus_t mf_cublas_zero_device_bytes_locked(struct cublasContext* current,
                                                   mf_cu_device_pointer dst, size_t bytes);
 int mf_cublas_ptrs_uniform_stride(const void* const* ptrs, int batch_size, size_t expected_stride);
+cublasStatus_t mf_cublas_sgemm_submit_locked(
+    struct cublasContext* current, cublasOperation_t transa, cublasOperation_t transb, int m, int n,
+    int k, const float* alpha, const float* a, int lda, const float* b, int ldb, const float* beta,
+    float* c, int ldc);
 cublasStatus_t mf_cublas_trsm_submit_locked(struct cublasContext* current, int side, int uplo,
                                             int trans, int diag, int m, int n, uint32_t alpha_bits,
                                             const float* a, int lda, float* b, int ldb);

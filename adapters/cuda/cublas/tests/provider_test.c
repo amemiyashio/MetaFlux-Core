@@ -1277,6 +1277,16 @@ int main(int argc, char** argv) {
                            dev_work, d_bytes, NULL, 0U, dev_info) != TEST_CUSOLVER_NOT_SUPPORTED) {
         return 32;
       }
+      /* Batch 127: blocked Cholesky (n=128, NB=32, uplo=0/1) & cached ipiv32 reuse. */
+      {
+        float* dev_large = (float*)(uintptr_t)UINT64_C(0x60000000);
+        if (cusolverDnSpotrf(sh, 0, 128, dev_large, 128, dev_work, 1, dev_info) !=
+                TEST_CUSOLVER_SUCCESS ||
+            cusolverDnSpotrf(sh, 1, 128, dev_large, 128, dev_work, 1, dev_info) !=
+                TEST_CUSOLVER_SUCCESS) {
+          return 32;
+        }
+      }
       /* LU: Sgetrf (square & rectangular), Sgetrs, Xgetrf, Xgetrs */
       if (cusolverDnSgetrf_bufferSize(sh, 32, 32, dev_a, 32, &lwork) != TEST_CUSOLVER_SUCCESS ||
           cusolverDnSgetrf(sh, 32, 32, dev_a, 32, dev_work, dev_ipiv, dev_info) !=

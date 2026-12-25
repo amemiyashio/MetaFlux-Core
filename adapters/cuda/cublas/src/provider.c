@@ -937,6 +937,16 @@ cublasStatus_t cublasDestroy_v2(cublasHandle_t handle) {
       (void)current->driver.mem_free(current->dot_scratch);
       current->dot_scratch = (mf_cu_device_pointer)0;
     }
+    if (current->cusolver_scratch != (mf_cu_device_pointer)0 && current->driver.mem_free != NULL) {
+      (void)current->driver.mem_free(current->cusolver_scratch);
+      current->cusolver_scratch = (mf_cu_device_pointer)0;
+      current->cusolver_scratch_bytes = (size_t)0;
+    }
+    if (current->cusolver_ipiv32 != (mf_cu_device_pointer)0 && current->driver.mem_free != NULL) {
+      (void)current->driver.mem_free(current->cusolver_ipiv32);
+      current->cusolver_ipiv32 = (mf_cu_device_pointer)0;
+      current->cusolver_ipiv32_bytes = (size_t)0;
+    }
     *link = current->next;
     current->magic = UINT32_C(0);
     mf_cublas_driver_close(&current->driver);
@@ -1362,7 +1372,7 @@ static cublasStatus_t mf_cublas_strided_batched_launch_locked(
   }
 }
 
-static cublasStatus_t mf_cublas_sgemm_submit_locked(
+cublasStatus_t mf_cublas_sgemm_submit_locked(
     struct cublasContext* current, cublasOperation_t transa, cublasOperation_t transb, int m, int n,
     int k, const float* alpha, const float* a, int lda, const float* b, int ldb, const float* beta,
     float* c, int ldc) {

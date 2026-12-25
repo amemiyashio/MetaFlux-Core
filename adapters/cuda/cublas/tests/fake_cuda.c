@@ -72,12 +72,14 @@ int cuModuleGetFunction(void** function, void* module, const char* name) {
 static uint8_t mf_fake_alloc_scratch[8][256] = {{0}};
 static int mf_fake_alloc_live[8] = {0};
 static uint8_t mf_fake_dev_mem[4096] = {0};
+static uint8_t mf_fake_large_mem[131072] = {0};
 
 static int mf_fake_alloc_slot(unsigned long long dptr) {
   for (uint32_t i = UINT32_C(0); i < UINT32_C(8); ++i) {
     const unsigned long long addr =
         (unsigned long long)(UINT64_C(0x20000000) + (uint64_t)i * UINT64_C(0x01000000));
-    if (dptr == addr && mf_fake_alloc_live[i] != 0) {
+    if (dptr >= addr && dptr < addr + (unsigned long long)UINT64_C(0x00100000) &&
+        mf_fake_alloc_live[i] != 0) {
       return (int)i;
     }
   }
@@ -138,11 +140,26 @@ int cuMemcpyDtoH_v2(void* dst_host, unsigned long long src_device, size_t byte_c
     (void)memcpy(dst_host, mf_fake_dev_mem + off, byte_count);
     return 0;
   }
+  if (src_device >= (unsigned long long)UINT64_C(0x60000000) &&
+      src_device < (unsigned long long)(UINT64_C(0x60000000) + sizeof(mf_fake_large_mem))) {
+    const size_t off = (size_t)(src_device - (unsigned long long)UINT64_C(0x60000000));
+    if (byte_count > sizeof(mf_fake_large_mem) - off) {
+      return 1;
+    }
+    (void)memcpy(dst_host, mf_fake_large_mem + off, byte_count);
+    return 0;
+  }
   {
     const int slot = mf_fake_alloc_slot(src_device);
-    if (slot >= 0 && byte_count <= sizeof(mf_fake_alloc_scratch[0])) {
-      (void)memcpy(dst_host, mf_fake_alloc_scratch[slot], byte_count);
-      return 0;
+    if (slot >= 0) {
+      if (byte_count <= sizeof(mf_fake_alloc_scratch[0])) {
+        (void)memcpy(dst_host, mf_fake_alloc_scratch[slot], byte_count);
+        return 0;
+      }
+      if (byte_count <= sizeof(mf_fake_large_mem)) {
+        (void)memcpy(dst_host, mf_fake_large_mem, byte_count);
+        return 0;
+      }
     }
   }
   if (byte_count == sizeof(uint16_t)) {
@@ -227,6 +244,15 @@ int cuMemcpyHtoD_v2(unsigned long long dst_device, const void* src_host, size_t 
       return 1;
     }
     (void)memcpy(mf_fake_dev_mem + off, src_host, byte_count);
+    return 0;
+  }
+  if (dst_device >= (unsigned long long)UINT64_C(0x60000000) &&
+      dst_device < (unsigned long long)(UINT64_C(0x60000000) + sizeof(mf_fake_large_mem))) {
+    const size_t off = (size_t)(dst_device - (unsigned long long)UINT64_C(0x60000000));
+    if (byte_count > sizeof(mf_fake_large_mem) - off) {
+      return 1;
+    }
+    (void)memcpy(mf_fake_large_mem + off, src_host, byte_count);
     return 0;
   }
   if (byte_count > sizeof(mf_fake_alloc_scratch[0])) {
