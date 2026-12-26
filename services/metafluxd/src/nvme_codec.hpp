@@ -9885,16 +9885,16 @@ inline constexpr std::size_t kRans7Lanes = 128U;
 inline constexpr std::size_t kRans7StateBytes = kRans7Lanes * sizeof(std::uint16_t);
 inline constexpr std::size_t kRans7HeaderBytes = 1U + kRans7Alpha;
 
-struct Rans7Table final {
+struct alignas(64) Rans7Table final {
+  alignas(64) std::uint8_t freq[64]{};
+  alignas(64) std::uint8_t cum[64]{};
+  alignas(64) std::uint16_t gm_m16[64]{};
+  alignas(64) std::uint16_t gm_csh[64]{};
+  alignas(64) std::uint16_t rcp[64]{};
+  alignas(64) std::uint8_t sym_lut[128]{};
+  alignas(64) std::uint8_t freq_lut[128]{};
+  alignas(64) std::uint8_t off_lut[128]{};
   std::uint8_t base_sym = 0U;
-  std::uint8_t freq[64]{};
-  std::uint8_t cum[64]{};
-  std::uint16_t rcp[64]{};
-  std::uint16_t gm_m16[64]{};
-  std::uint16_t gm_csh[64]{};
-  std::uint8_t sym_lut[128]{};
-  std::uint8_t freq_lut[128]{};
-  std::uint8_t off_lut[128]{};
 };
 
 struct Rans7Log2Tables final {
@@ -10105,7 +10105,7 @@ inline bool build_rans7_table(const std::array<std::uint32_t, 256>& counts, std:
       t.gm_m16[s] = kRans7GmM0[fs];
       t.gm_csh[s] = static_cast<std::uint16_t>(
           static_cast<std::uint16_t>(t.cum[s]) |
-          static_cast<std::uint16_t>(static_cast<std::uint16_t>(sh) << 8U) |
+          static_cast<std::uint16_t>(static_cast<std::uint16_t>(sh) << 12U) |
           static_cast<std::uint16_t>(np2 << 15U));
     }
   }
@@ -10238,16 +10238,14 @@ __attribute__((target("avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2,bmi2")))
 rans7_enc_4x_avx512(const std::uint8_t* __restrict sym_in, std::size_t n_elems,
                     const Rans7Table& t, std::uint8_t* buf_base, std::uint8_t* buf_end,
                     std::uint8_t*& out_ptr, std::uint16_t init_st[128]) noexcept {
-  const __m512i fl0 = _mm512_loadu_si512(t.freq);
+  const __m512i fl0 = _mm512_load_si512(t.freq);
   const __m512i f0 = _mm512_cvtepu8_epi16(_mm512_castsi512_si256(fl0));
   const __m512i f1 = _mm512_cvtepu8_epi16(_mm512_extracti64x4_epi64(fl0, 1));
-  const __m512i m0 = _mm512_loadu_si512(t.gm_m16);
-  const __m512i m1 = _mm512_loadu_si512(t.gm_m16 + 32U);
-  const __m512i cs0 = _mm512_loadu_si512(t.gm_csh);
-  const __m512i cs1 = _mm512_loadu_si512(t.gm_csh + 32U);
+  const __m512i m0 = _mm512_load_si512(t.gm_m16);
+  const __m512i m1 = _mm512_load_si512(t.gm_m16 + 32U);
+  const __m512i cs0 = _mm512_load_si512(t.gm_csh);
+  const __m512i cs1 = _mm512_load_si512(t.gm_csh + 32U);
   const __m512i c7f = _mm512_set1_epi16(0x7F);
-  const __m512i c07 = _mm512_set1_epi16(0x07);
-  const __m512i c128 = _mm512_set1_epi16(128);
   const __m512i zero = _mm512_setzero_si512();
   __m512i st0 = _mm512_set1_epi16(256);
   __m512i st1 = st0;
@@ -10309,18 +10307,18 @@ rans7_enc_4x_avx512(const std::uint8_t* __restrict sym_in, std::size_t n_elems,
     const __m512i tv2 = _mm512_mask_avg_epu16(x2, _mm512_cmplt_epi16_mask(csv2, zero), x2, mh2);
     const __m512i tv1 = _mm512_mask_avg_epu16(x1, _mm512_cmplt_epi16_mask(csv1, zero), x1, mh1);
     const __m512i tv0 = _mm512_mask_avg_epu16(x0, _mm512_cmplt_epi16_mask(csv0, zero), x0, mh0);
-    const __m512i q3 = _mm512_srlv_epi16(tv3, _mm512_and_si512(_mm512_srli_epi16(csv3, 8), c07));
-    const __m512i q2 = _mm512_srlv_epi16(tv2, _mm512_and_si512(_mm512_srli_epi16(csv2, 8), c07));
-    const __m512i q1 = _mm512_srlv_epi16(tv1, _mm512_and_si512(_mm512_srli_epi16(csv1, 8), c07));
-    const __m512i q0 = _mm512_srlv_epi16(tv0, _mm512_and_si512(_mm512_srli_epi16(csv0, 8), c07));
+    const __m512i q3 = _mm512_srlv_epi16(tv3, _mm512_srli_epi16(_mm512_slli_epi16(csv3, 1), 13));
+    const __m512i q2 = _mm512_srlv_epi16(tv2, _mm512_srli_epi16(_mm512_slli_epi16(csv2, 1), 13));
+    const __m512i q1 = _mm512_srlv_epi16(tv1, _mm512_srli_epi16(_mm512_slli_epi16(csv1, 1), 13));
+    const __m512i q0 = _mm512_srlv_epi16(tv0, _mm512_srli_epi16(_mm512_slli_epi16(csv0, 1), 13));
     st3 = _mm512_add_epi16(_mm512_add_epi16(x3, _mm512_and_si512(csv3, c7f)),
-                           _mm512_mullo_epi16(q3, _mm512_sub_epi16(c128, fv3)));
+                           _mm512_sub_epi16(_mm512_slli_epi16(q3, 7), _mm512_mullo_epi16(q3, fv3)));
     st2 = _mm512_add_epi16(_mm512_add_epi16(x2, _mm512_and_si512(csv2, c7f)),
-                           _mm512_mullo_epi16(q2, _mm512_sub_epi16(c128, fv2)));
+                           _mm512_sub_epi16(_mm512_slli_epi16(q2, 7), _mm512_mullo_epi16(q2, fv2)));
     st1 = _mm512_add_epi16(_mm512_add_epi16(x1, _mm512_and_si512(csv1, c7f)),
-                           _mm512_mullo_epi16(q1, _mm512_sub_epi16(c128, fv1)));
+                           _mm512_sub_epi16(_mm512_slli_epi16(q1, 7), _mm512_mullo_epi16(q1, fv1)));
     st0 = _mm512_add_epi16(_mm512_add_epi16(x0, _mm512_and_si512(csv0, c7f)),
-                           _mm512_mullo_epi16(q0, _mm512_sub_epi16(c128, fv0)));
+                           _mm512_sub_epi16(_mm512_slli_epi16(q0, 7), _mm512_mullo_epi16(q0, fv0)));
   }
   _mm512_storeu_si512(init_st, st0);
   _mm512_storeu_si512(init_st + 32U, st1);
@@ -10371,20 +10369,17 @@ rans7_encode_avx512_impl(const std::uint8_t* __restrict src, std::size_t n_elems
   const __m512i zero = _mm512_setzero_si512();
   const __m512i m7f = _mm512_set1_epi8(0x7F);
   const __m512i c63 = _mm512_set1_epi8(63);
-  const __m512i lut0 = _mm512_loadu_si512(enc_sym_lut);
-  const __m512i lut1 = _mm512_loadu_si512(enc_sym_lut + 64U);
-  const __m512i lut2 = kIsExp8 ? _mm512_loadu_si512(enc_sym_lut + 128U) : zero;
-  const __m512i lut3 = kIsExp8 ? _mm512_loadu_si512(enc_sym_lut + 192U) : zero;
+  // Reload enc_sym_lut from L1 in kKind == 3 to free 4 ZMMs across rans7_step128.
+  const __m512i lut0 = (kKind == 3) ? zero : _mm512_loadu_si512(enc_sym_lut);
+  const __m512i lut1 = (kKind == 3) ? zero : _mm512_loadu_si512(enc_sym_lut + 64U);
 
   // rANS7 4x state constants (hoisted across the fused loop).
-  const __m512i fl0 = _mm512_loadu_si512(t.freq);
-  const __m512i m0 = _mm512_loadu_si512(t.gm_m16);
-  const __m512i m1 = _mm512_loadu_si512(t.gm_m16 + 32U);
-  const __m512i cs0 = _mm512_loadu_si512(t.gm_csh);
-  const __m512i cs1 = _mm512_loadu_si512(t.gm_csh + 32U);
+  const __m512i fl0 = _mm512_load_si512(t.freq);
+  const __m512i m0 = _mm512_load_si512(t.gm_m16);
+  const __m512i m1 = _mm512_load_si512(t.gm_m16 + 32U);
+  const __m512i cs0 = _mm512_load_si512(t.gm_csh);
+  const __m512i cs1 = _mm512_load_si512(t.gm_csh + 32U);
   const __m512i c7f = _mm512_set1_epi16(0x7F);
-  const __m512i c07 = _mm512_set1_epi16(0x07);
-  const __m512i c128 = _mm512_set1_epi16(128);
   __m512i st0 = _mm512_set1_epi16(256);
   __m512i st1 = st0;
   __m512i st2 = st0;
@@ -10497,10 +10492,21 @@ rans7_encode_avx512_impl(const std::uint8_t* __restrict src, std::size_t n_elems
         any_neg |= sm;
         all_neg &= sm;
         std::memcpy(sgn_out + (i >> 3U), &sm, 8U);
-        __m512i sym = _mm512_permutex2var_epi8(lut0, raw_val, lut1);
+        __m512i sym;
+        if constexpr (kKind == 3) {
+          sym = _mm512_permutex2var_epi8(_mm512_loadu_si512(enc_sym_lut), raw_val,
+                                         _mm512_loadu_si512(enc_sym_lut + 64U));
+        } else {
+          sym = _mm512_permutex2var_epi8(lut0, raw_val, lut1);
+        }
         if constexpr (kIsExp8) {
-          const __m512i r_hi = _mm512_permutex2var_epi8(lut2, raw_val, lut3);
-          sym = _mm512_mask_blend_epi8(_mm512_movepi8_mask(raw_val), sym, r_hi);
+          const __mmask64 hi_m = _mm512_movepi8_mask(raw_val);
+          if (__builtin_expect(hi_m != 0U, 0)) {
+            const __m512i r_hi = _mm512_permutex2var_epi8(
+                _mm512_loadu_si512(enc_sym_lut + 128U), raw_val,
+                _mm512_loadu_si512(enc_sym_lut + 192U));
+            sym = _mm512_mask_blend_epi8(hi_m, sym, r_hi);
+          }
         }
         if (__builtin_expect(!rans7_emit_esc_bwd_avx512(kIsExp8, sym, raw_val, m7f, c63, esc_ptr,
                                                         esc_out),
@@ -10563,18 +10569,18 @@ rans7_encode_avx512_impl(const std::uint8_t* __restrict src, std::size_t n_elems
         const __m512i tv2 = _mm512_mask_avg_epu16(x2, _mm512_cmplt_epi16_mask(csv2, zero), x2, mh2);
         const __m512i tv1 = _mm512_mask_avg_epu16(x1, _mm512_cmplt_epi16_mask(csv1, zero), x1, mh1);
         const __m512i tv0 = _mm512_mask_avg_epu16(x0, _mm512_cmplt_epi16_mask(csv0, zero), x0, mh0);
-        const __m512i q3 = _mm512_srlv_epi16(tv3, _mm512_and_si512(_mm512_srli_epi16(csv3, 8), c07));
-        const __m512i q2 = _mm512_srlv_epi16(tv2, _mm512_and_si512(_mm512_srli_epi16(csv2, 8), c07));
-        const __m512i q1 = _mm512_srlv_epi16(tv1, _mm512_and_si512(_mm512_srli_epi16(csv1, 8), c07));
-        const __m512i q0 = _mm512_srlv_epi16(tv0, _mm512_and_si512(_mm512_srli_epi16(csv0, 8), c07));
+        const __m512i q3 = _mm512_srlv_epi16(tv3, _mm512_srli_epi16(_mm512_slli_epi16(csv3, 1), 13));
+        const __m512i q2 = _mm512_srlv_epi16(tv2, _mm512_srli_epi16(_mm512_slli_epi16(csv2, 1), 13));
+        const __m512i q1 = _mm512_srlv_epi16(tv1, _mm512_srli_epi16(_mm512_slli_epi16(csv1, 1), 13));
+        const __m512i q0 = _mm512_srlv_epi16(tv0, _mm512_srli_epi16(_mm512_slli_epi16(csv0, 1), 13));
         st3 = _mm512_add_epi16(_mm512_add_epi16(x3, _mm512_and_si512(csv3, c7f)),
-                               _mm512_mullo_epi16(q3, _mm512_sub_epi16(c128, fv3)));
+                               _mm512_sub_epi16(_mm512_slli_epi16(q3, 7), _mm512_mullo_epi16(q3, fv3)));
         st2 = _mm512_add_epi16(_mm512_add_epi16(x2, _mm512_and_si512(csv2, c7f)),
-                               _mm512_mullo_epi16(q2, _mm512_sub_epi16(c128, fv2)));
+                               _mm512_sub_epi16(_mm512_slli_epi16(q2, 7), _mm512_mullo_epi16(q2, fv2)));
         st1 = _mm512_add_epi16(_mm512_add_epi16(x1, _mm512_and_si512(csv1, c7f)),
-                               _mm512_mullo_epi16(q1, _mm512_sub_epi16(c128, fv1)));
+                               _mm512_sub_epi16(_mm512_slli_epi16(q1, 7), _mm512_mullo_epi16(q1, fv1)));
         st0 = _mm512_add_epi16(_mm512_add_epi16(x0, _mm512_and_si512(csv0, c7f)),
-                               _mm512_mullo_epi16(q0, _mm512_sub_epi16(c128, fv0)));
+                               _mm512_sub_epi16(_mm512_slli_epi16(q0, 7), _mm512_mullo_epi16(q0, fv0)));
       };
 
   std::size_t off = n_elems;
