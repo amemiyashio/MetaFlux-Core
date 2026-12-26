@@ -3176,7 +3176,7 @@ static int mf_cg_debug_enabled(void) {
 }
 
 /* ---- Batch 152 W3: Eviction-safe BDA_TABLE_V1 arg-block & descriptor caches ---- */
-#define MF_BDA_ARG_CACHE_SLOTS UINT32_C(32)
+#define MF_BDA_ARG_CACHE_SLOTS UINT32_C(64)
 #define MF_BDA_LP_HDR_BYTES UINT32_C(1024)
 #define MF_BDA_LP_SLOT_BYTES UINT32_C(8192)
 #define MF_BDA_LP_SLOTS UINT32_C(7)
@@ -11134,6 +11134,36 @@ static int mf_adam_try_emit_step_add_bda_locked(
   return res;
 }
 
+static int mf_adam_range_covered_by_union(uint64_t addr, uint64_t len, const uint64_t* ptrs,
+                                          const uint32_t* numels, uint32_t tc, uint64_t eb) {
+  if (len == UINT64_C(0)) {
+    return 1;
+  }
+  if (addr > UINT64_MAX - len) {
+    return 0;
+  }
+  const uint64_t end = addr + len;
+  uint64_t cur = addr;
+  while (cur < end) {
+    uint64_t best = cur;
+    for (uint32_t ti = UINT32_C(0); ti < tc; ++ti) {
+      const uint64_t tb = (uint64_t)numels[ti] * eb;
+      if (tb == UINT64_C(0) || ptrs[ti] > UINT64_MAX - tb) {
+        continue;
+      }
+      const uint64_t te = ptrs[ti] + tb;
+      if (ptrs[ti] <= cur && te > best) {
+        best = te;
+      }
+    }
+    if (best <= cur) {
+      return 0;
+    }
+    cur = best;
+  }
+  return 1;
+}
+
 static CUresult mf_cuda_adam_ph_try_step_locked(
     uint32_t context_index, mf_cuda_object* context, uint32_t func_index, uint32_t mod_index,
     CUstream stream, uint32_t per_thread_default, const unsigned char* mt_meta, uint32_t mt_depth,
@@ -11583,6 +11613,8 @@ static CUresult mf_cuda_adam_ph_try_step_locked(
   mf_adam_mod_save(&snap, mod_index);
   /* Resolve any overlapping deferred zslice/lp/nll state BEFORE lazy_tmp and general-fused-adam,
      since mf_cuda_submit_subphase_direct_locked bypasses mf_adam_ph_check_lazy_for_launch_locked. */
+  uint8_t sc_discard[MF_LP_SC_CAP];
+  uint32_t sc_discard_count = UINT32_C(0);
   if (mf_zslice.count > UINT32_C(0) || mf_lp_sc.count > UINT32_C(0) ||
       mf_lp_vec.active != UINT32_C(0) || mf_lazy_nll.active != UINT32_C(0) ||
       mf_lazy_cast16.active != UINT32_C(0) || mf_lazy_norm_count != UINT32_C(0) ||
@@ -11602,19 +11634,33 @@ static CUresult mf_cuda_adam_ph_try_step_locked(
       }
     }
     if (mf_lp_sc.count > UINT32_C(0)) {
-      for (uint32_t si = UINT32_C(0); si < mf_lp_sc.count; ++si) {
+      const uint32_t sc_n = mf_lp_sc.count;
+      (void)memset(sc_discard, 0, (size_t)sc_n);
+      for (uint32_t si = UINT32_C(0); si < sc_n; ++si) {
         mf_lp_scalar_rec* sc = &mf_lp_sc.entries[si];
         if (sc->active == UINT32_C(0)) {
           continue;
         }
         int hit = 0;
+        int hit_t = 0;
         for (uint32_t ti = UINT32_C(0); ti < tc && hit == 0; ++ti) {
           const uint64_t tb = (uint64_t)cur.numels[ti] * eb;
           if (mf_adam_ranges_overlap(p_ptrs[ti], tb, sc->addr, UINT64_C(4)) != 0 ||
               mf_adam_ranges_overlap(m_ptrs[ti], tb, sc->addr, UINT64_C(4)) != 0 ||
               mf_adam_ranges_overlap(v_ptrs[ti], tb, sc->addr, UINT64_C(4)) != 0 ||
-              mf_adam_ranges_overlap(g_ptrs[ti], tb, sc->addr, UINT64_C(4)) != 0 ||
-              mf_adam_ranges_overlap(t_ptrs[ti], tb, sc->addr, UINT64_C(4)) != 0) {
+              mf_adam_ranges_overlap(g_ptrs[ti], tb, sc->addr, UINT64_C(4)) != 0) {
+            hit = 1;
+          } else if (mf_adam_ranges_overlap(t_ptrs[ti], tb, sc->addr, UINT64_C(4)) != 0) {
+            hit_t = 1;
+          }
+        }
+        if (hit == 0 && hit_t != 0) {
+          if (mf_lp_sc_overlaps_lazy(sc->addr, UINT64_C(4)) == 0 &&
+              mf_adam_range_covered_by_union(sc->addr, UINT64_C(4), t_ptrs, cur.numels, tc, eb) !=
+                  0) {
+            sc_discard[si] = UINT8_C(1);
+            sc_discard_count += UINT32_C(1);
+          } else {
             hit = 1;
           }
         }
@@ -11628,8 +11674,10 @@ static CUresult mf_cuda_adam_ph_try_step_locked(
           }
         }
       }
-      mf_lp_sc_compact();
-      mf_adam_ph_update_flags();
+      if (sc_discard_count == UINT32_C(0)) {
+        mf_lp_sc_compact();
+        mf_adam_ph_update_flags();
+      }
     }
     if (mf_lp_vec.active != UINT32_C(0)) {
       for (uint32_t ti = UINT32_C(0); ti < tc && mf_lp_vec.active != UINT32_C(0); ++ti) {
@@ -11763,26 +11811,24 @@ static CUresult mf_cuda_adam_ph_try_step_locked(
       }
     }
   }
+  uint8_t lt_discard[MF_ADAM_PH_MAX_TENSORS];
+  uint32_t lt_discard_count = UINT32_C(0);
+  uint32_t lt_scan_n = UINT32_C(0);
   if (mf_adam_ph.lazy_count > UINT32_C(0)) {
     const uint64_t eb = mf_adam_elem_bytes(dt);
-    for (uint32_t li = UINT32_C(0); li < mf_adam_ph.lazy_count; ++li) {
+    lt_scan_n = mf_adam_ph.lazy_count;
+    (void)memset(lt_discard, 0, (size_t)lt_scan_n);
+    for (uint32_t li = UINT32_C(0); li < lt_scan_n; ++li) {
       mf_adam_lazy_tmp_rec* lt = &mf_adam_ph.lazy[li];
       if (lt->active == UINT32_C(0)) {
         continue;
       }
       const uint64_t l_bytes = (uint64_t)lt->numel * mf_adam_elem_bytes(lt->elem_dt);
-      int covered_by_new_tmp = 0;
-      for (uint32_t ti = UINT32_C(0); ti < tc; ++ti) {
-        const uint64_t tb = (uint64_t)cur.numels[ti] * eb;
-        if (t_ptrs[ti] <= lt->tmp_ptr && t_ptrs[ti] <= UINT64_MAX - tb &&
-            lt->tmp_ptr <= UINT64_MAX - l_bytes &&
-            t_ptrs[ti] + tb >= lt->tmp_ptr + l_bytes) {
-          covered_by_new_tmp = 1;
-          break;
-        }
-      }
+      const int covered_by_new_tmp =
+          mf_adam_range_covered_by_union(lt->tmp_ptr, l_bytes, t_ptrs, cur.numels, tc, eb);
       if (covered_by_new_tmp != 0) {
-        lt->active = UINT32_C(0);
+        lt_discard[li] = UINT8_C(1);
+        lt_discard_count += UINT32_C(1);
       } else {
         /* Materialize any lazy_tmp overlapped by p/m/v/t (since v is about to change!). */
         int touch = 0;
@@ -11809,15 +11855,33 @@ static CUresult mf_cuda_adam_ph_try_step_locked(
         }
       }
     }
-    mf_adam_ph_compact_lazy();
   }
   /* Allocate step scratch in bn_scratch (written via async H2D for bit10 or fill-i32 fallback). */
   CUdeviceptr step_buf = (CUdeviceptr)0;
   rc = mf_cuda_bn_scratch_locked(context_index, context, (size_t)tc * (size_t)16 + (size_t)256,
                                  &step_buf);
   if (rc != CUDA_SUCCESS) {
+    mf_adam_ph_compact_lazy();
     mf_adam_mod_restore(&snap);
     return mf_cuda_adam_ph_flush_locked(context_index, context);
+  }
+  if (sc_discard_count > UINT32_C(0)) {
+    for (uint32_t si = UINT32_C(0); si < mf_lp_sc.count; ++si) {
+      if (sc_discard[si] != UINT8_C(0)) {
+        mf_lp_sc.entries[si].active = UINT32_C(0);
+      }
+    }
+    mf_lp_sc_compact();
+  }
+  if (lt_discard_count > UINT32_C(0)) {
+    for (uint32_t li = UINT32_C(0); li < lt_scan_n; ++li) {
+      if (lt_discard[li] != UINT8_C(0)) {
+        mf_adam_ph.lazy[li].active = UINT32_C(0);
+      }
+    }
+  }
+  if (lt_scan_n > UINT32_C(0)) {
+    mf_adam_ph_compact_lazy();
   }
   /* Reset pending state now that we commit to fused emission. */
   mf_adam_ph.step_count = UINT32_C(0);
