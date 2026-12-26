@@ -260,8 +260,9 @@ def run_harness(args: argparse.Namespace) -> int:
         mod_match = LOADED_MODULES_RE.search(daemon_output)
         loaded_modules = int(mod_match.group("count")) if mod_match else -1
 
-        if vk_hits < 700:
-            raise RuntimeError(f"expected >= 700 MF_VULKAN_EXECUTION dispatches, observed {vk_hits}")
+        # MT-148 bit10 fuses ResBlock AdamW per-parameter dispatches (700+ -> 693).
+        if vk_hits < 680:
+            raise RuntimeError(f"expected >= 680 MF_VULKAN_EXECUTION dispatches, observed {vk_hits}")
         if cpu_hits != 0:
             raise RuntimeError(f"expected 0 MF_CPU_EXECUTION fallbacks, observed {cpu_hits}")
         if loaded_modules < 0 or loaded_modules > 64:
