@@ -510,7 +510,6 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
   }
   bool has_writable_patched_table = false;
   bool has_bda_table = false;
-  bool has_writable_bda_target = false;
   bool ro_tables_fit_async = true;
   launch_bda_patches_.clear();
   patched_tables_.clear();
@@ -576,9 +575,6 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
       Object* target = nullptr;
       const bool writable = (bda.access_flags & MF_BDA_TABLE_ACCESS_WRITE_V1) != 0U;
       const bool readable = (bda.access_flags & MF_BDA_TABLE_ACCESS_READ_V1) != 0U;
-      if (writable) {
-        has_writable_bda_target = true;
-      }
       mf_shared_status_v1 status =
           resolve_memory(bda.object_id, bda.object_generation, writable, target);
       if (status == MF_SHARED_SUCCESS && readable &&
@@ -684,12 +680,6 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
     }
   }
   if (try_async) {
-    // Seal prior GPU writes before an async BDA launch so UniQueue's HazardTracker
-    // (which tracks explicit SSBO bindings only) cannot skip barriers into/out of
-    // PhysicalStorageBuffer64 targets (e.g. step_add -> fused_adam reading step).
-    if (has_bda_table) {
-      flush_gpu_batch_if_dirty();
-    }
     extra_pin_objects.push_back(module);
     for (Object* pin_obj : extra_pin_objects) {
       const std::uint64_t pid = pin_obj->id;
@@ -699,14 +689,18 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
       }
     }
   }
+  // Async BDA launches use BARRIER_ALL so UniQueue emits intra-batch barriers before
+  // and after indirect PhysicalStorageBuffer64 accesses without splitting the cmdbuf.
+  const backend::LaunchMode async_mode =
+      has_bda_table ? backend::LaunchMode::AsyncBarrierAll : backend::LaunchMode::Async;
   const auto result =
       try_async
           ? (launch_bda_patches_.empty()
                  ? runtime_session_.launch_async(*module->runtime_kernel, arguments, dimensions,
-                                                 process_stop_token(), backend::LaunchMode::Async)
+                                                 process_stop_token(), async_mode)
                  : runtime_session_.launch_async_with_bda_table(
                        *module->runtime_kernel, arguments, dimensions, process_stop_token(),
-                       launch_bda_patches_, backend::LaunchMode::Async))
+                       launch_bda_patches_, async_mode))
           : runtime_session_.launch(*module->runtime_kernel, arguments, dimensions,
                                     process_stop_token());
   if (result.ok() && has_writable_patched_table) {
@@ -782,9 +776,6 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
     gpu_batch_dirty_ = true;
     ++tier_stats_.async_launches;
     pin_guard.active = false;
-    if (has_writable_bda_target) {
-      pending_l2_flush_ = true;
-    }
     if (uses_l2_tier) {
       ++unflushed_l2_launches_;
       unflushed_l2_pinned_bytes_ += launch_l2_pinned_bytes;
