@@ -7908,6 +7908,171 @@ static void test_batch151_bda_table_eviction_safety(const std::string& daemon_bi
   }
 }
 
+static void test_batch163_zero_dma_queued_evict_routing(
+    const std::string& daemon_bin, const std::string& dir, const std::string& cache) {
+  static const char kAddU32PtxB163[] =
+      ".version 9.0\n"
+      ".target sm_70\n"
+      ".address_size 64\n"
+      ".visible .entry add_u32(\n"
+      "  .param .u64 destination,\n"
+      "  .param .u64 left,\n"
+      "  .param .u64 right,\n"
+      "  .param .u32 count\n"
+      ")\n"
+      "{\n"
+      "  .reg .pred %p;\n"
+      "  .reg .b32 %r<10>;\n"
+      "  .reg .b64 %rd<10>;\n"
+      "  ld.param.u64 %rd0, [destination];\n"
+      "  ld.param.u64 %rd1, [left];\n"
+      "  ld.param.u64 %rd2, [right];\n"
+      "  ld.param.u32 %r0, [count];\n"
+      "  mov.u32 %r1, %tid.x;\n"
+      "  mov.u32 %r2, %ctaid.x;\n"
+      "  mov.u32 %r3, %ntid.x;\n"
+      "  mad.lo.u32 %r4, %r2, %r3, %r1;\n"
+      "  setp.ge.u32 %p, %r4, %r0;\n"
+      "  @%p bra done;\n"
+      "  mul.wide.u32 %rd3, %r4, 4;\n"
+      "  add.u64 %rd4, %rd0, %rd3;\n"
+      "  add.u64 %rd5, %rd1, %rd3;\n"
+      "  add.u64 %rd6, %rd2, %rd3;\n"
+      "  ld.global.u32 %r5, [%rd5];\n"
+      "  ld.global.u32 %r6, [%rd6];\n"
+      "  add.u32 %r7, %r5, %r6;\n"
+      "  st.global.u32 [%rd4], %r7;\n"
+      "done:\n"
+      "  ret;\n"
+      "}\n";
+
+  const std::string store = dir + "/b163_zdma_store";
+  const std::string sock =
+      "/tmp/mf_nvme_b163_zdma_" + std::to_string(static_cast<long>(getpid())) + ".sock";
+  const std::string log_path = dir + "/daemon_b163_zdma.log";
+  unlink(sock.c_str());
+
+  pid_t pid = fork();
+  assert(pid >= 0);
+  if (pid == 0) {
+    (void)prctl(PR_SET_PDEATHSIG, SIGTERM);
+    int lfd = open(log_path.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    if (lfd >= 0) {
+      dup2(lfd, STDERR_FILENO);
+      close(lfd);
+    }
+    setenv("METAFLUX_CPU_EXECUTION_MODE", "interpreter", 1);
+    setenv("METAFLUX_NVME_TIER_L1_MIB", "1", 1);
+    setenv("METAFLUX_NVME_TIER_L2_MIB", "128", 1);
+    setenv("METAFLUX_NVME_TIER_MIN_KIB", "64", 1);
+    setenv("METAFLUX_NVME_PREFETCH_SLOTS", "8", 1);
+    setenv("METAFLUX_NVME_MAX_ACTIVE_READERS", "4", 1);
+    setenv("METAFLUX_NVME_MAX_DMA_READERS", "1", 1);
+    setenv("METAFLUX_NVME_MAX_SPILL_MIB", "1", 1);
+    setenv("METAFLUX_NVME_CALIBRATE", "0", 1);
+    setenv("METAFLUX_NVME_COMPRESS", "0", 1);
+    execl(daemon_bin.c_str(), daemon_bin.c_str(), "--socket", sock.c_str(),
+          "--nvme-auto", "--nvme-dir", store.c_str(), "--nvme-cache-dir", cache.c_str(),
+          static_cast<char*>(nullptr));
+    _exit(127);
+  }
+
+#ifdef PR_SET_PTRACER
+  (void)prctl(PR_SET_PTRACER, static_cast<unsigned long>(pid), 0, 0, 0);
+#endif
+
+  {
+    WireClient client;
+    client.connect_and_register(sock);
+    auto art = client.register_ptx_artifact(kAddU32PtxB163, sizeof(kAddU32PtxB163) - 1U);
+    auto mod = client.load_module(art.first, art.second);
+
+    constexpr size_t kLayers = 16U;
+    constexpr size_t kSlabBytes = 16U * 1024U * 1024U;
+    constexpr uint32_t kElemCount = 16U;
+    auto tmp_buf = client.alloc_device(4096U);
+
+    std::vector<uint32_t> host_buf(kSlabBytes / sizeof(uint32_t), 0U);
+    std::vector<std::pair<uint64_t, uint64_t>> weights(kLayers);
+    std::vector<std::pair<uint64_t, uint64_t>> fwd_args(kLayers);
+    for (size_t i = 0U; i < kLayers; ++i) {
+      weights[i] = client.alloc_device(kSlabBytes);
+      std::fill(host_buf.begin(), host_buf.end(), static_cast<uint32_t>(0x16300000U + i));
+      assert(client.direct_copy(weights[i].first, weights[i].second,
+                                reinterpret_cast<uintptr_t>(host_buf.data()), 0U, kSlabBytes,
+                                true) == kStatusSuccess);
+      fwd_args[i] = client.register_add_arg_block(tmp_buf, weights[i], weights[i], kElemCount);
+    }
+
+    // Train sequential prefetch so W[0] enqueues deep lookahead across L3-resident W[1..7].
+    for (size_t i = 0U; i < kLayers; ++i) {
+      client.launch_kernel(mod, fwd_args[i]);
+    }
+
+    // Queue launch(W[0]) + free(W[7..4]) back-to-back asynchronously with MAX_ACTIVE_READERS=4
+    // and MAX_DMA_READERS=1: W[1..3] stay alive to absorb any DMA already started while
+    // W[0] loads from L3, so invalidated W[7..4] remain kQueued or blocked on dma_cv_
+    // (kLoading, dma_started=false -> skip_dma) and must route to l3_prefetch_queued_evicts
+    // rather than l3_prefetch_cancels.
+    std::vector<uint64_t> pending_reqs;
+    pending_reqs.reserve(5U);
+    pending_reqs.push_back(client.submit_launch_async(mod, fwd_args[0]));
+    for (size_t idx = 7U; idx >= 4U; --idx) {
+      pending_reqs.push_back(client.submit_free_async(weights[idx].first, weights[idx].second));
+    }
+    for (uint64_t req_id : pending_reqs) {
+      RingDescriptor c = client.comp.consume();
+      assert(c.request_id == req_id);
+      assert(static_cast<int32_t>(c.arguments[0]) == kStatusSuccess);
+    }
+    for (size_t idx = 7U; idx >= 4U; --idx) {
+      client.release_arg_block(fwd_args[idx].first, fwd_args[idx].second);
+    }
+
+    // Verify surviving W[0..3] remain intact.
+    std::fill(host_buf.begin(), host_buf.begin() + kElemCount, 0U);
+    for (size_t idx = 0U; idx <= 3U; ++idx) {
+      assert(client.direct_copy(weights[idx].first, weights[idx].second,
+                                reinterpret_cast<uintptr_t>(host_buf.data()), 0U,
+                                kElemCount * sizeof(uint32_t), false) == kStatusSuccess);
+      assert(host_buf[0] == static_cast<uint32_t>(0x16300000U + idx));
+    }
+
+    for (size_t i = 0U; i < kLayers; ++i) {
+      if (i >= 4U && i <= 7U) {
+        continue;
+      }
+      client.release_arg_block(fwd_args[i].first, fwd_args[i].second);
+      client.free_device(weights[i].first, weights[i].second);
+    }
+    client.free_device(tmp_buf.first, tmp_buf.second);
+    client.unload_module(mod.first, mod.second);
+    client.release_artifact(art.first, art.second);
+    client.close_all();
+  }
+
+  kill(pid, SIGTERM);
+  int st = 0;
+  assert(waitpid(pid, &st, 0) == pid);
+  assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+  unlink(sock.c_str());
+
+  const std::string log_text = read_file_text(log_path);
+  const uint64_t pf_enq = sum_log_metric(log_text, "l3_prefetch_enqueued=");
+  const uint64_t pf_cancels = sum_log_metric(log_text, "l3_prefetch_cancels=");
+  const uint64_t pf_qevicts = sum_log_metric(log_text, "l3_prefetch_queued_evicts=");
+  std::fprintf(stderr, "  [b163-zdma] pf_enq=%llu pf_hits=%llu pf_cancels=%llu pf_queued_evicts=%llu\n",
+               static_cast<unsigned long long>(pf_enq),
+               static_cast<unsigned long long>(sum_log_metric(log_text, "l3_prefetch_hits=")),
+               static_cast<unsigned long long>(pf_cancels),
+               static_cast<unsigned long long>(pf_qevicts));
+  assert(pf_enq >= 2U);
+  assert(pf_qevicts > 0U);
+  assert(pf_qevicts > pf_cancels);
+  std::printf(
+      "  [ok] batch163 zero-DMA / kQueued invalidate routing to l3_prefetch_queued_evicts passed\n");
+}
+
 int main(int argc, char** argv) {
   assert(argc >= 2);
   const std::string daemon_bin = argv[1];
@@ -8078,6 +8243,9 @@ int main(int argc, char** argv) {
 
   /* 28. Verify Batch 151 eviction-safe BDA_TABLE_V1 resolver across L1/L2/L3 NVMe evictions. */
   test_batch151_bda_table_eviction_safety(daemon_bin, dir, cache);
+
+  /* 29. Verify Batch 163 zero-DMA skip_dma / kQueued invalidate routing to queued_evicts. */
+  test_batch163_zero_dma_queued_evict_routing(daemon_bin, dir, cache);
 
   std::error_code ec;
   fs::remove_all(dir, ec);

@@ -662,6 +662,7 @@ struct PrefetchSlot final {
   std::uint64_t logical_bytes = 0U;
   std::uint64_t enqueue_seq = 0U;
   bool cancelled = false;
+  bool dma_started = false;
   L2SlabPool::Entry entry;
 };
 

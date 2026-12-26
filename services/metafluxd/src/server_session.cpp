@@ -279,6 +279,7 @@ void NvmePrefetcher::shutdown() noexcept {
     slot.logical_bytes = 0U;
     slot.enqueue_seq = 0U;
     slot.cancelled = false;
+    slot.dma_started = false;
   }
   reserved_bytes_ = 0U;
   active_slots_.store(0U, std::memory_order_release);
@@ -341,6 +342,7 @@ bool NvmePrefetcher::enqueue(std::uint64_t object_id, std::uint32_t generation,
     slot.logical_bytes = logical_bytes;
     slot.enqueue_seq = ++next_seq_;
     slot.cancelled = false;
+    slot.dma_started = false;
     slot.entry = std::move(entry);
     reserved_bytes_ += logical_bytes;
     active_slots_.fetch_add(1U, std::memory_order_release);
@@ -401,6 +403,7 @@ NvmePrefetcher::ClaimStatus NvmePrefetcher::try_claim(
       s.logical_bytes = 0U;
       s.enqueue_seq = 0U;
       s.cancelled = false;
+      s.dma_started = false;
       reserved_bytes_ = (reserved_bytes_ >= bytes) ? (reserved_bytes_ - bytes) : 0U;
       active_slots_.fetch_sub(1U, std::memory_order_release);
       return ClaimStatus::kReady;
@@ -416,6 +419,7 @@ NvmePrefetcher::ClaimStatus NvmePrefetcher::try_claim(
       s.logical_bytes = 0U;
       s.enqueue_seq = 0U;
       s.cancelled = false;
+      s.dma_started = false;
       reserved_bytes_ = (reserved_bytes_ >= bytes) ? (reserved_bytes_ - bytes) : 0U;
       active_slots_.fetch_sub(1U, std::memory_order_release);
       return ClaimStatus::kQueued;
@@ -431,6 +435,7 @@ NvmePrefetcher::ClaimStatus NvmePrefetcher::try_claim(
     s.logical_bytes = 0U;
     s.enqueue_seq = 0U;
     s.cancelled = false;
+    s.dma_started = false;
     reserved_bytes_ = (reserved_bytes_ >= bytes) ? (reserved_bytes_ - bytes) : 0U;
     active_slots_.fetch_sub(1U, std::memory_order_release);
     return ClaimStatus::kMiss;
@@ -460,6 +465,7 @@ void NvmePrefetcher::reap_failed(std::array<L2SlabPool::Entry, kMaxSlots>& out_r
       s.logical_bytes = 0U;
       s.enqueue_seq = 0U;
       s.cancelled = false;
+      s.dma_started = false;
       reserved_bytes_ = (reserved_bytes_ >= bytes) ? (reserved_bytes_ - bytes) : 0U;
       active_slots_.fetch_sub(1U, std::memory_order_release);
     }
@@ -535,6 +541,7 @@ bool NvmePrefetcher::evict_stale_slot(std::span<const std::uint64_t> keep_ids,
   s.logical_bytes = 0U;
   s.enqueue_seq = 0U;
   s.cancelled = false;
+  s.dma_started = false;
   reserved_bytes_ = (reserved_bytes_ >= bytes) ? (reserved_bytes_ - bytes) : 0U;
   active_slots_.fetch_sub(1U, std::memory_order_release);
   return true;
@@ -610,7 +617,9 @@ bool NvmePrefetcher::evict_one_slot(L2SlabPool::Entry& out_reclaimed,
     }
   }
   const std::uint64_t bytes = s.logical_bytes;
-  if (initial_state == PrefetchState::kQueued) {
+  const bool dma_started = s.dma_started;
+  if (initial_state == PrefetchState::kQueued ||
+      (initial_state == PrefetchState::kLoading && !dma_started)) {
     if (out_queued_evicts != nullptr) {
       ++(*out_queued_evicts);
     }
@@ -624,6 +633,7 @@ bool NvmePrefetcher::evict_one_slot(L2SlabPool::Entry& out_reclaimed,
   s.logical_bytes = 0U;
   s.enqueue_seq = 0U;
   s.cancelled = false;
+  s.dma_started = false;
   reserved_bytes_ = (reserved_bytes_ >= bytes) ? (reserved_bytes_ - bytes) : 0U;
   active_slots_.fetch_sub(1U, std::memory_order_release);
   return true;
@@ -659,6 +669,7 @@ void NvmePrefetcher::invalidate(std::uint64_t object_id, std::uint32_t generatio
     }
     const PrefetchState state = s.state;
     const bool was_cancelled = s.cancelled;
+    const bool dma_started = s.dma_started;
     const std::uint64_t bytes = s.logical_bytes;
     if (out_reclaimed_count < kMaxSlots) {
       out_reclaimed[out_reclaimed_count++] = std::move(s.entry);
@@ -671,12 +682,14 @@ void NvmePrefetcher::invalidate(std::uint64_t object_id, std::uint32_t generatio
     s.logical_bytes = 0U;
     s.enqueue_seq = 0U;
     s.cancelled = false;
+    s.dma_started = false;
     reserved_bytes_ = (reserved_bytes_ >= bytes) ? (reserved_bytes_ - bytes) : 0U;
     active_slots_.fetch_sub(1U, std::memory_order_release);
     if (was_cancelled) {
-      if (state == PrefetchState::kQueued) {
-        // Unstarted kQueued eviction wastes zero NVMe DMA; track separately from real cancels
-        // so it does not falsely trigger wide-prefetch cooldown/backoff.
+      if (state == PrefetchState::kQueued || !dma_started) {
+        // Unstarted kQueued or zero-DMA skip_dma cancellation wastes zero NVMe DMA;
+        // track separately from real cancels so it does not falsely trigger
+        // wide-prefetch cooldown/backoff.
         if (out_queued_evicts != nullptr) {
           ++(*out_queued_evicts);
         }
@@ -713,6 +726,7 @@ void NvmePrefetcher::cancel_all(std::array<L2SlabPool::Entry, kMaxSlots>& out_re
     }
     const PrefetchState state = s.state;
     const bool was_cancelled = s.cancelled;
+    const bool dma_started = s.dma_started;
     const std::uint64_t bytes = s.logical_bytes;
     if (out_reclaimed_count < kMaxSlots) {
       out_reclaimed[out_reclaimed_count++] = std::move(s.entry);
@@ -725,10 +739,11 @@ void NvmePrefetcher::cancel_all(std::array<L2SlabPool::Entry, kMaxSlots>& out_re
     s.logical_bytes = 0U;
     s.enqueue_seq = 0U;
     s.cancelled = false;
+    s.dma_started = false;
     reserved_bytes_ = (reserved_bytes_ >= bytes) ? (reserved_bytes_ - bytes) : 0U;
     active_slots_.fetch_sub(1U, std::memory_order_release);
     if (was_cancelled) {
-      if (state == PrefetchState::kQueued) {
+      if (state == PrefetchState::kQueued || !dma_started) {
         if (out_queued_evicts != nullptr) {
           ++(*out_queued_evicts);
         }
@@ -831,8 +846,11 @@ void NvmePrefetcher::worker_loop() noexcept {
     if (!skip_dma) {
       // Avoid issuing wasted DMA if the slot was cancelled while waiting for a DMA permit.
       std::lock_guard<std::mutex> lock(mu_);
-      if (stop_ || slots_[chosen].cancelled) {
+      if (stop_ || slots_[chosen].cancelled || supervisor_ == nullptr || dst_ptr == nullptr ||
+          logical_bytes == 0U) {
         skip_dma = true;
+      } else {
+        slots_[chosen].dma_started = true;
       }
     }
     bool ok = false;
