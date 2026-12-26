@@ -4442,6 +4442,7 @@ mf_shared_status_v1 Session::ensure_object_resident(
       object.memory_tier == MemoryTier::kNone) {
     return MF_SHARED_SUCCESS;
   }
+  const bool suppress_predictors = multi_tensor_launch && (arg_slot == UINT8_C(255));
   reap_completed_spills();
   ++tier_clock_;
   object.tier_lru_tick = for_write ? (tier_clock_ + UINT64_C(8)) : tier_clock_;
@@ -4627,7 +4628,7 @@ mf_shared_status_v1 Session::ensure_object_resident(
         }
       }
     }
-    if (!discard_contents && object.memory_tier == MemoryTier::kL2ZeroCopy &&
+    if (!suppress_predictors && !discard_contents && object.memory_tier == MemoryTier::kL2ZeroCopy &&
         object.tier_touch_count <= 2U && sz >= nvme_policy_.min_tier_bytes &&
         (object.nvme_spilled || object.l3_confirmed_stride != 0)) {
       const std::uint32_t cur_slot_idx =
@@ -4786,7 +4787,7 @@ mf_shared_status_v1 Session::ensure_object_resident(
       l2_used_bytes_ += sz;
       track_l2_enter(&object);
       ++tier_stats_.nvme_zero_elided_reads;
-      if (sz >= nvme_policy_.min_tier_bytes) {
+      if (!suppress_predictors && sz >= nvme_policy_.min_tier_bytes) {
         const std::uint32_t cur_slot_idx =
             metaflux::backend::SlotTable<std::unique_ptr<Object>>::decode_index(object.id);
         std::int64_t active_stride = 0;
@@ -4845,7 +4846,7 @@ mf_shared_status_v1 Session::ensure_object_resident(
         if (l2_used_bytes_ + nvme_prefetcher_.reserved_bytes() > nvme_policy_.l2_budget_bytes) {
           evict_l2_to_l3(0U, object.id);
         }
-        if (sz >= nvme_policy_.min_tier_bytes) {
+        if (!suppress_predictors && sz >= nvme_policy_.min_tier_bytes) {
           const std::uint32_t cur_slot_idx =
               metaflux::backend::SlotTable<std::unique_ptr<Object>>::decode_index(object.id);
           std::int64_t active_stride = 0;
@@ -4891,8 +4892,8 @@ mf_shared_status_v1 Session::ensure_object_resident(
         std::max<std::uint64_t>(nvme_policy_.min_tier_bytes,
                                 nvme_policy_.l2_budget_bytes / UINT64_C(16));
     std::uint64_t prev_nvme_obj_id = 0U;
-    if (!for_write && !object.nvme_dirty && !object.nvme_mutated_after_spill &&
-        sz >= nvme_policy_.min_tier_bytes &&
+    if (!suppress_predictors && !for_write && !object.nvme_dirty &&
+        !object.nvme_mutated_after_spill && sz >= nvme_policy_.min_tier_bytes &&
         (!has_large_tiered_objects_ || sz >= markov_min_bytes)) {
       prev_nvme_obj_id = last_nvme_obj_id_;
       if (last_nvme_obj_id_ != 0U && last_nvme_obj_id_ != object.id) {
@@ -4913,8 +4914,10 @@ mf_shared_status_v1 Session::ensure_object_resident(
         metaflux::backend::SlotTable<std::unique_ptr<Object>>::decode_index(object.id);
     std::int64_t active_stride = 0;
     std::uint32_t active_streak = 0U;
-    update_l3_stride_detector(object, cur_slot_idx, for_write, arg_slot, multi_tensor_launch,
-                              active_stride, active_streak);
+    if (!suppress_predictors) {
+      update_l3_stride_detector(object, cur_slot_idx, for_write, arg_slot, multi_tensor_launch,
+                                active_stride, active_streak);
+    }
 
     L2SlabPool::Entry entry;
     const NvmePrefetcher::ClaimStatus claim_st = try_claim_prefetch(object.id, obj_gen, entry);
@@ -4977,7 +4980,8 @@ mf_shared_status_v1 Session::ensure_object_resident(
     track_l2_enter(&object);
     ++tier_stats_.l3_loads;
 
-    if (out_deferred_prefetch != nullptr) {
+    if (!suppress_predictors) {
+      if (out_deferred_prefetch != nullptr) {
       *out_deferred_prefetch = DeferredPrefetch{
           .slot_idx = cur_slot_idx,
           .object_id = object.id,
@@ -4988,9 +4992,10 @@ mf_shared_status_v1 Session::ensure_object_resident(
           .allow_markov = !for_write,
           .valid = true,
       };
-    } else {
-      maybe_schedule_prefetch(cur_slot_idx, object.id, active_stride, active_streak,
-                              /*allow_markov=*/!for_write, prev_nvme_obj_id);
+      } else {
+        maybe_schedule_prefetch(cur_slot_idx, object.id, active_stride, active_streak,
+                                /*allow_markov=*/!for_write, prev_nvme_obj_id);
+      }
     }
     return MF_SHARED_SUCCESS;
   }

@@ -6534,7 +6534,7 @@ static void test_batch135_v6_s122_s224_se5s224_and_nt() {
   verify_mode_nt_and_corrupt(zero_chunks_0_3(make_f32_probs(kBytes, p_s224, 0.0f, true)),
                              codec::Mode::kFp32Exp8S224, false, 21U);
   verify_mode_nt_and_corrupt(zero_chunks_0_3(make_u16_probs(kBytes, p_s224, 0.0f, true)),
-                             codec::Mode::kU16Exp8Rans7, false, codec::detail::kRans7HeaderBytes);
+                             codec::Mode::kU16Exp8S224, false, 21U);
   {
     std::vector<uint8_t> fp16_z(kBytes);
     for (size_t i = 0U; i < kBytes; i += 2U) {
@@ -6853,14 +6853,14 @@ static void test_batch140_v8_exp8_cas4_and_pack7b() {
       if (p01(rng) >= 0.25f) std::memcpy(b_zm.data() + i, &h, 2U);
     }
     verify_mode(zero_chunks_0_3(b_dense), codec::Mode::kU16Exp8Cas4, false, 35.0);
-    verify_mode(zero_chunks_0_3(b_zm), codec::Mode::kU16Exp8Rans7, true, 48.0);
+    verify_mode(zero_chunks_0_3(b_zm), codec::Mode::kU16Exp8Cas4, true, 48.0);
     std::uniform_real_distribution<float> uneg(-1.0f, -1e-3f);
     std::vector<uint8_t> b_neg(256U * 1024U, 0U);
     for (size_t i = 0U; i + 2U <= b_neg.size(); i += 2U) {
       const uint16_t h = to_bf16(uneg(rng));
       std::memcpy(b_neg.data() + i, &h, 2U);
     }
-    verify_mode(b_neg, codec::Mode::kU16Exp8Rans7, false, 40.0);
+    verify_mode(b_neg, codec::Mode::kU16Exp8Cas4, false, 40.0);
   }
   // 3. Direct scalar pack7b/unpack7b and exp8_cas4_encode/unpack block roundtrip + truncation.
   {
@@ -7084,15 +7084,21 @@ static void test_batch144_rans7() {
     }
     assert(!codec::decompress(comp.data(), static_cast<size_t>(cr.exact_comp_bytes - 1U),
                               dec_slab.data(), raw.size()));
-    // Reject corrupted frequency sum (!= 128) and freq > 127.
+    // Reject corrupted header table (rANS7 freq sum!=128/freq>127; Exp8S224 duplicate top21).
     codec::Header hdr{};
     std::memcpy(&hdr, comp.data(), sizeof(hdr));
     const size_t th = sizeof(hdr) + (hdr.chunk_count + 7U) / 8U;
     std::vector<uint8_t> bad(comp.data(), comp.data() + cr.exact_comp_bytes);
-    bad[th + 1U] = static_cast<uint8_t>(bad[th + 1U] + 1U);
-    assert(!codec::decompress(bad.data(), bad.size(), dec_slab.data(), raw.size()));
-    bad[th + 1U] = 128U;
-    assert(!codec::decompress(bad.data(), bad.size(), dec_slab.data(), raw.size()));
+    if (want_mode >= codec::Mode::kFp32Rans7 && want_mode <= codec::Mode::kU16Exp8Rans7) {
+      bad[th + 1U] = static_cast<uint8_t>(bad[th + 1U] + 1U);
+      assert(!codec::decompress(bad.data(), bad.size(), dec_slab.data(), raw.size()));
+      bad[th + 1U] = 128U;
+      assert(!codec::decompress(bad.data(), bad.size(), dec_slab.data(), raw.size()));
+    } else if (want_mode == codec::Mode::kU16Exp8S224) {
+      bad[th + 1U] = bad[th];
+      const bool ok_dup = codec::decompress(bad.data(), bad.size(), dec_slab.data(), raw.size());
+      assert(!ok_dup || std::memcmp(raw.data(), dec_slab.data(), raw.size()) != 0);
+    }
   };
 
   // 1. All 4 rANS7 modes (31..34) with odd tails, unseen outliers, and zero-mask.
@@ -7125,7 +7131,7 @@ static void test_batch144_rans7() {
     verify_rans7(h_u005, codec::Mode::kU16Rans7, false, 17.0);
     verify_rans7(f_ramp, codec::Mode::kFp32Exp8Rans7, false, 21.0);
     verify_rans7(h_ln, codec::Mode::kU16Exp8Rans7, false, 45.5);
-    verify_rans7(b_u005, codec::Mode::kU16Exp8Rans7, false, 34.5);
+    verify_rans7(b_u005, codec::Mode::kU16Exp8S224, false, 34.0);
     verify_rans7(h_relu, codec::Mode::kU16Rans7, true, 60.0);
   }
 
@@ -7188,6 +7194,107 @@ static void test_batch144_rans7() {
     bad_st[0] = 255U;
     assert(!codec::detail::rans7_decode<3>(nullptr, p0, sgn, sm, bad_st, rptr, rsz, esc, en, tbl,
                                            kN, out, false));
+    // Reject en>=1 / esc_total==0 escape truncation across Phase A (kN=512) and Phase C (kN=128).
+    assert(en >= 1U);
+    assert(!codec::detail::rans7_decode<3>(nullptr, p0, sgn, sm, init_st, rptr, rsz, esc, 0U, tbl,
+                                           kN, out, false));
+    {
+      constexpr size_t kN1 = 128U;
+      std::vector<uint8_t> src1(kN1 * 2U, 0U);
+      std::array<uint32_t, 256> cnt1{};
+      for (size_t i = 0U; i < kN1; ++i) {
+        const uint8_t e8 = (i == 0U) ? 100U : 250U;
+        src1[i * 2U] = static_cast<uint8_t>((i & 0x7FU) | ((e8 & 1U) << 7U));
+        src1[i * 2U + 1U] = static_cast<uint8_t>(e8 >> 1U);
+        if (i != 0U) ++cnt1[e8];
+      }
+      codec::detail::Rans7Table tbl1{};
+      assert(codec::detail::build_rans7_table(cnt1, 256U, static_cast<uint32_t>(kN1 - 1U), tbl1));
+      assert(codec::detail::build_rans7_decode_luts(tbl1.base_sym, tbl1.freq, tbl1));
+      alignas(64) uint8_t p0_1[kN1 + 64U]{}, sgn_1[kN1 / 8U + 64U]{};
+      alignas(64) uint8_t rbuf_1[codec::kChunkBytes + 512U]{}, esc_1[kN1 + 64U]{};
+      uint16_t init_st_1[128]{};
+      uint32_t sm_1 = 0U;
+      size_t en_1 = 0U;
+      uint8_t* rptr_1 = nullptr;
+      assert(codec::detail::rans7_encode<3>(src1.data(), kN1, tbl1, p0_1, nullptr, sgn_1, sm_1,
+                                            init_st_1, rbuf_1, sizeof(rbuf_1), rptr_1, esc_1, kN1,
+                                            en_1));
+      const size_t rsz_1 = static_cast<size_t>((rbuf_1 + sizeof(rbuf_1) - 64U) - rptr_1);
+      assert(en_1 == 1U && rsz_1 <= 128U);
+      alignas(64) uint8_t out_1[kN1 * 2U]{};
+      assert(codec::detail::rans7_decode<3>(nullptr, p0_1, sgn_1, sm_1, init_st_1, rptr_1, rsz_1,
+                                            esc_1, en_1, tbl1, kN1, out_1, false));
+      assert(std::memcmp(src1.data(), out_1, kN1 * 2U) == 0);
+      assert(!codec::detail::rans7_decode<3>(nullptr, p0_1, sgn_1, sm_1, init_st_1, rptr_1, rsz_1,
+                                             esc_1, 0U, tbl1, kN1, out_1, false));
+      // Full codec::decompress wire path: 1-chunk kU16Exp8Rans7 with 1 escape truncated to esc_n=0.
+      {
+        constexpr size_t kRawBytes = codec::kChunkBytes;
+        constexpr size_t kElems = kRawBytes / 2U;
+        std::vector<uint8_t> raw1(kRawBytes, 0U);
+        std::array<uint32_t, 256> cnt_w{};
+        for (size_t i = 0U; i < kElems; ++i) {
+          const uint8_t e8 = (i == 17U) ? 100U : 250U;
+          raw1[i * 2U] = static_cast<uint8_t>((i & 0x7FU) | ((e8 & 1U) << 7U));
+          raw1[i * 2U + 1U] = static_cast<uint8_t>(e8 >> 1U);
+          if (i != 17U) ++cnt_w[e8];
+        }
+        codec::detail::Rans7Table tbl_w{};
+        assert(codec::detail::build_rans7_table(cnt_w, 256U, static_cast<uint32_t>(kElems - 1U),
+                                                tbl_w));
+        assert(codec::detail::build_rans7_decode_luts(tbl_w.base_sym, tbl_w.freq, tbl_w));
+        std::vector<uint8_t> p0_w((kElems / 64U) * 56U, 0U), sgn_w(kElems / 8U, 0U);
+        std::vector<uint8_t> rbuf_w(kRawBytes + 512U, 0U), esc_w(kElems, 0U);
+        uint16_t init_st_w[128]{};
+        uint32_t sm_w = 0U;
+        size_t en_w = 0U;
+        uint8_t* rptr_w = nullptr;
+        assert(codec::detail::rans7_encode<3>(raw1.data(), kElems, tbl_w, p0_w.data(), nullptr,
+                                              sgn_w.data(), sm_w, init_st_w, rbuf_w.data(),
+                                              rbuf_w.size(), rptr_w, esc_w.data(), kElems, en_w));
+        const size_t rsz_w =
+            static_cast<size_t>((rbuf_w.data() + rbuf_w.size() - 64U) - rptr_w);
+        assert(en_w == 1U && sm_w == codec::kSignModeAllPos);
+        std::vector<uint8_t> wire;
+        wire.resize(sizeof(codec::Header) + 1U + codec::detail::kRans7HeaderBytes, 0U);
+        const size_t th_off = sizeof(codec::Header) + 1U;
+        wire[th_off] = tbl_w.base_sym;
+        std::memcpy(wire.data() + th_off + 1U, tbl_w.freq, 64U);
+        const uint32_t rsz32 = static_cast<uint32_t>(rsz_w);
+        const uint32_t ew_ok = (sm_w << codec::kSignModeShift) | static_cast<uint32_t>(en_w);
+        const size_t ch0_off = wire.size();
+        wire.resize(ch0_off + 8U);
+        std::memcpy(wire.data() + ch0_off, &rsz32, 4U);
+        std::memcpy(wire.data() + ch0_off + 4U, &ew_ok, 4U);
+        wire.insert(wire.end(), p0_w.begin(), p0_w.end());
+        const auto* st_bytes = reinterpret_cast<const uint8_t*>(init_st_w);
+        wire.insert(wire.end(), st_bytes, st_bytes + codec::detail::kRans7StateBytes);
+        wire.insert(wire.end(), rptr_w, rptr_w + rsz_w);
+        wire.insert(wire.end(), esc_w.data(), esc_w.data() + en_w);
+        codec::Header h1{};
+        h1.magic = codec::kMagic;
+        h1.version = codec::kVersion;
+        h1.mode = static_cast<uint8_t>(codec::Mode::kU16Exp8Rans7);
+        h1.chunk_shift = static_cast<uint8_t>(codec::kChunkShift);
+        h1.flags = 0U;
+        h1.chunk_count = 1U;
+        h1.raw_bytes = kRawBytes;
+        h1.comp_bytes = wire.size();
+        std::memcpy(wire.data(), &h1, sizeof(h1));
+        codec::CompSlab d1;
+        assert(d1.ensure(kRawBytes));
+        assert(codec::decompress(wire.data(), wire.size(), d1.data(), kRawBytes));
+        assert(std::memcmp(raw1.data(), d1.data(), kRawBytes) == 0);
+        // Truncate the single escape byte and patch esc_n=0: MUST return false!
+        std::vector<uint8_t> bad1(wire.data(), wire.data() + wire.size() - en_w);
+        const uint32_t ew_zero = sm_w << codec::kSignModeShift;
+        std::memcpy(bad1.data() + ch0_off + 4U, &ew_zero, 4U);
+        h1.comp_bytes = bad1.size();
+        std::memcpy(bad1.data(), &h1, sizeof(h1));
+        assert(!codec::decompress(bad1.data(), bad1.size(), d1.data(), kRawBytes));
+      }
+    }
   }
 
   std::printf("  [ok] batch144 rANS7 (modes 31..34) & cross-impl checks passed\n");

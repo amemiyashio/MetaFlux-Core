@@ -148,7 +148,7 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
         }
       }
       const auto slot_tag =
-          static_cast<std::uint8_t>(std::min<std::size_t>(unique_refs.size(), 255U));
+          static_cast<std::uint8_t>(std::min<std::size_t>(unique_refs.size(), 254U));
       unique_refs.push_back(
           UniqueBufRef{memory, writable, readable, discard_ok, false, slot_tag, {}});
     };
@@ -279,20 +279,31 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
                          });
       }
     }
-    const std::size_t target_n =
-        std::min<std::size_t>(markov_cands.size(), LaunchGroupMarkov::kMaxTargets);
-    for (std::size_t tidx = 0U; tidx < target_n; ++tidx) {
-      if (markov_cands[tidx].writable) {
-        launch_group_write_mask |= (UINT32_C(1) << tidx);
+    // Oversized BDA_TABLE_V1 launches (> kMaxTargets tiered objects, e.g., batched AdamW)
+    // cannot be represented in LaunchGroupMarkov and would poison its history and the
+    // 8-entry stride_streams_ table with per-tensor arg_slots. Keep predictors untouched
+    // and stream Phase 1c L3 reads in parallel strictly inside l2_budget_bytes.
+    const bool oversized_bda_batch =
+        (bda_header != nullptr && tiered_non_discard_count > LaunchGroupMarkov::kMaxTargets);
+    if (oversized_bda_batch) {
+      pending_post_launch_prefetch_.cur_target_count = 0U;
+    } else {
+      const std::size_t target_n =
+          std::min<std::size_t>(markov_cands.size(), LaunchGroupMarkov::kMaxTargets);
+      for (std::size_t tidx = 0U; tidx < target_n; ++tidx) {
+        if (markov_cands[tidx].writable) {
+          launch_group_write_mask |= (UINT32_C(1) << tidx);
+        }
+        pending_post_launch_prefetch_.cur_targets[tidx] = markov_cands[tidx].id;
+        pending_post_launch_prefetch_.cur_target_arg_slots[tidx] = markov_cands[tidx].arg_slot;
       }
-      pending_post_launch_prefetch_.cur_targets[tidx] = markov_cands[tidx].id;
-      pending_post_launch_prefetch_.cur_target_arg_slots[tidx] = markov_cands[tidx].arg_slot;
+      pending_post_launch_prefetch_.cur_target_count = target_n;
     }
-    pending_post_launch_prefetch_.cur_target_count = target_n;
     const bool multi_tensor_launch = (tiered_non_discard_count > 1U);
     auto resolve_ref_phase1 = [&](UniqueBufRef& ref) -> mf_shared_status_v1 {
+      const std::uint8_t eff_arg_slot = oversized_bda_batch ? UINT8_C(255) : ref.arg_slot;
       const mf_shared_status_v1 res = ensure_object_resident(
-          *ref.object, ref.writable, ref.discard_ok, &ref.deferred_prefetch, ref.arg_slot,
+          *ref.object, ref.writable, ref.discard_ok, &ref.deferred_prefetch, eff_arg_slot,
           multi_tensor_launch);
       if (res != MF_SHARED_SUCCESS) {
         return res;
@@ -307,6 +318,61 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
       out_pinned_ids.push_back(ref.object->id);
       ref.resolved = true;
       return MF_SHARED_SUCCESS;
+    };
+    auto enqueue_bda_phase1c_lookahead = [&](std::size_t start_idx,
+                                             std::uint64_t self_reserve) noexcept {
+      if (bda_header == nullptr || observer_ || nvme_supervisor_ == nullptr ||
+          nvme_prefetch_slots_ == 0U || unique_refs.size() <= 1U) {
+        return;
+      }
+      const std::size_t max_pf_slots =
+          std::min<std::size_t>(nvme_prefetch_slots_, NvmePrefetcher::kMaxSlots);
+      if (nvme_prefetcher_.active_slot_count() >= max_pf_slots) {
+        return;
+      }
+      const std::size_t scan_limit =
+          std::min<std::size_t>(unique_refs.size(), start_idx + max_pf_slots * 2U);
+      for (std::size_t j = start_idx; j < scan_limit; ++j) {
+        if (nvme_prefetcher_.enabled() && nvme_prefetcher_.active_slot_count() >= max_pf_slots) {
+          break;
+        }
+        const UniqueBufRef& ahead = unique_refs[j];
+        if (ahead.resolved || ahead.discard_ok || ahead.object == nullptr ||
+            !ahead.object->alive || ahead.object->kind != ObjectKind::kDeviceMemory ||
+            ahead.object->memory_tier != MemoryTier::kL3Nvme || !ahead.object->nvme_spilled ||
+            ahead.object->nvme_zero_backed || ahead.object->nvme_spill_in_flight ||
+            ahead.object->tier_pin_count != 0U ||
+            ahead.object->logical_byte_size < nvme_policy_.min_tier_bytes ||
+            ahead.object->logical_byte_size > nvme_policy_.l2_budget_bytes) {
+          continue;
+        }
+        const auto gen = static_cast<std::uint32_t>(ahead.object->generation);
+        if (nvme_prefetcher_.has_object(ahead.object->id, gen)) {
+          continue;
+        }
+        if (l2_used_bytes_ + nvme_prefetcher_.reserved_bytes() + self_reserve +
+                ahead.object->logical_byte_size >
+            nvme_policy_.l2_budget_bytes) {
+          break;
+        }
+        if (!nvme_prefetcher_.enabled()) {
+          nvme_prefetcher_.start(nvme_supervisor_, view_id_.daemon_incarnation, process_session_id_,
+                                 nvme_prefetch_slots_);
+          if (!nvme_prefetcher_.enabled()) {
+            break;
+          }
+        }
+        L2SlabPool::Entry pf_entry;
+        if (!acquire_l2_entry(ahead.object->logical_byte_size, pf_entry)) {
+          break;
+        }
+        if (nvme_prefetcher_.enqueue(ahead.object->id, gen, ahead.object->logical_byte_size,
+                                     pf_entry, ahead.object->nvme_stored_bytes)) {
+          ++tier_stats_.l3_prefetch_enqueued;
+        } else {
+          recycle_l2_entry(std::move(pf_entry));
+        }
+      }
     };
     // Phase 1a: Pin already-resident (L1/L2) refs first so L3 loads in the same launch
     // never evict a sibling buffer needed by this launch.
@@ -333,8 +399,16 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
       }
     }
     // Phase 1c: Bring remaining L3 refs resident & pinned.
-    for (auto& ref : unique_refs) {
+    for (std::size_t idx = 0U; idx < unique_refs.size(); ++idx) {
+      auto& ref = unique_refs[idx];
       if (!ref.resolved) {
+        const auto ref_gen = static_cast<std::uint32_t>(ref.object->generation);
+        const std::uint64_t self_reserve =
+            (ref.object->memory_tier == MemoryTier::kL3Nvme &&
+             !nvme_prefetcher_.has_object(ref.object->id, ref_gen))
+                ? ref.object->logical_byte_size
+                : UINT64_C(0);
+        enqueue_bda_phase1c_lookahead(idx + 1U, self_reserve);
         const mf_shared_status_v1 res = resolve_ref_phase1(ref);
         if (res != MF_SHARED_SUCCESS) {
           return res;
@@ -346,18 +420,20 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
     // Push large refs (>= markov_min_bytes) first; allow < markov_min_bytes objects that
     // actually reloaded from L3 into deferred_refs with allow_markov = false (1-ahead stride
     // prefetch only, keeping markov_cands strictly filtered to >= markov_min_bytes).
-    for (const auto& ref : unique_refs) {
-      if (ref.deferred_prefetch.valid &&
-          (!has_large_markov_ref || ref.object->logical_byte_size >= markov_min_bytes)) {
-        pending_post_launch_prefetch_.deferred_refs.push_back(ref.deferred_prefetch);
-      }
-    }
-    if (has_large_markov_ref) {
+    if (!oversized_bda_batch) {
       for (const auto& ref : unique_refs) {
-        if (ref.deferred_prefetch.valid && ref.object->logical_byte_size < markov_min_bytes) {
-          DeferredPrefetch small_dp = ref.deferred_prefetch;
-          small_dp.allow_markov = false;
-          pending_post_launch_prefetch_.deferred_refs.push_back(small_dp);
+        if (ref.deferred_prefetch.valid &&
+            (!has_large_markov_ref || ref.object->logical_byte_size >= markov_min_bytes)) {
+          pending_post_launch_prefetch_.deferred_refs.push_back(ref.deferred_prefetch);
+        }
+      }
+      if (has_large_markov_ref) {
+        for (const auto& ref : unique_refs) {
+          if (ref.deferred_prefetch.valid && ref.object->logical_byte_size < markov_min_bytes) {
+            DeferredPrefetch small_dp = ref.deferred_prefetch;
+            small_dp.allow_markov = false;
+            pending_post_launch_prefetch_.deferred_refs.push_back(small_dp);
+          }
         }
       }
     }

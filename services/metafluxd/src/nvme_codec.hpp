@@ -10835,6 +10835,8 @@ rans7_decode_avx512_impl_t(const std::uint8_t* __restrict p0_in,
   std::size_t en = 0U;
   const std::uint8_t* p1_p = p1_in;
   std::size_t i = 0U;
+  __mmask64 bad_esc = 0U;
+  (void)bad_esc;
 
   // Fast AVX-512 decode across ALL 3 phases (main zero-copy -> padded tiny-esc tail ->
   // padded final <= 128B rans/esc tail) so valid streams execute ~99.6%-100% in AVX-512.
@@ -10895,6 +10897,8 @@ rans7_decode_avx512_impl_t(const std::uint8_t* __restrict p0_in,
       (EP_VAR) += static_cast<std::size_t>(__builtin_popcountll(me_a));                       \
       val_b = _mm512_mask_expandloadu_epi8(val_b, me_b, (EP_VAR));                            \
       (EP_VAR) += static_cast<std::size_t>(__builtin_popcountll(me_b));                       \
+    } else {                                                                                  \
+      bad_esc |= _mm512_cmpeq_epi8_mask(val_a, c63) | _mm512_cmpeq_epi8_mask(val_b, c63);     \
     }                                                                                         \
     if constexpr (kKind == 2) {                                                               \
       fp32_exp8_emit_block_avx512<kSignMode, kNt>((IDX_BASE), val_a, p1_p, (M7_REM_A), p0_in, \
@@ -10961,6 +10965,7 @@ rans7_decode_avx512_impl_t(const std::uint8_t* __restrict p0_in,
     for (; i + 128U <= m7_limit && p <= p_safe; i += 128U) {
       MF_RANS7_DEC_BODY(i, escp, p, 64U, 64U);
     }
+    if (__builtin_expect(bad_esc != 0U, 0)) return false;
   }
   // Phase B: continue zero-copy on rans_in with padded esc_pad[256] once rem_esc < 128B.
   if constexpr (kHasEsc) {
@@ -11009,6 +11014,9 @@ rans7_decode_avx512_impl_t(const std::uint8_t* __restrict p0_in,
     const std::size_t used_rans = static_cast<std::size_t>(pp - rans_pad);
     const std::size_t used_esc = kHasEsc ? static_cast<std::size_t>(ep - esc_pad) : 0U;
     if (used_rans > rem_rans || (kHasEsc && used_esc > rem_esc)) return false;
+    if constexpr (!kHasEsc) {
+      if (__builtin_expect(bad_esc != 0U, 0)) return false;
+    }
     p += used_rans;
     if constexpr (kHasEsc) {
       en += used_esc;
@@ -11661,13 +11669,14 @@ template <int kKind>
               exp8_pal1_b <= std::min({exp8_cas4_b, exp8_s224_b, exp8_rans7_b}) + 0.05) {
             u16_mode = Mode::kU16Exp8Pal1;
             u16_bits = exp8_pal1_b;
-          } else if (has_rans7 && exp8_rans7_b <= std::min(exp8_s224_b, exp8_cas4_b) - 0.08) {
+          } else if (has_rans7 && exp8_rans7_b <= exp8_s224_b - 0.25 &&
+                     exp8_rans7_b <= exp8_cas4_b - 0.08) {
             u16_mode = Mode::kU16Exp8Rans7;
             u16_bits = exp8_rans7_b;
-          } else if (exp8_s224_b <= exp8_cas4_b) {
+          } else if (exp8_s224_b <= exp8_cas4_b && exp8_s224_b <= u16_bits) {
             u16_mode = Mode::kU16Exp8S224;
             u16_bits = exp8_s224_b;
-          } else {
+          } else if (exp8_cas4_b <= u16_bits) {
             u16_mode = Mode::kU16Exp8Cas4;
             u16_bits = exp8_cas4_b;
           }
