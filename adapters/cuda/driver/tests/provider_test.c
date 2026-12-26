@@ -23585,6 +23585,147 @@ int main(void) {
                                     cuLibraryUnload(lib_589) == CUDA_SUCCESS,
                                 589);
               }
+              /* Check 590: Batch 166 W3 — raised SUM48/sum(dim=0) row cap 65536 -> 262144 so
+                 [48, 2048, 768].sum(dim=(0,1)) (num_inputs=98304) routes to norm_bwd_*_col
+                 (gx=12, bx=128) across f32/f16/bf16/mixed/odd-cols, while >262144 and
+                 rows*cols > UINT32_MAX/4 stay safely on general-reduce-strided. */
+              {
+                static const char kPtx590[] =
+                    ".version 7.0\n.target sm_70\n.address_size 64\n"
+                    ".visible .entry _ZN2at6native13reduce_kernelILi512ELi1ENS0_8ReduceOpIfNS0_14func_wrapper_tIfZNS0_11sum_functorIfffEclERNS_14TensorIteratorEEUlffE_EEjfLi4ELi4EEEEEvT1_() { ret; }\n"
+                    ".visible .entry _ZN2at6native13reduce_kernelILi128ELi4ENS0_8ReduceOpIN3c104HalfENS0_14func_wrapper_tIfNS0_11sum_functorIfEEEEjfiLi4EEEEEvT1_() { ret; }\n"
+                    ".visible .entry _ZN2at6native13reduce_kernelILi128ELi4ENS0_8ReduceOpIN3c108BFloat16ENS0_14func_wrapper_tIfNS0_11sum_functorIfEEEEjfiLi4EEEEEvT1_() { ret; }\n"
+                    ".visible .entry _ZN2at6native13reduce_kernelILi128ELi4ENS0_8ReduceOpIN3c104HalfENS0_14func_wrapper_tIS4_ZNS0_11sum_functorIS4_fS4_EclERNS_14TensorIteratorEEUlffE_EEjS4_Li4ELi8EEEEEvT1_() { ret; }\n"
+                    ".visible .entry _ZN2at6native13reduce_kernelILi128ELi4ENS0_8ReduceOpIN3c108BFloat16ENS0_14func_wrapper_tIS4_ZNS0_11sum_functorIS4_fS4_EclERNS_14TensorIteratorEEUlffE_EEjS4_Li4ELi8EEEEEvT1_() { ret; }\n";
+                CUlibrary lib_590 = (CUlibrary)0;
+                CUmodule mod_590 = (CUmodule)0;
+                CUfunction f_s32_90, f_smix_90[2], f_ssame_90[2];
+                MF_TEST_REQUIRE(
+                    cuLibraryLoadData(&lib_590, kPtx590, (CUjit_option*)0, (void**)0, 0U,
+                                      (CUjit_option*)0, (void**)0, 0U) == CUDA_SUCCESS &&
+                        cuLibraryGetModule(&mod_590, lib_590) == CUDA_SUCCESS &&
+                        cuModuleGetFunction(
+                            &f_s32_90, mod_590,
+                            "_ZN2at6native13reduce_kernelILi512ELi1ENS0_8ReduceOpIfNS0_14func_wrapper_tIfZNS0_11sum_functorIfffEclERNS_14TensorIteratorEEUlffE_EEjfLi4ELi4EEEEEvT1_") ==
+                            CUDA_SUCCESS &&
+                        cuModuleGetFunction(
+                            &f_smix_90[0], mod_590,
+                            "_ZN2at6native13reduce_kernelILi128ELi4ENS0_8ReduceOpIN3c104HalfENS0_14func_wrapper_tIfNS0_11sum_functorIfEEEEjfiLi4EEEEEvT1_") ==
+                            CUDA_SUCCESS &&
+                        cuModuleGetFunction(
+                            &f_smix_90[1], mod_590,
+                            "_ZN2at6native13reduce_kernelILi128ELi4ENS0_8ReduceOpIN3c108BFloat16ENS0_14func_wrapper_tIfNS0_11sum_functorIfEEEEjfiLi4EEEEEvT1_") ==
+                            CUDA_SUCCESS &&
+                        cuModuleGetFunction(
+                            &f_ssame_90[0], mod_590,
+                            "_ZN2at6native13reduce_kernelILi128ELi4ENS0_8ReduceOpIN3c104HalfENS0_14func_wrapper_tIS4_ZNS0_11sum_functorIS4_fS4_EclERNS_14TensorIteratorEEUlffE_EEjS4_Li4ELi8EEEEEvT1_") ==
+                            CUDA_SUCCESS &&
+                        cuModuleGetFunction(
+                            &f_ssame_90[1], mod_590,
+                            "_ZN2at6native13reduce_kernelILi128ELi4ENS0_8ReduceOpIN3c108BFloat16ENS0_14func_wrapper_tIS4_ZNS0_11sum_functorIS4_fS4_EclERNS_14TensorIteratorEEUlffE_EEjS4_Li4ELi8EEEEEvT1_") ==
+                            CUDA_SUCCESS,
+                    590);
+                CUdeviceptr d_s32_90 = (CUdeviceptr)0, d_s16_90 = (CUdeviceptr)0;
+                CUdeviceptr d_d32_90 = (CUdeviceptr)0, d_d16_90 = (CUdeviceptr)0;
+                MF_TEST_REQUIRE(
+                    cuMemAlloc_v2(&d_s32_90, (size_t)262145U * (size_t)768U * 4U) == CUDA_SUCCESS &&
+                        cuMemAlloc_v2(&d_s16_90, (size_t)262144U * (size_t)4096U * 2U) ==
+                            CUDA_SUCCESS &&
+                        cuMemAlloc_v2(&d_d32_90, (size_t)4096U * 4U) == CUDA_SUCCESS &&
+                        cuMemAlloc_v2(&d_d16_90, (size_t)4096U * 2U) == CUDA_SUCCESS,
+                    590);
+                const char* const col_n90[3] = {"metaflux_general_norm_bwd_f32_col(",
+                                                "metaflux_general_norm_bwd_f16_col(",
+                                                "metaflux_general_norm_bwd_bf16_col("};
+                const struct {
+                  uint32_t rows;
+                  uint32_t cols;
+                  uint32_t kind;
+                  uint32_t expect_col;
+                } cases90[] = {
+                    {98304U, 768U, 0U, 1U},   /* f32 [48*2048, 768] -> _col */
+                    {98304U, 768U, 1U, 1U},   /* f16->f32 [98304, 768] -> _col hmask=6 */
+                    {98304U, 768U, 2U, 1U},   /* bf16->f32 [98304, 768] -> _col hmask=10 */
+                    {98304U, 768U, 3U, 1U},   /* f16 [98304, 768] -> _col */
+                    {98304U, 768U, 4U, 1U},   /* bf16 [98304, 768] -> _col */
+                    {98304U, 765U, 0U, 1U},   /* odd cols f32 [98304, 765] -> _col scalar */
+                    {262144U, 768U, 0U, 1U},  /* upper bound f32 rows=262144 -> _col */
+                    {262144U, 768U, 4U, 1U},  /* upper bound bf16 rows=262144 -> _col */
+                    {262145U, 768U, 0U, 0U},  /* over cap f32 -> general-reduce-strided */
+                    {262145U, 768U, 3U, 0U},  /* over cap f16 -> general-reduce-strided */
+                    {262145U, 768U, 4U, 0U},  /* over cap bf16 -> general-reduce-strided */
+                    {262144U, 4096U, 3U, 0U}, /* rows*cols > UINT32_MAX/4 -> fallback */
+                };
+                mf_argument_block_header_v1 h90;
+                mf_argument_entry_v1 e90[16];
+                for (uint32_t ci = 0U; ci < (uint32_t)(sizeof(cases90) / sizeof(cases90[0])); ++ci) {
+                  const uint32_t r90 = cases90[ci].rows;
+                  const uint32_t c90 = cases90[ci].cols;
+                  const uint32_t k90 = cases90[ci].kind;
+                  const uint32_t eb = (k90 == 0U) ? 4U : 2U;
+                  const uint32_t dst_eb = (k90 <= 2U) ? 4U : 2U;
+                  uint8_t rop[1120];
+                  (void)memset(rop, 0, sizeof(rop));
+                  const uint32_t roff = UINT32_C(984);
+                  const uint32_t oco = roff - UINT32_C(508);
+                  const uint32_t ico = oco - UINT32_C(404);
+                  const uint32_t cfo = ico - UINT32_C(64);
+                  int32_t cv[3] = {2, (int32_t)r90, (int32_t)c90};
+                  int32_t in_dims = 1, out_dims = 1;
+                  uint32_t in_sz = r90, in_st = c90 * eb;
+                  uint32_t out_sz = c90, out_st2[2] = {dst_eb, eb};
+                  uint64_t ps = (k90 == 0U) ? (uint64_t)d_s32_90 : (uint64_t)d_s16_90;
+                  uint64_t pd = (k90 <= 2U) ? (uint64_t)d_d32_90 : (uint64_t)d_d16_90;
+                  (void)memcpy(rop + cfo, cv, sizeof(cv));
+                  (void)memcpy(rop + ico, &in_dims, sizeof(in_dims));
+                  (void)memcpy(rop + ico + 4U, &in_sz, sizeof(in_sz));
+                  (void)memcpy(rop + ico + 304U, &in_st, sizeof(in_st));
+                  (void)memcpy(rop + oco, &out_dims, sizeof(out_dims));
+                  (void)memcpy(rop + oco + 4U, &out_sz, sizeof(out_sz));
+                  (void)memcpy(rop + oco + 304U, out_st2, sizeof(out_st2));
+                  (void)memcpy(rop + roff, &ps, sizeof(ps));
+                  (void)memcpy(rop + roff + 8U, &pd, sizeof(pd));
+                  void* p_rop[1] = {rop};
+                  CUfunction fn_r =
+                      (k90 == 0U) ? f_s32_90
+                                  : (k90 == 1U ? f_smix_90[0]
+                                               : (k90 == 2U ? f_smix_90[1]
+                                                            : (k90 == 3U ? f_ssame_90[0]
+                                                                         : f_ssame_90[1])));
+                  const uint64_t exp_gx = (uint64_t)((c90 + 63U) / 64U);
+                  MF_TEST_REQUIRE(
+                      cuLaunchKernel(fn_r, (c90 + 127U) / 128U, 1U, 1U, 128U, 1U, 1U, 0U,
+                                     (CUstream)0, p_rop, (void**)0) == CUDA_SUCCESS &&
+                          cuStreamSynchronize((CUstream)0) == CUDA_SUCCESS &&
+                          mf_test_copy_latest_arg_block(&fixture, &h90, e90) != 0,
+                      590);
+                  if (cases90[ci].expect_col != 0U) {
+                    const char* exp_ptx = (k90 <= 2U) ? col_n90[0]
+                                                      : (k90 == 3U ? col_n90[1] : col_n90[2]);
+                    const uint64_t exp_hm =
+                        (k90 == 1U) ? UINT64_C(6) : (k90 == 2U ? UINT64_C(10) : UINT64_C(2));
+                    MF_TEST_REQUIRE(
+                        h90.reserved[MF_ARGUMENT_BLOCK_LAUNCH_GRID_X_INDEX_V1] == exp_gx &&
+                            h90.reserved[MF_ARGUMENT_BLOCK_LAUNCH_BLOCK_X_INDEX_V1] ==
+                                UINT64_C(128) &&
+                            e90[5].value == (uint64_t)r90 && e90[6].value == (uint64_t)c90 &&
+                            e90[8].value == exp_hm && e90[9].value == UINT64_C(7) &&
+                            mf_test_last_launch_ptx_contains(&fixture, exp_ptx) != 0,
+                        590);
+                  } else {
+                    MF_TEST_REQUIRE(
+                        mf_test_last_launch_ptx_contains(
+                            &fixture, "metaflux_general_reduce_strided(") != 0,
+                        590);
+                  }
+                }
+                MF_TEST_REQUIRE(cuMemFree_v2(d_d16_90) == CUDA_SUCCESS &&
+                                    cuMemFree_v2(d_d32_90) == CUDA_SUCCESS &&
+                                    cuMemFree_v2(d_s16_90) == CUDA_SUCCESS &&
+                                    cuMemFree_v2(d_s32_90) == CUDA_SUCCESS &&
+                                    cuLibraryUnload(lib_590) == CUDA_SUCCESS,
+                                590);
+              }
             }
             MF_TEST_REQUIRE(cuMemFree_v2(dw_b) == CUDA_SUCCESS &&
                                 cuMemFree_v2(dw_a) == CUDA_SUCCESS &&

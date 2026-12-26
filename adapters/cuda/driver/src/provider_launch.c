@@ -24956,7 +24956,7 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
                   (out_dst_all[0] == UINT32_C(1) || is_mixed_f32_dst != 0) &&
                   out_src_all[0] == UINT32_C(1) &&
                   in_st_all[0] == num_outputs &&
-                  num_inputs >= UINT32_C(64) && num_inputs <= UINT32_C(65536) &&
+                  num_inputs >= UINT32_C(64) && num_inputs <= UINT32_C(262144) &&
                   num_outputs >= UINT32_C(64) && num_outputs <= UINT32_C(16384) &&
                   (uint64_t)num_inputs * (uint64_t)num_outputs <= (uint64_t)UINT32_MAX / UINT64_C(4) &&
                   (is_mixed_f32_dst != 0 || dst_max + UINT64_C(1) == (uint64_t)num_outputs) &&
