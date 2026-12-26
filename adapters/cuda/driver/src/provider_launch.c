@@ -2881,6 +2881,24 @@ static CUresult mf_cuda_materialize_pytorch_baseline_locked(mf_cuda_object* modu
     materialized_variant = UINT32_C(44);
   } else if (strcmp(operation_name, "general-norm-bwd-f16") == 0) {
     materialized_variant = UINT32_C(45);
+  } else if (strcmp(operation_name, "general-layernorm-f32-d1024") == 0) {
+    materialized_variant = UINT32_C(50);
+  } else if (strcmp(operation_name, "general-layernorm-f16-d1024") == 0) {
+    materialized_variant = UINT32_C(51);
+  } else if (strcmp(operation_name, "general-layernorm-bf16-d1024") == 0) {
+    materialized_variant = UINT32_C(52);
+  } else if (strcmp(operation_name, "general-norm-bwd-f32-d1024") == 0) {
+    materialized_variant = UINT32_C(53);
+  } else if (strcmp(operation_name, "general-norm-bwd-f16-d1024") == 0) {
+    materialized_variant = UINT32_C(54);
+  } else if (strcmp(operation_name, "general-norm-bwd-bf16-d1024") == 0) {
+    materialized_variant = UINT32_C(55);
+  } else if (strcmp(operation_name, "general-norm-bwd-f32-col") == 0) {
+    materialized_variant = UINT32_C(56);
+  } else if (strcmp(operation_name, "general-norm-bwd-f16-col") == 0) {
+    materialized_variant = UINT32_C(57);
+  } else if (strcmp(operation_name, "general-norm-bwd-bf16-col") == 0) {
+    materialized_variant = UINT32_C(58);
   }
   if (module_record->remote_id != UINT64_C(0) && module_record->remote_generation != UINT64_C(0) &&
       mf_module_materialized_operation[module_index] == operation &&
@@ -8265,16 +8283,24 @@ static CUresult mf_lazy_norm_materialize_one_locked(uint32_t context_index, mf_c
   if (n.ctx_index != context_index || n.ctx_gen != context->generation) {
     return CUDA_SUCCESS;
   }
+  const int use_ln_d1024 = (n.is_rms == UINT32_C(0) && n.cols > UINT32_C(0) &&
+                            n.cols <= UINT32_C(1024));
   mf_subphase_step sp;
   (void)memset(&sp, 0, sizeof(sp));
   sp.operation = n.is_rms != UINT32_C(0) ? MF_CLIENT_KERNEL_REQUEST_OPERATION_RMSNORM_F32_V1
                                          : MF_CLIENT_KERNEL_REQUEST_OPERATION_LAYERNORM_F32_V1;
-  sp.ptx = n.is_rms != UINT32_C(0) ? mf_pytorch_baseline_general_rmsnorm_f32_ptx
-                                   : mf_pytorch_baseline_general_layernorm_f32_ptx;
-  sp.ptx_size = n.is_rms != UINT32_C(0)
-                    ? (sizeof(mf_pytorch_baseline_general_rmsnorm_f32_ptx) - 1U)
-                    : (sizeof(mf_pytorch_baseline_general_layernorm_f32_ptx) - 1U);
-  sp.op_name = n.is_rms != UINT32_C(0) ? "general-rmsnorm-f32" : "general-layernorm-f32";
+  sp.ptx = n.is_rms != UINT32_C(0)
+               ? mf_pytorch_baseline_general_rmsnorm_f32_ptx
+               : (use_ln_d1024 ? mf_pytorch_baseline_general_layernorm_f32_d1024_ptx
+                               : mf_pytorch_baseline_general_layernorm_f32_ptx);
+  sp.ptx_size =
+      n.is_rms != UINT32_C(0)
+          ? (sizeof(mf_pytorch_baseline_general_rmsnorm_f32_ptx) - 1U)
+          : (use_ln_d1024 ? (sizeof(mf_pytorch_baseline_general_layernorm_f32_d1024_ptx) - 1U)
+                          : (sizeof(mf_pytorch_baseline_general_layernorm_f32_ptx) - 1U));
+  sp.op_name = n.is_rms != UINT32_C(0)
+                   ? "general-rmsnorm-f32"
+                   : (use_ln_d1024 ? "general-layernorm-f32-d1024" : "general-layernorm-f32");
   sp.buffer_count = UINT32_C(4);
   sp.entry_total = UINT32_C(9);
   sp.elem_count_idx = UINT32_C(4);
@@ -8302,6 +8328,8 @@ static CUresult mf_lazy_norm_materialize_one_locked(uint32_t context_index, mf_c
   sp.scalars[7] = (uint64_t)n.has_beta;
   sp.kinds[8] = MF_CUDA_NORMALIZED_KIND_U32;
   sp.scalars[8] = (uint64_t)n.rows;
+  /* Daemon Vulkan worker divides element_count by 128 for vkCmdDispatch groups;
+     keep block_x=128 so grid_x=rows dispatches rows Wave32 workgroups on _d1024. */
   sp.block_x = UINT32_C(128);
   sp.grid_x = n.rows;
   mf_adam_mod_snapshot snap;
@@ -8361,12 +8389,15 @@ static CUresult mf_lazy_norm_bwd_materialize_locked(uint32_t context_index,
   const uint32_t dy_flag = (n.dy_16b_mode == UINT32_C(1))
                                ? UINT32_C(0x04)
                                : ((n.dy_16b_mode == UINT32_C(2)) ? UINT32_C(0x08) : UINT32_C(0));
+  const int use_nb_d1024 = (n.cols > UINT32_C(0) && n.cols <= UINT32_C(1024));
   mf_subphase_step sp;
   (void)memset(&sp, 0, sizeof(sp));
   sp.operation = MF_CLIENT_KERNEL_REQUEST_OPERATION_LAYERNORM_F32_V1;
-  sp.ptx = mf_pytorch_baseline_general_norm_bwd_f32_ptx;
-  sp.ptx_size = sizeof(mf_pytorch_baseline_general_norm_bwd_f32_ptx) - 1U;
-  sp.op_name = "general-norm-bwd-f32";
+  sp.ptx = use_nb_d1024 ? mf_pytorch_baseline_general_norm_bwd_f32_d1024_ptx
+                        : mf_pytorch_baseline_general_norm_bwd_f32_ptx;
+  sp.ptx_size = use_nb_d1024 ? (sizeof(mf_pytorch_baseline_general_norm_bwd_f32_d1024_ptx) - 1U)
+                             : (sizeof(mf_pytorch_baseline_general_norm_bwd_f32_ptx) - 1U);
+  sp.op_name = use_nb_d1024 ? "general-norm-bwd-f32-d1024" : "general-norm-bwd-f32";
   sp.buffer_count = UINT32_C(5);
   sp.entry_total = UINT32_C(10);
   sp.elem_count_idx = UINT32_C(5);
@@ -8396,6 +8427,7 @@ static CUresult mf_lazy_norm_bwd_materialize_locked(uint32_t context_index,
   sp.scalars[8] = (uint64_t)(n.has_gamma | dy_flag);
   sp.kinds[9] = MF_CUDA_NORMALIZED_KIND_U32;
   sp.scalars[9] = (uint64_t)(n.is_rms != UINT32_C(0) ? UINT32_C(1) : UINT32_C(0));
+  /* Keep block_x=128 per daemon Vulkan worker groups=ceil(element_count/128) contract. */
   sp.block_x = UINT32_C(128);
   sp.grid_x = n.rows;
   mf_adam_mod_snapshot snap;
@@ -24997,15 +25029,15 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
                     normalized_entry_total = UINT32_C(10);
                     block_x = UINT32_C(128);
                     block_y = UINT32_C(1);
-                    grid_x = (num_outputs + UINT32_C(127)) / UINT32_C(128);
+                    grid_x = (num_outputs + UINT32_C(63)) / UINT32_C(64);
                     grid_y = UINT32_C(1);
                     shared_memory_bytes = UINT32_C(0);
                     module_record = &mf_cuda_global.modules[function_record->aux];
                     result = mf_cuda_materialize_pytorch_baseline_locked(
                         module_record, MF_CLIENT_KERNEL_REQUEST_OPERATION_LAYERNORM_F32_V1,
-                        mf_pytorch_baseline_general_norm_bwd_f32_ptx,
-                        sizeof(mf_pytorch_baseline_general_norm_bwd_f32_ptx) - 1U,
-                        "general-norm-bwd-f32");
+                        mf_pytorch_baseline_general_norm_bwd_f32_col_ptx,
+                        sizeof(mf_pytorch_baseline_general_norm_bwd_f32_col_ptx) - 1U,
+                        "general-norm-bwd-f32-col");
                     if (result != CUDA_SUCCESS) {
                       mf_cuda_queue_unlock();
                       return result;
@@ -25033,9 +25065,9 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
                     mf_subphase_step* s1 = &subphases[1];
                     (void)memset(s1, 0, sizeof(*s1));
                     s1->operation = MF_CLIENT_KERNEL_REQUEST_OPERATION_LAYERNORM_F32_V1;
-                    s1->ptx = mf_pytorch_baseline_general_norm_bwd_f32_ptx;
-                    s1->ptx_size = sizeof(mf_pytorch_baseline_general_norm_bwd_f32_ptx) - 1U;
-                    s1->op_name = "general-norm-bwd-f32";
+                    s1->ptx = mf_pytorch_baseline_general_norm_bwd_f32_col_ptx;
+                    s1->ptx_size = sizeof(mf_pytorch_baseline_general_norm_bwd_f32_col_ptx) - 1U;
+                    s1->op_name = "general-norm-bwd-f32-col";
                     s1->buffer_count = UINT32_C(5);
                     s1->entry_total = UINT32_C(10);
                     s1->elem_count_idx = UINT32_C(5);
@@ -25045,7 +25077,7 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
                     s1->overwrite_all_mask = UINT32_C(3);
                     s1->out_elem_size = UINT32_C(4);
                     s1->in_elem_size = UINT32_C(4);
-                    s1->grid_x = (num_outputs + UINT32_C(127)) / UINT32_C(128);
+                    s1->grid_x = (num_outputs + UINT32_C(63)) / UINT32_C(64);
                     s1->block_x = UINT32_C(128);
                     s1->ptrs[0] = r_dst;
                     s1->ptrs[1] = r_dst;
@@ -25082,19 +25114,19 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
                   const uint32_t nb_stats_elems =
                       nb_is_16b ? (num_inputs * UINT32_C(4)) : (num_inputs * UINT32_C(2));
                   const char* nb_ptx =
-                      nb_is_bf16 ? mf_pytorch_baseline_general_norm_bwd_bf16_ptx
-                                 : (nb_is_f16 ? mf_pytorch_baseline_general_norm_bwd_f16_ptx
-                                              : mf_pytorch_baseline_general_norm_bwd_f32_ptx);
+                      nb_is_bf16 ? mf_pytorch_baseline_general_norm_bwd_bf16_col_ptx
+                                 : (nb_is_f16 ? mf_pytorch_baseline_general_norm_bwd_f16_col_ptx
+                                              : mf_pytorch_baseline_general_norm_bwd_f32_col_ptx);
                   const size_t nb_ptx_sz =
                       nb_is_bf16
-                          ? (sizeof(mf_pytorch_baseline_general_norm_bwd_bf16_ptx) - 1U)
+                          ? (sizeof(mf_pytorch_baseline_general_norm_bwd_bf16_col_ptx) - 1U)
                           : (nb_is_f16
-                                 ? (sizeof(mf_pytorch_baseline_general_norm_bwd_f16_ptx) - 1U)
-                                 : (sizeof(mf_pytorch_baseline_general_norm_bwd_f32_ptx) - 1U));
+                                 ? (sizeof(mf_pytorch_baseline_general_norm_bwd_f16_col_ptx) - 1U)
+                                 : (sizeof(mf_pytorch_baseline_general_norm_bwd_f32_col_ptx) - 1U));
                   const char* nb_name =
-                      nb_is_bf16 ? "general-norm-bwd-bf16"
-                                 : (nb_is_f16 ? "general-norm-bwd-f16"
-                                              : "general-norm-bwd-f32");
+                      nb_is_bf16 ? "general-norm-bwd-bf16-col"
+                                 : (nb_is_f16 ? "general-norm-bwd-f16-col"
+                                              : "general-norm-bwd-f32-col");
                   if (nb_fill_words == UINT32_C(0)) {
                     normalized_pointers[0] = (CUdeviceptr)r_dst;
                     normalized_pointers[1] = (CUdeviceptr)r_dst;
@@ -25134,7 +25166,7 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
                     normalized_entry_total = UINT32_C(10);
                     block_x = UINT32_C(128);
                     block_y = UINT32_C(1);
-                    grid_x = (num_outputs + UINT32_C(127)) / UINT32_C(128);
+                    grid_x = (num_outputs + UINT32_C(63)) / UINT32_C(64);
                     grid_y = UINT32_C(1);
                     shared_memory_bytes = UINT32_C(0);
                     module_record = &mf_cuda_global.modules[function_record->aux];
@@ -25165,7 +25197,7 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
                   s1->overwrite_all_mask = UINT32_C(3);
                   s1->out_elem_size = nb_elem_sz;
                   s1->in_elem_size = nb_elem_sz;
-                  s1->grid_x = (num_outputs + UINT32_C(127)) / UINT32_C(128);
+                  s1->grid_x = (num_outputs + UINT32_C(63)) / UINT32_C(64);
                   s1->block_x = UINT32_C(128);
                   s1->ptrs[0] = r_dst;
                   s1->ptrs[1] = r_dst;
@@ -26353,7 +26385,10 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
           normalized_kinds[8] = MF_CUDA_NORMALIZED_KIND_U32;
           normalized_scalars[8] = (uint64_t)ln.rows;
           normalized_parameters[8] = &normalized_scalars[8];
+          const int use_ln_d1024 = (ln.is_rms == UINT32_C(0) && ln.cols > UINT32_C(0) &&
+                                    ln.cols <= UINT32_C(1024));
           normalized_entry_total = UINT32_C(9);
+          /* Keep block_x=128 so daemon Vulkan worker dispatches ln.rows Wave32 groups. */
           block_x = UINT32_C(128);
           block_y = UINT32_C(1);
           grid_x = ln.rows;
@@ -26364,12 +26399,18 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
               module_record,
               ln.is_rms != UINT32_C(0) ? MF_CLIENT_KERNEL_REQUEST_OPERATION_RMSNORM_F32_V1
                                        : MF_CLIENT_KERNEL_REQUEST_OPERATION_LAYERNORM_F32_V1,
-              ln.is_rms != UINT32_C(0) ? mf_pytorch_baseline_general_rmsnorm_f32_ptx
-                                       : mf_pytorch_baseline_general_layernorm_f32_ptx,
+              ln.is_rms != UINT32_C(0)
+                  ? mf_pytorch_baseline_general_rmsnorm_f32_ptx
+                  : (use_ln_d1024 ? mf_pytorch_baseline_general_layernorm_f32_d1024_ptx
+                                  : mf_pytorch_baseline_general_layernorm_f32_ptx),
               ln.is_rms != UINT32_C(0)
                   ? (sizeof(mf_pytorch_baseline_general_rmsnorm_f32_ptx) - 1U)
-                  : (sizeof(mf_pytorch_baseline_general_layernorm_f32_ptx) - 1U),
-              ln.is_rms != UINT32_C(0) ? "general-rmsnorm-f32" : "general-layernorm-f32");
+                  : (use_ln_d1024
+                         ? (sizeof(mf_pytorch_baseline_general_layernorm_f32_d1024_ptx) - 1U)
+                         : (sizeof(mf_pytorch_baseline_general_layernorm_f32_ptx) - 1U)),
+              ln.is_rms != UINT32_C(0)
+                  ? "general-rmsnorm-f32"
+                  : (use_ln_d1024 ? "general-layernorm-f32-d1024" : "general-layernorm-f32"));
           if (result != CUDA_SUCCESS) {
             mf_cuda_queue_unlock();
             return result;
@@ -26476,7 +26517,9 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
           normalized_kinds[9] = MF_CUDA_NORMALIZED_KIND_U32;
           normalized_scalars[9] = (uint64_t)(nb.is_rms != UINT32_C(0) ? UINT32_C(1) : UINT32_C(0));
           normalized_parameters[9] = &normalized_scalars[9];
+          const int use_nb_d1024 = (nb.cols > UINT32_C(0) && nb.cols <= UINT32_C(1024));
           normalized_entry_total = UINT32_C(10);
+          /* Keep block_x=128 so daemon Vulkan worker dispatches nb.rows Wave32 groups. */
           block_x = UINT32_C(128);
           block_y = UINT32_C(1);
           grid_x = nb.rows;
@@ -26485,8 +26528,11 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
           module_record = &mf_cuda_global.modules[function_record->aux];
           result = mf_cuda_materialize_pytorch_baseline_locked(
               module_record, MF_CLIENT_KERNEL_REQUEST_OPERATION_LAYERNORM_F32_V1,
-              mf_pytorch_baseline_general_norm_bwd_f32_ptx,
-              sizeof(mf_pytorch_baseline_general_norm_bwd_f32_ptx) - 1U, "general-norm-bwd-f32");
+              use_nb_d1024 ? mf_pytorch_baseline_general_norm_bwd_f32_d1024_ptx
+                           : mf_pytorch_baseline_general_norm_bwd_f32_ptx,
+              use_nb_d1024 ? (sizeof(mf_pytorch_baseline_general_norm_bwd_f32_d1024_ptx) - 1U)
+                           : (sizeof(mf_pytorch_baseline_general_norm_bwd_f32_ptx) - 1U),
+              use_nb_d1024 ? "general-norm-bwd-f32-d1024" : "general-norm-bwd-f32");
           if (result != CUDA_SUCCESS) {
             mf_cuda_queue_unlock();
             return result;
@@ -39090,6 +39136,7 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
         if (is_bf16) {
           if (inner_n != UINT32_C(3)) {
             const uint32_t row_count = (uint32_t)normalized_scalars[8];
+            const int use_ln_d1024 = (inner_n > UINT32_C(0) && inner_n <= UINT32_C(1024));
             block_x = UINT32_C(128);
             block_y = UINT32_C(1);
             grid_x = row_count;
@@ -39097,9 +39144,11 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
             shared_memory_bytes = UINT32_C(0);
             result = mf_cuda_materialize_pytorch_baseline_locked(
                 module_record, MF_CLIENT_KERNEL_REQUEST_OPERATION_LAYERNORM_BF16_V1,
-                mf_pytorch_baseline_general_layernorm_bf16_ptx,
-                sizeof(mf_pytorch_baseline_general_layernorm_bf16_ptx) - 1U,
-                "general-layernorm-bf16");
+                use_ln_d1024 ? mf_pytorch_baseline_general_layernorm_bf16_d1024_ptx
+                             : mf_pytorch_baseline_general_layernorm_bf16_ptx,
+                use_ln_d1024 ? (sizeof(mf_pytorch_baseline_general_layernorm_bf16_d1024_ptx) - 1U)
+                             : (sizeof(mf_pytorch_baseline_general_layernorm_bf16_ptx) - 1U),
+                use_ln_d1024 ? "general-layernorm-bf16-d1024" : "general-layernorm-bf16");
           } else {
             result = mf_cuda_materialize_pytorch_baseline_locked(
                 module_record, MF_CLIENT_KERNEL_REQUEST_OPERATION_LAYERNORM_BF16_V1,
@@ -39110,6 +39159,7 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
         } else if (is_f16) {
           if (inner_n != UINT32_C(3)) {
             const uint32_t row_count = (uint32_t)normalized_scalars[8];
+            const int use_ln_d1024 = (inner_n > UINT32_C(0) && inner_n <= UINT32_C(1024));
             block_x = UINT32_C(128);
             block_y = UINT32_C(1);
             grid_x = row_count;
@@ -39117,9 +39167,11 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
             shared_memory_bytes = UINT32_C(0);
             result = mf_cuda_materialize_pytorch_baseline_locked(
                 module_record, MF_CLIENT_KERNEL_REQUEST_OPERATION_LAYERNORM_F16_V1,
-                mf_pytorch_baseline_general_layernorm_f16_ptx,
-                sizeof(mf_pytorch_baseline_general_layernorm_f16_ptx) - 1U,
-                "general-layernorm-f16");
+                use_ln_d1024 ? mf_pytorch_baseline_general_layernorm_f16_d1024_ptx
+                             : mf_pytorch_baseline_general_layernorm_f16_ptx,
+                use_ln_d1024 ? (sizeof(mf_pytorch_baseline_general_layernorm_f16_d1024_ptx) - 1U)
+                             : (sizeof(mf_pytorch_baseline_general_layernorm_f16_ptx) - 1U),
+                use_ln_d1024 ? "general-layernorm-f16-d1024" : "general-layernorm-f16");
           } else {
             result = mf_cuda_materialize_pytorch_baseline_locked(
                 module_record, MF_CLIENT_KERNEL_REQUEST_OPERATION_LAYERNORM_F16_V1,
@@ -39135,6 +39187,7 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
               "layernorm-f64");
         } else if (inner_n != UINT32_C(3)) {
           const uint32_t row_count = (uint32_t)normalized_scalars[8];
+          const int use_ln_d1024 = (inner_n > UINT32_C(0) && inner_n <= UINT32_C(1024));
           block_x = UINT32_C(128);
           block_y = UINT32_C(1);
           grid_x = row_count;
@@ -39142,9 +39195,11 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
           shared_memory_bytes = UINT32_C(0);
           result = mf_cuda_materialize_pytorch_baseline_locked(
               module_record, MF_CLIENT_KERNEL_REQUEST_OPERATION_LAYERNORM_F32_V1,
-              mf_pytorch_baseline_general_layernorm_f32_ptx,
-              sizeof(mf_pytorch_baseline_general_layernorm_f32_ptx) - 1U,
-              "general-layernorm-f32");
+              use_ln_d1024 ? mf_pytorch_baseline_general_layernorm_f32_d1024_ptx
+                           : mf_pytorch_baseline_general_layernorm_f32_ptx,
+              use_ln_d1024 ? (sizeof(mf_pytorch_baseline_general_layernorm_f32_d1024_ptx) - 1U)
+                           : (sizeof(mf_pytorch_baseline_general_layernorm_f32_ptx) - 1U),
+              use_ln_d1024 ? "general-layernorm-f32-d1024" : "general-layernorm-f32");
         } else {
           result = mf_cuda_materialize_pytorch_baseline_locked(
               module_record, MF_CLIENT_KERNEL_REQUEST_OPERATION_LAYERNORM_F32_V1,
@@ -39391,6 +39446,29 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
         normalized_scalars[9] = (uint64_t)(is_rms_bwd ? UINT32_C(1) : UINT32_C(0));
         normalized_parameters[9] = &normalized_scalars[9];
         normalized_entry_total = UINT32_C(10);
+        const int use_nb_d1024 = (cols > UINT32_C(0) && cols <= UINT32_C(1024));
+        const char* dx_ptx =
+            use_nb_d1024
+                ? (is_norm_bwd_bf16
+                       ? mf_pytorch_baseline_general_norm_bwd_bf16_d1024_ptx
+                       : (is_norm_bwd_f16 ? mf_pytorch_baseline_general_norm_bwd_f16_d1024_ptx
+                                          : mf_pytorch_baseline_general_norm_bwd_f32_d1024_ptx))
+                : nb_ptx;
+        const size_t dx_ptx_sz =
+            use_nb_d1024
+                ? (is_norm_bwd_bf16
+                       ? (sizeof(mf_pytorch_baseline_general_norm_bwd_bf16_d1024_ptx) - 1U)
+                       : (is_norm_bwd_f16
+                              ? (sizeof(mf_pytorch_baseline_general_norm_bwd_f16_d1024_ptx) - 1U)
+                              : (sizeof(mf_pytorch_baseline_general_norm_bwd_f32_d1024_ptx) - 1U)))
+                : nb_ptx_sz;
+        const char* dx_name =
+            use_nb_d1024 ? (is_norm_bwd_bf16
+                                ? "general-norm-bwd-bf16-d1024"
+                                : (is_norm_bwd_f16 ? "general-norm-bwd-f16-d1024"
+                                                   : "general-norm-bwd-f32-d1024"))
+                         : nb_name;
+        /* Keep block_x=128 per daemon Vulkan worker groups=ceil(element_count/128) contract. */
         block_x = UINT32_C(128);
         block_y = UINT32_C(1);
         grid_x = rows;
@@ -39399,7 +39477,7 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
         module_record = &mf_cuda_global.modules[function_record->aux];
         result = mf_cuda_materialize_pytorch_baseline_locked(
             module_record, MF_CLIENT_KERNEL_REQUEST_OPERATION_LAYERNORM_F32_V1,
-            nb_ptx, nb_ptx_sz, nb_name);
+            dx_ptx, dx_ptx_sz, dx_name);
         if (result != CUDA_SUCCESS) {
           mf_cuda_queue_unlock();
           return result;
@@ -39491,12 +39569,32 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
             (is_norm_bwd_16b || gb_dy_16b != 0) ? (rows * UINT32_C(4)) : (rows * UINT32_C(2));
         /* Subphase 0: per-row stats (mode 4 = LN, mode 5 = RMS) -> stats_p (always f32 pairs). */
         {
+          const int use_nb_d1024 = (cols > UINT32_C(0) && cols <= UINT32_C(1024));
           mf_subphase_step* s0 = &subphases[0];
           (void)memset(s0, 0, sizeof(*s0));
           s0->operation = MF_CLIENT_KERNEL_REQUEST_OPERATION_LAYERNORM_F32_V1;
-          s0->ptx = nb_ptx;
-          s0->ptx_size = nb_ptx_sz;
-          s0->op_name = nb_name;
+          s0->ptx = use_nb_d1024
+                        ? (is_norm_bwd_bf16
+                               ? mf_pytorch_baseline_general_norm_bwd_bf16_d1024_ptx
+                               : (is_norm_bwd_f16
+                                      ? mf_pytorch_baseline_general_norm_bwd_f16_d1024_ptx
+                                      : mf_pytorch_baseline_general_norm_bwd_f32_d1024_ptx))
+                        : nb_ptx;
+          s0->ptx_size =
+              use_nb_d1024
+                  ? (is_norm_bwd_bf16
+                         ? (sizeof(mf_pytorch_baseline_general_norm_bwd_bf16_d1024_ptx) - 1U)
+                         : (is_norm_bwd_f16
+                                ? (sizeof(mf_pytorch_baseline_general_norm_bwd_f16_d1024_ptx) - 1U)
+                                : (sizeof(mf_pytorch_baseline_general_norm_bwd_f32_d1024_ptx) -
+                                   1U)))
+                  : nb_ptx_sz;
+          s0->op_name = use_nb_d1024
+                            ? (is_norm_bwd_bf16
+                                   ? "general-norm-bwd-bf16-d1024"
+                                   : (is_norm_bwd_f16 ? "general-norm-bwd-f16-d1024"
+                                                      : "general-norm-bwd-f32-d1024"))
+                            : nb_name;
           s0->buffer_count = UINT32_C(5);
           s0->entry_total = UINT32_C(10);
           s0->elem_count_idx = UINT32_C(5);
@@ -39534,9 +39632,19 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
           mf_subphase_step* s1 = &subphases[1];
           (void)memset(s1, 0, sizeof(*s1));
           s1->operation = MF_CLIENT_KERNEL_REQUEST_OPERATION_LAYERNORM_F32_V1;
-          s1->ptx = nb_ptx;
-          s1->ptx_size = nb_ptx_sz;
-          s1->op_name = nb_name;
+          s1->ptx = is_norm_bwd_bf16 ? mf_pytorch_baseline_general_norm_bwd_bf16_col_ptx
+                                     : (is_norm_bwd_f16
+                                            ? mf_pytorch_baseline_general_norm_bwd_f16_col_ptx
+                                            : mf_pytorch_baseline_general_norm_bwd_f32_col_ptx);
+          s1->ptx_size =
+              is_norm_bwd_bf16
+                  ? (sizeof(mf_pytorch_baseline_general_norm_bwd_bf16_col_ptx) - 1U)
+                  : (is_norm_bwd_f16
+                         ? (sizeof(mf_pytorch_baseline_general_norm_bwd_f16_col_ptx) - 1U)
+                         : (sizeof(mf_pytorch_baseline_general_norm_bwd_f32_col_ptx) - 1U));
+          s1->op_name = is_norm_bwd_bf16 ? "general-norm-bwd-bf16-col"
+                                         : (is_norm_bwd_f16 ? "general-norm-bwd-f16-col"
+                                                            : "general-norm-bwd-f32-col");
           s1->buffer_count = UINT32_C(5);
           s1->entry_total = UINT32_C(10);
           s1->elem_count_idx = UINT32_C(5);
@@ -39554,7 +39662,7 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
                   : UINT32_C(0);
           s1->out_elem_size = gb_elem_sz;
           s1->in_elem_size = gb_elem_sz;
-          s1->grid_x = (cols + UINT32_C(127)) / UINT32_C(128);
+          s1->grid_x = (cols + UINT32_C(63)) / UINT32_C(64);
           s1->block_x = UINT32_C(128);
           s1->ptrs[0] = (dst0 != UINT64_C(0)) ? dst0 : live_dst;
           s1->ptrs[1] = (dst1 != UINT64_C(0)) ? dst1 : live_dst;

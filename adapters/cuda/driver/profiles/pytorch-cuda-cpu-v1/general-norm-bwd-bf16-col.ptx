@@ -1,0 +1,24 @@
+.version 9.0
+.target sm_70
+.address_size 64
+.visible .entry metaflux_general_norm_bwd_bf16_col(
+  .param .u64 dst0_ptr,
+  .param .u64 dst1_ptr,
+  .param .u64 dy_ptr,
+  .param .u64 x_ptr,
+  .param .u64 gamma_ptr,
+  .param .u32 rows,
+  .param .u32 cols,
+  .param .f32 eps,
+  .param .u32 has_mask,
+  .param .u32 mode
+)
+{
+  .reg .u32 %r0;
+  .reg .u64 %rd<2>;
+  ld.param.u64 %rd0, [dst0_ptr];
+  ld.param.u64 %rd1, [dy_ptr];
+  ld.global.u32 %r0, [%rd1];
+  st.global.u32 [%rd0], %r0;
+  ret;
+}

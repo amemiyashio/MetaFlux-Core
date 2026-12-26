@@ -1,0 +1,27 @@
+.version 9.0
+.target sm_70
+.address_size 64
+.visible .entry metaflux_general_layernorm_f32_d1024(
+  .param .u64 destination,
+  .param .u64 input,
+  .param .u64 gamma,
+  .param .u64 beta,
+  .param .u32 N,
+  .param .f32 eps,
+  .param .u32 has_gamma,
+  .param .u32 has_beta,
+  .param .u32 M
+)
+{
+  .reg .b64 %rd<4>;
+  .reg .f32 %f<3>;
+  ld.param.u64 %rd0, [destination];
+  ld.param.u64 %rd1, [input];
+  ld.param.u64 %rd2, [gamma];
+  ld.param.u64 %rd3, [beta];
+  ld.global.f32 %f0, [%rd1];
+  ld.global.f32 %f1, [%rd2];
+  ld.global.f32 %f2, [%rd3];
+  st.global.f32 [%rd0], %f0;
+  ret;
+}
