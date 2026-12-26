@@ -2101,8 +2101,9 @@ bool valid_spirv16_turbo_codegen() {
       gemm_mod.mlir_text.find("^pf_tn32:") == std::string::npos ||
       gemm_mod.mlir_text.find("^pf_tt64:") == std::string::npos ||
       gemm_mod.mlir_text.find("%interior_k64") == std::string::npos ||
+      gemm_mod.mlir_text.find("^su_nb_") == std::string::npos ||
       gemm_mod.mlir_text.find("spirv.GroupNonUniformShuffle <Subgroup>") == std::string::npos ||
-      gemm_xor8_shuffles != 0U || gemm_shuffles != 364U || gemm_sg_barriers != 9U) {
+      gemm_xor8_shuffles != 0U || gemm_shuffles != 396U || gemm_sg_barriers != 9U) {
     std::cerr << "Turbo check failed for metaflux_general_gemm_f16: shuffles=" << gemm_shuffles
               << " xor8=" << gemm_xor8_shuffles << " sg_barriers=" << gemm_sg_barriers << '\n';
     return false;
@@ -33867,6 +33868,7 @@ bool test_live_b164_norm_d1024_and_col(LiveVulkanGpu& gpu, bool do_bench) {
       {4U, 768U, false, false},
       {3U, 764U, true, true},
       {5U, 1024U, true, true},
+      {4U, 1024U, false, false},
       {4U, 137U, true, false},
       {2U, 512U, false, true},
   };
@@ -33880,6 +33882,8 @@ bool test_live_b164_norm_d1024_and_col(LiveVulkanGpu& gpu, bool do_bench) {
     if (metaflux::backend::vulkan::lower_kernel(kern, target(), {32U, 1U, 1U}, &mod).status !=
             LoweringStatus::success ||
         (mod.reflection.address_space_flags & metaflux::backend::vulkan::kAddressWorkgroup) != 0U ||
+        mod.mlir_text.find("^p1024:") == std::string::npos ||
+        mod.mlir_text.find("9.765625e-04") == std::string::npos ||
         metaflux::backend::vulkan::lower_kernel(ref_kern, target(), {128U, 1U, 1U}, &ref_mod).status !=
             LoweringStatus::success) {
       std::cerr << "b164 " << v.fast_name << ": lowering failed (or unexpected workgroup flag)\n";
@@ -33991,7 +33995,8 @@ bool test_live_b164_norm_d1024_and_col(LiveVulkanGpu& gpu, bool do_bench) {
       gpu.destroy_buf(b_b);
     }
     if (ok && do_bench) {
-      const std::uint32_t M = 2048U, D = 768U;
+      for (std::uint32_t D : {768U, 1024U}) {
+      const std::uint32_t M = 2048U;
       const std::size_t n = static_cast<std::size_t>(M) * D;
       const std::uint32_t esz = (v.dt == 0U) ? 4U : 2U;
       auto b_x = gpu.create_dev_buf(n * esz);
@@ -34009,13 +34014,14 @@ bool test_live_b164_norm_d1024_and_col(LiveVulkanGpu& gpu, bool do_bench) {
             ref_pipe, {b_y, b_x, b_g, b_b}, {D, f32_to_bits(eps), 1U | mb, 1U, M}, M, 1U, 1U, 10U, 40U);
         const double fast_ms = gpu.dispatch_bench_ms(
             pipe, {b_y, b_x, b_g, b_b}, {D, f32_to_bits(eps), 1U | mb, 1U, M}, M, 1U, 1U, 10U, 40U);
-        std::cout << "  [B164 LN FWD " << v.fast_name << " " << mnames[mi] << " 2048x768]: "
+        std::cout << "  [B164 LN FWD " << v.fast_name << " " << mnames[mi] << " 2048x" << D << "]: "
                   << "old=" << ref_ms << "ms (25x=" << (ref_ms * 25.0) << "ms, "
                   << (bytes / (ref_ms * 1e6)) << " GB/s) -> new=" << fast_ms << "ms (25x="
                   << (fast_ms * 25.0) << "ms, " << (bytes / (fast_ms * 1e6)) << " GB/s, "
                   << (ref_ms / fast_ms) << "x)\n";
       }
       gpu.destroy_buf(b_x); gpu.destroy_buf(b_g); gpu.destroy_buf(b_b); gpu.destroy_buf(b_y);
+      }
     }
     gpu.destroy_pipeline(pipe);
     gpu.destroy_pipeline(ref_pipe);
@@ -34039,6 +34045,8 @@ bool test_live_b164_norm_d1024_and_col(LiveVulkanGpu& gpu, bool do_bench) {
     if (metaflux::backend::vulkan::lower_kernel(kern, target(), {32U, 1U, 1U}, &mod).status !=
             LoweringStatus::success ||
         (mod.reflection.address_space_flags & metaflux::backend::vulkan::kAddressWorkgroup) != 0U ||
+        mod.mlir_text.find("^b1024:") == std::string::npos ||
+        mod.mlir_text.find("9.765625e-04") == std::string::npos ||
         metaflux::backend::vulkan::lower_kernel(ref_kern, target(), {128U, 1U, 1U}, &ref_mod).status !=
             LoweringStatus::success) {
       std::cerr << "b164 " << v.fast_name << ": lowering failed\n";
@@ -34172,7 +34180,8 @@ bool test_live_b164_norm_d1024_and_col(LiveVulkanGpu& gpu, bool do_bench) {
       (void)esz;
     }
     if (ok && do_bench) {
-      const std::uint32_t M = 2048U, D = 768U;
+      for (std::uint32_t D : {768U, 1024U}) {
+      const std::uint32_t M = 2048U;
       const std::size_t n = static_cast<std::size_t>(M) * D;
       const std::uint32_t esz = (v.dt == 0U) ? 4U : 2U;
       auto b_x = gpu.create_dev_buf(n * esz);
@@ -34191,7 +34200,7 @@ bool test_live_b164_norm_d1024_and_col(LiveVulkanGpu& gpu, bool do_bench) {
             ref_pipe, {b_dx, b_du, b_dy, b_x, b_g}, {M, D, f32_to_bits(eps), hm, 0U}, M, 1U, 1U, 10U, 40U);
         const double fast_ms = gpu.dispatch_bench_ms(
             pipe, {b_dx, b_du, b_dy, b_x, b_g}, {M, D, f32_to_bits(eps), hm, 0U}, M, 1U, 1U, 10U, 40U);
-        std::cout << "  [B164 LN BWD dX " << v.fast_name << " " << mnames[mi] << " 2048x768]: "
+        std::cout << "  [B164 LN BWD dX " << v.fast_name << " " << mnames[mi] << " 2048x" << D << "]: "
                   << "old=" << ref_ms << "ms (25x=" << (ref_ms * 25.0) << "ms, "
                   << (bytes / (ref_ms * 1e6)) << " GB/s) -> new=" << fast_ms << "ms (25x="
                   << (fast_ms * 25.0) << "ms, " << (bytes / (fast_ms * 1e6)) << " GB/s, "
@@ -34201,10 +34210,11 @@ bool test_live_b164_norm_d1024_and_col(LiveVulkanGpu& gpu, bool do_bench) {
           ref_pipe, {b_dx, b_du, b_dy, b_x, b_g}, {M, D, f32_to_bits(eps), 0U, 4U}, M, 1U, 1U, 10U, 40U);
       const double fast_st = gpu.dispatch_bench_ms(
           pipe, {b_dx, b_du, b_dy, b_x, b_g}, {M, D, f32_to_bits(eps), 0U, 4U}, M, 1U, 1U, 10U, 40U);
-      std::cout << "  [B164 LN BWD stats " << v.fast_name << " 2048x768]: "
+      std::cout << "  [B164 LN BWD stats " << v.fast_name << " 2048x" << D << "]: "
                 << "old=" << ref_st << "ms -> new=" << fast_st << "ms (" << (ref_st / fast_st) << "x)\n";
       gpu.destroy_buf(b_x); gpu.destroy_buf(b_dy); gpu.destroy_buf(b_dx);
       gpu.destroy_buf(b_g); gpu.destroy_buf(b_du);
+      }
     }
     gpu.destroy_pipeline(pipe);
     gpu.destroy_pipeline(ref_pipe);
