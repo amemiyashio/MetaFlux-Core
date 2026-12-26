@@ -18,6 +18,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <vector>
 namespace metaflux::runtime {
@@ -522,8 +523,19 @@ public:
     if (!route_)
       return {};
     backend::vulkan::SpirvLoweredModule lowered;
+    const std::string_view kname = request.program.name;
+    const bool wave32_d1024 =
+        kname == "metaflux_general_layernorm_f32_d1024" ||
+        kname == "metaflux_general_layernorm_f16_d1024" ||
+        kname == "metaflux_general_layernorm_bf16_d1024" ||
+        kname == "metaflux_general_norm_bwd_f32_d1024" ||
+        kname == "metaflux_general_norm_bwd_f16_d1024" ||
+        kname == "metaflux_general_norm_bwd_bf16_d1024";
+    const std::array<std::uint32_t, 3> wg_size =
+        wave32_d1024 ? std::array<std::uint32_t, 3>{32U, 1U, 1U}
+                     : std::array<std::uint32_t, 3>{128U, 1U, 1U};
     const auto status =
-        backend::vulkan::lower_kernel(request.program, route_->profile(), {128, 1, 1}, &lowered);
+        backend::vulkan::lower_kernel(request.program, route_->profile(), wg_size, &lowered);
     if (status.status != backend::vulkan::LoweringStatus::success)
       return {};
     const bool elementwise_count_bound =
