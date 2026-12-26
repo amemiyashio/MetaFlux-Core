@@ -7061,6 +7061,53 @@ static void test_batch142_exp8_s224_pal1_s144() {
     assert(!codec::detail::s144_unpack_block_scalar(m0, rt1, t1p, rt2, t2p - 1, esc, en, den, top31, out));
   }
 
+  // 4. Batch 168: verify fp32_exp8_s224 AVX-512 1-window (<128 / >=128) & 2-window (mixed)
+  //    LUT dispatch plus GPR mt1/mt2 and vpermt2b/vpermt2w decode across all sign modes.
+  {
+    constexpr size_t n_f = 1024U;
+    std::vector<uint8_t> src_f(n_f * 4U), dec_f(n_f * 4U);
+    std::vector<uint8_t> lo16(n_f * 2U), m7(n_f / 64U * 56U), sgn(n_f / 8U), b2_t0(n_f / 4U);
+    std::vector<uint8_t> t1(n_f / 4U + 64U), t2(n_f / 2U + 64U), esc(n_f + 64U);
+    for (int win_case = 0; win_case < 3; ++win_case) {
+      std::array<uint8_t, 21> top21{};
+      for (size_t j = 0U; j < 21U; ++j) {
+        if (win_case == 0) top21[j] = static_cast<uint8_t>(0x60U + j);          // < 128 only
+        else if (win_case == 1) top21[j] = static_cast<uint8_t>(0x90U + j);     // >= 128 only
+        else top21[j] = static_cast<uint8_t>((j < 10U) ? (0x60U + j) : (0x90U + j));  // mixed
+      }
+      alignas(64) uint8_t enc_lut[256];
+      alignas(64) uint8_t dec_lut[64]{};
+      std::memset(enc_lut, 21, sizeof(enc_lut));
+      for (size_t j = 0U; j < 21U; ++j) {
+        enc_lut[top21[j]] = static_cast<uint8_t>(j);
+        dec_lut[j] = top21[j];
+      }
+      for (int s_case = 0; s_case < 3; ++s_case) {
+        for (size_t i = 0U; i < n_f; ++i) {
+          const uint32_t s =
+              (s_case == 0)
+                  ? 0U
+                  : ((s_case == 1) ? 0x80000000U : (static_cast<uint32_t>(i & 1U) << 31U));
+          const uint32_t e = ((i % 29U) == 0U) ? static_cast<uint32_t>((win_case == 0) ? 0xF1U : 0x13U)
+                                               : static_cast<uint32_t>(top21[i % 21U]);
+          const uint32_t w = s | (e << 23U) | static_cast<uint32_t>((i * 2654435761U) & 0x7FFFFFU);
+          std::memcpy(src_f.data() + i * 4U, &w, 4U);
+        }
+        uint32_t smode = 0U;
+        size_t t1_sz = 0U, t2_sz = 0U, esc_n = 0U;
+        codec::detail::fp32_exp8_s224_encode(src_f.data(), n_f, enc_lut, lo16.data(), m7.data(),
+                                             sgn.data(), smode, b2_t0.data(), t1.data(), t1_sz,
+                                             t2.data(), t2_sz, esc.data(), esc_n);
+        assert(esc_n > 0U);
+        std::fill(dec_f.begin(), dec_f.end(), 0U);
+        assert(codec::detail::fp32_exp8_s224_decode(
+            lo16.data(), m7.data(), sgn.data(), smode, b2_t0.data(), t1.data(), t1_sz, t2.data(),
+            t2_sz, esc.data(), esc_n, dec_lut, n_f, dec_f.data(), false));
+        assert(dec_f == src_f);
+      }
+    }
+  }
+
   std::printf("  [ok] batch142 exp8_s224, exp8_pal1 & u16_s144 passed\n");
 }
 

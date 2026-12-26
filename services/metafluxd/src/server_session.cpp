@@ -11,6 +11,9 @@ inline constexpr std::uint64_t kLargeL2BudgetThresholdBytes =
     UINT64_C(128) * UINT64_C(1024) * UINT64_C(1024);
 inline constexpr std::uint64_t kPureRoDirtyToleranceBytes =
     UINT64_C(4) * UINT64_C(1024) * UINT64_C(1024);
+// Explicit 60 s deadline for in-flight GPU launch waits so heavy L2/L3 spill
+// bursts (>10 s default in runtime/session.hpp) complete instead of timing out.
+inline constexpr std::uint64_t kGpuLaunchWaitTimeoutNs = UINT64_C(60000000000);
 
 [[nodiscard]] std::size_t parse_nvme_concurrency_env(const char* name,
                                                      std::size_t default_value,
@@ -1821,9 +1824,13 @@ mf_shared_status_v1 Session::retire_completed_gpu_launches(bool wait_all) noexce
     if (front.async_ticket != 0U) {
       if (wait_all) {
         const std::uint64_t rt0 = nvme_tier_enabled_ ? monotonic_time_ns() : UINT64_C(0);
-        const mf_shared_status_v1 wst = runtime_session_.wait_launch(front.async_ticket);
+        const mf_shared_status_v1 wst =
+            runtime_session_.wait_launch(front.async_ticket, kGpuLaunchWaitTimeoutNs);
         if (nvme_tier_enabled_) {
           tier_stats_.retire_wait_ns += monotonic_time_ns() - rt0;
+        }
+        if (wst == MF_SHARED_TIMEOUT) {
+          return MF_SHARED_RETRY;
         }
         if (wst != MF_SHARED_SUCCESS) {
           front.completion.arguments[0] = static_cast<std::uint32_t>(wst);
@@ -1891,9 +1898,13 @@ bool Session::retire_oldest_in_flight_launch() noexcept {
           flush_gpu_batch_if_dirty();
         }
         const std::uint64_t rt0 = nvme_tier_enabled_ ? monotonic_time_ns() : UINT64_C(0);
-        const mf_shared_status_v1 wst = runtime_session_.wait_launch(front.async_ticket);
+        const mf_shared_status_v1 wst =
+            runtime_session_.wait_launch(front.async_ticket, kGpuLaunchWaitTimeoutNs);
         if (nvme_tier_enabled_) {
           tier_stats_.retire_wait_ns += monotonic_time_ns() - rt0;
+        }
+        if (wst == MF_SHARED_TIMEOUT) {
+          return retired_any;
         }
         if (wst != MF_SHARED_SUCCESS) {
           front.completion.arguments[0] = static_cast<std::uint32_t>(wst);
@@ -1929,9 +1940,13 @@ bool Session::retire_oldest_in_flight_launch() noexcept {
           flush_gpu_batch_if_dirty();
         }
         const std::uint64_t rt0 = nvme_tier_enabled_ ? monotonic_time_ns() : UINT64_C(0);
-        const mf_shared_status_v1 wst = runtime_session_.wait_launch(entry.async_ticket);
+        const mf_shared_status_v1 wst =
+            runtime_session_.wait_launch(entry.async_ticket, kGpuLaunchWaitTimeoutNs);
         if (nvme_tier_enabled_) {
           tier_stats_.retire_wait_ns += monotonic_time_ns() - rt0;
+        }
+        if (wst == MF_SHARED_TIMEOUT) {
+          return false;
         }
         if (wst != MF_SHARED_SUCCESS) {
           entry.completion.arguments[0] = static_cast<std::uint32_t>(wst);
@@ -1953,7 +1968,13 @@ void Session::synchronize_in_flight_launches() noexcept {
   flush_gpu_batch_if_dirty();
   for (auto& entry : in_flight_launches_) {
     if (entry.async_ticket != 0U) {
-      const mf_shared_status_v1 wst = runtime_session_.wait_launch(entry.async_ticket);
+      const mf_shared_status_v1 wst =
+          runtime_session_.wait_launch(entry.async_ticket, kGpuLaunchWaitTimeoutNs);
+      if (wst == MF_SHARED_TIMEOUT) {
+        // Leave this and all subsequent FIFO entries pinned/in-flight while the
+        // GPU event is still running.
+        break;
+      }
       if (wst != MF_SHARED_SUCCESS) {
         entry.completion.arguments[0] = static_cast<std::uint32_t>(wst);
       }
@@ -5313,6 +5334,9 @@ mf_shared_status_v1 Session::release_object(std::uint64_t id, std::uint64_t gene
   }
   if (object->tier_pin_count != 0U) {
     synchronize_in_flight_launches();
+    if (object->tier_pin_count != 0U) {
+      return MF_SHARED_TIMEOUT;
+    }
   }
   const std::uint64_t obj_bytes = object->byte_size();
   const std::uint64_t map_bytes = object->mapped_bytes.size();
@@ -6428,7 +6452,8 @@ mf_shared_status_v1 Session::pump_once() noexcept {
     if (!in_flight_launches_.empty()) {
       if (requires_gpu_drain || command.opcode == MF_RING_OPCODE_LAUNCH) {
         const mf_shared_status_v1 drain_st = retire_completed_gpu_launches(true);
-        if (drain_st != MF_SHARED_SUCCESS && drain_st != MF_SHARED_WOULD_BLOCK) {
+        if (drain_st != MF_SHARED_SUCCESS && drain_st != MF_SHARED_WOULD_BLOCK &&
+            drain_st != MF_SHARED_RETRY) {
           return drain_st;
         }
       } else {
