@@ -9249,55 +9249,85 @@ u16_exp8_pal1_encode_avx512_impl(const std::uint8_t* __restrict src, std::size_t
   const __m512i lo_shift = kHasLoNt ? lo_nt->shift_idx : zero;
   bool lo_first = kHasLoNt ? lo_nt->first : true;
   std::uint8_t* lo_head = kHasLoNt ? lo_nt->head_buf : nullptr;
-  for (std::size_t i = 0U; i + 64U <= n_elems; i += 64U) {
-    const __m512i v0 = _mm512_loadu_si512(src + i * 2U);
-    const __m512i v1 = _mm512_loadu_si512(src + i * 2U + 64U);
-    const __m512i lo = _mm512_permutex2var_epi8(v0, idx_lo, v1);
-    const std::uint64_t sm =
-        static_cast<std::uint64_t>(static_cast<std::uint32_t>(_mm512_cmplt_epi16_mask(v0, zero))) |
-        (static_cast<std::uint64_t>(static_cast<std::uint32_t>(_mm512_cmplt_epi16_mask(v1, zero)))
-         << 32U);
-    any_neg |= sm;
-    all_neg &= sm;
-    std::memcpy(sgn_out + (i >> 3U), &sm, 8U);
-    if constexpr (kHasLoNt) {
-      pack7b_64_avx512<true>(_mm512_and_si512(lo, m7f), m7_stg + m7_fill);
-      m7_fill += 56U;
-      if (m7_fill == 448U) {
-        for (std::size_t fl = 0U; fl < 448U; fl += 64U) {
-          zmm_nt_emit_local(_mm512_load_si512(m7_stg + fl), lo_dst, lo_written,
-                            kLeadZero ? 0U : 1U, lo_prev, lo_shift, lo_first, lo_head);
+  auto enc_pal1_blk =
+      [&](std::size_t idx, bool emit_reg, __m512i& out_pk)
+          __attribute__((always_inline,
+                         target("avx512f,avx512bw,avx512vbmi,avx512vbmi2"))) noexcept -> bool {
+        const __m512i v0 = _mm512_loadu_si512(src + idx * 2U);
+        const __m512i v1 = _mm512_loadu_si512(src + idx * 2U + 64U);
+        const __m512i lo = _mm512_permutex2var_epi8(v0, idx_lo, v1);
+        const std::uint64_t sm =
+            static_cast<std::uint64_t>(
+                static_cast<std::uint32_t>(_mm512_cmplt_epi16_mask(v0, zero))) |
+            (static_cast<std::uint64_t>(
+                 static_cast<std::uint32_t>(_mm512_cmplt_epi16_mask(v1, zero)))
+             << 32U);
+        any_neg |= sm;
+        all_neg &= sm;
+        std::memcpy(sgn_out + (idx >> 3U), &sm, 8U);
+        if (emit_reg) {
+          out_pk = pack7b_reg_avx512(_mm512_and_si512(lo, m7f));
+        } else if constexpr (kHasLoNt) {
+          pack7b_64_avx512<true>(_mm512_and_si512(lo, m7f), m7_stg + m7_fill);
+          m7_fill += 56U;
+        } else {
+          if (__builtin_expect(idx + 128U <= n_elems, 1)) {
+            pack7b_64_avx512<true>(_mm512_and_si512(lo, m7f), m7_p);
+          } else {
+            pack7b_64_avx512<false>(_mm512_and_si512(lo, m7f), m7_p);
+          }
+          m7_p += 56U;
         }
-        m7_fill = 0U;
+        const __m512i exp8 = _mm512_permutex2var_epi8(_mm512_srli_epi16(v0, 7), idx_lo,
+                                                      _mm512_srli_epi16(v1, 7));
+        const std::uint64_t m1 = static_cast<std::uint64_t>(_mm512_cmpeq_epi8_mask(exp8, ve1));
+        const std::uint64_t m_ok =
+            static_cast<std::uint64_t>(_mm512_cmpeq_epi8_mask(exp8, ve0)) | m1;
+        std::memcpy(m0_out + (idx >> 3U), &m1, 8U);
+        if (__builtin_expect(m_ok != ~UINT64_C(0), 0)) {
+          alignas(64) std::uint8_t exp_arr[64];
+          _mm512_store_si512(exp_arr, exp8);
+          std::uint64_t me = ~m_ok;
+          while (me != 0U) {
+            if (en >= kMaxPal1Esc) return false;
+            const unsigned lane = static_cast<unsigned>(__builtin_ctzll(me));
+            me &= me - 1U;
+            const auto eidx = static_cast<std::uint16_t>(idx + lane);
+            std::memcpy(esc_out + en * 3U, &eidx, 2U);
+            esc_out[en * 3U + 2U] = exp_arr[lane];
+            ++en;
+          }
+        }
+        return true;
+      };
+  std::size_t i = 0U;
+  if constexpr (kHasLoNt) {
+    // Single-pass 512-element batch: pack 8x56 B -> 7x64 B purely in ZMM registers via
+    // valignq + vpermt2q (zero m7_stg STLF stalls, zero exp8 stack roundtrip).
+    const __m512i align_init = _mm512_set_epi64(8, 7, 6, 5, 4, 3, 2, 1);
+    const __m512i c1_q = _mm512_set1_epi64(1);
+    for (; i + 512U <= n_elems; i += 512U) {
+      __m512i prev_p{};
+      if (__builtin_expect(!enc_pal1_blk(i, true, prev_p), 0)) return false;
+      __m512i align_idx = align_init;
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#endif
+      for (std::size_t k = 1U; k < 8U; ++k) {
+        __m512i cur_p{};
+        if (__builtin_expect(!enc_pal1_blk(i + k * 64U, true, cur_p), 0)) return false;
+        const __m512i ps = _mm512_alignr_epi64(prev_p, prev_p, 7);
+        const __m512i out64 = _mm512_permutex2var_epi64(ps, align_idx, cur_p);
+        zmm_nt_emit_local(out64, lo_dst, lo_written, kLeadZero ? 0U : 1U, lo_prev, lo_shift,
+                          lo_first, lo_head);
+        prev_p = cur_p;
+        align_idx = _mm512_add_epi64(align_idx, c1_q);
       }
-    } else {
-      if (__builtin_expect(i + 128U <= n_elems, 1)) {
-        pack7b_64_avx512<true>(_mm512_and_si512(lo, m7f), m7_p);
-      } else {
-        pack7b_64_avx512<false>(_mm512_and_si512(lo, m7f), m7_p);
-      }
-      m7_p += 56U;
     }
-    const __m512i exp8 = _mm512_permutex2var_epi8(_mm512_srli_epi16(v0, 7), idx_lo,
-                                                  _mm512_srli_epi16(v1, 7));
-    const std::uint64_t m1 = static_cast<std::uint64_t>(_mm512_cmpeq_epi8_mask(exp8, ve1));
-    const std::uint64_t m_ok =
-        static_cast<std::uint64_t>(_mm512_cmpeq_epi8_mask(exp8, ve0)) | m1;
-    std::memcpy(m0_out + (i >> 3U), &m1, 8U);
-    if (__builtin_expect(m_ok != ~UINT64_C(0), 0)) {
-      alignas(64) std::uint8_t exp_arr[64];
-      _mm512_store_si512(exp_arr, exp8);
-      std::uint64_t me = ~m_ok;
-      while (me != 0U) {
-        if (en >= kMaxPal1Esc) return false;
-        const unsigned k = static_cast<unsigned>(__builtin_ctzll(me));
-        me &= me - 1U;
-        const auto eidx = static_cast<std::uint16_t>(i + k);
-        std::memcpy(esc_out + en * 3U, &eidx, 2U);
-        esc_out[en * 3U + 2U] = exp_arr[k];
-        ++en;
-      }
-    }
+  }
+  for (; i + 64U <= n_elems; i += 64U) {
+    __m512i unused_pk{};
+    if (__builtin_expect(!enc_pal1_blk(i, false, unused_pk), 0)) return false;
   }
   if constexpr (kHasLoNt) {
     if (m7_fill > 0U) {

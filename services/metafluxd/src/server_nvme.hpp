@@ -57,7 +57,8 @@ class NvmeTierSupervisor {
                           std::uint64_t byte_count, mf_kvstore_reserved_fn on_reserved,
                           void* on_reserved_ctx, const void* precomp_data = nullptr,
                           std::uint32_t precomp_bytes = 0U,
-                          std::uint32_t* out_stored_bytes = nullptr);
+                          std::uint32_t* out_stored_bytes = nullptr,
+                          bool precomp_attempted = false);
   bool get_tensor(std::uint64_t incarnation, std::uint64_t session_id, std::uint64_t object_id,
                   std::uint32_t generation, void* out_data, std::uint64_t byte_count,
                   std::uint64_t out_buffer_cap = 0U, std::uint32_t hint_stored_bytes = 0U,

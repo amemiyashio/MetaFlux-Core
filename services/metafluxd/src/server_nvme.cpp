@@ -371,7 +371,8 @@ bool NvmeTierSupervisor::put_tensor_ordered(std::uint64_t incarnation, std::uint
                                             mf_kvstore_reserved_fn on_reserved,
                                             void* on_reserved_ctx, const void* precomp_data,
                                             std::uint32_t precomp_bytes,
-                                            std::uint32_t* out_stored_bytes) {
+                                            std::uint32_t* out_stored_bytes,
+                                            bool precomp_attempted) {
   if (out_stored_bytes != nullptr) {
     *out_stored_bytes = 0U;
   }
@@ -412,7 +413,8 @@ bool NvmeTierSupervisor::put_tensor_ordered(std::uint64_t incarnation, std::uint
             last.ptr = nullptr;
           }
         }
-      } else if (precomp_data == nullptr && chunk_len >= nvme_codec::kMinCompressBytes) {
+      } else if (precomp_data == nullptr && !(single_chunk && precomp_attempted) &&
+                 chunk_len >= nvme_codec::kMinCompressBytes) {
         std::uint32_t comp_len = 0U;
         if (const void* cptr = try_compress_chunk(bytes + offset, chunk_len, comp_len);
             cptr != nullptr && comp_len > 0U && comp_len < chunk_len) {

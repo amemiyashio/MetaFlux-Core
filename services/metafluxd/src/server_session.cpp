@@ -700,60 +700,6 @@ void NvmePrefetcher::invalidate(std::uint64_t object_id, std::uint32_t generatio
   }
 }
 
-void NvmePrefetcher::cancel_all(std::array<L2SlabPool::Entry, kMaxSlots>& out_reclaimed,
-                                std::size_t& out_reclaimed_count,
-                                std::uint64_t& out_cancels,
-                                std::uint64_t* out_queued_evicts) noexcept {
-  out_reclaimed_count = 0U;
-  if (active_slots_.load(std::memory_order_acquire) == 0U) {
-    return;
-  }
-  std::unique_lock<std::mutex> lock(mu_);
-  for (std::size_t i = 0U; i < max_slots_; ++i) {
-    if (slots_[i].state != PrefetchState::kEmpty && slots_[i].state != PrefetchState::kFailed) {
-      slots_[i].cancelled = true;
-    }
-  }
-  for (std::size_t i = 0U; i < max_slots_; ++i) {
-    PrefetchSlot& s = slots_[i];
-    if (s.state == PrefetchState::kEmpty) {
-      continue;
-    }
-    if (s.state == PrefetchState::kLoading) {
-      ++session_waiters_;
-      cv_session_.wait(lock, [&]() { return s.state != PrefetchState::kLoading; });
-      --session_waiters_;
-    }
-    const PrefetchState state = s.state;
-    const bool was_cancelled = s.cancelled;
-    const bool dma_started = s.dma_started;
-    const std::uint64_t bytes = s.logical_bytes;
-    if (out_reclaimed_count < kMaxSlots) {
-      out_reclaimed[out_reclaimed_count++] = std::move(s.entry);
-    } else {
-      s.entry.reset();
-    }
-    s.state = PrefetchState::kEmpty;
-    s.object_id = 0U;
-    s.object_generation = 0U;
-    s.logical_bytes = 0U;
-    s.enqueue_seq = 0U;
-    s.cancelled = false;
-    s.dma_started = false;
-    reserved_bytes_ = (reserved_bytes_ >= bytes) ? (reserved_bytes_ - bytes) : 0U;
-    active_slots_.fetch_sub(1U, std::memory_order_release);
-    if (was_cancelled) {
-      if (state == PrefetchState::kQueued || !dma_started) {
-        if (out_queued_evicts != nullptr) {
-          ++(*out_queued_evicts);
-        }
-      } else {
-        ++out_cancels;
-      }
-    }
-  }
-}
-
 void NvmePrefetcher::worker_loop() noexcept {
   for (;;) {
     std::size_t chosen = kMaxSlots;
@@ -1540,9 +1486,11 @@ void NvmeSpiller::worker_loop() noexcept {
     // Compress in FULL PARALLEL across all 6 writer threads BEFORE waiting on reserve_mu_!
     std::uint32_t precomp_bytes = 0U;
     const void* precomp_ptr = nullptr;
+    bool precomp_attempted = false;
     if (supervisor_ != nullptr && src_ptr != nullptr && logical_bytes > 0U &&
         supervisor_->compress_enabled()) {
       precomp_ptr = supervisor_->try_compress_chunk(src_ptr, logical_bytes, precomp_bytes);
+      precomp_attempted = true;
     }
     // Serialize Phase 1 LBA reservation strictly by my_seq with ZERO locks held across
     // put_tensor_ordered(): on_reserved_cb advances next_reserve_seq_ right before Phase 2 DMA!
@@ -1586,7 +1534,7 @@ void NvmeSpiller::worker_loop() noexcept {
            supervisor_->put_tensor_ordered(incarnation_, session_id_, obj_id, obj_gen, src_ptr,
                                            logical_bytes, &nvme_spiller_on_reserved_cb,
                                            &reserve_guard, precomp_ptr, precomp_bytes,
-                                           &stored_bytes);
+                                           &stored_bytes, precomp_attempted);
     }
     write_ns_.fetch_add(monotonic_time_ns() - write_t0, std::memory_order_relaxed);
     std::size_t remaining_queued = 0U;
