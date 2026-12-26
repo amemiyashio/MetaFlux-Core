@@ -206,10 +206,13 @@ CUresult mf_cuda_release_module_locked(uint32_t module_index, mf_cuda_object* re
     return CUDA_SUCCESS;
   }
   if (record->remote_id == UINT64_C(0)) {
-    /* Deferred library intake never materialized; release the artifact only. */
-    const CUresult deferred_release = mf_cuda_control_locked(
-        MF_CLIENT_CONTROL_ARTIFACT_RELEASE_V1, UINT16_C(0), record->materialized_id,
-        record->materialized_generation, (const void*)0, UINT64_C(0), (uint64_t*)0, (uint64_t*)0);
+    /* Deferred library intake never materialized; release the artifact only if registered. */
+    const CUresult deferred_release =
+        record->materialized_id != UINT64_C(0)
+            ? mf_cuda_control_locked(MF_CLIENT_CONTROL_ARTIFACT_RELEASE_V1, UINT16_C(0),
+                                     record->materialized_id, record->materialized_generation,
+                                     (const void*)0, UINT64_C(0), (uint64_t*)0, (uint64_t*)0)
+            : CUDA_SUCCESS;
     record->active = UINT32_C(0);
     mf_cuda_invalidate_module_functions_locked(module_index);
     mf_cuda_clear_deferred_module_locked(module_index);
