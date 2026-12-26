@@ -10112,6 +10112,20 @@ inline bool build_rans7_table(const std::array<std::uint32_t, 256>& counts, std:
   return true;
 }
 
+inline void fill_rans7_enc_luts(Rans7Table& t) noexcept {
+  for (std::size_t s = 0U; s < 64U; ++s) {
+    const std::uint32_t fs = t.freq[s];
+    t.rcp[s] = (fs > 0U) ? static_cast<std::uint16_t>(65535U / fs) : 0U;
+    const std::uint8_t sh = kRans7GmSh[fs];
+    const std::uint16_t np2 = (fs > 0U && (fs & (fs - 1U)) != 0U) ? 1U : 0U;
+    t.gm_m16[s] = kRans7GmM0[fs];
+    t.gm_csh[s] = static_cast<std::uint16_t>(
+        static_cast<std::uint16_t>(t.cum[s]) |
+        static_cast<std::uint16_t>(static_cast<std::uint16_t>(sh) << 12U) |
+        static_cast<std::uint16_t>(np2 << 15U));
+  }
+}
+
 inline void build_rans7_enc_sym_lut(const Rans7Table& t, std::uint8_t* out_lut,
                                     std::size_t domain_sz) noexcept {
   for (std::size_t rv = 0U; rv < domain_sz; ++rv) {
@@ -10122,8 +10136,10 @@ inline void build_rans7_enc_sym_lut(const Rans7Table& t, std::uint8_t* out_lut,
 
 [[nodiscard]] inline double estimate_rans7_bits(const std::array<std::uint32_t, 256>& counts,
                                                 std::size_t domain_sz, std::uint32_t total,
-                                                bool mixed_sign, bool is_fp32) noexcept {
-  Rans7Table tbl{};
+                                                bool mixed_sign, bool is_fp32,
+                                                Rans7Table* out_tbl = nullptr) noexcept {
+  Rans7Table local_tbl{};
+  Rans7Table& tbl = (out_tbl != nullptr) ? *out_tbl : local_tbl;
   if (!build_rans7_table(counts, domain_sz, total, tbl, false, false)) {
     return 8.0;
   }
@@ -10151,11 +10167,12 @@ inline void build_rans7_enc_sym_lut(const Rans7Table& t, std::uint8_t* out_lut,
 
 [[nodiscard]] inline double estimate_rans7_abs_bits(const std::array<std::uint32_t, 128>& counts,
                                                     std::size_t domain_sz, std::uint32_t total,
-                                                    bool mixed_sign, bool is_fp32) noexcept {
+                                                    bool mixed_sign, bool is_fp32,
+                                                    Rans7Table* out_tbl = nullptr) noexcept {
   std::array<std::uint32_t, 256> c256{};
   const std::size_t copy_n = std::min<std::size_t>(domain_sz, 128U);
   for (std::size_t i = 0U; i < copy_n; ++i) c256[i] = counts[i];
-  return estimate_rans7_bits(c256, copy_n, total, mixed_sign, is_fp32);
+  return estimate_rans7_bits(c256, copy_n, total, mixed_sign, is_fp32, out_tbl);
 }
 
 inline bool rans7_enc_4x_scalar(const std::uint8_t* sym_in, std::size_t n_elems,
@@ -10380,6 +10397,7 @@ rans7_encode_avx512_impl(const std::uint8_t* __restrict src, std::size_t n_elems
   const __m512i cs0 = _mm512_load_si512(t.gm_csh);
   const __m512i cs1 = _mm512_load_si512(t.gm_csh + 32U);
   const __m512i c7f = _mm512_set1_epi16(0x7F);
+  const __m512i c128 = _mm512_set1_epi16(128);
   __m512i st0 = _mm512_set1_epi16(256);
   __m512i st1 = st0;
   __m512i st2 = st0;
@@ -10573,14 +10591,26 @@ rans7_encode_avx512_impl(const std::uint8_t* __restrict src, std::size_t n_elems
         const __m512i q2 = _mm512_srlv_epi16(tv2, _mm512_srli_epi16(_mm512_slli_epi16(csv2, 1), 13));
         const __m512i q1 = _mm512_srlv_epi16(tv1, _mm512_srli_epi16(_mm512_slli_epi16(csv1, 1), 13));
         const __m512i q0 = _mm512_srlv_epi16(tv0, _mm512_srli_epi16(_mm512_slli_epi16(csv0, 1), 13));
-        st3 = _mm512_add_epi16(_mm512_add_epi16(x3, _mm512_and_si512(csv3, c7f)),
-                               _mm512_sub_epi16(_mm512_slli_epi16(q3, 7), _mm512_mullo_epi16(q3, fv3)));
-        st2 = _mm512_add_epi16(_mm512_add_epi16(x2, _mm512_and_si512(csv2, c7f)),
-                               _mm512_sub_epi16(_mm512_slli_epi16(q2, 7), _mm512_mullo_epi16(q2, fv2)));
-        st1 = _mm512_add_epi16(_mm512_add_epi16(x1, _mm512_and_si512(csv1, c7f)),
-                               _mm512_sub_epi16(_mm512_slli_epi16(q1, 7), _mm512_mullo_epi16(q1, fv1)));
-        st0 = _mm512_add_epi16(_mm512_add_epi16(x0, _mm512_and_si512(csv0, c7f)),
-                               _mm512_sub_epi16(_mm512_slli_epi16(q0, 7), _mm512_mullo_epi16(q0, fv0)));
+        if constexpr (kKind != 3) {
+          st3 = _mm512_add_epi16(_mm512_add_epi16(x3, _mm512_and_si512(csv3, c7f)),
+                                 _mm512_mullo_epi16(q3, _mm512_sub_epi16(c128, fv3)));
+          st2 = _mm512_add_epi16(_mm512_add_epi16(x2, _mm512_and_si512(csv2, c7f)),
+                                 _mm512_mullo_epi16(q2, _mm512_sub_epi16(c128, fv2)));
+          st1 = _mm512_add_epi16(_mm512_add_epi16(x1, _mm512_and_si512(csv1, c7f)),
+                                 _mm512_mullo_epi16(q1, _mm512_sub_epi16(c128, fv1)));
+          st0 = _mm512_add_epi16(_mm512_add_epi16(x0, _mm512_and_si512(csv0, c7f)),
+                                 _mm512_mullo_epi16(q0, _mm512_sub_epi16(c128, fv0)));
+        } else {
+          (void)c128;
+          st3 = _mm512_add_epi16(_mm512_add_epi16(x3, _mm512_and_si512(csv3, c7f)),
+                                 _mm512_sub_epi16(_mm512_slli_epi16(q3, 7), _mm512_mullo_epi16(q3, fv3)));
+          st2 = _mm512_add_epi16(_mm512_add_epi16(x2, _mm512_and_si512(csv2, c7f)),
+                                 _mm512_sub_epi16(_mm512_slli_epi16(q2, 7), _mm512_mullo_epi16(q2, fv2)));
+          st1 = _mm512_add_epi16(_mm512_add_epi16(x1, _mm512_and_si512(csv1, c7f)),
+                                 _mm512_sub_epi16(_mm512_slli_epi16(q1, 7), _mm512_mullo_epi16(q1, fv1)));
+          st0 = _mm512_add_epi16(_mm512_add_epi16(x0, _mm512_and_si512(csv0, c7f)),
+                                 _mm512_sub_epi16(_mm512_slli_epi16(q0, 7), _mm512_mullo_epi16(q0, fv0)));
+        }
       };
 
   std::size_t off = n_elems;
@@ -10773,8 +10803,10 @@ rans7_decode_avx512_impl_t(const std::uint8_t* __restrict p0_in,
                            const std::uint8_t* __restrict esc_in, std::size_t esc_total,
                            const Rans7Table& t, std::size_t n_elems,
                            std::uint8_t* __restrict dst) noexcept {
-  const __m512i sl0 = _mm512_loadu_si512(t.sym_lut);
-  const __m512i sl1 = _mm512_loadu_si512(t.sym_lut + 64U);
+  const __m512i v_base = _mm512_set1_epi8(static_cast<char>(t.base_sym));
+  // Pre-bias sym_lut by +base_sym mod 256 (valid non-escape symbols are [0..62], so (63+base_sym)&0xFF is unique).
+  const __m512i sl0 = _mm512_add_epi8(_mm512_loadu_si512(t.sym_lut), v_base);
+  const __m512i sl1 = _mm512_add_epi8(_mm512_loadu_si512(t.sym_lut + 64U), v_base);
   const __m512i fl0 = _mm512_loadu_si512(t.freq_lut);
   const __m512i fl1 = _mm512_loadu_si512(t.freq_lut + 64U);
   const __m512i ol0 = _mm512_loadu_si512(t.off_lut);
@@ -10785,8 +10817,7 @@ rans7_decode_avx512_impl_t(const std::uint8_t* __restrict p0_in,
       94, 92, 90, 88, 86, 84, 82, 80, 78, 76, 74, 72, 70, 68, 66, 64,
       62, 60, 58, 56, 54, 52, 50, 48, 46, 44, 42, 40, 38, 36, 34, 32,
       30, 28, 26, 24, 22, 20, 18, 16, 14, 12, 10, 8, 6, 4, 2, 0);
-  const __m512i c63 = _mm512_set1_epi8(63);
-  const __m512i v_base = _mm512_set1_epi8(static_cast<char>(t.base_sym));
+  const __m512i c63 = _mm512_set1_epi8(static_cast<char>((63U + t.base_sym) & 0xFFU));
   const __m512i m80 = _mm512_set1_epi8(static_cast<char>(0x80));
   const __m512i m7f = _mm512_set1_epi8(0x7F);
   const __m512i m01 = _mm512_set1_epi8(0x01);
@@ -10813,8 +10844,6 @@ rans7_decode_avx512_impl_t(const std::uint8_t* __restrict p0_in,
     /* VPERMT2B reads only index bits [6:0]; bit 7 is ignored in hardware (no vpand). */      \
     const __m512i slot01 = _mm512_permutex2var_epi8(st0, idx_even, st1);                      \
     const __m512i slot23 = _mm512_permutex2var_epi8(st2, idx_even, st3);                      \
-    const __m512i sym_a = _mm512_permutex2var_epi8(sl0, slot01, sl1);                         \
-    const __m512i sym_b = _mm512_permutex2var_epi8(sl0, slot23, sl1);                         \
     const __m512i freq01 = _mm512_permutex2var_epi8(fl0, slot01, fl1);                        \
     const __m512i freq23 = _mm512_permutex2var_epi8(fl0, slot23, fl1);                        \
     const __m512i off01 = _mm512_permutex2var_epi8(ol0, slot01, ol1);                         \
@@ -10857,11 +10886,11 @@ rans7_decode_avx512_impl_t(const std::uint8_t* __restrict p0_in,
     st3 = _mm512_mask_add_epi16(                                                              \
         st3, nd3, _mm512_slli_epi16(st3, 8),                                                  \
         _mm512_cvtepu8_epi16(_mm512_extracti64x4_epi64(nb23, 1)));                            \
-    __m512i val_a = _mm512_add_epi8(sym_a, v_base);                                           \
-    __m512i val_b = _mm512_add_epi8(sym_b, v_base);                                           \
+    __m512i val_a = _mm512_permutex2var_epi8(sl0, slot01, sl1);                               \
+    __m512i val_b = _mm512_permutex2var_epi8(sl0, slot23, sl1);                               \
     if constexpr (kHasEsc) {                                                                  \
-      const __mmask64 me_a = _mm512_cmpeq_epi8_mask(sym_a, c63);                              \
-      const __mmask64 me_b = _mm512_cmpeq_epi8_mask(sym_b, c63);                              \
+      const __mmask64 me_a = _mm512_cmpeq_epi8_mask(val_a, c63);                              \
+      const __mmask64 me_b = _mm512_cmpeq_epi8_mask(val_b, c63);                              \
       val_a = _mm512_mask_expandloadu_epi8(val_a, me_a, (EP_VAR));                            \
       (EP_VAR) += static_cast<std::size_t>(__builtin_popcountll(me_a));                       \
       val_b = _mm512_mask_expandloadu_epi8(val_b, me_b, (EP_VAR));                            \
@@ -10889,22 +10918,48 @@ rans7_decode_avx512_impl_t(const std::uint8_t* __restrict p0_in,
   const std::size_t m7_limit =
       (kKind == 2 || kKind == 3) && n_elems >= 256U ? (n_elems - 128U) : n_elems;
   // Phase A: zero-copy hot loop (2x unrolled while >= 256B remain, then 1x down to 128B).
-  if (rans_sz >= 128U && (!kHasEsc || esc_total >= 128U)) {
+  // When 0 < esc_total < 128, copy once into zero-padded esc_pad_small[384] so Phase A stays 2x unrolled.
+  if constexpr (kHasEsc) {
+    alignas(64) std::uint8_t esc_pad_small[384];
+    const bool use_pad = (esc_total < 128U);
+    if (use_pad) {
+      if (esc_total > 0U) {
+        std::memcpy(esc_pad_small, esc_in, esc_total);
+      }
+      std::memset(esc_pad_small + esc_total, 0, sizeof(esc_pad_small) - esc_total);
+    }
+    const std::uint8_t* const ep_base = use_pad ? esc_pad_small : esc_in;
+    const std::uint8_t* ep = ep_base;
+    const std::uint8_t* const ep_lim = ep_base + (use_pad ? esc_total : (esc_total - 128U));
+    const std::uint8_t* const ep_lim2 =
+        use_pad ? ep_lim : ((esc_total >= 256U) ? (esc_in + esc_total - 256U) : ep_base);
+    if (rans_sz >= 128U) {
+      const std::uint8_t* const p_safe = p_end - 128U;
+      if (rans_sz >= 256U && (use_pad || esc_total >= 256U)) {
+        const std::uint8_t* const p_safe2 = p_end - 256U;
+        for (; i + 256U <= m7_limit && p <= p_safe2 && ep <= ep_lim2; i += 256U) {
+          MF_RANS7_DEC_BODY(i, ep, p, 64U, 64U);
+          MF_RANS7_DEC_BODY(i + 128U, ep, p, 64U, 64U);
+        }
+      }
+      for (; i + 128U <= m7_limit && p <= p_safe && ep <= ep_lim; i += 128U) {
+        MF_RANS7_DEC_BODY(i, ep, p, 64U, 64U);
+      }
+      en = static_cast<std::size_t>(ep - ep_base);
+      if (en > esc_total) return false;
+      escp = esc_in + en;
+    }
+  } else if (rans_sz >= 128U) {
     const std::uint8_t* const p_safe = p_end - 128U;
-    const std::uint8_t* const esc_safe = kHasEsc ? (esc_in + esc_total - 128U) : nullptr;
-    if (rans_sz >= 256U && (!kHasEsc || esc_total >= 256U)) {
+    if (rans_sz >= 256U) {
       const std::uint8_t* const p_safe2 = p_end - 256U;
-      const std::uint8_t* const esc_safe2 = kHasEsc ? (esc_in + esc_total - 256U) : nullptr;
-      for (; i + 256U <= m7_limit && p <= p_safe2 && (!kHasEsc || escp <= esc_safe2); i += 256U) {
+      for (; i + 256U <= m7_limit && p <= p_safe2; i += 256U) {
         MF_RANS7_DEC_BODY(i, escp, p, 64U, 64U);
         MF_RANS7_DEC_BODY(i + 128U, escp, p, 64U, 64U);
       }
     }
-    for (; i + 128U <= m7_limit && p <= p_safe && (!kHasEsc || escp <= esc_safe); i += 128U) {
+    for (; i + 128U <= m7_limit && p <= p_safe; i += 128U) {
       MF_RANS7_DEC_BODY(i, escp, p, 64U, 64U);
-    }
-    if constexpr (kHasEsc) {
-      en = static_cast<std::size_t>(escp - esc_in);
     }
   }
   // Phase B: continue zero-copy on rans_in with padded esc_pad[256] once rem_esc < 128B.
@@ -11291,6 +11346,10 @@ template <int kKind>
 
   Mode mode = Mode::kRaw;
   bool use_zero_mask = false;
+  detail::Rans7Table cached_r7_abs{};
+  detail::Rans7Table cached_r7_exp{};
+  bool has_cached_r7_abs = false;
+  bool has_cached_r7_exp = false;
   if (nz_u32_chunks >= 64U) {
     const double zrate_f32 = static_cast<double>(zero_f32) / static_cast<double>(total_u32);
     const double zrate_u16 = static_cast<double>(zero_u16) / static_cast<double>(total_u16);
@@ -11407,10 +11466,16 @@ template <int kKind>
             (sgn_b + 1.0 + er0 + er1 + er2 + er3 * 4.0 + e19 * 8.0 + 0.08) - 1.0;
         const double exp8_s224_b = (sgn_b + 2.0 + e3 * 2.0 + e6 * 4.0 + e21 * 8.0 + 0.06) - 1.0;
         const double rans7_abs_b =
-            has_rans7 ? detail::estimate_rans7_abs_bits(abs_f32, 128U, tot_f32, mixed, true) : 8.0;
-        const double exp8_rans7_b =
-            has_rans7 ? (detail::estimate_rans7_bits(eff_exp_f32, 256U, tot_f32, mixed, true) - 1.0)
+            has_rans7 ? detail::estimate_rans7_abs_bits(abs_f32, 128U, tot_f32, mixed, true,
+                                                        &cached_r7_abs)
                       : 8.0;
+        const double exp8_rans7_b =
+            has_rans7 ? (detail::estimate_rans7_bits(eff_exp_f32, 256U, tot_f32, mixed, true,
+                                                     &cached_r7_exp) -
+                         1.0)
+                      : 8.0;
+        has_cached_r7_abs = has_rans7 && (rans7_abs_b < 8.0);
+        has_cached_r7_exp = has_rans7 && (exp8_rans7_b < 7.0);
         const double pal4_b = 4.0 + (1.0 - cov_f32_15) * 8.0;
         const double best_s = std::min({s224_b, s122_b, s24_b, cas4_b, s324_b, s44_b});
         if (best_s <= pal4_b - 0.12 && best_s <= 6.40) {
@@ -11527,10 +11592,16 @@ template <int kKind>
             (sgn_b + 1.0 + er0 + er1 + er2 + er3 * 4.0 + e19 * 8.0 + 0.08) - 1.0;
         const double exp8_s224_b = (sgn_b + 2.0 + e3 * 2.0 + e6 * 4.0 + e21 * 8.0 + 0.06) - 1.0;
         const double rans7_abs_b =
-            has_rans7 ? detail::estimate_rans7_abs_bits(abs_u16, 128U, tot_u16, mixed, false) : 8.0;
-        const double exp8_rans7_b =
-            has_rans7 ? (detail::estimate_rans7_bits(eff_exp_u16, 256U, tot_u16, mixed, false) - 1.0)
+            has_rans7 ? detail::estimate_rans7_abs_bits(abs_u16, 128U, tot_u16, mixed, false,
+                                                        &cached_r7_abs)
                       : 8.0;
+        const double exp8_rans7_b =
+            has_rans7 ? (detail::estimate_rans7_bits(eff_exp_u16, 256U, tot_u16, mixed, false,
+                                                     &cached_r7_exp) -
+                         1.0)
+                      : 8.0;
+        has_cached_r7_abs = has_rans7 && (rans7_abs_b < 8.0);
+        has_cached_r7_exp = has_rans7 && (exp8_rans7_b < 7.0);
         const double pal4_b = 4.0 + (1.0 - cov_u16_15) * 8.0;
         const double best_prev = std::min({s224_b, s122_b, s24_b, cas4_b});
         const double best_s = std::min({best_prev, s324_b, s44_b, s144_b});
@@ -12409,13 +12480,23 @@ template <int kKind>
     detail::Rans7Table tbl{};
     bool tbl_ok = false;
     if (is_exp8) {
-      const auto& src_cnt =
-          is_fp32 ? (use_zero_mask ? cnt_exp_f32_nz : cnt_exp_f32)
-                  : (use_zero_mask ? cnt_exp_u16_nz : cnt_exp_u16);
-      const std::uint32_t tot =
-          is_fp32 ? (use_zero_mask ? nz_f32_cnt : total_u32)
-                  : (use_zero_mask ? nz_u16_cnt : total_u16);
-      tbl_ok = detail::build_rans7_table(src_cnt, 256U, tot, tbl, false);
+      if (has_cached_r7_exp) {
+        tbl = cached_r7_exp;
+        detail::fill_rans7_enc_luts(tbl);
+        tbl_ok = true;
+      } else {
+        const auto& src_cnt =
+            is_fp32 ? (use_zero_mask ? cnt_exp_f32_nz : cnt_exp_f32)
+                    : (use_zero_mask ? cnt_exp_u16_nz : cnt_exp_u16);
+        const std::uint32_t tot =
+            is_fp32 ? (use_zero_mask ? nz_f32_cnt : total_u32)
+                    : (use_zero_mask ? nz_u16_cnt : total_u16);
+        tbl_ok = detail::build_rans7_table(src_cnt, 256U, tot, tbl, false);
+      }
+    } else if (has_cached_r7_abs) {
+      tbl = cached_r7_abs;
+      detail::fill_rans7_enc_luts(tbl);
+      tbl_ok = true;
     } else {
       std::array<std::uint32_t, 128> abs_cnt{};
       std::array<std::uint32_t, 256> abs256{};
