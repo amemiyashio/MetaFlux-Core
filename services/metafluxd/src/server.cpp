@@ -90,10 +90,15 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
               argument_block) != MF_SHARED_SUCCESS) {
     return MF_SHARED_STALE_HANDLE;
   }
-  if (command.arguments[1] != MF_KERNEL_PRIMARY_ENTRY_ID ||
-      mf_client_argument_block_validate_v1(argument_block->data(), argument_block->byte_size()) !=
-          MF_SHARED_SUCCESS) {
+  const mf_bda_table_header_v1* bda_header = nullptr;
+  const mf_bda_table_entry_v1* bda_entries = nullptr;
+  if (command.arguments[1] != MF_KERNEL_PRIMARY_ENTRY_ID) {
     return MF_SHARED_INVALID_ARGUMENT;
+  }
+  const mf_shared_status_v1 arg_status = validate_argument_block_v1(
+      argument_block->data(), argument_block->byte_size(), &bda_header, &bda_entries);
+  if (arg_status != MF_SHARED_SUCCESS) {
+    return arg_status;
   }
 
   const auto* header = reinterpret_cast<const mf_argument_block_header_v1*>(argument_block->data());
@@ -131,7 +136,22 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
       DeferredPrefetch deferred_prefetch{};
     };
     std::vector<UniqueBufRef> unique_refs;
-    unique_refs.reserve(header->entry_count);
+    unique_refs.reserve(header->entry_count +
+                        (bda_header != nullptr ? bda_header->entry_count : 0U));
+    auto merge_unique_ref = [&](Object* memory, bool writable, bool readable, bool discard_ok) {
+      for (auto& ref : unique_refs) {
+        if (ref.object == memory) {
+          ref.writable = ref.writable || writable;
+          ref.readable = ref.readable || readable;
+          ref.discard_ok = false;
+          return;
+        }
+      }
+      const auto slot_tag =
+          static_cast<std::uint8_t>(std::min<std::size_t>(unique_refs.size(), 255U));
+      unique_refs.push_back(
+          UniqueBufRef{memory, writable, readable, discard_ok, false, slot_tag, {}});
+    };
     for (std::uint32_t index = 0; index < header->entry_count; ++index) {
       const mf_argument_entry_v1& entry = entries[index];
       if (entry.kind != MF_ARGUMENT_KIND_BUFFER) {
@@ -155,21 +175,36 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
       if (memory->kind != ObjectKind::kDeviceMemory) {
         continue;
       }
-      bool merged = false;
-      for (auto& ref : unique_refs) {
-        if (ref.object == memory) {
-          ref.writable = ref.writable || writable;
-          ref.readable = ref.readable || readable;
-          ref.discard_ok = false;
-          merged = true;
-          break;
+      merge_unique_ref(memory, writable, readable, discard_ok);
+    }
+    if (bda_header != nullptr && bda_entries != nullptr) {
+      for (std::uint32_t index = 0U; index < bda_header->entry_count; ++index) {
+        const mf_bda_table_entry_v1& bda = bda_entries[index];
+        Object* memory = nullptr;
+        const bool writable = (bda.access_flags & MF_BDA_TABLE_ACCESS_WRITE_V1) != 0U;
+        const bool readable = (bda.access_flags & MF_BDA_TABLE_ACCESS_READ_V1) != 0U;
+        mf_shared_status_v1 status =
+            resolve_memory(bda.object_id, bda.object_generation, writable, memory);
+        if (status == MF_SHARED_SUCCESS && readable &&
+            memory->kind == ObjectKind::kHostMemory &&
+            (memory->access_flags & MF_CLIENT_CONTROL_FLAG_READ) == 0U) {
+          status = MF_SHARED_INVALID_ARGUMENT;
         }
-      }
-      if (!merged) {
-        const auto slot_tag =
-            static_cast<std::uint8_t>(std::min<std::size_t>(unique_refs.size(), 255U));
-        unique_refs.push_back(
-            UniqueBufRef{memory, writable, readable, discard_ok, false, slot_tag, {}});
+        if (status != MF_SHARED_SUCCESS) {
+          return status;
+        }
+        const std::uint64_t target_size = memory->byte_size();
+        if (bda.byte_len == 0U || bda.byte_off > target_size ||
+            bda.byte_len > target_size - bda.byte_off) {
+          return MF_SHARED_INVALID_ARGUMENT;
+        }
+        if (memory->kind != ObjectKind::kDeviceMemory) {
+          continue;
+        }
+        const bool discard_ok = ((bda.access_flags & MF_BDA_TABLE_ACCESS_DISCARD_V1) != 0U) &&
+                                writable && !readable && bda.byte_off == UINT64_C(0) &&
+                                bda.byte_len == target_size;
+        merge_unique_ref(memory, writable, readable, discard_ok);
       }
     }
     std::size_t tiered_non_discard_count = 0U;
@@ -397,6 +432,123 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
         .writable = writable,
     });
   }
+  bool has_writable_patched_table = false;
+  if (bda_header != nullptr && bda_entries != nullptr) {
+    static constexpr std::uint64_t kMaxBdaTableBytes =
+        UINT64_C(4) * UINT64_C(1024) * UINT64_C(1024);
+    patched_tables_.clear();
+    auto acquire_table_slot = [&](std::uint32_t arg_idx, PatchedTableSlot*& out_slot)
+        -> mf_shared_status_v1 {
+      for (auto& slot : patched_tables_) {
+        if (slot.arg_index == arg_idx) {
+          out_slot = &slot;
+          return MF_SHARED_SUCCESS;
+        }
+      }
+      const mf_argument_entry_v1& table_entry = entries[arg_idx];
+      Object* table_memory = nullptr;
+      const bool table_writable = (table_entry.flags & MF_ARGUMENT_BUFFER_WRITE) != 0U;
+      const mf_shared_status_v1 res = resolve_memory(
+          table_entry.object_id, table_entry.object_generation, table_writable, table_memory);
+      if (res != MF_SHARED_SUCCESS) {
+        return res;
+      }
+      if (table_memory->data() == nullptr ||
+          (table_memory->kind == ObjectKind::kHostMemory &&
+           (table_memory->access_flags & MF_CLIENT_CONTROL_FLAG_READ) == 0U) ||
+          table_entry.value > table_memory->byte_size() ||
+          (table_entry.value % alignof(std::uint32_t)) != 0U) {
+        return MF_SHARED_INVALID_ARGUMENT;
+      }
+      const std::uint64_t slice_bytes = table_memory->byte_size() - table_entry.value;
+      if (slice_bytes == 0U || slice_bytes > kMaxBdaTableBytes ||
+          (slice_bytes % sizeof(std::uint32_t)) != 0U) {
+        return MF_SHARED_INVALID_ARGUMENT;
+      }
+      PatchedTableSlot slot{};
+      slot.arg_index = arg_idx;
+      slot.table_memory = table_memory;
+      slot.table_slice_offset = table_entry.value;
+      slot.writable = table_writable;
+      slot.bytes.resize(static_cast<std::size_t>(slice_bytes));
+      std::memcpy(slot.bytes.data(), table_memory->data() + table_entry.value,
+                  static_cast<std::size_t>(slice_bytes));
+      if (table_writable) {
+        has_writable_patched_table = true;
+      }
+      patched_tables_.push_back(std::move(slot));
+      out_slot = &patched_tables_.back();
+      return MF_SHARED_SUCCESS;
+    };
+
+    for (std::uint32_t index = 0U; index < bda_header->entry_count; ++index) {
+      const mf_bda_table_entry_v1& bda = bda_entries[index];
+      Object* target = nullptr;
+      const bool writable = (bda.access_flags & MF_BDA_TABLE_ACCESS_WRITE_V1) != 0U;
+      const bool readable = (bda.access_flags & MF_BDA_TABLE_ACCESS_READ_V1) != 0U;
+      mf_shared_status_v1 status =
+          resolve_memory(bda.object_id, bda.object_generation, writable, target);
+      if (status == MF_SHARED_SUCCESS && readable &&
+          target->kind == ObjectKind::kHostMemory &&
+          (target->access_flags & MF_CLIENT_CONTROL_FLAG_READ) == 0U) {
+        status = MF_SHARED_INVALID_ARGUMENT;
+      }
+      if (status != MF_SHARED_SUCCESS) {
+        return status;
+      }
+      const std::uint64_t target_size = target->byte_size();
+      if (bda.byte_len == 0U || bda.byte_off > target_size ||
+          bda.byte_len > target_size - bda.byte_off) {
+        return MF_SHARED_INVALID_ARGUMENT;
+      }
+      if (!nvme_tier_enabled_ || target->kind != ObjectKind::kDeviceMemory) {
+        extra_pin_objects.push_back(target);
+      }
+      if (writable && target->kind == ObjectKind::kHostMemory) {
+        last_launch_writes_host_memory_ = true;
+      }
+      if (target->memory_tier == MemoryTier::kL2ZeroCopy && target->l2_host_slab.valid() &&
+          (!target->has_device_buffer() || target->device_buffer.device_address() == 0U)) {
+        runtime::DeviceBuffer zc = runtime_session_.register_host_buffer(
+            target->l2_host_slab.data(), target->l2_host_slab.mapped_size());
+        if (zc.valid() && zc.device_address() != 0U) {
+          target->device_buffer = std::move(zc);
+          ++tier_stats_.l2_zc_imports;
+        }
+      }
+      const std::uint64_t base_bda =
+          target->has_device_buffer() ? target->device_buffer.device_address() : UINT64_C(0);
+      if (base_bda == UINT64_C(0) ||
+          bda.byte_off > std::numeric_limits<std::uint64_t>::max() - base_bda) {
+        return MF_SHARED_INVALID_ARGUMENT;
+      }
+      const std::uint64_t live_bda = base_bda + bda.byte_off;
+      PatchedTableSlot* slot = nullptr;
+      status = acquire_table_slot(bda.table_arg_index, slot);
+      if (status != MF_SHARED_SUCCESS) {
+        return status;
+      }
+      if (bda.table_byte_off > slot->bytes.size() ||
+          8U > slot->bytes.size() - bda.table_byte_off) {
+        return MF_SHARED_INVALID_ARGUMENT;
+      }
+      const auto lo = static_cast<std::uint32_t>(live_bda & UINT64_C(0xffffffff));
+      const auto hi = static_cast<std::uint32_t>(live_bda >> 32U);
+      std::memcpy(slot->bytes.data() + bda.table_byte_off, &lo, sizeof(lo));
+      std::memcpy(slot->bytes.data() + bda.table_byte_off + 4U, &hi, sizeof(hi));
+      if (slot->writable) {
+        slot->patched_offsets.push_back(bda.table_byte_off);
+      }
+    }
+    for (auto& slot : patched_tables_) {
+      const std::size_t word_count = slot.bytes.size() / sizeof(std::uint32_t);
+      arguments[slot.arg_index] = backend::cpu::BufferArgument{
+          .words = std::span<std::uint32_t>(reinterpret_cast<std::uint32_t*>(slot.bytes.data()),
+                                            word_count),
+          .writable = slot.writable,
+      };
+    }
+  }
   backend::cpu::LaunchDimensions dimensions{};
   if ((header->flags & MF_ARGUMENT_BLOCK_FLAG_LAUNCH_DIMENSIONS_XY_V1) != 0U) {
     dimensions.grid_x =
@@ -418,7 +570,7 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
   }
   if (!module->runtime_kernel) return MF_SHARED_MALFORMED;
   const bool try_async =
-      daemon_async_launch_ &&
+      daemon_async_launch_ && !has_writable_patched_table &&
       module->runtime_kernel->preferred_backend() == runtime::BackendKind::Vulkan;
   if (try_async) {
     extra_pin_objects.push_back(module);
@@ -435,6 +587,31 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
                                                 process_stop_token(), backend::LaunchMode::Async)
                 : runtime_session_.launch(*module->runtime_kernel, arguments, dimensions,
                                           process_stop_token());
+  if (result.ok() && has_writable_patched_table) {
+    for (auto& slot : patched_tables_) {
+      if (!slot.writable || slot.table_memory == nullptr ||
+          slot.table_memory->mutable_data() == nullptr) {
+        continue;
+      }
+      std::sort(slot.patched_offsets.begin(), slot.patched_offsets.end());
+      std::uint8_t* dst_base = slot.table_memory->mutable_data() + slot.table_slice_offset;
+      const std::size_t total = slot.bytes.size();
+      std::size_t cursor = 0U;
+      for (std::uint32_t off : slot.patched_offsets) {
+        const std::size_t p_start = static_cast<std::size_t>(off);
+        const std::size_t p_end = std::min<std::size_t>(p_start + 8U, total);
+        if (p_start > cursor) {
+          std::memcpy(dst_base + cursor, slot.bytes.data() + cursor, p_start - cursor);
+        }
+        if (p_end > cursor) {
+          cursor = p_end;
+        }
+      }
+      if (cursor < total) {
+        std::memcpy(dst_base + cursor, slot.bytes.data() + cursor, total - cursor);
+      }
+    }
+  }
   memory_active = result.memory_active;
   if (result.ok() && nvme_tier_enabled_) {
     if (pending_post_launch_prefetch_.cur_target_count > 0U) {

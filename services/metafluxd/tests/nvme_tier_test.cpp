@@ -2904,6 +2904,7 @@ static void test_batch121_l3_markov_sort_l1_hot_read_h2d_coalesce_and_inline_zer
       setenv("METAFLUX_NVME_TIER_L2_MIB", "16", 1);
       setenv("METAFLUX_NVME_TIER_MIN_KIB", "64", 1);
       setenv("METAFLUX_NVME_PREFETCH_SLOTS", "4", 1);
+      setenv("METAFLUX_NVME_MAX_SPILL_MIB", "2", 1);
       setenv("METAFLUX_NVME_CALIBRATE", "0", 1);
       execl(daemon_bin.c_str(), daemon_bin.c_str(), "--socket", sock.c_str(),
             "--nvme-auto", "--nvme-dir", store.c_str(), "--nvme-cache-dir", cache.c_str(),
@@ -3333,6 +3334,7 @@ static void test_batch122_lazy_l3_alloc_128m_l2_headroom_and_markov_200_groups(
       setenv("METAFLUX_NVME_TIER_L2_MIB", "8", 1);
       setenv("METAFLUX_NVME_TIER_MIN_KIB", "64", 1);
       setenv("METAFLUX_NVME_PREFETCH_SLOTS", "2", 1);
+      setenv("METAFLUX_NVME_MAX_SPILL_MIB", "4", 1);
       setenv("METAFLUX_NVME_CALIBRATE", "0", 1);
       execl(daemon_bin.c_str(), daemon_bin.c_str(), "--socket", sock.c_str(),
             "--nvme-auto", "--nvme-dir", store.c_str(), "--nvme-cache-dir", cache.c_str(),
@@ -7191,6 +7193,586 @@ static void test_batch144_rans7() {
   std::printf("  [ok] batch144 rANS7 (modes 31..34) & cross-impl checks passed\n");
 }
 
+static void test_batch151_bda_table_eviction_safety(const std::string& daemon_bin,
+                                                    const std::string& dir,
+                                                    const std::string& cache) {
+  static constexpr uint32_t kArgBlockFlagDimsXy = 1U;
+  static constexpr uint32_t kArgBlockFlagCopyRegion = 2U;
+  static constexpr uint32_t kArgBlockFlagBdaTable = 4U;
+  static constexpr uint32_t kBdaTableMagic = 0x3142464dU;
+  static constexpr uint32_t kBdaAccessRead = 1U;
+  static constexpr uint32_t kBdaAccessWrite = 2U;
+  static constexpr uint32_t kBdaAccessDiscard = 4U;
+  static constexpr int32_t kStatusStale = 5;
+  static constexpr int32_t kCtrlStatusMalformed = 1;
+  static constexpr int32_t kCtrlStatusInvalidArg = 4;
+
+  struct BdaTableHeaderWire {
+    uint32_t magic;
+    uint32_t abi_version;
+    uint32_t entry_size;
+    uint32_t entry_count;
+    uint64_t reserved[2];
+  };
+  struct BdaTableEntryWire {
+    uint32_t table_arg_index;
+    uint32_t table_byte_off;
+    uint64_t object_id;
+    uint64_t object_generation;
+    uint64_t byte_off;
+    uint64_t byte_len;
+    uint32_t access_flags;
+    uint32_t reserved;
+  };
+  static_assert(sizeof(BdaTableHeaderWire) == 32U);
+  static_assert(sizeof(BdaTableEntryWire) == 48U);
+
+  static constexpr const char kBwdElemF32Ptx[] =
+      ".version 9.0\n"
+      ".target sm_70\n"
+      ".address_size 64\n"
+      ".visible .entry metaflux_general_bwd_elem_f32(\n"
+      "  .param .u64 out_ptr,\n"
+      "  .param .u64 a_ptr,\n"
+      "  .param .u64 b_ptr,\n"
+      "  .param .u64 c_ptr,\n"
+      "  .param .u32 count,\n"
+      "  .param .u32 mode,\n"
+      "  .param .u32 scalar_bits\n"
+      ")\n"
+      "{\n"
+      "  .reg .u32 %r0;\n"
+      "  .reg .u64 %rd<2>;\n"
+      "  ld.param.u64 %rd0, [out_ptr];\n"
+      "  ld.param.u64 %rd1, [a_ptr];\n"
+      "  ld.global.u32 %r0, [%rd1];\n"
+      "  st.global.u32 [%rd0], %r0;\n"
+      "  ret;\n"
+      "}\n";
+
+  static constexpr const char kLpNormF32Ptx[] =
+      ".version 9.0\n"
+      ".target sm_70\n"
+      ".address_size 64\n"
+      ".visible .entry metaflux_general_lpnorm_f32(\n"
+      "  .param .u64 destination,\n"
+      "  .param .u64 source,\n"
+      "  .param .u32 count,\n"
+      "  .param .u32 dst_offset,\n"
+      "  .param .u32 mode,\n"
+      "  .param .u32 aux\n"
+      ")\n"
+      "{\n"
+      "  .reg .f32 %f0;\n"
+      "  .reg .u64 %rd<2>;\n"
+      "  ld.param.u64 %rd0, [destination];\n"
+      "  ld.param.u64 %rd1, [source];\n"
+      "  ld.global.f32 %f0, [%rd1];\n"
+      "  st.global.f32 [%rd0], %f0;\n"
+      "  ret;\n"
+      "}\n";
+
+  auto make_bda_arg_block = [](uint32_t flags, const uint64_t dims[4],
+                               const std::vector<ArgEntryWire>& entries,
+                               const std::vector<BdaTableEntryWire>& bda_entries) {
+    const size_t base_sz = sizeof(ArgBlockHeaderWire) + entries.size() * sizeof(ArgEntryWire);
+    const size_t total_sz =
+        base_sz + sizeof(BdaTableHeaderWire) + bda_entries.size() * sizeof(BdaTableEntryWire);
+    std::vector<uint8_t> buf(total_sz, 0U);
+    ArgBlockHeaderWire hdr{};
+    hdr.magic = kArgBlockMagic;
+    hdr.abi_version = 1U;
+    hdr.header_size = static_cast<uint32_t>(sizeof(ArgBlockHeaderWire));
+    hdr.entry_size = static_cast<uint32_t>(sizeof(ArgEntryWire));
+    hdr.entry_count = static_cast<uint32_t>(entries.size());
+    hdr.flags = flags;
+    hdr.total_size = total_sz;
+    if (dims != nullptr) {
+      for (size_t i = 0U; i < 4U; ++i) hdr.reserved[i] = dims[i];
+    }
+    std::memcpy(buf.data(), &hdr, sizeof(hdr));
+    std::memcpy(buf.data() + sizeof(hdr), entries.data(), entries.size() * sizeof(ArgEntryWire));
+    BdaTableHeaderWire bhdr{};
+    bhdr.magic = kBdaTableMagic;
+    bhdr.abi_version = 1U;
+    bhdr.entry_size = static_cast<uint32_t>(sizeof(BdaTableEntryWire));
+    bhdr.entry_count = static_cast<uint32_t>(bda_entries.size());
+    std::memcpy(buf.data() + base_sz, &bhdr, sizeof(bhdr));
+    if (!bda_entries.empty()) {
+      std::memcpy(buf.data() + base_sz + sizeof(bhdr), bda_entries.data(),
+                  bda_entries.size() * sizeof(BdaTableEntryWire));
+    }
+    return buf;
+  };
+
+  auto try_register_arg_block = [](WireClient& client, const std::vector<uint8_t>& bytes,
+                                   std::pair<uint64_t, uint64_t>& out_ref) -> int32_t {
+    int fd = make_sealed_memfd(bytes.data(), bytes.size());
+    uint8_t creq[kWireSize]{};
+    store_le32(creq + 0, kProtoMagic);
+    store_le16(creq + 4, kMsgControlReq);
+    store_le16(creq + 6, static_cast<uint16_t>(kWireSize));
+    store_le32(creq + 8, kWireSize);
+    store_le16(creq + 12, kControlArgBlockReg);
+    store_le16(creq + 14, kControlFlagPayloadFd);
+    store_le64(creq + 24, client.next_req_id++);
+    store_le64(creq + 32, client.incarnation);
+    store_le64(creq + 40, client.view_serial);
+    store_le64(creq + 48, 1U);
+    store_le64(creq + 56, bytes.size());
+    assert(send_wire(client.sock_fd, creq, fd));
+    close(fd);
+    uint8_t cresp[kWireSize]{};
+    int rfds[3]{-1, -1, -1};
+    uint32_t rfd_count = 0U;
+    assert(recv_wire(client.sock_fd, cresp, rfds, rfd_count));
+    for (uint32_t i = 0U; i < rfd_count; ++i) {
+      if (rfds[i] >= 0) close(rfds[i]);
+    }
+    assert(load_le16(cresp + 4) == kMsgControlResp);
+    const int32_t st = static_cast<int32_t>(load_le32(cresp + 12));
+    if (st == kStatusSuccess) {
+      out_ref = {load_le64(cresp + 48), load_le64(cresp + 56)};
+    }
+    return st;
+  };
+
+  auto try_launch = [](WireClient& client, std::pair<uint64_t, uint64_t> mod,
+                       std::pair<uint64_t, uint64_t> arg) -> int32_t {
+    RingDescriptor d{};
+    d.opcode = kRingOpcodeLaunch;
+    d.request_id = client.next_req_id++;
+    d.target_id = mod.first;
+    d.arguments[0] = mod.second;
+    d.arguments[1] = 1U;
+    d.arguments[2] = arg.first;
+    d.arguments[3] = arg.second;
+    client.sub.submit(d);
+    RingDescriptor c = client.comp.consume();
+    assert(c.request_id == d.request_id);
+    return static_cast<int32_t>(c.arguments[0]);
+  };
+
+  const std::string store = dir + "/b151_bda_store";
+  const std::string sock =
+      "/tmp/mf_nvme_b151_bda_" + std::to_string(static_cast<long>(getpid())) + ".sock";
+  const std::string log_path = dir + "/daemon_b151_bda.log";
+  unlink(sock.c_str());
+
+  pid_t pid = fork();
+  assert(pid >= 0);
+  if (pid == 0) {
+    (void)prctl(PR_SET_PDEATHSIG, SIGTERM);
+    int lfd = open(log_path.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    if (lfd >= 0) {
+      dup2(lfd, STDERR_FILENO);
+      close(lfd);
+    }
+    setenv("METAFLUX_CPU_EXECUTION_MODE", "interpreter", 1);
+    setenv("METAFLUX_VULKAN_EXECUTION", "1", 1);
+    setenv("METAFLUX_TRACE_EXECUTION", "1", 1);
+    setenv("METAFLUX_NVME_TIER_L1_MIB", "1", 1);
+    setenv("METAFLUX_NVME_TIER_L2_MIB", "16", 1);
+    setenv("METAFLUX_NVME_TIER_MIN_KIB", "64", 1);
+    setenv("METAFLUX_NVME_PREFETCH_SLOTS", "2", 1);
+    setenv("METAFLUX_NVME_CALIBRATE", "0", 1);
+    execl(daemon_bin.c_str(), daemon_bin.c_str(), "--socket", sock.c_str(),
+          "--nvme-auto", "--nvme-dir", store.c_str(), "--nvme-cache-dir", cache.c_str(),
+          static_cast<char*>(nullptr));
+    _exit(127);
+  }
+#ifdef PR_SET_PTRACER
+  (void)prctl(PR_SET_PTRACER, static_cast<unsigned long>(pid), 0, 0, 0);
+#endif
+
+  bool saw_vulkan = false;
+  {
+    WireClient client;
+    client.connect_and_register(sock);
+
+    auto bwd_art = client.register_ptx_artifact(kBwdElemF32Ptx, sizeof(kBwdElemF32Ptx) - 1U);
+    auto bwd_mod = client.load_module(bwd_art.first, bwd_art.second);
+    auto lp_art = client.register_ptx_artifact(kLpNormF32Ptx, sizeof(kLpNormF32Ptx) - 1U);
+    auto lp_mod = client.load_module(lp_art.first, lp_art.second);
+
+    constexpr size_t kSlabBytes = 2U * 1024U * 1024U;
+    constexpr size_t kNumSlabs = 6U;
+    constexpr size_t kSlicesPerSlab = 4U;
+    constexpr size_t kNumEntries = kNumSlabs * kSlicesPerSlab; /* 24 * 16 B = 384 B > 256 B scalar arena */
+    constexpr uint32_t kElemsPerSlice = 2048U;
+    constexpr uint64_t kSliceBytes = static_cast<uint64_t>(kElemsPerSlice) * sizeof(float);
+
+    auto dummy_out = client.alloc_device(4096U);
+    auto tbl_buf = client.alloc_device(4096U);
+    auto coef_buf = client.alloc_device(4096U);
+    auto eps_buf = client.alloc_device(4096U);
+    auto lp_dst_tbl = client.alloc_device(4096U);
+
+    {
+      std::vector<float> coef_init(1024U, 0.0f);
+      coef_init[0] = 1.0f;
+      assert(client.direct_copy(coef_buf.first, coef_buf.second,
+                                reinterpret_cast<uintptr_t>(coef_init.data()), 0U, 4096U,
+                                true) == kStatusSuccess);
+    }
+
+    std::vector<std::pair<uint64_t, uint64_t>> slabs(kNumSlabs);
+    std::vector<std::vector<float>> expected(kNumSlabs, std::vector<float>(kSlicesPerSlab * kElemsPerSlice, 0.0f));
+    std::vector<uint32_t> tbl_words(1024U, 0U);
+    uint32_t cum_wgs = 0U;
+    for (size_t s = 0U; s < kNumSlabs; ++s) {
+      slabs[s] = client.alloc_device(kSlabBytes);
+      std::vector<float> init(kSlabBytes / sizeof(float), 0.0f);
+      for (size_t sl = 0U; sl < kSlicesPerSlab; ++sl) {
+        const size_t base = sl * kElemsPerSlice;
+        for (uint32_t i = 0U; i < kElemsPerSlice; ++i) {
+          const float v = static_cast<float>(static_cast<int32_t>((s * 13U + sl * 7U + i) % 19U) - 9) * 0.25f;
+          init[base + i] = v;
+          expected[s][base + i] = v;
+        }
+        const size_t eidx = s * kSlicesPerSlab + sl;
+        cum_wgs += 4U; /* vec4: 128 threads * 4 f32 = 512 elems/WG => 2048/512 = 4 WGs */
+        tbl_words[eidx * 4U + 0U] = 0U; /* va_lo: MUST stay 0 in client buffer */
+        tbl_words[eidx * 4U + 1U] = 0U; /* va_hi: MUST stay 0 in client buffer */
+        tbl_words[eidx * 4U + 2U] = kElemsPerSlice;
+        tbl_words[eidx * 4U + 3U] = cum_wgs;
+      }
+      assert(client.direct_copy(slabs[s].first, slabs[s].second,
+                                reinterpret_cast<uintptr_t>(init.data()), 0U, kSlabBytes,
+                                true) == kStatusSuccess);
+    }
+    assert(client.direct_copy(tbl_buf.first, tbl_buf.second,
+                              reinterpret_cast<uintptr_t>(tbl_words.data()), 0U, 4096U,
+                              true) == kStatusSuccess);
+
+    auto make_bwd_entries = [&](uint32_t scale_bits) {
+      std::vector<ArgEntryWire> e(7U);
+      e[0] = {kArgKindBuffer, kArgBufWrite, dummy_out.first, dummy_out.second, 0U};
+      e[1] = {kArgKindBuffer, kArgBufRead, tbl_buf.first, tbl_buf.second, 0U};
+      e[2] = {kArgKindBuffer, kArgBufRead, coef_buf.first, coef_buf.second, 0U};
+      e[3] = {kArgKindBuffer, kArgBufRead, eps_buf.first, eps_buf.second, 0U};
+      e[4] = {kArgKindU32, 0U, 0U, 0U, static_cast<uint64_t>(kNumEntries)};
+      e[5] = {kArgKindU32, 0U, 0U, 0U, 156U | 0x100U | 0x400U | (1U << 24U)};
+      e[6] = {kArgKindU32, 0U, 0U, 0U, scale_bits};
+      return e;
+    };
+
+    std::vector<BdaTableEntryWire> bwd_bda(kNumEntries);
+    for (size_t s = 0U; s < kNumSlabs; ++s) {
+      for (size_t sl = 0U; sl < kSlicesPerSlab; ++sl) {
+        const size_t eidx = s * kSlicesPerSlab + sl;
+        bwd_bda[eidx] = {1U, static_cast<uint32_t>(eidx * 16U), slabs[s].first, slabs[s].second,
+                         static_cast<uint64_t>(sl) * kSliceBytes, kSliceBytes,
+                         kBdaAccessRead | kBdaAccessWrite, 0U};
+      }
+    }
+    const uint64_t bwd_dims[4] = {cum_wgs, 1U, 128U, 1U};
+
+    /* 1. Validation & rejection checks (always run, CPU or Vulkan builds). */
+    std::pair<uint64_t, uint64_t> bad_ref{};
+    {
+      auto bad_copy = make_bda_arg_block(kArgBlockFlagCopyRegion | kArgBlockFlagBdaTable, nullptr,
+                                         make_bwd_entries(0x3f800000U), bwd_bda);
+      assert(try_register_arg_block(client, bad_copy, bad_ref) == kCtrlStatusMalformed);
+
+      auto bad_magic = make_bda_arg_block(kArgBlockFlagDimsXy | kArgBlockFlagBdaTable, bwd_dims,
+                                          make_bwd_entries(0x3f800000U), bwd_bda);
+      const size_t bh_off = sizeof(ArgBlockHeaderWire) + 7U * sizeof(ArgEntryWire);
+      bad_magic[bh_off] ^= 0xFFU;
+      assert(try_register_arg_block(client, bad_magic, bad_ref) == kCtrlStatusMalformed);
+
+      auto bad_zero_len = bwd_bda;
+      bad_zero_len[0].byte_len = 0U;
+      assert(try_register_arg_block(
+                 client, make_bda_arg_block(kArgBlockFlagDimsXy | kArgBlockFlagBdaTable, bwd_dims,
+                                            make_bwd_entries(0x3f800000U), bad_zero_len),
+                 bad_ref) == kCtrlStatusInvalidArg);
+
+      auto bad_ovf = bwd_bda;
+      bad_ovf[0].byte_off = std::numeric_limits<uint64_t>::max() - 15ULL;
+      bad_ovf[0].byte_len = 32ULL;
+      assert(try_register_arg_block(
+                 client, make_bda_arg_block(kArgBlockFlagDimsXy | kArgBlockFlagBdaTable, bwd_dims,
+                                            make_bwd_entries(0x3f800000U), bad_ovf),
+                 bad_ref) == kCtrlStatusInvalidArg);
+
+      auto bad_arg_idx = bwd_bda;
+      bad_arg_idx[0].table_arg_index = 4U; /* U32 scalar, not buffer */
+      assert(try_register_arg_block(
+                 client, make_bda_arg_block(kArgBlockFlagDimsXy | kArgBlockFlagBdaTable, bwd_dims,
+                                            make_bwd_entries(0x3f800000U), bad_arg_idx),
+                 bad_ref) == kCtrlStatusMalformed);
+
+      auto bad_align = bwd_bda;
+      bad_align[0].table_byte_off = 2U;
+      assert(try_register_arg_block(
+                 client, make_bda_arg_block(kArgBlockFlagDimsXy | kArgBlockFlagBdaTable, bwd_dims,
+                                            make_bwd_entries(0x3f800000U), bad_align),
+                 bad_ref) == kCtrlStatusMalformed);
+
+      auto bad_discard = bwd_bda;
+      bad_discard[0].access_flags = kBdaAccessRead | kBdaAccessWrite | kBdaAccessDiscard;
+      assert(try_register_arg_block(
+                 client, make_bda_arg_block(kArgBlockFlagDimsXy | kArgBlockFlagBdaTable, bwd_dims,
+                                            make_bwd_entries(0x3f800000U), bad_discard),
+                 bad_ref) == kCtrlStatusMalformed);
+
+      auto bad_gen = bwd_bda;
+      bad_gen[0].object_generation += 77ULL;
+      std::pair<uint64_t, uint64_t> bad_gen_arg{};
+      assert(try_register_arg_block(
+                 client, make_bda_arg_block(kArgBlockFlagDimsXy | kArgBlockFlagBdaTable, bwd_dims,
+                                            make_bwd_entries(0x3f800000U), bad_gen),
+                 bad_gen_arg) == kStatusSuccess);
+      assert(try_launch(client, bwd_mod, bad_gen_arg) == kStatusStale);
+      client.release_arg_block(bad_gen_arg.first, bad_gen_arg.second);
+
+      auto bad_id = bwd_bda;
+      bad_id[0].object_id = 999999ULL;
+      std::pair<uint64_t, uint64_t> bad_id_arg{};
+      assert(try_register_arg_block(
+                 client, make_bda_arg_block(kArgBlockFlagDimsXy | kArgBlockFlagBdaTable, bwd_dims,
+                                            make_bwd_entries(0x3f800000U), bad_id),
+                 bad_id_arg) == kStatusSuccess);
+      assert(try_launch(client, bwd_mod, bad_id_arg) == kStatusStale);
+      client.release_arg_block(bad_id_arg.first, bad_id_arg.second);
+
+      auto bad_oob = bwd_bda;
+      bad_oob[0].byte_off = kSlabBytes - 16ULL;
+      bad_oob[0].byte_len = 64ULL;
+      std::pair<uint64_t, uint64_t> bad_oob_arg{};
+      assert(try_register_arg_block(
+                 client, make_bda_arg_block(kArgBlockFlagDimsXy | kArgBlockFlagBdaTable, bwd_dims,
+                                            make_bwd_entries(0x3f800000U), bad_oob),
+                 bad_oob_arg) == kStatusSuccess);
+      assert(try_launch(client, bwd_mod, bad_oob_arg) == kStatusInvalidArg);
+      client.release_arg_block(bad_oob_arg.first, bad_oob_arg.second);
+
+      auto bad_tbl_oob = bwd_bda;
+      bad_tbl_oob[0].table_byte_off = 4092U; /* 4092 + 8 > 4096 */
+      std::pair<uint64_t, uint64_t> bad_tbl_arg{};
+      assert(try_register_arg_block(
+                 client, make_bda_arg_block(kArgBlockFlagDimsXy | kArgBlockFlagBdaTable, bwd_dims,
+                                            make_bwd_entries(0x3f800000U), bad_tbl_oob),
+                 bad_tbl_arg) == kStatusSuccess);
+      assert(try_launch(client, bwd_mod, bad_tbl_arg) == kStatusInvalidArg);
+      client.release_arg_block(bad_tbl_arg.first, bad_tbl_arg.second);
+    }
+
+    /* 2. Probe whether Vulkan is active in this build. */
+    auto f32_bits = [](float x) {
+      uint32_t u = 0U;
+      std::memcpy(&u, &x, sizeof(u));
+      return u;
+    };
+    std::pair<uint64_t, uint64_t> arg_mul2{};
+    assert(try_register_arg_block(
+               client, make_bda_arg_block(kArgBlockFlagDimsXy | kArgBlockFlagBdaTable, bwd_dims,
+                                          make_bwd_entries(f32_bits(2.0f)), bwd_bda),
+               arg_mul2) == kStatusSuccess);
+    const int32_t probe_st = try_launch(client, bwd_mod, arg_mul2);
+    if (probe_st == kStatusSuccess) {
+      saw_vulkan = true;
+      for (size_t s = 0U; s < kNumSlabs; ++s) {
+        for (float& x : expected[s]) x *= 2.0f;
+      }
+
+      /* 3. Allocate & dirty 10 churn slabs (20 MiB > L1=1 MiB + L2=16 MiB) to force
+       *    ALL 6 target slabs through live L1 -> L2 -> L3 NVMe eviction! */
+      constexpr size_t kChurnSlabs = 10U;
+      std::vector<std::pair<uint64_t, uint64_t>> churn(kChurnSlabs);
+      std::vector<uint32_t> churn_data(kSlabBytes / sizeof(uint32_t), 0x3f800000U);
+      for (size_t c = 0U; c < kChurnSlabs; ++c) {
+        churn[c] = client.alloc_device(kSlabBytes);
+        churn_data[0] = static_cast<uint32_t>(c + 1U);
+        assert(client.direct_copy(churn[c].first, churn[c].second,
+                                  reinterpret_cast<uintptr_t>(churn_data.data()), 0U, kSlabBytes,
+                                  true) == kStatusSuccess);
+      }
+
+      /* 4. Re-launch bwd_elem mode 156 bit10 (* 0.5f) immediately after L3 eviction,
+       *    plus 36 back-to-back async launches (* 2.0f then * 0.5f alternating) across
+       *    kEventRingSlots=32 wraparound to verify zero ring race & zero stale BDA! */
+      std::pair<uint64_t, uint64_t> arg_mul_half{};
+      assert(try_register_arg_block(
+                 client, make_bda_arg_block(kArgBlockFlagDimsXy | kArgBlockFlagBdaTable, bwd_dims,
+                                            make_bwd_entries(f32_bits(0.5f)), bwd_bda),
+                 arg_mul_half) == kStatusSuccess);
+      assert(try_launch(client, bwd_mod, arg_mul_half) == kStatusSuccess);
+      for (size_t s = 0U; s < kNumSlabs; ++s) {
+        for (float& x : expected[s]) x *= 0.5f;
+      }
+
+      std::vector<uint64_t> req_ids;
+      for (int iter = 0; iter < 18; ++iter) {
+        req_ids.push_back(client.submit_launch_async(bwd_mod, arg_mul2));
+        req_ids.push_back(client.submit_launch_async(bwd_mod, arg_mul_half));
+      }
+      for (uint64_t rid : req_ids) {
+        RingDescriptor c = client.comp.consume();
+        assert(c.request_id == rid);
+        assert(static_cast<int32_t>(c.arguments[0]) == kStatusSuccess);
+      }
+
+      /* Trigger another L3 eviction cycle and verify round 3 (* 1.5f). */
+      for (size_t c = 0U; c < kChurnSlabs; ++c) {
+        churn_data[0] = static_cast<uint32_t>(100U + c);
+        assert(client.direct_copy(churn[c].first, churn[c].second,
+                                  reinterpret_cast<uintptr_t>(churn_data.data()), 0U, kSlabBytes,
+                                  true) == kStatusSuccess);
+      }
+      std::pair<uint64_t, uint64_t> arg_mul_15{};
+      assert(try_register_arg_block(
+                 client, make_bda_arg_block(kArgBlockFlagDimsXy | kArgBlockFlagBdaTable, bwd_dims,
+                                            make_bwd_entries(f32_bits(1.5f)), bwd_bda),
+                 arg_mul_15) == kStatusSuccess);
+      assert(try_launch(client, bwd_mod, arg_mul_15) == kStatusSuccess);
+      for (size_t s = 0U; s < kNumSlabs; ++s) {
+        for (float& x : expected[s]) x *= 1.5f;
+      }
+
+      /* Verify bit-exact outputs across all 6 slabs & all 4 slices per slab! */
+      std::vector<float> got_slab(kSlicesPerSlab * kElemsPerSlice, 0.0f);
+      for (size_t s = 0U; s < kNumSlabs; ++s) {
+        assert(client.direct_copy(slabs[s].first, slabs[s].second,
+                                  reinterpret_cast<uintptr_t>(got_slab.data()), 0U,
+                                  got_slab.size() * sizeof(float), false) == kStatusSuccess);
+        for (size_t i = 0U; i < got_slab.size(); ++i) {
+          uint32_t g = 0U, e = 0U;
+          std::memcpy(&g, &got_slab[i], sizeof(g));
+          std::memcpy(&e, &expected[s][i], sizeof(e));
+          if (g != e) {
+            std::fprintf(stderr, "b151 mismatch s=%zu i=%zu got=%f (0x%08x) want=%f (0x%08x)\n",
+                         s, i, got_slab[i], g, expected[s][i], e);
+            assert(g == e);
+          }
+        }
+      }
+
+      /* Verify client's immutable descriptor table buffer had ZERO mutation / ZERO raw BDA leak! */
+      std::vector<uint32_t> tbl_check(1024U, 0xDEADBEEFU);
+      assert(client.direct_copy(tbl_buf.first, tbl_buf.second,
+                                reinterpret_cast<uintptr_t>(tbl_check.data()), 0U, 4096U,
+                                false) == kStatusSuccess);
+      for (size_t eidx = 0U; eidx < kNumEntries; ++eidx) {
+        assert(tbl_check[eidx * 4U + 0U] == 0U);
+        assert(tbl_check[eidx * 4U + 1U] == 0U);
+      }
+
+      /* 5. Test RW descriptor table path: lpnorm_f32 bit12|bit11 (0x1801) across live L3 eviction! */
+      constexpr uint32_t kLpTblOffEl = 256U;
+      constexpr uint32_t kLpTblByteOff = kLpTblOffEl * sizeof(uint32_t);
+      std::vector<uint32_t> lp_init(1024U, 0U);
+      for (size_t i = 0U; i < 4U; ++i) {
+        lp_init[kLpTblOffEl + i * 4U + 0U] = 0U;
+        lp_init[kLpTblOffEl + i * 4U + 1U] = 0U;
+        lp_init[kLpTblOffEl + i * 4U + 2U] = kElemsPerSlice;
+        lp_init[kLpTblOffEl + i * 4U + 3U] = static_cast<uint32_t>(i + 1U);
+      }
+      assert(client.direct_copy(lp_dst_tbl.first, lp_dst_tbl.second,
+                                reinterpret_cast<uintptr_t>(lp_init.data()), 0U, 4096U,
+                                true) == kStatusSuccess);
+      double ref_sq = 0.0;
+      for (size_t i = 0U; i < 4U; ++i) {
+        for (uint32_t j = 0U; j < kElemsPerSlice; ++j) {
+          const double v = static_cast<double>(expected[i][j]);
+          ref_sq += v * v;
+        }
+      }
+      const double ref_norm = std::sqrt(ref_sq);
+      std::vector<ArgEntryWire> lp_args(6U);
+      lp_args[0] = {kArgKindBuffer, kArgBufRead | kArgBufWrite, lp_dst_tbl.first, lp_dst_tbl.second, 0U};
+      lp_args[1] = {kArgKindBuffer, kArgBufRead, dummy_out.first, dummy_out.second, 0U};
+      lp_args[2] = {kArgKindU32, 0U, 0U, 0U, 4U};
+      lp_args[3] = {kArgKindU32, 0U, 0U, 0U, 0U};
+      lp_args[4] = {kArgKindU32, 0U, 0U, 0U, 1U | 0x1800U};
+      lp_args[5] = {kArgKindU32, 0U, 0U, 0U, kLpTblOffEl};
+      std::vector<BdaTableEntryWire> lp_bda(4U);
+      for (size_t i = 0U; i < 4U; ++i) {
+        lp_bda[i] = {0U, kLpTblByteOff + static_cast<uint32_t>(i * 16U),
+                     slabs[i].first, slabs[i].second, 0U, kSliceBytes, kBdaAccessRead, 0U};
+      }
+      const uint64_t lp_dims[4] = {4U, 1U, 128U, 1U};
+      std::pair<uint64_t, uint64_t> lp_arg_ref{};
+      assert(try_register_arg_block(
+                 client, make_bda_arg_block(kArgBlockFlagDimsXy | kArgBlockFlagBdaTable, lp_dims,
+                                            lp_args, lp_bda),
+                 lp_arg_ref) == kStatusSuccess);
+      for (int round = 0; round < 2; ++round) {
+        if (round == 1) {
+          for (size_t c = 0U; c < kChurnSlabs; ++c) {
+            churn_data[0] = static_cast<uint32_t>(200U + c);
+            assert(client.direct_copy(churn[c].first, churn[c].second,
+                                      reinterpret_cast<uintptr_t>(churn_data.data()), 0U,
+                                      kSlabBytes, true) == kStatusSuccess);
+          }
+        }
+        assert(try_launch(client, lp_mod, lp_arg_ref) == kStatusSuccess);
+        std::vector<uint32_t> lp_out(1024U, 0U);
+        assert(client.direct_copy(lp_dst_tbl.first, lp_dst_tbl.second,
+                                  reinterpret_cast<uintptr_t>(lp_out.data()), 0U, 4096U,
+                                  false) == kStatusSuccess);
+        float got_norm = 0.0f;
+        std::memcpy(&got_norm, &lp_out[0], sizeof(got_norm));
+        const float tol = std::max(1e-3f, static_cast<float>(ref_norm) * 1e-4f);
+        assert(std::fabs(got_norm - static_cast<float>(ref_norm)) <= tol);
+        /* Template pointer slots MUST stay 0 (zero raw BDA leak)! */
+        for (size_t i = 0U; i < 4U; ++i) {
+          assert(lp_out[kLpTblOffEl + i * 4U + 0U] == 0U);
+          assert(lp_out[kLpTblOffEl + i * 4U + 1U] == 0U);
+        }
+      }
+      client.release_arg_block(lp_arg_ref.first, lp_arg_ref.second);
+      client.release_arg_block(arg_mul_15.first, arg_mul_15.second);
+      client.release_arg_block(arg_mul_half.first, arg_mul_half.second);
+      for (auto& ch : churn) client.free_device(ch.first, ch.second);
+    } else {
+      assert(probe_st == kStatusInvalidArg);
+    }
+
+    client.release_arg_block(arg_mul2.first, arg_mul2.second);
+    for (auto& s : slabs) client.free_device(s.first, s.second);
+    client.free_device(lp_dst_tbl.first, lp_dst_tbl.second);
+    client.free_device(eps_buf.first, eps_buf.second);
+    client.free_device(coef_buf.first, coef_buf.second);
+    client.free_device(tbl_buf.first, tbl_buf.second);
+    client.free_device(dummy_out.first, dummy_out.second);
+    client.unload_module(lp_mod.first, lp_mod.second);
+    client.release_artifact(lp_art.first, lp_art.second);
+    client.unload_module(bwd_mod.first, bwd_mod.second);
+    client.release_artifact(bwd_art.first, bwd_art.second);
+  }
+
+  kill(pid, SIGTERM);
+  int st = 0;
+  assert(waitpid(pid, &st, 0) == pid);
+  assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+  unlink(sock.c_str());
+
+  if (saw_vulkan) {
+    std::ifstream ifs(log_path);
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    const std::string log_text = oss.str();
+    assert(log_text.find("MF_VULKAN_EXECUTION") != std::string::npos);
+    assert(log_text.find("MF_CPU_EXECUTION") == std::string::npos);
+    assert(log_text.find("l3_spills=0 ") == std::string::npos);
+    assert(log_text.find("l3_loads=0 ") == std::string::npos);
+    const size_t tier_pos = log_text.find("metafluxd: cuda-nvme-tier ");
+    if (tier_pos != std::string::npos) {
+      const size_t tier_end = log_text.find('\n', tier_pos);
+      std::printf("  %s\n", log_text.substr(tier_pos, tier_end - tier_pos).c_str());
+    }
+    std::printf(
+        "  [ok] batch151 BDA_TABLE_V1 eviction-safe GPU resolver (bwd_elem m156 async 36x + "
+        "lpnorm bit12 RW + L1->L2->L3->L1 + 0 raw BDA leak + rejection) passed\n");
+  } else {
+    std::printf(
+        "  [ok] batch151 BDA_TABLE_V1 validation & rejection checks passed "
+        "(live GPU skipped: daemon built without Vulkan)\n");
+  }
+}
+
 int main(int argc, char** argv) {
   assert(argc >= 2);
   const std::string daemon_bin = argv[1];
@@ -7358,6 +7940,9 @@ int main(int argc, char** argv) {
   /* 27. Verify Batch 144 4-way AVX-512 rANS7 codec (modes 31..34): round-trip, in-place,
    *     unseen outliers, wraparound base_sym, corruption rejection & scalar cross-check. */
   test_batch144_rans7();
+
+  /* 28. Verify Batch 151 eviction-safe BDA_TABLE_V1 resolver across L1/L2/L3 NVMe evictions. */
+  test_batch151_bda_table_eviction_safety(daemon_bin, dir, cache);
 
   std::error_code ec;
   fs::remove_all(dir, ec);

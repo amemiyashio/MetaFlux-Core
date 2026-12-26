@@ -1340,6 +1340,11 @@ private:
                                                       backend::LaunchDimensions dimensions,
                                                       std::stop_token cancellation);
 
+[[nodiscard]] mf_shared_status_v1 validate_argument_block_v1(
+    const std::uint8_t* bytes, std::uint64_t byte_count,
+    const mf_bda_table_header_v1** out_bda_header = nullptr,
+    const mf_bda_table_entry_v1** out_bda_entries = nullptr) noexcept;
+
 class Session final {
 public:
   Session(UniqueFd peer, ucred credentials, std::shared_ptr<CpuExecutionEngine> execution,
@@ -1649,6 +1654,15 @@ private:
   std::uint64_t device_memory_bytes_ = 0U;
   std::uint64_t mapped_memory_bytes_ = 0U;
   std::vector<backend::cpu::Argument> launch_arguments_;
+  struct PatchedTableSlot final {
+    std::uint32_t arg_index = 0U;
+    Object* table_memory = nullptr;
+    std::uint64_t table_slice_offset = 0U;
+    bool writable = false;
+    std::vector<std::uint8_t> bytes;
+    std::vector<std::uint32_t> patched_offsets;
+  };
+  std::vector<PatchedTableSlot> patched_tables_;
   std::optional<mf_ring_descriptor_v1> pending_completion_;
   std::optional<mf_ring_descriptor_v1> deferred_ring_command_;
   std::deque<PendingGpuLaunch> in_flight_launches_;

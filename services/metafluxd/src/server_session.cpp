@@ -1650,6 +1650,125 @@ Session::~Session() {
   l3_used_bytes_ = 0U;
 }
 
+mf_shared_status_v1 validate_argument_block_v1(
+    const std::uint8_t* bytes, std::uint64_t byte_count,
+    const mf_bda_table_header_v1** out_bda_header,
+    const mf_bda_table_entry_v1** out_bda_entries) noexcept {
+  if (out_bda_header != nullptr) {
+    *out_bda_header = nullptr;
+  }
+  if (out_bda_entries != nullptr) {
+    *out_bda_entries = nullptr;
+  }
+  if (bytes == nullptr || byte_count < sizeof(mf_argument_block_header_v1) ||
+      (reinterpret_cast<std::uintptr_t>(bytes) % alignof(mf_argument_block_header_v1)) != 0U) {
+    return MF_SHARED_MALFORMED;
+  }
+  const auto* header = reinterpret_cast<const mf_argument_block_header_v1*>(bytes);
+  if ((header->flags & MF_ARGUMENT_BLOCK_FLAG_BDA_TABLE_V1) == 0U) {
+    return mf_client_argument_block_validate_v1(bytes, byte_count);
+  }
+  constexpr std::uint32_t kAllowedWithBda =
+      MF_ARGUMENT_BLOCK_FLAG_LAUNCH_DIMENSIONS_XY_V1 | MF_ARGUMENT_BLOCK_FLAG_BDA_TABLE_V1;
+  if (header->magic != MF_SHARED_ARGUMENT_BLOCK_MAGIC ||
+      header->abi_version != MF_SHARED_DEVICE_ABI_VERSION_1 ||
+      header->header_size != sizeof(*header) ||
+      header->entry_size != sizeof(mf_argument_entry_v1) ||
+      (header->flags & ~kAllowedWithBda) != 0U || header->total_size != byte_count) {
+    return MF_SHARED_MALFORMED;
+  }
+  const bool has_dims = (header->flags & MF_ARGUMENT_BLOCK_FLAG_LAUNCH_DIMENSIONS_XY_V1) != 0U;
+  for (std::uint32_t r = 0U; r < 4U; ++r) {
+    if (!has_dims && header->reserved[r] != 0U) {
+      return MF_SHARED_MALFORMED;
+    }
+    if (has_dims && (header->reserved[r] == 0U || header->reserved[r] > UINT32_MAX)) {
+      return MF_SHARED_MALFORMED;
+    }
+  }
+  std::uint64_t base_size = 0U;
+  if (mf_client_argument_block_size_v1(header->entry_count, &base_size) != MF_SHARED_SUCCESS ||
+      byte_count < base_size ||
+      byte_count - base_size < sizeof(mf_bda_table_header_v1)) {
+    return MF_SHARED_MALFORMED;
+  }
+  const auto* entries =
+      reinterpret_cast<const mf_argument_entry_v1*>(bytes + sizeof(mf_argument_block_header_v1));
+  for (std::uint32_t i = 0U; i < header->entry_count; ++i) {
+    const mf_argument_entry_v1& entry = entries[i];
+    if (entry.kind == MF_ARGUMENT_KIND_U32 || entry.kind == MF_ARGUMENT_KIND_F32 ||
+        entry.kind == MF_ARGUMENT_KIND_F16) {
+      if (entry.flags != 0U || entry.object_id != 0U || entry.object_generation != 0U ||
+          entry.value > UINT32_MAX) {
+        return MF_SHARED_MALFORMED;
+      }
+    } else if (entry.kind == MF_ARGUMENT_KIND_U64 || entry.kind == MF_ARGUMENT_KIND_F64) {
+      if (entry.flags != 0U || entry.object_id != 0U || entry.object_generation != 0U) {
+        return MF_SHARED_MALFORMED;
+      }
+    } else if (entry.kind == MF_ARGUMENT_KIND_BUFFER) {
+      if (entry.flags == 0U || (entry.flags & ~MF_ARGUMENT_BUFFER_KNOWN_FLAGS) != 0U ||
+          ((entry.flags & MF_ARGUMENT_BUFFER_DISCARD_V1) != 0U &&
+           ((entry.flags & MF_ARGUMENT_BUFFER_WRITE) == 0U ||
+            (entry.flags & MF_ARGUMENT_BUFFER_READ) != 0U || entry.value != 0U)) ||
+          entry.object_id == 0U || entry.object_generation == 0U ||
+          (entry.value % sizeof(std::uint16_t)) != 0U) {
+        return MF_SHARED_MALFORMED;
+      }
+    } else {
+      return MF_SHARED_MALFORMED;
+    }
+  }
+  const auto* bda_hdr = reinterpret_cast<const mf_bda_table_header_v1*>(bytes + base_size);
+  if (bda_hdr->magic != MF_SHARED_BDA_TABLE_MAGIC_V1 ||
+      bda_hdr->abi_version != MF_SHARED_DEVICE_ABI_VERSION_1 ||
+      bda_hdr->entry_size != sizeof(mf_bda_table_entry_v1) || bda_hdr->entry_count == 0U ||
+      bda_hdr->reserved[0] != 0U || bda_hdr->reserved[1] != 0U) {
+    return MF_SHARED_MALFORMED;
+  }
+  const std::uint64_t bda_hdr_end = base_size + sizeof(mf_bda_table_header_v1);
+  if (bda_hdr->entry_count >
+          (std::numeric_limits<std::uint64_t>::max() - bda_hdr_end) /
+              sizeof(mf_bda_table_entry_v1)) {
+    return MF_SHARED_MALFORMED;
+  }
+  const std::uint64_t expected_total =
+      bda_hdr_end +
+      static_cast<std::uint64_t>(bda_hdr->entry_count) * sizeof(mf_bda_table_entry_v1);
+  if (expected_total != byte_count) {
+    return MF_SHARED_MALFORMED;
+  }
+  const auto* bda_entries = reinterpret_cast<const mf_bda_table_entry_v1*>(bytes + bda_hdr_end);
+  for (std::uint32_t i = 0U; i < bda_hdr->entry_count; ++i) {
+    const mf_bda_table_entry_v1& bda = bda_entries[i];
+    if (bda.table_arg_index >= header->entry_count ||
+        entries[bda.table_arg_index].kind != MF_ARGUMENT_KIND_BUFFER ||
+        (entries[bda.table_arg_index].flags & MF_ARGUMENT_BUFFER_DISCARD_V1) != 0U ||
+        (bda.table_byte_off % sizeof(std::uint32_t)) != 0U ||
+        bda.table_byte_off > UINT32_MAX - 8U || bda.object_id == 0U ||
+        bda.object_generation == 0U || bda.access_flags == 0U ||
+        (bda.access_flags & ~MF_BDA_TABLE_ACCESS_KNOWN_FLAGS_V1) != 0U || bda.reserved != 0U) {
+      return MF_SHARED_MALFORMED;
+    }
+    if ((bda.access_flags & MF_BDA_TABLE_ACCESS_DISCARD_V1) != 0U &&
+        ((bda.access_flags & MF_BDA_TABLE_ACCESS_WRITE_V1) == 0U ||
+         (bda.access_flags & MF_BDA_TABLE_ACCESS_READ_V1) != 0U || bda.byte_off != 0U)) {
+      return MF_SHARED_MALFORMED;
+    }
+    if (bda.byte_len == 0U ||
+        bda.byte_off > std::numeric_limits<std::uint64_t>::max() - bda.byte_len) {
+      return MF_SHARED_INVALID_ARGUMENT;
+    }
+  }
+  if (out_bda_header != nullptr) {
+    *out_bda_header = bda_hdr;
+  }
+  if (out_bda_entries != nullptr) {
+    *out_bda_entries = bda_entries;
+  }
+  return MF_SHARED_SUCCESS;
+}
+
 void Session::unpin_launch_objects(const std::vector<std::uint64_t>& ids) noexcept {
   for (std::uint64_t id : ids) {
     Object* obj = find(id);
@@ -5498,7 +5617,7 @@ ControlReply Session::control(const mf_client_control_request_v1& request, Uniqu
         }
       }
       if (status == MF_SHARED_SUCCESS) {
-        status = mf_client_argument_block_validate_v1(mapping.data(), mapping.size());
+        status = validate_argument_block_v1(mapping.data(), mapping.size());
       }
       if (status == MF_SHARED_SUCCESS) {
         status = add_mapped_object(ObjectKind::kArgumentBlock, 0U, std::move(mapping),
