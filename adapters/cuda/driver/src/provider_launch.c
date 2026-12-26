@@ -5737,8 +5737,7 @@ static int mf_zslice_try_merge_add_locked(uint32_t context_index, mf_cuda_object
       atomic_load_explicit(&mf_cuda_global.active_graph_captures, memory_order_acquire) !=
           UINT32_C(0) ||
       dst_ptr != a_ptr || b_ptr == a_ptr || alpha_bits != UINT32_C(0x3f800000) ||
-      mf_adam_ph.step_count != UINT32_C(0) ||
-      mf_lp_sc.count != UINT32_C(0) || mf_lp_vec.active != UINT32_C(0)) {
+      mf_adam_ph.step_count != UINT32_C(0)) {
     return 0;
   }
   int ia = -1;
@@ -5762,13 +5761,24 @@ static int mf_zslice_try_merge_add_locked(uint32_t context_index, mf_cuda_object
   if (mf_adam_ranges_overlap(za->dst_ptr, za->total_bytes, zb->dst_ptr, zb->total_bytes) != 0 ||
       mf_zslice_overlaps_adam_lazy(za->dst_ptr, za->total_bytes, 1) != 0 ||
       mf_zslice_overlaps_adam_lazy(zb->dst_ptr, zb->total_bytes, 0) != 0 ||
+      mf_zslice_overlaps_lp(za->dst_ptr, za->total_bytes) != 0 ||
+      mf_zslice_overlaps_lp(zb->dst_ptr, zb->total_bytes) != 0 ||
       zb->materialized != UINT32_C(0) || za->nslices + zb->nslices > MF_ZSLICE_MAX_SLICES) {
     return 0;
+  }
+  if (za->materialized == UINT32_C(0)) {
+    for (uint32_t aj = UINT32_C(0); aj < za->nslices; ++aj) {
+      if (mf_zslice_overlaps_lp(za->slices[aj].src_ptr,
+                                (uint64_t)za->slices[aj].src_elems * UINT64_C(4)) != 0) {
+        return 0;
+      }
+    }
   }
   for (uint32_t bj = UINT32_C(0); bj < zb->nslices; ++bj) {
     const mf_zslice_item* sb = &zb->slices[bj];
     if (mf_adam_ranges_overlap(sb->src_ptr, (uint64_t)sb->src_elems * UINT64_C(4), za->dst_ptr,
-                               za->total_bytes) != 0) {
+                               za->total_bytes) != 0 ||
+        mf_zslice_overlaps_lp(sb->src_ptr, (uint64_t)sb->src_elems * UINT64_C(4)) != 0) {
       return 0;
     }
     for (uint32_t aj = UINT32_C(0); aj < za->nslices; ++aj) {
@@ -5823,12 +5833,13 @@ static int mf_zslice_try_direct_permute_5d_locked(
       atomic_load_explicit(&mf_cuda_global.active_graph_captures, memory_order_acquire) !=
           UINT32_C(0) ||
       dst_ptr == src_ptr ||
-      mf_adam_ph.step_count != UINT32_C(0) ||
-      mf_lp_sc.count != UINT32_C(0) || mf_lp_vec.active != UINT32_C(0)) {
+      mf_adam_ph.step_count != UINT32_C(0)) {
     return 0;
   }
   const uint64_t total_bytes = (uint64_t)total_u32 * UINT64_C(4);
-  if (mf_zslice_overlaps_adam_lazy(dst_ptr, total_bytes, 1) != 0) {
+  if (mf_zslice_overlaps_adam_lazy(dst_ptr, total_bytes, 1) != 0 ||
+      mf_zslice_overlaps_lp(dst_ptr, total_bytes) != 0 ||
+      mf_zslice_overlaps_lp(src_ptr, total_bytes) != 0) {
     return 0;
   }
   int zi = -1;
@@ -5883,6 +5894,9 @@ static int mf_zslice_try_direct_permute_5d_locked(
       if (si->sz[d] != s0->sz[d] || si->dst_st[d] != s0->dst_st[d]) {
         return 0;
       }
+    }
+    if (mf_zslice_overlaps_lp(si->src_ptr, (uint64_t)si->src_elems * UINT64_C(4)) != 0) {
+      return 0;
     }
     if (mf_adam_ranges_overlap(dst_ptr, total_bytes, si->src_ptr,
                                (uint64_t)si->src_elems * UINT64_C(4)) != 0) {
@@ -6007,6 +6021,25 @@ static int mf_zslice_try_direct_permute_5d_locked(
         return 0;
       }
       can_m155 = 0;
+    }
+  }
+  for (uint32_t oi = UINT32_C(0); oi < mf_zslice.count; ++oi) {
+    if ((int)oi == zi || mf_zslice.bufs[oi].active == UINT32_C(0) ||
+        mf_zslice.bufs[oi].materialized != UINT32_C(0)) {
+      continue;
+    }
+    const mf_zslice_buf* oz = &mf_zslice.bufs[oi];
+    const int oz_covered = (dst_ptr <= oz->dst_ptr && dst_ptr <= UINT64_MAX - total_bytes &&
+                            oz->dst_ptr <= UINT64_MAX - oz->total_bytes &&
+                            dst_ptr + total_bytes >= oz->dst_ptr + oz->total_bytes);
+    if (oz_covered != 0) {
+      continue;
+    }
+    for (uint32_t k = UINT32_C(0); k < K; ++k) {
+      if (mf_adam_ranges_overlap(oz->dst_ptr, oz->total_bytes, local_ord[k].src_ptr,
+                                 (uint64_t)local_ord[k].src_elems * UINT64_C(4)) != 0) {
+        return 0;
+      }
     }
   }
   if (mf_zslice_check_range_locked(context_index, context, dst_ptr, total_bytes, 1, 1, zi, 1) !=
