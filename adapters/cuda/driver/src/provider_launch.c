@@ -3026,7 +3026,8 @@ static mf_lp_vec_state mf_lp_vec;
 #define MF_CG_HDR_BYTES (MF_CG_HDR_U32S * UINT32_C(4))
 #define MF_CG_EPS_OFF_U32 UINT32_C(66)
 #define MF_CG_COMBINE_TBL_OFF_U32 ((UINT32_C(1) + MF_CG_MAX_GROUPS) * UINT32_C(256))
-#define MF_CG_DESC_SLOTS UINT32_C(8)
+#define MF_CG_DESC_SLOTS UINT32_C(32)
+#define MF_CUDA_MT_MAX_GRID_X UINT32_C(262144)
 #define MF_CG_DESC_SLOT_BYTES (MF_CG_MAX_ITEMS * UINT32_C(4) * UINT32_C(4))
 #define MF_CG_LP_DESC_BASE_BYTES MF_CG_HDR_BYTES
 #define MF_CG_M156_DESC_BASE_BYTES (MF_CG_HDR_BYTES + MF_CG_DESC_SLOTS * MF_CG_DESC_SLOT_BYTES)
@@ -3050,6 +3051,7 @@ typedef struct mf_cg_desc_slot {
   uint32_t stream_gen;
   uint32_t ptd;
   uint32_t bytes;
+  uint32_t hash;
   CUdeviceptr addr;
   uint64_t last_use;
   uint32_t u32[MF_CG_DESC_SLOT_BYTES / UINT32_C(4)];
@@ -4139,6 +4141,42 @@ static CUresult mf_cg_buf_ensure_locked(uint32_t context_index, mf_cuda_object* 
   return CUDA_SUCCESS;
 }
 
+static uint32_t mf_cuda_mt_max_grid_x(uint32_t context_index) {
+  /* contracts/plugin/backend/v1 does not yet plumb VkPhysicalDeviceLimits::
+     maxComputeWorkGroupCount[0]; provider_device.c reports MAX_GRID_DIM_X=2147483647.
+     RADV Phoenix reports 4294967295 while llvmpipe reports 65535. Cap persistent
+     MT-148 bit10 / mode 156 grids at 262144 WGs (65535 on software rasterizers) so
+     <= 262K-WG slabs run without a persistent loop back-edge. */
+  uint32_t cap = MF_CUDA_MT_MAX_GRID_X;
+  if (context_index < MF_CUDA_OBJECT_CAPACITY) {
+    const uint32_t dev = mf_cuda_global.contexts[context_index].device_index;
+    mf_virtual_device_identity_v1 identity;
+    if (dev < MF_CUDA_OBJECT_CAPACITY &&
+        mf_client_registry_identity_v1(&mf_cuda_global.registry, dev, &identity) ==
+            MF_SHARED_SUCCESS) {
+      char dn[sizeof(identity.display_name) + 1U];
+      (void)memcpy(dn, identity.display_name, sizeof(identity.display_name));
+      dn[sizeof(identity.display_name)] = '\0';
+      if (strstr(dn, "llvmpipe") != (const char*)0 ||
+          strstr(dn, "lavapipe") != (const char*)0 ||
+          strstr(dn, "SwiftShader") != (const char*)0) {
+        cap = UINT32_C(65535);
+      }
+    }
+  }
+  return cap;
+}
+
+static uint32_t mf_cg_desc_hash_u32(const uint32_t* desc_u32, uint32_t desc_bytes) {
+  const uint32_t n = desc_bytes / UINT32_C(4);
+  uint32_t h = UINT32_C(2166136261);
+  for (uint32_t i = UINT32_C(0); i < n; ++i) {
+    h ^= desc_u32[i];
+    h *= UINT32_C(16777619);
+  }
+  return h;
+}
+
 static CUresult mf_cg_desc_prepare_locked(uint32_t context_index, mf_cuda_object* context,
                                           CUstream stream, uint32_t stream_idx, uint32_t stream_gen,
                                           uint32_t per_thread_default, CUdeviceptr cg_buf,
@@ -4150,6 +4188,7 @@ static CUresult mf_cg_desc_prepare_locked(uint32_t context_index, mf_cuda_object
     return CUDA_ERROR_INVALID_VALUE;
   }
   const uint64_t rt_ctx = mf_cuda_global.transport.runtime_context_id;
+  const uint32_t desc_hash = mf_cg_desc_hash_u32(desc_u32, desc_bytes);
   uint32_t chosen = UINT32_C(0);
   int hit = 0;
   if (cg_fresh == UINT32_C(0)) {
@@ -4158,11 +4197,12 @@ static CUresult mf_cg_desc_prepare_locked(uint32_t context_index, mf_cuda_object
       const CUdeviceptr sa =
           cg_buf + (CUdeviceptr)((uint64_t)base_off_bytes +
                                  (uint64_t)si * (uint64_t)MF_CG_DESC_SLOT_BYTES);
-      if (s->valid != UINT32_C(0) && s->runtime_ctx == rt_ctx && s->ctx_index == context_index &&
+      if (s->valid != UINT32_C(0) && s->hash == desc_hash && s->bytes == desc_bytes &&
+          s->runtime_ctx == rt_ctx && s->ctx_index == context_index &&
           s->ctx_gen == context->generation && s->mem_gen == cg_mem->generation &&
           s->remote_id == cg_mem->remote_id && s->remote_gen == cg_mem->remote_generation &&
           s->stream_index == stream_idx && s->stream_gen == stream_gen &&
-          s->ptd == per_thread_default && s->addr == sa && s->bytes == desc_bytes &&
+          s->ptd == per_thread_default && s->addr == sa &&
           memcmp(s->u32, desc_u32, (size_t)desc_bytes) == 0) {
         chosen = si;
         hit = 1;
@@ -4206,6 +4246,7 @@ static CUresult mf_cg_desc_prepare_locked(uint32_t context_index, mf_cuda_object
     s->ptd = per_thread_default;
     s->addr = slot_addr;
     s->bytes = desc_bytes;
+    s->hash = desc_hash;
     (void)memcpy(s->u32, desc_u32, (size_t)desc_bytes);
   }
   mf_cg_cache.clock += UINT64_C(1);
@@ -5175,7 +5216,8 @@ static CUresult mf_cg_mul_flush_locked(uint32_t context_index, mf_cuda_object* c
       }
       continue;
     }
-    const uint32_t gx = wg_end > UINT32_C(65535) ? UINT32_C(65535) : wg_end;
+    const uint32_t max_gx = mf_cuda_mt_max_grid_x(context_index);
+    const uint32_t gx = wg_end > max_gx ? max_gx : wg_end;
     const uint32_t mode_flags =
         UINT32_C(156) | (coef_mode << 8U) | (has_eps << 9U) | (vec_mode << 24U);
     mf_subphase_step sp;
@@ -5769,6 +5811,10 @@ static int mf_zslice_try_merge_add_locked(uint32_t context_index, mf_cuda_object
   return 1;
 }
 
+static int mf_subphase_init_m155_qkv_pack(mf_subphase_step* step, uint64_t dqkv, uint64_t dq,
+                                          uint64_t dk, uint64_t dv, uint32_t batch,
+                                          uint32_t seq_len, uint32_t nh, uint64_t hd_bytes);
+
 static int mf_zslice_try_direct_permute_5d_locked(
     uint32_t context_index, mf_cuda_object* context, CUstream stream, uint64_t dst_ptr,
     uint64_t src_ptr, uint32_t total_u32, const uint32_t sizes5[5],
@@ -5822,11 +5868,11 @@ static int mf_zslice_try_direct_permute_5d_locked(
   }
   int slice_used[MF_ZSLICE_MAX_SLICES] = {0};
   const mf_zslice_item* ordered[MF_ZSLICE_MAX_SLICES];
+  int any_src_ov_dst = 0;
+  int src_ov_dst[MF_ZSLICE_MAX_SLICES] = {0};
   for (uint32_t i = UINT32_C(0); i < K; ++i) {
     const mf_zslice_item* si = &z->slices[i];
-    if (si->span_bytes != span_bytes || (si->dst_off_bytes % span_bytes) != UINT64_C(0) ||
-        mf_adam_ranges_overlap(dst_ptr, total_bytes, si->src_ptr,
-                               (uint64_t)si->src_elems * UINT64_C(4)) != 0) {
+    if (si->span_bytes != span_bytes || (si->dst_off_bytes % span_bytes) != UINT64_C(0)) {
       return 0;
     }
     const uint64_t k = si->dst_off_bytes / span_bytes;
@@ -5837,6 +5883,11 @@ static int mf_zslice_try_direct_permute_5d_locked(
       if (si->sz[d] != s0->sz[d] || si->dst_st[d] != s0->dst_st[d]) {
         return 0;
       }
+    }
+    if (mf_adam_ranges_overlap(dst_ptr, total_bytes, si->src_ptr,
+                               (uint64_t)si->src_elems * UINT64_C(4)) != 0) {
+      src_ov_dst[k] = 1;
+      any_src_ov_dst += 1;
     }
     slice_used[k] = 1;
     ordered[k] = si;
@@ -5876,6 +5927,63 @@ static int mf_zslice_try_direct_permute_5d_locked(
       return 0;
     }
   }
+  /* Detect [3, B, nh, T, hd] -> [B, T, 3, nh, hd] (qkv backward) so we emit 1 coalesced
+     16B m155_qkv_pack (output_read=0) instead of 3 RFO scatter copies (output_read=1).
+     When 1-2 inputs overlap dst_ptr, stage only the overlapping inputs into z->dst_ptr first. */
+  int can_m155 = 0;
+  uint32_t m155_b = UINT32_C(0);
+  uint32_t m155_t = UINT32_C(0);
+  uint32_t m155_h = UINT32_C(0);
+  uint64_t m155_hb = UINT64_C(0);
+  if (K == UINT32_C(3) && p_dim == 2 && any_src_ov_dst <= 2 &&
+      (uint64_t)sizes5[0] * (uint64_t)sizes5[1] * (uint64_t)sizes5[3] * (uint64_t)sizes5[4] ==
+          (uint64_t)span_u32) {
+    const uint32_t p_hd = sizes5[0];
+    const uint32_t p_nh = sizes5[1];
+    const uint32_t p_t = sizes5[3];
+    const uint32_t p_b = sizes5[4];
+    int all_bhsd = 1;
+    int all_bshd = 1;
+    int z_ok = 1;
+    for (uint32_t k = UINT32_C(0); k < UINT32_C(3); ++k) {
+      const mf_zslice_item* si = ordered[k];
+      if (si->src_elems != span_u32 || si->dst_elems != span_u32 ||
+          mf_adam_ranges_overlap(z->dst_ptr, z->total_bytes, si->src_ptr, span_bytes) != 0) {
+        z_ok = 0;
+        break;
+      }
+      uint32_t ax_src[5] = {0, 0, 0, 0, 0};
+      for (uint32_t sd = UINT32_C(0); sd < UINT32_C(4); ++sd) {
+        ax_src[q_map[sd]] = si->src_st[sd];
+      }
+      if ((p_hd > 1U && ax_src[0] != 1U) || (p_t > 1U && ax_src[3] != p_hd) ||
+          (p_nh > 1U && ax_src[1] != p_t * p_hd) ||
+          (p_b > 1U && ax_src[4] != p_nh * p_t * p_hd)) {
+        all_bhsd = 0;
+      }
+      if ((p_hd > 1U && ax_src[0] != 1U) || (p_nh > 1U && ax_src[1] != p_hd) ||
+          (p_t > 1U && ax_src[3] != p_nh * p_hd) ||
+          (p_b > 1U && ax_src[4] != p_t * p_nh * p_hd)) {
+        all_bshd = 0;
+      }
+    }
+    if (z_ok != 0 && all_bhsd != 0) {
+      can_m155 = 1;
+      m155_b = p_b;
+      m155_t = p_t;
+      m155_h = p_nh;
+      m155_hb = (uint64_t)p_hd * UINT64_C(4);
+    } else if (z_ok != 0 && all_bshd != 0 && (uint64_t)p_b <= (uint64_t)UINT32_MAX / (uint64_t)p_t) {
+      can_m155 = 1;
+      m155_b = p_b * p_t;
+      m155_t = UINT32_C(1);
+      m155_h = UINT32_C(1);
+      m155_hb = (uint64_t)p_nh * (uint64_t)p_hd * UINT64_C(4);
+    }
+  }
+  if (any_src_ov_dst != 0 && can_m155 == 0) {
+    return 0;
+  }
   mf_cuda_object* dm = (mf_cuda_object*)0;
   uint64_t doff = UINT64_C(0);
   if (mf_cuda_memory_locked((CUdeviceptr)dst_ptr, (size_t)total_bytes, &dm, &doff) != CUDA_SUCCESS) {
@@ -5885,9 +5993,55 @@ static int mf_zslice_try_direct_permute_5d_locked(
   for (uint32_t k = UINT32_C(0); k < K; ++k) {
     local_ord[k] = *ordered[k];
   }
+  const uint64_t z_dst_saved = z->dst_ptr;
+  mf_subphase_step m155_step;
+  uint64_t eff_s[3] = {0, 0, 0};
+  if (can_m155 != 0) {
+    for (uint32_t k = UINT32_C(0); k < UINT32_C(3); ++k) {
+      eff_s[k] = (src_ov_dst[k] != 0) ? (z_dst_saved + (uint64_t)k * span_bytes)
+                                      : local_ord[k].src_ptr;
+    }
+    if (mf_subphase_init_m155_qkv_pack(&m155_step, dst_ptr, eff_s[0], eff_s[1], eff_s[2], m155_b,
+                                       m155_t, m155_h, m155_hb) == 0) {
+      if (any_src_ov_dst != 0) {
+        return 0;
+      }
+      can_m155 = 0;
+    }
+  }
   if (mf_zslice_check_range_locked(context_index, context, dst_ptr, total_bytes, 1, 1, zi, 1) !=
       CUDA_SUCCESS) {
     return 0;
+  }
+  /* Consume the deferred zero-slice buffer zi now that its inputs are forwarded directly
+     into dst_ptr (otherwise zi lingers as a zombie and triggers dead materializations). */
+  for (uint32_t i = UINT32_C(0); i < mf_zslice.count; ++i) {
+    if (mf_zslice.bufs[i].active != UINT32_C(0) && mf_zslice.bufs[i].materialized == UINT32_C(0) &&
+        mf_zslice.bufs[i].dst_ptr == z_dst_saved) {
+      mf_zslice.bufs[i].active = UINT32_C(0);
+      break;
+    }
+  }
+  mf_zslice_compact();
+  mf_adam_ph_update_flags();
+  if (can_m155 != 0) {
+    uint32_t nsp_m = UINT32_C(0);
+    const uint32_t d1_st[4] = {0U, 0U, 0U, UINT32_C(1)};
+    const uint32_t s1_st[4] = {0U, 0U, 0U, UINT32_C(1)};
+    for (uint32_t k = UINT32_C(0); k < UINT32_C(3); ++k) {
+      if (src_ov_dst[k] != 0) {
+        mf_subphase_init_strided_copy_4d(&out_steps[nsp_m],
+                                         z_dst_saved + (uint64_t)k * span_bytes,
+                                         local_ord[k].src_ptr, span_u32, span_u32, UINT32_C(1),
+                                         UINT32_C(1), UINT32_C(1), span_u32, d1_st, s1_st, 0,
+                                         UINT32_C(0));
+        out_steps[nsp_m].overwrite_all_mask = UINT32_C(1);
+        nsp_m += UINT32_C(1);
+      }
+    }
+    out_steps[nsp_m++] = m155_step;
+    *out_count = nsp_m;
+    return 1;
   }
   const uint64_t dst_slice_stride_b = (uint64_t)dst_st5[p_dim] * UINT64_C(4);
   for (uint32_t k = UINT32_C(0); k < K; ++k) {
@@ -7600,7 +7754,7 @@ static uint32_t mf_adam_bit10_calc_wgs(uint32_t count, const uint32_t off_el[4],
 }
 
 static void mf_adam_bit10_plan_locked(uint32_t item_count, uint32_t dt, uint32_t base_flags,
-                                      uint32_t use_step_ptrs) {
+                                      uint32_t use_step_ptrs, uint32_t max_gx) {
   mf_adam_bit10_ws_state* ws = &mf_adam_bit10_ws;
   ws->group_count = UINT32_C(0);
   ws->bit10_group_count = UINT32_C(0);
@@ -7757,7 +7911,7 @@ static void mf_adam_bit10_plan_locked(uint32_t item_count, uint32_t dt, uint32_t
         g->use_bit10 = UINT32_C(1);
         g->desc_off = desc_off;
         g->desc_bytes = dbytes;
-        g->grid_x = g->total_wgs > UINT32_C(65535) ? UINT32_C(65535) : g->total_wgs;
+        g->grid_x = g->total_wgs > max_gx ? max_gx : g->total_wgs;
         desc_off += daligned;
         ws->bit10_group_count += UINT32_C(1);
         ws->bit10_tensor_count += g->item_count;
@@ -8625,7 +8779,8 @@ static CUresult mf_cuda_adam_ph_try_step_locked(
       it->wd_bits = wd_bits[ti];
       (void)memcpy(&it->step_val_bits, &st_f, sizeof(uint32_t));
     }
-    mf_adam_bit10_plan_locked(tc, dt, base_flags, UINT32_C(0));
+    mf_adam_bit10_plan_locked(tc, dt, base_flags, UINT32_C(0),
+                              mf_cuda_mt_max_grid_x(context_index));
     if (b10->bit10_group_count > UINT32_C(0)) {
       const CUresult prep_rc = mf_adam_bit10_prepare_desc_locked(
           context_index, context, stream, stream_idx, stream_gen, per_thread_default, tc,
@@ -14454,7 +14609,8 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
                 if (mf_cuda_stream_scope_locked(context_index, context, stream_record,
                                                 per_thread_default, &s_idx_b10, &s_gen_b10,
                                                 &s_last_b10) == CUDA_SUCCESS) {
-                  mf_adam_bit10_plan_locked(n_items, mt_elem_dt, mt_adam_flags, UINT32_C(1));
+                  mf_adam_bit10_plan_locked(n_items, mt_elem_dt, mt_adam_flags, UINT32_C(1),
+                                            mf_cuda_mt_max_grid_x(context_index));
                   if (b10->bit10_group_count > UINT32_C(0) &&
                       mf_adam_bit10_prepare_desc_locked(
                           context_index, context, stream, s_idx_b10, s_gen_b10, per_thread_default,
