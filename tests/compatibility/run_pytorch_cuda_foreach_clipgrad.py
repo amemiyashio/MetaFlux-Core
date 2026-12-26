@@ -345,11 +345,11 @@ def run_harness(args: argparse.Namespace) -> int:
         mod_match = LOADED_MODULES_RE.search(daemon_output)
         loaded_modules = int(mod_match.group("count")) if mod_match else -1
 
-        # 2-launch clip_grad_norm_ (lpnorm 0xC01 + bwd_elem M156) and MT-148 bit10
-        # fused AdamW cut foreach+clipgrad dispatches (3000+ -> 2857).
-        if vk_hits < 2800:
+        # Batch 160 dead mf_lp_sc / union-covered lazy_tmp discards dropped foreach+clipgrad
+        # dispatches further (2808 -> 2646; earlier 3000+ -> 2857 via 2-launch clip_grad_norm_).
+        if vk_hits < 2500:
             raise RuntimeError(
-                f"expected >= 2800 MF_VULKAN_EXECUTION dispatches for foreach+clipgrad training, observed {vk_hits}"
+                f"expected >= 2500 MF_VULKAN_EXECUTION dispatches for foreach+clipgrad training, observed {vk_hits}"
             )
         if cpu_hits != 0:
             raise RuntimeError(f"expected 0 MF_CPU_EXECUTION fallbacks, observed {cpu_hits}")
