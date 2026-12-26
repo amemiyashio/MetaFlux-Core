@@ -4540,6 +4540,7 @@ static void test_batch124_p0_to_p3_adamw4_small_noevict_prev_markov_spiller64_an
       setenv("METAFLUX_NVME_TIER_L2_MIB", "128", 1);
       setenv("METAFLUX_NVME_TIER_MIN_KIB", "64", 1);
       setenv("METAFLUX_NVME_PREFETCH_SLOTS", "3", 1);
+      setenv("METAFLUX_NVME_MAX_SPILL_MIB", "1", 1);
       setenv("METAFLUX_NVME_CALIBRATE", "0", 1);
       execl(daemon_bin.c_str(), daemon_bin.c_str(), "--socket", sock.c_str(),
             "--nvme-auto", "--nvme-dir", store.c_str(), "--nvme-cache-dir", cache.c_str(),
@@ -4600,7 +4601,7 @@ static void test_batch124_p0_to_p3_adamw4_small_noevict_prev_markov_spiller64_an
                                   0U, kSixteenMiB, true) == kStatusSuccess);
         x_args[i] = client.register_add_arg_block(scratch, x[i], x[i], kElemCount);
       }
-      usleep(120000); /* allow initial async spills of W[0..7] to settle on L3 */
+      /* METAFLUX_NVME_MAX_SPILL_MIB=1 drains initial spills of W[0..7] synchronously on L3. */
 
       /* Part 2a: Interleave 16 MiB W[i] launches (filling all 3 slots with W[i+1..i+3]) with
        * 2 MiB DISCARD_V1 A[i] launches (empty cur_targets + cand < markov_min_bytes = 8 MiB).
@@ -5192,6 +5193,7 @@ static void test_batch126_avx2_nt_copy_pacing_wake_and_stage_telemetry(
     setenv("METAFLUX_NVME_TIER_L1_MIB", "16", 1);
     setenv("METAFLUX_NVME_TIER_L2_MIB", "128", 1);
     setenv("METAFLUX_NVME_TIER_MIN_KIB", "64", 1);
+    setenv("METAFLUX_NVME_MAX_SPILL_MIB", "1", 1);
     setenv("METAFLUX_NVME_CALIBRATE", "0", 1);
     execl(daemon_bin.c_str(), daemon_bin.c_str(), "--socket", sock.c_str(),
           "--nvme-auto", "--nvme-dir", store.c_str(), "--nvme-cache-dir", cache.c_str(),
@@ -5234,8 +5236,8 @@ static void test_batch126_avx2_nt_copy_pacing_wake_and_stage_telemetry(
       assert(client.device_to_device_copy(dev_objs[i].first, dev_objs[i].second, host_obj.first,
                                           host_obj.second, kSixteenMiB) == kStatusSuccess);
     }
-    /* Allow background spills to finish on NVMe before readback so nvme_read_ns is exercised. */
-    usleep(80000);
+    /* METAFLUX_NVME_MAX_SPILL_MIB=1 drains background spills synchronously before readback
+     * so nvme_read_ns is deterministically exercised. */
     /* Read back every 16 MiB layer (forces NVMe L3 restore) and check head/mid/tail words. */
     std::vector<uint32_t> rbuf(kSixteenMiB / sizeof(uint32_t), 0U);
     for (size_t i = 0U; i < kCount; ++i) {

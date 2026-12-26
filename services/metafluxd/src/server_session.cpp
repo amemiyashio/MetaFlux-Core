@@ -468,7 +468,8 @@ void NvmePrefetcher::reap_failed(std::array<L2SlabPool::Entry, kMaxSlots>& out_r
 
 bool NvmePrefetcher::evict_stale_slot(std::span<const std::uint64_t> keep_ids,
                                       L2SlabPool::Entry& out_reclaimed,
-                                      std::uint64_t& out_cancels) noexcept {
+                                      std::uint64_t& out_cancels,
+                                      std::uint64_t* out_queued_evicts) noexcept {
   if (active_slots_.load(std::memory_order_acquire) == 0U) {
     return false;
   }
@@ -518,7 +519,13 @@ bool NvmePrefetcher::evict_stale_slot(std::span<const std::uint64_t> keep_ids,
   }
   PrefetchSlot& s = slots_[best];
   const std::uint64_t bytes = s.logical_bytes;
-  if (s.state != PrefetchState::kFailed) {
+  if (s.state == PrefetchState::kQueued) {
+    // Unstarted kQueued eviction wastes zero NVMe DMA; track separately from real cancels
+    // so it does not falsely trigger wide-prefetch cooldown/backoff.
+    if (out_queued_evicts != nullptr) {
+      ++(*out_queued_evicts);
+    }
+  } else if (s.state != PrefetchState::kFailed) {
     ++out_cancels;
   }
   out_reclaimed = std::move(s.entry);
@@ -536,7 +543,8 @@ bool NvmePrefetcher::evict_stale_slot(std::span<const std::uint64_t> keep_ids,
 bool NvmePrefetcher::evict_one_slot(L2SlabPool::Entry& out_reclaimed,
                                     std::uint64_t& out_cancels,
                                     void (*before_wait)(void*) noexcept,
-                                    void* before_wait_ctx) noexcept {
+                                    void* before_wait_ctx,
+                                    std::uint64_t* out_queued_evicts) noexcept {
   if (active_slots_.load(std::memory_order_acquire) == 0U) {
     return false;
   }
@@ -585,7 +593,7 @@ bool NvmePrefetcher::evict_one_slot(L2SlabPool::Entry& out_reclaimed,
   }
 
   PrefetchSlot& s = slots_[victim];
-  const bool was_already_failed = (s.state == PrefetchState::kFailed);
+  const PrefetchState initial_state = s.state;
   if (s.state == PrefetchState::kLoading) {
     s.cancelled = true;
     if (before_wait != nullptr) {
@@ -602,7 +610,11 @@ bool NvmePrefetcher::evict_one_slot(L2SlabPool::Entry& out_reclaimed,
     }
   }
   const std::uint64_t bytes = s.logical_bytes;
-  if (!was_already_failed) {
+  if (initial_state == PrefetchState::kQueued) {
+    if (out_queued_evicts != nullptr) {
+      ++(*out_queued_evicts);
+    }
+  } else if (initial_state != PrefetchState::kFailed) {
     ++out_cancels;
   }
   out_reclaimed = std::move(s.entry);
@@ -1626,6 +1638,7 @@ Session::~Session() {
               << " l3_prefetch_hits=" << tier_stats_.l3_prefetch_hits
               << " l3_prefetch_enqueued=" << tier_stats_.l3_prefetch_enqueued
               << " l3_prefetch_cancels=" << tier_stats_.l3_prefetch_cancels
+              << " l3_prefetch_queued_evicts=" << tier_stats_.l3_prefetch_queued_evicts
               << " async_spills=" << tier_stats_.async_spills
               << " async_spill_reclaims=" << tier_stats_.async_spill_reclaims
               << " zero_sync_evicts=" << tier_stats_.zero_sync_evicts
@@ -1849,7 +1862,7 @@ mf_shared_status_v1 Session::retire_completed_gpu_launches(bool wait_all) noexce
       }
     }
     unpin_launch_objects(front.pinned_ids);
-    front.pinned_ids.clear();
+    recycle_pinned_ids(front.pinned_ids);
     (void)registry_authority_->record_work(front.work_start_ns, monotonic_time_ns(),
                                            front.memory_active);
     if (!process_admitted()) {
@@ -1904,7 +1917,7 @@ bool Session::retire_oldest_in_flight_launch() noexcept {
         front.async_ticket = 0U;
       }
       unpin_launch_objects(front.pinned_ids);
-      front.pinned_ids.clear();
+      recycle_pinned_ids(front.pinned_ids);
       (void)registry_authority_->record_work(front.work_start_ns, monotonic_time_ns(),
                                              front.memory_active);
       if (!process_admitted()) {
@@ -2808,7 +2821,9 @@ void Session::enqueue_prefetch_candidates(
       }
       L2SlabPool::Entry stale_entry;
       std::uint64_t cancels = 0U;
-      if (nvme_prefetcher_.evict_stale_slot(keep_span, stale_entry, cancels)) {
+      std::uint64_t queued_evicts = 0U;
+      if (nvme_prefetcher_.evict_stale_slot(keep_span, stale_entry, cancels, &queued_evicts)) {
+        tier_stats_.l3_prefetch_queued_evicts += queued_evicts;
         record_prefetch_cancels(cancels);
         recycle_l2_entry(std::move(stale_entry));
       } else {
@@ -2974,9 +2989,11 @@ void Session::enqueue_prefetch_candidates(
              nvme_policy_.l2_budget_bytes) {
         L2SlabPool::Entry stale_entry;
         std::uint64_t cancels = 0U;
-        if (!nvme_prefetcher_.evict_stale_slot(keep_span, stale_entry, cancels)) {
+        std::uint64_t queued_evicts = 0U;
+        if (!nvme_prefetcher_.evict_stale_slot(keep_span, stale_entry, cancels, &queued_evicts)) {
           break;
         }
+        tier_stats_.l3_prefetch_queued_evicts += queued_evicts;
         record_prefetch_cancels(cancels);
         recycle_l2_entry(std::move(stale_entry));
       }
@@ -4122,8 +4139,11 @@ void Session::evict_l2_to_l3(std::uint64_t needed_bytes, std::uint64_t exclude_i
       if (nvme_prefetcher_.active_slot_count() > 0U) {
         L2SlabPool::Entry evicted_entry;
         std::uint64_t cancels = 0U;
+        std::uint64_t queued_evicts = 0U;
         if (nvme_prefetcher_.evict_one_slot(evicted_entry, cancels,
-                                            &Session::flush_gpu_before_nvme_wait, this)) {
+                                            &Session::flush_gpu_before_nvme_wait, this,
+                                            &queued_evicts)) {
+          tier_stats_.l3_prefetch_queued_evicts += queued_evicts;
           record_prefetch_cancels(cancels);
           recycle_l2_entry(std::move(evicted_entry));
           continue;
@@ -6373,7 +6393,12 @@ mf_shared_status_v1 Session::pump_once() noexcept {
   std::uint64_t timeline = 0U;
   std::uint64_t detail = 0U;
   std::uint64_t async_ticket = 0U;
-  std::vector<std::uint64_t> pinned_ids;
+  if (scratch_pinned_ids_.capacity() == 0U && !pinned_ids_pool_.empty()) {
+    scratch_pinned_ids_ = std::move(pinned_ids_pool_.back());
+    pinned_ids_pool_.pop_back();
+  }
+  scratch_pinned_ids_.clear();
+  auto& pinned_ids = scratch_pinned_ids_;
   mf_shared_status_v1 command_status = MF_SHARED_SYSTEM_ERROR;
   const std::uint64_t work_start_ns = monotonic_time_ns();
   bool memory_active = false;
@@ -6411,7 +6436,8 @@ mf_shared_status_v1 Session::pump_once() noexcept {
           .memory_active = memory_active,
           .flushed = false,
           .writes_host_memory = last_launch_writes_host_memory_,
-          .pinned_ids = std::move(pinned_ids),
+          .pinned_ids =
+              pinned_ids.empty() ? std::vector<std::uint64_t>{} : std::move(pinned_ids),
       });
       if (pending_l2_flush_ || in_flight_launches_.size() >= kMaxInFlightGpuLaunches) {
         pending_l2_flush_ = false;

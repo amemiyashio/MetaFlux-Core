@@ -759,11 +759,13 @@ public:
                    std::size_t& out_reclaimed_count) noexcept;
   [[nodiscard]] bool evict_stale_slot(std::span<const std::uint64_t> keep_ids,
                                       L2SlabPool::Entry& out_reclaimed,
-                                      std::uint64_t& out_cancels) noexcept;
+                                      std::uint64_t& out_cancels,
+                                      std::uint64_t* out_queued_evicts = nullptr) noexcept;
   [[nodiscard]] bool evict_one_slot(L2SlabPool::Entry& out_reclaimed,
                                     std::uint64_t& out_cancels,
                                     void (*before_wait)(void*) noexcept = nullptr,
-                                    void* before_wait_ctx = nullptr) noexcept;
+                                    void* before_wait_ctx = nullptr,
+                                    std::uint64_t* out_queued_evicts = nullptr) noexcept;
   void invalidate(std::uint64_t object_id, std::uint32_t generation,
                   std::array<L2SlabPool::Entry, kMaxSlots>& out_reclaimed,
                   std::size_t& out_reclaimed_count, std::uint64_t& out_cancels) noexcept;
@@ -1452,6 +1454,7 @@ private:
     std::uint64_t l3_prefetch_hits = 0U;
     std::uint64_t l3_prefetch_enqueued = 0U;
     std::uint64_t l3_prefetch_cancels = 0U;
+    std::uint64_t l3_prefetch_queued_evicts = 0U;
     std::uint64_t async_spills = 0U;
     std::uint64_t async_spill_reclaims = 0U;
     std::uint64_t zero_sync_evicts = 0U;
@@ -1488,6 +1491,23 @@ private:
     bool allow_markov = true;
     bool valid = false;
   };
+  struct UniqueBufRef final {
+    Object* object = nullptr;
+    bool writable = false;
+    bool readable = false;
+    bool discard_ok = false;
+    bool resolved = false;
+    std::uint8_t arg_slot = 0U;
+    DeferredPrefetch deferred_prefetch{};
+  };
+  struct MarkovTargetCand final {
+    std::uint64_t id = 0U;
+    std::uint64_t logical_bytes = 0U;
+    std::uint8_t arg_slot = 0U;
+    bool writable = false;
+    bool was_l3 = false;
+    bool was_spilled = false;
+  };
   struct PrefetchCandidate final {
     std::uint64_t id = 0U;
     std::uint32_t generation = 0U;
@@ -1508,6 +1528,20 @@ private:
       NvmePrefetcher::kMaxSlots + kStrideStreamCount + LaunchGroupMarkov::kMaxTargets;
 
   void unpin_launch_objects(const std::vector<std::uint64_t>& ids) noexcept;
+  void recycle_pinned_ids(std::vector<std::uint64_t>& ids) noexcept {
+    ids.clear();
+    if (ids.capacity() == 0U) {
+      return;
+    }
+    if (scratch_pinned_ids_.capacity() == 0U) {
+      scratch_pinned_ids_ = std::move(ids);
+    } else if (pinned_ids_pool_.size() < kMaxInFlightGpuLaunches) {
+      try {
+        pinned_ids_pool_.push_back(std::move(ids));
+      } catch (...) {
+      }
+    }
+  }
   [[nodiscard]] mf_shared_status_v1 retire_completed_gpu_launches(bool wait_all) noexcept;
   [[nodiscard]] bool retire_oldest_in_flight_launch() noexcept;
   void synchronize_in_flight_launches() noexcept;
@@ -1665,6 +1699,11 @@ private:
   };
   std::vector<PatchedTableSlot> patched_tables_;
   std::vector<runtime::BdaTablePatch> launch_bda_patches_;
+  std::vector<UniqueBufRef> launch_unique_refs_;
+  std::vector<MarkovTargetCand> launch_markov_cands_;
+  std::vector<Object*> launch_extra_pin_objects_;
+  std::vector<std::uint64_t> scratch_pinned_ids_;
+  std::vector<std::vector<std::uint64_t>> pinned_ids_pool_;
   std::optional<mf_ring_descriptor_v1> pending_completion_;
   std::optional<mf_ring_descriptor_v1> deferred_ring_command_;
   std::deque<PendingGpuLaunch> in_flight_launches_;

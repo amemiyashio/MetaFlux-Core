@@ -126,16 +126,8 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
   std::uint64_t launch_l2_pinned_bytes = 0U;
   std::uint32_t launch_group_write_mask = 0U;
   if (nvme_tier_enabled_) {
-    struct UniqueBufRef final {
-      Object* object = nullptr;
-      bool writable = false;
-      bool readable = false;
-      bool discard_ok = false;
-      bool resolved = false;
-      std::uint8_t arg_slot = 0U;
-      DeferredPrefetch deferred_prefetch{};
-    };
-    std::vector<UniqueBufRef> unique_refs;
+    auto& unique_refs = launch_unique_refs_;
+    unique_refs.clear();
     unique_refs.reserve(header->entry_count +
                         (bda_header != nullptr ? bda_header->entry_count : 0U));
     auto merge_unique_ref = [&](Object* memory, bool writable, bool readable, bool discard_ok) {
@@ -221,15 +213,8 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
         }
       }
     }
-    struct MarkovTargetCand final {
-      std::uint64_t id = 0U;
-      std::uint64_t logical_bytes = 0U;
-      std::uint8_t arg_slot = 0U;
-      bool writable = false;
-      bool was_l3 = false;
-      bool was_spilled = false;
-    };
-    std::vector<MarkovTargetCand> markov_cands;
+    auto& markov_cands = launch_markov_cands_;
+    markov_cands.clear();
     markov_cands.reserve(unique_refs.size());
     for (const auto& ref : unique_refs) {
       if (!ref.discard_ok && ref.object->memory_tier != MemoryTier::kNone &&
@@ -442,7 +427,8 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
   auto& arguments = launch_arguments_;
   arguments.clear();
   arguments.reserve(header->entry_count);
-  std::vector<Object*> extra_pin_objects;
+  auto& extra_pin_objects = launch_extra_pin_objects_;
+  extra_pin_objects.clear();
   extra_pin_objects.reserve(header->entry_count + 1U);
   std::uint32_t launch_count = 1U;
   for (std::uint32_t index = 0; index < header->entry_count; ++index) {
