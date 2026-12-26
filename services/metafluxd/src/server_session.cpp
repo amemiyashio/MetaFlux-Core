@@ -632,7 +632,8 @@ bool NvmePrefetcher::evict_one_slot(L2SlabPool::Entry& out_reclaimed,
 void NvmePrefetcher::invalidate(std::uint64_t object_id, std::uint32_t generation,
                                 std::array<L2SlabPool::Entry, kMaxSlots>& out_reclaimed,
                                 std::size_t& out_reclaimed_count,
-                                std::uint64_t& out_cancels) noexcept {
+                                std::uint64_t& out_cancels,
+                                std::uint64_t* out_queued_evicts) noexcept {
   out_reclaimed_count = 0U;
   if (active_slots_.load(std::memory_order_acquire) == 0U) {
     return;
@@ -656,6 +657,7 @@ void NvmePrefetcher::invalidate(std::uint64_t object_id, std::uint32_t generatio
       cv_session_.wait(lock, [&]() { return s.state != PrefetchState::kLoading; });
       --session_waiters_;
     }
+    const PrefetchState state = s.state;
     const bool was_cancelled = s.cancelled;
     const std::uint64_t bytes = s.logical_bytes;
     if (out_reclaimed_count < kMaxSlots) {
@@ -672,14 +674,23 @@ void NvmePrefetcher::invalidate(std::uint64_t object_id, std::uint32_t generatio
     reserved_bytes_ = (reserved_bytes_ >= bytes) ? (reserved_bytes_ - bytes) : 0U;
     active_slots_.fetch_sub(1U, std::memory_order_release);
     if (was_cancelled) {
-      ++out_cancels;
+      if (state == PrefetchState::kQueued) {
+        // Unstarted kQueued eviction wastes zero NVMe DMA; track separately from real cancels
+        // so it does not falsely trigger wide-prefetch cooldown/backoff.
+        if (out_queued_evicts != nullptr) {
+          ++(*out_queued_evicts);
+        }
+      } else {
+        ++out_cancels;
+      }
     }
   }
 }
 
 void NvmePrefetcher::cancel_all(std::array<L2SlabPool::Entry, kMaxSlots>& out_reclaimed,
                                 std::size_t& out_reclaimed_count,
-                                std::uint64_t& out_cancels) noexcept {
+                                std::uint64_t& out_cancels,
+                                std::uint64_t* out_queued_evicts) noexcept {
   out_reclaimed_count = 0U;
   if (active_slots_.load(std::memory_order_acquire) == 0U) {
     return;
@@ -700,6 +711,7 @@ void NvmePrefetcher::cancel_all(std::array<L2SlabPool::Entry, kMaxSlots>& out_re
       cv_session_.wait(lock, [&]() { return s.state != PrefetchState::kLoading; });
       --session_waiters_;
     }
+    const PrefetchState state = s.state;
     const bool was_cancelled = s.cancelled;
     const std::uint64_t bytes = s.logical_bytes;
     if (out_reclaimed_count < kMaxSlots) {
@@ -716,7 +728,13 @@ void NvmePrefetcher::cancel_all(std::array<L2SlabPool::Entry, kMaxSlots>& out_re
     reserved_bytes_ = (reserved_bytes_ >= bytes) ? (reserved_bytes_ - bytes) : 0U;
     active_slots_.fetch_sub(1U, std::memory_order_release);
     if (was_cancelled) {
-      ++out_cancels;
+      if (state == PrefetchState::kQueued) {
+        if (out_queued_evicts != nullptr) {
+          ++(*out_queued_evicts);
+        }
+      } else {
+        ++out_cancels;
+      }
     }
   }
 }
@@ -3838,7 +3856,9 @@ void Session::invalidate_object_prefetch(std::uint64_t object_id,
   std::array<L2SlabPool::Entry, NvmePrefetcher::kMaxSlots> reclaimed{};
   std::size_t count = 0U;
   std::uint64_t cancels = 0U;
-  nvme_prefetcher_.invalidate(object_id, generation, reclaimed, count, cancels);
+  std::uint64_t queued_evicts = 0U;
+  nvme_prefetcher_.invalidate(object_id, generation, reclaimed, count, cancels, &queued_evicts);
+  tier_stats_.l3_prefetch_queued_evicts += queued_evicts;
   record_prefetch_cancels(cancels);
   for (std::size_t i = 0U; i < count; ++i) {
     recycle_l2_entry(std::move(reclaimed[i]));
@@ -3852,7 +3872,9 @@ void Session::cancel_and_reclaim_all_prefetches() noexcept {
   std::array<L2SlabPool::Entry, NvmePrefetcher::kMaxSlots> reclaimed{};
   std::size_t count = 0U;
   std::uint64_t cancels = 0U;
-  nvme_prefetcher_.cancel_all(reclaimed, count, cancels);
+  std::uint64_t queued_evicts = 0U;
+  nvme_prefetcher_.cancel_all(reclaimed, count, cancels, &queued_evicts);
+  tier_stats_.l3_prefetch_queued_evicts += queued_evicts;
   record_prefetch_cancels(cancels);
   for (std::size_t i = 0U; i < count; ++i) {
     recycle_l2_entry(std::move(reclaimed[i]));

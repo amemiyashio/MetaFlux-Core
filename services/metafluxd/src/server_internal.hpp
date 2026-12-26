@@ -768,9 +768,11 @@ public:
                                     std::uint64_t* out_queued_evicts = nullptr) noexcept;
   void invalidate(std::uint64_t object_id, std::uint32_t generation,
                   std::array<L2SlabPool::Entry, kMaxSlots>& out_reclaimed,
-                  std::size_t& out_reclaimed_count, std::uint64_t& out_cancels) noexcept;
+                  std::size_t& out_reclaimed_count, std::uint64_t& out_cancels,
+                  std::uint64_t* out_queued_evicts = nullptr) noexcept;
   void cancel_all(std::array<L2SlabPool::Entry, kMaxSlots>& out_reclaimed,
-                  std::size_t& out_reclaimed_count, std::uint64_t& out_cancels) noexcept;
+                  std::size_t& out_reclaimed_count, std::uint64_t& out_cancels,
+                  std::uint64_t* out_queued_evicts = nullptr) noexcept;
 
 private:
   void worker_loop() noexcept;

@@ -7508,6 +7508,7 @@ static void test_batch151_bda_table_eviction_safety(const std::string& daemon_bi
     setenv("METAFLUX_NVME_TIER_L2_MIB", "16", 1);
     setenv("METAFLUX_NVME_TIER_MIN_KIB", "64", 1);
     setenv("METAFLUX_NVME_PREFETCH_SLOTS", "2", 1);
+    setenv("METAFLUX_NVME_MAX_SPILL_MIB", "1", 1);
     setenv("METAFLUX_NVME_CALIBRATE", "0", 1);
     execl(daemon_bin.c_str(), daemon_bin.c_str(), "--socket", sock.c_str(),
           "--nvme-auto", "--nvme-dir", store.c_str(), "--nvme-cache-dir", cache.c_str(),
