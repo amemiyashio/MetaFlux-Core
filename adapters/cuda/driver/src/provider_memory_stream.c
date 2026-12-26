@@ -2474,10 +2474,6 @@ static CUresult mf_cuda_stream_synchronize(CUstream stream, uint32_t per_thread_
     result = mf_cuda_stream_locked(stream, context_index, &stream_record);
   }
   if (result == CUDA_SUCCESS) {
-    result = mf_cuda_stream_scope_locked(context_index, context, stream_record, per_thread_default,
-                                         &stream_index, &stream_generation, &target_request);
-  }
-  if (result == CUDA_SUCCESS) {
     if (stream_record != (mf_cuda_object*)0 &&
         mf_cuda_graph_stream_is_capturing((uint32_t)(stream_record - mf_cuda_global.streams),
                                           stream_record->generation) != 0) {
@@ -2486,6 +2482,12 @@ static CUresult mf_cuda_stream_synchronize(CUstream stream, uint32_t per_thread_
   }
   if (result == CUDA_SUCCESS && mf_cuda_adam_ph_has_pending() != 0) {
     result = mf_cuda_adam_ph_flush_locked(context_index, context);
+  }
+  if (result == CUDA_SUCCESS) {
+    /* Capture target_request after flushing pending deferred launches so the drain and
+       async-error check include flushed work on this stream without draining other streams. */
+    result = mf_cuda_stream_scope_locked(context_index, context, stream_record, per_thread_default,
+                                         &stream_index, &stream_generation, &target_request);
   }
   if (result == CUDA_SUCCESS) {
     result = mf_cuda_drain_through_locked(target_request);
