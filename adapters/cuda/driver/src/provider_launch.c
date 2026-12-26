@@ -3520,6 +3520,8 @@ typedef struct mf_lazy_add_state {
   uint64_t b_f32;
   uint32_t elem_count;
   uint32_t is_inplace;
+  uint64_t b_src_16b;
+  uint32_t b_is_bf16;
 } mf_lazy_add_state;
 
 typedef struct mf_lazy_qkv_state {
@@ -3658,6 +3660,102 @@ static int mf_lazy_sum_col_overlaps_inputs(const mf_lazy_sum_col_state* s, uint6
     return 1;
   }
   return 0;
+}
+
+static int mf_lazy_add_overlaps_inputs(const mf_lazy_add_state* a, uint64_t addr, uint64_t bytes) {
+  const uint64_t ab = (uint64_t)a->elem_count * UINT64_C(4);
+  if (mf_adam_ranges_overlap(addr, bytes, a->a_f32, ab) != 0 ||
+      mf_adam_ranges_overlap(addr, bytes, a->b_f32, ab) != 0 ||
+      (a->b_src_16b != UINT64_C(0) &&
+       mf_adam_ranges_overlap(addr, bytes, a->b_src_16b,
+                              (uint64_t)a->elem_count * UINT64_C(2)) != 0)) {
+    return 1;
+  }
+  return 0;
+}
+
+static int mf_adam_other_alias_blocks_discard(
+    uint32_t buf_count, uint32_t bi, uint32_t output_read, uint32_t write_mask,
+    uint32_t overwrite_all_mask, const uint32_t* kinds, mf_cuda_object* const* memories,
+    const uint64_t* offsets, const uint32_t* req_elems, uint32_t elem_count, uint32_t out_elem_sz,
+    uint32_t in_elem_sz, uint64_t b_addr, uint64_t b_bytes, uint64_t target_addr,
+    uint64_t target_bytes) {
+  for (uint32_t bj = UINT32_C(0); bj < buf_count; ++bj) {
+    if (bj == bi || kinds[bj] != UINT32_C(0) || memories[bj] == (mf_cuda_object*)0) {
+      continue;
+    }
+    const uint64_t oeb = (bj == UINT32_C(0)) ? (uint64_t)out_elem_sz : (uint64_t)in_elem_sz;
+    const uint32_t ore = req_elems[bj] != UINT32_C(0) ? req_elems[bj] : elem_count;
+    const uint64_t oa = memories[bj]->address + offsets[bj];
+    const uint64_t ob = (uint64_t)ore * oeb;
+    if (mf_adam_ranges_overlap(oa, ob, target_addr, target_bytes) != 0) {
+      /* Exact duplicate pure-overwrite slots (e.g. norm_bwd dx/col ptrs[0]==ptrs[1],
+         write_mask=3, overwrite_all_mask=3, output_read=0) do not block discard. */
+      if (output_read == UINT32_C(0) && bj < UINT32_C(32) &&
+          ((write_mask >> bj) & UINT32_C(1)) != UINT32_C(0) &&
+          ((overwrite_all_mask >> bj) & UINT32_C(1)) != UINT32_C(0) &&
+          oa == b_addr && ob == b_bytes) {
+        continue;
+      }
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static int mf_adam_range_covered_by_writeonly_union(
+    uint64_t target_addr, uint64_t target_bytes, uint32_t buf_count, uint32_t output_read,
+    uint32_t write_mask, uint32_t overwrite_all_mask, const uint32_t* kinds,
+    mf_cuda_object* const* memories, const uint64_t* offsets, const uint32_t* req_elems,
+    uint32_t elem_count, uint32_t out_elem_sz, uint32_t in_elem_sz) {
+  if (output_read != UINT32_C(0) || target_bytes == UINT64_C(0) ||
+      target_addr > UINT64_MAX - target_bytes) {
+    return 0;
+  }
+  const uint64_t end = target_addr + target_bytes;
+  uint64_t cur = target_addr;
+  /* First reject any non-pure-overwrite buffer that overlaps the target range. */
+  for (uint32_t bi = UINT32_C(0); bi < buf_count; ++bi) {
+    if (kinds[bi] != UINT32_C(0) || memories[bi] == (mf_cuda_object*)0) {
+      continue;
+    }
+    const uint64_t eb = (bi == UINT32_C(0)) ? (uint64_t)out_elem_sz : (uint64_t)in_elem_sz;
+    const uint32_t re = req_elems[bi] != UINT32_C(0) ? req_elems[bi] : elem_count;
+    const uint64_t ba = memories[bi]->address + offsets[bi];
+    const uint64_t bb = (uint64_t)re * eb;
+    if (mf_adam_ranges_overlap(ba, bb, target_addr, target_bytes) != 0) {
+      if (bi >= UINT32_C(32) || ((write_mask >> bi) & UINT32_C(1)) == UINT32_C(0) ||
+          ((overwrite_all_mask >> bi) & UINT32_C(1)) == UINT32_C(0) || ba > UINT64_MAX - bb) {
+        return 0;
+      }
+    }
+  }
+  while (cur < end) {
+    uint64_t best = cur;
+    for (uint32_t bi = UINT32_C(0); bi < buf_count; ++bi) {
+      if (bi >= UINT32_C(32) || kinds[bi] != UINT32_C(0) || memories[bi] == (mf_cuda_object*)0 ||
+          ((write_mask >> bi) & UINT32_C(1)) == UINT32_C(0) ||
+          ((overwrite_all_mask >> bi) & UINT32_C(1)) == UINT32_C(0)) {
+        continue;
+      }
+      const uint64_t eb = (bi == UINT32_C(0)) ? (uint64_t)out_elem_sz : (uint64_t)in_elem_sz;
+      const uint32_t re = req_elems[bi] != UINT32_C(0) ? req_elems[bi] : elem_count;
+      const uint64_t ba = memories[bi]->address + offsets[bi];
+      const uint64_t bb = (uint64_t)re * eb;
+      if (bb == UINT64_C(0) || ba > UINT64_MAX - bb) {
+        continue;
+      }
+      const uint64_t be = ba + bb;
+      if (ba <= cur && be > best) {
+        best = be;
+      }
+    }
+    if (best <= cur) {
+      return 0;
+    }
+    cur = best;
+  }
+  return 1;
 }
 
 static uint64_t mf_lazy_nll_elem_bytes(const mf_lazy_nll_state* n) {
@@ -7090,8 +7188,7 @@ static int mf_zslice_try_defer_fill_locked(uint32_t context_index, mf_cuda_objec
   if (mf_lazy_add.active != UINT32_C(0)) {
     const uint64_t ab = (uint64_t)mf_lazy_add.elem_count * UINT64_C(4);
     if (mf_adam_ranges_overlap(dst_ptr, total_bytes, mf_lazy_add.dst_f32, ab) != 0 ||
-        mf_adam_ranges_overlap(dst_ptr, total_bytes, mf_lazy_add.a_f32, ab) != 0 ||
-        mf_adam_ranges_overlap(dst_ptr, total_bytes, mf_lazy_add.b_f32, ab) != 0) {
+        mf_lazy_add_overlaps_inputs(&mf_lazy_add, dst_ptr, total_bytes) != 0) {
       return 0;
     }
   }
@@ -7235,8 +7332,7 @@ static int mf_zslice_try_defer_copy_locked(uint32_t context_index, mf_cuda_objec
     const uint64_t ab = (uint64_t)mf_lazy_add.elem_count * UINT64_C(4);
     if (mf_adam_ranges_overlap(src_ptr, src_bytes, mf_lazy_add.dst_f32, ab) != 0 ||
         mf_adam_ranges_overlap(dst_ptr, span_bytes, mf_lazy_add.dst_f32, ab) != 0 ||
-        mf_adam_ranges_overlap(dst_ptr, span_bytes, mf_lazy_add.a_f32, ab) != 0 ||
-        mf_adam_ranges_overlap(dst_ptr, span_bytes, mf_lazy_add.b_f32, ab) != 0) {
+        mf_lazy_add_overlaps_inputs(&mf_lazy_add, dst_ptr, span_bytes) != 0) {
       return 0;
     }
   }
@@ -8277,27 +8373,60 @@ static CUresult mf_lazy_add_materialize_locked(uint32_t context_index, mf_cuda_o
   }
   mf_subphase_step sp;
   (void)memset(&sp, 0, sizeof(sp));
-  sp.operation = MF_CLIENT_KERNEL_REQUEST_OPERATION_ELEMENTWISE_ADD_F32_V1;
-  sp.ptx = mf_pytorch_baseline_addf32_ptx;
-  sp.ptx_size = sizeof(mf_pytorch_baseline_addf32_ptx) - 1U;
-  sp.op_name = "elementwise-add-f32";
-  sp.buffer_count = UINT32_C(3);
-  sp.entry_total = UINT32_C(4);
-  sp.elem_count_idx = UINT32_C(3);
-  sp.elem_count = a.elem_count;
-  sp.write_mask = UINT32_C(1);
-  sp.output_read = a.is_inplace != UINT32_C(0) ? UINT32_C(1) : UINT32_C(0);
-  sp.overwrite_all_mask = a.is_inplace != UINT32_C(0) ? UINT32_C(0) : UINT32_C(1);
-  sp.out_elem_size = UINT32_C(4);
-  sp.in_elem_size = UINT32_C(4);
-  sp.ptrs[0] = a.dst_f32;
-  sp.ptrs[1] = a.a_f32;
-  sp.ptrs[2] = a.b_f32;
-  sp.buf_elems[0] = a.elem_count;
-  sp.buf_elems[1] = a.elem_count;
-  sp.buf_elems[2] = a.elem_count;
-  sp.kinds[3] = MF_CUDA_NORMALIZED_KIND_U32;
-  sp.scalars[3] = (uint64_t)a.elem_count;
+  if (a.b_src_16b != UINT64_C(0)) {
+    const uint32_t dt_b = (a.b_is_bf16 != UINT32_C(0)) ? UINT32_C(1) : UINT32_C(2);
+    const uint32_t s0_packed = a.elem_count | (dt_b << UINT32_C(30));
+    const uint32_t mx_vals[13] = {
+        a.elem_count, UINT32_C(0x3f800000), s0_packed, UINT32_C(1), UINT32_C(1),
+        UINT32_C(1),  UINT32_C(0),          UINT32_C(0), UINT32_C(0), UINT32_C(1),
+        UINT32_C(0),  UINT32_C(0),          UINT32_C(0),
+    };
+    sp.operation = MF_CLIENT_KERNEL_REQUEST_OPERATION_ELEMENTWISE_ADD_F32_V1;
+    sp.ptx = mf_pytorch_baseline_general_mixed_bcast_bin_ptx;
+    sp.ptx_size = sizeof(mf_pytorch_baseline_general_mixed_bcast_bin_ptx) - 1U;
+    sp.op_name = "general-mixed-bcast-bin";
+    sp.buffer_count = UINT32_C(3);
+    sp.entry_total = UINT32_C(16);
+    sp.elem_count_idx = UINT32_C(3);
+    sp.elem_count = a.elem_count;
+    sp.write_mask = UINT32_C(1);
+    sp.output_read = UINT32_C(1);
+    sp.overwrite_all_mask = UINT32_C(0);
+    sp.out_elem_size = UINT32_C(2);
+    sp.in_elem_size = UINT32_C(2);
+    sp.ptrs[0] = a.dst_f32;
+    sp.ptrs[1] = a.a_f32;
+    sp.ptrs[2] = a.b_src_16b;
+    sp.buf_elems[0] = a.elem_count * UINT32_C(2);
+    sp.buf_elems[1] = a.elem_count * UINT32_C(2);
+    sp.buf_elems[2] = a.elem_count;
+    for (uint32_t si = UINT32_C(0); si < UINT32_C(13); ++si) {
+      sp.kinds[UINT32_C(3) + si] = MF_CUDA_NORMALIZED_KIND_U32;
+      sp.scalars[UINT32_C(3) + si] = (uint64_t)mx_vals[si];
+    }
+  } else {
+    sp.operation = MF_CLIENT_KERNEL_REQUEST_OPERATION_ELEMENTWISE_ADD_F32_V1;
+    sp.ptx = mf_pytorch_baseline_addf32_ptx;
+    sp.ptx_size = sizeof(mf_pytorch_baseline_addf32_ptx) - 1U;
+    sp.op_name = "elementwise-add-f32";
+    sp.buffer_count = UINT32_C(3);
+    sp.entry_total = UINT32_C(4);
+    sp.elem_count_idx = UINT32_C(3);
+    sp.elem_count = a.elem_count;
+    sp.write_mask = UINT32_C(1);
+    sp.output_read = a.is_inplace != UINT32_C(0) ? UINT32_C(1) : UINT32_C(0);
+    sp.overwrite_all_mask = a.is_inplace != UINT32_C(0) ? UINT32_C(0) : UINT32_C(1);
+    sp.out_elem_size = UINT32_C(4);
+    sp.in_elem_size = UINT32_C(4);
+    sp.ptrs[0] = a.dst_f32;
+    sp.ptrs[1] = a.a_f32;
+    sp.ptrs[2] = a.b_f32;
+    sp.buf_elems[0] = a.elem_count;
+    sp.buf_elems[1] = a.elem_count;
+    sp.buf_elems[2] = a.elem_count;
+    sp.kinds[3] = MF_CUDA_NORMALIZED_KIND_U32;
+    sp.scalars[3] = (uint64_t)a.elem_count;
+  }
   sp.block_x = UINT32_C(128);
   sp.grid_x = (a.elem_count + UINT32_C(127)) / UINT32_C(128);
   mf_adam_mod_snapshot snap;
@@ -9027,8 +9156,7 @@ CUresult mf_cuda_adam_ph_sync_copy_locked(uint32_t context_index, mf_cuda_object
     const int wr_dst = (direction != MF_CUDA_COPY_D2H &&
                         mf_adam_ranges_overlap(dst_addr, bytes, mf_lazy_add.dst_f32, ab) != 0);
     const int wr_in = (direction != MF_CUDA_COPY_D2H &&
-                       (mf_adam_ranges_overlap(dst_addr, bytes, mf_lazy_add.a_f32, ab) != 0 ||
-                        mf_adam_ranges_overlap(dst_addr, bytes, mf_lazy_add.b_f32, ab) != 0));
+                       mf_lazy_add_overlaps_inputs(&mf_lazy_add, dst_addr, bytes) != 0);
     if (wr_dst != 0 && rd_dst == 0 && wr_in == 0 && dst_addr <= mf_lazy_add.dst_f32 &&
         dst_addr <= UINT64_MAX - bytes && mf_lazy_add.dst_f32 <= UINT64_MAX - ab &&
         dst_addr + bytes >= mf_lazy_add.dst_f32 + ab) {
@@ -9280,8 +9408,7 @@ CUresult mf_cuda_adam_ph_on_free_locked(uint32_t context_index, mf_cuda_object* 
     if (mf_adam_ranges_overlap(addr, bytes, mf_lazy_add.dst_f32, ab) != 0) {
       mf_lazy_add.active = UINT32_C(0);
       mf_adam_ph_update_flags();
-    } else if (mf_adam_ranges_overlap(addr, bytes, mf_lazy_add.a_f32, ab) != 0 ||
-               mf_adam_ranges_overlap(addr, bytes, mf_lazy_add.b_f32, ab) != 0) {
+    } else if (mf_lazy_add_overlaps_inputs(&mf_lazy_add, addr, bytes) != 0) {
       const CUresult rc = mf_lazy_add_materialize_locked(context_index, context);
       if (first_err == CUDA_SUCCESS && rc != CUDA_SUCCESS) {
         first_err = rc;
@@ -9431,19 +9558,9 @@ static CUresult mf_adam_ph_check_lazy_for_launch_locked(
       const uint64_t b_bytes = (uint64_t)re * eb;
       const int is_w = ((write_mask >> bi) & UINT32_C(1)) != UINT32_C(0);
       if (mf_adam_ranges_overlap(b_addr, b_bytes, lt->tmp_ptr, t_bytes) != 0) {
-        int other_alias = 0;
-        for (uint32_t bj = UINT32_C(0); bj < buf_count; ++bj) {
-          if (bj == bi || kinds[bj] != UINT32_C(0) || memories[bj] == (mf_cuda_object*)0) {
-            continue;
-          }
-          const uint64_t oeb = (bj == UINT32_C(0)) ? (uint64_t)out_elem_sz : (uint64_t)in_elem_sz;
-          const uint32_t ore = req_elems[bj] != UINT32_C(0) ? req_elems[bj] : elem_count;
-          if (mf_adam_ranges_overlap(memories[bj]->address + offsets[bj],
-                                     (uint64_t)ore * oeb, lt->tmp_ptr, t_bytes) != 0) {
-            other_alias = 1;
-            break;
-          }
-        }
+        const int other_alias = mf_adam_other_alias_blocks_discard(
+            buf_count, bi, output_read, write_mask, overwrite_all_mask, kinds, memories, offsets,
+            req_elems, elem_count, out_elem_sz, in_elem_sz, b_addr, b_bytes, lt->tmp_ptr, t_bytes);
         if (is_w != 0 && output_read == UINT32_C(0) && other_alias == 0 && bi < UINT32_C(32) &&
             ((overwrite_all_mask >> bi) & UINT32_C(1)) != UINT32_C(0) &&
             b_addr <= UINT64_MAX - b_bytes && lt->tmp_ptr <= UINT64_MAX - t_bytes) {
@@ -9576,19 +9693,9 @@ static CUresult mf_adam_ph_check_lazy_for_launch_locked(
             }
             continue;
           }
-          int other_alias = 0;
-          for (uint32_t bj = UINT32_C(0); bj < buf_count; ++bj) {
-            if (bj == bi || kinds[bj] != UINT32_C(0) || memories[bj] == (mf_cuda_object*)0) {
-              continue;
-            }
-            const uint64_t oeb = (bj == UINT32_C(0)) ? (uint64_t)out_elem_sz : (uint64_t)in_elem_sz;
-            const uint32_t ore = req_elems[bj] != UINT32_C(0) ? req_elems[bj] : elem_count;
-            if (mf_adam_ranges_overlap(memories[bj]->address + offsets[bj],
-                                       (uint64_t)ore * oeb, zd, zb) != 0) {
-              other_alias = 1;
-              break;
-            }
-          }
+          const int other_alias = mf_adam_other_alias_blocks_discard(
+              buf_count, bi, output_read, write_mask, overwrite_all_mask, kinds, memories, offsets,
+              req_elems, elem_count, out_elem_sz, in_elem_sz, b_addr, b_bytes, zd, zb);
           if (is_w != 0 && output_read == UINT32_C(0) && other_alias == 0 && bi < UINT32_C(32) &&
               ((overwrite_all_mask >> bi) & UINT32_C(1)) != UINT32_C(0) &&
               b_addr <= zd && b_addr <= UINT64_MAX - b_bytes &&
@@ -9647,19 +9754,9 @@ static CUresult mf_adam_ph_check_lazy_for_launch_locked(
       const int is_w = ((write_mask >> bi) & UINT32_C(1)) != UINT32_C(0);
       if (mf_lazy_nll.dst_discarded == UINT32_C(0) &&
           mf_adam_ranges_overlap(b_addr, b_bytes, mf_lazy_nll.dst, nb) != 0) {
-        int other_alias = 0;
-        for (uint32_t bj = UINT32_C(0); bj < buf_count; ++bj) {
-          if (bj == bi || kinds[bj] != UINT32_C(0) || memories[bj] == (mf_cuda_object*)0) {
-            continue;
-          }
-          const uint64_t oeb = (bj == UINT32_C(0)) ? (uint64_t)out_elem_sz : (uint64_t)in_elem_sz;
-          const uint32_t ore = req_elems[bj] != UINT32_C(0) ? req_elems[bj] : elem_count;
-          if (mf_adam_ranges_overlap(memories[bj]->address + offsets[bj],
-                                     (uint64_t)ore * oeb, mf_lazy_nll.dst, nb) != 0) {
-            other_alias = 1;
-            break;
-          }
-        }
+        const int other_alias = mf_adam_other_alias_blocks_discard(
+            buf_count, bi, output_read, write_mask, overwrite_all_mask, kinds, memories, offsets,
+            req_elems, elem_count, out_elem_sz, in_elem_sz, b_addr, b_bytes, mf_lazy_nll.dst, nb);
         if (is_w != 0 && output_read == UINT32_C(0) && other_alias == 0 && bi < UINT32_C(32) &&
             ((overwrite_all_mask >> bi) & UINT32_C(1)) != UINT32_C(0) &&
             b_addr <= mf_lazy_nll.dst && b_addr <= UINT64_MAX - b_bytes &&
@@ -9671,19 +9768,10 @@ static CUresult mf_adam_ph_check_lazy_for_launch_locked(
         }
       } else if (mf_lazy_nll.consumed_by_cast != UINT32_C(0) &&
                  mf_adam_ranges_overlap(b_addr, b_bytes, mf_lazy_nll.cast_dst16, nb16) != 0) {
-        int other_alias = 0;
-        for (uint32_t bj = UINT32_C(0); bj < buf_count; ++bj) {
-          if (bj == bi || kinds[bj] != UINT32_C(0) || memories[bj] == (mf_cuda_object*)0) {
-            continue;
-          }
-          const uint64_t oeb = (bj == UINT32_C(0)) ? (uint64_t)out_elem_sz : (uint64_t)in_elem_sz;
-          const uint32_t ore = req_elems[bj] != UINT32_C(0) ? req_elems[bj] : elem_count;
-          if (mf_adam_ranges_overlap(memories[bj]->address + offsets[bj],
-                                     (uint64_t)ore * oeb, mf_lazy_nll.cast_dst16, nb16) != 0) {
-            other_alias = 1;
-            break;
-          }
-        }
+        const int other_alias = mf_adam_other_alias_blocks_discard(
+            buf_count, bi, output_read, write_mask, overwrite_all_mask, kinds, memories, offsets,
+            req_elems, elem_count, out_elem_sz, in_elem_sz, b_addr, b_bytes,
+            mf_lazy_nll.cast_dst16, nb16);
         if (is_w != 0 && output_read == UINT32_C(0) && other_alias == 0 && bi < UINT32_C(32) &&
             ((overwrite_all_mask >> bi) & UINT32_C(1)) != UINT32_C(0) &&
             b_addr <= mf_lazy_nll.cast_dst16 && b_addr <= UINT64_MAX - b_bytes &&
@@ -9743,20 +9831,10 @@ static CUresult mf_adam_ph_check_lazy_for_launch_locked(
         const uint64_t b_bytes = (uint64_t)re * eb;
         const int is_w = ((write_mask >> bi) & UINT32_C(1)) != UINT32_C(0);
         if (mf_adam_ranges_overlap(b_addr, b_bytes, mf_lazy_cast16_slots[ci].dst_f32, cb32) != 0) {
-          int other_alias = 0;
-          for (uint32_t bj = UINT32_C(0); bj < buf_count; ++bj) {
-            if (bj == bi || kinds[bj] != UINT32_C(0) || memories[bj] == (mf_cuda_object*)0) {
-              continue;
-            }
-            const uint64_t oeb = (bj == UINT32_C(0)) ? (uint64_t)out_elem_sz : (uint64_t)in_elem_sz;
-            const uint32_t ore = req_elems[bj] != UINT32_C(0) ? req_elems[bj] : elem_count;
-            if (mf_adam_ranges_overlap(memories[bj]->address + offsets[bj],
-                                       (uint64_t)ore * oeb, mf_lazy_cast16_slots[ci].dst_f32,
-                                       cb32) != 0) {
-              other_alias = 1;
-              break;
-            }
-          }
+          const int other_alias = mf_adam_other_alias_blocks_discard(
+              buf_count, bi, output_read, write_mask, overwrite_all_mask, kinds, memories, offsets,
+              req_elems, elem_count, out_elem_sz, in_elem_sz, b_addr, b_bytes,
+              mf_lazy_cast16_slots[ci].dst_f32, cb32);
           if (is_w != 0 && output_read == UINT32_C(0) && other_alias == 0 && bi < UINT32_C(32) &&
               ((overwrite_all_mask >> bi) & UINT32_C(1)) != UINT32_C(0) &&
               b_addr <= mf_lazy_cast16_slots[ci].dst_f32 && b_addr <= UINT64_MAX - b_bytes &&
@@ -9809,25 +9887,10 @@ static CUresult mf_adam_ph_check_lazy_for_launch_locked(
         const int is_w = ((write_mask >> bi) & UINT32_C(1)) != UINT32_C(0);
         if (mf_adam_ranges_overlap(b_addr, b_bytes, mf_lazy_sum_col_slots[si].dst_16b, db16) !=
             0) {
-          int other_alias = 0;
-          for (uint32_t bj = UINT32_C(0); bj < buf_count; ++bj) {
-            if (bj == bi || kinds[bj] != UINT32_C(0) || memories[bj] == (mf_cuda_object*)0) {
-              continue;
-            }
-            const uint64_t oeb = (bj == UINT32_C(0)) ? (uint64_t)out_elem_sz : (uint64_t)in_elem_sz;
-            const uint32_t ore = req_elems[bj] != UINT32_C(0) ? req_elems[bj] : elem_count;
-            if (mf_adam_ranges_overlap(memories[bj]->address + offsets[bj],
-                                       (uint64_t)ore * oeb, mf_lazy_sum_col_slots[si].dst_16b,
-                                       db16) != 0) {
-              other_alias = 1;
-              break;
-            }
-          }
-          if (is_w != 0 && output_read == UINT32_C(0) && other_alias == 0 && bi < UINT32_C(32) &&
-              ((overwrite_all_mask >> bi) & UINT32_C(1)) != UINT32_C(0) &&
-              b_addr <= mf_lazy_sum_col_slots[si].dst_16b && b_addr <= UINT64_MAX - b_bytes &&
-              mf_lazy_sum_col_slots[si].dst_16b <= UINT64_MAX - db16 &&
-              b_addr + b_bytes >= mf_lazy_sum_col_slots[si].dst_16b + db16) {
+          if (mf_adam_range_covered_by_writeonly_union(
+                  mf_lazy_sum_col_slots[si].dst_16b, db16, buf_count, output_read, write_mask,
+                  overwrite_all_mask, kinds, memories, offsets, req_elems, elem_count,
+                  out_elem_sz, in_elem_sz) != 0) {
             full_discard = 1;
           } else {
             need_mat = 1;
@@ -9879,19 +9942,10 @@ static CUresult mf_adam_ph_check_lazy_for_launch_locked(
       const uint64_t b_bytes = (uint64_t)re * eb;
       const int is_w = ((write_mask >> bi) & UINT32_C(1)) != UINT32_C(0);
       if (mf_adam_ranges_overlap(b_addr, b_bytes, mf_lazy_fill1f.addr, UINT64_C(4)) != 0) {
-        int other_alias = 0;
-        for (uint32_t bj = UINT32_C(0); bj < buf_count; ++bj) {
-          if (bj == bi || kinds[bj] != UINT32_C(0) || memories[bj] == (mf_cuda_object*)0) {
-            continue;
-          }
-          const uint64_t oeb = (bj == UINT32_C(0)) ? (uint64_t)out_elem_sz : (uint64_t)in_elem_sz;
-          const uint32_t ore = req_elems[bj] != UINT32_C(0) ? req_elems[bj] : elem_count;
-          if (mf_adam_ranges_overlap(memories[bj]->address + offsets[bj],
-                                     (uint64_t)ore * oeb, mf_lazy_fill1f.addr, UINT64_C(4)) != 0) {
-            other_alias = 1;
-            break;
-          }
-        }
+        const int other_alias = mf_adam_other_alias_blocks_discard(
+            buf_count, bi, output_read, write_mask, overwrite_all_mask, kinds, memories, offsets,
+            req_elems, elem_count, out_elem_sz, in_elem_sz, b_addr, b_bytes,
+            mf_lazy_fill1f.addr, UINT64_C(4));
         if (is_w != 0 && output_read == UINT32_C(0) && other_alias == 0 && bi < UINT32_C(32) &&
             ((overwrite_all_mask >> bi) & UINT32_C(1)) != UINT32_C(0) &&
             b_addr <= mf_lazy_fill1f.addr && b_addr <= UINT64_MAX - b_bytes &&
@@ -9931,19 +9985,10 @@ static CUresult mf_adam_ph_check_lazy_for_launch_locked(
       const uint64_t b_bytes = (uint64_t)re * eb;
       const int is_w = ((write_mask >> bi) & UINT32_C(1)) != UINT32_C(0);
       if (mf_adam_ranges_overlap(b_addr, b_bytes, mf_lazy_add.dst_f32, ab) != 0) {
-        int other_alias = 0;
-        for (uint32_t bj = UINT32_C(0); bj < buf_count; ++bj) {
-          if (bj == bi || kinds[bj] != UINT32_C(0) || memories[bj] == (mf_cuda_object*)0) {
-            continue;
-          }
-          const uint64_t oeb = (bj == UINT32_C(0)) ? (uint64_t)out_elem_sz : (uint64_t)in_elem_sz;
-          const uint32_t ore = req_elems[bj] != UINT32_C(0) ? req_elems[bj] : elem_count;
-          if (mf_adam_ranges_overlap(memories[bj]->address + offsets[bj],
-                                     (uint64_t)ore * oeb, mf_lazy_add.dst_f32, ab) != 0) {
-            other_alias = 1;
-            break;
-          }
-        }
+        const int other_alias = mf_adam_other_alias_blocks_discard(
+            buf_count, bi, output_read, write_mask, overwrite_all_mask, kinds, memories, offsets,
+            req_elems, elem_count, out_elem_sz, in_elem_sz, b_addr, b_bytes,
+            mf_lazy_add.dst_f32, ab);
         if (is_w != 0 && output_read == UINT32_C(0) && other_alias == 0 && bi < UINT32_C(32) &&
             ((overwrite_all_mask >> bi) & UINT32_C(1)) != UINT32_C(0) &&
             b_addr <= mf_lazy_add.dst_f32 && b_addr <= UINT64_MAX - b_bytes &&
@@ -9955,8 +10000,7 @@ static CUresult mf_adam_ph_check_lazy_for_launch_locked(
           break;
         }
       } else if (is_w != 0 &&
-                 (mf_adam_ranges_overlap(b_addr, b_bytes, mf_lazy_add.a_f32, ab) != 0 ||
-                  mf_adam_ranges_overlap(b_addr, b_bytes, mf_lazy_add.b_f32, ab) != 0)) {
+                 mf_lazy_add_overlaps_inputs(&mf_lazy_add, b_addr, b_bytes) != 0) {
         need_mat = 1;
         break;
       }
@@ -9993,19 +10037,10 @@ static CUresult mf_adam_ph_check_lazy_for_launch_locked(
         const uint64_t b_bytes = (uint64_t)re * eb;
         const int is_w = ((write_mask >> bi) & UINT32_C(1)) != UINT32_C(0);
         if (mf_adam_ranges_overlap(b_addr, b_bytes, mf_lazy_norm_slots[li].dst_f32, nb) != 0) {
-          int other_alias = 0;
-          for (uint32_t bj = UINT32_C(0); bj < buf_count; ++bj) {
-            if (bj == bi || kinds[bj] != UINT32_C(0) || memories[bj] == (mf_cuda_object*)0) {
-              continue;
-            }
-            const uint64_t oeb = (bj == UINT32_C(0)) ? (uint64_t)out_elem_sz : (uint64_t)in_elem_sz;
-            const uint32_t ore = req_elems[bj] != UINT32_C(0) ? req_elems[bj] : elem_count;
-            if (mf_adam_ranges_overlap(memories[bj]->address + offsets[bj], (uint64_t)ore * oeb,
-                                       mf_lazy_norm_slots[li].dst_f32, nb) != 0) {
-              other_alias = 1;
-              break;
-            }
-          }
+          const int other_alias = mf_adam_other_alias_blocks_discard(
+              buf_count, bi, output_read, write_mask, overwrite_all_mask, kinds, memories, offsets,
+              req_elems, elem_count, out_elem_sz, in_elem_sz, b_addr, b_bytes,
+              mf_lazy_norm_slots[li].dst_f32, nb);
           if (is_w != 0 && output_read == UINT32_C(0) && other_alias == 0 && bi < UINT32_C(32) &&
               ((overwrite_all_mask >> bi) & UINT32_C(1)) != UINT32_C(0) &&
               b_addr <= mf_lazy_norm_slots[li].dst_f32 && b_addr <= UINT64_MAX - b_bytes &&
@@ -10051,19 +10086,10 @@ static CUresult mf_adam_ph_check_lazy_for_launch_locked(
       const uint64_t b_bytes = (uint64_t)re * eb;
       const int is_w = ((write_mask >> bi) & UINT32_C(1)) != UINT32_C(0);
       if (mf_adam_ranges_overlap(b_addr, b_bytes, mf_lazy_norm_bwd.dst_f32, nb) != 0) {
-        int other_alias = 0;
-        for (uint32_t bj = UINT32_C(0); bj < buf_count; ++bj) {
-          if (bj == bi || kinds[bj] != UINT32_C(0) || memories[bj] == (mf_cuda_object*)0) {
-            continue;
-          }
-          const uint64_t oeb = (bj == UINT32_C(0)) ? (uint64_t)out_elem_sz : (uint64_t)in_elem_sz;
-          const uint32_t ore = req_elems[bj] != UINT32_C(0) ? req_elems[bj] : elem_count;
-          if (mf_adam_ranges_overlap(memories[bj]->address + offsets[bj], (uint64_t)ore * oeb,
-                                     mf_lazy_norm_bwd.dst_f32, nb) != 0) {
-            other_alias = 1;
-            break;
-          }
-        }
+        const int other_alias = mf_adam_other_alias_blocks_discard(
+            buf_count, bi, output_read, write_mask, overwrite_all_mask, kinds, memories, offsets,
+            req_elems, elem_count, out_elem_sz, in_elem_sz, b_addr, b_bytes,
+            mf_lazy_norm_bwd.dst_f32, nb);
         if (is_w != 0 && output_read == UINT32_C(0) && other_alias == 0 && bi < UINT32_C(32) &&
             ((overwrite_all_mask >> bi) & UINT32_C(1)) != UINT32_C(0) &&
             b_addr <= mf_lazy_norm_bwd.dst_f32 && b_addr <= UINT64_MAX - b_bytes &&
@@ -10108,19 +10134,10 @@ static CUresult mf_adam_ph_check_lazy_for_launch_locked(
       const uint64_t b_bytes = (uint64_t)re * eb;
       const int is_w = ((write_mask >> bi) & UINT32_C(1)) != UINT32_C(0);
       if (mf_adam_ranges_overlap(b_addr, b_bytes, mf_lazy_qkv.tmp_ptr, tb) != 0) {
-        int other_alias = 0;
-        for (uint32_t bj = UINT32_C(0); bj < buf_count; ++bj) {
-          if (bj == bi || kinds[bj] != UINT32_C(0) || memories[bj] == (mf_cuda_object*)0) {
-            continue;
-          }
-          const uint64_t oeb = (bj == UINT32_C(0)) ? (uint64_t)out_elem_sz : (uint64_t)in_elem_sz;
-          const uint32_t ore = req_elems[bj] != UINT32_C(0) ? req_elems[bj] : elem_count;
-          if (mf_adam_ranges_overlap(memories[bj]->address + offsets[bj],
-                                     (uint64_t)ore * oeb, mf_lazy_qkv.tmp_ptr, tb) != 0) {
-            other_alias = 1;
-            break;
-          }
-        }
+        const int other_alias = mf_adam_other_alias_blocks_discard(
+            buf_count, bi, output_read, write_mask, overwrite_all_mask, kinds, memories, offsets,
+            req_elems, elem_count, out_elem_sz, in_elem_sz, b_addr, b_bytes,
+            mf_lazy_qkv.tmp_ptr, tb);
         if (is_w != 0 && output_read == UINT32_C(0) && other_alias == 0 && bi < UINT32_C(32) &&
             ((overwrite_all_mask >> bi) & UINT32_C(1)) != UINT32_C(0) &&
             b_addr <= mf_lazy_qkv.tmp_ptr && b_addr <= UINT64_MAX - b_bytes &&
@@ -16271,11 +16288,41 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
               const uint32_t new_is_inplace = can_oob != 0 ? UINT32_C(0) : UINT32_C(1);
               const uint64_t lazy_a = can_inp_b != 0 ? b_ptr : a_ptr;
               const uint64_t lazy_b = can_inp_b != 0 ? a_ptr : b_ptr;
+              uint64_t lazy_b_src16 = UINT64_C(0);
+              uint32_t lazy_b_is_bf16 = UINT32_C(0);
+              uint8_t hidden_c16_add[MF_LAZY_CAST16_SLOTS] = {0, 0, 0, 0};
+              if (new_is_inplace != UINT32_C(0) &&
+                  (can_inp_b != 0 ? ov_da : ov_db) == 0 &&
+                  (normalized_element_count & UINT32_C(1)) == UINT32_C(0) &&
+                  normalized_element_count < (UINT32_C(1) << 26) &&
+                  mf_lazy_cast16_count != UINT32_C(0)) {
+                const uint64_t b16_bytes = (uint64_t)normalized_element_count * UINT64_C(2);
+                for (uint32_t ci = UINT32_C(0); ci < MF_LAZY_CAST16_SLOTS; ++ci) {
+                  mf_lazy_cast16_state* cs = &mf_lazy_cast16_slots[ci];
+                  mf_cuda_object* m_b16 = (mf_cuda_object*)0;
+                  uint64_t o_b16 = UINT64_C(0);
+                  if (cs->active != UINT32_C(0) && cs->ctx_index == context_index &&
+                      cs->ctx_gen == context->generation && cs->dst_f32 == lazy_b &&
+                      cs->elem_count == normalized_element_count &&
+                      mf_adam_ranges_overlap(d_ptr, ab, cs->src_16b, b16_bytes) == 0 &&
+                      mf_cuda_memory_locked((CUdeviceptr)cs->src_16b, (size_t)b16_bytes, &m_b16,
+                                            &o_b16) == CUDA_SUCCESS) {
+                    lazy_b_src16 = cs->src_16b;
+                    lazy_b_is_bf16 = cs->is_bf16;
+                    hidden_c16_add[ci] = UINT8_C(1);
+                    break;
+                  }
+                }
+              }
               CUresult lrc = CUDA_SUCCESS;
               if (mf_lazy_add.active != UINT32_C(0)) {
                 const uint64_t old_ab = (uint64_t)mf_lazy_add.elem_count * UINT64_C(4);
                 const uint64_t old_dst = mf_lazy_add.dst_f32;
-                if (mf_adam_ranges_overlap(a_ptr, ab, old_dst, old_ab) == 0 &&
+                const int old_b16_ov =
+                    (mf_lazy_add.b_src_16b != UINT64_C(0) &&
+                     mf_adam_ranges_overlap(d_ptr, ab, mf_lazy_add.b_src_16b,
+                                            (uint64_t)mf_lazy_add.elem_count * UINT64_C(2)) != 0);
+                if (old_b16_ov == 0 && mf_adam_ranges_overlap(a_ptr, ab, old_dst, old_ab) == 0 &&
                     mf_adam_ranges_overlap(b_ptr, ab, old_dst, old_ab) == 0 &&
                     d_ptr <= old_dst && d_ptr <= UINT64_MAX - ab &&
                     old_dst <= UINT64_MAX - old_ab && d_ptr + ab >= old_dst + old_ab) {
@@ -16289,6 +16336,13 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
                 }
               }
               if (lrc == CUDA_SUCCESS && mf_adam_ph_has_lazy() != 0) {
+                for (uint32_t ci = UINT32_C(0); ci < MF_LAZY_CAST16_SLOTS; ++ci) {
+                  if (hidden_c16_add[ci] != UINT8_C(0)) {
+                    mf_lazy_cast16_slots[ci].active = UINT32_C(0);
+                    mf_lazy_cast16_count -= UINT32_C(1);
+                  }
+                }
+                mf_adam_ph_update_flags();
                 const uint32_t k_a[3] = {0, 0, 0};
                 const uint32_t r_a[3] = {normalized_element_count, normalized_element_count,
                                          normalized_element_count};
@@ -16297,6 +16351,13 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
                     normalized_element_count, UINT32_C(4), UINT32_C(4), UINT32_C(1),
                     new_is_inplace, new_is_inplace != UINT32_C(0) ? UINT32_C(0) : UINT32_C(1),
                     function_record->aux);
+                for (uint32_t ci = UINT32_C(0); ci < MF_LAZY_CAST16_SLOTS; ++ci) {
+                  if (hidden_c16_add[ci] != UINT8_C(0)) {
+                    mf_lazy_cast16_slots[ci].active = UINT32_C(1);
+                    mf_lazy_cast16_count += UINT32_C(1);
+                  }
+                }
+                mf_adam_ph_update_flags();
               }
               if (lrc != CUDA_SUCCESS) {
                 mf_cuda_queue_unlock();
@@ -16316,6 +16377,8 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
               mf_lazy_add.b_f32 = lazy_b;
               mf_lazy_add.elem_count = normalized_element_count;
               mf_lazy_add.is_inplace = new_is_inplace;
+              mf_lazy_add.b_src_16b = lazy_b_src16;
+              mf_lazy_add.b_is_bf16 = lazy_b_is_bf16;
               mf_adam_ph_update_flags();
               mf_cuda_queue_unlock();
               return CUDA_SUCCESS;
@@ -19613,8 +19676,7 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
                         if (mf_lazy_add.active != UINT32_C(0) &&
                             (mf_adam_ranges_overlap(ra, rl, mf_lazy_add.dst_f32, add_b) != 0 ||
                              (is_w != 0 &&
-                              (mf_adam_ranges_overlap(ra, rl, mf_lazy_add.a_f32, add_b) != 0 ||
-                               mf_adam_ranges_overlap(ra, rl, mf_lazy_add.b_f32, add_b) != 0)))) {
+                              mf_lazy_add_overlaps_inputs(&mf_lazy_add, ra, rl) != 0))) {
                           hit_add = 1;
                         }
                         if (mf_lazy_qkv.active != UINT32_C(0)) {
@@ -25590,14 +25652,24 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
                    (r_dst & UINT64_C(3)) == UINT64_C(0))
                       ? 1
                       : 0;
+              const int is_wide_sum_col =
+                  (is_mixed_f32_dst == 0 && red_dt == UINT32_C(0) &&
+                   num_inputs >= UINT32_C(2) && num_inputs <= UINT32_C(63) &&
+                   num_outputs >= UINT32_C(16384) && num_outputs <= UINT32_C(1048576) &&
+                   (num_outputs & UINT32_C(3)) == UINT32_C(0) &&
+                   (r_src & UINT64_C(15)) == UINT64_C(0) &&
+                   (r_dst & UINT64_C(15)) == UINT64_C(0))
+                      ? 1
+                      : 0;
               if (is_minmax_op == 0 && is_welford_op == 0 && op_ext == UINT32_C(0) &&
                   red_op == UINT32_C(0) && red_dt <= UINT32_C(2) &&
                   in_n == UINT32_C(1) && out_n == UINT32_C(1) &&
                   (out_dst_all[0] == UINT32_C(1) || is_mixed_f32_dst != 0) &&
                   out_src_all[0] == UINT32_C(1) &&
                   in_st_all[0] == num_outputs &&
-                  num_inputs >= UINT32_C(64) && num_inputs <= UINT32_C(262144) &&
-                  num_outputs >= UINT32_C(64) && num_outputs <= UINT32_C(16384) &&
+                  ((num_inputs >= UINT32_C(64) && num_inputs <= UINT32_C(262144) &&
+                    num_outputs >= UINT32_C(64) && num_outputs <= UINT32_C(16384)) ||
+                   is_wide_sum_col != 0) &&
                   (uint64_t)num_inputs * (uint64_t)num_outputs <= (uint64_t)UINT32_MAX / UINT64_C(4) &&
                   (is_mixed_f32_dst != 0 || dst_max + UINT64_C(1) == (uint64_t)num_outputs) &&
                   src_max + UINT64_C(1) == (uint64_t)num_inputs * (uint64_t)num_outputs &&
@@ -26907,23 +26979,54 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
         const uint64_t f32_bytes = (uint64_t)normalized_element_count * UINT64_C(4);
         mf_cuda_object* m_ac[3] = {(mf_cuda_object*)0, (mf_cuda_object*)0, (mf_cuda_object*)0};
         uint64_t o_ac[3] = {UINT64_C(0), UINT64_C(0), UINT64_C(0)};
+        const int use_b16_iac =
+            (mf_lazy_add.is_inplace != UINT32_C(0) &&
+             mf_lazy_add.b_src_16b != UINT64_C(0) &&
+             mf_lazy_add.b_is_bf16 == (is_bf16_cast ? UINT32_C(1) : UINT32_C(0)) &&
+             (normalized_element_count & UINT32_C(1)) == UINT32_C(0) &&
+             (dst16 == mf_lazy_add.b_src_16b ||
+              mf_adam_ranges_overlap(dst16, d16_bytes, mf_lazy_add.b_src_16b, d16_bytes) == 0) &&
+             mf_adam_ranges_overlap(mf_lazy_add.dst_f32, f32_bytes, mf_lazy_add.b_src_16b,
+                                    d16_bytes) == 0);
+        const uint64_t b_arg_ptr = use_b16_iac != 0 ? mf_lazy_add.b_src_16b : b_f32;
+        const uint64_t b_arg_bytes = use_b16_iac != 0 ? d16_bytes : f32_bytes;
+        const uint32_t b_arg_elems =
+            use_b16_iac != 0 ? (normalized_element_count / UINT32_C(2))
+                             : normalized_element_count;
         if (mf_adam_ranges_overlap(dst16, d16_bytes, mf_lazy_add.dst_f32, f32_bytes) == 0 &&
             mf_adam_ranges_overlap(dst16, d16_bytes, a_f32, f32_bytes) == 0 &&
-            mf_adam_ranges_overlap(dst16, d16_bytes, b_f32, f32_bytes) == 0 &&
+            (use_b16_iac != 0 ||
+             (mf_lazy_add.b_src_16b == UINT64_C(0) &&
+              mf_adam_ranges_overlap(dst16, d16_bytes, b_f32, f32_bytes) == 0)) &&
             mf_cuda_memory_locked((CUdeviceptr)dst16, (size_t)d16_bytes, &m_ac[0], &o_ac[0]) ==
                 CUDA_SUCCESS &&
             mf_cuda_memory_locked((CUdeviceptr)a_f32, (size_t)f32_bytes, &m_ac[1], &o_ac[1]) ==
                 CUDA_SUCCESS &&
-            mf_cuda_memory_locked((CUdeviceptr)b_f32, (size_t)f32_bytes, &m_ac[2], &o_ac[2]) ==
-                CUDA_SUCCESS) {
+            mf_cuda_memory_locked((CUdeviceptr)b_arg_ptr, (size_t)b_arg_bytes, &m_ac[2],
+                                  &o_ac[2]) == CUDA_SUCCESS) {
           const mf_lazy_add_state la = mf_lazy_add;
           mf_lazy_add.active = UINT32_C(0);
+          uint8_t hidden_c16_iac[MF_LAZY_CAST16_SLOTS] = {0, 0, 0, 0};
+          if (use_b16_iac != 0 && mf_lazy_cast16_count != UINT32_C(0)) {
+            for (uint32_t ci = UINT32_C(0); ci < MF_LAZY_CAST16_SLOTS; ++ci) {
+              mf_lazy_cast16_state* cs = &mf_lazy_cast16_slots[ci];
+              if (cs->active != UINT32_C(0) && cs->dst_f32 == la.b_f32 &&
+                  cs->elem_count == normalized_element_count &&
+                  mf_adam_ranges_overlap(dst16, d16_bytes, cs->src_16b, d16_bytes) == 0 &&
+                  mf_adam_ranges_overlap(dst16, d16_bytes, cs->dst_f32, f32_bytes) == 0 &&
+                  mf_adam_ranges_overlap(la.dst_f32, f32_bytes, cs->dst_f32, f32_bytes) == 0) {
+                hidden_c16_iac[ci] = UINT8_C(1);
+                cs->active = UINT32_C(0);
+                mf_lazy_cast16_count -= UINT32_C(1);
+              }
+            }
+          }
           mf_adam_ph_update_flags();
           CUresult lrc = CUDA_SUCCESS;
           if (mf_adam_ph_has_lazy() != 0) {
             const uint32_t k_ac[3] = {0, 0, 0};
             const uint32_t r_ac[3] = {normalized_element_count, normalized_element_count,
-                                      normalized_element_count};
+                                      b_arg_elems};
             lrc = mf_adam_ph_check_lazy_for_launch_locked(
                 context_index, context, UINT32_C(3), k_ac, m_ac, o_ac, r_ac,
                 normalized_element_count, UINT32_C(2), UINT32_C(4),
@@ -26931,21 +27034,34 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
                 la.is_inplace != UINT32_C(0) ? UINT32_C(1) : UINT32_C(0),
                 la.is_inplace != UINT32_C(0) ? UINT32_C(0) : UINT32_C(1), function_record->aux);
           }
+          for (uint32_t ci = UINT32_C(0); ci < MF_LAZY_CAST16_SLOTS; ++ci) {
+            if (hidden_c16_iac[ci] != UINT8_C(0)) {
+              mf_lazy_cast16_slots[ci].active = UINT32_C(1);
+              mf_lazy_cast16_count += UINT32_C(1);
+            }
+          }
+          mf_adam_ph_update_flags();
           if (lrc != CUDA_SUCCESS) {
             mf_cuda_queue_unlock();
             return lrc;
           }
           if (la.is_inplace != UINT32_C(0)) {
-            uint64_t flags_iac = is_bf16_cast ? UINT64_C(0x1) : UINT64_C(0x0);
+            uint64_t flags_iac =
+                (is_bf16_cast ? UINT64_C(0x1) : UINT64_C(0x0)) |
+                (use_b16_iac != 0 ? UINT64_C(0x8) : UINT64_C(0x0));
             uint32_t grid_iac = (normalized_element_count + UINT32_C(127)) / UINT32_C(128);
-            if ((dst16 & UINT64_C(7)) == UINT64_C(0) &&
-                ((la.dst_f32 | b_f32) & UINT64_C(15)) == UINT64_C(0)) {
+            if (use_b16_iac != 0 && ((dst16 | la.dst_f32 | b_arg_ptr) & UINT64_C(15)) == 0U) {
+              flags_iac |= UINT64_C(0x4);
+              grid_iac = (normalized_element_count + UINT32_C(1023)) / UINT32_C(1024);
+            } else if ((dst16 & UINT64_C(7)) == UINT64_C(0) &&
+                       (la.dst_f32 & UINT64_C(15)) == UINT64_C(0) &&
+                       (b_arg_ptr & (use_b16_iac != 0 ? UINT64_C(7) : UINT64_C(15))) == 0U) {
               flags_iac |= UINT64_C(0x2);
               grid_iac = (normalized_element_count + UINT32_C(511)) / UINT32_C(512);
             }
             normalized_pointers[0] = (CUdeviceptr)dst16;
             normalized_pointers[1] = (CUdeviceptr)la.dst_f32;
-            normalized_pointers[2] = (CUdeviceptr)b_f32;
+            normalized_pointers[2] = (CUdeviceptr)b_arg_ptr;
             normalized_parameters[0] = &normalized_pointers[0];
             normalized_parameters[1] = &normalized_pointers[1];
             normalized_parameters[2] = &normalized_pointers[2];
@@ -26957,7 +27073,7 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
             normalized_input_element_size = UINT32_C(4);
             normalized_buffer_element_counts[0] = normalized_element_count;
             normalized_buffer_element_counts[1] = normalized_element_count;
-            normalized_buffer_element_counts[2] = normalized_element_count;
+            normalized_buffer_element_counts[2] = b_arg_elems;
             normalized_element_count_index = UINT32_C(3);
             normalized_kinds[3] = MF_CUDA_NORMALIZED_KIND_U32;
             normalized_scalars[3] = (uint64_t)normalized_element_count;
@@ -40300,7 +40416,8 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
                 nb_ec64 != (uint64_t)cs->elem_count || (cs->src_16b & dy_al) != UINT64_C(0)) {
               continue;
             }
-            if (mf_adam_ranges_overlap(dst0, f32_b, cs->dst_f32, f32_b) == 0 &&
+            if ((mf_adam_ranges_overlap(dst0, f32_b, cs->dst_f32, f32_b) == 0 ||
+                 dst0 == cs->dst_f32) &&
                 mf_adam_ranges_overlap(dst0, f32_b, cs->src_16b, d16_b) == 0 &&
                 mf_adam_ranges_overlap(x_p, f32_b, cs->dst_f32, f32_b) == 0 &&
                 (has_mask == UINT32_C(0) ||
