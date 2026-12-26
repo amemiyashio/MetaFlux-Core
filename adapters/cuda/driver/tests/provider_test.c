@@ -22326,7 +22326,7 @@ int main(void) {
                       (void)memcpy(meta + 110U * 8U + (size_t)ti * 8U, &nel, 8U);
                       (void)memcpy(meta + 220U * 8U + (size_t)ti, &b2t, 1U);
                       (void)memcpy(meta + 220U * 8U + 320U + (size_t)ti * 4U, &ch0, 4U);
-                      exp_wgs += (uint32_t)(((uint64_t)nel + 1023ULL) / 1024ULL);
+                      exp_wgs += (uint32_t)(((uint64_t)nel + 511ULL) / 512ULL);
                     }
                     base_idx += counts[ci];
                     MF_TEST_REQUIRE(
@@ -22360,7 +22360,7 @@ int main(void) {
                           e85[1].flags ==
                               (MF_ARGUMENT_BUFFER_READ | MF_ARGUMENT_BUFFER_WRITE) &&
                           e85[2].flags == MF_ARGUMENT_BUFFER_READ &&
-                          e85[3].value == UINT64_C(157) && e85[4].value == UINT64_C(0x8) &&
+                          e85[3].value == UINT64_C(157) && e85[4].value == UINT64_C(0x0) &&
                           e85[5].value == UINT64_C(0) &&
                           bh85.magic == MF_SHARED_BDA_TABLE_MAGIC_V1 &&
                           bh85.entry_count == UINT32_C(157) &&
@@ -22489,7 +22489,7 @@ int main(void) {
                       mf_test_copy_latest_bda_arg_block(&fixture, &h85, e85, &bh85, be85, 4U) != 0 &&
                           e85[3].value == UINT64_C(1) && bh85.entry_count == UINT32_C(1) &&
                           be85[0].byte_len == (uint64_t)131072U * 4U &&
-                          h85.reserved[MF_ARGUMENT_BLOCK_LAUNCH_GRID_X_INDEX_V1] == UINT64_C(128),
+                          h85.reserved[MF_ARGUMENT_BLOCK_LAUNCH_GRID_X_INDEX_V1] == UINT64_C(256),
                       585);
                 }
                 /* (d) Mismatched found_inf / inv_scale and overlapping grad flush to 2 launches. */
@@ -22754,6 +22754,281 @@ int main(void) {
                                     cuMemFree_v2(dp86) == CUDA_SUCCESS &&
                                     cuLibraryUnload(lib_586) == CUDA_SUCCESS,
                                 586);
+              }
+              /* Check 587: Batch 163 W3:
+                 (a) fused_adam_bda bit14 (0x4000) per-tensor step_va across 2 distinct step slabs
+                     (mixed step offsets, misaligned tensor, empty tensor with step_ptr=0) ->
+                     1 launch, flags & 0x7800 == 0x7800, arg5 is dummy (not slab0/slab1),
+                     BDA_TABLE_V1 has 5*5=25 entries with READ step_va at table_byte_off k*64+56,
+                     grid_x == total_wgs;
+                 (b) fused_adam_bda amsgrad=1 across 2 step slabs stays on legacy
+                     metaflux_general_fused_adam( without bit11/bit14;
+                 (c) amp_gradscaler_bda f32 vec4 emits grid_x = total_wgs > 65535 (65664 WGs). */
+              {
+                static const char kPtx587[] =
+                    ".version 7.0\n.target sm_70\n.address_size 64\n"
+                    ".visible .entry _ZN2at6native52_GLOBAL__N__c815dac0_19_fused_adamw_impl_cu_8b44fa2325multi_tensor_apply_kernelINS1_32FusedOptimizerTensorListMetadataILi4EEENS1_20FusedAdamMathFunctorIfLi4ELNS0_9ADAM_MODEE1ELb0EEEJPKfdddddbS9_S9_EEEvT_T0_DpT1_() { ret; }\n"
+                    ".visible .entry _ZN2at6native59_GLOBAL__N__72f4167f_26_fused_adam_amsgrad_impl_cu_169fdea025multi_tensor_apply_kernelINS1_32FusedOptimizerTensorListMetadataILi5EEENS1_20FusedAdamMathFunctorIN3c108BFloat16ELi5ELNS0_9ADAM_MODEE0ELb1EEEJPKfdddddbSB_SB_EEEvT_T0_DpT1_() { ret; }\n"
+                    ".visible .entry _ZN2at6native25multi_tensor_apply_kernelINS0_18TensorListMetadataILi1EEEZNS0_46_amp_foreach_non_finite_check_and_unscale_cuda_EvE3_t0NS0_14UnaryOpFunctorIfEEEEvT_T0_T1_() { ret; }\n";
+                CUlibrary lib_587 = (CUlibrary)0;
+                CUmodule mod_587 = (CUmodule)0;
+                CUfunction fn_fa87 = (CUfunction)0, fn_ams87 = (CUfunction)0,
+                           fn_amp87 = (CUfunction)0;
+                MF_TEST_REQUIRE(
+                    cuLibraryLoadData(&lib_587, kPtx587, (CUjit_option*)0, (void**)0, 0U,
+                                      (CUjit_option*)0, (void**)0, 0U) == CUDA_SUCCESS &&
+                        cuLibraryGetModule(&mod_587, lib_587) == CUDA_SUCCESS &&
+                        cuModuleGetFunction(
+                            &fn_fa87, mod_587,
+                            "_ZN2at6native52_GLOBAL__N__c815dac0_19_fused_adamw_impl_cu_8b44fa2325multi_tensor_apply_kernelINS1_32FusedOptimizerTensorListMetadataILi4EEENS1_20FusedAdamMathFunctorIfLi4ELNS0_9ADAM_MODEE1ELb0EEEJPKfdddddbS9_S9_EEEvT_T0_DpT1_") ==
+                            CUDA_SUCCESS &&
+                        cuModuleGetFunction(
+                            &fn_ams87, mod_587,
+                            "_ZN2at6native59_GLOBAL__N__72f4167f_26_fused_adam_amsgrad_impl_cu_169fdea025multi_tensor_apply_kernelINS1_32FusedOptimizerTensorListMetadataILi5EEENS1_20FusedAdamMathFunctorIN3c108BFloat16ELi5ELNS0_9ADAM_MODEE0ELb1EEEJPKfdddddbSB_SB_EEEvT_T0_DpT1_") ==
+                            CUDA_SUCCESS &&
+                        cuModuleGetFunction(
+                            &fn_amp87, mod_587,
+                            "_ZN2at6native25multi_tensor_apply_kernelINS0_18TensorListMetadataILi1EEEZNS0_46_amp_foreach_non_finite_check_and_unscale_cuda_EvE3_t0NS0_14UnaryOpFunctorIfEEEEvT_T0_T1_") ==
+                            CUDA_SUCCESS,
+                    587);
+                /* 587(a)-(b): 2 distinct step slabs + 6 tensors (1 empty, 1 misaligned). */
+                {
+                  CUdeviceptr dp87[6], dg87[6], dm87[6], dv87[6], dvm87[6];
+                  CUdeviceptr d_st0 = (CUdeviceptr)0, d_st1 = (CUdeviceptr)0;
+                  MF_TEST_REQUIRE(cuMemAlloc_v2(&d_st0, (size_t)256U) == CUDA_SUCCESS &&
+                                      cuMemAlloc_v2(&d_st1, (size_t)256U) == CUDA_SUCCESS,
+                                  587);
+                  for (uint32_t ti = 0U; ti < 6U; ++ti) {
+                    MF_TEST_REQUIRE(cuMemAlloc_v2(&dp87[ti], (size_t)4096U) == CUDA_SUCCESS &&
+                                        cuMemAlloc_v2(&dg87[ti], (size_t)4096U) == CUDA_SUCCESS &&
+                                        cuMemAlloc_v2(&dm87[ti], (size_t)4096U) == CUDA_SUCCESS &&
+                                        cuMemAlloc_v2(&dv87[ti], (size_t)4096U) == CUDA_SUCCESS &&
+                                        cuMemAlloc_v2(&dvm87[ti], (size_t)4096U) == CUDA_SUCCESS,
+                                    587);
+                  }
+                  const uint32_t t_slab[6] = {0U, 0U, 1U, 0U, 0U, 1U};
+                  const uint64_t t_soff[6] = {0U, 0U, 0U, 4U, 8U, 4U};
+                  const int64_t t_nel[6] = {256, 0, 512, 257, 1024, 128};
+                  const uint64_t t_poff[6] = {0U, 0U, 0U, 0U, 0U, 4U};
+                  uint8_t fa_m[4096], ams_m[4096];
+                  (void)memset(fa_m, 0, sizeof(fa_m));
+                  (void)memset(ams_m, 0, sizeof(ams_m));
+                  uint32_t exp_wgs87 = 0U;
+                  uint32_t non_empty_idx[5] = {0U, 2U, 3U, 4U, 5U};
+                  uint32_t blk_i = 0U;
+                  for (uint32_t ti = 0U; ti < 6U; ++ti) {
+                    if (t_nel[ti] == 0) {
+                      continue;
+                    }
+                    const uint64_t stp =
+                        (t_slab[ti] == 0U ? (uint64_t)d_st0 : (uint64_t)d_st1) + t_soff[ti];
+                    const uint64_t ps[4] = {(uint64_t)dp87[ti] + t_poff[ti],
+                                            (uint64_t)dg87[ti] + t_poff[ti],
+                                            (uint64_t)dm87[ti] + t_poff[ti],
+                                            (uint64_t)dv87[ti] + t_poff[ti]};
+                    const int32_t c0_87 = 0;
+                    for (uint32_t d = 0U; d < 4U; ++d) {
+                      (void)memcpy(fa_m + ((size_t)d * 36U + blk_i) * 8U, &ps[d], 8U);
+                    }
+                    (void)memcpy(fa_m + (size_t)(4U * 36U + blk_i) * 8U, &t_nel[ti], 8U);
+                    (void)memcpy(fa_m + (size_t)(5U * 36U + blk_i) * 8U, &stp, 8U);
+                    fa_m[(size_t)(6U * 36U) * 8U + blk_i] = (uint8_t)blk_i;
+                    (void)memcpy(fa_m + (size_t)(6U * 36U) * 8U + 320U + (size_t)blk_i * 4U,
+                                 &c0_87, 4U);
+                    if (t_poff[ti] == 0U) {
+                      const uint32_t v_eff =
+                          ((uint32_t)t_nel[ti] >> 3U) + (((uint32_t)t_nel[ti] & 7U) != 0U ? 1U : 0U);
+                      exp_wgs87 += (v_eff + 127U) / 128U;
+                    } else {
+                      exp_wgs87 += ((uint32_t)t_nel[ti] + 127U) / 128U;
+                    }
+                    blk_i += 1U;
+                  }
+                  /* Insert empty tensor with step_ptr=0 at slot blk_i=5 to verify skip. */
+                  {
+                    uint64_t zero_p = 0U;
+                    uint64_t p_emp = (uint64_t)dp87[1];
+                    int64_t n_emp = 0;
+                    for (uint32_t d = 0U; d < 4U; ++d) {
+                      (void)memcpy(fa_m + ((size_t)d * 36U + 5U) * 8U, &p_emp, 8U);
+                    }
+                    (void)memcpy(fa_m + (size_t)(4U * 36U + 5U) * 8U, &n_emp, 8U);
+                    (void)memcpy(fa_m + (size_t)(5U * 36U + 5U) * 8U, &zero_p, 8U);
+                  }
+                  uint32_t du87 = 0U;
+                  uint64_t null87 = 0U;
+                  double lr87 = 1e-3, b1_87 = 0.9, b2_87 = 0.999, wd87 = 0.1, eps87 = 1e-8;
+                  uint8_t max87 = 0U;
+                  void* p_fa87[11] = {fa_m, &du87, &null87, &lr87, &b1_87, &b2_87,
+                                      &wd87, &eps87, &max87, &null87, &null87};
+                  mf_argument_block_header_v1 h87;
+                  mf_argument_entry_v1 e87[16];
+                  mf_bda_table_header_v1 bh87;
+                  mf_bda_table_entry_v1 be87[32];
+                  MF_TEST_REQUIRE(cuStreamSynchronize((CUstream)0) == CUDA_SUCCESS, 587);
+                  for (uint32_t pass87 = 0U; pass87 < 2U; ++pass87) {
+                    const uint32_t cmd_b87 =
+                        atomic_load_explicit(&fixture.command_processed, memory_order_acquire);
+                    const uint32_t reg_b87 =
+                        atomic_load_explicit(&fixture.argument_register_calls,
+                                             memory_order_acquire);
+                    MF_TEST_REQUIRE(
+                        cuLaunchKernel(fn_fa87, 5U, 1U, 1U, 512U, 1U, 1U, 0U, (CUstream)0, p_fa87,
+                                       (void**)0) == CUDA_SUCCESS &&
+                            cuStreamSynchronize((CUstream)0) == CUDA_SUCCESS,
+                        587);
+                    const uint32_t cmd_d87 =
+                        atomic_load_explicit(&fixture.command_processed, memory_order_acquire) -
+                        cmd_b87;
+                    const uint32_t reg_d87 =
+                        atomic_load_explicit(&fixture.argument_register_calls,
+                                             memory_order_acquire) -
+                        reg_b87;
+                    if (pass87 == 0U) {
+                      MF_TEST_REQUIRE(
+                          cmd_d87 == UINT32_C(2) && reg_d87 == UINT32_C(1) &&
+                              mf_test_copy_latest_bda_arg_block(&fixture, &h87, e87, &bh87, be87,
+                                                                32U) != 0 &&
+                              h87.entry_count == UINT32_C(16) &&
+                              h87.reserved[MF_ARGUMENT_BLOCK_LAUNCH_GRID_X_INDEX_V1] ==
+                                  (uint64_t)exp_wgs87 &&
+                              (e87[10].value & UINT64_C(0x7800)) == UINT64_C(0x7800) &&
+                              e87[4].flags == MF_ARGUMENT_BUFFER_READ &&
+                              e87[9].value == UINT64_C(5) &&
+                              bh87.magic == MF_SHARED_BDA_TABLE_MAGIC_V1 &&
+                              bh87.entry_count == UINT32_C(25) &&
+                              mf_test_last_launch_ptx_contains(
+                                  &fixture, "metaflux_general_fused_adam_bda(") != 0,
+                          587);
+                    } else {
+                      MF_TEST_REQUIRE(cmd_d87 == UINT32_C(1) && reg_d87 == UINT32_C(0), 587);
+                    }
+                  }
+                  const uint64_t st0_rid = be87[4U].object_id;
+                  const uint64_t st1_rid = be87[9U].object_id;
+                  const uint64_t st0_off = be87[4U].byte_off;
+                  const uint64_t st1_off = be87[9U].byte_off;
+                  MF_TEST_REQUIRE(st0_rid != UINT64_C(0) && st1_rid != UINT64_C(0) &&
+                                      st0_rid != st1_rid && e87[5].object_id != st0_rid &&
+                                      e87[5].object_id != st1_rid,
+                                  587);
+                  for (uint32_t k = 0U; k < 5U; ++k) {
+                    const uint32_t ti = non_empty_idx[k];
+                    const mf_bda_table_entry_v1* sbe = &be87[k * 5U + 4U];
+                    const uint64_t exp_rid = (t_slab[ti] == 0U) ? st0_rid : st1_rid;
+                    const uint64_t exp_off =
+                        (t_slab[ti] == 0U ? st0_off : st1_off) + t_soff[ti];
+                    MF_TEST_REQUIRE(sbe->table_arg_index == UINT32_C(4) &&
+                                        sbe->table_byte_off == k * UINT32_C(64) + UINT32_C(56) &&
+                                        sbe->object_id == exp_rid && sbe->byte_off == exp_off &&
+                                        sbe->byte_len == UINT64_C(4) &&
+                                        sbe->access_flags == MF_BDA_TABLE_ACCESS_READ_V1,
+                                    587);
+                  }
+                  /* 587(b): amsgrad=1 across 2 step slabs stays on metaflux_general_fused_adam(. */
+                  {
+                    for (uint32_t i = 0U; i < 2U; ++i) {
+                      const uint64_t stp = (i == 0U ? (uint64_t)d_st0 : (uint64_t)d_st1);
+                      const uint64_t ps5[5] = {(uint64_t)dp87[i], (uint64_t)dg87[i],
+                                               (uint64_t)dm87[i], (uint64_t)dv87[i],
+                                               (uint64_t)dvm87[i]};
+                      int64_t n_a = 128;
+                      int32_t c0_a = 0;
+                      for (uint32_t d = 0U; d < 5U; ++d) {
+                        (void)memcpy(ams_m + ((size_t)d * 30U + i) * 8U, &ps5[d], 8U);
+                      }
+                      (void)memcpy(ams_m + (size_t)(5U * 30U + i) * 8U, &n_a, 8U);
+                      (void)memcpy(ams_m + (size_t)(6U * 30U + i) * 8U, &stp, 8U);
+                      ams_m[(size_t)(7U * 30U) * 8U + i] = (uint8_t)i;
+                      (void)memcpy(ams_m + (size_t)(7U * 30U) * 8U + 320U + (size_t)i * 4U,
+                                   &c0_a, 4U);
+                    }
+                    void* p_ams87[11] = {ams_m, &du87, &null87, &lr87, &b1_87, &b2_87,
+                                         &wd87, &eps87, &max87, &null87, &null87};
+                    MF_TEST_REQUIRE(
+                        cuLaunchKernel(fn_ams87, 2U, 1U, 1U, 512U, 1U, 1U, 0U, (CUstream)0,
+                                       p_ams87, (void**)0) == CUDA_SUCCESS &&
+                            cuStreamSynchronize((CUstream)0) == CUDA_SUCCESS &&
+                            mf_test_copy_latest_arg_block(&fixture, &h87, e87) != 0 &&
+                            (e87[10].value & UINT64_C(0x4800)) == UINT64_C(0) &&
+                            (e87[10].value & UINT64_C(8)) != UINT64_C(0) &&
+                            mf_test_last_launch_ptx_contains(
+                                &fixture, "metaflux_general_fused_adam(") != 0 &&
+                            mf_test_last_launch_ptx_contains(
+                                &fixture, "metaflux_general_fused_adam_bda(") == 0,
+                        587);
+                  }
+                  for (uint32_t ti = 0U; ti < 6U; ++ti) {
+                    MF_TEST_REQUIRE(cuMemFree_v2(dvm87[ti]) == CUDA_SUCCESS &&
+                                        cuMemFree_v2(dv87[ti]) == CUDA_SUCCESS &&
+                                        cuMemFree_v2(dm87[ti]) == CUDA_SUCCESS &&
+                                        cuMemFree_v2(dg87[ti]) == CUDA_SUCCESS &&
+                                        cuMemFree_v2(dp87[ti]) == CUDA_SUCCESS,
+                                    587);
+                  }
+                  MF_TEST_REQUIRE(cuMemFree_v2(d_st1) == CUDA_SUCCESS &&
+                                      cuMemFree_v2(d_st0) == CUDA_SUCCESS,
+                                  587);
+                }
+                /* 587(c): amp_gradscaler_bda f32 vec4 emits grid_x = total_wgs > 65535 (65664). */
+                {
+                  const uint64_t total_elems = (uint64_t)513U * UINT64_C(65536);
+                  const uint64_t total_bytes = total_elems * UINT64_C(4);
+                  CUdeviceptr d_big = (CUdeviceptr)0, d_fi87 = (CUdeviceptr)0,
+                              d_inv87 = (CUdeviceptr)0;
+                  MF_TEST_REQUIRE(cuMemAlloc_v2(&d_big, (size_t)total_bytes) == CUDA_SUCCESS &&
+                                      cuMemAlloc_v2(&d_fi87, 64U) == CUDA_SUCCESS &&
+                                      cuMemAlloc_v2(&d_inv87, 64U) == CUDA_SUCCESS,
+                                  587);
+                  uint8_t meta[4096];
+                  uint32_t du_a = 0U;
+                  uint64_t amp_p[2] = {(uint64_t)d_fi87, (uint64_t)d_inv87};
+                  void* p_amp[3] = {meta, &du_a, amp_p};
+                  uint64_t base_p = (uint64_t)d_big;
+                  int64_t n_big = (int64_t)total_elems;
+                  MF_TEST_REQUIRE(cuStreamSynchronize((CUstream)0) == CUDA_SUCCESS, 587);
+                  const uint32_t reg_a =
+                      atomic_load_explicit(&fixture.argument_register_calls, memory_order_acquire);
+                  const uint32_t n_chunks[2] = {256U, 257U};
+                  int32_t ch_base = 0;
+                  for (uint32_t ci = 0U; ci < 2U; ++ci) {
+                    (void)memset(meta, 0, sizeof(meta));
+                    (void)memcpy(meta, &base_p, 8U);
+                    (void)memcpy(meta + 110U * 8U, &n_big, 8U);
+                    for (uint32_t bi = 0U; bi < n_chunks[ci]; ++bi) {
+                      int32_t ch_v = ch_base + (int32_t)bi;
+                      meta[220U * 8U + bi] = UINT8_C(0);
+                      (void)memcpy(meta + 220U * 8U + 320U + (size_t)bi * 4U, &ch_v, 4U);
+                    }
+                    ch_base += (int32_t)n_chunks[ci];
+                    MF_TEST_REQUIRE(cuLaunchKernel(fn_amp87, n_chunks[ci], 1U, 1U, 128U, 1U, 1U,
+                                                   0U, (CUstream)0, p_amp,
+                                                   (void**)0) == CUDA_SUCCESS,
+                                    587);
+                  }
+                  MF_TEST_REQUIRE(cuStreamSynchronize((CUstream)0) == CUDA_SUCCESS &&
+                                      atomic_load_explicit(&fixture.argument_register_calls,
+                                                           memory_order_acquire) ==
+                                          reg_a + UINT32_C(1),
+                                  587);
+                  mf_argument_block_header_v1 h87;
+                  mf_argument_entry_v1 e87[16];
+                  mf_bda_table_header_v1 bh87;
+                  mf_bda_table_entry_v1 be87[4];
+                  const uint64_t exp_amp_gx = total_elems / UINT64_C(512); /* 65664 > 65535 */
+                  MF_TEST_REQUIRE(
+                      mf_test_copy_latest_bda_arg_block(&fixture, &h87, e87, &bh87, be87, 4U) != 0 &&
+                          e87[3].value == UINT64_C(1) && e87[4].value == UINT64_C(0x0) &&
+                          h87.reserved[MF_ARGUMENT_BLOCK_LAUNCH_GRID_X_INDEX_V1] == exp_amp_gx &&
+                          exp_amp_gx > UINT64_C(65535) && bh87.entry_count == UINT32_C(1) &&
+                          be87[0].byte_len == total_bytes,
+                      587);
+                  MF_TEST_REQUIRE(cuMemFree_v2(d_inv87) == CUDA_SUCCESS &&
+                                      cuMemFree_v2(d_fi87) == CUDA_SUCCESS &&
+                                      cuMemFree_v2(d_big) == CUDA_SUCCESS,
+                                  587);
+                }
+                MF_TEST_REQUIRE(cuLibraryUnload(lib_587) == CUDA_SUCCESS, 587);
               }
             }
             MF_TEST_REQUIRE(cuMemFree_v2(dw_b) == CUDA_SUCCESS &&

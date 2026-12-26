@@ -10267,11 +10267,14 @@ static int mf_adam_try_emit_bit11_locked(
   mf_cuda_object* item_mems[MF_ADAM_BIT10_MAX_ITEMS][4];
   uint64_t item_offs[MF_ADAM_BIT10_MAX_ITEMS][4];
   mf_cuda_object* item_smem[MF_ADAM_BIT10_MAX_ITEMS];
+  uint64_t item_soff[MF_ADAM_BIT10_MAX_ITEMS];
   uint32_t item_sidx[MF_ADAM_BIT10_MAX_ITEMS];
   uint32_t item_valid[MF_ADAM_BIT10_MAX_ITEMS];
   mf_cuda_object* sg_mem[MF_ADAM_BIT10_MAX_ITEMS];
   uint32_t sg_count = UINT32_C(0);
   uint32_t non_empty = UINT32_C(0);
+  int all_step_bda = 1;
+  int all_step_idx_ok = 1;
   for (uint32_t i = UINT32_C(0); i < item_count; ++i) {
     const mf_adam_bit10_item* it = &ws->items[i];
     item_valid[i] = UINT32_C(0);
@@ -10296,12 +10299,20 @@ static int mf_adam_try_emit_bit11_locked(
           mf_cuda_memory_locked((CUdeviceptr)it->step_ptr, (size_t)4, &item_smem[i], &soff) !=
               CUDA_SUCCESS ||
           item_smem[i] == (mf_cuda_object*)0 || (soff & UINT64_C(3)) != UINT64_C(0) ||
-          (soff / UINT64_C(4)) > UINT64_C(0x7ffffffe) || item_smem[i] == ro_mem) {
+          item_smem[i] == ro_mem) {
         return 0;
       }
+      item_soff[i] = soff;
       item_sidx[i] = (uint32_t)(soff / UINT64_C(4));
+      if (mf_bda_mem_eligible(item_smem[i]) == 0) {
+        all_step_bda = 0;
+      }
+      if ((soff / UINT64_C(4)) > UINT64_C(0x7ffffffe)) {
+        all_step_idx_ok = 0;
+      }
     } else {
       item_smem[i] = foreach_step_mem;
+      item_soff[i] = UINT64_C(0);
       item_sidx[i] = ws->item_step_idx[i];
     }
     uint32_t sgi = sg_count;
@@ -10320,19 +10331,31 @@ static int mf_adam_try_emit_bit11_locked(
   if (non_empty == UINT32_C(0)) {
     return 0;
   }
+  const uint32_t use_bit14 =
+      (use_step_ptrs != UINT32_C(0) && all_step_bda != 0 &&
+       (sg_count > UINT32_C(1) || all_step_idx_ok == 0))
+          ? UINT32_C(1)
+          : UINT32_C(0);
+  if (use_step_ptrs != UINT32_C(0) && use_bit14 == UINT32_C(0) && all_step_idx_ok == 0) {
+    return 0;
+  }
   const uint32_t vec_flag = (dt == UINT32_C(0)) ? UINT32_C(0x200) : UINT32_C(0x100);
   const uint32_t has_lr_ptr = (lr_ptr != UINT64_C(0)) ? UINT32_C(1) : UINT32_C(0);
   const uint32_t flags_eff = base_flags | vec_flag | UINT32_C(0x800) | UINT32_C(0x1000) |
-                             (has_lr_ptr == UINT32_C(0) ? UINT32_C(0x2000) : UINT32_C(0));
+                             (has_lr_ptr == UINT32_C(0) ? UINT32_C(0x2000) : UINT32_C(0)) |
+                             (use_bit14 != UINT32_C(0) ? UINT32_C(0x4000) : UINT32_C(0));
   const uint32_t max_gx = mf_cuda_mt_max_grid_x(context_index);
   uint32_t desc_u32[MF_ADAM_BIT10_MAX_ITEMS * MF_BDA_ADAM_DESC_U32S];
-  mf_bda_table_entry_v1 bda_entries[MF_ADAM_BIT10_MAX_ITEMS * UINT32_C(4)];
+  mf_bda_table_entry_v1 bda_entries[MF_ADAM_BIT10_MAX_ITEMS * UINT32_C(5)];
+  const uint32_t emit_groups = (use_bit14 != UINT32_C(0)) ? UINT32_C(1) : sg_count;
   int step_uploaded = 0;
-  for (uint32_t sgi = UINT32_C(0); sgi < sg_count; ++sgi) {
+  for (uint32_t sgi = UINT32_C(0); sgi < emit_groups; ++sgi) {
     uint32_t nt = UINT32_C(0);
+    uint32_t bda_n = UINT32_C(0);
     uint32_t wg_end = UINT32_C(0);
     for (uint32_t i = UINT32_C(0); i < item_count; ++i) {
-      if (item_valid[i] == UINT32_C(0) || item_smem[i] != sg_mem[sgi]) {
+      if (item_valid[i] == UINT32_C(0) ||
+          (use_bit14 == UINT32_C(0) && item_smem[i] != sg_mem[sgi])) {
         continue;
       }
       const mf_adam_bit10_item* it = &ws->items[i];
@@ -10355,12 +10378,12 @@ static int mf_adam_try_emit_bit11_locked(
       (void)memset(d, 0, (size_t)MF_BDA_ADAM_DESC_U32S * sizeof(uint32_t));
       d[8] = cnt;
       d[9] = wg_end;
-      d[10] = item_sidx[i];
+      d[10] = (use_bit14 != UINT32_C(0)) ? UINT32_C(0) : item_sidx[i];
       d[11] = it->wd_bits;
       d[12] = it->lr_bits;
       const uint64_t req_b = (uint64_t)cnt * elem_bytes;
       for (uint32_t p = UINT32_C(0); p < UINT32_C(4); ++p) {
-        mf_bda_table_entry_v1* be = &bda_entries[nt * UINT32_C(4) + p];
+        mf_bda_table_entry_v1* be = &bda_entries[bda_n++];
         (void)memset(be, 0, sizeof(*be));
         be->table_arg_index = UINT32_C(4);
         be->table_byte_off = nt * UINT32_C(64) + p * UINT32_C(8);
@@ -10371,6 +10394,17 @@ static int mf_adam_try_emit_bit11_locked(
         be->access_flags = (p == UINT32_C(1))
                                ? MF_BDA_TABLE_ACCESS_READ_V1
                                : (MF_BDA_TABLE_ACCESS_READ_V1 | MF_BDA_TABLE_ACCESS_WRITE_V1);
+      }
+      if (use_bit14 != UINT32_C(0)) {
+        mf_bda_table_entry_v1* sbe = &bda_entries[bda_n++];
+        (void)memset(sbe, 0, sizeof(*sbe));
+        sbe->table_arg_index = UINT32_C(4);
+        sbe->table_byte_off = nt * UINT32_C(64) + UINT32_C(56);
+        sbe->object_id = item_smem[i]->remote_id;
+        sbe->object_generation = item_smem[i]->remote_generation;
+        sbe->byte_off = item_soff[i];
+        sbe->byte_len = UINT64_C(4);
+        sbe->access_flags = MF_BDA_TABLE_ACCESS_READ_V1;
       }
       nt += UINT32_C(1);
     }
@@ -10421,10 +10455,11 @@ static int mf_adam_try_emit_bit11_locked(
     ae[4].object_id = ro_mem->remote_id;
     ae[4].object_generation = ro_mem->remote_generation;
     ae[4].value = (uint64_t)slot_off_b;
+    const mf_cuda_object* step_arg_mem = (use_bit14 != UINT32_C(0)) ? dum_mem : sg_mem[sgi];
     ae[5].kind = MF_ARGUMENT_KIND_BUFFER;
     ae[5].flags = MF_ARGUMENT_BUFFER_READ;
-    ae[5].object_id = sg_mem[sgi]->remote_id;
-    ae[5].object_generation = sg_mem[sgi]->remote_generation;
+    ae[5].object_id = step_arg_mem->remote_id;
+    ae[5].object_generation = step_arg_mem->remote_generation;
     ae[5].value = (use_step_ptrs != UINT32_C(0)) ? UINT64_C(0) : foreach_step_off;
     ae[6].kind = MF_ARGUMENT_KIND_BUFFER;
     ae[6].flags = MF_ARGUMENT_BUFFER_READ;
@@ -10454,8 +10489,8 @@ static int mf_adam_try_emit_bit11_locked(
     }
     bmi[4] = (uint32_t)(ro_mem - mf_cuda_global.memories);
     bmg[4] = ro_mem->generation;
-    bmi[5] = (uint32_t)(sg_mem[sgi] - mf_cuda_global.memories);
-    bmg[5] = sg_mem[sgi]->generation;
+    bmi[5] = (uint32_t)(step_arg_mem - mf_cuda_global.memories);
+    bmg[5] = step_arg_mem->generation;
     bmi[6] = (uint32_t)(lr_mem - mf_cuda_global.memories);
     bmg[6] = lr_mem->generation;
     bmi[7] = (uint32_t)(gs_mem - mf_cuda_global.memories);
@@ -10466,17 +10501,19 @@ static int mf_adam_try_emit_bit11_locked(
     int ahit = 0;
     brc = mf_bda_submit_launch_locked(
         context_index, context, func_index, func_gen, mod_index, mod_gen, stream_idx, stream_gen,
-        gx, UINT32_C(128), ae, UINT32_C(16), bmi, bmg, UINT32_C(9), bda_entries,
-        nt * UINT32_C(4), MF_CLIENT_KERNEL_REQUEST_OPERATION_ELEMENTWISE_ADD_F32_V1,
+        gx, UINT32_C(128), ae, UINT32_C(16), bmi, bmg, UINT32_C(9), bda_entries, bda_n,
+        MF_CLIENT_KERNEL_REQUEST_OPERATION_ELEMENTWISE_ADD_F32_V1,
         mf_pytorch_baseline_general_fused_adam_bda_ptx,
         sizeof(mf_pytorch_baseline_general_fused_adam_bda_ptx) - 1U, "general-fused-adam-bda",
         &ahit);
     if (mf_adam_bit10_debug_enabled() != 0) {
       fprintf(stderr,
-              "MF_ADAM_BIT11 path=%s group=%u/%u tensors=%u wgs=%u gx=%u flags=0x%x "
+              "MF_ADAM_BIT11 path=%s group=%u/%u tensors=%u bda=%u wgs=%u gx=%u flags=0x%x "
               "desc_cache=%s arg_cache=%s rc=%d\n",
-              use_step_ptrs != UINT32_C(0) ? "fused" : "foreach", sgi, sg_count, nt, wg_end, gx,
-              flags_eff, dhit != 0 ? "hit" : "miss", ahit != 0 ? "hit" : "miss", (int)brc);
+              use_bit14 != UINT32_C(0) ? "fused_b14"
+                                       : (use_step_ptrs != UINT32_C(0) ? "fused" : "foreach"),
+              sgi, emit_groups, nt, bda_n, wg_end, gx, flags_eff, dhit != 0 ? "hit" : "miss",
+              ahit != 0 ? "hit" : "miss", (int)brc);
     }
     if (brc == CUDA_ERROR_NOT_SUPPORTED && sgi == UINT32_C(0)) {
       return 0;
@@ -11081,9 +11118,13 @@ static CUresult mf_amp_bda_batch_flush_locked(uint32_t context_index, mf_cuda_ob
   mf_bda_table_entry_v1 bda_entries[MF_AMP_BDA_MAX_ITEMS];
   uint32_t nt = UINT32_C(0);
   uint32_t wg_end = UINT32_C(0);
+  /* vec4 for f32 (wins B162 bare Vulkan; parity through daemon); keep vec8 for f16/bf16/mixed
+     (avoids 1.38x f16 inv_scale=1.0 regression measured in B163 isolated A/B). */
+  const uint32_t use_vec8 = has_16b;
   const uint32_t amp_flags =
-      (mixed_dt != UINT32_C(0) ? UINT32_C(0x4) : first_dt) | UINT32_C(0x8); /* use_vec8 */
-  const uint32_t vwg_elems = UINT32_C(1024);
+      (mixed_dt != UINT32_C(0) ? UINT32_C(0x4) : first_dt) |
+      (use_vec8 != UINT32_C(0) ? UINT32_C(0x8) : UINT32_C(0));
+  const uint32_t vwg_elems = (use_vec8 != UINT32_C(0)) ? UINT32_C(1024) : UINT32_C(512);
   if (can_bda != 0) {
     for (uint32_t i = UINT32_C(0); i < ab.count; ++i) {
       const uint32_t cnt = ab.items[i].count;
