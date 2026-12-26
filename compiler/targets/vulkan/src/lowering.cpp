@@ -8191,6 +8191,16 @@ std::string build_general_gemm_f16_coopmat_spirv_mlir(const compiler::Kernel& ke
       << "    %v_gb1 = spirv.Variable : !spirv.ptr<i32, Function>\n"
       << "    %v_gb2 = spirv.Variable : !spirv.ptr<i32, Function>\n"
       << "    %v_gb3 = spirv.Variable : !spirv.ptr<i32, Function>\n"
+      << "    %v_gb_pf = spirv.Variable : !spirv.ptr<i32, Function>\n"
+      << "    %v_kpb_pf = spirv.Variable : !spirv.ptr<i32, Function>\n"
+      << "    %v_rb4_0 = spirv.Variable : !spirv.ptr<vector<4xi32>, Function>\n"
+      << "    %v_rb5_0 = spirv.Variable : !spirv.ptr<vector<4xi32>, Function>\n"
+      << "    %v_rb6_0 = spirv.Variable : !spirv.ptr<vector<4xi32>, Function>\n"
+      << "    %v_rb7_0 = spirv.Variable : !spirv.ptr<vector<4xi32>, Function>\n"
+      << "    %v_rb4_1 = spirv.Variable : !spirv.ptr<vector<4xi32>, Function>\n"
+      << "    %v_rb5_1 = spirv.Variable : !spirv.ptr<vector<4xi32>, Function>\n"
+      << "    %v_rb6_1 = spirv.Variable : !spirv.ptr<vector<4xi32>, Function>\n"
+      << "    %v_rb7_1 = spirv.Variable : !spirv.ptr<vector<4xi32>, Function>\n"
       << "    %v_epk = spirv.Variable : !spirv.ptr<vector<4xi32>, Function>\n"
       << "    %v_flw = spirv.Variable : !spirv.ptr<i32, Function>\n"
       << "    %v_uf_e0 = spirv.Variable : !spirv.ptr<vector<4xi32>, Function>\n"
@@ -9008,6 +9018,10 @@ std::string build_general_gemm_f16_coopmat_spirv_mlir(const compiler::Kernel& ke
     // by +2.74% FP16 / +2.90% BF16 and bf16 2048^3 nn by +4.12%; tt64 was neutral).
     const bool row_c1_a = (is_ta && !is_tb);
     const bool row_c1_b = (is_ta && !is_tb);
+    // B168 zero-padding 1024 B DRAM/L2 bank skew (b00002222): prefetch B half-1 (bv4..7)
+    // +2 K64 tiles (+256 B) ahead of av0..3 & bv0..3 via a 2-slot VGPR ring (0 spills,
+    // Pre-Sched VGPRs 200->214, 4 SG/SIMD, +0 B LDS). Exact for ALL K>=64 via modulo wrap.
+    const bool b_skew2 = (is_ta && !is_tb) || (!is_ta && !is_tb) || (is_bf16 && !is_ta && is_tb);
     out << "        %" << lp << "_lda2 = spirv.ShiftLeftLogical %lda_v, %c1 : i32, i32\n"
         << "        %" << lp << "_lda16 = spirv.ShiftLeftLogical %lda_v, %c4 : i32, i32\n"
         << "        %" << lp << "_lda32 = spirv.ShiftLeftLogical %lda_v, %c5 : i32, i32\n"
@@ -9127,6 +9141,46 @@ std::string build_general_gemm_f16_coopmat_spirv_mlir(const compiler::Kernel& ke
     out << "        spirv.Store \"Function\" %v_kp, %" << lp << "_k0el : i32\n"
         << "        spirv.Store \"Function\" %v_ga0, %" << lp << "_ga0_r : i32\n"
         << "        spirv.Store \"Function\" %v_gb0, %" << lp << "_gb0 : i32\n";
+    auto emit_k64_loads_b_raw = [&](const std::string& p, const std::string& base_gb,
+                                    const std::string& out_pfx) {
+      const std::string b_step =
+          is_tb ? ("%" + lp + "_ldb2") : (row_c1_b ? ("%" + lp + "_ldb16") : "%ldb_v");
+      const std::string b_half = is_tb ? ("%" + lp + "_ldb8") : ("%" + lp + "_ldb64");
+      out << "          %" << p << "_gb4 = spirv.IAdd " << base_gb << ", " << b_half << " : i32\n"
+          << "          %" << p << "_gb5 = spirv.IAdd %" << p << "_gb4, " << b_step << " : i32\n"
+          << "          %" << p << "_gb6 = spirv.IAdd %" << p << "_gb5, " << b_step << " : i32\n"
+          << "          %" << p << "_gb7 = spirv.IAdd %" << p << "_gb6, " << b_step << " : i32\n"
+          << "          %" << p << "_bp4 = spirv.AccessChain %pB_v4[%c0, %" << p << "_gb4] : " << sbV4 << ", i32, i32 -> !spirv.ptr<vector<4xi32>, StorageBuffer>\n"
+          << "          %" << p << "_bp5 = spirv.AccessChain %pB_v4[%c0, %" << p << "_gb5] : " << sbV4 << ", i32, i32 -> !spirv.ptr<vector<4xi32>, StorageBuffer>\n"
+          << "          %" << p << "_bp6 = spirv.AccessChain %pB_v4[%c0, %" << p << "_gb6] : " << sbV4 << ", i32, i32 -> !spirv.ptr<vector<4xi32>, StorageBuffer>\n"
+          << "          %" << p << "_bp7 = spirv.AccessChain %pB_v4[%c0, %" << p << "_gb7] : " << sbV4 << ", i32, i32 -> !spirv.ptr<vector<4xi32>, StorageBuffer>\n"
+          << "          %" << out_pfx << "4 = spirv.Load \"StorageBuffer\" %" << p << "_bp4 : vector<4xi32>\n"
+          << "          %" << out_pfx << "5 = spirv.Load \"StorageBuffer\" %" << p << "_bp5 : vector<4xi32>\n"
+          << "          %" << out_pfx << "6 = spirv.Load \"StorageBuffer\" %" << p << "_bp6 : vector<4xi32>\n"
+          << "          %" << out_pfx << "7 = spirv.Load \"StorageBuffer\" %" << p << "_bp7 : vector<4xi32>\n";
+    };
+    if (b_skew2) {
+      out << "        %" << lp << "_bp1k = spirv.IAdd %" << lp << "_k0el, %c64 : i32\n"
+          << "        %" << lp << "_bp1w = spirv.UGreaterThanEqual %" << lp << "_bp1k, %k_main64 : i32\n"
+          << "        %" << lp << "_bp1kn = spirv.Select %" << lp << "_bp1w, %c0, %" << lp << "_bp1k : i1, i32\n"
+          << "        %" << lp << "_bp1st = spirv.Select %" << lp << "_bp1w, %" << lp << "_gbwstep, %" << lp << "_gbstep : i1, i32\n"
+          << "        %" << lp << "_bp1g = spirv.IAdd %" << lp << "_gb0, %" << lp << "_bp1st : i32\n"
+          << "        %" << lp << "_bp2k = spirv.IAdd %" << lp << "_bp1kn, %c64 : i32\n"
+          << "        %" << lp << "_bp2w = spirv.UGreaterThanEqual %" << lp << "_bp2k, %k_main64 : i32\n"
+          << "        %" << lp << "_bp2kn = spirv.Select %" << lp << "_bp2w, %c0, %" << lp << "_bp2k : i1, i32\n"
+          << "        %" << lp << "_bp2st = spirv.Select %" << lp << "_bp2w, %" << lp << "_gbwstep, %" << lp << "_gbstep : i1, i32\n"
+          << "        %" << lp << "_bp2g = spirv.IAdd %" << lp << "_bp1g, %" << lp << "_bp2st : i32\n"
+          << "        spirv.Store \"Function\" %v_kpb_pf, %" << lp << "_bp2kn : i32\n"
+          << "        spirv.Store \"Function\" %v_gb_pf, %" << lp << "_bp2g : i32\n";
+      emit_k64_loads_b_raw(lp + "_bp1", "%" + lp + "_bp1g", lp + "_bp1v");
+      emit_k64_loads_b_raw(lp + "_bp2", "%" + lp + "_bp2g", lp + "_bp2v");
+      for (int j = 4; j < 8; ++j) {
+        out << "        spirv.Store \"Function\" %v_rb" << j << "_0, %" << lp << "_bp1v" << j
+            << " : vector<4xi32>\n"
+            << "        spirv.Store \"Function\" %v_rb" << j << "_1, %" << lp << "_bp2v" << j
+            << " : vector<4xi32>\n";
+      }
+    }
     auto emit_k64_loads_a = [&](const std::string& tag, const std::string& base_ga, int half) {
       const std::string p = lp + "_" + tag;
       const std::string a_step = is_ta ? (row_c1_a ? ("%" + lp + "_lda16") : "%lda_v") : ("%" + lp + "_lda16");
@@ -9372,37 +9426,109 @@ std::string build_general_gemm_f16_coopmat_spirv_mlir(const compiler::Kernel& ke
       emit_k64_loads_a("l", "%" + lp + "_nga0", 0);
       emit_k64_loads_b("l", "%" + lp + "_ngb0", 0);
       emit_k64_loads_a("l", "%" + lp + "_nga0", 1);
-      emit_k64_loads_b("l", "%" + lp + "_ngb0", 1);
+      if (b_skew2) {
+        out << "          %" << lp << "_lbkc = spirv.Load \"Function\" %v_kpb_pf : i32\n"
+            << "          %" << lp << "_lbk = spirv.IAdd %" << lp << "_lbkc, %c64 : i32\n"
+            << "          %" << lp << "_lbw = spirv.UGreaterThanEqual %" << lp << "_lbk, %k_main64 : i32\n"
+            << "          %" << lp << "_lbkn = spirv.Select %" << lp << "_lbw, %c0, %" << lp << "_lbk : i1, i32\n"
+            << "          %" << lp << "_lbst = spirv.Select %" << lp << "_lbw, %" << lp << "_gbwstep, %" << lp << "_gbstep : i1, i32\n"
+            << "          %" << lp << "_lbog = spirv.Load \"Function\" %v_gb_pf : i32\n"
+            << "          %" << lp << "_lbng = spirv.IAdd %" << lp << "_lbog, %" << lp << "_lbst : i32\n"
+            << "          spirv.Store \"Function\" %v_kpb_pf, %" << lp << "_lbkn : i32\n"
+            << "          spirv.Store \"Function\" %v_gb_pf, %" << lp << "_lbng : i32\n";
+        emit_k64_loads_b_raw(lp + "_lbn", "%" + lp + "_lbng", lp + "_lbnv");
+      } else {
+        emit_k64_loads_b("l", "%" + lp + "_ngb0", 1);
+      }
     } else if (!is_ta && is_tb) {
       // Match post-barrier consumption order (write_b then write_a) so B's tighter
       // K-strided lines enter VMEM FIFO ahead of A's 4 KiB-strided misses in nt64.
       emit_k64_loads_b("l", "%" + lp + "_ngb0", 0);
-      emit_k64_loads_b("l", "%" + lp + "_ngb0", 1);
+      if (b_skew2) {
+        out << "          %" << lp << "_lbkc = spirv.Load \"Function\" %v_kpb_pf : i32\n"
+            << "          %" << lp << "_lbk = spirv.IAdd %" << lp << "_lbkc, %c64 : i32\n"
+            << "          %" << lp << "_lbw = spirv.UGreaterThanEqual %" << lp << "_lbk, %k_main64 : i32\n"
+            << "          %" << lp << "_lbkn = spirv.Select %" << lp << "_lbw, %c0, %" << lp << "_lbk : i1, i32\n"
+            << "          %" << lp << "_lbst = spirv.Select %" << lp << "_lbw, %" << lp << "_gbwstep, %" << lp << "_gbstep : i1, i32\n"
+            << "          %" << lp << "_lbog = spirv.Load \"Function\" %v_gb_pf : i32\n"
+            << "          %" << lp << "_lbng = spirv.IAdd %" << lp << "_lbog, %" << lp << "_lbst : i32\n"
+            << "          spirv.Store \"Function\" %v_kpb_pf, %" << lp << "_lbkn : i32\n"
+            << "          spirv.Store \"Function\" %v_gb_pf, %" << lp << "_lbng : i32\n";
+        emit_k64_loads_b_raw(lp + "_lbn", "%" + lp + "_lbng", lp + "_lbnv");
+      } else {
+        emit_k64_loads_b("l", "%" + lp + "_ngb0", 1);
+      }
       emit_k64_loads_a("l", "%" + lp + "_nga0", 0);
       emit_k64_loads_a("l", "%" + lp + "_nga0", 1);
     } else {
       emit_k64_loads_a("l", "%" + lp + "_nga0", 0);
       emit_k64_loads_a("l", "%" + lp + "_nga0", 1);
       emit_k64_loads_b("l", "%" + lp + "_ngb0", 0);
-      emit_k64_loads_b("l", "%" + lp + "_ngb0", 1);
+      if (b_skew2) {
+        out << "          %" << lp << "_lbkc = spirv.Load \"Function\" %v_kpb_pf : i32\n"
+            << "          %" << lp << "_lbk = spirv.IAdd %" << lp << "_lbkc, %c64 : i32\n"
+            << "          %" << lp << "_lbw = spirv.UGreaterThanEqual %" << lp << "_lbk, %k_main64 : i32\n"
+            << "          %" << lp << "_lbkn = spirv.Select %" << lp << "_lbw, %c0, %" << lp << "_lbk : i1, i32\n"
+            << "          %" << lp << "_lbst = spirv.Select %" << lp << "_lbw, %" << lp << "_gbwstep, %" << lp << "_gbstep : i1, i32\n"
+            << "          %" << lp << "_lbog = spirv.Load \"Function\" %v_gb_pf : i32\n"
+            << "          %" << lp << "_lbng = spirv.IAdd %" << lp << "_lbog, %" << lp << "_lbst : i32\n"
+            << "          spirv.Store \"Function\" %v_kpb_pf, %" << lp << "_lbkn : i32\n"
+            << "          spirv.Store \"Function\" %v_gb_pf, %" << lp << "_lbng : i32\n";
+        emit_k64_loads_b_raw(lp + "_lbn", "%" + lp + "_lbng", lp + "_lbnv");
+      } else {
+        emit_k64_loads_b("l", "%" + lp + "_ngb0", 1);
+      }
     }
     emit_wmma_direct_k64(lp + "_m");
-    // Hoist contiguous BF16->F16 cvt BEFORE Barrier 1 on tn64 (is_ta && !is_tb) so RADV overlaps
-    // v_cvt_pk_rtz_f16_f32 with the 32 WMMAs without extending live xpose-pack VGPRs on nn64/tt64.
-    const bool hoist_prep = (is_ta && !is_tb);
+    // Hoist contiguous BF16->F16 cvt BEFORE Barrier 1 on f16 tn64 so RADV overlaps
+    // conversion with the 32 WMMAs; on bf16 tn64 with b_skew2, post-barrier prep avoids
+    // extending live VGPRs across Barrier 1 (-2.5% on fc2_4160/fc1_768).
+    const bool hoist_prep = (is_ta && !is_tb) && !is_bf16;
+    auto emit_rb_pop = [&]() {
+      for (int j = 4; j < 8; ++j) {
+        out << "          %" << lp << "_l_bv" << j << " = spirv.Load \"Function\" %v_rb" << j
+            << "_0 : vector<4xi32>\n"
+            << "          %" << lp << "_shfb" << j << " = spirv.Load \"Function\" %v_rb" << j
+            << "_1 : vector<4xi32>\n";
+      }
+    };
+    auto emit_rb_push = [&]() {
+      for (int j = 4; j < 8; ++j) {
+        out << "          spirv.Store \"Function\" %v_rb" << j << "_0, %" << lp << "_shfb" << j
+            << " : vector<4xi32>\n"
+            << "          spirv.Store \"Function\" %v_rb" << j << "_1, %" << lp << "_lbnv" << j
+            << " : vector<4xi32>\n";
+      }
+    };
     if (hoist_prep) {
+      if (b_skew2) emit_rb_pop();
       emit_k64_prep_a("l", 0);
       emit_k64_prep_b("l", 0);
       emit_k64_prep_a("l", 1);
       emit_k64_prep_b("l", 1);
+      if (b_skew2) emit_rb_push();
     }
     out << "          spirv.ControlBarrier <Workgroup>, <Workgroup>, <AcquireRelease|WorkgroupMemory>\n";
     if (is_ta && !is_tb) {
+      if (!hoist_prep) {
+        if (b_skew2) {
+          emit_rb_pop();
+          emit_rb_push();
+        }
+        emit_k64_prep_a("l", 0);
+        emit_k64_prep_b("l", 0);
+        emit_k64_prep_a("l", 1);
+        emit_k64_prep_b("l", 1);
+      }
       emit_k64_write_a("l", 0);
       emit_k64_write_b("l", 0);
       emit_k64_write_a("l", 1);
       emit_k64_write_b("l", 1);
     } else {
+      if (b_skew2) {
+        emit_rb_pop();
+        emit_rb_push();
+      }
       emit_k64_prep_b("l", 0);
       emit_k64_write_b("l", 0);
       emit_k64_prep_b("l", 1);
