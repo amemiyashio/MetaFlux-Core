@@ -70,9 +70,11 @@ Session::Session(UniqueFd peer, ucred credentials, std::shared_ptr<CpuExecutionE
 mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command,
                                             bool& memory_active,
                                             std::uint64_t& out_async_ticket,
-                                            std::vector<std::uint64_t>& out_pinned_ids) {
+                                            std::vector<std::uint64_t>& out_pinned_ids,
+                                            std::vector<L2SlabPool::Entry>& out_bda_ro_entries) {
   out_async_ticket = 0U;
   out_pinned_ids.clear();
+  out_bda_ro_entries.clear();
   last_launch_writes_host_memory_ = false;
   consecutive_cold_tier_allocs_ = 0U;
   consecutive_cold_h2d_copies_ = 0U;
@@ -509,10 +511,39 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
     });
   }
   bool has_writable_patched_table = false;
+  bool has_bda_table = false;
+  bool has_writable_bda_target = false;
+  struct BdaRoGuard final {
+    Session* self;
+    std::vector<PatchedTableSlot>* slots;
+    bool active = true;
+    ~BdaRoGuard() {
+      if (active && self != nullptr && slots != nullptr) {
+        for (auto& slot : *slots) {
+          if (slot.ro_entry.slab.valid()) {
+            (void)self->bda_ro_pool_.recycle(std::move(slot.ro_entry));
+          }
+        }
+      }
+    }
+  } bda_ro_guard{this, &patched_tables_, true};
+  auto slot_data = [](PatchedTableSlot& slot) noexcept -> std::uint8_t* {
+    return slot.ro_entry.slab.valid() ? static_cast<std::uint8_t*>(slot.ro_entry.slab.data())
+                                      : slot.bytes.data();
+  };
   if (bda_header != nullptr && bda_entries != nullptr) {
+    has_bda_table = true;
     static constexpr std::uint64_t kMaxBdaTableBytes =
         UINT64_C(4) * UINT64_C(1024) * UINT64_C(1024);
+    for (auto& old_slot : patched_tables_) {
+      if (old_slot.ro_entry.slab.valid()) {
+        (void)bda_ro_pool_.recycle(std::move(old_slot.ro_entry));
+      }
+    }
     patched_tables_.clear();
+    const bool want_ro_ring =
+        daemon_async_launch_ && module->runtime_kernel != nullptr &&
+        module->runtime_kernel->preferred_backend() == runtime::BackendKind::Vulkan;
     auto acquire_table_slot = [&](std::uint32_t arg_idx, PatchedTableSlot*& out_slot)
         -> mf_shared_status_v1 {
       for (auto& slot : patched_tables_) {
@@ -545,10 +576,23 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
       slot.arg_index = arg_idx;
       slot.table_memory = table_memory;
       slot.table_slice_offset = table_entry.value;
+      slot.slice_size = static_cast<std::size_t>(slice_bytes);
       slot.writable = table_writable;
-      slot.bytes.resize(static_cast<std::size_t>(slice_bytes));
-      std::memcpy(slot.bytes.data(), table_memory->data() + table_entry.value,
-                  static_cast<std::size_t>(slice_bytes));
+      // Register > 256 B RO patched BDA tables in a daemon-owned host-imported ring so
+      // VulkanExecutionRoute::submit_async matches find_direct_buffer_locked and avoids
+      // silently falling back to synchronous execution (scalar_slot_stride is 256 B).
+      bool use_ro_entry = false;
+      if (!table_writable && want_ro_ring && slice_bytes > UINT64_C(256)) {
+        const std::uint64_t slab_bytes =
+            (slice_bytes <= UINT64_C(65536))
+                ? ((slice_bytes + UINT64_C(4095)) & ~UINT64_C(4095))
+                : ((slice_bytes + UINT64_C(65535)) & ~UINT64_C(65535));
+        use_ro_entry = acquire_bda_ro_entry(slab_bytes, slot.ro_entry);
+      }
+      if (!use_ro_entry) {
+        slot.bytes.resize(slot.slice_size);
+      }
+      std::memcpy(slot_data(slot), table_memory->data() + table_entry.value, slot.slice_size);
       if (table_writable) {
         has_writable_patched_table = true;
       }
@@ -562,6 +606,9 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
       Object* target = nullptr;
       const bool writable = (bda.access_flags & MF_BDA_TABLE_ACCESS_WRITE_V1) != 0U;
       const bool readable = (bda.access_flags & MF_BDA_TABLE_ACCESS_READ_V1) != 0U;
+      if (writable) {
+        has_writable_bda_target = true;
+      }
       mf_shared_status_v1 status =
           resolve_memory(bda.object_id, bda.object_generation, writable, target);
       if (status == MF_SHARED_SUCCESS && readable &&
@@ -604,22 +651,23 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
       if (status != MF_SHARED_SUCCESS) {
         return status;
       }
-      if (bda.table_byte_off > slot->bytes.size() ||
-          8U > slot->bytes.size() - bda.table_byte_off) {
+      if (bda.table_byte_off > slot->slice_size ||
+          8U > slot->slice_size - bda.table_byte_off) {
         return MF_SHARED_INVALID_ARGUMENT;
       }
       const auto lo = static_cast<std::uint32_t>(live_bda & UINT64_C(0xffffffff));
       const auto hi = static_cast<std::uint32_t>(live_bda >> 32U);
-      std::memcpy(slot->bytes.data() + bda.table_byte_off, &lo, sizeof(lo));
-      std::memcpy(slot->bytes.data() + bda.table_byte_off + 4U, &hi, sizeof(hi));
+      std::uint8_t* dst = slot_data(*slot);
+      std::memcpy(dst + bda.table_byte_off, &lo, sizeof(lo));
+      std::memcpy(dst + bda.table_byte_off + 4U, &hi, sizeof(hi));
       if (slot->writable) {
         slot->patched_offsets.push_back(bda.table_byte_off);
       }
     }
     for (auto& slot : patched_tables_) {
-      const std::size_t word_count = slot.bytes.size() / sizeof(std::uint32_t);
+      const std::size_t word_count = slot.slice_size / sizeof(std::uint32_t);
       arguments[slot.arg_index] = backend::cpu::BufferArgument{
-          .words = std::span<std::uint32_t>(reinterpret_cast<std::uint32_t*>(slot.bytes.data()),
+          .words = std::span<std::uint32_t>(reinterpret_cast<std::uint32_t*>(slot_data(slot)),
                                             word_count),
           .writable = slot.writable,
       };
@@ -649,6 +697,12 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
       daemon_async_launch_ && !has_writable_patched_table &&
       module->runtime_kernel->preferred_backend() == runtime::BackendKind::Vulkan;
   if (try_async) {
+    // Seal prior GPU writes before an async BDA launch so UniQueue's HazardTracker
+    // (which tracks explicit SSBO bindings only) cannot skip barriers into/out of
+    // PhysicalStorageBuffer64 targets (e.g. step_add -> fused_adam reading step).
+    if (has_bda_table) {
+      flush_gpu_batch_if_dirty();
+    }
     extra_pin_objects.push_back(module);
     for (Object* pin_obj : extra_pin_objects) {
       const std::uint64_t pid = pin_obj->id;
@@ -736,6 +790,15 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
     gpu_batch_dirty_ = true;
     ++tier_stats_.async_launches;
     pin_guard.active = false;
+    for (auto& slot : patched_tables_) {
+      if (slot.ro_entry.slab.valid()) {
+        out_bda_ro_entries.push_back(std::move(slot.ro_entry));
+      }
+    }
+    bda_ro_guard.active = false;
+    if (has_writable_bda_target) {
+      pending_l2_flush_ = true;
+    }
     if (uses_l2_tier) {
       ++unflushed_l2_launches_;
       unflushed_l2_pinned_bytes_ += launch_l2_pinned_bytes;

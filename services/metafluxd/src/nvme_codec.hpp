@@ -11643,7 +11643,8 @@ template <int kKind>
             u16_bits = (u16_mode == Mode::kU16S44) ? s44_b : s324_b;
           }
         }
-        if (has_rans7 && rans7_abs_b <= u16_bits - 0.08 && rans7_abs_b <= 6.20) {
+        // Speed-first threshold: kU16Rans7 costs ~20-30 ms/GiB more CPU than S224/S144/S44/Exp8S224.
+        if (has_rans7 && rans7_abs_b <= u16_bits - 0.45 && rans7_abs_b <= 6.20) {
           u16_mode = Mode::kU16Rans7;
           u16_bits = rans7_abs_b;
         }
@@ -11664,16 +11665,17 @@ template <int kKind>
         if ((has_split_exp && best_e8 <= u16_bits - 0.12 && best_e8 <= 5.50) ||
             (!prefer_se5 && cov_e8_2_u16 >= 0.99 && exp8_pal1_b <= u16_bits + 0.05) ||
             (!prefer_se5 && cov_e8_2_u16 >= 0.98 && best_e8 <= u16_bits - 0.50) ||
-            (has_rans7 && exp8_rans7_b <= u16_bits - 0.15 && exp8_rans7_b <= 5.50)) {
+            (has_rans7 && exp8_rans7_b <= u16_bits - 0.45 && exp8_rans7_b <= 5.50)) {
           if (cov_e8_2_u16 >= 0.99 &&
               exp8_pal1_b <= std::min({exp8_cas4_b, exp8_s224_b, exp8_rans7_b}) + 0.05) {
             u16_mode = Mode::kU16Exp8Pal1;
             u16_bits = exp8_pal1_b;
-          } else if (has_rans7 && exp8_rans7_b <= exp8_s224_b - 0.25 &&
-                     exp8_rans7_b <= exp8_cas4_b - 0.08) {
+          } else if (has_rans7 && exp8_rans7_b <= exp8_s224_b - 0.45 &&
+                     exp8_rans7_b <= exp8_cas4_b - 0.45) {
             u16_mode = Mode::kU16Exp8Rans7;
             u16_bits = exp8_rans7_b;
-          } else if (exp8_s224_b <= exp8_cas4_b && exp8_s224_b <= u16_bits) {
+          } else if (exp8_s224_b <= exp8_cas4_b &&
+                     exp8_s224_b <= u16_bits + ((u16_mode == Mode::kU16Rans7) ? 0.12 : 0.0)) {
             u16_mode = Mode::kU16Exp8S224;
             u16_bits = exp8_s224_b;
           } else if (exp8_cas4_b <= u16_bits) {
@@ -11729,8 +11731,12 @@ template <int kKind>
         // and never let slow scalar u16_h10 beat an AVX-512 SE5 mode.
         const bool u16_is_huff = (u16_mode == Mode::kU16Huff10);
         const bool se5_is_huff = (se5_mode == Mode::kU16Se5Huff10);
+        const double se5_margin =
+            (u16_mode == Mode::kU16Rans7 || u16_mode == Mode::kU16Exp8Rans7)
+                ? 0.35
+                : ((u16_mode == Mode::kU16S44) ? 0.12 : 0.02);
         if ((!se5_is_huff && u16_is_huff) ||
-            ((se5_is_huff == u16_is_huff) && (se5_bits + 2.0) <= (u16_bits + 0.02))) {
+            ((se5_is_huff == u16_is_huff) && (se5_bits + 2.0) <= (u16_bits + se5_margin))) {
           return se5_mode;
         }
       }

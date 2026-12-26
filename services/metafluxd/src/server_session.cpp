@@ -1643,6 +1643,7 @@ Session::~Session() {
   l2_resident_objects_.clear();
   objects_.clear();
   l2_slab_pool_.clear();
+  bda_ro_pool_.clear();
   device_memory_bytes_ = 0U;
   mapped_memory_bytes_ = 0U;
   l1_used_bytes_ = 0U;
@@ -1848,6 +1849,7 @@ mf_shared_status_v1 Session::retire_completed_gpu_launches(bool wait_all) noexce
     }
     unpin_launch_objects(front.pinned_ids);
     front.pinned_ids.clear();
+    recycle_bda_ro_entries(front.bda_ro_entries);
     (void)registry_authority_->record_work(front.work_start_ns, monotonic_time_ns(),
                                            front.memory_active);
     if (!process_admitted()) {
@@ -1903,6 +1905,7 @@ bool Session::retire_oldest_in_flight_launch() noexcept {
       }
       unpin_launch_objects(front.pinned_ids);
       front.pinned_ids.clear();
+      recycle_bda_ro_entries(front.bda_ro_entries);
       (void)registry_authority_->record_work(front.work_start_ns, monotonic_time_ns(),
                                              front.memory_active);
       if (!process_admitted()) {
@@ -1941,6 +1944,7 @@ bool Session::retire_oldest_in_flight_launch() noexcept {
       }
       unpin_launch_objects(entry.pinned_ids);
       entry.pinned_ids.clear();
+      recycle_bda_ro_entries(entry.bda_ro_entries);
       return true;
     }
   }
@@ -1964,6 +1968,7 @@ void Session::synchronize_in_flight_launches() noexcept {
       unpin_launch_objects(entry.pinned_ids);
       entry.pinned_ids.clear();
     }
+    recycle_bda_ro_entries(entry.bda_ro_entries);
   }
   (void)retire_completed_gpu_launches(false);
 }
@@ -2088,6 +2093,49 @@ void Session::recycle_l2_entry(L2SlabPool::Entry&& entry) noexcept {
   if (l2_slab_pool_.recycle(std::move(entry))) {
     ++tier_stats_.l2_pool_recycles;
   }
+}
+
+bool Session::acquire_bda_ro_entry(std::uint64_t min_bytes, L2SlabPool::Entry& out) noexcept {
+  out.reset();
+  if (min_bytes == 0U ||
+      min_bytes > std::numeric_limits<std::uint64_t>::max() - UINT64_C(4095)) {
+    return false;
+  }
+  if (!bda_ro_pool_configured_) {
+    bda_ro_pool_.configure(UINT64_C(64) * UINT64_C(1024) * UINT64_C(1024), std::size_t{64U});
+    bda_ro_pool_configured_ = true;
+  }
+  const std::uint64_t aligned = (min_bytes + UINT64_C(4095)) & ~UINT64_C(4095);
+  if (bda_ro_pool_.acquire(aligned, out)) {
+    if (!out.device_buffer.valid()) {
+      out.device_buffer =
+          runtime_session_.register_host_buffer(out.slab.data(), out.slab.mapped_size());
+    }
+    if (!out.device_buffer.valid()) {
+      out.reset();
+      return false;
+    }
+    return true;
+  }
+  if (!out.slab.allocate(aligned)) {
+    return false;
+  }
+  out.device_buffer =
+      runtime_session_.register_host_buffer(out.slab.data(), out.slab.mapped_size());
+  if (!out.device_buffer.valid()) {
+    out.reset();
+    return false;
+  }
+  return true;
+}
+
+void Session::recycle_bda_ro_entries(std::vector<L2SlabPool::Entry>& entries) noexcept {
+  for (auto& entry : entries) {
+    if (entry.slab.valid()) {
+      (void)bda_ro_pool_.recycle(std::move(entry));
+    }
+  }
+  entries.clear();
 }
 
 void Session::update_l3_stride_detector(Object& cur_obj, std::uint32_t cur_slot_idx,
@@ -2797,8 +2845,11 @@ void Session::enqueue_prefetch_candidates(
       continue;
     }
     const bool can_evict_stale = allow_stale_evict && (cand.logical_bytes >= markov_min_bytes);
-    if (nvme_prefetcher_.active_slot_count() >= max_slots) {
-      if (!can_evict_stale) {
+    const std::size_t active_pf_slots = nvme_prefetcher_.active_slot_count();
+    if (active_pf_slots >= max_slots) {
+      // During mixed R/W transitions (effective_max_slots < active slots already queued/ready),
+      // let existing valid lookahead drain instead of cancelling slots to stay above max_slots.
+      if (!can_evict_stale || active_pf_slots > max_slots) {
         continue;
       }
       L2SlabPool::Entry stale_entry;
@@ -5778,7 +5829,8 @@ mf_shared_status_v1 Session::process_command(const mf_ring_descriptor_v1& comman
                                              std::uint64_t& timeline, std::uint64_t& detail,
                                              bool& memory_active,
                                              std::uint64_t& async_ticket,
-                                             std::vector<std::uint64_t>& pinned_ids) {
+                                             std::vector<std::uint64_t>& pinned_ids,
+                                             std::vector<L2SlabPool::Entry>& bda_ro_entries) {
   result_id = command.target_id;
   result_generation = 0U;
   timeline = 0U;
@@ -5786,6 +5838,7 @@ mf_shared_status_v1 Session::process_command(const mf_ring_descriptor_v1& comman
   memory_active = false;
   async_ticket = 0U;
   pinned_ids.clear();
+  bda_ro_entries.clear();
   if (observer_) {
     return MF_SHARED_NOT_SUPPORTED;
   }
@@ -6200,7 +6253,7 @@ mf_shared_status_v1 Session::process_command(const mf_ring_descriptor_v1& comman
   }
   case MF_RING_OPCODE_LAUNCH:
     result_generation = command.arguments[0];
-    return process_launch(command, memory_active, async_ticket, pinned_ids);
+    return process_launch(command, memory_active, async_ticket, pinned_ids, bda_ro_entries);
   case MF_RING_OPCODE_EVENT_RECORD:
     result_generation = command.arguments[0];
     if (command.target_id != MF_CLIENT_RUNTIME_EVENT_ID_V1 ||
@@ -6369,6 +6422,7 @@ mf_shared_status_v1 Session::pump_once() noexcept {
   std::uint64_t detail = 0U;
   std::uint64_t async_ticket = 0U;
   std::vector<std::uint64_t> pinned_ids;
+  std::vector<L2SlabPool::Entry> bda_ro_entries;
   mf_shared_status_v1 command_status = MF_SHARED_SYSTEM_ERROR;
   const std::uint64_t work_start_ns = monotonic_time_ns();
   bool memory_active = false;
@@ -6381,11 +6435,13 @@ mf_shared_status_v1 Session::pump_once() noexcept {
   } else {
     try {
       command_status = process_command(command, result_id, result_generation, timeline, detail,
-                                       memory_active, async_ticket, pinned_ids);
+                                       memory_active, async_ticket, pinned_ids, bda_ro_entries);
     } catch (const std::bad_alloc&) {
+      recycle_bda_ro_entries(bda_ro_entries);
       command_status = MF_SHARED_RESOURCE_EXHAUSTED;
       pending_post_launch_prefetch_.valid = false;
     } catch (...) {
+      recycle_bda_ro_entries(bda_ro_entries);
       command_status = MF_SHARED_SYSTEM_ERROR;
       pending_post_launch_prefetch_.valid = false;
     }
@@ -6407,6 +6463,7 @@ mf_shared_status_v1 Session::pump_once() noexcept {
           .flushed = false,
           .writes_host_memory = last_launch_writes_host_memory_,
           .pinned_ids = std::move(pinned_ids),
+          .bda_ro_entries = std::move(bda_ro_entries),
       });
       if (pending_l2_flush_ || in_flight_launches_.size() >= kMaxInFlightGpuLaunches) {
         pending_l2_flush_ = false;
@@ -6460,6 +6517,7 @@ mf_shared_status_v1 Session::pump_once() noexcept {
         .memory_active = memory_active,
         .flushed = true,
         .pinned_ids = {},
+        .bda_ro_entries = {},
     });
     return pending_completion_.has_value() ? MF_SHARED_WOULD_BLOCK : MF_SHARED_SUCCESS;
   }
