@@ -2413,6 +2413,7 @@ enum class GeneralStructuredKind {
   embedding_bwd_bf16,
   cast_f32_to_16b,
   add_inplace_cast_f32_to_16b,
+  add_cast_f32_to_16b,
   cast_16b_to_f32,
   mixed_bcast_bin,
   lpnorm_f32,
@@ -2804,6 +2805,16 @@ GeneralStructuredKind classify_general_structured_kernel(const compiler::Kernel&
       kernel.parameters[3].kind == ParameterKind::ScalarU32 &&
       kernel.parameters[4].kind == ParameterKind::ScalarU32) {
     return GeneralStructuredKind::add_inplace_cast_f32_to_16b;
+  }
+  if (kernel.name == "metaflux_general_add_cast_f32_to_16b" &&
+      kernel.parameters.size() == 6U &&
+      kernel.parameters[0].kind == ParameterKind::BufferU32 &&
+      kernel.parameters[1].kind == ParameterKind::BufferU32 &&
+      kernel.parameters[2].kind == ParameterKind::BufferU32 &&
+      kernel.parameters[3].kind == ParameterKind::BufferU32 &&
+      kernel.parameters[4].kind == ParameterKind::ScalarU32 &&
+      kernel.parameters[5].kind == ParameterKind::ScalarU32) {
+    return GeneralStructuredKind::add_cast_f32_to_16b;
   }
   if (kernel.name == "metaflux_general_mixed_bcast_bin" && kernel.parameters.size() == 16U &&
       kernel.parameters[0].kind == ParameterKind::BufferU32 &&
@@ -74118,23 +74129,31 @@ std::string build_general_cast_16b_spirv_mlir(const compiler::Kernel& kernel, bo
 }
 
 std::string build_general_add_inplace_cast_16b_spirv_mlir(
-    const compiler::Kernel& kernel, const std::array<std::uint32_t, 3>& workgroup_size) {
-  // Direct SPIR-V 1.6 Zero-LDS Dual-Output Add-In-Place + Cast (f32 -> f16 / bf16 RNE):
+    const compiler::Kernel& kernel, const std::array<std::uint32_t, 3>& workgroup_size,
+    bool out_of_place = false) {
+  // Direct SPIR-V 1.6 Zero-LDS Dual-Output Add (+ optional out-of-place) + Cast (f32 -> f16 / bf16 RNE):
   //   0 B LDS, <= 32 VGPRs, 0 spills, 16 SG/SIMD, 0 extra DRAM reads vs separate add + cast.
-  //   5-Param ABI (3 buffers + 2 scalars):
+  //   5-Param ABI (in-place, out_of_place=false):
   //     arg0 (Write, alias-free of d/b): dst_16b (i16/f16/bf16*)
   //     arg1 (Write, in_out):            d_f32   (f32*, updated in-place: d[i] = d[i] + b[i])
   //     arg2 (Read, non_writable):       b       (f32*, or 16b matching bit0 when bit3=1;
   //                                               aliasing d_f32 == b_f32 is safe, and
   //                                               dst_16b == b_16b is safe when bit3=1)
   //     arg3 (Scalar):                   count   (element count n)
-  //     arg4 (Scalar):                   flags:
+  //     arg4 (Scalar):                   flags
+  //   6-Param ABI (out-of-place, out_of_place=true, metaflux_general_add_cast_f32_to_16b):
+  //     arg0 (Write, alias-free of dst_f32/a): dst_16b (i16/f16/bf16*, safe to alias b_16b if bit3=1)
+  //     arg1 (Write):                          dst_f32 (f32*, safe to alias a_f32 or b_f32)
+  //     arg2 (Read, non_writable):             a_f32   (f32*)
+  //     arg3 (Read, non_writable):             b       (f32*, or 16b matching bit0 when bit3=1)
+  //     arg4 (Scalar):                         count   (element count n)
+  //     arg5 (Scalar):                         flags:
   //       bit 0 (0x1) = is_bf16  (0=f16 RNE, 1=bf16 RNE)
   //       bit 1 (0x2) = vec4     (count>>2 quads + exact scalar tail for count&3;
   //                               grid_x = (count + 511) / 512)
   //       bit 2 (0x4) = vec8     (count>>3 octets + exact scalar tail for count&7;
   //                               grid_x = (count + 1023) / 1024)
-  //       bit 3 (0x8) = b_is_16b (0=arg2 is f32 [default], 1=arg2 is 16b matching bit0)
+  //       bit 3 (0x8) = b_is_16b (0=b is f32 [default], 1=b is 16b matching bit0)
   //       (bits [2:1] == 0: auto Wave32 ShuffleXor pack if (count&3)==0, else scalar;
   //        grid_x = (count + 127) / 128)
   const std::string fn_sym = mlir_symbol(kernel.name);
@@ -74144,6 +74163,18 @@ std::string build_general_add_inplace_cast_16b_spirv_mlir(
   const char* const sbV2I = "!spirv.ptr<!spirv.struct<(!spirv.rtarray<vector<2xi32>, stride=8> [0])>, StorageBuffer>";
   const char* const sbV4I = "!spirv.ptr<!spirv.struct<(!spirv.rtarray<vector<4xi32>, stride=16> [0])>, StorageBuffer>";
   const char* const sbI32 = "!spirv.ptr<!spirv.struct<(i32 [0])>, StorageBuffer>";
+  const char* const c_arg = out_of_place ? "@arg4" : "@arg3";
+  const char* const f_arg = out_of_place ? "@arg5" : "@arg4";
+  const char* const srcA = out_of_place ? "%b2" : "%b1";
+  const char* const srcA_v4 = out_of_place ? "%b2_v4" : "%b1_v4";
+  const char* const srcB = out_of_place ? "%b3" : "%b2";
+  const char* const srcB_v4 = out_of_place ? "%b3_v4" : "%b2_v4";
+  const char* const srcB_i16 = out_of_place ? "%b3_i16" : "%b2_i16";
+  const char* const srcB_v2i = out_of_place ? "%b3_v2i" : "%b2_v2i";
+  const char* const srcB_v4i = out_of_place ? "%b3_v4i" : "%b2_v4i";
+  const char* const ap0 = out_of_place ? "%ap0_f" : "%dp0_f";
+  const char* const ap1 = out_of_place ? "%ap1_f" : "%dp1_f";
+  const char* const ap4 = out_of_place ? "%ap4_f" : "%dp4_f";
 
   std::ostringstream out;
   out << "spirv.module Logical Vulkan requires #spirv.vce<v1.6, ["
@@ -74158,15 +74189,27 @@ std::string build_general_add_inplace_cast_16b_spirv_mlir(
       << "  spirv.GlobalVariable @arg0_v2 bind(0, 0) : " << sbV2I << "\n"
       << "  spirv.GlobalVariable @arg0_v4 bind(0, 0) : " << sbV4I << "\n"
       << "  spirv.GlobalVariable @arg1 bind(0, 1) : " << sbF32 << "\n"
-      << "  spirv.GlobalVariable @arg1_v4 bind(0, 1) : " << sbV4F << "\n"
-      << "  spirv.GlobalVariable @arg2 bind(0, 2) {non_writable} : " << sbF32 << "\n"
-      << "  spirv.GlobalVariable @arg2_v4 bind(0, 2) {non_writable} : " << sbV4F << "\n"
-      << "  spirv.GlobalVariable @arg2_i16 bind(0, 2) {non_writable} : " << sbI16 << "\n"
-      << "  spirv.GlobalVariable @arg2_v2i bind(0, 2) {non_writable} : " << sbV2I << "\n"
-      << "  spirv.GlobalVariable @arg2_v4i bind(0, 2) {non_writable} : " << sbV4I << "\n"
-      << "  spirv.GlobalVariable @arg3 bind(0, 3) {non_writable, restrict} : " << sbI32 << "\n"
-      << "  spirv.GlobalVariable @arg4 bind(0, 4) {non_writable, restrict} : " << sbI32 << "\n"
-      << "  spirv.func " << fn_sym << "() \"None\" {\n"
+      << "  spirv.GlobalVariable @arg1_v4 bind(0, 1) : " << sbV4F << "\n";
+  if (out_of_place) {
+    out << "  spirv.GlobalVariable @arg2 bind(0, 2) {non_writable} : " << sbF32 << "\n"
+        << "  spirv.GlobalVariable @arg2_v4 bind(0, 2) {non_writable} : " << sbV4F << "\n"
+        << "  spirv.GlobalVariable @arg3 bind(0, 3) {non_writable} : " << sbF32 << "\n"
+        << "  spirv.GlobalVariable @arg3_v4 bind(0, 3) {non_writable} : " << sbV4F << "\n"
+        << "  spirv.GlobalVariable @arg3_i16 bind(0, 3) {non_writable} : " << sbI16 << "\n"
+        << "  spirv.GlobalVariable @arg3_v2i bind(0, 3) {non_writable} : " << sbV2I << "\n"
+        << "  spirv.GlobalVariable @arg3_v4i bind(0, 3) {non_writable} : " << sbV4I << "\n"
+        << "  spirv.GlobalVariable @arg4 bind(0, 4) {non_writable, restrict} : " << sbI32 << "\n"
+        << "  spirv.GlobalVariable @arg5 bind(0, 5) {non_writable, restrict} : " << sbI32 << "\n";
+  } else {
+    out << "  spirv.GlobalVariable @arg2 bind(0, 2) {non_writable} : " << sbF32 << "\n"
+        << "  spirv.GlobalVariable @arg2_v4 bind(0, 2) {non_writable} : " << sbV4F << "\n"
+        << "  spirv.GlobalVariable @arg2_i16 bind(0, 2) {non_writable} : " << sbI16 << "\n"
+        << "  spirv.GlobalVariable @arg2_v2i bind(0, 2) {non_writable} : " << sbV2I << "\n"
+        << "  spirv.GlobalVariable @arg2_v4i bind(0, 2) {non_writable} : " << sbV4I << "\n"
+        << "  spirv.GlobalVariable @arg3 bind(0, 3) {non_writable, restrict} : " << sbI32 << "\n"
+        << "  spirv.GlobalVariable @arg4 bind(0, 4) {non_writable, restrict} : " << sbI32 << "\n";
+  }
+  out << "  spirv.func " << fn_sym << "() \"None\" {\n"
       << "    %v_sp_f = spirv.Variable : !spirv.ptr<f32, Function>\n"
       << "    %v_sp_b = spirv.Variable : !spirv.ptr<f32, Function>\n"
       << "    %v_sp_w = spirv.Variable : !spirv.ptr<i32, Function>\n"
@@ -74190,12 +74233,12 @@ std::string build_general_add_inplace_cast_16b_spirv_mlir(
       << "    %wid = spirv.CompositeExtract %wid_v[0 : i32] : vector<3xi32>\n"
       << "    %wb = spirv.IMul %wid, %c_wgx : i32\n"
       << "    %gidx = spirv.IAdd %wb, %tid : i32\n"
-      << "    %p3 = spirv.mlir.addressof @arg3 : " << sbI32 << "\n"
-      << "    %p3_0 = spirv.AccessChain %p3[%c0] : " << sbI32 << ", i32 -> !spirv.ptr<i32, StorageBuffer>\n"
-      << "    %count = spirv.Load \"StorageBuffer\" %p3_0 : i32\n"
-      << "    %p4 = spirv.mlir.addressof @arg4 : " << sbI32 << "\n"
-      << "    %p4_0 = spirv.AccessChain %p4[%c0] : " << sbI32 << ", i32 -> !spirv.ptr<i32, StorageBuffer>\n"
-      << "    %flags = spirv.Load \"StorageBuffer\" %p4_0 : i32\n"
+      << "    %pc = spirv.mlir.addressof " << c_arg << " : " << sbI32 << "\n"
+      << "    %pc_0 = spirv.AccessChain %pc[%c0] : " << sbI32 << ", i32 -> !spirv.ptr<i32, StorageBuffer>\n"
+      << "    %count = spirv.Load \"StorageBuffer\" %pc_0 : i32\n"
+      << "    %pf = spirv.mlir.addressof " << f_arg << " : " << sbI32 << "\n"
+      << "    %pf_0 = spirv.AccessChain %pf[%c0] : " << sbI32 << ", i32 -> !spirv.ptr<i32, StorageBuffer>\n"
+      << "    %flags = spirv.Load \"StorageBuffer\" %pf_0 : i32\n"
       << "    %bf_b = spirv.BitwiseAnd %flags, %c1 : i32\n"
       << "    %is_bf = spirv.INotEqual %bf_b, %c0 : i32\n"
       << "    %v4_b = spirv.BitwiseAnd %flags, %c2 : i32\n"
@@ -74208,12 +74251,22 @@ std::string build_general_add_inplace_cast_16b_spirv_mlir(
       << "    %b0_v2 = spirv.mlir.addressof @arg0_v2 : " << sbV2I << "\n"
       << "    %b0_v4 = spirv.mlir.addressof @arg0_v4 : " << sbV4I << "\n"
       << "    %b1 = spirv.mlir.addressof @arg1 : " << sbF32 << "\n"
-      << "    %b1_v4 = spirv.mlir.addressof @arg1_v4 : " << sbV4F << "\n"
-      << "    %b2 = spirv.mlir.addressof @arg2 : " << sbF32 << "\n"
-      << "    %b2_v4 = spirv.mlir.addressof @arg2_v4 : " << sbV4F << "\n"
-      << "    %b2_i16 = spirv.mlir.addressof @arg2_i16 : " << sbI16 << "\n"
-      << "    %b2_v2i = spirv.mlir.addressof @arg2_v2i : " << sbV2I << "\n"
-      << "    %b2_v4i = spirv.mlir.addressof @arg2_v4i : " << sbV4I << "\n";
+      << "    %b1_v4 = spirv.mlir.addressof @arg1_v4 : " << sbV4F << "\n";
+  if (out_of_place) {
+    out << "    %b2 = spirv.mlir.addressof @arg2 : " << sbF32 << "\n"
+        << "    %b2_v4 = spirv.mlir.addressof @arg2_v4 : " << sbV4F << "\n"
+        << "    %b3 = spirv.mlir.addressof @arg3 : " << sbF32 << "\n"
+        << "    %b3_v4 = spirv.mlir.addressof @arg3_v4 : " << sbV4F << "\n"
+        << "    %b3_i16 = spirv.mlir.addressof @arg3_i16 : " << sbI16 << "\n"
+        << "    %b3_v2i = spirv.mlir.addressof @arg3_v2i : " << sbV2I << "\n"
+        << "    %b3_v4i = spirv.mlir.addressof @arg3_v4i : " << sbV4I << "\n";
+  } else {
+    out << "    %b2 = spirv.mlir.addressof @arg2 : " << sbF32 << "\n"
+        << "    %b2_v4 = spirv.mlir.addressof @arg2_v4 : " << sbV4F << "\n"
+        << "    %b2_i16 = spirv.mlir.addressof @arg2_i16 : " << sbI16 << "\n"
+        << "    %b2_v2i = spirv.mlir.addressof @arg2_v2i : " << sbV2I << "\n"
+        << "    %b2_v4i = spirv.mlir.addressof @arg2_v4i : " << sbV4I << "\n";
+  }
 
   auto emit_pack2_bf = [&](const std::string& t, const std::string& f0, const std::string& f1,
                            const std::string& out_w) {
@@ -74260,7 +74313,7 @@ std::string build_general_add_inplace_cast_16b_spirv_mlir(
     out << "          spirv.mlir.selection {\n"
         << "            spirv.BranchConditional %b_is_16, ^lb16_" << pfx << ", ^lb32_" << pfx << "\n"
         << "          ^lb16_" << pfx << ":\n"
-        << "            %lbp16_" << pfx << " = spirv.AccessChain %b2_i16[%c0, " << idx_ssa
+        << "            %lbp16_" << pfx << " = spirv.AccessChain " << srcB_i16 << "[%c0, " << idx_ssa
         << "] : " << sbI16 << ", i32, i32 -> !spirv.ptr<i16, StorageBuffer>\n"
         << "            %lbr16_" << pfx << " = spirv.Load \"StorageBuffer\" %lbp16_" << pfx << " : i16\n"
         << "            %lbu32_" << pfx << " = spirv.UConvert %lbr16_" << pfx << " : i16 to i32\n"
@@ -74272,7 +74325,7 @@ std::string build_general_add_inplace_cast_16b_spirv_mlir(
         << "            spirv.Store \"Function\" %v_sp_b, %lbs_" << pfx << " : f32\n"
         << "            spirv.Branch ^lbd_" << pfx << "\n"
         << "          ^lb32_" << pfx << ":\n"
-        << "            %lbp32_" << pfx << " = spirv.AccessChain %b2[%c0, " << idx_ssa
+        << "            %lbp32_" << pfx << " = spirv.AccessChain " << srcB << "[%c0, " << idx_ssa
         << "] : " << sbF32 << ", i32, i32 -> !spirv.ptr<f32, StorageBuffer>\n"
         << "            %lbv32_" << pfx << " = spirv.Load \"StorageBuffer\" %lbp32_" << pfx << " : f32\n"
         << "            spirv.Store \"Function\" %v_sp_b, %lbv32_" << pfx << " : f32\n"
@@ -74283,13 +74336,19 @@ std::string build_general_add_inplace_cast_16b_spirv_mlir(
         << "          " << out_ssa << " = spirv.Load \"Function\" %v_sp_b : f32\n";
   };
   auto emit_scalar_elem = [&](const std::string& pfx, const std::string& idx_ssa) {
-    out << "          %" << pfx << "_pa = spirv.AccessChain %b1[%c0, " << idx_ssa
+    out << "          %" << pfx << "_pa = spirv.AccessChain " << srcA << "[%c0, " << idx_ssa
         << "] : " << sbF32 << ", i32, i32 -> !spirv.ptr<f32, StorageBuffer>\n"
         << "          %" << pfx << "_da = spirv.Load \"StorageBuffer\" %" << pfx << "_pa : f32\n";
     emit_load_b_scalar(pfx, idx_ssa, "%" + pfx + "_db");
-    out << "          %" << pfx << "_sv = spirv.FAdd %" << pfx << "_da, %" << pfx << "_db : f32\n"
-        << "          spirv.Store \"StorageBuffer\" %" << pfx << "_pa, %" << pfx << "_sv : f32\n"
-        << "          %" << pfx << "_raw = spirv.Bitcast %" << pfx << "_sv : f32 to i32\n"
+    out << "          %" << pfx << "_sv = spirv.FAdd %" << pfx << "_da, %" << pfx << "_db : f32\n";
+    if (out_of_place) {
+      out << "          %" << pfx << "_dfp = spirv.AccessChain %b1[%c0, " << idx_ssa
+          << "] : " << sbF32 << ", i32, i32 -> !spirv.ptr<f32, StorageBuffer>\n"
+          << "          spirv.Store \"StorageBuffer\" %" << pfx << "_dfp, %" << pfx << "_sv : f32\n";
+    } else {
+      out << "          spirv.Store \"StorageBuffer\" %" << pfx << "_pa, %" << pfx << "_sv : f32\n";
+    }
+    out << "          %" << pfx << "_raw = spirv.Bitcast %" << pfx << "_sv : f32 to i32\n"
         << "          %" << pfx << "_sh = spirv.ShiftRightLogical %" << pfx << "_raw, %c16 : i32, i32\n"
         << "          %" << pfx << "_lsb = spirv.BitwiseAnd %" << pfx << "_sh, %c1 : i32\n"
         << "          %" << pfx << "_bi = spirv.IAdd %" << pfx << "_lsb, %c_7fff : i32\n"
@@ -74315,15 +74374,19 @@ std::string build_general_add_inplace_cast_16b_spirv_mlir(
       << "        %gi0 = spirv.ShiftLeftLogical %gidx, %c1 : i32, i32\n"
       << "        %gi1 = spirv.IAdd %gi0, %c1 : i32\n"
       << "        %dp0_f = spirv.AccessChain %b1_v4[%c0, %gi0] : " << sbV4F << ", i32, i32 -> !spirv.ptr<vector<4xf32>, StorageBuffer>\n"
-      << "        %dp1_f = spirv.AccessChain %b1_v4[%c0, %gi1] : " << sbV4F << ", i32, i32 -> !spirv.ptr<vector<4xf32>, StorageBuffer>\n"
-      << "        %dp8 = spirv.AccessChain %b0_v4[%c0, %gidx] : " << sbV4I << ", i32, i32 -> !spirv.ptr<vector<4xi32>, StorageBuffer>\n"
+      << "        %dp1_f = spirv.AccessChain %b1_v4[%c0, %gi1] : " << sbV4F << ", i32, i32 -> !spirv.ptr<vector<4xf32>, StorageBuffer>\n";
+  if (out_of_place) {
+    out << "        %ap0_f = spirv.AccessChain " << srcA_v4 << "[%c0, %gi0] : " << sbV4F << ", i32, i32 -> !spirv.ptr<vector<4xf32>, StorageBuffer>\n"
+        << "        %ap1_f = spirv.AccessChain " << srcA_v4 << "[%c0, %gi1] : " << sbV4F << ", i32, i32 -> !spirv.ptr<vector<4xf32>, StorageBuffer>\n";
+  }
+  out << "        %dp8 = spirv.AccessChain %b0_v4[%c0, %gidx] : " << sbV4I << ", i32, i32 -> !spirv.ptr<vector<4xi32>, StorageBuffer>\n"
       << "        spirv.mlir.selection {\n"
       << "          spirv.BranchConditional %b_is_16, ^v8_b16, ^v8_b32\n"
       << "        ^v8_b16:\n"
-      << "          %bp8_16 = spirv.AccessChain %b2_v4i[%c0, %gidx] : " << sbV4I << ", i32, i32 -> !spirv.ptr<vector<4xi32>, StorageBuffer>\n"
+      << "          %bp8_16 = spirv.AccessChain " << srcB_v4i << "[%c0, %gidx] : " << sbV4I << ", i32, i32 -> !spirv.ptr<vector<4xi32>, StorageBuffer>\n"
       << "          %bv8_16 = spirv.Load \"StorageBuffer\" %bp8_16 : vector<4xi32>\n"
-      << "          %dv0_16 = spirv.Load \"StorageBuffer\" %dp0_f : vector<4xf32>\n"
-      << "          %dv1_16 = spirv.Load \"StorageBuffer\" %dp1_f : vector<4xf32>\n"
+      << "          %dv0_16 = spirv.Load \"StorageBuffer\" " << ap0 << " : vector<4xf32>\n"
+      << "          %dv1_16 = spirv.Load \"StorageBuffer\" " << ap1 << " : vector<4xf32>\n"
       << "          spirv.mlir.selection {\n"
       << "            spirv.BranchConditional %is_bf, ^v8_16_bf, ^v8_16_hf\n";
   for (int bf_i = 1; bf_i >= 0; --bf_i) {
@@ -74367,10 +74430,10 @@ std::string build_general_add_inplace_cast_16b_spirv_mlir(
       << "          }\n"
       << "          spirv.Branch ^v8_bd\n"
       << "        ^v8_b32:\n"
-      << "        %bp0_f = spirv.AccessChain %b2_v4[%c0, %gi0] : " << sbV4F << ", i32, i32 -> !spirv.ptr<vector<4xf32>, StorageBuffer>\n"
-      << "        %bp1_f = spirv.AccessChain %b2_v4[%c0, %gi1] : " << sbV4F << ", i32, i32 -> !spirv.ptr<vector<4xf32>, StorageBuffer>\n"
-      << "        %dv0 = spirv.Load \"StorageBuffer\" %dp0_f : vector<4xf32>\n"
-      << "        %dv1 = spirv.Load \"StorageBuffer\" %dp1_f : vector<4xf32>\n"
+      << "        %bp0_f = spirv.AccessChain " << srcB_v4 << "[%c0, %gi0] : " << sbV4F << ", i32, i32 -> !spirv.ptr<vector<4xf32>, StorageBuffer>\n"
+      << "        %bp1_f = spirv.AccessChain " << srcB_v4 << "[%c0, %gi1] : " << sbV4F << ", i32, i32 -> !spirv.ptr<vector<4xf32>, StorageBuffer>\n"
+      << "        %dv0 = spirv.Load \"StorageBuffer\" " << ap0 << " : vector<4xf32>\n"
+      << "        %dv1 = spirv.Load \"StorageBuffer\" " << ap1 << " : vector<4xf32>\n"
       << "        %bv0 = spirv.Load \"StorageBuffer\" %bp0_f : vector<4xf32>\n"
       << "        %bv1 = spirv.Load \"StorageBuffer\" %bp1_f : vector<4xf32>\n"
       << "        %sv0 = spirv.FAdd %dv0, %bv0 : vector<4xf32>\n"
@@ -74444,13 +74507,16 @@ std::string build_general_add_inplace_cast_16b_spirv_mlir(
       << "        spirv.mlir.selection {\n"
       << "          spirv.BranchConditional %ok4, ^v4_go, ^v4_d\n"
       << "        ^v4_go:\n"
-      << "          %dp4_f = spirv.AccessChain %b1_v4[%c0, %gidx] : " << sbV4F << ", i32, i32 -> !spirv.ptr<vector<4xf32>, StorageBuffer>\n"
-      << "          %dv4 = spirv.Load \"StorageBuffer\" %dp4_f : vector<4xf32>\n"
+      << "          %dp4_f = spirv.AccessChain %b1_v4[%c0, %gidx] : " << sbV4F << ", i32, i32 -> !spirv.ptr<vector<4xf32>, StorageBuffer>\n";
+  if (out_of_place) {
+    out << "          %ap4_f = spirv.AccessChain " << srcA_v4 << "[%c0, %gidx] : " << sbV4F << ", i32, i32 -> !spirv.ptr<vector<4xf32>, StorageBuffer>\n";
+  }
+  out << "          %dv4 = spirv.Load \"StorageBuffer\" " << ap4 << " : vector<4xf32>\n"
       << "          %dp4 = spirv.AccessChain %b0_v2[%c0, %gidx] : " << sbV2I << ", i32, i32 -> !spirv.ptr<vector<2xi32>, StorageBuffer>\n"
       << "          spirv.mlir.selection {\n"
       << "            spirv.BranchConditional %b_is_16, ^v4_b16, ^v4_b32\n"
       << "          ^v4_b16:\n"
-      << "            %bp4_16 = spirv.AccessChain %b2_v2i[%c0, %gidx] : " << sbV2I << ", i32, i32 -> !spirv.ptr<vector<2xi32>, StorageBuffer>\n"
+      << "            %bp4_16 = spirv.AccessChain " << srcB_v2i << "[%c0, %gidx] : " << sbV2I << ", i32, i32 -> !spirv.ptr<vector<2xi32>, StorageBuffer>\n"
       << "            %bv4_16 = spirv.Load \"StorageBuffer\" %bp4_16 : vector<2xi32>\n"
       << "            %bw4_0 = spirv.CompositeExtract %bv4_16[0 : i32] : vector<2xi32>\n"
       << "            %bw4_1 = spirv.CompositeExtract %bv4_16[1 : i32] : vector<2xi32>\n"
@@ -74486,7 +74552,7 @@ std::string build_general_add_inplace_cast_16b_spirv_mlir(
       << "            }\n"
       << "            spirv.Branch ^v4_bd\n"
       << "          ^v4_b32:\n"
-      << "          %bp4_f = spirv.AccessChain %b2_v4[%c0, %gidx] : " << sbV4F << ", i32, i32 -> !spirv.ptr<vector<4xf32>, StorageBuffer>\n"
+      << "          %bp4_f = spirv.AccessChain " << srcB_v4 << "[%c0, %gidx] : " << sbV4F << ", i32, i32 -> !spirv.ptr<vector<4xf32>, StorageBuffer>\n"
       << "          %bv4 = spirv.Load \"StorageBuffer\" %bp4_f : vector<4xf32>\n"
       << "          %sv4 = spirv.FAdd %dv4, %bv4 : vector<4xf32>\n"
       << "          spirv.Store \"StorageBuffer\" %dp4_f, %sv4 : vector<4xf32>\n"
@@ -74552,12 +74618,17 @@ std::string build_general_add_inplace_cast_16b_spirv_mlir(
         << "          spirv.mlir.selection {\n"
         << "            spirv.BranchConditional %sp_in, ^sp_ld, ^sp_ldd\n"
         << "          ^sp_ld:\n"
-        << "            %sp_pa = spirv.AccessChain %b1[%c0, %gidx] : " << sbF32 << ", i32, i32 -> !spirv.ptr<f32, StorageBuffer>\n"
+        << "            %sp_pa = spirv.AccessChain " << srcA << "[%c0, %gidx] : " << sbF32 << ", i32, i32 -> !spirv.ptr<f32, StorageBuffer>\n"
         << "            %sp_da = spirv.Load \"StorageBuffer\" %sp_pa : f32\n";
     emit_load_b_scalar("sp", "%gidx", "%sp_db");
-    out << "            %sp_sv = spirv.FAdd %sp_da, %sp_db : f32\n"
-        << "            spirv.Store \"StorageBuffer\" %sp_pa, %sp_sv : f32\n"
-        << "            spirv.Store \"Function\" %v_sp_f, %sp_sv : f32\n"
+    out << "            %sp_sv = spirv.FAdd %sp_da, %sp_db : f32\n";
+    if (out_of_place) {
+      out << "            %sp_dfp = spirv.AccessChain %b1[%c0, %gidx] : " << sbF32 << ", i32, i32 -> !spirv.ptr<f32, StorageBuffer>\n"
+          << "            spirv.Store \"StorageBuffer\" %sp_dfp, %sp_sv : f32\n";
+    } else {
+      out << "            spirv.Store \"StorageBuffer\" %sp_pa, %sp_sv : f32\n";
+    }
+    out << "            spirv.Store \"Function\" %v_sp_f, %sp_sv : f32\n"
         << "            spirv.Branch ^sp_ldd\n"
         << "          ^sp_ldd:\n"
         << "            spirv.mlir.merge\n"
@@ -74624,7 +74695,9 @@ std::string build_general_add_inplace_cast_16b_spirv_mlir(
       << "  }\n"
       << "  spirv.EntryPoint \"GLCompute\" " << fn_sym
       << ", @__builtin_var_LocalInvocationId__, @__builtin_var_WorkgroupId__, "
-      << "@arg0, @arg0_v2, @arg0_v4, @arg1, @arg1_v4, @arg2, @arg2_v4, @arg2_i16, @arg2_v2i, @arg2_v4i, @arg3, @arg4\n"
+      << (out_of_place
+              ? "@arg0, @arg0_v2, @arg0_v4, @arg1, @arg1_v4, @arg2, @arg2_v4, @arg3, @arg3_v4, @arg3_i16, @arg3_v2i, @arg3_v4i, @arg4, @arg5\n"
+              : "@arg0, @arg0_v2, @arg0_v4, @arg1, @arg1_v4, @arg2, @arg2_v4, @arg2_i16, @arg2_v2i, @arg2_v4i, @arg3, @arg4\n")
       << "  spirv.ExecutionMode " << fn_sym << " \"LocalSize\", " << workgroup_size[0] << ", "
       << workgroup_size[1] << ", " << workgroup_size[2] << "\n"
       << "}\n";
@@ -85708,6 +85781,9 @@ LoweringResult emit_general_structured_spirv(const compiler::Kernel& kernel,
   const bool direct_add_inplace_cast_16b =
       kind == GeneralStructuredKind::add_inplace_cast_f32_to_16b &&
       workgroup_size[1] == 1U && workgroup_size[2] == 1U;
+  const bool direct_add_cast_16b =
+      kind == GeneralStructuredKind::add_cast_f32_to_16b &&
+      workgroup_size[1] == 1U && workgroup_size[2] == 1U;
   const bool direct_amp_gradscaler_f32 =
       kind == GeneralStructuredKind::amp_gradscaler_f32 &&
       workgroup_size[1] == 1U && workgroup_size[2] == 1U;
@@ -85764,7 +85840,7 @@ LoweringResult emit_general_structured_spirv(const compiler::Kernel& kernel,
       direct_norm_bwd_d1024 || direct_norm_bwd_col || direct_softmax ||
       direct_softmax_bwd || direct_nll_loss || direct_norm_bwd ||
       direct_rnn_cell || direct_cdist || direct_silu_f32 || direct_act ||
-      direct_cast_16b || direct_add_inplace_cast_16b || direct_amp_gradscaler_f32 || direct_amp_gradscaler_bda || direct_sqrt_div_add || direct_strided_copy || direct_elem_16b ||
+      direct_cast_16b || direct_add_inplace_cast_16b || direct_add_cast_16b || direct_amp_gradscaler_f32 || direct_amp_gradscaler_bda || direct_sqrt_div_add || direct_strided_copy || direct_elem_16b ||
       direct_gemv_decode || direct_cublas_trsm_f32 ||
       direct_embedding_bwd || direct_embedding_bag_w || direct_embed_bwd_sorted ||
       direct_cublas_getrf_getrs_f32 ||
@@ -85801,7 +85877,9 @@ LoweringResult emit_general_structured_spirv(const compiler::Kernel& kernel,
             ? build_general_cast_16b_spirv_mlir(
                   kernel, kind == GeneralStructuredKind::cast_f32_to_16b, workgroup_size)
             : (direct_add_inplace_cast_16b
-            ? build_general_add_inplace_cast_16b_spirv_mlir(kernel, workgroup_size)
+            ? build_general_add_inplace_cast_16b_spirv_mlir(kernel, workgroup_size, false)
+            : (direct_add_cast_16b
+            ? build_general_add_inplace_cast_16b_spirv_mlir(kernel, workgroup_size, true)
             : (direct_amp_gradscaler_f32
             ? build_general_amp_gradscaler_f32_spirv_mlir(kernel, workgroup_size)
             : (direct_amp_gradscaler_bda
@@ -85911,7 +85989,7 @@ LoweringResult emit_general_structured_spirv(const compiler::Kernel& kernel,
                                                                                                                                   kind == GeneralStructuredKind::gemm_bf16 ||
                                                                                                                                       kind == GeneralStructuredKind::gemm_bias_bf16,
                                                                                                                                       kind == GeneralStructuredKind::gemm_bias_f32 ||
-                                                                                                                                      kind == GeneralStructuredKind::gemm_bias_bf16))))))))))))))))))))))))))))))))))))))))))))))));
+                                                                                                                                      kind == GeneralStructuredKind::gemm_bias_bf16)))))))))))))))))))))))))))))))))))))))))))))))));
       mlir::DialectRegistry registry;
       registry.insert<mlir::spirv::SPIRVDialect>();
       mlir::MLIRContext context(registry);
@@ -85961,7 +86039,7 @@ LoweringResult emit_general_structured_spirv(const compiler::Kernel& kernel,
       apply_general_binding_roles(kernel, *module);
       if (direct_fmha_fwd || direct_fmha_fwd_coopmat || direct_fmha_fwd_coopmat_d64 ||
           direct_pool2d || direct_rng || direct_topk || direct_nll_loss || direct_norm_bwd ||
-          direct_amp_gradscaler_f32 || direct_add_inplace_cast_16b) {
+          direct_amp_gradscaler_f32 || direct_add_inplace_cast_16b || direct_add_cast_16b) {
         module->reflection.argument_roles[1] = kBindingRoleWrite;
       }
       if (direct_fmha_bwd_coopmat || direct_fmha_bwd_coopmat_d64 ||
