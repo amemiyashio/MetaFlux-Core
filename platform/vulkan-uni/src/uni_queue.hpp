@@ -3,6 +3,7 @@
 #include "uni_device.hpp"
 #include "uni_memory.hpp"
 #include "uni_pipeline.hpp"
+#include "uni_wait_profile.hpp"
 
 #include <array>
 #include <cstdint>
@@ -313,21 +314,8 @@ private:
   std::atomic<std::uint32_t> inter_batch_pace_us_{0U};
   bool force_barrier_ = false;
   bool host_visible_dirty_ = false;
-  struct WaitProfile {
-    std::uint32_t key = 0U;
-    std::uint32_t streak = 0U;
-    std::uint32_t oversleeps = 0U;
-    std::uint64_t ema_ns = 0U;
-    std::uint64_t last_use = 0U;
-  };
-  static constexpr std::size_t kWaitProfileSlots = 8U;
-
   bool adaptive_wait_ = true;
-  std::uint32_t dispatches_since_sync_ = 0U;
-  bool had_copy_since_sync_ = false;
-  bool had_graph_since_sync_ = false;
-  std::uint64_t wait_profile_tick_ = 0U;
-  std::array<WaitProfile, kWaitProfileSlots> wait_profiles_{};
+  WaitProfileTracker wait_tracker_{};
   std::uint64_t next_timeline_ = 1U;
   std::uint64_t last_recorded_timeline_ = 0U;
   std::uint64_t submitted_timeline_ = 0U;

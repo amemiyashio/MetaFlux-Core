@@ -573,7 +573,7 @@ mf_backend_status_v1 UniQueue::prepare_active_slot_locked(std::uint64_t timeline
   auto& slot = slots_[active_slot_];
   if (slot.pending_timeline > retired_timeline_) {
     // Retire ring-wrap slot directly via timeline semaphore without disturbing
-    // dispatches_since_sync_ or wait_profiles_ belonging to the active batch.
+    // wait_tracker_ state belonging to the active batch.
     const auto ret_st = ensure_retired_locked(slot.pending_timeline, kDefaultTimeoutNs);
     if (ret_st != MF_BACKEND_SUCCESS) {
       return ret_st;
@@ -1225,7 +1225,8 @@ mf_backend_status_v1 UniQueue::record_dispatch(const UniPipeline& pipeline,
 
   d.cmd_dispatch(cur_slot.cmd, launch.grid[0], launch.grid[1], launch.grid[2]);
   ++cur_slot.dispatch_count;
-  ++dispatches_since_sync_;
+  wait_tracker_.record_dispatch(reinterpret_cast<std::uintptr_t>(pipeline.handle()),
+                                launch.grid[0], launch.grid[1], launch.grid[2]);
   last_recorded_timeline_ = cur_slot.pending_timeline;
   if (out_timeline != nullptr) {
     *out_timeline = cur_slot.pending_timeline;
@@ -1326,7 +1327,7 @@ mf_backend_status_v1 UniQueue::record_raw_bda_dispatch(const UniPipeline& pipeli
   }
   d.cmd_dispatch(slot.cmd, gx, gy, gz);
   ++slot.dispatch_count;
-  ++dispatches_since_sync_;
+  wait_tracker_.record_dispatch(reinterpret_cast<std::uintptr_t>(pipeline.handle()), gx, gy, gz);
   last_recorded_timeline_ = slot.pending_timeline;
   device_.committed_work_items.fetch_add(1U, std::memory_order_relaxed);
 
@@ -1408,7 +1409,7 @@ mf_backend_status_v1 UniQueue::record_buffer_copy(VkBuffer src_buffer, VkDeviceS
   check_copy_hazard(slot.cmd, slot.hazard, slot.dispatch_count);
   device_.ddisp().cmd_copy_buffer(slot.cmd, src_buffer, dst_buffer, 1U, &region);
   ++slot.dispatch_count;
-  had_copy_since_sync_ = true;
+  wait_tracker_.record_copy();
   last_recorded_timeline_ = slot.pending_timeline;
   if (out_timeline != nullptr) {
     *out_timeline = slot.pending_timeline;
@@ -1627,8 +1628,8 @@ mf_backend_status_v1 UniQueue::replay_graph(const UniGraph& graph,
 
   pending_graphs_[pending_graph_count_++] = chosen_cmd;
   pending_graph_dispatches_ += graph.dispatch_count;
-  dispatches_since_sync_ += graph.dispatch_count;
-  had_graph_since_sync_ = true;
+  // Fold graph.cmd (not chosen_cmd) so ping-pong halves share the same wait profile.
+  wait_tracker_.record_graph(reinterpret_cast<std::uintptr_t>(graph.cmd), graph.dispatch_count);
   last_recorded_timeline_ = pending_graph_timeline_;
   if (out_timeline != nullptr) {
     *out_timeline = pending_graph_timeline_;
@@ -1862,12 +1863,7 @@ mf_backend_status_v1 UniQueue::wait_timeline_locked(std::uint64_t target_timelin
     return MF_BACKEND_INVALID_ARGUMENT;
   }
 
-  const std::uint32_t batch_key = (dispatches_since_sync_ << 2U) |
-                                  (had_graph_since_sync_ ? 2U : 0U) |
-                                  (had_copy_since_sync_ ? 1U : 0U);
-  dispatches_since_sync_ = 0U;
-  had_copy_since_sync_ = false;
-  had_graph_since_sync_ = false;
+  const std::uint64_t batch_key = wait_tracker_.consume_batch_key();
 
   const bool can_use_host_fence = (fence_mapped_ != nullptr && !host_visible_dirty_);
   if (can_use_host_fence) {
@@ -1883,38 +1879,12 @@ mf_backend_status_v1 UniQueue::wait_timeline_locked(std::uint64_t target_timelin
   const std::uint32_t cur_spin_us = spin_us_.load(std::memory_order_relaxed);
   const auto wait_t0 = std::chrono::steady_clock::now();
   const bool use_adaptive = adaptive_wait_ && can_use_host_fence && cur_spin_us > 0U &&
-                            cur_spin_us < 1500U && eff_timeout >= 1000000ULL && batch_key != 0U;
+                            cur_spin_us < 1500U && eff_timeout >= 1000000ULL && batch_key != 0ULL;
 
   // Per-batch-shape EWMA lookup (e.g. Layer 0 ~0.35ms, Layers 1..27 ~1.6ms, lm_head ~6.3ms,
-  // logits D2H ~0.1ms, UniGraph ~50ms) so heterogenous sync points never clobber each other!
-  WaitProfile* prof = nullptr;
-  if (use_adaptive) {
-    const std::uint64_t tick = ++wait_profile_tick_;
-    std::size_t victim = 0U;
-    std::uint64_t oldest = UINT64_MAX;
-    for (std::size_t i = 0U; i < kWaitProfileSlots; ++i) {
-      if (wait_profiles_[i].key == batch_key) {
-        prof = &wait_profiles_[i];
-        prof->last_use = tick;
-        break;
-      }
-      if (wait_profiles_[i].key == 0U && oldest != 0U) {
-        victim = i;
-        oldest = 0U;
-      } else if (wait_profiles_[i].last_use < oldest) {
-        victim = i;
-        oldest = wait_profiles_[i].last_use;
-      }
-    }
-    if (prof == nullptr) {
-      prof = &wait_profiles_[victim];
-      prof->key = batch_key;
-      prof->streak = 0U;
-      prof->oversleeps = 0U;
-      prof->ema_ns = 0U;
-      prof->last_use = tick;
-    }
-  }
+  // fused_adamw ~6ms vs step_add ~0.3ms, logits D2H ~0.1ms, UniGraph ~50ms) so heterogenous
+  // sync points with matching dispatch counts never clobber each other!
+  WaitProfile* prof = use_adaptive ? &wait_tracker_.lookup_or_insert(batch_key) : nullptr;
 
   auto update_wait_ema = [&](std::uint64_t dt_ns, bool overslept, bool after_presleep_wait) {
     if (prof == nullptr) {
@@ -1952,7 +1922,7 @@ mf_backend_status_v1 UniQueue::wait_timeline_locked(std::uint64_t target_timelin
     std::uint64_t spin_ns =
         std::min<std::uint64_t>(static_cast<std::uint64_t>(cur_spin_us) * 1000ULL, eff_timeout);
     if (prof != nullptr && prof->streak >= 3U) {
-      const bool is_steady_graph = ((batch_key & 2U) != 0U);
+      const bool is_steady_graph = ((batch_key & 2ULL) != 0ULL);
       const std::uint64_t presleep_max_ns = is_steady_graph ? 100000000ULL : 10000000ULL;
       if (prof->ema_ns >= 500000ULL && prof->ema_ns <= presleep_max_ns) {
         // Adaptive sleep-then-spin for steady 0.5-10 ms GPU batches (NVMe-Paged layers ~1.6 ms,

@@ -6,6 +6,10 @@ target_link_libraries(
     MetaFlux::ComputeVulkanUni
     MetaFlux::BackendPluginApi
 )
+target_include_directories(
+  metaflux_platform_vulkan_uni_unit_test
+  PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../src"
+)
 metaflux_configure_target(metaflux_platform_vulkan_uni_unit_test CXX)
 
 add_test(

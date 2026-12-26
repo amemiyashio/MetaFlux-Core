@@ -5,6 +5,7 @@
 #include "metaflux/backend/api.h"
 #include "metaflux/compute/vulkan_uni/spirv_kernels_blob.hpp"
 #include "metaflux/platform/vulkan_uni.h"
+#include "uni_wait_profile.hpp"
 
 #include <unistd.h>
 
@@ -1037,7 +1038,109 @@ void run_tier_roundtrip(const mf_backend_api_v1* api, const mf_backend_vulkan_un
 
 } // namespace
 
+void test_wait_profile_keys() {
+  using metaflux::platform::vulkan_uni::WaitProfile;
+  using metaflux::platform::vulkan_uni::WaitProfileTracker;
+
+  WaitProfileTracker t{};
+  assert(t.consume_batch_key() == 0ULL);
+
+  // Batch 153 regression: distinct pipelines with identical dispatches_since_sync == 1
+  // (e.g. fused_adamw vs state_step += 1) must produce distinct keys and isolated slots.
+  constexpr std::uint64_t kAdamwPipe = UINT64_C(0x000055AA10001000);
+  constexpr std::uint64_t kStepAddPipe = UINT64_C(0x000055AA10002000);
+  t.record_dispatch(kAdamwPipe, 148U, 1U, 1U);
+  const std::uint64_t key_adamw = t.consume_batch_key();
+  assert(t.dispatches_since_sync == 0U && t.dispatch_sig_since_sync == 0U &&
+         !t.had_copy_since_sync && !t.had_graph_since_sync);
+  t.record_dispatch(kStepAddPipe, 148U, 1U, 1U);
+  const std::uint64_t key_step_add = t.consume_batch_key();
+  assert(key_adamw != 0ULL && key_step_add != 0ULL);
+  assert((key_adamw & 3ULL) == 0ULL && (key_step_add & 3ULL) == 0ULL);
+  assert(key_adamw != key_step_add);
+
+  WaitProfile& prof_adamw = t.lookup_or_insert(key_adamw);
+  prof_adamw.ema_ns = 6000000ULL;
+  prof_adamw.streak = 8U;
+  WaitProfile& prof_step_add = t.lookup_or_insert(key_step_add);
+  assert(&prof_step_add != &prof_adamw);
+  assert(prof_step_add.ema_ns == 0ULL && prof_step_add.streak == 0U);
+  prof_step_add.ema_ns = 300000ULL;
+  prof_step_add.streak = 2U;
+  // Re-lookup preserves both independent profiles without cross-poisoning.
+  assert(t.lookup_or_insert(key_adamw).ema_ns == 6000000ULL);
+  assert(t.lookup_or_insert(key_step_add).ema_ns == 300000ULL);
+
+  // Identical pipeline with different grid dimensions must also get distinct keys.
+  t.record_dispatch(kAdamwPipe, 148U, 1U, 1U);
+  const std::uint64_t k_gx148 = t.consume_batch_key();
+  t.record_dispatch(kAdamwPipe, 2U, 1U, 1U);
+  const std::uint64_t k_gx2 = t.consume_batch_key();
+  t.record_dispatch(kAdamwPipe, 1U, 2U, 1U);
+  const std::uint64_t k_gy2 = t.consume_batch_key();
+  t.record_dispatch(kAdamwPipe, 1U, 1U, 2U);
+  const std::uint64_t k_gz2 = t.consume_batch_key();
+  assert(k_gx148 != k_gx2 && k_gx2 != k_gy2 && k_gy2 != k_gz2 && k_gx2 != k_gz2);
+
+  // High-bit pointer differences must survive into batch_key.
+  t.record_dispatch(UINT64_C(0x1000000000001000), 1U, 1U, 1U);
+  const std::uint64_t k_hi_a = t.consume_batch_key();
+  t.record_dispatch(UINT64_C(0x2000000000001000), 1U, 1U, 1U);
+  const std::uint64_t k_hi_b = t.consume_batch_key();
+  assert(k_hi_a != k_hi_b);
+
+  // Multi-dispatch signature is order-sensitive and preserves copy/graph flag bits.
+  t.record_dispatch(kAdamwPipe, 4U, 1U, 1U);
+  t.record_dispatch(kStepAddPipe, 2U, 1U, 1U);
+  const std::uint64_t k_ab = t.consume_batch_key();
+  t.record_dispatch(kStepAddPipe, 2U, 1U, 1U);
+  t.record_dispatch(kAdamwPipe, 4U, 1U, 1U);
+  const std::uint64_t k_ba = t.consume_batch_key();
+  assert(k_ab != k_ba);
+
+  t.record_copy();
+  const std::uint64_t k_copy = t.consume_batch_key();
+  assert((k_copy & 1ULL) != 0ULL && (k_copy & 2ULL) == 0ULL);
+
+  // Distinct graphs set bit 1 and get distinct keys; same graph.cmd maps to the same key.
+  t.record_graph(UINT64_C(0x000055AA20001000), 4U);
+  const std::uint64_t k_g1 = t.consume_batch_key();
+  t.record_graph(UINT64_C(0x000055AA20001000), 4U);
+  const std::uint64_t k_g1_repeat = t.consume_batch_key();
+  t.record_graph(UINT64_C(0x000055AA20002000), 4U);
+  const std::uint64_t k_g2 = t.consume_batch_key();
+  assert((k_g1 & 2ULL) != 0ULL && (k_g1 & 1ULL) == 0ULL);
+  assert(k_g1 == k_g1_repeat && k_g1 != k_g2);
+
+  // All 16 slots coexist without eviction; a 17th key evicts only the LRU slot.
+  WaitProfileTracker lru{};
+  std::array<std::uint64_t, WaitProfileTracker::kSlots + 1U> keys{};
+  for (std::size_t i = 0U; i < keys.size(); ++i) {
+    lru.record_dispatch(kAdamwPipe + static_cast<std::uint64_t>(i) * 64ULL, 1U, 1U, 1U);
+    keys[i] = lru.consume_batch_key();
+  }
+  for (std::size_t i = 0U; i < WaitProfileTracker::kSlots; ++i) {
+    WaitProfile& p = lru.lookup_or_insert(keys[i]);
+    p.ema_ns = 100000ULL + static_cast<std::uint64_t>(i) * 10000ULL;
+  }
+  for (std::size_t i = 0U; i < WaitProfileTracker::kSlots; ++i) {
+    assert(lru.lookup_or_insert(keys[i]).ema_ns ==
+           100000ULL + static_cast<std::uint64_t>(i) * 10000ULL);
+  }
+  // keys[0] is now LRU; inserting keys[16] must evict keys[0] and keep keys[1..15].
+  WaitProfile& p_new = lru.lookup_or_insert(keys[WaitProfileTracker::kSlots]);
+  assert(p_new.ema_ns == 0ULL);
+  p_new.ema_ns = 999999ULL;
+  for (std::size_t i = 1U; i < WaitProfileTracker::kSlots; ++i) {
+    assert(lru.lookup_or_insert(keys[i]).ema_ns ==
+           100000ULL + static_cast<std::uint64_t>(i) * 10000ULL);
+  }
+  assert(lru.lookup_or_insert(keys[WaitProfileTracker::kSlots]).ema_ns == 999999ULL);
+}
+
 int main() {
+  test_wait_profile_keys();
+
   const mf_backend_api_v1* api = mf_platform_vulkan_uni_get_api_v1();
   assert(api != nullptr);
   assert(mf_backend_api_validate_v1(
