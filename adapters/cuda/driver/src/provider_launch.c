@@ -23012,14 +23012,14 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
               /* Fast O(M*N) dim-0 sum (e.g. Linear bias.grad [2048, 768..3072]->[768..3072]):
                  general-reduce-strided accumulates scalar-per-col in f64 (~9.5 GB/s on 24 WGs)
                  and stores 16-bit elements on mixed fp16/bf16->fp32 reductions.
-                 Route contiguous [M, N].sum(dim=0) (same-dtype OR mixed fp16/bf16->fp32 with
-                 N%4==0) to general-norm-bwd mode 7 (hmask=2 | dy_16b, ^do_db_only coalesced path). */
+                 Route contiguous [M, N].sum(dim=0) (same-dtype OR mixed fp16/bf16->fp32) to
+                 general-norm-bwd mode 7 (^do_db_only coalesced path; direct hmask=6/10 for mixed
+                 fp16/bf16->fp32 when N%4==0 and src is aligned, scratch-cast fallback for odd N
+                 or unaligned src). */
               const int is_mixed_f32_dst =
                   ((red_dt == UINT32_C(1) || red_dt == UINT32_C(2)) &&
                    out_dst_all[0] == UINT32_C(2) &&
                    dst_max == (uint64_t)(num_outputs - UINT32_C(1)) * UINT64_C(2) &&
-                   (num_outputs & UINT32_C(3)) == UINT32_C(0) &&
-                   (r_src & UINT64_C(7)) == UINT64_C(0) &&
                    (r_dst & UINT64_C(3)) == UINT64_C(0))
                       ? 1
                       : 0;
@@ -23040,15 +23040,84 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
                       (uint64_t)num_outputs *
                           (is_mixed_f32_dst != 0 ? UINT64_C(4) : (uint64_t)red_eb),
                       r_src, (uint64_t)num_inputs * (uint64_t)num_outputs * (uint64_t)red_eb) == 0) {
-                /* Batch 137 / B154 W3: Route FP16/BF16/FP32 contiguous [M, N].sum(dim=0)
-                   to mode 7 (hmask=2, ^do_db_only 128-bit coalesced fast path). For mixed
-                   FP16/BF16 -> FP32 bias.grad, cast 16b->f32 into scratch then run mode 7
-                   hmask=2 (~21 ms vs 35.6 ms dy_16b / 42.8 ms general-reduce-strided, and
-                   exact FP32 output instead of truncated 16-bit elements). */
+                /* Batch 137 / B156 W3: Route FP16/BF16/FP32 contiguous [M, N].sum(dim=0)
+                   to mode 7 (^do_db_only). Mixed FP16/BF16 -> FP32 routes directly to
+                   general-norm-bwd-f32 mode 7 hmask=6 (f16) / 10 (bf16) (^dbo_v8_dy16 128-bit
+                   when N%8==0 & 16B-aligned, ^dbo_v4 when N%8==4 & 8B-aligned) with 0 scratch
+                   cast; odd N / unaligned src falls back to cast_16b_to_f32 + mode 7 hmask=2. */
                 CUdeviceptr nb_stats = (CUdeviceptr)0;
                 uint32_t nb_fill_words = UINT32_C(0);
                 if (is_mixed_f32_dst != 0) {
                   const uint32_t ec_tot = num_inputs * num_outputs;
+                  const uint64_t src_al_mask =
+                      ((num_outputs & UINT32_C(7)) == UINT32_C(0)) ? UINT64_C(15) : UINT64_C(7);
+                  if ((num_outputs & UINT32_C(3)) == UINT32_C(0) &&
+                      (r_src & src_al_mask) == UINT64_C(0) &&
+                      mf_cuda_bn_scratch_locked(context_index, context,
+                                                (size_t)num_inputs * (size_t)8,
+                                                &nb_stats) == CUDA_SUCCESS &&
+                      mf_adam_ranges_overlap((uint64_t)nb_stats,
+                                             (uint64_t)num_inputs * UINT64_C(8), r_dst,
+                                             (uint64_t)num_outputs * UINT64_C(4)) == 0 &&
+                      mf_adam_ranges_overlap((uint64_t)nb_stats,
+                                             (uint64_t)num_inputs * UINT64_C(8), r_src,
+                                             (uint64_t)ec_tot * UINT64_C(2)) == 0) {
+                    const uint32_t dy_flag =
+                        (red_dt == UINT32_C(1)) ? UINT32_C(0x08) : UINT32_C(0x04);
+                    normalized_pointers[0] = (CUdeviceptr)r_dst;
+                    normalized_pointers[1] = (CUdeviceptr)r_dst;
+                    normalized_pointers[2] = (CUdeviceptr)r_src;
+                    normalized_pointers[3] = (CUdeviceptr)r_src;
+                    normalized_pointers[4] = nb_stats;
+                    for (uint32_t bi = UINT32_C(0); bi < UINT32_C(5); ++bi) {
+                      normalized_parameters[bi] = &normalized_pointers[bi];
+                    }
+                    normalized_buffer_count = UINT32_C(5);
+                    normalized_output_element_size = UINT32_C(2);
+                    normalized_input_element_size = UINT32_C(2);
+                    normalized_write_mask = UINT32_C(3);
+                    normalized_output_read = UINT32_C(0);
+                    normalized_overwrite_all_mask = UINT32_C(3);
+                    normalized_buffer_element_counts[0] = num_outputs * UINT32_C(2);
+                    normalized_buffer_element_counts[1] = num_outputs * UINT32_C(2);
+                    normalized_buffer_element_counts[2] = ec_tot;
+                    normalized_buffer_element_counts[3] = ec_tot;
+                    normalized_buffer_element_counts[4] = num_inputs * UINT32_C(4);
+                    normalized_element_count_index = UINT32_C(5);
+                    normalized_kinds[5] = MF_CUDA_NORMALIZED_KIND_U32;
+                    normalized_scalars[5] = (uint64_t)num_inputs;
+                    normalized_parameters[5] = &normalized_scalars[5];
+                    normalized_kinds[6] = MF_CUDA_NORMALIZED_KIND_U32;
+                    normalized_scalars[6] = (uint64_t)num_outputs;
+                    normalized_parameters[6] = &normalized_scalars[6];
+                    normalized_kinds[7] = MF_CUDA_NORMALIZED_KIND_F32;
+                    normalized_scalars[7] = UINT64_C(0);
+                    normalized_parameters[7] = &normalized_scalars[7];
+                    normalized_kinds[8] = MF_CUDA_NORMALIZED_KIND_U32;
+                    normalized_scalars[8] = (uint64_t)(UINT32_C(2) | dy_flag);
+                    normalized_parameters[8] = &normalized_scalars[8];
+                    normalized_kinds[9] = MF_CUDA_NORMALIZED_KIND_U32;
+                    normalized_scalars[9] = UINT64_C(7);
+                    normalized_parameters[9] = &normalized_scalars[9];
+                    normalized_entry_total = UINT32_C(10);
+                    block_x = UINT32_C(128);
+                    block_y = UINT32_C(1);
+                    grid_x = (num_outputs + UINT32_C(127)) / UINT32_C(128);
+                    grid_y = UINT32_C(1);
+                    shared_memory_bytes = UINT32_C(0);
+                    module_record = &mf_cuda_global.modules[function_record->aux];
+                    result = mf_cuda_materialize_pytorch_baseline_locked(
+                        module_record, MF_CLIENT_KERNEL_REQUEST_OPERATION_LAYERNORM_F32_V1,
+                        mf_pytorch_baseline_general_norm_bwd_f32_ptx,
+                        sizeof(mf_pytorch_baseline_general_norm_bwd_f32_ptx) - 1U,
+                        "general-norm-bwd-f32");
+                    if (result != CUDA_SUCCESS) {
+                      mf_cuda_queue_unlock();
+                      return result;
+                    }
+                    kernel_parameters = normalized_parameters;
+                    goto daemon_launch;
+                  }
                   const size_t sc_f32_b =
                       ((((size_t)ec_tot * (size_t)4) + (size_t)255) & ~(size_t)255);
                   CUdeviceptr sc_f32 = (CUdeviceptr)0;
@@ -37088,10 +37157,14 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
     mf_route_id = UINT32_C(92);
     if (kernel_name[0] != '\0' &&
         (strstr(kernel_name, "layer_norm_grad_input_kernel_vectorizedIff") != (char*)0 ||
+         strstr(kernel_name, "layer_norm_grad_input_kernelIff") != (char*)0 ||
          strstr(kernel_name, "GammaBetaBackwardCUDAKernelTemplateIff") != (char*)0 ||
          strstr(kernel_name, "layer_norm_grad_input_kernel_vectorizedIN3c104HalfEf") != (char*)0 ||
+         strstr(kernel_name, "layer_norm_grad_input_kernelIN3c104HalfEf") != (char*)0 ||
          strstr(kernel_name, "GammaBetaBackwardCUDAKernelTemplateIN3c104HalfEf") != (char*)0 ||
-         strstr(kernel_name, "layer_norm_grad_input_kernel_vectorizedIN3c108BFloat16Ef") != (char*)0 ||
+         strstr(kernel_name, "layer_norm_grad_input_kernel_vectorizedIN3c108BFloat16Ef") !=
+             (char*)0 ||
+         strstr(kernel_name, "layer_norm_grad_input_kernelIN3c108BFloat16Ef") != (char*)0 ||
          strstr(kernel_name, "GammaBetaBackwardCUDAKernelTemplateIN3c108BFloat16Ef") != (char*)0) &&
         kernel_parameters[0] != (void*)0 && kernel_parameters[1] != (void*)0 &&
         kernel_parameters[2] != (void*)0 && kernel_parameters[3] != (void*)0 &&
