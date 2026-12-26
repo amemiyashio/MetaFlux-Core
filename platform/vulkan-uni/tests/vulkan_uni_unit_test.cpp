@@ -3,8 +3,10 @@
 #endif
 
 #include "metaflux/backend/api.h"
+#include "metaflux/backend/execution.h"
 #include "metaflux/compute/vulkan_uni/spirv_kernels_blob.hpp"
 #include "metaflux/platform/vulkan_uni.h"
+#include "uni_hazard.hpp"
 #include "uni_wait_profile.hpp"
 
 #include <unistd.h>
@@ -1066,6 +1068,69 @@ void run_tier_roundtrip(const mf_backend_api_v1* api, const mf_backend_vulkan_un
     api->free_memory(inst, d_async);
   }
 
+  // 10g. MF_BACKEND_LAUNCH_BARRIER_ALL overrides NO_BARRIER and keeps dependent
+  //      dispatches + copies exact inside a single command buffer and UniGraph.
+  {
+    mf_backend_memory_v1 d_stage1 = 0U, d_stage2 = 0U, d_stage3 = 0U;
+    assert(api->allocate_memory(inst, ctx, kBytes, 256U, &d_stage1) == MF_BACKEND_SUCCESS);
+    assert(api->allocate_memory(inst, ctx, kBytes, 256U, &d_stage2) == MF_BACKEND_SUCCESS);
+    assert(api->allocate_memory(inst, ctx, kBytes, 256U, &d_stage3) == MF_BACKEND_SUCCESS);
+    std::array<std::uint8_t, 4U * 48U> ba_a1{}, ba_a2{}, ba_a3{};
+    pack_add_args(ba_a1, d_stage1, d_acc, d_inc, kN);
+    pack_add_args(ba_a2, d_stage2, d_stage1, d_inc, kN);
+    pack_add_args(ba_a3, d_stage3, d_stage2, d_inc, kN);
+    mf_backend_launch_v1 l1 = launch, l2 = launch, l3 = launch;
+    l1.argument_bytes = ba_a1.data();
+    l2.argument_bytes = ba_a2.data();
+    l2.flags = MF_BACKEND_LAUNCH_BARRIER_ALL | MF_BACKEND_LAUNCH_NO_BARRIER;
+    l3.argument_bytes = ba_a3.data();
+    mf_backend_copy_v1 d2d{};
+    d2d.struct_size = sizeof(d2d);
+    d2d.source = d_stage3;
+    d2d.destination = d_stage1;
+    d2d.byte_count = kBytes;
+
+    assert(api->submit(inst, q, &l1, 0U) == MF_BACKEND_SUCCESS);
+    assert(api->submit(inst, q, &l2, 0U) == MF_BACKEND_SUCCESS);
+    assert(api->submit(inst, q, &l3, 0U) == MF_BACKEND_SUCCESS);
+    assert(api->copy(inst, q, &d2d, 0U) == MF_BACKEND_SUCCESS);
+    assert(api->synchronize_queue(inst, q, UINT64_C(5000000000)) == MF_BACKEND_SUCCESS);
+
+    std::vector<std::uint32_t> acc_snap(kN, 0U), out_s1(kN, 0U);
+    cpy.flags = MF_BACKEND_COPY_FLAG_HOST_DESTINATION;
+    cpy.destination = reinterpret_cast<std::uintptr_t>(acc_snap.data());
+    cpy.source = d_acc;
+    cpy.byte_count = kBytes;
+    assert(api->copy(inst, q, &cpy, 0U) == MF_BACKEND_SUCCESS);
+    cpy.destination = reinterpret_cast<std::uintptr_t>(out_s1.data());
+    cpy.source = d_stage1;
+    assert(api->copy(inst, q, &cpy, 0U) == MF_BACKEND_SUCCESS);
+    for (std::uint32_t i = 0U; i < kN; ++i) {
+      assert(out_s1[i] == acc_snap[i] + 3U * 7U);
+    }
+
+    assert(ext->begin_capture(inst, q) == MF_BACKEND_SUCCESS);
+    assert(api->submit(inst, q, &l1, 0U) == MF_BACKEND_SUCCESS);
+    assert(api->submit(inst, q, &l2, 0U) == MF_BACKEND_SUCCESS);
+    assert(api->submit(inst, q, &l3, 0U) == MF_BACKEND_SUCCESS);
+    assert(api->copy(inst, q, &d2d, 0U) == MF_BACKEND_SUCCESS);
+    mf_backend_graph_v1 g_ba = 0U;
+    assert(ext->end_capture(inst, q, &g_ba) == MF_BACKEND_SUCCESS && g_ba != 0U);
+    assert(ext->replay_graph(inst, q, g_ba, 0U) == MF_BACKEND_SUCCESS);
+    assert(api->synchronize_queue(inst, q, UINT64_C(5000000000)) == MF_BACKEND_SUCCESS);
+    ext->destroy_graph(inst, g_ba);
+    std::fill(out_s1.begin(), out_s1.end(), 0U);
+    cpy.destination = reinterpret_cast<std::uintptr_t>(out_s1.data());
+    cpy.source = d_stage1;
+    assert(api->copy(inst, q, &cpy, 0U) == MF_BACKEND_SUCCESS);
+    for (std::uint32_t i = 0U; i < kN; ++i) {
+      assert(out_s1[i] == acc_snap[i] + 3U * 7U);
+    }
+    api->free_memory(inst, d_stage3);
+    api->free_memory(inst, d_stage2);
+    api->free_memory(inst, d_stage1);
+  }
+
   mf_backend_metrics_v1 metrics{};
   metrics.struct_size = sizeof(metrics);
   assert(api->read_metrics(inst, 0U, &metrics) == MF_BACKEND_SUCCESS);
@@ -1276,8 +1341,49 @@ void test_wait_profile_keys() {
   assert(lru.lookup_or_insert(keys[WaitProfileTracker::kSlots]).ema_ns == 999999ULL);
 }
 
+void test_barrier_all_hazard() {
+  using metaflux::platform::vulkan_uni::HazardRange;
+  using metaflux::platform::vulkan_uni::HazardTracker;
+
+  const HazardRange r1{1U, 0U, 0U};
+  const HazardRange w1{2U, 0U, 0U};
+  const HazardRange r2{3U, 0U, 0U};
+  const HazardRange w2{4U, 0U, 0U};
+  const HazardRange r3{5U, 0U, 0U};
+  const HazardRange w3{6U, 0U, 0U};
+
+  // Disjoint dispatch followed by BARRIER_ALL (even combined with NO_BARRIER) emits a
+  // barrier before AND taints the tracker so the next disjoint dispatch emits a barrier
+  // and clears the taint afterwards.
+  HazardTracker t{};
+  assert(!t.evaluate_dispatch(0U, false, false, false, &r1, 1U, &w1, 1U, false));
+  assert(!t.overflow);
+  assert(t.evaluate_dispatch(1U, false, true, true, &r2, 1U, &w2, 1U, false));
+  assert(t.overflow);
+  assert(t.evaluate_dispatch(2U, false, false, false, &r3, 1U, &w3, 1U, false));
+  assert(!t.overflow);
+  assert(!t.evaluate_dispatch(3U, false, false, false, &r1, 1U, &w1, 1U, false));
+
+  // BARRIER_ALL as the first op emits no leading barrier, still taints the next disjoint copy.
+  t.reset();
+  assert(!t.evaluate_dispatch(0U, false, true, false, &r1, 1U, &w1, 1U, false));
+  assert(t.overflow);
+  assert(t.evaluate_copy(1U, false, 7U, 8U));
+  assert(!t.overflow);
+  assert(!t.evaluate_copy(2U, false, 9U, 10U));
+
+  // Consecutive BARRIER_ALL dispatches emit one barrier between them and stay tainted.
+  t.reset();
+  assert(!t.evaluate_dispatch(0U, false, true, false, &r1, 1U, &w1, 1U, false));
+  assert(t.evaluate_dispatch(1U, false, true, false, &r2, 1U, &w2, 1U, false));
+  assert(t.overflow);
+  assert(t.evaluate_dispatch(2U, false, false, false, &r3, 1U, &w3, 1U, false));
+  assert(!t.overflow);
+}
+
 int main() {
   test_wait_profile_keys();
+  test_barrier_all_hazard();
 
   const mf_backend_api_v1* api = mf_platform_vulkan_uni_get_api_v1();
   assert(api != nullptr);

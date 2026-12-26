@@ -1,0 +1,173 @@
+#pragma once
+
+#include <array>
+#include <cstdint>
+
+namespace metaflux::platform::vulkan_uni {
+
+constexpr std::uint32_t kMaxTrackedHazardHandles = 128U;
+
+struct HazardRange {
+  std::uint64_t handle = 0U;
+  std::uint64_t offset = 0U;
+  std::uint64_t size = 0U; // 0 == full buffer
+
+  [[nodiscard]] bool overlaps(const HazardRange& other) const noexcept {
+    if (handle != other.handle) {
+      return false;
+    }
+    if (size == 0U || other.size == 0U) {
+      return true;
+    }
+    const std::uint64_t a_end =
+        (UINT64_MAX - offset < size) ? UINT64_MAX : (offset + size);
+    const std::uint64_t b_end =
+        (UINT64_MAX - other.offset < other.size) ? UINT64_MAX : (other.offset + other.size);
+    return offset < b_end && other.offset < a_end;
+  }
+};
+
+struct HazardTracker {
+  std::array<HazardRange, kMaxTrackedHazardHandles> dirty_writes{};
+  std::array<HazardRange, kMaxTrackedHazardHandles> dirty_reads{};
+  std::uint32_t write_count = 0U;
+  std::uint32_t read_count = 0U;
+  bool overflow = false;
+
+  void reset() noexcept {
+    write_count = 0U;
+    read_count = 0U;
+    overflow = false;
+  }
+
+  [[nodiscard]] bool overlaps_write(const HazardRange& r) const noexcept {
+    for (std::uint32_t i = 0U; i < write_count; ++i) {
+      if (dirty_writes[i].overlaps(r)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  [[nodiscard]] bool overlaps_read(const HazardRange& r) const noexcept {
+    for (std::uint32_t i = 0U; i < read_count; ++i) {
+      if (dirty_reads[i].overlaps(r)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  static void add_range(std::array<HazardRange, kMaxTrackedHazardHandles>& arr,
+                        std::uint32_t& count, bool& overflow_flag,
+                        const HazardRange& r) noexcept {
+    if (r.handle == 0U) {
+      overflow_flag = true;
+      return;
+    }
+    const std::uint64_t r_end =
+        (r.size == 0U) ? UINT64_MAX
+                       : ((UINT64_MAX - r.offset < r.size) ? UINT64_MAX : (r.offset + r.size));
+    for (std::uint32_t i = 0U; i < count; ++i) {
+      auto& e = arr[i];
+      if (e.handle != r.handle) {
+        continue;
+      }
+      if (e.size == 0U) {
+        return;
+      }
+      if (r.size == 0U) {
+        e.offset = 0U;
+        e.size = 0U;
+        return;
+      }
+      const std::uint64_t e_end =
+          (UINT64_MAX - e.offset < e.size) ? UINT64_MAX : (e.offset + e.size);
+      if (e.offset <= r.offset && e_end >= r_end) {
+        return;
+      }
+      if (r.offset <= e.offset && r_end >= e_end) {
+        e = r;
+        return;
+      }
+    }
+    if (count < kMaxTrackedHazardHandles) {
+      arr[count++] = r;
+    } else {
+      overflow_flag = true;
+    }
+  }
+
+  void add_write(const HazardRange& r) noexcept {
+    add_range(dirty_writes, write_count, overflow, r);
+  }
+
+  void add_read(const HazardRange& r) noexcept {
+    add_range(dirty_reads, read_count, overflow, r);
+  }
+
+  [[nodiscard]] bool evaluate_dispatch(std::uint32_t prior_dispatches, bool force_barrier,
+                                       bool barrier_all, bool no_barrier,
+                                       const HazardRange* reads, std::uint32_t op_read_count,
+                                       const HazardRange* writes, std::uint32_t op_write_count,
+                                       bool op_overflow) noexcept {
+    const bool skip_barrier = !force_barrier && !barrier_all && no_barrier;
+    bool need_barrier = false;
+    if (prior_dispatches > 0U && !skip_barrier) {
+      if (force_barrier || barrier_all || overflow || op_overflow) {
+        need_barrier = true;
+      } else {
+        for (std::uint32_t r = 0U; !need_barrier && r < op_read_count; ++r) {
+          if (overlaps_write(reads[r])) {
+            need_barrier = true;
+          }
+        }
+        for (std::uint32_t w = 0U; !need_barrier && w < op_write_count; ++w) {
+          if (overlaps_write(writes[w]) || overlaps_read(writes[w])) {
+            need_barrier = true;
+          }
+        }
+      }
+    }
+    if (need_barrier) {
+      reset();
+    }
+    // BARRIER_ALL taints the tracker so the next dispatch or copy in the same
+    // command buffer emits an intra-batch barrier covering indirect BDA targets.
+    if (op_overflow || barrier_all) {
+      overflow = true;
+    } else {
+      for (std::uint32_t r = 0U; r < op_read_count; ++r) {
+        add_read(reads[r]);
+      }
+      for (std::uint32_t w = 0U; w < op_write_count; ++w) {
+        add_write(writes[w]);
+      }
+    }
+    return need_barrier;
+  }
+
+  [[nodiscard]] bool evaluate_copy(std::uint32_t prior_ops, bool force_barrier,
+                                   std::uint64_t src_handle,
+                                   std::uint64_t dst_handle) noexcept {
+    const HazardRange src_range{src_handle, 0U, 0U};
+    const HazardRange dst_range{dst_handle, 0U, 0U};
+    bool need_barrier = false;
+    if (prior_ops > 0U) {
+      if (force_barrier || overflow || src_handle == 0U || dst_handle == 0U) {
+        need_barrier = true;
+      } else if (overlaps_write(src_range) || overlaps_write(dst_range) ||
+                 overlaps_read(dst_range)) {
+        need_barrier = true;
+      }
+    }
+    if (need_barrier) {
+      reset();
+    }
+    add_read(src_range);
+    add_write(dst_range);
+    return need_barrier;
+  }
+};
+
+} // namespace metaflux::platform::vulkan_uni

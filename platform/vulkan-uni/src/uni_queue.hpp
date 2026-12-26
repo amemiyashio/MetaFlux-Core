@@ -1,6 +1,7 @@
 #pragma once
 
 #include "uni_device.hpp"
+#include "uni_hazard.hpp"
 #include "uni_memory.hpp"
 #include "uni_pipeline.hpp"
 #include "uni_wait_profile.hpp"
@@ -15,7 +16,6 @@
 namespace metaflux::platform::vulkan_uni {
 
 constexpr std::uint32_t kCommandRingSlots = 16U;
-constexpr std::uint32_t kMaxTrackedHazardHandles = 128U;
 constexpr std::uint32_t kMaxCoalescedGraphs = 64U;
 constexpr std::uint32_t kMaxPendingQueueWaits = 16U;
 
@@ -127,106 +127,6 @@ public:
   [[nodiscard]] std::uint64_t completed_timeline() const noexcept { return completed_timeline_; }
 
 private:
-  struct HazardRange {
-    mf_backend_memory_v1 handle = 0U;
-    std::uint64_t offset = 0U;
-    std::uint64_t size = 0U; // 0 == full buffer
-
-    [[nodiscard]] bool overlaps(const HazardRange& other) const noexcept {
-      if (handle != other.handle) {
-        return false;
-      }
-      if (size == 0U || other.size == 0U) {
-        return true;
-      }
-      const std::uint64_t a_end =
-          (UINT64_MAX - offset < size) ? UINT64_MAX : (offset + size);
-      const std::uint64_t b_end =
-          (UINT64_MAX - other.offset < other.size) ? UINT64_MAX : (other.offset + other.size);
-      return offset < b_end && other.offset < a_end;
-    }
-  };
-
-  struct HazardTracker {
-    std::array<HazardRange, kMaxTrackedHazardHandles> dirty_writes{};
-    std::array<HazardRange, kMaxTrackedHazardHandles> dirty_reads{};
-    std::uint32_t write_count = 0U;
-    std::uint32_t read_count = 0U;
-    bool overflow = false;
-
-    void reset() noexcept {
-      write_count = 0U;
-      read_count = 0U;
-      overflow = false;
-    }
-
-    [[nodiscard]] bool overlaps_write(const HazardRange& r) const noexcept {
-      for (std::uint32_t i = 0U; i < write_count; ++i) {
-        if (dirty_writes[i].overlaps(r)) {
-          return true;
-        }
-      }
-      return false;
-    }
-
-    [[nodiscard]] bool overlaps_read(const HazardRange& r) const noexcept {
-      for (std::uint32_t i = 0U; i < read_count; ++i) {
-        if (dirty_reads[i].overlaps(r)) {
-          return true;
-        }
-      }
-      return false;
-    }
-
-    static void add_range(std::array<HazardRange, kMaxTrackedHazardHandles>& arr,
-                          std::uint32_t& count, bool& overflow_flag,
-                          const HazardRange& r) noexcept {
-      if (r.handle == 0U) {
-        overflow_flag = true;
-        return;
-      }
-      const std::uint64_t r_end =
-          (r.size == 0U) ? UINT64_MAX
-                         : ((UINT64_MAX - r.offset < r.size) ? UINT64_MAX : (r.offset + r.size));
-      for (std::uint32_t i = 0U; i < count; ++i) {
-        auto& e = arr[i];
-        if (e.handle != r.handle) {
-          continue;
-        }
-        if (e.size == 0U) {
-          return;
-        }
-        if (r.size == 0U) {
-          e.offset = 0U;
-          e.size = 0U;
-          return;
-        }
-        const std::uint64_t e_end =
-            (UINT64_MAX - e.offset < e.size) ? UINT64_MAX : (e.offset + e.size);
-        if (e.offset <= r.offset && e_end >= r_end) {
-          return;
-        }
-        if (r.offset <= e.offset && r_end >= e_end) {
-          e = r;
-          return;
-        }
-      }
-      if (count < kMaxTrackedHazardHandles) {
-        arr[count++] = r;
-      } else {
-        overflow_flag = true;
-      }
-    }
-
-    void add_write(const HazardRange& r) noexcept {
-      add_range(dirty_writes, write_count, overflow, r);
-    }
-
-    void add_read(const HazardRange& r) noexcept {
-      add_range(dirty_reads, read_count, overflow, r);
-    }
-  };
-
   struct CommandSlot {
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     VkDescriptorPool fallback_pool = VK_NULL_HANDLE;

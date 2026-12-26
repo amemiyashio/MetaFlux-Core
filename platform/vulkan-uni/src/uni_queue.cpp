@@ -1055,41 +1055,16 @@ mf_backend_status_v1 UniQueue::record_dispatch(const UniPipeline& pipeline,
   }
 
   const auto& d = device_.ddisp();
-  const bool skip_barrier =
-      !force_barrier_ && ((launch.flags & MF_BACKEND_LAUNCH_NO_BARRIER) != 0U);
+  const bool barrier_all = (launch.flags & MF_BACKEND_LAUNCH_BARRIER_ALL) != 0U;
+  const bool no_barrier = (launch.flags & MF_BACKEND_LAUNCH_NO_BARRIER) != 0U;
 
   auto check_and_update_hazard = [&](VkCommandBuffer cmd, HazardTracker& tracker,
                                      std::uint32_t prior_dispatches) noexcept -> bool {
-    bool need_barrier = false;
-    if (prior_dispatches > 0U && !skip_barrier) {
-      if (force_barrier_ || tracker.overflow || op_hazard_overflow) {
-        need_barrier = true;
-      } else {
-        for (std::uint32_t r = 0U; !need_barrier && r < op_read_count; ++r) {
-          if (tracker.overlaps_write(op_reads[r])) {
-            need_barrier = true;
-          }
-        }
-        for (std::uint32_t w = 0U; !need_barrier && w < op_write_count; ++w) {
-          if (tracker.overlaps_write(op_writes[w]) || tracker.overlaps_read(op_writes[w])) {
-            need_barrier = true;
-          }
-        }
-      }
-    }
+    const bool need_barrier = tracker.evaluate_dispatch(
+        prior_dispatches, force_barrier_, barrier_all, no_barrier, op_reads.data(), op_read_count,
+        op_writes.data(), op_write_count, op_hazard_overflow);
     if (need_barrier) {
       emit_intra_batch_barrier_locked(cmd);
-      tracker.reset();
-    }
-    if (op_hazard_overflow) {
-      tracker.overflow = true;
-    } else {
-      for (std::uint32_t r = 0U; r < op_read_count; ++r) {
-        tracker.add_read(op_reads[r]);
-      }
-      for (std::uint32_t w = 0U; w < op_write_count; ++w) {
-        tracker.add_write(op_writes[w]);
-      }
     }
     return need_barrier;
   };
@@ -1363,26 +1338,13 @@ mf_backend_status_v1 UniQueue::record_buffer_copy(VkBuffer src_buffer, VkDeviceS
                                                   std::uint64_t* out_timeline) noexcept {
   std::lock_guard lock(mutex_);
 
-  const HazardRange src_range{src_handle, 0U, 0U};
-  const HazardRange dst_range{dst_handle, 0U, 0U};
-
   auto check_copy_hazard = [&](VkCommandBuffer cmd, HazardTracker& tracker,
                                std::uint32_t prior_ops) noexcept -> bool {
-    bool need_barrier = false;
-    if (prior_ops > 0U) {
-      if (force_barrier_ || tracker.overflow || src_handle == 0U || dst_handle == 0U) {
-        need_barrier = true;
-      } else if (tracker.overlaps_write(src_range) || tracker.overlaps_write(dst_range) ||
-                 tracker.overlaps_read(dst_range)) {
-        need_barrier = true;
-      }
-    }
+    const bool need_barrier =
+        tracker.evaluate_copy(prior_ops, force_barrier_, src_handle, dst_handle);
     if (need_barrier) {
       emit_intra_batch_barrier_locked(cmd);
-      tracker.reset();
     }
-    tracker.add_read(src_range);
-    tracker.add_write(dst_range);
     return need_barrier;
   };
 
@@ -1926,14 +1888,14 @@ mf_backend_status_v1 UniQueue::wait_timeline_locked(std::uint64_t target_timelin
         std::min<std::uint64_t>(static_cast<std::uint64_t>(cur_spin_us) * 1000ULL, eff_timeout);
     if (prof != nullptr && prof->streak >= 3U) {
       const bool is_steady_graph = ((batch_key & 2ULL) != 0ULL);
-      const std::uint64_t presleep_max_ns = is_steady_graph ? 100000000ULL : 10000000ULL;
+      const std::uint64_t presleep_max_ns = is_steady_graph ? 100000000ULL : 16000000ULL;
       if (prof->ema_ns >= 500000ULL && prof->ema_ns <= presleep_max_ns) {
-        // Adaptive sleep-then-spin for steady 0.5-10 ms GPU batches (NVMe-Paged layers ~1.6 ms,
-        // lm_head ~6.3 ms) AND steady 10-100 ms UniGraph decode batches: yield CPU during bulk
-        // GPU compute (preserving APU STAPM power for iGPU), then wake early and zero-syscall
-        // poll fence_mapped_ (eliminating DRM IRQ / futex / C-state exit latency).
+        // Adaptive sleep-then-spin for steady 0.5-16 ms GPU batches (NVMe-Paged layers ~1.6 ms,
+        // lm_head ~6.3 ms, CE ~10.5 ms) AND steady 10-100 ms UniGraph decode batches: yield CPU
+        // during bulk GPU compute (preserving APU STAPM power for iGPU), then wake early and
+        // zero-syscall poll fence_mapped_ (eliminating DRM IRQ / futex / C-state exit latency).
         const std::uint64_t lead_ns =
-            (prof->ema_ns <= 10000000ULL)
+            !is_steady_graph
                 ? std::clamp<std::uint64_t>(prof->ema_ns >> 4U, 200000ULL, 500000ULL)
                 : std::clamp<std::uint64_t>(prof->ema_ns >> 5U, 400000ULL, 1200000ULL);
         const std::uint64_t sleep_ns =
@@ -1948,11 +1910,11 @@ mf_backend_status_v1 UniQueue::wait_timeline_locked(std::uint64_t target_timelin
           std::this_thread::sleep_for(std::chrono::nanoseconds(sleep_ns));
 #endif
           did_presleep = true;
-          // Scale jitter spin margin above lead_ns so burst jitter on steady 0.5-10 ms batches
-          // (e.g. 1.5->2.2 ms layers, 6.3->7.5 ms lm_head) avoids vkWaitSemaphores latency
-          // without adding spin on steady hits or spinning forever on long (>10 ms) batches.
+          // Scale jitter spin margin above lead_ns so burst jitter on steady 0.5-16 ms batches
+          // (e.g. 1.5->2.2 ms layers, 6.3->7.5 ms lm_head, 10->11 ms CE) avoids vkWaitSemaphores
+          // latency without adding spin on steady hits or spinning forever on long (>16 ms) batches.
           const std::uint64_t min_spin_ns =
-              (prof->ema_ns <= 10000000ULL)
+              !is_steady_graph
                   ? (lead_ns +
                      std::clamp<std::uint64_t>(prof->ema_ns >> 1U, 700000ULL, 1500000ULL))
                   : (lead_ns << 1U);
@@ -1960,7 +1922,7 @@ mf_backend_status_v1 UniQueue::wait_timeline_locked(std::uint64_t target_timelin
                                             eff_timeout);
         }
       } else if (prof->ema_ns > presleep_max_ns) {
-        // Long variable GPU batch (e.g. >10 ms prefill chunk or >100 ms graph): skip early spin
+        // Long variable GPU batch (e.g. >16 ms prefill chunk or >100 ms graph): skip early spin
         // and sleep directly in vkWaitSemaphores so zero APU power is wasted.
         skip_spin = true;
       }
