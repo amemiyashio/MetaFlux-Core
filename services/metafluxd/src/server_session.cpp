@@ -3883,22 +3883,6 @@ void Session::invalidate_object_prefetch(std::uint64_t object_id,
   }
 }
 
-void Session::cancel_and_reclaim_all_prefetches() noexcept {
-  if (nvme_prefetcher_.active_slot_count() == 0U) {
-    return;
-  }
-  std::array<L2SlabPool::Entry, NvmePrefetcher::kMaxSlots> reclaimed{};
-  std::size_t count = 0U;
-  std::uint64_t cancels = 0U;
-  std::uint64_t queued_evicts = 0U;
-  nvme_prefetcher_.cancel_all(reclaimed, count, cancels, &queued_evicts);
-  tier_stats_.l3_prefetch_queued_evicts += queued_evicts;
-  record_prefetch_cancels(cancels);
-  for (std::size_t i = 0U; i < count; ++i) {
-    recycle_l2_entry(std::move(reclaimed[i]));
-  }
-}
-
 void Session::shutdown_prefetcher() noexcept { nvme_prefetcher_.shutdown(); }
 
 void Session::apply_completed_spill(CompletedSpill& cs, bool* out_any_failed) noexcept {

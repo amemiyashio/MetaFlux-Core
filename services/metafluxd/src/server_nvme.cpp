@@ -2,7 +2,9 @@
 #include "nvme_codec.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
@@ -72,6 +74,29 @@ static nvme_codec::CompSlab& thread_local_comp_slab() noexcept {
   return slab;
 }
 
+struct LastPrecompInfo {
+  const void* ptr = nullptr;
+  std::uint32_t stored_bytes = 0U;
+  std::uint8_t mode = static_cast<std::uint8_t>(nvme_codec::Mode::kRaw);
+};
+
+static LastPrecompInfo& thread_local_last_precomp() noexcept {
+  thread_local LastPrecompInfo info;
+  return info;
+}
+
+inline constexpr std::size_t kCodecModeCount =
+    static_cast<std::size_t>(nvme_codec::Mode::kU16Exp8Rans7) + 1U;
+
+struct CodecModeEntry {
+  std::atomic<std::uint64_t> puts{0U};
+  std::atomic<std::uint64_t> gets{0U};
+  std::atomic<std::uint64_t> raw_bytes{0U};
+  std::atomic<std::uint64_t> stored_bytes{0U};
+  std::atomic<std::uint64_t> enc_ns{0U};
+  std::atomic<std::uint64_t> dec_ns{0U};
+};
+
 static std::string resolve_default_nvme_dir() {
   std::string dir;
   if (env_nonempty("METAFLUX_NVME_DIR", dir)) return dir;
@@ -82,6 +107,19 @@ static std::string resolve_default_nvme_dir() {
 
 }  // namespace
 
+struct NvmeTierSupervisor::CodecModeStats {
+  std::array<CodecModeEntry, kCodecModeCount> entries{};
+
+  CodecModeEntry& at(std::uint8_t mode_id) noexcept {
+    const std::size_t idx =
+        (static_cast<std::size_t>(mode_id) < kCodecModeCount)
+            ? static_cast<std::size_t>(mode_id)
+            : static_cast<std::size_t>(nvme_codec::Mode::kRaw);
+    return entries[idx];
+  }
+};
+
+NvmeTierSupervisor::NvmeTierSupervisor() = default;
 NvmeTierSupervisor::~NvmeTierSupervisor() { stop(); }
 
 bool NvmeTierSupervisor::start_from_environment() {
@@ -125,6 +163,12 @@ bool NvmeTierSupervisor::start_from_environment() {
   codec_zero_chunks_.store(0U, std::memory_order_relaxed);
   codec_enc_ns_.store(0U, std::memory_order_relaxed);
   codec_dec_ns_.store(0U, std::memory_order_relaxed);
+  mode_stats_enabled_ = env_is_one("METAFLUX_NVME_CODEC_MODE_STATS");
+  if (mode_stats_enabled_) {
+    codec_mode_stats_ = std::make_unique<CodecModeStats>();
+  } else {
+    codec_mode_stats_.reset();
+  }
   {
     const mf_nvme_optimal_config_v1 opt = engine_->optimal_config();
     policy_ = NvmeTierPolicy{};
@@ -219,11 +263,37 @@ void NvmeTierSupervisor::stop_locked() {
               << " enc_ns=" << codec_enc_ns_.load(std::memory_order_relaxed)
               << " dec_ns=" << codec_dec_ns_.load(std::memory_order_relaxed)
               << '\n';
+    if (mode_stats_enabled_ && codec_mode_stats_) {
+      std::cerr << "metafluxd: nvme-codec-modes";
+      bool any = false;
+      for (std::size_t i = 0U; i < kCodecModeCount; ++i) {
+        const auto& e = codec_mode_stats_->entries[i];
+        const std::uint64_t puts = e.puts.load(std::memory_order_relaxed);
+        const std::uint64_t gets = e.gets.load(std::memory_order_relaxed);
+        const std::uint64_t raw_b = e.raw_bytes.load(std::memory_order_relaxed);
+        const std::uint64_t stored_b = e.stored_bytes.load(std::memory_order_relaxed);
+        const std::uint64_t enc_ns = e.enc_ns.load(std::memory_order_relaxed);
+        const std::uint64_t dec_ns = e.dec_ns.load(std::memory_order_relaxed);
+        if ((puts | gets | raw_b | stored_b | enc_ns | dec_ns) == 0U) {
+          continue;
+        }
+        any = true;
+        std::cerr << " m" << i << ":puts=" << puts << ",gets=" << gets
+                  << ",raw_bytes=" << raw_b << ",stored_bytes=" << stored_b
+                  << ",enc_ns=" << enc_ns << ",dec_ns=" << dec_ns;
+      }
+      if (!any) {
+        std::cerr << " none";
+      }
+      std::cerr << '\n';
+    }
     engine_->shutdown();
     engine_.reset();
   }
   active_ = false;
   compress_enabled_ = false;
+  mode_stats_enabled_ = false;
+  codec_mode_stats_.reset();
 }
 
 std::string NvmeTierSupervisor::summary() const {
@@ -272,13 +342,24 @@ const void* NvmeTierSupervisor::try_compress_chunk(const void* data, std::uint64
   const std::uint64_t t0 = codec_now_ns();
   const nvme_codec::CompressResult cr =
       nvme_codec::compress(data, byte_count, slab.data(), slab.capacity(), /*prefer_fast=*/true);
-  codec_enc_ns_.fetch_add(codec_now_ns() - t0, std::memory_order_relaxed);
+  const std::uint64_t enc_elapsed = codec_now_ns() - t0;
+  codec_enc_ns_.fetch_add(enc_elapsed, std::memory_order_relaxed);
+  if (__builtin_expect(mode_stats_enabled_ && codec_mode_stats_ != nullptr, 0)) {
+    codec_mode_stats_->at(static_cast<std::uint8_t>(cr.mode))
+        .enc_ns.fetch_add(enc_elapsed, std::memory_order_relaxed);
+  }
   if (!cr.compressed || cr.stored_bytes == 0U || cr.stored_bytes >= byte_count ||
       cr.stored_bytes > std::numeric_limits<std::uint32_t>::max()) {
     return nullptr;
   }
   if (cr.zero_chunks > 0U) {
     codec_zero_chunks_.fetch_add(cr.zero_chunks, std::memory_order_relaxed);
+  }
+  if (__builtin_expect(mode_stats_enabled_ && codec_mode_stats_ != nullptr, 0)) {
+    LastPrecompInfo& last = thread_local_last_precomp();
+    last.ptr = slab.data();
+    last.stored_bytes = static_cast<std::uint32_t>(cr.stored_bytes);
+    last.mode = static_cast<std::uint8_t>(cr.mode);
   }
   out_stored_bytes = static_cast<std::uint32_t>(cr.stored_bytes);
   return slab.data();
@@ -317,12 +398,20 @@ bool NvmeTierSupervisor::put_tensor_ordered(std::uint64_t incarnation, std::uint
     const void* write_ptr = bytes + offset;
     std::uint32_t write_len = chunk_len;
     bool chunk_compressed = false;
+    std::uint8_t chunk_mode = static_cast<std::uint8_t>(nvme_codec::Mode::kRaw);
     if (compress_enabled_) {
       if (single_chunk && precomp_data != nullptr && precomp_bytes > 0U &&
           precomp_bytes < chunk_len) {
         write_ptr = precomp_data;
         write_len = precomp_bytes;
         chunk_compressed = true;
+        if (__builtin_expect(mode_stats_enabled_ && codec_mode_stats_ != nullptr, 0)) {
+          LastPrecompInfo& last = thread_local_last_precomp();
+          if (last.ptr == precomp_data && last.stored_bytes == precomp_bytes) {
+            chunk_mode = last.mode;
+            last.ptr = nullptr;
+          }
+        }
       } else if (precomp_data == nullptr && chunk_len >= nvme_codec::kMinCompressBytes) {
         std::uint32_t comp_len = 0U;
         if (const void* cptr = try_compress_chunk(bytes + offset, chunk_len, comp_len);
@@ -330,6 +419,13 @@ bool NvmeTierSupervisor::put_tensor_ordered(std::uint64_t incarnation, std::uint
           write_ptr = cptr;
           write_len = comp_len;
           chunk_compressed = true;
+          if (__builtin_expect(mode_stats_enabled_ && codec_mode_stats_ != nullptr, 0)) {
+            LastPrecompInfo& last = thread_local_last_precomp();
+            if (last.ptr == cptr && last.stored_bytes == comp_len) {
+              chunk_mode = last.mode;
+              last.ptr = nullptr;
+            }
+          }
         }
       }
     }
@@ -345,6 +441,12 @@ bool NvmeTierSupervisor::put_tensor_ordered(std::uint64_t incarnation, std::uint
     }
     codec_raw_in_bytes_.fetch_add(chunk_len, std::memory_order_relaxed);
     codec_stored_out_bytes_.fetch_add(write_len, std::memory_order_relaxed);
+    if (__builtin_expect(mode_stats_enabled_ && codec_mode_stats_ != nullptr, 0)) {
+      auto& entry = codec_mode_stats_->at(chunk_mode);
+      entry.puts.fetch_add(1U, std::memory_order_relaxed);
+      entry.raw_bytes.fetch_add(chunk_len, std::memory_order_relaxed);
+      entry.stored_bytes.fetch_add(write_len, std::memory_order_relaxed);
+    }
     if (chunk_compressed) {
       codec_comp_puts_.fetch_add(1U, std::memory_order_relaxed);
       if (single_chunk) {
@@ -437,14 +539,28 @@ bool NvmeTierSupervisor::get_tensor(std::uint64_t incarnation, std::uint64_t ses
           return false;
         }
         dma_guard.fire();
+        std::uint8_t hdr_mode = static_cast<std::uint8_t>(nvme_codec::Mode::kRaw);
+        if (__builtin_expect(mode_stats_enabled_ && codec_mode_stats_ != nullptr &&
+                                 got_len >= sizeof(nvme_codec::Header),
+                             0)) {
+          hdr_mode = (bytes + offset + shift)[offsetof(nvme_codec::Header, mode)];
+        }
         const std::uint64_t t0 = codec_now_ns();
         const bool ok = nvme_codec::decompress(bytes + offset + shift, got_len,
                                                bytes + offset, chunk_len);
-        codec_dec_ns_.fetch_add(codec_now_ns() - t0, std::memory_order_relaxed);
+        const std::uint64_t dec_elapsed = codec_now_ns() - t0;
+        codec_dec_ns_.fetch_add(dec_elapsed, std::memory_order_relaxed);
         if (!ok) {
           return false;
         }
         codec_comp_gets_.fetch_add(1U, std::memory_order_relaxed);
+        if (__builtin_expect(mode_stats_enabled_ && codec_mode_stats_ != nullptr, 0)) {
+          auto& entry = codec_mode_stats_->at(hdr_mode);
+          entry.gets.fetch_add(1U, std::memory_order_relaxed);
+          entry.raw_bytes.fetch_add(chunk_len, std::memory_order_relaxed);
+          entry.stored_bytes.fetch_add(got_len, std::memory_order_relaxed);
+          entry.dec_ns.fetch_add(dec_elapsed, std::memory_order_relaxed);
+        }
         offset += chunk_len;
         ++chunk_idx;
         continue;
@@ -461,13 +577,27 @@ bool NvmeTierSupervisor::get_tensor(std::uint64_t incarnation, std::uint64_t ses
         return false;
       }
       dma_guard.fire();
+      std::uint8_t hdr_mode = static_cast<std::uint8_t>(nvme_codec::Mode::kRaw);
+      if (__builtin_expect(mode_stats_enabled_ && codec_mode_stats_ != nullptr &&
+                               got_len >= sizeof(nvme_codec::Header),
+                           0)) {
+        hdr_mode = slab.data()[offsetof(nvme_codec::Header, mode)];
+      }
       const std::uint64_t t0 = codec_now_ns();
       const bool ok = nvme_codec::decompress(slab.data(), got_len, bytes + offset, chunk_len);
-      codec_dec_ns_.fetch_add(codec_now_ns() - t0, std::memory_order_relaxed);
+      const std::uint64_t dec_elapsed = codec_now_ns() - t0;
+      codec_dec_ns_.fetch_add(dec_elapsed, std::memory_order_relaxed);
       if (!ok) {
         return false;
       }
       codec_comp_gets_.fetch_add(1U, std::memory_order_relaxed);
+      if (__builtin_expect(mode_stats_enabled_ && codec_mode_stats_ != nullptr, 0)) {
+        auto& entry = codec_mode_stats_->at(hdr_mode);
+        entry.gets.fetch_add(1U, std::memory_order_relaxed);
+        entry.raw_bytes.fetch_add(chunk_len, std::memory_order_relaxed);
+        entry.stored_bytes.fetch_add(got_len, std::memory_order_relaxed);
+        entry.dec_ns.fetch_add(dec_elapsed, std::memory_order_relaxed);
+      }
       offset += chunk_len;
       ++chunk_idx;
       continue;
@@ -484,17 +614,34 @@ bool NvmeTierSupervisor::get_tensor(std::uint64_t incarnation, std::uint64_t ses
         if (!slab.ensure(chunk_len)) {
           return false;
         }
+        std::uint8_t hdr_mode = static_cast<std::uint8_t>(nvme_codec::Mode::kRaw);
+        if (__builtin_expect(mode_stats_enabled_ && codec_mode_stats_ != nullptr, 0)) {
+          hdr_mode = (bytes + offset)[offsetof(nvme_codec::Header, mode)];
+        }
         const std::uint64_t t0 = codec_now_ns();
         const bool ok = nvme_codec::decompress(bytes + offset, got_len, slab.data(), chunk_len);
-        codec_dec_ns_.fetch_add(codec_now_ns() - t0, std::memory_order_relaxed);
+        const std::uint64_t dec_elapsed = codec_now_ns() - t0;
+        codec_dec_ns_.fetch_add(dec_elapsed, std::memory_order_relaxed);
         if (!ok) {
           return false;
         }
         std::memcpy(bytes + offset, slab.data(), chunk_len);
         codec_comp_gets_.fetch_add(1U, std::memory_order_relaxed);
+        if (__builtin_expect(mode_stats_enabled_ && codec_mode_stats_ != nullptr, 0)) {
+          auto& entry = codec_mode_stats_->at(hdr_mode);
+          entry.gets.fetch_add(1U, std::memory_order_relaxed);
+          entry.raw_bytes.fetch_add(chunk_len, std::memory_order_relaxed);
+          entry.stored_bytes.fetch_add(got_len, std::memory_order_relaxed);
+          entry.dec_ns.fetch_add(dec_elapsed, std::memory_order_relaxed);
+        }
       } else {
         return false;
       }
+    } else if (__builtin_expect(mode_stats_enabled_ && codec_mode_stats_ != nullptr, 0)) {
+      auto& entry = codec_mode_stats_->at(static_cast<std::uint8_t>(nvme_codec::Mode::kRaw));
+      entry.gets.fetch_add(1U, std::memory_order_relaxed);
+      entry.raw_bytes.fetch_add(chunk_len, std::memory_order_relaxed);
+      entry.stored_bytes.fetch_add(got_len, std::memory_order_relaxed);
     }
     offset += chunk_len;
     ++chunk_idx;

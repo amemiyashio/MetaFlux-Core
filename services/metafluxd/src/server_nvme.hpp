@@ -24,7 +24,7 @@ struct NvmeTierPolicy {
  * or METAFLUX_NVME_HTTP_PORT is configured; zero cost when disabled. */
 class NvmeTierSupervisor {
  public:
-  NvmeTierSupervisor() = default;
+  NvmeTierSupervisor();
   ~NvmeTierSupervisor();
 
   NvmeTierSupervisor(const NvmeTierSupervisor&) = delete;
@@ -67,6 +67,7 @@ class NvmeTierSupervisor {
                     std::uint32_t generation, std::uint64_t byte_count);
 
  private:
+  struct CodecModeStats;
   void stop_locked();
 
   mutable std::mutex lifecycle_mutex_;
@@ -77,6 +78,8 @@ class NvmeTierSupervisor {
   uint16_t http_port_ = 0;
   bool active_ = false;
   bool compress_enabled_ = false;
+  bool mode_stats_enabled_ = false;
+  std::unique_ptr<CodecModeStats> codec_mode_stats_;
   std::atomic<std::uint64_t> codec_raw_in_bytes_{0U};
   std::atomic<std::uint64_t> codec_stored_out_bytes_{0U};
   std::atomic<std::uint64_t> codec_comp_puts_{0U};

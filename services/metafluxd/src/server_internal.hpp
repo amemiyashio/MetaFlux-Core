@@ -1583,7 +1583,6 @@ private:
   [[nodiscard]] std::size_t effective_wide_prefetch_cap(std::size_t max_slots,
                                                         bool pure_ro_streaming) const noexcept;
   void invalidate_object_prefetch(std::uint64_t object_id, std::uint32_t generation) noexcept;
-  void cancel_and_reclaim_all_prefetches() noexcept;
   void shutdown_prefetcher() noexcept;
   void apply_completed_spill(CompletedSpill& cs, bool* out_any_failed = nullptr) noexcept;
   void reap_completed_spills(bool* out_any_failed = nullptr) noexcept;
