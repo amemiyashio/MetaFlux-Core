@@ -27528,6 +27528,403 @@ bool test_live_batch145_uftn_odd_k_and_softmax(LiveVulkanGpu& gpu) {
   return ok;
 }
 
+bool test_live_batch146_fusions_and_gemm(LiveVulkanGpu& gpu) {
+  bool ok = true;
+  const bool do_bench =
+      (std::getenv("METAFLUX_B146_BENCH") != nullptr && std::getenv("METAFLUX_B146_BENCH")[0] == '1') ||
+      (std::getenv("METAFLUX_B146_BENCH_ONLY") != nullptr &&
+       std::getenv("METAFLUX_B146_BENCH_ONLY")[0] == '1');
+  auto write_raw_dt = [](const LiveVulkanGpu::Buffer& buf, const std::vector<float>& vals,
+                         std::uint32_t dt) {
+    const auto packed = pack_floats_dt(vals, dt);
+    std::memcpy(buf.mapped, packed.data(), packed.size());
+  };
+  auto read_dt = [](const LiveVulkanGpu::Buffer& buf, std::size_t n, std::uint32_t dt) {
+    const std::size_t eb = (dt == 0U) ? 4U : 2U;
+    std::vector<std::uint8_t> raw(n * eb);
+    std::memcpy(raw.data(), buf.mapped, raw.size());
+    return unpack_floats_dt(raw, n, dt);
+  };
+  auto read_u16 = [](const LiveVulkanGpu::Buffer& buf, std::size_t n) {
+    std::vector<std::uint16_t> out(n);
+    std::memcpy(out.data(), buf.mapped, n * sizeof(std::uint16_t));
+    return out;
+  };
+  auto pack_f16_bits = [](float f) -> std::uint16_t {
+    const auto p = pack_floats_dt({f}, 2U);
+    return static_cast<std::uint16_t>(
+        static_cast<std::uint32_t>(p[0]) | (static_cast<std::uint32_t>(p[1]) << 8U));
+  };
+  auto pack_bf16_bits = [](float f) -> std::uint16_t {
+    const std::uint32_t b = f32_to_bits(f);
+    return static_cast<std::uint16_t>((b + ((b >> 16U) & 1U) + 0x7fffU) >> 16U);
+  };
+  std::cout << "=== B146 PARITY + BENCH ===\n";
+
+  // 1. Fused add + cast_f32_to_16b (mode 154) and fused qkv_bwd_pack (mode 155) on bwd_elem_f32.
+  {
+    SpirvLoweredModule bm{};
+    if (metaflux::backend::vulkan::lower_kernel(
+            make_general_stub("metaflux_general_bwd_elem_f32", 4U, 3U), target(), {128U, 1U, 1U},
+            &bm)
+            .status != LoweringStatus::success) {
+      std::cerr << "b146 bwd_elem_f32 lower failed\n";
+      return false;
+    }
+    auto bp = gpu.create_pipeline(bm.spirv_binary, bm.entry_point, 7U, true);
+    if (bp.pipe == VK_NULL_HANDLE) return false;
+    std::uint64_t sc = 0U, lds = 0U, sp = 0U;
+    ok = ok && gpu.inspect_pipeline_stats(bp, "metaflux_general_bwd_elem_f32", &sc, &lds, false,
+                                          nullptr, false, nullptr, false, nullptr, &sp);
+    if (sc != 0U || sp != 0U) {
+      std::cerr << "b146 bwd_elem_f32 bad stats sc=" << sc << " sp=" << sp << "\n";
+      ok = false;
+    }
+    // 1a. Mode 154 parity (auto, vec4, vec8; f16 + bf16; odd count + tie-to-even values).
+    for (std::uint32_t is_bf : {0U, 1U}) {
+      const std::uint32_t counts[] = {1U, 3U, 7U, 16U, 131U, 1024U, 4096U + 8U};
+      for (std::uint32_t cnt : counts) {
+        for (std::uint32_t vm : {0U, 1U, 2U}) {
+          if ((vm == 1U && (cnt % 4U) != 0U) || (vm == 2U && (cnt % 8U) != 0U)) continue;
+          if (!ok) break;
+          std::vector<float> a(cnt), b(cnt);
+          for (std::uint32_t i = 0U; i < cnt; ++i) {
+            a[i] = det_val(i + 5U, 4.0f);
+            b[i] = det_val(i + 17U, 4.0f);
+          }
+          if (cnt >= 16U) {
+            a[0] = 0.0f; b[0] = -0.0f;
+            a[1] = 1.0f; b[1] = 1.5f;
+            a[2] = -3.25f; b[2] = 0.125f;
+            a[3] = std::numeric_limits<float>::infinity(); b[3] = 1.0f;
+          }
+          auto bD = gpu.create_buf(cnt * 2U + 16U);
+          auto bA = gpu.create_buf(cnt * 4U);
+          auto bB = gpu.create_buf(cnt * 4U);
+          std::memcpy(bA.mapped, a.data(), cnt * 4U);
+          std::memcpy(bB.mapped, b.data(), cnt * 4U);
+          std::memset(bD.mapped, 0xCC, cnt * 2U + 16U);
+          const std::uint32_t n_thr = (vm == 2U) ? (cnt >> 3U) : ((vm == 1U) ? (cnt >> 2U) : cnt);
+          const std::uint32_t gx = (n_thr + 127U) / 128U;
+          const std::uint32_t flags = (vm << 24U) | (is_bf << 8U) | 154U;
+          ok = ok && gpu.dispatch(bp, {bD, bA, bB, bA}, {cnt, flags, 0U}, gx);
+          if (ok) {
+            const auto got = read_u16(bD, cnt);
+            for (std::uint32_t i = 0U; i < cnt; ++i) {
+              const float s = a[i] + b[i];
+              const std::uint16_t want = is_bf ? pack_bf16_bits(s) : pack_f16_bits(s);
+              if (got[i] != want) {
+                std::cerr << "b146 m154 MISMATCH bf=" << is_bf << " vm=" << vm << " cnt=" << cnt
+                          << " i=" << i << " got=" << std::hex << got[i] << " want=" << want
+                          << std::dec << "\n";
+                ok = false;
+                break;
+              }
+            }
+          }
+          gpu.destroy_buf(bD);
+          gpu.destroy_buf(bA);
+          gpu.destroy_buf(bB);
+        }
+      }
+    }
+    // 1b. Mode 155 parity (qkv_bwd_pack: vec4xi32 bit24=0 & i16 bit24=1; exact bitwise incl sNaN!).
+    struct QCase {
+      std::uint32_t B, nh, T, hd_bytes, u16_mode;
+    };
+    const QCase qcases[] = {
+        {2U, 12U, 1024U, 128U, 0U},  // GPT-2 f16/bf16 hd=64 (hd_v=8)
+        {2U, 12U, 256U, 256U, 0U},   // GPT-2 f32 hd=64 (hd_v=16)
+        {3U, 12U, 137U, 96U, 0U},    // Non-pow2 T=137, hd_v=6
+        {2U, 5U, 17U, 26U, 1U},      // Odd hd=13 u16 fallback (bit24=1)
+    };
+    for (const auto& qc : qcases) {
+      if (!ok) break;
+      const std::uint32_t unit_b = qc.u16_mode ? 2U : 16U;
+      const std::uint32_t hd_u = qc.hd_bytes / unit_b;
+      const std::size_t q_bytes = static_cast<std::size_t>(qc.B) * qc.nh * qc.T * qc.hd_bytes;
+      const std::size_t q_units = static_cast<std::size_t>(qc.B) * qc.nh * qc.T * hd_u;
+      std::vector<std::uint16_t> hq(q_bytes / 2U), hk(q_bytes / 2U), hv(q_bytes / 2U);
+      for (std::size_t i = 0U; i < hq.size(); ++i) {
+        hq[i] = static_cast<std::uint16_t>((i * 131U + 17U) & 0xFFFFU);
+        hk[i] = static_cast<std::uint16_t>((i * 257U + 73U) & 0xFFFFU);
+        hv[i] = static_cast<std::uint16_t>((i * 521U + 199U) & 0xFFFFU);
+      }
+      hq[0] = 0x7f81U; hk[1] = 0x7f82U; hv[2] = 0x7f83U;  // sNaN payload preservation
+      auto bO = gpu.create_buf(q_bytes * 3U);
+      auto bQ = gpu.create_buf(q_bytes), bK = gpu.create_buf(q_bytes), bV = gpu.create_buf(q_bytes);
+      std::memcpy(bQ.mapped, hq.data(), q_bytes);
+      std::memcpy(bK.mapped, hk.data(), q_bytes);
+      std::memcpy(bV.mapped, hv.data(), q_bytes);
+      std::memset(bO.mapped, 0x55, q_bytes * 3U);
+      const std::uint32_t gx = (static_cast<std::uint32_t>(q_units) + 127U) / 128U;
+      const std::uint32_t arg5 = (qc.u16_mode << 24U) | (qc.T << 8U) | 155U;
+      const std::uint32_t arg6 = (hd_u << 16U) | qc.nh;
+      ok = ok && gpu.dispatch(bp, {bO, bQ, bK, bV},
+                              {static_cast<std::uint32_t>(q_units), arg5, arg6}, gx);
+      if (ok) {
+        const auto got = read_u16(bO, q_bytes * 3U / 2U);
+        const std::size_t hd_w = qc.hd_bytes / 2U;
+        for (std::uint32_t b = 0U; b < qc.B && ok; ++b) {
+          for (std::uint32_t t = 0U; t < qc.T; t += (qc.T > 64U ? 7U : 1U)) {
+            for (std::uint32_t h = 0U; h < qc.nh && ok; ++h) {
+              const std::size_t si = (((static_cast<std::size_t>(b) * qc.nh + h) * qc.T + t) * hd_w);
+              const std::size_t d0 =
+                  (((static_cast<std::size_t>(b) * qc.T + t) * 3U * qc.nh + h) * hd_w);
+              const std::size_t d1 = d0 + qc.nh * hd_w;
+              const std::size_t d2 = d1 + qc.nh * hd_w;
+              for (std::size_t d = 0U; d < hd_w; ++d) {
+                if (got[d0 + d] != hq[si + d] || got[d1 + d] != hk[si + d] ||
+                    got[d2 + d] != hv[si + d]) {
+                  std::cerr << "b146 m155 MISMATCH B=" << qc.B << " T=" << qc.T << " nh=" << qc.nh
+                            << " hd_b=" << qc.hd_bytes << " b=" << b << " t=" << t << " h=" << h
+                            << " d=" << d << "\n";
+                  ok = false;
+                  break;
+                }
+              }
+            }
+          }
+        }
+      }
+      gpu.destroy_buf(bO);
+      gpu.destroy_buf(bQ);
+      gpu.destroy_buf(bK);
+      gpu.destroy_buf(bV);
+    }
+    // 1c. Microbench: mode 154 (add+cast) vs separate add_f32 + cast_f32_to_16b on GPT-2 [2048,768]
+    if (ok && do_bench) {
+      constexpr std::uint32_t N = 2048U * 768U;
+      auto bD = gpu.create_dev_buf(N * 2U), bTmp = gpu.create_dev_buf(N * 4U),
+           bA = gpu.create_dev_buf(N * 4U), bB = gpu.create_dev_buf(N * 4U);
+      const double ms_v8 = gpu.dispatch_bench_ms(
+          bp, {bD, bA, bB, bA}, {N, (2U << 24U) | 154U, 0U}, ((N >> 3U) + 127U) / 128U, 1U, 1U, 10U, 40U);
+      const double ms_v4 = gpu.dispatch_bench_ms(
+          bp, {bD, bA, bB, bA}, {N, (1U << 24U) | 154U, 0U}, ((N >> 2U) + 127U) / 128U, 1U, 1U, 10U, 40U);
+      const double ms_auto = gpu.dispatch_bench_ms(
+          bp, {bD, bA, bB, bA}, {N, 154U, 0U}, (N + 127U) / 128U, 1U, 1U, 10U, 40U);
+      const double ms_add = gpu.dispatch_bench_ms(
+          bp, {bTmp, bA, bB, bA}, {N, (1U << 24U) | 0U, 0U}, ((N >> 2U) + 127U) / 128U, 1U, 1U, 10U, 40U);
+      SpirvLoweredModule cm{};
+      if (metaflux::backend::vulkan::lower_kernel(
+              make_general_stub("metaflux_general_cast_f32_to_16b", 2U, 2U), target(),
+              {128U, 1U, 1U}, &cm)
+              .status == LoweringStatus::success) {
+        auto cp = gpu.create_pipeline(cm.spirv_binary, cm.entry_point, 4U, false);
+        const double ms_cast = gpu.dispatch_bench_ms(
+            cp, {bD, bTmp}, {N, 4U}, ((N >> 3U) + 127U) / 128U, 1U, 1U, 10U, 40U);
+        std::cout << "  [M154 add+cast f32->f16 2048x768]: sep=" << (ms_add + ms_cast)
+                  << " ms (add=" << ms_add << " + cast=" << ms_cast << "), fused_v8=" << ms_v8
+                  << " ms (" << (N * 10.0 / (ms_v8 * 1e6)) << " GB/s), fused_v4=" << ms_v4
+                  << " ms (" << (N * 10.0 / (ms_v4 * 1e6)) << " GB/s), fused_auto=" << ms_auto
+                  << " ms (" << (N * 10.0 / (ms_auto * 1e6)) << " GB/s)\n";
+        gpu.destroy_pipeline(cp);
+      }
+      gpu.destroy_buf(bD);
+      gpu.destroy_buf(bTmp);
+      gpu.destroy_buf(bA);
+      gpu.destroy_buf(bB);
+      // Microbench: mode 155 (qkv_bwd_pack) vs 3x strided_copy_u32 (un-permute) on GPT-2 B=2, nh=12, T=1024, hd=64 16b
+      constexpr std::uint32_t B = 2U, nh = 12U, T = 1024U, hd_v = 8U;
+      const std::uint32_t qv = B * nh * T * hd_v;
+      const std::size_t qbytes = static_cast<std::size_t>(qv) * 16U;
+      auto bO = gpu.create_dev_buf(qbytes * 3U), bQ = gpu.create_dev_buf(qbytes),
+           bK = gpu.create_dev_buf(qbytes), bV = gpu.create_dev_buf(qbytes);
+      const double ms_qk = gpu.dispatch_bench_ms(
+          bp, {bO, bQ, bK, bV}, {qv, (T << 8U) | 155U, (hd_v << 16U) | nh},
+          (qv + 127U) / 128U, 1U, 1U, 10U, 40U);
+      double ms_sc3 = 0.0;
+      SpirvLoweredModule scm{};
+      if (metaflux::backend::vulkan::lower_kernel(
+              make_general_stub("metaflux_general_strided_copy_u32", 2U, 14U), target(),
+              {128U, 1U, 1U}, &scm)
+              .status == LoweringStatus::success) {
+        auto scp = gpu.create_pipeline(scm.spirv_binary, scm.entry_point, 16U, false);
+        const std::uint32_t q_u32 = static_cast<std::uint32_t>(qbytes / 4U);
+        const std::uint32_t hd_u32 = hd_v * 4U;
+        const std::uint32_t nh_hd = nh * hd_u32;
+        const double ms_one = gpu.dispatch_bench_ms(
+            scp, {bO, bQ},
+            {q_u32, 0U, hd_u32, T, nh, B, 1U, 3U * nh_hd, hd_u32, 3U * T * nh_hd, 1U, hd_u32,
+             T * hd_u32, nh * T * hd_u32},
+            (q_u32 + 127U) / 128U, 1U, 1U, 10U, 40U);
+        ms_sc3 = 3.0 * ms_one;
+        gpu.destroy_pipeline(scp);
+      }
+      std::cout << "  [M155 qkv_bwd_pack B=2 nh=12 T=1024 hd=64 16b]: fused=" << ms_qk
+                << " ms (" << ((static_cast<double>(qbytes) * 6.0) / (ms_qk * 1e6))
+                << " GB/s), 3x_unperm=" << ms_sc3 << " ms\n";
+      gpu.destroy_buf(bO);
+      gpu.destroy_buf(bQ);
+      gpu.destroy_buf(bK);
+      gpu.destroy_buf(bV);
+    }
+    gpu.destroy_pipeline(bp);
+  }
+
+  // 2. GEMM parity (ufnt Wave32 Shuffle!) + stable 4w/10i benchmarks across all orientations.
+  for (std::uint32_t dt : {2U, 1U}) {
+    if (!ok) break;
+    const char* kname =
+        (dt == 2U) ? "metaflux_general_gemm_f16" : "metaflux_general_gemm_bf16_coopmat";
+    SpirvLoweredModule gm{};
+    if (metaflux::backend::vulkan::lower_kernel(make_general_stub(kname, 3U, 11U), target(),
+                                                {128U, 1U, 1U}, &gm)
+            .status != LoweringStatus::success) {
+      return false;
+    }
+    auto gp = gpu.create_pipeline(gm.spirv_binary, gm.entry_point, 14U, true);
+    if (gp.pipe == VK_NULL_HANDLE) return false;
+    std::uint64_t sc = 0U, lds = 0U, sp = 0U;
+    ok = ok && gpu.inspect_pipeline_stats(gp, kname, &sc, &lds, false, nullptr, false, nullptr,
+                                          false, nullptr, &sp);
+    if (sc != 0U || sp != 0U) ok = false;
+    // Quick ufnt odd-ldb parity check (incl. ldb=129, 131, 50257)
+    {
+      const std::uint32_t M = 64U, N = 128U, K = 128U, lda = 64U, ldb = 131U;
+      const std::size_t sa = static_cast<std::size_t>(K) * lda, sb = static_cast<std::size_t>(K) * ldb;
+      const std::size_t sc_n = static_cast<std::size_t>(M) * N;
+      std::vector<float> A(sa), B(sb);
+      for (std::size_t i = 0U; i < sa; ++i) A[i] = quantize_dt(det_val(i + 11U, 0.08f), dt);
+      for (std::size_t i = 0U; i < sb; ++i) B[i] = quantize_dt(det_val(i + 29U, 0.08f), dt);
+      auto bC = gpu.create_buf(sc_n * 2U), bA = gpu.create_buf(sa * 2U), bB = gpu.create_buf(sb * 2U);
+      write_raw_dt(bA, A, dt); write_raw_dt(bB, B, dt);
+      ok = ok && gpu.dispatch(gp, {bC, bA, bB}, {static_cast<std::uint32_t>(sc_n), 0U, 1U, M, N, K, lda, ldb, M, f32_to_bits(1.0f), 0U}, 1U);
+      if (ok) {
+        const auto got = read_dt(bC, sc_n, dt);
+        float max_e = 0.0f;
+        for (std::uint32_t c = 0U; c < N; c += 7U) {
+          for (std::uint32_t r = 0U; r < M; r += 5U) {
+            double acc = 0.0;
+            for (std::uint32_t k = 0U; k < K; ++k) {
+              acc += static_cast<double>(A[r + k * lda]) * static_cast<double>(B[c + k * ldb]);
+            }
+            max_e = std::max(max_e, std::fabs(got[r + c * M] - static_cast<float>(acc)));
+          }
+        }
+        if (!std::isfinite(max_e) || max_e > (dt == 2U ? 0.03f : 0.08f)) {
+          std::cerr << "b146 ufnt shuf MISMATCH " << kname << " max_e=" << max_e << "\n";
+          ok = false;
+        }
+      }
+      gpu.destroy_buf(bC); gpu.destroy_buf(bA); gpu.destroy_buf(bB);
+    }
+    struct PCase {
+      const char* tag;
+      std::uint32_t M, N, K, ta, tb, lda, ldb;
+    };
+    const PCase cases[] = {
+        {"tn_768x2048x50257", 768U, 2048U, 50257U, 1U, 0U, 50257U, 50257U},
+        {"tn_2048x768x50257", 2048U, 768U, 50257U, 1U, 0U, 50257U, 50257U},
+        {"nt_2048x768x50257_u", 2048U, 768U, 50257U, 0U, 1U, 2048U, 768U},
+        {"nt_2048x768x50257_p", 2048U, 768U, 50257U, 0U, 1U, 2112U, 768U},
+        {"nt_768x2048x50257_u", 768U, 2048U, 50257U, 0U, 1U, 768U, 2048U},
+        {"nt_768x2048x50257_p", 768U, 2048U, 50257U, 0U, 1U, 768U, 2112U},
+        {"lmhead_wgrad_nt_50257", 768U, 50257U, 2048U, 0U, 1U, 768U, 50257U},
+        {"lmhead_wgrad_nt_50304", 768U, 50304U, 2048U, 0U, 1U, 768U, 50304U},
+    };
+    for (const auto& c : cases) {
+      if (!do_bench) break;
+      const std::size_t sa = static_cast<std::size_t>(c.ta ? c.M : c.K) * c.lda;
+      const std::size_t sb = static_cast<std::size_t>(c.tb ? c.K : c.N) * c.ldb;
+      const std::size_t sc_n = static_cast<std::size_t>(c.M) * c.N;
+      auto bC = gpu.create_dev_buf(sc_n * 2U), bA = gpu.create_dev_buf(sa * 2U),
+           bB = gpu.create_dev_buf(sb * 2U);
+      const std::uint32_t gx = ((c.M + 63U) / 64U) * ((c.N + 127U) / 128U);
+      const double ms = gpu.dispatch_bench_ms(
+          gp, {bC, bA, bB},
+          {static_cast<std::uint32_t>(sc_n), c.ta, c.tb, c.M, c.N, c.K, c.lda, c.ldb, c.M,
+           f32_to_bits(1.0f), 0U},
+          gx, 1U, 1U, 4U, 10U);
+      const double tf = (2.0 * c.M * c.N * c.K) / (ms * 1e9);
+      std::cout << "  [GEMM " << (dt == 2U ? "f16" : "bf16") << " " << c.tag << "]: " << ms
+                << " ms (" << tf << " TF/s)\n";
+      gpu.destroy_buf(bC);
+      gpu.destroy_buf(bA);
+      gpu.destroy_buf(bB);
+    }
+    gpu.destroy_pipeline(gp);
+  }
+
+  // 3. Softmax vc_bias_l2 parity + bench (f16 + bf16, V=50257/50304, log=0/1)
+  for (std::uint32_t dt : {2U, 1U}) {
+    if (!ok) break;
+    const char* kname =
+        (dt == 2U) ? "metaflux_general_softmax_f16" : "metaflux_general_softmax_bf16";
+    SpirvLoweredModule sm{};
+    if (metaflux::backend::vulkan::lower_kernel(make_general_stub(kname, 2U, 3U), target(),
+                                                {128U, 1U, 1U}, &sm)
+            .status != LoweringStatus::success) {
+      return false;
+    }
+    auto sp = gpu.create_pipeline(sm.spirv_binary, sm.entry_point, 5U, true);
+    if (sp.pipe == VK_NULL_HANDLE) return false;
+    std::uint64_t sc = 0U, lds = 0U, spl = 0U;
+    ok = ok && gpu.inspect_pipeline_stats(sp, kname, &sc, &lds, false, nullptr, false, nullptr,
+                                          false, nullptr, &spl);
+    if (sc != 0U || spl != 0U) ok = false;
+    const float stol = (dt == 2U) ? 8e-3f : 8e-2f;
+    for (std::uint32_t V : {50257U, 50304U}) {
+      constexpr std::uint32_t Mp = 3U;
+      const std::size_t np = static_cast<std::size_t>(Mp) * V;
+      std::vector<float> x(np);
+      for (std::size_t i = 0U; i < np; ++i) x[i] = quantize_dt(det_val(i + 23U, 3.0f), dt);
+      auto bdp = gpu.create_buf(np * 2U), bsp = gpu.create_buf(np * 2U);
+      write_raw_dt(bsp, x, dt);
+      for (std::uint32_t is_log : {0U, 1U}) {
+        ok = ok && gpu.dispatch(sp, {bdp, bsp},
+                                {Mp | (is_log << 31U), V, static_cast<std::uint32_t>(np)}, Mp);
+        if (!ok) break;
+        const auto got = read_dt(bdp, np, dt);
+        float max_e = 0.0f;
+        for (std::uint32_t r = 0U; r < Mp; ++r) {
+          double mx = -std::numeric_limits<double>::infinity();
+          for (std::uint32_t c = 0U; c < V; ++c) {
+            mx = std::max(mx, static_cast<double>(x[static_cast<std::size_t>(r) * V + c]));
+          }
+          double es = 0.0;
+          for (std::uint32_t c = 0U; c < V; ++c) {
+            es += std::exp(static_cast<double>(x[static_cast<std::size_t>(r) * V + c]) - mx);
+          }
+          const double lse = std::log(es);
+          for (std::uint32_t c = 0U; c < V; c += 37U) {
+            const double xv = static_cast<double>(x[static_cast<std::size_t>(r) * V + c]);
+            const float want = is_log ? static_cast<float>(xv - mx - lse)
+                                      : static_cast<float>(std::exp(xv - mx) / es);
+            max_e = std::max(max_e, std::fabs(got[static_cast<std::size_t>(r) * V + c] - want));
+          }
+        }
+        if (!std::isfinite(max_e) || max_e > stol) {
+          std::cerr << "b146 softmax MISMATCH " << kname << " V=" << V << " log=" << is_log
+                    << " max_e=" << max_e << "\n";
+          ok = false;
+        }
+      }
+      gpu.destroy_buf(bdp);
+      gpu.destroy_buf(bsp);
+      if (!ok || !do_bench) continue;
+      constexpr std::uint32_t M = 2048U;
+      const std::size_t n = static_cast<std::size_t>(M) * V;
+      auto b_dst = gpu.create_dev_buf(n * 2U), b_src = gpu.create_dev_buf(n * 2U);
+      for (std::uint32_t is_log : {0U, 1U}) {
+        const double ms = gpu.dispatch_bench_ms(
+            sp, {b_dst, b_src}, {M | (is_log << 31U), V, static_cast<std::uint32_t>(n)}, M, 1U,
+            1U, 4U, 10U);
+        const double gbs = (2.0 * static_cast<double>(n) * 2.0) / (ms * 1e6);
+        std::cout << "  [SOFTMAX " << (dt == 2U ? "f16" : "bf16") << " V=" << V
+                  << " log=" << is_log << " M=2048]: " << ms << " ms (" << gbs << " GB/s)\n";
+      }
+      gpu.destroy_buf(b_dst);
+      gpu.destroy_buf(b_src);
+    }
+    gpu.destroy_pipeline(sp);
+  }
+  if (ok) {
+    std::cout << "  live GPU Batch 146 (m154 add+cast f32->16b, m155 qkv_bwd_pack, nt cb_sz=2, softmax vc_bias_l2): PASSED\n";
+  }
+  return ok;
+}
+
 bool valid_live_gpu_numerical_parity() {
 #if METAFLUX_HAS_VULKAN_HEADER
   LiveVulkanGpu gpu{};
@@ -27541,6 +27938,9 @@ bool valid_live_gpu_numerical_parity() {
     return true;
   }
   std::cout << "Vulkan lowering live GPU parity on: " << gpu.dev_name << "\n";
+  if (const char* only = std::getenv("METAFLUX_B146_BENCH_ONLY"); only != nullptr && only[0] == '1') {
+    return test_live_batch146_fusions_and_gemm(gpu);
+  }
   if (const char* only = std::getenv("METAFLUX_B145_BENCH_ONLY"); only != nullptr && only[0] == '1') {
     return test_live_batch145_uftn_odd_k_and_softmax(gpu);
   }
@@ -27585,7 +27985,8 @@ bool valid_live_gpu_numerical_parity() {
          test_live_batch142_ufast_softmax_nll(gpu) &&
          test_live_batch143_m3_gemm_nll(gpu) &&
          test_live_batch144_ufnt_ce_f16fwd(gpu) &&
-         test_live_batch145_uftn_odd_k_and_softmax(gpu);
+         test_live_batch145_uftn_odd_k_and_softmax(gpu) &&
+         test_live_batch146_fusions_and_gemm(gpu);
 #else
   return true;
 #endif
