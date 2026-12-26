@@ -5404,6 +5404,46 @@ se5_s224_encode_avx512(const std::uint8_t* __restrict src, std::size_t n_elems,
 }
 
 template <std::uint32_t kSignMode, bool kNt>
+__attribute__((noinline, target("avx512f,avx512bw,avx512vbmi,avx512vbmi2,bmi2"))) inline bool
+se5_s224_decode_tail_avx512_impl(const std::uint8_t* __restrict lo_in,
+                                 const std::uint8_t* __restrict m2_in,
+                                 const std::uint8_t* __restrict b2_t0,
+                                 const std::uint8_t* __restrict sgn_in,
+                                 const std::uint8_t* t1p, const std::uint8_t* t1_end,
+                                 const std::uint8_t* t2p, const std::uint8_t* t2_end,
+                                 const std::uint8_t* esc_in, std::size_t esc_total,
+                                 std::size_t en, __m512i dlut, std::size_t i,
+                                 std::size_t n_elems, std::uint8_t* __restrict dst) noexcept {
+  const __m512i p_idx0 = _mm512_set_epi64(11, 10, 3, 2, 9, 8, 1, 0);
+  const __m512i p_idx1 = _mm512_set_epi64(15, 14, 7, 6, 13, 12, 5, 4);
+  const __m512i mfc = _mm512_set1_epi8(static_cast<char>(0xFC));
+  const __m512i m20 = _mm512_set1_epi8(0x20);
+  for (; i + 64U <= n_elems; i += 64U) {
+    __m512i ae{};
+    if (!s224_unpack_rank_avx512(b2_t0 + i / 4U, t1p, t1_end, t2p, t2_end, esc_in, esc_total, en,
+                                 dlut, ae)) {
+      return false;
+    }
+    if constexpr (kSignMode == kSignModeMixed) {
+      std::uint64_t sm = 0U;
+      std::memcpy(&sm, sgn_in + (i >> 3U), 8U);
+      ae = _mm512_mask_add_epi8(ae, sm, ae, m20);
+    } else if constexpr (kSignMode == kSignModeAllNeg) {
+      ae = _mm512_or_si512(ae, m20);
+    }
+    const __m512i l = _mm512_loadu_si512(lo_in + i);
+    const __m128i c = _mm_loadu_si128(reinterpret_cast<const __m128i*>(m2_in + i / 4U));
+    const __m512i mm = unpack2b_avx512(c);
+    const __m512i h = _mm512_or_si512(_mm512_and_si512(_mm512_slli_epi16(ae, 2), mfc), mm);
+    const __m512i u0 = _mm512_unpacklo_epi8(l, h);
+    const __m512i u1 = _mm512_unpackhi_epi8(l, h);
+    store512_opt<kNt>(dst + i * 2U, _mm512_permutex2var_epi64(u0, p_idx0, u1));
+    store512_opt<kNt>(dst + i * 2U + 64U, _mm512_permutex2var_epi64(u0, p_idx1, u1));
+  }
+  return t1p == t1_end && t2p == t2_end && en == esc_total;
+}
+
+template <std::uint32_t kSignMode, bool kNt>
 __attribute__((target("avx512f,avx512bw,avx512vbmi,avx512vbmi2,bmi2"))) inline bool
 se5_s224_decode_avx512_impl(const std::uint8_t* __restrict lo_in,
                             const std::uint8_t* __restrict m2_in,
@@ -5451,27 +5491,10 @@ se5_s224_decode_avx512_impl(const std::uint8_t* __restrict lo_in,
       store512_opt<kNt>(dst + i * 2U + 64U, _mm512_permutex2var_epi64(u0, p_idx1, u1));
     }
   }
-  for (; i + 64U <= n_elems; i += 64U) {
-    __m512i ae{};
-    if (!s224_unpack_rank_avx512(b2_t0 + i / 4U, t1p, t1_end, t2p, t2_end, esc_in, esc_total, en,
-                                 dlut, ae)) {
-      return false;
-    }
-    if constexpr (kSignMode == kSignModeMixed) {
-      std::uint64_t sm = 0U;
-      std::memcpy(&sm, sgn_in + (i >> 3U), 8U);
-      ae = _mm512_mask_add_epi8(ae, sm, ae, m20);
-    } else if constexpr (kSignMode == kSignModeAllNeg) {
-      ae = _mm512_or_si512(ae, m20);
-    }
-    const __m512i l = _mm512_loadu_si512(lo_in + i);
-    const __m128i c = _mm_loadu_si128(reinterpret_cast<const __m128i*>(m2_in + i / 4U));
-    const __m512i mm = unpack2b_avx512(c);
-    const __m512i h = _mm512_or_si512(_mm512_and_si512(_mm512_slli_epi16(ae, 2), mfc), mm);
-    const __m512i u0 = _mm512_unpacklo_epi8(l, h);
-    const __m512i u1 = _mm512_unpackhi_epi8(l, h);
-    store512_opt<kNt>(dst + i * 2U, _mm512_permutex2var_epi64(u0, p_idx0, u1));
-    store512_opt<kNt>(dst + i * 2U + 64U, _mm512_permutex2var_epi64(u0, p_idx1, u1));
+  if (__builtin_expect(i + 64U <= n_elems, 1)) {
+    return se5_s224_decode_tail_avx512_impl<kSignMode, kNt>(
+        lo_in, m2_in, b2_t0, sgn_in, t1p, t1_end, t2p, t2_end, esc_in, esc_total, en, dlut, i,
+        n_elems, dst);
   }
   return t1p == t1_end && t2p == t2_end && en == esc_total;
 }
@@ -7064,21 +7087,19 @@ fp32_exp8_cas4_encode_avx512_impl(const std::uint8_t* __restrict src, std::size_
     };
     std::memcpy(m0_out + (i >> 3U), &m[0], 8U);
     aux_p += pack_masks3(m, c, aux_p);
-    if (__builtin_expect(s4 != 0U, 0)) {
-      const __m512i exp_t2 = _mm512_maskz_compress_epi8(s4, exp8);
-      const __m512i r_lo = _mm512_permutex2var_epi8(lut0, exp_t2, lut1);
-      const __m512i r_hi = _mm512_permutex2var_epi8(lut2, exp_t2, lut3);
-      const __m512i r2 = _mm512_mask_blend_epi8(_mm512_movepi8_mask(exp_t2), r_lo, r_hi);
-      const __mmask64 me =
-          _mm512_mask_cmpeq_epi8_mask(_bzhi_u64(~UINT64_C(0), c[3]), r2, c15);
-      if (__builtin_expect(me != 0U, 0)) {
-        _mm512_storeu_si512(esc_out + en, _mm512_maskz_compress_epi8(me, exp_t2));
-        en += static_cast<std::size_t>(__builtin_popcountll(me));
-      }
-      const __m512i pk16 = _mm512_or_si512(r2, _mm512_srli_epi16(r2, 4));
-      _mm256_storeu_si256(reinterpret_cast<__m256i*>(t2p), _mm512_cvtepi16_epi8(pk16));
-      t2p += (c[3] + 1U) >> 1U;
-    }
+    const __m512i exp_t2 = _mm512_maskz_compress_epi8(s4, exp8);
+    const __m512i r_lo = _mm512_permutex2var_epi8(lut0, exp_t2, lut1);
+    const __m512i r_hi = _mm512_permutex2var_epi8(lut2, exp_t2, lut3);
+    const __m512i r2 = _mm512_mask_blend_epi8(_mm512_movepi8_mask(exp_t2), r_lo, r_hi);
+    const __mmask64 me =
+        _mm512_mask_cmpeq_epi8_mask(_bzhi_u64(~UINT64_C(0), c[3]), r2, c15);
+    const unsigned ce = static_cast<unsigned>(__builtin_popcountll(me));
+    _mm512_mask_storeu_epi8(esc_out + en, static_cast<__mmask64>(_bzhi_u64(~UINT64_C(0), ce)),
+                            _mm512_maskz_compress_epi8(me, exp_t2));
+    en += ce;
+    const __m512i pk16 = _mm512_or_si512(r2, _mm512_srli_epi16(r2, 4));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(t2p), _mm512_cvtepi16_epi8(pk16));
+    t2p += (c[3] + 1U) >> 1U;
   }
   if constexpr (kHasLoNt) {
     lo_nt->prev = lo_prev;
@@ -7334,21 +7355,19 @@ u16_exp8_cas4_encode_avx512_impl(const std::uint8_t* __restrict src, std::size_t
     };
     std::memcpy(m0_out + (i >> 3U), &m[0], 8U);
     aux_p += pack_masks3(m, c, aux_p);
-    if (__builtin_expect(s4 != 0U, 0)) {
-      const __m512i exp_t2 = _mm512_maskz_compress_epi8(s4, exp8);
-      const __m512i r_lo = _mm512_permutex2var_epi8(lut0, exp_t2, lut1);
-      const __m512i r_hi = _mm512_permutex2var_epi8(lut2, exp_t2, lut3);
-      const __m512i r2 = _mm512_mask_blend_epi8(_mm512_movepi8_mask(exp_t2), r_lo, r_hi);
-      const __mmask64 me =
-          _mm512_mask_cmpeq_epi8_mask(_bzhi_u64(~UINT64_C(0), c[3]), r2, c15);
-      if (__builtin_expect(me != 0U, 0)) {
-        _mm512_storeu_si512(esc_out + en, _mm512_maskz_compress_epi8(me, exp_t2));
-        en += static_cast<std::size_t>(__builtin_popcountll(me));
-      }
-      const __m512i pk16 = _mm512_or_si512(r2, _mm512_srli_epi16(r2, 4));
-      _mm256_storeu_si256(reinterpret_cast<__m256i*>(t2p), _mm512_cvtepi16_epi8(pk16));
-      t2p += (c[3] + 1U) >> 1U;
-    }
+    const __m512i exp_t2 = _mm512_maskz_compress_epi8(s4, exp8);
+    const __m512i r_lo = _mm512_permutex2var_epi8(lut0, exp_t2, lut1);
+    const __m512i r_hi = _mm512_permutex2var_epi8(lut2, exp_t2, lut3);
+    const __m512i r2 = _mm512_mask_blend_epi8(_mm512_movepi8_mask(exp_t2), r_lo, r_hi);
+    const __mmask64 me =
+        _mm512_mask_cmpeq_epi8_mask(_bzhi_u64(~UINT64_C(0), c[3]), r2, c15);
+    const unsigned ce = static_cast<unsigned>(__builtin_popcountll(me));
+    _mm512_mask_storeu_epi8(esc_out + en, static_cast<__mmask64>(_bzhi_u64(~UINT64_C(0), ce)),
+                            _mm512_maskz_compress_epi8(me, exp_t2));
+    en += ce;
+    const __m512i pk16 = _mm512_or_si512(r2, _mm512_srli_epi16(r2, 4));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(t2p), _mm512_cvtepi16_epi8(pk16));
+    t2p += (c[3] + 1U) >> 1U;
   }
   if constexpr (kHasLoNt) {
     if (m7_fill > 0U) {
@@ -7400,15 +7419,16 @@ u16_exp8_cas4_encode_avx512(const std::uint8_t* __restrict src, std::size_t n_el
 }
 
 template <std::uint32_t kSignMode, bool kNt = false>
-__attribute__((target("avx512f,avx512bw,avx512vbmi,avx512vbmi2,bmi2"))) inline bool
-u16_exp8_cas4_decode_avx512_impl(const std::uint8_t* __restrict m7_in,
-                                 const std::uint8_t* __restrict sgn_in,
-                                 const std::uint8_t* __restrict m0_in,
-                                 const std::uint8_t* __restrict aux_in, std::size_t aux_sz,
-                                 const std::uint8_t* __restrict t2_in, std::size_t t2_sz,
-                                 const std::uint8_t* __restrict esc_in, std::size_t esc_total,
-                                 const std::uint8_t top[19], std::size_t n_elems,
-                                 std::uint8_t* __restrict dst) noexcept {
+__attribute__((noinline, target("avx512f,avx512bw,avx512vbmi,avx512vbmi2,bmi2"))) inline bool
+u16_exp8_cas4_decode_tail_avx512_impl(const std::uint8_t* m7_p, const std::uint8_t* m7_end,
+                                      const std::uint8_t* __restrict sgn_in,
+                                      const std::uint8_t* __restrict m0_in,
+                                      const std::uint8_t* aux_p, const std::uint8_t* aux_end,
+                                      const std::uint8_t* t2p, const std::uint8_t* t2_end,
+                                      const std::uint8_t* esc_in, std::size_t esc_total,
+                                      std::size_t en, const std::uint8_t top[19], std::size_t i,
+                                      std::size_t n_elems,
+                                      std::uint8_t* __restrict dst) noexcept {
   const __m512i ve0 = _mm512_set1_epi8(static_cast<char>(top[0]));
   const __m512i ve1 = _mm512_set1_epi8(static_cast<char>(top[1]));
   const __m512i ve2 = _mm512_set1_epi8(static_cast<char>(top[2]));
@@ -7423,14 +7443,7 @@ u16_exp8_cas4_decode_avx512_impl(const std::uint8_t* __restrict m7_in,
   const __m512i m7f = _mm512_set1_epi8(0x7F);
   const __m512i p_idx0 = _mm512_set_epi64(11, 10, 3, 2, 9, 8, 1, 0);
   const __m512i p_idx1 = _mm512_set_epi64(15, 14, 7, 6, 13, 12, 5, 4);
-  const std::uint8_t* aux_p = aux_in;
-  const std::uint8_t* const aux_end = aux_in + aux_sz;
-  const std::uint8_t* t2p = t2_in;
-  const std::uint8_t* const t2_end = t2_in + t2_sz;
-  const std::uint8_t* m7_p = m7_in;
-  const std::uint8_t* const m7_end = m7_in + (n_elems / 64U) * 56U;
-  std::size_t en = 0U;
-  for (std::size_t i = 0U; i + 64U <= n_elems; i += 64U) {
+  for (; i + 64U <= n_elems; i += 64U) {
     std::uint64_t m[4]{};
     unsigned c[4]{};
     std::memcpy(&m[0], m0_in + (i >> 3U), 8U);
@@ -7511,6 +7524,148 @@ u16_exp8_cas4_decode_avx512_impl(const std::uint8_t* __restrict m7_in,
     const __m512i u1 = _mm512_unpackhi_epi8(lo, hi);
     store512_opt<kNt>(dst + i * 2U, _mm512_permutex2var_epi64(u0, p_idx0, u1));
     store512_opt<kNt>(dst + i * 2U + 64U, _mm512_permutex2var_epi64(u0, p_idx1, u1));
+  }
+  return aux_p == aux_end && t2p == t2_end && en == esc_total;
+}
+
+template <std::uint32_t kSignMode, bool kNt = false>
+__attribute__((target("avx512f,avx512bw,avx512vbmi,avx512vbmi2,bmi2"))) inline bool
+u16_exp8_cas4_decode_avx512_impl(const std::uint8_t* __restrict m7_in,
+                                 const std::uint8_t* __restrict sgn_in,
+                                 const std::uint8_t* __restrict m0_in,
+                                 const std::uint8_t* __restrict aux_in, std::size_t aux_sz,
+                                 const std::uint8_t* __restrict t2_in, std::size_t t2_sz,
+                                 const std::uint8_t* __restrict esc_in, std::size_t esc_total,
+                                 const std::uint8_t top[19], std::size_t n_elems,
+                                 std::uint8_t* __restrict dst) noexcept {
+  const __m512i ve0 = _mm512_set1_epi8(static_cast<char>(top[0]));
+  const __m512i ve1 = _mm512_set1_epi8(static_cast<char>(top[1]));
+  const __m512i ve2 = _mm512_set1_epi8(static_cast<char>(top[2]));
+  const __m512i ve3 = _mm512_set1_epi8(static_cast<char>(top[3]));
+  alignas(16) std::uint8_t dlut_arr[16]{};
+  std::memcpy(dlut_arr, top + 4U, 15U);
+  const __m512i dlut16 =
+      _mm512_broadcast_i32x4(_mm_load_si128(reinterpret_cast<const __m128i*>(dlut_arr)));
+  const __m512i m0f0f = _mm512_set1_epi16(0x0F0F);
+  const __m512i c15 = _mm512_set1_epi8(15);
+  const __m512i m80 = _mm512_set1_epi8(static_cast<char>(0x80));
+  const __m512i m7f = _mm512_set1_epi8(0x7F);
+  const __m512i p_idx0 = _mm512_set_epi64(11, 10, 3, 2, 9, 8, 1, 0);
+  const __m512i p_idx1 = _mm512_set_epi64(15, 14, 7, 6, 13, 12, 5, 4);
+  const std::uint8_t* aux_p = aux_in;
+  const std::uint8_t* const aux_end = aux_in + aux_sz;
+  const std::uint8_t* t2p = t2_in;
+  const std::uint8_t* const t2_end = t2_in + t2_sz;
+  const std::uint8_t* m7_p = m7_in;
+  const std::uint8_t* const m7_end = m7_in + (n_elems / 64U) * 56U;
+  std::size_t en = 0U;
+  std::size_t i = 0U;
+  if (aux_sz >= 24U && t2_sz >= 32U && n_elems >= 128U) {
+    const std::uint8_t* const aux_safe = aux_end - 24U;
+    const std::uint8_t* const t2_safe = t2_end - 32U;
+    if (esc_total >= 64U) {
+      const std::size_t esc_safe = esc_total - 64U;
+      for (; i + 128U <= n_elems && aux_p <= aux_safe && t2p <= t2_safe && en <= esc_safe;
+           i += 64U) {
+        const __m512i m7_raw = unpack7b_64_raw_avx512(m7_p, 64U);
+        m7_p += 56U;
+        std::uint64_t m[4]{};
+        unsigned c[4]{};
+        std::memcpy(&m[0], m0_in + (i >> 3U), 8U);
+        const unsigned c0 = static_cast<unsigned>(__builtin_popcountll(m[0]));
+        aux_p += unpack_masks3_bmi2(aux_p, c0, m, c);
+        const std::uint64_t s1 = m[0];
+        const std::uint64_t s2 = _pdep_u64(m[1], s1);
+        const std::uint64_t s3 = _pdep_u64(m[2], s2);
+        const std::uint64_t s4 = _pdep_u64(m[3], s3);
+        __m512i exp8 = _mm512_mask_mov_epi8(ve0, static_cast<__mmask64>(s1), ve1);
+        exp8 = _mm512_mask_mov_epi8(exp8, static_cast<__mmask64>(s2), ve2);
+        exp8 = _mm512_mask_mov_epi8(exp8, static_cast<__mmask64>(s3), ve3);
+        const __m256i tr = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(t2p));
+        t2p += (c[3] + 1U) >> 1U;
+        const __m512i t16 = _mm512_cvtepu8_epi16(tr);
+        const __m512i codes =
+            _mm512_and_si512(_mm512_or_si512(t16, _mm512_slli_epi16(t16, 4)), m0f0f);
+        __m512i vals = _mm512_shuffle_epi8(dlut16, codes);
+        const __mmask64 me =
+            _mm512_mask_cmpeq_epi8_mask(_bzhi_u64(~UINT64_C(0), c[3]), codes, c15);
+        vals = _mm512_mask_expandloadu_epi8(vals, me, esc_in + en);
+        en += static_cast<std::size_t>(__builtin_popcountll(me));
+        exp8 = _mm512_mask_expand_epi8(exp8, static_cast<__mmask64>(s4), vals);
+        const __m512i lo =
+            _mm512_ternarylogic_epi32(m7_raw, _mm512_slli_epi16(exp8, 7), m80, 0xD8);
+        const __m512i e_shr = _mm512_srli_epi16(exp8, 1);
+        __m512i hi{};
+        if constexpr (kSignMode == kSignModeAllNeg) {
+          hi = _mm512_ternarylogic_epi32(e_shr, m7f, m80, 0xEA);
+        } else if constexpr (kSignMode == kSignModeMixed) {
+          const __m512i e_hi = _mm512_and_si512(e_shr, m7f);
+          std::uint64_t sm = 0U;
+          std::memcpy(&sm, sgn_in + (i >> 3U), 8U);
+          hi = _mm512_mask_add_epi8(e_hi, sm, e_hi, m80);
+        } else {
+          hi = _mm512_and_si512(e_shr, m7f);
+        }
+        const __m512i u0 = _mm512_unpacklo_epi8(lo, hi);
+        const __m512i u1 = _mm512_unpackhi_epi8(lo, hi);
+        store512_opt<kNt>(dst + i * 2U, _mm512_permutex2var_epi64(u0, p_idx0, u1));
+        store512_opt<kNt>(dst + i * 2U + 64U, _mm512_permutex2var_epi64(u0, p_idx1, u1));
+      }
+    } else {
+      for (; i + 128U <= n_elems && aux_p <= aux_safe && t2p <= t2_safe; i += 64U) {
+        const __m512i m7_raw = unpack7b_64_raw_avx512(m7_p, 64U);
+        m7_p += 56U;
+        std::uint64_t m[4]{};
+        unsigned c[4]{};
+        std::memcpy(&m[0], m0_in + (i >> 3U), 8U);
+        const unsigned c0 = static_cast<unsigned>(__builtin_popcountll(m[0]));
+        aux_p += unpack_masks3_bmi2(aux_p, c0, m, c);
+        const std::uint64_t s1 = m[0];
+        const std::uint64_t s2 = _pdep_u64(m[1], s1);
+        const std::uint64_t s3 = _pdep_u64(m[2], s2);
+        const std::uint64_t s4 = _pdep_u64(m[3], s3);
+        __m512i exp8 = _mm512_mask_mov_epi8(ve0, static_cast<__mmask64>(s1), ve1);
+        exp8 = _mm512_mask_mov_epi8(exp8, static_cast<__mmask64>(s2), ve2);
+        exp8 = _mm512_mask_mov_epi8(exp8, static_cast<__mmask64>(s3), ve3);
+        const __m256i tr = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(t2p));
+        t2p += (c[3] + 1U) >> 1U;
+        const __m512i t16 = _mm512_cvtepu8_epi16(tr);
+        const __m512i codes =
+            _mm512_and_si512(_mm512_or_si512(t16, _mm512_slli_epi16(t16, 4)), m0f0f);
+        __m512i vals = _mm512_shuffle_epi8(dlut16, codes);
+        const __mmask64 me =
+            _mm512_mask_cmpeq_epi8_mask(_bzhi_u64(~UINT64_C(0), c[3]), codes, c15);
+        if (__builtin_expect(me != 0U, 0)) {
+          bool ok = true;
+          vals = s224_expand_esc_slow_avx512(vals, me, esc_in, esc_total, en, ok);
+          if (!ok) return false;
+        }
+        exp8 = _mm512_mask_expand_epi8(exp8, static_cast<__mmask64>(s4), vals);
+        const __m512i lo =
+            _mm512_ternarylogic_epi32(m7_raw, _mm512_slli_epi16(exp8, 7), m80, 0xD8);
+        const __m512i e_shr = _mm512_srli_epi16(exp8, 1);
+        __m512i hi{};
+        if constexpr (kSignMode == kSignModeAllNeg) {
+          hi = _mm512_ternarylogic_epi32(e_shr, m7f, m80, 0xEA);
+        } else if constexpr (kSignMode == kSignModeMixed) {
+          const __m512i e_hi = _mm512_and_si512(e_shr, m7f);
+          std::uint64_t sm = 0U;
+          std::memcpy(&sm, sgn_in + (i >> 3U), 8U);
+          hi = _mm512_mask_add_epi8(e_hi, sm, e_hi, m80);
+        } else {
+          hi = _mm512_and_si512(e_shr, m7f);
+        }
+        const __m512i u0 = _mm512_unpacklo_epi8(lo, hi);
+        const __m512i u1 = _mm512_unpackhi_epi8(lo, hi);
+        store512_opt<kNt>(dst + i * 2U, _mm512_permutex2var_epi64(u0, p_idx0, u1));
+        store512_opt<kNt>(dst + i * 2U + 64U, _mm512_permutex2var_epi64(u0, p_idx1, u1));
+      }
+    }
+  }
+  if (__builtin_expect(i + 64U <= n_elems, 1)) {
+    return u16_exp8_cas4_decode_tail_avx512_impl<kSignMode, kNt>(
+        m7_p, m7_end, sgn_in, m0_in, aux_p, aux_end, t2p, t2_end, esc_in, esc_total, en, top, i,
+        n_elems, dst);
   }
   return aux_p == aux_end && t2p == t2_end && en == esc_total;
 }

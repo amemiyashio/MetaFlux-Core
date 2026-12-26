@@ -1324,6 +1324,7 @@ static void test_launch_group_markov_directional_reversal_and_non_clobber(
     setenv("METAFLUX_NVME_TIER_L2_MIB", "16", 1);
     setenv("METAFLUX_NVME_TIER_MIN_KIB", "64", 1);
     setenv("METAFLUX_NVME_PREFETCH_SLOTS", "4", 1);
+    setenv("METAFLUX_NVME_MAX_SPILL_MIB", "1", 1);
     setenv("METAFLUX_NVME_CALIBRATE", "0", 1);
     execl(daemon_bin.c_str(), daemon_bin.c_str(), "--socket", sock.c_str(),
           "--nvme-auto", "--nvme-dir", store.c_str(), "--nvme-cache-dir", cache.c_str(),
@@ -1600,6 +1601,7 @@ static void test_zero_elision_full_lifecycle_and_parallel_zero_local(
       setenv("METAFLUX_NVME_TIER_L1_MIB", "1", 1);
       setenv("METAFLUX_NVME_TIER_L2_MIB", "4", 1);
       setenv("METAFLUX_NVME_TIER_MIN_KIB", "64", 1);
+      setenv("METAFLUX_NVME_MAX_SPILL_MIB", "1", 1);
       setenv("METAFLUX_NVME_CALIBRATE", "0", 1);
       execl(daemon_bin.c_str(), daemon_bin.c_str(), "--socket", sock.c_str(),
             "--nvme-auto", "--nvme-dir", store.c_str(), "--nvme-cache-dir", cache.c_str(),
@@ -1639,9 +1641,8 @@ static void test_zero_elision_full_lifecycle_and_parallel_zero_local(
                                     reinterpret_cast<uintptr_t>(filler_buf.data()), 0U, kTwoMiB,
                                     true) == kStatusSuccess);
         }
-        /* Allow the asynchronous NvmeSpiller background write of zref to land on NVMe so the
-         * subsequent readback deterministically exercises real L3 NVMe load (not RAM reclaim). */
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        /* METAFLUX_NVME_MAX_SPILL_MIB=1 drains zref synchronously before the later fillers
+         * enqueue, so subsequent readback deterministically exercises real L3 NVMe load. */
       };
 
       /* 1. Write zeros -> evict -> read back exact zeros -> clean re-evict. */
@@ -2215,6 +2216,7 @@ static void test_adamw_small_pool_eviction_and_parallel_zero_check(
       setenv("METAFLUX_NVME_TIER_L1_MIB", "1", 1);
       setenv("METAFLUX_NVME_TIER_L2_MIB", "8", 1);
       setenv("METAFLUX_NVME_TIER_MIN_KIB", "64", 1);
+      setenv("METAFLUX_NVME_MAX_SPILL_MIB", "1", 1);
       setenv("METAFLUX_NVME_CALIBRATE", "0", 1);
       execl(daemon_bin.c_str(), daemon_bin.c_str(), "--socket", sock.c_str(),
             "--nvme-auto", "--nvme-dir", store.c_str(), "--nvme-cache-dir", cache.c_str(),
@@ -2272,9 +2274,8 @@ static void test_adamw_small_pool_eviction_and_parallel_zero_check(
         fillers.push_back(fref);
       }
 
-      /* Allow queued background spills of objs[1..9] to land on NVMe before readback/free can
-       * cancel kQueued slots under disk contention. */
-      usleep(60000);
+      /* METAFLUX_NVME_MAX_SPILL_MIB=1 drains objs[1..9] synchronously before fillers[2]
+       * finishes evicting fillers[0], so every non-zero object is already spilled to L3. */
 
       /* Read back every test object from L3 and verify exact byte preservation! */
       for (size_t idx = 0U; idx < objs.size(); ++idx) {
@@ -2376,6 +2377,7 @@ static void test_batch120_markov_non_hijack_coalesce_and_l2_bypass(
       setenv("METAFLUX_NVME_TIER_L2_MIB", "16", 1);
       setenv("METAFLUX_NVME_TIER_MIN_KIB", "64", 1);
       setenv("METAFLUX_NVME_PREFETCH_SLOTS", "4", 1);
+      setenv("METAFLUX_NVME_MAX_SPILL_MIB", "1", 1);
       setenv("METAFLUX_NVME_CALIBRATE", "0", 1);
       execl(daemon_bin.c_str(), daemon_bin.c_str(), "--socket", sock.c_str(),
             "--nvme-auto", "--nvme-dir", store.c_str(), "--nvme-cache-dir", cache.c_str(),
@@ -3517,6 +3519,7 @@ static void test_batch122_lazy_l3_alloc_128m_l2_headroom_and_markov_200_groups(
       setenv("METAFLUX_NVME_TIER_L1_MIB", "32", 1);
       setenv("METAFLUX_NVME_TIER_L2_MIB", "128", 1);
       setenv("METAFLUX_NVME_TIER_MIN_KIB", "64", 1);
+      setenv("METAFLUX_NVME_MAX_SPILL_MIB", "1", 1);
       setenv("METAFLUX_NVME_CALIBRATE", "0", 1);
       execl(daemon_bin.c_str(), daemon_bin.c_str(), "--socket", sock.c_str(),
             "--nvme-auto", "--nvme-dir", store.c_str(), "--nvme-cache-dir", cache.c_str(),
@@ -4087,9 +4090,43 @@ static void test_batch123_small_writeback_guard_cancel_elim_lba_order_and_15g_ad
                                   true) == kStatusSuccess);
       }
 
-      /* Allow queued background spills of T[1..9] to complete on disk before readback can
+      /* Deterministically wait for slots 0..7 to finish landing on disk before readback can
        * cancel kQueued slots or borrow kWriting slots prior to raw kvstore.seg inspection. */
-      usleep(150000);
+      {
+        constexpr uint64_t kWaitBytes = UINT64_C(8) * static_cast<uint64_t>(kSixteenMiB);
+        bool all_landed = false;
+        for (int attempt = 0; attempt < 1000; ++attempt) {
+          struct stat poll_st{};
+          if (stat(seg_path.c_str(), &poll_st) == 0 &&
+              static_cast<uint64_t>(poll_st.st_size) >= kWaitBytes) {
+            int pfd = open(seg_path.c_str(), O_RDONLY);
+            if (pfd >= 0) {
+              bool ok_slots = true;
+              for (size_t slot = 0U; slot < 8U; ++slot) {
+                uint32_t w0 = 0U;
+                uint32_t wlast = 0U;
+                const off_t base_off = static_cast<off_t>(slot * kSixteenMiB);
+                if (pread(pfd, &w0, sizeof(w0), base_off) != static_cast<ssize_t>(sizeof(w0)) ||
+                    (w0 & 0xFFFF0000U) != kMagicPrefix ||
+                    pread(pfd, &wlast, sizeof(wlast),
+                          base_off + static_cast<off_t>(kSixteenMiB - sizeof(wlast))) !=
+                        static_cast<ssize_t>(sizeof(wlast)) ||
+                    wlast != (0x5500U + (w0 & 0xFFFFU))) {
+                  ok_slots = false;
+                  break;
+                }
+              }
+              close(pfd);
+              if (ok_slots) {
+                all_landed = true;
+                break;
+              }
+            }
+          }
+          usleep(5000);
+        }
+        assert(all_landed);
+      }
 
       /* Read back T[1..8] first so all their background spills have completed on disk, then
        * verify bit-exactness AND strictly monotonic LBA ordering in kvstore.seg! */
@@ -4656,6 +4693,7 @@ static void test_batch124_p0_to_p3_adamw4_small_noevict_prev_markov_spiller64_an
       setenv("METAFLUX_NVME_TIER_L2_MIB", "16", 1);
       setenv("METAFLUX_NVME_TIER_MIN_KIB", "64", 1);
       setenv("METAFLUX_NVME_PREFETCH_SLOTS", "4", 1);
+      setenv("METAFLUX_NVME_MAX_SPILL_MIB", "1", 1);
       setenv("METAFLUX_NVME_CALIBRATE", "0", 1);
       execl(daemon_bin.c_str(), daemon_bin.c_str(), "--socket", sock.c_str(),
             "--nvme-auto", "--nvme-dir", store.c_str(), "--nvme-cache-dir", cache.c_str(),
@@ -4699,8 +4737,8 @@ static void test_batch124_p0_to_p3_adamw4_small_noevict_prev_markov_spiller64_an
         }
       }
 
-      /* Pass 1 Forward: builds l3_markov_next_id + l3_markov_prev_id + Order-1 W[i]->W[i+1]. */
-      usleep(50000); /* allow initial async spills to settle on L3 */
+      /* Pass 1 Forward: builds l3_markov_next_id + l3_markov_prev_id + Order-1 W[i]->W[i+1].
+       * METAFLUX_NVME_MAX_SPILL_MIB=1 ensures initial W[i] evictions drain deterministically. */
       for (size_t i = 0U; i < kLayers; ++i) {
         client.launch_kernel(mod, args[i]);
       }
