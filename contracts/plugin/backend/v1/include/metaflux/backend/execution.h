@@ -24,6 +24,7 @@ typedef struct mf_backend_binding_v1 {
 #define MF_BACKEND_LAUNCH_DEFER_DOORBELL UINT32_C(2)
 #define MF_BACKEND_LAUNCH_AGENT_COHERENCE UINT32_C(4)
 #define MF_BACKEND_LAUNCH_NO_BARRIER UINT32_C(8)
+#define MF_BACKEND_LAUNCH_BARRIER_ALL UINT32_C(16)
 #ifdef __cplusplus
 }
 #endif

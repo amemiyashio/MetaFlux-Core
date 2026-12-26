@@ -25,6 +25,7 @@ enum class LaunchMode : std::uint32_t {
   Synchronous = 0U,
   Async = 1U,
   AsyncNoBarrier = 2U,
+  AsyncBarrierAll = 3U,
 };
 struct Float32Argument { std::uint32_t bits = 0; };
 struct Float64Argument { std::uint64_t bits = 0; };
