@@ -30199,8 +30199,9 @@ bool test_live_b152_goldmines(LiveVulkanGpu& gpu, bool do_bench) {
     // across multiple-of-8 (768 -> ^dbo_v8_dy16 128-bit), multiple-of-4 (764 -> ^dbo_v4),
     // and odd cols (765 -> ^dbo_sc).
     if (mod.mlir_text.find("^dbo_v8_dy16:") == std::string::npos ||
-        mod.mlir_text.find("@arg2_v8") == std::string::npos) {
-      std::cerr << "b155 norm_bwd_f32 missing ^dbo_v8_dy16 / @arg2_v8\n";
+        mod.mlir_text.find("@arg2_v8") == std::string::npos ||
+        mod.mlir_text.find("^do_cf32_v4:") == std::string::npos) {
+      std::cerr << "b155/b156 norm_bwd_f32 missing ^dbo_v8_dy16 / @arg2_v8 / ^do_cf32_v4\n";
       ok = false;
     }
     for (std::uint32_t cols : {768U, 764U, 765U}) {
@@ -30311,6 +30312,122 @@ bool test_live_b152_goldmines(LiveVulkanGpu& gpu, bool do_bench) {
         ok = false;
       }
       gpu.destroy_buf(b_dy); gpu.destroy_buf(b_db); gpu.destroy_buf(b_du);
+    }
+    // Check dy=f32 vectorized ^do_cf32_v4 (cols={768, 764}) and odd scalar fallback (765)
+    // across mode 6 (hmask=3), mode 7 RMS dg (hmask=1), and mode 7 sum0 (hmask=2), plus
+    // M=2048, N=768 accuracy (max_err <= 3e-5f on unit-scale inputs).
+    for (std::uint32_t cols : {768U, 764U, 765U}) {
+      if (!ok) break;
+      const std::uint32_t rows = 37U, n = rows * cols;
+      std::vector<float> x(n), dy(n);
+      for (std::size_t i = 0U; i < n; ++i) {
+        x[i] = det_val(i + 13U, 1.0f) + 0.25f;
+        dy[i] = det_val(i + 59U, 0.5f);
+      }
+      auto b_x = gpu.create_buf(n * 4U), b_dy = gpu.create_buf(n * 4U);
+      auto b_st = gpu.create_buf(rows * 8U), b_dg = gpu.create_buf(cols * 4U),
+           b_db = gpu.create_buf(cols * 4U), b_du = gpu.create_buf(64U);
+      std::memcpy(b_x.mapped, x.data(), n * 4U);
+      std::memcpy(b_dy.mapped, dy.data(), n * 4U);
+      const std::uint32_t gxc = (cols + 127U) / 128U;
+      ok = ok && gpu.dispatch(pipe, {b_st, b_du, b_dy, b_x, b_du},
+                              {rows, cols, f32_to_bits(eps), 0U, 4U}, rows);
+      std::vector<float> st(rows * 2U), got_dg(cols), got_db(cols);
+      std::memcpy(st.data(), b_st.mapped, rows * 8U);
+      std::memset(b_dg.mapped, 0, cols * 4U);
+      std::memset(b_db.mapped, 0, cols * 4U);
+      ok = ok && gpu.dispatch(pipe, {b_dg, b_db, b_dy, b_x, b_st},
+                              {rows, cols, f32_to_bits(eps), 3U, 6U}, gxc);
+      std::memcpy(got_dg.data(), b_dg.mapped, cols * 4U);
+      std::memcpy(got_db.data(), b_db.mapped, cols * 4U);
+      float eg = 0.0f, eb = 0.0f;
+      for (std::uint32_t j = 0U; j < cols; ++j) {
+        double rg = 0.0, rb = 0.0;
+        for (std::uint32_t r = 0U; r < rows; ++r) {
+          const std::size_t p = static_cast<std::size_t>(r) * cols + j;
+          rg += static_cast<double>(dy[p]) * (static_cast<double>(x[p]) - st[2U * r]) *
+                st[2U * r + 1U];
+          rb += static_cast<double>(dy[p]);
+        }
+        eg = std::max(eg, std::fabs(got_dg[j] - static_cast<float>(rg)));
+        eb = std::max(eb, std::fabs(got_db[j] - static_cast<float>(rb)));
+      }
+      if (!std::isfinite(eg) || !std::isfinite(eb) || eg > 3e-5f || eb > 3e-5f) {
+        std::cerr << "b156 norm_bwd mode6 dy=f32 MISMATCH cols=" << cols << " eg=" << eg
+                  << " eb=" << eb << "\n";
+        ok = false;
+      }
+      ok = ok && gpu.dispatch(pipe, {b_st, b_du, b_dy, b_x, b_du},
+                              {rows, cols, f32_to_bits(eps), 0U, 5U}, rows);
+      std::memcpy(st.data(), b_st.mapped, rows * 8U);
+      std::memset(b_dg.mapped, 0, cols * 4U);
+      ok = ok && gpu.dispatch(pipe, {b_dg, b_db, b_dy, b_x, b_st},
+                              {rows, cols, f32_to_bits(eps), 1U, 7U}, gxc);
+      std::memcpy(got_dg.data(), b_dg.mapped, cols * 4U);
+      std::memset(b_db.mapped, 0, cols * 4U);
+      ok = ok && gpu.dispatch(pipe, {b_du, b_db, b_dy, b_x, b_st},
+                              {rows, cols, f32_to_bits(eps), 2U, 7U}, gxc);
+      std::memcpy(got_db.data(), b_db.mapped, cols * 4U);
+      float erg = 0.0f, erb = 0.0f;
+      for (std::uint32_t j = 0U; j < cols; ++j) {
+        double rg = 0.0, rb = 0.0;
+        for (std::uint32_t r = 0U; r < rows; ++r) {
+          const std::size_t p = static_cast<std::size_t>(r) * cols + j;
+          rg += static_cast<double>(dy[p]) * static_cast<double>(x[p]) * st[2U * r + 1U];
+          rb += static_cast<double>(dy[p]);
+        }
+        erg = std::max(erg, std::fabs(got_dg[j] - static_cast<float>(rg)));
+        erb = std::max(erb, std::fabs(got_db[j] - static_cast<float>(rb)));
+      }
+      if (!std::isfinite(erg) || !std::isfinite(erb) || erg > 3e-5f || erb > 3e-5f) {
+        std::cerr << "b156 norm_bwd mode7 dy=f32 MISMATCH cols=" << cols << " erg=" << erg
+                  << " erb=" << erb << "\n";
+        ok = false;
+      }
+      gpu.destroy_buf(b_x); gpu.destroy_buf(b_dy); gpu.destroy_buf(b_st);
+      gpu.destroy_buf(b_dg); gpu.destroy_buf(b_db); gpu.destroy_buf(b_du);
+    }
+    if (ok) {
+      constexpr std::uint32_t rows = 2048U, cols = 768U, n = rows * cols;
+      std::vector<float> x(n), dy(n);
+      for (std::size_t i = 0U; i < n; ++i) {
+        x[i] = 0.25f + det_val(i * 3U + 5U, 0.5f);
+        dy[i] = det_val(i * 7U + 13U, 0.25f);
+      }
+      auto b_x = gpu.create_buf(n * 4U), b_dy = gpu.create_buf(n * 4U);
+      auto b_st = gpu.create_buf(rows * 8U), b_dg = gpu.create_buf(cols * 4U),
+           b_db = gpu.create_buf(cols * 4U), b_du = gpu.create_buf(64U);
+      std::memcpy(b_x.mapped, x.data(), n * 4U);
+      std::memcpy(b_dy.mapped, dy.data(), n * 4U);
+      ok = ok && gpu.dispatch(pipe, {b_st, b_du, b_dy, b_x, b_du},
+                              {rows, cols, f32_to_bits(eps), 0U, 4U}, rows);
+      std::vector<float> st(rows * 2U), got_dg(cols), got_db(cols);
+      std::memcpy(st.data(), b_st.mapped, rows * 8U);
+      std::memset(b_dg.mapped, 0, cols * 4U);
+      std::memset(b_db.mapped, 0, cols * 4U);
+      ok = ok && gpu.dispatch(pipe, {b_dg, b_db, b_dy, b_x, b_st},
+                              {rows, cols, f32_to_bits(eps), 3U, 6U}, (cols + 127U) / 128U);
+      std::memcpy(got_dg.data(), b_dg.mapped, cols * 4U);
+      std::memcpy(got_db.data(), b_db.mapped, cols * 4U);
+      float eg = 0.0f, eb = 0.0f;
+      for (std::uint32_t j = 0U; j < cols; ++j) {
+        double rg = 0.0, rb = 0.0;
+        for (std::uint32_t r = 0U; r < rows; ++r) {
+          const std::size_t p = static_cast<std::size_t>(r) * cols + j;
+          rg += static_cast<double>(dy[p]) * (static_cast<double>(x[p]) - st[2U * r]) *
+                st[2U * r + 1U];
+          rb += static_cast<double>(dy[p]);
+        }
+        eg = std::max(eg, std::fabs(got_dg[j] - static_cast<float>(rg)));
+        eb = std::max(eb, std::fabs(got_db[j] - static_cast<float>(rb)));
+      }
+      if (!std::isfinite(eg) || !std::isfinite(eb) || eg > 3e-5f || eb > 3e-5f) {
+        std::cerr << "b156 norm_bwd mode6 M=2048 dy=f32 MISMATCH eg=" << eg << " eb=" << eb
+                  << "\n";
+        ok = false;
+      }
+      gpu.destroy_buf(b_x); gpu.destroy_buf(b_dy); gpu.destroy_buf(b_st);
+      gpu.destroy_buf(b_dg); gpu.destroy_buf(b_db); gpu.destroy_buf(b_du);
     }
     if (ok && do_bench) {
       constexpr std::uint32_t M = 2048U, N = 768U, elems = M * N;
