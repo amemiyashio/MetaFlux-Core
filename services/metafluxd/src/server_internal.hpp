@@ -707,7 +707,8 @@ public:
   };
 
   static constexpr std::size_t kMaxSlots = 12U;
-  static constexpr std::size_t kWorkerCount = 8U;
+  static constexpr std::size_t kWorkerCount = 12U;
+  static constexpr std::size_t kDefaultMaxDmaReaders = 8U;
 
   NvmePrefetcher() = default;
   ~NvmePrefetcher() { shutdown(); }
@@ -777,6 +778,7 @@ private:
   std::uint64_t session_id_ = 0U;
   std::size_t max_slots_ = 0U;
   std::size_t max_active_readers_ = kWorkerCount;
+  std::size_t max_dma_readers_ = kDefaultMaxDmaReaders;
   bool running_ = false;
   std::uint64_t reserved_bytes_ = 0U;
   std::uint64_t next_seq_ = 0U;
@@ -786,6 +788,10 @@ private:
   std::atomic<std::uint64_t> wait_ns_{0U};
   std::atomic<std::uint64_t> read_ns_{0U};
 
+  std::mutex dma_mu_;
+  std::condition_variable dma_cv_;
+  std::size_t dma_active_ = 0U;
+  bool dma_stop_ = false;
   std::mutex mu_;
   std::condition_variable cv_worker_;
   std::condition_variable cv_session_;

@@ -201,7 +201,14 @@ void NvmePrefetcher::start(NvmeTierSupervisor* supervisor, std::uint64_t incarna
   max_slots_ = std::min<std::size_t>(max_slots, kMaxSlots);
   max_active_readers_ =
       parse_nvme_concurrency_env("METAFLUX_NVME_MAX_ACTIVE_READERS", kWorkerCount, kWorkerCount);
+  max_dma_readers_ = parse_nvme_concurrency_env("METAFLUX_NVME_MAX_DMA_READERS",
+                                                kDefaultMaxDmaReaders, kWorkerCount);
   stop_ = false;
+  {
+    std::lock_guard<std::mutex> dlock(dma_mu_);
+    dma_active_ = 0U;
+    dma_stop_ = false;
+  }
   const std::size_t target_workers = std::min<std::size_t>(max_active_readers_, max_slots_);
   try {
     for (std::size_t w = 0U; w < target_workers; ++w) {
@@ -213,6 +220,11 @@ void NvmePrefetcher::start(NvmeTierSupervisor* supervisor, std::uint64_t incarna
       std::lock_guard<std::mutex> lock(mu_);
       stop_ = true;
     }
+    {
+      std::lock_guard<std::mutex> dlock(dma_mu_);
+      dma_stop_ = true;
+    }
+    dma_cv_.notify_all();
     cv_worker_.notify_all();
     for (auto& t : workers_) {
       if (t.joinable()) {
@@ -243,6 +255,11 @@ void NvmePrefetcher::shutdown() noexcept {
         }
       }
     }
+    {
+      std::lock_guard<std::mutex> dlock(dma_mu_);
+      dma_stop_ = true;
+    }
+    dma_cv_.notify_all();
     cv_worker_.notify_all();
     for (auto& t : workers_) {
       if (t.joinable()) {
@@ -266,6 +283,11 @@ void NvmePrefetcher::shutdown() noexcept {
   in_flight_reads_.store(0U, std::memory_order_release);
   running_ = false;
   stop_ = false;
+  {
+    std::lock_guard<std::mutex> dlock(dma_mu_);
+    dma_active_ = 0U;
+    dma_stop_ = false;
+  }
 }
 
 bool NvmePrefetcher::has_object(std::uint64_t object_id, std::uint32_t generation) noexcept {
@@ -733,39 +755,89 @@ void NvmePrefetcher::worker_loop() noexcept {
       dst_ptr = slot.entry.slab.data();
       logical_bytes = slot.logical_bytes;
       mapped_cap = slot.entry.slab.mapped_size();
-      in_flight_reads_.fetch_add(1U, std::memory_order_acq_rel);
     }
-    // mu_ is strictly UNLOCKED across NVMe DMA (zero lock nesting with io_mu / NvmeSpiller::mu_).
-    // Release in_flight_reads_ right after DMA finishes (BEFORE CPU codec decompress) so
-    // NvmeSpiller does not falsely throttle writes during pure CPU decompression!
-    struct DmaCounterGuard final {
-      std::atomic<std::size_t>* counter = nullptr;
+    // Decoupled DMA permit gate (leaf dma_mu_, zero lock nesting with mu_ or kvstore):
+    // up to max_active_readers_ (12) workers overlap NVMe DMA (capped at max_dma_readers_=8
+    // matching MF_KVSTORE_READ_LANES) with parallel AVX-512 CPU decompression!
+    struct DmaPermitGuard final {
+      std::atomic<std::size_t>* in_flight = nullptr;
+      std::mutex* dma_mu = nullptr;
+      std::condition_variable* dma_cv = nullptr;
+      std::size_t* dma_active = nullptr;
+      bool gate_used = false;
       bool released = false;
       void release() noexcept {
-        if (!released && counter != nullptr) {
+        if (!released) {
           released = true;
-          counter->fetch_sub(1U, std::memory_order_acq_rel);
+          if (in_flight != nullptr) {
+            in_flight->fetch_sub(1U, std::memory_order_acq_rel);
+          }
+          if (gate_used && dma_mu != nullptr && dma_cv != nullptr && dma_active != nullptr) {
+            {
+              std::lock_guard<std::mutex> dlock(*dma_mu);
+              if (*dma_active > 0U) {
+                --(*dma_active);
+              }
+            }
+            dma_cv->notify_one();
+          }
         }
       }
-      ~DmaCounterGuard() { release(); }
+      ~DmaPermitGuard() { release(); }
     };
-    DmaCounterGuard dma_counter_guard{&in_flight_reads_, false};
-    const auto on_dma_done = [](void* ctx) noexcept {
-      static_cast<DmaCounterGuard*>(ctx)->release();
-    };
-    const std::uint64_t read_t0 = monotonic_time_ns();
-    const bool ok =
-        (supervisor_ != nullptr && dst_ptr != nullptr && logical_bytes > 0U) &&
-        supervisor_->get_tensor(incarnation_, session_id_, obj_id, obj_gen, dst_ptr, logical_bytes,
-                                mapped_cap, hint_stored_bytes, on_dma_done, &dma_counter_guard);
-    read_ns_.fetch_add(monotonic_time_ns() - read_t0, std::memory_order_relaxed);
-    dma_counter_guard.release();
+    const bool use_dma_gate = (max_dma_readers_ < max_active_readers_);
+    bool skip_dma = false;
+    if (use_dma_gate) {
+      std::unique_lock<std::mutex> dlock(dma_mu_);
+      dma_cv_.wait(dlock, [this]() { return dma_stop_ || dma_active_ < max_dma_readers_; });
+      if (dma_stop_) {
+        skip_dma = true;
+      } else {
+        ++dma_active_;
+      }
+    }
+    if (!skip_dma) {
+      // Avoid issuing wasted DMA if the slot was cancelled while waiting for a DMA permit.
+      std::lock_guard<std::mutex> lock(mu_);
+      if (stop_ || slots_[chosen].cancelled) {
+        skip_dma = true;
+      }
+    }
+    bool ok = false;
+    if (skip_dma) {
+      if (use_dma_gate) {
+        std::lock_guard<std::mutex> dlock(dma_mu_);
+        if (dma_active_ > 0U) {
+          --dma_active_;
+        }
+        dma_cv_.notify_one();
+      }
+    } else {
+      in_flight_reads_.fetch_add(1U, std::memory_order_acq_rel);
+      DmaPermitGuard dma_guard{&in_flight_reads_, &dma_mu_, &dma_cv_, &dma_active_, use_dma_gate,
+                               false};
+      const auto on_dma_done = [](void* ctx) noexcept {
+        static_cast<DmaPermitGuard*>(ctx)->release();
+      };
+      const std::uint64_t read_t0 = monotonic_time_ns();
+      ok = (supervisor_ != nullptr && dst_ptr != nullptr && logical_bytes > 0U) &&
+           supervisor_->get_tensor(incarnation_, session_id_, obj_id, obj_gen, dst_ptr,
+                                   logical_bytes, mapped_cap, hint_stored_bytes, on_dma_done,
+                                   &dma_guard);
+      read_ns_.fetch_add(monotonic_time_ns() - read_t0, std::memory_order_relaxed);
+      dma_guard.release();
+    }
     bool notify_session = false;
+    bool notify_worker = false;
     {
       std::lock_guard<std::mutex> lock(mu_);
       PrefetchSlot& slot = slots_[chosen];
       slot.state = (ok && !slot.cancelled) ? PrefetchState::kReady : PrefetchState::kFailed;
       notify_session = (session_waiters_ > 0U);
+      notify_worker = (max_active_readers_ < max_slots_);
+    }
+    if (notify_worker) {
+      cv_worker_.notify_one();
     }
     if (notify_session) {
       cv_session_.notify_all();
@@ -2596,7 +2668,7 @@ void Session::enqueue_prefetch_candidates(
       max_slots, std::max<std::size_t>(base_retire_pf_limit, active_stream_count));
   const std::size_t min_pf_wait = std::min<std::size_t>(
       dirty_spill_pf_cap,
-      std::min<std::size_t>(NvmePrefetcher::kWorkerCount,
+      std::min<std::size_t>(NvmePrefetcher::kDefaultMaxDmaReaders,
                             std::max<std::size_t>({std::size_t{1U}, active_stream_count,
                                                    cand_count})));
 
@@ -3614,7 +3686,7 @@ std::size_t Session::effective_wide_prefetch_cap(std::size_t max_slots,
       pf_wide_cooldown_enqueues_ == 0U) {
     return max_slots;
   }
-  return std::min<std::size_t>(max_slots, NvmePrefetcher::kWorkerCount);
+  return std::min<std::size_t>(max_slots, NvmePrefetcher::kDefaultMaxDmaReaders);
 }
 
 void Session::invalidate_object_prefetch(std::uint64_t object_id,
