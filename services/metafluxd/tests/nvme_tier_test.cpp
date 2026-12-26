@@ -1939,6 +1939,7 @@ static void test_l1_small_segment_retention_and_prefetch_slot_sizing(
       setenv("METAFLUX_NVME_TIER_L2_MIB", "16", 1);
       setenv("METAFLUX_NVME_TIER_MIN_KIB", "64", 1);
       setenv("METAFLUX_NVME_PREFETCH_SLOTS", "4", 1);
+      setenv("METAFLUX_NVME_MAX_SPILL_MIB", "1", 1);
       setenv("METAFLUX_NVME_CALIBRATE", "0", 1);
       execl(daemon_bin.c_str(), daemon_bin.c_str(), "--socket", sock.c_str(),
             "--nvme-auto", "--nvme-dir", store.c_str(), "--nvme-cache-dir", cache.c_str(),
@@ -1981,8 +1982,8 @@ static void test_l1_small_segment_retention_and_prefetch_slot_sizing(
         args[i] = client.register_add_arg_block(small_l2_seg, weights[i], weights[i], kElemCount);
       }
 
-      /* Allow initial async spills of weights[0..4] to settle on L3 before 5 us interpreter sweeps. */
-      usleep(40000);
+      /* METAFLUX_NVME_MAX_SPILL_MIB=1 drains initial async spills of weights[0..4]
+       * deterministically onto L3 before the 3 non-monotonic Markov epochs start. */
 
       /* 3 epochs of non-monotonic jumps (even layers then odd layers -> stride detector alone
        * cannot predict the jump from 10->1 or 11->0, ONLY LaunchGroupMarkov learns it!). */

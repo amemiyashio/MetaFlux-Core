@@ -1,5 +1,7 @@
 #include "server_internal.hpp"
 
+#include <sys/prctl.h>
+
 namespace metaflux::service::detail {
 
 namespace {
@@ -6520,6 +6522,36 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
   std::uint32_t idle_wait_rounds = 0U;
   std::uint32_t gpu_coalesce_rounds = 0U;
   std::uint64_t last_async_flushes = tier_stats_.async_flushes;
+#ifdef PR_SET_TIMERSLACK
+  // Tighten session-thread futex timer slack so 20-100 us ring waits do not overshoot by ~50 us.
+  (void)prctl(PR_SET_TIMERSLACK, 1000UL, 0UL, 0UL, 0UL);
+#endif
+  auto wait_ring_or_ctrl = [&](std::uint64_t wait_ns) noexcept -> bool {
+    if (mf_client_ring_wait_readable_v1(&submission_, 0U) == MF_SHARED_SUCCESS) {
+      return true;
+    }
+    const std::uint64_t deadline = monotonic_time_ns() + wait_ns;
+    for (;;) {
+      for (std::uint32_t spin = 0U; spin < 64U; ++spin) {
+#if defined(__x86_64__) || defined(_M_X64)
+        __builtin_ia32_pause();
+#elif defined(__aarch64__)
+        __asm__ __volatile__("yield");
+#endif
+        if (mf_client_ring_wait_readable_v1(&submission_, 0U) == MF_SHARED_SUCCESS) {
+          return true;
+        }
+      }
+      pollfd ctrl_check{.fd = peer_.get(), .events = POLLIN, .revents = 0};
+      int ready = -1;
+      do {
+        ready = poll(&ctrl_check, 1U, 0);
+      } while (ready < 0 && errno == EINTR && shutdown_requested == 0);
+      if (ready != 0 || monotonic_time_ns() >= deadline) {
+        return false;
+      }
+    }
+  };
   while (shutdown_requested == 0 && !stop_token.stop_requested()) {
     if (tombstone_deadline_expired()) {
       return;
@@ -6589,7 +6621,7 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
         pollfd more_ctrl{.fd = peer_.get(), .events = POLLIN, .revents = 0};
         const int more_ready = poll(&more_ctrl, 1U, 0);
         if (can_ring_wait && !(more_ready > 0 && (more_ctrl.revents & POLLIN) != 0)) {
-          (void)mf_client_ring_wait_readable_v1(&submission_, UINT64_C(40000));
+          (void)wait_ring_or_ctrl(UINT64_C(40000));
         }
         ++gpu_coalesce_rounds;
         continue;
@@ -6603,7 +6635,7 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
           (gpu_coalesce_rounds < 4U);
       if (can_ring_wait && allow_l1_coalesce_wait) {
         const std::uint64_t coalesce_wait_ns = UINT64_C(40000);
-        if (mf_client_ring_wait_readable_v1(&submission_, coalesce_wait_ns) == MF_SHARED_SUCCESS) {
+        if (wait_ring_or_ctrl(coalesce_wait_ns)) {
           ++gpu_coalesce_rounds;
           continue;
         }
@@ -6667,9 +6699,13 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
       } while (hot_ctrl_ready < 0 && errno == EINTR && shutdown_requested == 0);
       if (hot_ctrl_ready == 0) {
         ++hot_ring_streak;
-        const std::uint64_t hot_wait_ns = has_in_flight ? UINT64_C(20000) : UINT64_C(50000);
-        if (mf_client_ring_wait_readable_v1(&submission_, hot_wait_ns) == MF_SHARED_SUCCESS ||
-            has_in_flight) {
+        if (!has_in_flight) {
+          if (wait_ring_or_ctrl(UINT64_C(50000))) {
+            continue;
+          }
+        } else if (mf_client_ring_wait_readable_v1(&submission_, UINT64_C(20000)) ==
+                       MF_SHARED_SUCCESS ||
+                   has_in_flight) {
           continue;
         }
       }
