@@ -1006,6 +1006,54 @@ void run_tier_roundtrip(const mf_backend_api_v1* api, const mf_backend_vulkan_un
     }
     ext->destroy_graph(inst, steady_graph);
 
+    // 10f. poll_timeline completion resets pending wait tracking, and mixed tiny/multi-MB D2D
+    //      copies remain exact under adaptive wait with copy-size bucketing.
+    std::array<std::uint8_t, 4U * 48U> poll_args{};
+    pack_add_args(poll_args, d_acc, d_acc, d_inc, kN);
+    mf_backend_launch_v1 poll_launch = launch;
+    poll_launch.argument_bytes = poll_args.data();
+    poll_launch.argument_size = poll_args.size();
+    mf_backend_event_v1 ev_poll = 0U;
+    assert(api->create_event(inst, ctx, &ev_poll) == MF_BACKEND_SUCCESS && ev_poll != 0U);
+    assert(api->submit(inst, q, &poll_launch, ev_poll) == MF_BACKEND_SUCCESS);
+    assert(ext->flush_queue(inst, q) == MF_BACKEND_SUCCESS);
+    std::uint32_t polled_done = 0U;
+    for (int tries = 0; tries < 100000 && polled_done == 0U; ++tries) {
+      assert(api->query_event(inst, ev_poll, &polled_done) == MF_BACKEND_SUCCESS);
+    }
+    assert(polled_done == 1U);
+    assert(api->synchronize_queue(inst, q, UINT64_C(5000000000)) == MF_BACKEND_SUCCESS);
+    {
+      mf_backend_memory_v1 d_cp_src = 0U, d_cp_dst = 0U;
+      constexpr std::uint64_t kLargeCopy = 4ULL * 1024ULL * 1024ULL;
+      assert(api->allocate_memory(inst, ctx, kLargeCopy, 256U, &d_cp_src) == MF_BACKEND_SUCCESS);
+      assert(api->allocate_memory(inst, ctx, kLargeCopy, 256U, &d_cp_dst) == MF_BACKEND_SUCCESS);
+      mf_backend_copy_v1 d2d{};
+      d2d.struct_size = sizeof(d2d);
+      d2d.destination = d_cp_dst;
+      d2d.source = d_cp_src;
+      for (std::uint64_t sz : {std::uint64_t{4096U}, kLargeCopy}) {
+        d2d.byte_count = sz;
+        assert(api->copy(inst, q, &d2d, ev_poll) == MF_BACKEND_SUCCESS);
+        assert(ext->flush_queue(inst, q) == MF_BACKEND_SUCCESS);
+        assert(api->wait_event(inst, ev_poll, UINT64_C(5000000000)) == MF_BACKEND_SUCCESS);
+      }
+      api->free_memory(inst, d_cp_dst);
+      api->free_memory(inst, d_cp_src);
+    }
+    api->destroy_event(inst, ev_poll);
+    // Verify coalesced multi-graph flush (exercises uninitialized cb_infos active-only path).
+    assert(ext->begin_capture(inst, q) == MF_BACKEND_SUCCESS);
+    assert(ext->submit_raw_bda(inst, q, mod, &pc, 28U, gx, 1U, 1U, 0U) == MF_BACKEND_SUCCESS);
+    mf_backend_graph_v1 g_coal = 0U;
+    assert(ext->end_capture(inst, q, &g_coal) == MF_BACKEND_SUCCESS);
+    for (int c = 0; c < 3; ++c) {
+      assert(ext->replay_graph(inst, q, g_coal, 0U) == MF_BACKEND_SUCCESS);
+      expected_adds += 1U;
+    }
+    assert(api->synchronize_queue(inst, q, UINT64_C(5000000000)) == MF_BACKEND_SUCCESS);
+    ext->destroy_graph(inst, g_coal);
+
     std::vector<std::uint32_t> async_out(kN, 0U);
     cpy.flags = MF_BACKEND_COPY_FLAG_HOST_DESTINATION;
     cpy.destination = reinterpret_cast<std::uintptr_t>(async_out.data());
@@ -1098,9 +1146,99 @@ void test_wait_profile_keys() {
   const std::uint64_t k_ba = t.consume_batch_key();
   assert(k_ab != k_ba);
 
-  t.record_copy();
-  const std::uint64_t k_copy = t.consume_batch_key();
-  assert((k_copy & 1ULL) != 0ULL && (k_copy & 2ULL) == 0ULL);
+  // Copy-size bucketing separates tiny, small, medium, and large copies while preserving bit 0.
+  assert(WaitProfileTracker::copy_size_bucket(0U) == 0U);
+  assert(WaitProfileTracker::copy_size_bucket((UINT64_C(64) << 10U) - 1U) == 0U);
+  assert(WaitProfileTracker::copy_size_bucket(UINT64_C(64) << 10U) == 1U);
+  assert(WaitProfileTracker::copy_size_bucket((UINT64_C(1) << 20U) - 1U) == 1U);
+  assert(WaitProfileTracker::copy_size_bucket(UINT64_C(1) << 20U) == 2U);
+  assert(WaitProfileTracker::copy_size_bucket((UINT64_C(16) << 20U) - 1U) == 2U);
+  assert(WaitProfileTracker::copy_size_bucket(UINT64_C(16) << 20U) == 3U);
+  assert(WaitProfileTracker::copy_size_bucket(UINT64_C(154) << 20U) == 3U);
+
+  t.record_copy(4096U);
+  const std::uint64_t k_copy_tiny = t.consume_batch_key();
+  t.record_copy(65535U);
+  const std::uint64_t k_copy_tiny_max = t.consume_batch_key();
+  t.record_copy(256U << 10U);
+  const std::uint64_t k_copy_small = t.consume_batch_key();
+  t.record_copy(4U << 20U);
+  const std::uint64_t k_copy_med = t.consume_batch_key();
+  t.record_copy(154U << 20U);
+  const std::uint64_t k_copy_large = t.consume_batch_key();
+  assert(k_copy_tiny == k_copy_tiny_max);
+  assert((k_copy_tiny & 1ULL) != 0ULL && (k_copy_tiny & 2ULL) == 0ULL);
+  assert((k_copy_small & 1ULL) != 0ULL && (k_copy_small & 2ULL) == 0ULL);
+  assert((k_copy_med & 1ULL) != 0ULL && (k_copy_med & 2ULL) == 0ULL);
+  assert((k_copy_large & 1ULL) != 0ULL && (k_copy_large & 2ULL) == 0ULL);
+  assert(k_copy_tiny != k_copy_small && k_copy_small != k_copy_med &&
+         k_copy_med != k_copy_large && k_copy_tiny != k_copy_large &&
+         k_copy_tiny != k_copy_med && k_copy_small != k_copy_large);
+
+  // reset_pending() mimics poll_timeline completion: clears pending batch without losing profiles.
+  t.record_dispatch(kAdamwPipe, 148U, 1U, 1U);
+  t.record_copy(4096U);
+  const std::uint64_t saved_tick = t.tick;
+  t.reset_pending();
+  assert(t.consume_batch_key() == 0ULL);
+  assert(t.tick == saved_tick);
+  assert(t.lookup_or_insert(key_adamw).ema_ns == 6000000ULL);
+
+  // Single jitter oversleep keeps presleep armed and clears after 3 steady hits.
+  {
+    WaitProfile p{};
+    for (int i = 0; i < 4; ++i) {
+      WaitProfileTracker::record_sample(p, 6000000ULL, false, false);
+    }
+    assert(p.streak == 4U && p.oversleeps == 0U);
+    WaitProfileTracker::record_sample(p, 5800000ULL, true, false);
+    assert(p.streak == 4U && p.oversleeps == 3U && p.ema_ns == ((6000000ULL * 7U) >> 3U));
+    for (int i = 0; i < 3; ++i) {
+      WaitProfileTracker::record_sample(p, 6000000ULL, false, false);
+    }
+    assert(p.streak == 7U && p.oversleeps == 0U);
+  }
+
+  // Two consecutive oversleeps fully reset streak and ema_ns to re-sample via spin.
+  {
+    WaitProfile p{};
+    for (int i = 0; i < 4; ++i) {
+      WaitProfileTracker::record_sample(p, 8000000ULL, false, false);
+    }
+    WaitProfileTracker::record_sample(p, 7500000ULL, true, false);
+    WaitProfileTracker::record_sample(p, 6500000ULL, true, false);
+    assert(p.streak == 0U && p.ema_ns == 0U && p.oversleeps == 0U);
+  }
+
+  // 1:1 and 2:1 bimodal collisions must escape presleep and stay stuck at streak <= 2.
+  for (int longs_per_short : {1, 2}) {
+    WaitProfile p{};
+    for (int i = 0; i < 3; ++i) {
+      WaitProfileTracker::record_sample(p, 9000000ULL, false, false);
+    }
+    assert(p.streak == 3U);
+    bool escaped = false;
+    for (int cycle = 0; cycle < 8; ++cycle) {
+      WaitProfileTracker::record_sample(p, 8500000ULL, p.streak >= 3U, false);
+      if (p.streak == 0U) {
+        escaped = true;
+        break;
+      }
+      for (int l = 0; l < longs_per_short; ++l) {
+        WaitProfileTracker::record_sample(p, 9000000ULL, false, false);
+      }
+    }
+    assert(escaped);
+    // Once reset, alternating 9 ms / 0.1 ms spin samples never re-arm presleep (streak < 3).
+    for (int cycle = 0; cycle < 6; ++cycle) {
+      for (int l = 0; l < longs_per_short; ++l) {
+        WaitProfileTracker::record_sample(p, 9000000ULL, false, false);
+        assert(p.streak < 3U);
+      }
+      WaitProfileTracker::record_sample(p, 100000ULL, false, false);
+      assert(p.streak == 1U && p.oversleeps == 0U);
+    }
+  }
 
   // Distinct graphs set bit 1 and get distinct keys; same graph.cmd maps to the same key.
   t.record_graph(UINT64_C(0x000055AA20001000), 4U);

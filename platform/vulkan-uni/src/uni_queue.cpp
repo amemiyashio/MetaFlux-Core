@@ -734,7 +734,7 @@ mf_backend_status_v1 UniQueue::flush_pending_graphs_locked(bool need_host_visibi
   const std::uint32_t count = pending_graph_count_;
   const std::uint32_t dispatches = pending_graph_dispatches_;
   const std::uint64_t seq = pending_graph_timeline_;
-  std::array<VkCommandBuffer, kMaxCoalescedGraphs> local_graphs{};
+  std::array<VkCommandBuffer, kMaxCoalescedGraphs> local_graphs;
   for (std::uint32_t i = 0U; i < count; ++i) {
     local_graphs[i] = pending_graphs_[i];
   }
@@ -755,24 +755,23 @@ mf_backend_status_v1 UniQueue::flush_pending_graphs_locked(bool need_host_visibi
     return MF_BACKEND_INTERNAL_ERROR;
   }
 
-  std::array<VkCommandBufferSubmitInfo, kMaxCoalescedGraphs + 1U> cb_infos{};
+  std::array<VkCommandBufferSubmitInfo, kMaxCoalescedGraphs + 1U> cb_infos;
   for (std::uint32_t i = 0U; i < count; ++i) {
-    cb_infos[i].sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
-    cb_infos[i].commandBuffer = local_graphs[i];
+    cb_infos[i] = VkCommandBufferSubmitInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr,
+                                            local_graphs[i], 0U};
   }
-  cb_infos[count].sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
-  cb_infos[count].commandBuffer = slot.cmd;
+  cb_infos[count] = VkCommandBufferSubmitInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr,
+                                              slot.cmd, 0U};
 
-  std::array<VkSemaphoreSubmitInfo, kMaxPendingQueueWaits> wait_infos{};
+  std::array<VkSemaphoreSubmitInfo, kMaxPendingQueueWaits> wait_infos;
   const std::uint32_t wait_count = pending_wait_count_;
   const VkPipelineStageFlags2 wait_stage =
       is_transfer_only_ ? VK_PIPELINE_STAGE_2_COPY_BIT
                         : (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT);
   for (std::uint32_t w = 0U; w < wait_count; ++w) {
-    wait_infos[w].sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
-    wait_infos[w].semaphore = pending_waits_[w].semaphore;
-    wait_infos[w].value = pending_waits_[w].value;
-    wait_infos[w].stageMask = wait_stage;
+    wait_infos[w] = VkSemaphoreSubmitInfo{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr,
+                                          pending_waits_[w].semaphore, pending_waits_[w].value,
+                                          wait_stage, 0U};
   }
   pending_wait_count_ = 0U;
 
@@ -833,16 +832,15 @@ mf_backend_status_v1 UniQueue::flush_locked(bool need_host_visibility) noexcept 
   cb_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
   cb_info.commandBuffer = slot.cmd;
 
-  std::array<VkSemaphoreSubmitInfo, kMaxPendingQueueWaits> wait_infos{};
+  std::array<VkSemaphoreSubmitInfo, kMaxPendingQueueWaits> wait_infos;
   const std::uint32_t wait_count = pending_wait_count_;
   const VkPipelineStageFlags2 wait_stage =
       is_transfer_only_ ? VK_PIPELINE_STAGE_2_COPY_BIT
                         : (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT);
   for (std::uint32_t w = 0U; w < wait_count; ++w) {
-    wait_infos[w].sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
-    wait_infos[w].semaphore = pending_waits_[w].semaphore;
-    wait_infos[w].value = pending_waits_[w].value;
-    wait_infos[w].stageMask = wait_stage;
+    wait_infos[w] = VkSemaphoreSubmitInfo{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr,
+                                          pending_waits_[w].semaphore, pending_waits_[w].value,
+                                          wait_stage, 0U};
   }
   pending_wait_count_ = 0U;
 
@@ -939,7 +937,7 @@ mf_backend_status_v1 UniQueue::record_dispatch(const UniPipeline& pipeline,
   const std::size_t arg_count =
       static_cast<std::size_t>(launch.argument_size / kPackedArgRecordSize);
 
-  alignas(8) std::array<std::uint8_t, kMaxPushConstantBytes> push_buf{};
+  alignas(8) std::array<std::uint8_t, kMaxPushConstantBytes> push_buf;
   std::size_t push_cursor = 0U;
   std::array<VkDescriptorBufferInfo, kMaxSsboBindings> ssbo_infos{};
   std::array<VkWriteDescriptorSet, kMaxSsboBindings> ssbo_writes{};
@@ -1010,10 +1008,14 @@ mf_backend_status_v1 UniQueue::record_dispatch(const UniPipeline& pipeline,
       }
 
       if (is_bda) {
-        push_cursor = align_up_sz(push_cursor, 8U);
-        if (push_cursor + sizeof(std::uint64_t) > pc_limit) {
+        const std::size_t aligned = align_up_sz(push_cursor, 8U);
+        if (aligned + sizeof(std::uint64_t) > pc_limit) {
           return MF_BACKEND_INVALID_ARGUMENT;
         }
+        if (aligned > push_cursor) {
+          std::memset(push_buf.data() + push_cursor, 0, aligned - push_cursor);
+        }
+        push_cursor = aligned;
         const std::uint64_t effective_bda = alloc.bda + arg_offset;
         std::memcpy(push_buf.data() + push_cursor, &effective_bda, sizeof(effective_bda));
         push_cursor += sizeof(effective_bda);
@@ -1034,10 +1036,14 @@ mf_backend_status_v1 UniQueue::record_dispatch(const UniPipeline& pipeline,
       }
     } else {
       const std::size_t sz = (size_bytes == 8U) ? 8U : 4U;
-      push_cursor = align_up_sz(push_cursor, sz);
-      if (push_cursor + sz > pc_limit) {
+      const std::size_t aligned = align_up_sz(push_cursor, sz);
+      if (aligned + sz > pc_limit) {
         return MF_BACKEND_INVALID_ARGUMENT;
       }
+      if (aligned > push_cursor) {
+        std::memset(push_buf.data() + push_cursor, 0, aligned - push_cursor);
+      }
+      push_cursor = aligned;
       if (sz == 8U) {
         std::memcpy(push_buf.data() + push_cursor, &val, sizeof(val));
       } else {
@@ -1136,6 +1142,9 @@ mf_backend_status_v1 UniQueue::record_dispatch(const UniPipeline& pipeline,
     if (push_bytes > 0U && (is_bda || pipeline.push_constant_bytes() > 0U)) {
       const std::uint32_t send_bytes =
           std::min(std::max(push_bytes, pipeline.push_constant_bytes()), pc_limit);
+      if (send_bytes > push_cursor) {
+        std::memset(push_buf.data() + push_cursor, 0, send_bytes - push_cursor);
+      }
       d.cmd_push_constants(capture_cmd_, pipeline.layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0U,
                            send_bytes, push_buf.data());
       if (capture_pingpong_cmd_ != VK_NULL_HANDLE) {
@@ -1219,6 +1228,9 @@ mf_backend_status_v1 UniQueue::record_dispatch(const UniPipeline& pipeline,
   if (push_bytes > 0U && (is_bda || pipeline.push_constant_bytes() > 0U)) {
     const std::uint32_t send_bytes =
         std::min(std::max(push_bytes, pipeline.push_constant_bytes()), pc_limit);
+    if (send_bytes > push_cursor) {
+      std::memset(push_buf.data() + push_cursor, 0, send_bytes - push_cursor);
+    }
     d.cmd_push_constants(cur_slot.cmd, pipeline.layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0U,
                          send_bytes, push_buf.data());
   }
@@ -1257,12 +1269,15 @@ mf_backend_status_v1 UniQueue::record_raw_bda_dispatch(const UniPipeline& pipeli
   std::lock_guard lock(mutex_);
   const auto& d = device_.ddisp();
 
-  alignas(8) std::array<std::uint8_t, kMaxPushConstantBytes> push_buf{};
+  alignas(8) std::array<std::uint8_t, kMaxPushConstantBytes> push_buf;
   const std::uint32_t send_bytes = std::min(
       std::max(static_cast<std::uint32_t>(align_up_sz(push_size, 4U)), pipeline.push_constant_bytes()),
       pc_limit);
   if (push_size > 0U) {
     std::memcpy(push_buf.data(), push_bytes, push_size);
+  }
+  if (send_bytes > push_size) {
+    std::memset(push_buf.data() + push_size, 0, send_bytes - push_size);
   }
   const bool skip_barrier = !force_barrier_ && ((flags & MF_VULKAN_UNI_DISPATCH_NO_BARRIER) != 0U);
   const bool flush_now = (flags & MF_VULKAN_UNI_DISPATCH_FLUSH_NOW) != 0U;
@@ -1409,7 +1424,7 @@ mf_backend_status_v1 UniQueue::record_buffer_copy(VkBuffer src_buffer, VkDeviceS
   check_copy_hazard(slot.cmd, slot.hazard, slot.dispatch_count);
   device_.ddisp().cmd_copy_buffer(slot.cmd, src_buffer, dst_buffer, 1U, &region);
   ++slot.dispatch_count;
-  wait_tracker_.record_copy();
+  wait_tracker_.record_copy(static_cast<std::uint64_t>(bytes));
   last_recorded_timeline_ = slot.pending_timeline;
   if (out_timeline != nullptr) {
     *out_timeline = slot.pending_timeline;
@@ -1809,7 +1824,14 @@ mf_backend_status_v1 UniQueue::poll_timeline(std::uint64_t target_timeline,
     return MF_BACKEND_INVALID_ARGUMENT;
   }
   std::lock_guard lock(mutex_);
+  auto maybe_reset_wait_tracker = [&]() noexcept {
+    if (target_timeline != 0U && completed_timeline_ >= submitted_timeline_ &&
+        !slots_[active_slot_].recording && pending_graph_count_ == 0U) {
+      wait_tracker_.reset_pending();
+    }
+  };
   if (target_timeline == 0U || target_timeline <= completed_timeline_) {
+    maybe_reset_wait_tracker();
     *out_complete = 1U;
     return MF_BACKEND_SUCCESS;
   }
@@ -1824,6 +1846,7 @@ mf_backend_status_v1 UniQueue::poll_timeline(std::uint64_t target_timeline,
   if (fence_mapped_ != nullptr && !host_visible_dirty_) {
     update_completed_from_host_fence_locked();
     if (completed_timeline_ >= target_timeline) {
+      maybe_reset_wait_tracker();
       *out_complete = 1U;
       return MF_BACKEND_SUCCESS;
     }
@@ -1843,7 +1866,11 @@ mf_backend_status_v1 UniQueue::poll_timeline(std::uint64_t target_timeline,
   if (observed > retired_timeline_) {
     retired_timeline_ = observed;
   }
-  *out_complete = (completed_timeline_ >= target_timeline) ? 1U : 0U;
+  const bool done = (completed_timeline_ >= target_timeline);
+  if (done) {
+    maybe_reset_wait_tracker();
+  }
+  *out_complete = done ? 1U : 0U;
   return MF_BACKEND_SUCCESS;
 }
 
@@ -1887,32 +1914,8 @@ mf_backend_status_v1 UniQueue::wait_timeline_locked(std::uint64_t target_timelin
   WaitProfile* prof = use_adaptive ? &wait_tracker_.lookup_or_insert(batch_key) : nullptr;
 
   auto update_wait_ema = [&](std::uint64_t dt_ns, bool overslept, bool after_presleep_wait) {
-    if (prof == nullptr) {
-      return;
-    }
-    if (overslept) {
-      prof->ema_ns = (prof->ema_ns * 7U) >> 3U;
-      if (prof->oversleeps < 64U) {
-        ++prof->oversleeps;
-      }
-      // Require sustained oversleeps before disabling pre-sleep; avoids sawtooth oscillation
-      // into 200 us spin timeout + vkWaitSemaphores after a single jitter spike.
-      if (prof->oversleeps >= 3U && prof->streak > 2U) {
-        prof->streak = 2U;
-      }
-      return;
-    }
-    prof->oversleeps = 0U;
-    const std::uint64_t hi_thresh =
-        after_presleep_wait ? (prof->ema_ns << 2U) : (prof->ema_ns << 1U);
-    if (prof->ema_ns == 0U || dt_ns < (prof->ema_ns >> 1U) || dt_ns > hi_thresh) {
-      prof->ema_ns = dt_ns;
-      prof->streak = 1U;
-    } else {
-      prof->ema_ns = (prof->ema_ns * 7U + dt_ns) >> 3U;
-      if (prof->streak < 64U) {
-        ++prof->streak;
-      }
+    if (prof != nullptr) {
+      WaitProfileTracker::record_sample(*prof, dt_ns, overslept, after_presleep_wait);
     }
   };
 
