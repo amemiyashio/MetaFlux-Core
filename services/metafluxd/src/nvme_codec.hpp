@@ -9562,15 +9562,18 @@ inline bool build_rans7_decode_luts(std::uint8_t base_sym, const std::uint8_t fr
 
 inline bool build_rans7_table(const std::array<std::uint32_t, 256>& counts, std::size_t domain_sz,
                               std::uint32_t total, Rans7Table& t,
-                              bool build_dec_luts = true) noexcept {
+                              bool build_dec_luts = true,
+                              bool build_enc_luts = true) noexcept {
   if (build_dec_luts) {
     std::memset(&t, 0, sizeof(t));
   } else {
     std::memset(t.freq, 0, sizeof(t.freq));
     std::memset(t.cum, 0, sizeof(t.cum));
-    std::memset(t.rcp, 0, sizeof(t.rcp));
-    std::memset(t.gm_m16, 0, sizeof(t.gm_m16));
-    std::memset(t.gm_csh, 0, sizeof(t.gm_csh));
+    if (build_enc_luts) {
+      std::memset(t.rcp, 0, sizeof(t.rcp));
+      std::memset(t.gm_m16, 0, sizeof(t.gm_m16));
+      std::memset(t.gm_csh, 0, sizeof(t.gm_csh));
+    }
   }
   if (total == 0U) {
     return false;
@@ -9663,25 +9666,35 @@ inline bool build_rans7_table(const std::array<std::uint32_t, 256>& counts, std:
     }
     if (sum != 128U) return false;
   }
-  for (std::size_t s = 0U; s < 64U; ++s) {
-    const std::uint32_t fs = t.freq[s];
-    t.rcp[s] = (fs > 0U) ? static_cast<std::uint16_t>(65535U / fs) : 0U;
-    const std::uint8_t sh = kRans7GmSh[fs];
-    const std::uint16_t np2 = (fs > 0U && (fs & (fs - 1U)) != 0U) ? 1U : 0U;
-    t.gm_m16[s] = kRans7GmM0[fs];
-    t.gm_csh[s] = static_cast<std::uint16_t>(
-        static_cast<std::uint16_t>(t.cum[s]) |
-        static_cast<std::uint16_t>(static_cast<std::uint16_t>(sh) << 8U) |
-        static_cast<std::uint16_t>(np2 << 15U));
+  if (build_enc_luts) {
+    for (std::size_t s = 0U; s < 64U; ++s) {
+      const std::uint32_t fs = t.freq[s];
+      t.rcp[s] = (fs > 0U) ? static_cast<std::uint16_t>(65535U / fs) : 0U;
+      const std::uint8_t sh = kRans7GmSh[fs];
+      const std::uint16_t np2 = (fs > 0U && (fs & (fs - 1U)) != 0U) ? 1U : 0U;
+      t.gm_m16[s] = kRans7GmM0[fs];
+      t.gm_csh[s] = static_cast<std::uint16_t>(
+          static_cast<std::uint16_t>(t.cum[s]) |
+          static_cast<std::uint16_t>(static_cast<std::uint16_t>(sh) << 8U) |
+          static_cast<std::uint16_t>(np2 << 15U));
+    }
   }
   return true;
+}
+
+inline void build_rans7_enc_sym_lut(const Rans7Table& t, std::uint8_t* out_lut,
+                                    std::size_t domain_sz) noexcept {
+  for (std::size_t rv = 0U; rv < domain_sz; ++rv) {
+    const std::uint8_t sh = static_cast<std::uint8_t>(rv - t.base_sym);
+    out_lut[rv] = (sh < 63U && t.freq[sh] > 0U) ? sh : kRans7EscSym;
+  }
 }
 
 [[nodiscard]] inline double estimate_rans7_bits(const std::array<std::uint32_t, 256>& counts,
                                                 std::size_t domain_sz, std::uint32_t total,
                                                 bool mixed_sign, bool is_fp32) noexcept {
   Rans7Table tbl{};
-  if (!build_rans7_table(counts, domain_sz, total, tbl, false)) {
+  if (!build_rans7_table(counts, domain_sz, total, tbl, false, false)) {
     return 8.0;
   }
   const Rans7Log2Tables& l2 = rans7_log2_tables();
@@ -9831,22 +9844,20 @@ rans7_enc_4x_avx512(const std::uint8_t* __restrict sym_in, std::size_t n_elems,
     const __mmask32 e2 = _mm512_cmpge_epu16_mask(st2, _mm512_slli_epi16(fv2, 9));
     const __mmask32 e1 = _mm512_cmpge_epu16_mask(st1, _mm512_slli_epi16(fv1, 9));
     const __mmask32 e0 = _mm512_cmpge_epu16_mask(st0, _mm512_slli_epi16(fv0, 9));
-    const unsigned n3 = static_cast<unsigned>(__builtin_popcount(e3));
-    const unsigned n2 = static_cast<unsigned>(__builtin_popcount(e2));
-    const unsigned n1 = static_cast<unsigned>(__builtin_popcount(e1));
-    const unsigned n0 = static_cast<unsigned>(__builtin_popcount(e0));
-    const __m256i cb3 = _mm256_maskz_compress_epi8(e3, _mm512_cvtepi16_epi8(st3));
-    const __m256i cb2 = _mm256_maskz_compress_epi8(e2, _mm512_cvtepi16_epi8(st2));
-    const __m256i cb1 = _mm256_maskz_compress_epi8(e1, _mm512_cvtepi16_epi8(st1));
-    const __m256i cb0 = _mm256_maskz_compress_epi8(e0, _mm512_cvtepi16_epi8(st0));
-    ptr -= n3;
-    _mm256_mask_storeu_epi8(ptr, static_cast<__mmask32>(_bzhi_u64(~UINT64_C(0), n3)), cb3);
-    ptr -= n2;
-    _mm256_mask_storeu_epi8(ptr, static_cast<__mmask32>(_bzhi_u64(~UINT64_C(0), n2)), cb2);
-    ptr -= n1;
-    _mm256_mask_storeu_epi8(ptr, static_cast<__mmask32>(_bzhi_u64(~UINT64_C(0), n1)), cb1);
-    ptr -= n0;
-    _mm256_mask_storeu_epi8(ptr, static_cast<__mmask32>(_bzhi_u64(~UINT64_C(0), n0)), cb0);
+    const __mmask64 e23 = static_cast<__mmask64>(e2) | (static_cast<__mmask64>(e3) << 32U);
+    const __mmask64 e01 = static_cast<__mmask64>(e0) | (static_cast<__mmask64>(e1) << 32U);
+    const __m512i b23 = _mm512_inserti64x4(
+        _mm512_castsi256_si512(_mm512_cvtepi16_epi8(st2)), _mm512_cvtepi16_epi8(st3), 1);
+    const __m512i b01 = _mm512_inserti64x4(
+        _mm512_castsi256_si512(_mm512_cvtepi16_epi8(st0)), _mm512_cvtepi16_epi8(st1), 1);
+    const unsigned n23 = static_cast<unsigned>(__builtin_popcountll(e23));
+    const unsigned n01 = static_cast<unsigned>(__builtin_popcountll(e01));
+    ptr -= n23;
+    _mm512_mask_storeu_epi8(ptr, static_cast<__mmask64>(_bzhi_u64(~UINT64_C(0), n23)),
+                            _mm512_maskz_compress_epi8(e23, b23));
+    ptr -= n01;
+    _mm512_mask_storeu_epi8(ptr, static_cast<__mmask64>(_bzhi_u64(~UINT64_C(0), n01)),
+                            _mm512_maskz_compress_epi8(e01, b01));
 
 #define MF_RANS7_GM3_STEP(ST, SY, FV, EM)                                                          \
   do {                                                                                             \
@@ -9877,19 +9888,21 @@ rans7_enc_4x_avx512(const std::uint8_t* __restrict sym_in, std::size_t n_elems,
 }
 
 __attribute__((always_inline, target("avx512f,avx512bw,avx512vbmi,avx512vbmi2,bmi2"))) inline bool
-rans7_map_syms_avx512(__m512i raw_val, __m512i v_base, __m512i v_freq64, __m512i c63,
-                      __m512i zero, std::uint8_t* __restrict sym_dst,
-                      std::uint8_t* __restrict esc_out, std::size_t& en,
-                      std::size_t esc_cap) noexcept {
-  const __m512i shifted = _mm512_sub_epi8(raw_val, v_base);
-  const __mmask64 in_win = _mm512_cmplt_epu8_mask(shifted, c63);
-  const __mmask64 zfreq =
-      _mm512_cmpeq_epi8_mask(_mm512_permutexvar_epi8(shifted, v_freq64), zero);
-  const __mmask64 is_esc = static_cast<__mmask64>(~in_win) | zfreq;
-  _mm512_storeu_si512(sym_dst, _mm512_mask_blend_epi8(is_esc, shifted, c63));
+rans7_map_syms_lut_avx512(bool is_exp8, __m512i raw_val, __m512i m7f, __m512i lut0, __m512i lut1,
+                          __m512i lut2, __m512i lut3, __m512i c63,
+                          std::uint8_t* __restrict sym_dst, std::uint8_t* __restrict esc_out,
+                          std::size_t& en, std::size_t esc_cap) noexcept {
+  __m512i sym = _mm512_permutex2var_epi8(lut0, raw_val, lut1);
+  if (is_exp8) {
+    const __m512i r_hi = _mm512_permutex2var_epi8(lut2, raw_val, lut3);
+    sym = _mm512_mask_blend_epi8(_mm512_movepi8_mask(raw_val), sym, r_hi);
+  }
+  const __mmask64 is_esc = _mm512_cmpeq_epi8_mask(sym, c63);
+  _mm512_storeu_si512(sym_dst, sym);
   const unsigned ce = static_cast<unsigned>(__builtin_popcountll(is_esc));
   if (__builtin_expect(ce > esc_cap - en, 0)) return false;
-  const __m512i ev = _mm512_maskz_compress_epi8(is_esc, raw_val);
+  const __m512i ev =
+      _mm512_maskz_compress_epi8(is_esc, is_exp8 ? raw_val : _mm512_and_si512(raw_val, m7f));
   if (__builtin_expect(ce <= 8U && esc_cap - en >= 8U, 1)) {
     const std::uint64_t ew =
         static_cast<std::uint64_t>(_mm_cvtsi128_si64(_mm512_castsi512_si128(ev)));
@@ -9902,16 +9915,18 @@ rans7_map_syms_avx512(__m512i raw_val, __m512i v_base, __m512i v_freq64, __m512i
   return true;
 }
 
-template <int kKind>
+template <int kKind, bool kHasLoNt, bool kLeadZero>
 __attribute__((target("avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2,bmi2"))) inline bool
-rans7_encode_avx512(const std::uint8_t* __restrict src, std::size_t n_elems, const Rans7Table& t,
-                    std::uint8_t* __restrict p0_out, std::uint8_t* __restrict p1_out,
-                    std::uint8_t* __restrict sgn_out, std::uint32_t& sign_mode,
-                    std::uint16_t init_st[128], std::uint8_t* __restrict rans_buf,
-                    std::size_t rans_cap, std::uint8_t*& rans_ptr,
-                    std::uint8_t* __restrict esc_out, std::size_t esc_cap, std::size_t& esc_n,
-                    ZmmNtStreamer* lo_nt = nullptr) noexcept {
+rans7_encode_avx512_impl(const std::uint8_t* __restrict src, std::size_t n_elems,
+                         const Rans7Table& t, const std::uint8_t* __restrict enc_sym_lut,
+                         std::uint8_t* __restrict p0_out, std::uint8_t* __restrict p1_out,
+                         std::uint8_t* __restrict sgn_out, std::uint32_t& sign_mode,
+                         std::uint16_t init_st[128], std::uint8_t* __restrict rans_buf,
+                         std::size_t rans_cap, std::uint8_t*& rans_ptr,
+                         std::uint8_t* __restrict esc_out, std::size_t esc_cap, std::size_t& esc_n,
+                         ZmmNtStreamer* lo_nt) noexcept {
   // kKind: 0=fp32_abs, 1=u16_abs, 2=fp32_exp8, 3=u16_exp8
+  constexpr bool kIsExp8 = (kKind == 2 || kKind == 3);
   const __m512i idx_lo0 = _mm512_set_epi16(
       62, 60, 58, 56, 54, 52, 50, 48, 46, 44, 42, 40, 38, 36, 34, 32,
       30, 28, 26, 24, 22, 20, 18, 16, 14, 12, 10, 8, 6, 4, 2, 0);
@@ -9927,8 +9942,10 @@ rans7_encode_avx512(const std::uint8_t* __restrict src, std::size_t n_elems, con
   const __m512i zero = _mm512_setzero_si512();
   const __m512i m7f = _mm512_set1_epi8(0x7F);
   const __m512i c63 = _mm512_set1_epi8(63);
-  const __m512i v_base = _mm512_set1_epi8(static_cast<char>(t.base_sym));
-  const __m512i v_freq64 = _mm512_loadu_si512(t.freq);
+  const __m512i lut0 = _mm512_loadu_si512(enc_sym_lut);
+  const __m512i lut1 = _mm512_loadu_si512(enc_sym_lut + 64U);
+  const __m512i lut2 = kIsExp8 ? _mm512_loadu_si512(enc_sym_lut + 128U) : zero;
+  const __m512i lut3 = kIsExp8 ? _mm512_loadu_si512(enc_sym_lut + 192U) : zero;
   alignas(64) std::uint8_t sym_buf[kChunkBytes / 2U];
   std::uint8_t* p1_cur = p1_out;
   alignas(64) std::uint8_t m7_stg[512];
@@ -9936,14 +9953,30 @@ rans7_encode_avx512(const std::uint8_t* __restrict src, std::size_t n_elems, con
   std::size_t en = 0U;
   std::uint64_t any_neg = 0U;
   std::uint64_t all_neg = ~UINT64_C(0);
-  const bool has_lo_nt = (lo_nt != nullptr);
-  std::uint8_t* lo_dst = has_lo_nt ? lo_nt->stream_dst : nullptr;
-  std::size_t lo_written = has_lo_nt ? lo_nt->written : 0U;
-  const std::size_t lo_lead = has_lo_nt ? lo_nt->lead : 0U;
-  __m512i lo_prev = has_lo_nt ? lo_nt->prev : _mm512_setzero_si512();
-  const __m512i lo_shift = has_lo_nt ? lo_nt->shift_idx : _mm512_setzero_si512();
-  bool lo_first = has_lo_nt ? lo_nt->first : true;
-  std::uint8_t* lo_head = has_lo_nt ? lo_nt->head_buf : nullptr;
+  std::uint8_t* lo_dst = kHasLoNt ? lo_nt->stream_dst : nullptr;
+  std::size_t lo_written = kHasLoNt ? lo_nt->written : 0U;
+  __m512i lo_prev = kHasLoNt ? lo_nt->prev : zero;
+  const __m512i lo_shift = kHasLoNt ? lo_nt->shift_idx : zero;
+  bool lo_first = kHasLoNt ? lo_nt->first : true;
+  std::uint8_t* lo_head = kHasLoNt ? lo_nt->head_buf : nullptr;
+  auto emit_lo_hoisted =
+      [&](__m512i v) __attribute__((always_inline, target("avx512f,avx512bw,avx512vbmi"))) noexcept {
+        if constexpr (kHasLoNt) {
+          if (__builtin_expect(lo_first, 0)) {
+            lo_first = false;
+            lo_prev = v;
+            if constexpr (!kLeadZero) {
+              _mm512_store_si512(lo_head, v);
+            }
+          } else {
+            const __m512i aligned =
+                kLeadZero ? lo_prev : _mm512_permutex2var_epi8(lo_prev, lo_shift, v);
+            _mm512_stream_si512(reinterpret_cast<__m512i*>(lo_dst + lo_written), aligned);
+            lo_written += 64U;
+            lo_prev = v;
+          }
+        }
+      };
   for (std::size_t i = 0U; i + 64U <= n_elems; i += 64U) {
     __m512i raw_val{};
     std::uint64_t sm = 0U;
@@ -9954,9 +9987,9 @@ rans7_encode_avx512(const std::uint8_t* __restrict src, std::size_t n_elems, con
       const __m512i v3 = _mm512_loadu_si512(src + i * 4U + 192U);
       const __m512i l0 = _mm512_permutex2var_epi16(v0, idx_lo0, v1);
       const __m512i l1 = _mm512_permutex2var_epi16(v2, idx_lo0, v3);
-      if (has_lo_nt) {
-        zmm_nt_emit_local(l0, lo_dst, lo_written, lo_lead, lo_prev, lo_shift, lo_first, lo_head);
-        zmm_nt_emit_local(l1, lo_dst, lo_written, lo_lead, lo_prev, lo_shift, lo_first, lo_head);
+      if constexpr (kHasLoNt) {
+        emit_lo_hoisted(l0);
+        emit_lo_hoisted(l1);
       } else {
         _mm512_storeu_si512(p0_out + i * 2U, l0);
         _mm512_storeu_si512(p0_out + i * 2U + 64U, l1);
@@ -9970,7 +10003,7 @@ rans7_encode_avx512(const std::uint8_t* __restrict src, std::size_t n_elems, con
       if constexpr (kKind == 0) {
         _mm512_storeu_si512(p1_cur, b2);
         p1_cur += 64U;
-        raw_val = _mm512_and_si512(_mm512_permutex2var_epi8(h0, idx_odd, h1), m7f);
+        raw_val = _mm512_permutex2var_epi8(h0, idx_odd, h1);
       } else {
         if (__builtin_expect(i + 128U <= n_elems, 1)) {
           pack7b_64_avx512<true>(_mm512_and_si512(b2, m7f), p1_cur);
@@ -9989,20 +10022,19 @@ rans7_encode_avx512(const std::uint8_t* __restrict src, std::size_t n_elems, con
            (static_cast<std::uint64_t>(static_cast<std::uint32_t>(_mm512_cmplt_epi16_mask(v1, zero)))
             << 32U);
       if constexpr (kKind == 1) {
-        if (has_lo_nt) {
-          zmm_nt_emit_local(lo, lo_dst, lo_written, lo_lead, lo_prev, lo_shift, lo_first, lo_head);
+        if constexpr (kHasLoNt) {
+          emit_lo_hoisted(lo);
         } else {
           _mm512_storeu_si512(p0_out + i, lo);
         }
-        raw_val = _mm512_and_si512(_mm512_permutex2var_epi8(v0, idx_odd, v1), m7f);
+        raw_val = _mm512_permutex2var_epi8(v0, idx_odd, v1);
       } else {
-        if (has_lo_nt) {
+        if constexpr (kHasLoNt) {
           pack7b_64_avx512<true>(_mm512_and_si512(lo, m7f), m7_stg + m7_fill);
           m7_fill += 56U;
           if (m7_fill == 448U) {
             for (std::size_t fl = 0U; fl < 448U; fl += 64U) {
-              zmm_nt_emit_local(_mm512_load_si512(m7_stg + fl), lo_dst, lo_written, lo_lead,
-                                lo_prev, lo_shift, lo_first, lo_head);
+              emit_lo_hoisted(_mm512_load_si512(m7_stg + fl));
             }
             m7_fill = 0U;
           }
@@ -10018,24 +10050,23 @@ rans7_encode_avx512(const std::uint8_t* __restrict src, std::size_t n_elems, con
     any_neg |= sm;
     all_neg &= sm;
     std::memcpy(sgn_out + (i >> 3U), &sm, 8U);
-    if (!rans7_map_syms_avx512(raw_val, v_base, v_freq64, c63, zero, sym_buf + i, esc_out, en,
-                               esc_cap)) {
+    if (!rans7_map_syms_lut_avx512(kIsExp8, raw_val, m7f, lut0, lut1, lut2, lut3, c63, sym_buf + i,
+                                   esc_out, en, esc_cap)) {
       return false;
     }
   }
-  if constexpr (kKind == 3) {
-    if (has_lo_nt && m7_fill > 0U) {
+  if constexpr (kKind == 3 && kHasLoNt) {
+    if (m7_fill > 0U) {
       std::size_t fl = 0U;
       for (; fl + 64U <= m7_fill; fl += 64U) {
-        zmm_nt_emit_local(_mm512_load_si512(m7_stg + fl), lo_dst, lo_written, lo_lead, lo_prev,
-                          lo_shift, lo_first, lo_head);
+        emit_lo_hoisted(_mm512_load_si512(m7_stg + fl));
       }
       if (fl < m7_fill) {
         std::memcpy(p0_out, m7_stg + fl, m7_fill - fl);
       }
     }
   }
-  if (has_lo_nt) {
+  if constexpr (kHasLoNt) {
     lo_nt->prev = lo_prev;
     lo_nt->written = lo_written;
     lo_nt->first = lo_first;
@@ -10046,6 +10077,37 @@ rans7_encode_avx512(const std::uint8_t* __restrict src, std::size_t n_elems, con
   esc_n = en;
   return rans7_enc_4x_avx512(sym_buf, n_elems, t, rans_buf, rans_buf + rans_cap - 64U, rans_ptr,
                              init_st);
+}
+
+template <int kKind>
+__attribute__((target("avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2,bmi2"))) inline bool
+rans7_encode_avx512(const std::uint8_t* __restrict src, std::size_t n_elems, const Rans7Table& t,
+                    std::uint8_t* __restrict p0_out, std::uint8_t* __restrict p1_out,
+                    std::uint8_t* __restrict sgn_out, std::uint32_t& sign_mode,
+                    std::uint16_t init_st[128], std::uint8_t* __restrict rans_buf,
+                    std::size_t rans_cap, std::uint8_t*& rans_ptr,
+                    std::uint8_t* __restrict esc_out, std::size_t esc_cap, std::size_t& esc_n,
+                    ZmmNtStreamer* lo_nt = nullptr,
+                    const std::uint8_t* enc_sym_lut = nullptr) noexcept {
+  alignas(64) std::uint8_t local_lut[256];
+  const std::uint8_t* lut_ptr = enc_sym_lut;
+  if (lut_ptr == nullptr) {
+    build_rans7_enc_sym_lut(t, local_lut, (kKind == 2 || kKind == 3) ? 256U : 128U);
+    lut_ptr = local_lut;
+  }
+  if (lo_nt != nullptr) {
+    if (lo_nt->lead == 0U) {
+      return rans7_encode_avx512_impl<kKind, true, true>(
+          src, n_elems, t, lut_ptr, p0_out, p1_out, sgn_out, sign_mode, init_st, rans_buf,
+          rans_cap, rans_ptr, esc_out, esc_cap, esc_n, lo_nt);
+    }
+    return rans7_encode_avx512_impl<kKind, true, false>(
+        src, n_elems, t, lut_ptr, p0_out, p1_out, sgn_out, sign_mode, init_st, rans_buf, rans_cap,
+        rans_ptr, esc_out, esc_cap, esc_n, lo_nt);
+  }
+  return rans7_encode_avx512_impl<kKind, false, false>(
+      src, n_elems, t, lut_ptr, p0_out, p1_out, sgn_out, sign_mode, init_st, rans_buf, rans_cap,
+      rans_ptr, esc_out, esc_cap, esc_n, nullptr);
 }
 
 template <int kKind, std::uint32_t kSignMode, bool kNt>
@@ -11727,6 +11789,8 @@ template <int kKind>
     std::memcpy(out_buf + out_off + 1U, tbl.freq, detail::kRans7Alpha);
     out_off += detail::kRans7HeaderBytes;
     cwr.init(out_buf, cap_limit, out_off, enc_nt);
+    alignas(64) std::uint8_t rans_enc_sym_lut[256];
+    detail::build_rans7_enc_sym_lut(tbl, rans_enc_sym_lut, is_exp8 ? 256U : 128U);
 
     alignas(64) std::uint8_t cbuf[kChunkBytes];
     alignas(64) std::uint8_t nz_tmp[kChunkBytes + 64U];
@@ -11798,7 +11862,7 @@ template <int kKind>
       const std::size_t plane_sz = lo_bytes + p1_bytes;
       const std::size_t m_bytes = cas_elems / 8U;
       if (cwr.pos() + 8U + plane_sz + rem_bytes + tail_bytes > cap_limit) return res;
-      std::uint8_t* const sgn_dst = cbuf + 8U + plane_sz;
+      std::uint8_t* sgn_dst = cbuf + 8U + plane_sz;
       std::uint32_t sign_mode = kSignModeMixed;
       std::uint8_t* rans_ptr = nullptr;
       std::size_t esc_n = 0U;
@@ -11808,24 +11872,28 @@ template <int kKind>
       detail::ZmmNtStreamer lo_nt;
       if (use_direct_lo) {
         lo_nt.init(out_buf, cwr.pos() + 8U);
+        std::uint8_t* const p1_dst = (mode == Mode::kU16Exp8Rans7) ? nullptr : (cbuf + 8U);
+        sgn_dst = (mode == Mode::kU16Exp8Rans7) ? (cbuf + 72U) : (cbuf + 8U + p1_bytes);
         if (mode == Mode::kFp32Rans7) {
           enc_ok = detail::rans7_encode_avx512<0>(
-              work_ptr, cas_elems, tbl, cbuf + 8U, cbuf + 8U + lo_bytes, sgn_dst, sign_mode,
-              init_st, rans_tmp, sizeof(rans_tmp), rans_ptr, esc_tmp, kChunkBytes / 2U, esc_n,
-              &lo_nt);
+              work_ptr, cas_elems, tbl, cbuf + 8U, p1_dst, sgn_dst, sign_mode, init_st, rans_tmp,
+              sizeof(rans_tmp), rans_ptr, esc_tmp, kChunkBytes / 2U, esc_n, &lo_nt,
+              rans_enc_sym_lut);
         } else if (mode == Mode::kU16Rans7) {
           enc_ok = detail::rans7_encode_avx512<1>(
               work_ptr, cas_elems, tbl, cbuf + 8U, nullptr, sgn_dst, sign_mode, init_st, rans_tmp,
-              sizeof(rans_tmp), rans_ptr, esc_tmp, kChunkBytes / 2U, esc_n, &lo_nt);
+              sizeof(rans_tmp), rans_ptr, esc_tmp, kChunkBytes / 2U, esc_n, &lo_nt,
+              rans_enc_sym_lut);
         } else if (mode == Mode::kFp32Exp8Rans7) {
           enc_ok = detail::rans7_encode_avx512<2>(
-              work_ptr, cas_elems, tbl, cbuf + 8U, cbuf + 8U + lo_bytes, sgn_dst, sign_mode,
-              init_st, rans_tmp, sizeof(rans_tmp), rans_ptr, esc_tmp, kChunkBytes / 2U, esc_n,
-              &lo_nt);
+              work_ptr, cas_elems, tbl, cbuf + 8U, p1_dst, sgn_dst, sign_mode, init_st, rans_tmp,
+              sizeof(rans_tmp), rans_ptr, esc_tmp, kChunkBytes / 2U, esc_n, &lo_nt,
+              rans_enc_sym_lut);
         } else {
           enc_ok = detail::rans7_encode_avx512<3>(
               work_ptr, cas_elems, tbl, cbuf + 8U, nullptr, sgn_dst, sign_mode, init_st, rans_tmp,
-              sizeof(rans_tmp), rans_ptr, esc_tmp, kChunkBytes / 2U, esc_n, &lo_nt);
+              sizeof(rans_tmp), rans_ptr, esc_tmp, kChunkBytes / 2U, esc_n, &lo_nt,
+              rans_enc_sym_lut);
         }
       } else
 #endif
@@ -11868,7 +11936,7 @@ template <int kKind>
         const bool ok_mid =
             (mode == Mode::kU16Exp8Rans7)
                 ? (cwr.write(cbuf + 8U, p1_bytes & 63U) && cwr.write(sgn_dst, sgn_bytes))
-                : cwr.write(cbuf + 8U + lo_bytes, p1_bytes + sgn_bytes);
+                : cwr.write(cbuf + 8U, p1_bytes + sgn_bytes);
         if (!ok_mid ||
             !cwr.write(reinterpret_cast<const std::uint8_t*>(init_st), detail::kRans7StateBytes) ||
             !cwr.write(rans_ptr, rans_sz) || !cwr.write(esc_tmp, esc_n) ||
