@@ -11827,6 +11827,20 @@ static CUresult mf_amp_bda_batch_flush_locked(uint32_t context_index, mf_cuda_ob
   }
   const uint32_t has_16b = (mixed_dt != UINT32_C(0) || first_dt != UINT32_C(0)) ? UINT32_C(1)
                                                                                  : UINT32_C(0);
+  int inv_is_one_ro =
+      (has_16b == UINT32_C(0) && mf_lazy_fill1f.active != UINT32_C(0) &&
+       mf_lazy_fill1f.ctx_index == lci && mf_lazy_fill1f.ctx_gen == lctx->generation &&
+       mf_lazy_fill1f.addr == ab.inv_scale_ptr &&
+       mf_adam_ranges_overlap(ab.found_inf_ptr, UINT64_C(4), ab.inv_scale_ptr, UINT64_C(4)) == 0)
+          ? 1
+          : 0;
+  for (uint32_t i = UINT32_C(0); i < ab.count && inv_is_one_ro != 0; ++i) {
+    const uint64_t rb = (uint64_t)ab.items[i].count * UINT64_C(4);
+    if (ab.items[i].count > UINT32_C(0) &&
+        mf_adam_ranges_overlap(ab.items[i].ptr, rb, ab.inv_scale_ptr, UINT64_C(4)) != 0) {
+      inv_is_one_ro = 0;
+    }
+  }
   CUresult rc = CUDA_SUCCESS;
   if (mf_cuda_adam_ph_has_any() != 0) {
     for (uint32_t i = UINT32_C(0); i < ab.count && rc == CUDA_SUCCESS; ++i) {
@@ -11838,9 +11852,10 @@ static CUresult mf_amp_bda_batch_flush_locked(uint32_t context_index, mf_cuda_ob
                                 &go) == CUDA_SUCCESS) {
         const uint32_t kg[1] = {0};
         const uint32_t rg[1] = {ab.items[i].count};
+        const uint32_t g_rw = (inv_is_one_ro != 0) ? UINT32_C(0) : UINT32_C(1);
         rc = mf_adam_ph_check_lazy_for_launch_locked(
-            lci, lctx, UINT32_C(1), kg, &gm, &go, rg, ab.items[i].count, eb, eb, UINT32_C(1),
-            UINT32_C(1), UINT32_C(0), ab.mod_index);
+            lci, lctx, UINT32_C(1), kg, &gm, &go, rg, ab.items[i].count, eb, eb, g_rw, g_rw,
+            UINT32_C(0), ab.mod_index);
       }
     }
     const uint64_t cp[2] = {ab.found_inf_ptr, ab.inv_scale_ptr};
@@ -11938,7 +11953,9 @@ static CUresult mf_amp_bda_batch_flush_locked(uint32_t context_index, mf_cuda_ob
       be->object_generation = gm->remote_generation;
       be->byte_off = go;
       be->byte_len = req_b;
-      be->access_flags = MF_BDA_TABLE_ACCESS_READ_V1 | MF_BDA_TABLE_ACCESS_WRITE_V1;
+      be->access_flags = inv_is_one_ro != 0
+                             ? MF_BDA_TABLE_ACCESS_READ_V1
+                             : (MF_BDA_TABLE_ACCESS_READ_V1 | MF_BDA_TABLE_ACCESS_WRITE_V1);
       nt += UINT32_C(1);
     }
   }

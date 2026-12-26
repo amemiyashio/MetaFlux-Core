@@ -24135,6 +24135,131 @@ int main(void) {
                               &fixture, "metaflux_general_norm_bwd_f32(") != 0,
                       591);
                 }
+                /* Check 592: Batch 168 W3 — amp_gradscaler_bda f32 marks BDA entries READ-only
+                   (no WRITE_V1) when inv_scale is backed by deferred mf_lazy_fill1f (1.0f) and
+                   disjoint from found_inf and grads, while keeping READ|WRITE for non-1.0f,
+                   overlapping found_inf == inv_scale, and overlapping grad == inv_scale. */
+                {
+                  static const char kPtx592[] =
+                      ".version 7.0\n.target sm_70\n.address_size 64\n"
+                      ".visible .entry _ZN2at6native29vectorized_elementwise_kernelILi4ENS0_11FillFunctorIfEESt5arrayIPcLm1EEEEviT0_T1_() { ret; }\n"
+                      ".visible .entry _ZN2at6native25multi_tensor_apply_kernelINS0_18TensorListMetadataILi1EEEZNS0_46_amp_foreach_non_finite_check_and_unscale_cuda_EvE3_t0NS0_14UnaryOpFunctorIfEEEEvT_T0_T1_() { ret; }\n";
+                  CUlibrary lib_592 = (CUlibrary)0;
+                  CUmodule mod_592 = (CUmodule)0;
+                  CUfunction f_fill92 = (CUfunction)0, f_amp92 = (CUfunction)0;
+                  CUdeviceptr d_g92 = (CUdeviceptr)0, d_fi92 = (CUdeviceptr)0,
+                              d_inv92 = (CUdeviceptr)0;
+                  MF_TEST_REQUIRE(
+                      cuLibraryLoadData(&lib_592, kPtx592, (CUjit_option*)0, (void**)0, 0U,
+                                        (CUjit_option*)0, (void**)0, 0U) == CUDA_SUCCESS &&
+                          cuLibraryGetModule(&mod_592, lib_592) == CUDA_SUCCESS &&
+                          cuModuleGetFunction(
+                              &f_fill92, mod_592,
+                              "_ZN2at6native29vectorized_elementwise_kernelILi4ENS0_11FillFunctorIfEESt5arrayIPcLm1EEEEviT0_T1_") ==
+                              CUDA_SUCCESS &&
+                          cuModuleGetFunction(
+                              &f_amp92, mod_592,
+                              "_ZN2at6native25multi_tensor_apply_kernelINS0_18TensorListMetadataILi1EEEZNS0_46_amp_foreach_non_finite_check_and_unscale_cuda_EvE3_t0NS0_14UnaryOpFunctorIfEEEEvT_T0_T1_") ==
+                              CUDA_SUCCESS &&
+                          cuMemAlloc_v2(&d_g92, 16384U) == CUDA_SUCCESS &&
+                          cuMemAlloc_v2(&d_fi92, 64U) == CUDA_SUCCESS &&
+                          cuMemAlloc_v2(&d_inv92, 64U) == CUDA_SUCCESS,
+                      592);
+                  int32_t n1_92 = 1;
+                  float one_92 = 1.0f, half_92 = 0.5f;
+                  uint64_t inv_p92[1] = {(uint64_t)d_inv92};
+                  void* pf_one[3] = {&n1_92, &one_92, inv_p92};
+                  void* pf_half[3] = {&n1_92, &half_92, inv_p92};
+                  uint8_t meta92[4096];
+                  (void)memset(meta92, 0, sizeof(meta92));
+                  for (uint32_t ti = 0U; ti < 2U; ++ti) {
+                    const uint64_t gp = (uint64_t)d_g92 + (uint64_t)ti * 8192U;
+                    const int64_t nel = 1024;
+                    const int32_t ch0 = 0;
+                    const uint8_t b2t = (uint8_t)ti;
+                    (void)memcpy(meta92 + (size_t)ti * 8U, &gp, 8U);
+                    (void)memcpy(meta92 + 110U * 8U + (size_t)ti * 8U, &nel, 8U);
+                    (void)memcpy(meta92 + 220U * 8U + (size_t)ti, &b2t, 1U);
+                    (void)memcpy(meta92 + 220U * 8U + 320U + (size_t)ti * 4U, &ch0, 4U);
+                  }
+                  uint32_t du92 = 0U;
+                  uint64_t amp_p92[2] = {(uint64_t)d_fi92, (uint64_t)d_inv92};
+                  void* pa_92[3] = {meta92, &du92, amp_p92};
+                  float fi_val92 = 0.0f;
+                  mf_argument_block_header_v1 h92;
+                  mf_argument_entry_v1 e92[16];
+                  mf_bda_table_header_v1 bh92;
+                  mf_bda_table_entry_v1 be92[8];
+                  /* Positive: deferred fill 1.0f -> READ_V1 only on both grad BDA entries. */
+                  MF_TEST_REQUIRE(
+                      cuLaunchKernel(f_fill92, 1U, 1U, 1U, 128U, 1U, 1U, 0U, (CUstream)0, pf_one,
+                                     (void**)0) == CUDA_SUCCESS &&
+                          cuLaunchKernel(f_amp92, 2U, 1U, 1U, 128U, 1U, 1U, 0U, (CUstream)0, pa_92,
+                                         (void**)0) == CUDA_SUCCESS &&
+                          cuMemcpyDtoH_v2(&fi_val92, d_fi92, 4U) == CUDA_SUCCESS &&
+                          mf_test_copy_latest_bda_arg_block(&fixture, &h92, e92, &bh92, be92,
+                                                            8U) != 0 &&
+                          bh92.entry_count == UINT32_C(2) &&
+                          be92[0].access_flags == MF_BDA_TABLE_ACCESS_READ_V1 &&
+                          be92[1].access_flags == MF_BDA_TABLE_ACCESS_READ_V1,
+                      592);
+                  /* Negative: non-1.0f fill -> READ_V1 | WRITE_V1. */
+                  MF_TEST_REQUIRE(
+                      cuLaunchKernel(f_fill92, 1U, 1U, 1U, 128U, 1U, 1U, 0U, (CUstream)0, pf_half,
+                                     (void**)0) == CUDA_SUCCESS &&
+                          cuLaunchKernel(f_amp92, 2U, 1U, 1U, 128U, 1U, 1U, 0U, (CUstream)0, pa_92,
+                                         (void**)0) == CUDA_SUCCESS &&
+                          cuMemcpyDtoH_v2(&fi_val92, d_fi92, 4U) == CUDA_SUCCESS &&
+                          mf_test_copy_latest_bda_arg_block(&fixture, &h92, e92, &bh92, be92,
+                                                            8U) != 0 &&
+                          bh92.entry_count == UINT32_C(2) &&
+                          be92[0].access_flags ==
+                              (MF_BDA_TABLE_ACCESS_READ_V1 | MF_BDA_TABLE_ACCESS_WRITE_V1) &&
+                          be92[1].access_flags ==
+                              (MF_BDA_TABLE_ACCESS_READ_V1 | MF_BDA_TABLE_ACCESS_WRITE_V1),
+                      592);
+                  /* Negative: deferred fill 1.0f with overlapping found_inf == inv_scale -> RW. */
+                  uint64_t amp_ov92[2] = {(uint64_t)d_inv92, (uint64_t)d_inv92};
+                  void* pa_ov92[3] = {meta92, &du92, amp_ov92};
+                  MF_TEST_REQUIRE(
+                      cuLaunchKernel(f_fill92, 1U, 1U, 1U, 128U, 1U, 1U, 0U, (CUstream)0, pf_one,
+                                     (void**)0) == CUDA_SUCCESS &&
+                          cuLaunchKernel(f_amp92, 2U, 1U, 1U, 128U, 1U, 1U, 0U, (CUstream)0,
+                                         pa_ov92, (void**)0) == CUDA_SUCCESS &&
+                          cuMemcpyDtoH_v2(&fi_val92, d_inv92, 4U) == CUDA_SUCCESS &&
+                          mf_test_copy_latest_bda_arg_block(&fixture, &h92, e92, &bh92, be92,
+                                                            8U) != 0 &&
+                          bh92.entry_count == UINT32_C(2) &&
+                          be92[0].access_flags ==
+                              (MF_BDA_TABLE_ACCESS_READ_V1 | MF_BDA_TABLE_ACCESS_WRITE_V1) &&
+                          be92[1].access_flags ==
+                              (MF_BDA_TABLE_ACCESS_READ_V1 | MF_BDA_TABLE_ACCESS_WRITE_V1),
+                      592);
+                  /* Negative: deferred fill 1.0f with grad[1] overlapping inv_scale -> RW. */
+                  uint64_t inv_as_g = (uint64_t)d_inv92;
+                  int64_t nel_1 = 1;
+                  (void)memcpy(meta92 + 8U, &inv_as_g, 8U);
+                  (void)memcpy(meta92 + 110U * 8U + 8U, &nel_1, 8U);
+                  MF_TEST_REQUIRE(
+                      cuLaunchKernel(f_fill92, 1U, 1U, 1U, 128U, 1U, 1U, 0U, (CUstream)0, pf_one,
+                                     (void**)0) == CUDA_SUCCESS &&
+                          cuLaunchKernel(f_amp92, 2U, 1U, 1U, 128U, 1U, 1U, 0U, (CUstream)0, pa_92,
+                                         (void**)0) == CUDA_SUCCESS &&
+                          cuMemcpyDtoH_v2(&fi_val92, d_fi92, 4U) == CUDA_SUCCESS &&
+                          mf_test_copy_latest_bda_arg_block(&fixture, &h92, e92, &bh92, be92,
+                                                            8U) != 0 &&
+                          bh92.entry_count == UINT32_C(2) &&
+                          be92[0].access_flags ==
+                              (MF_BDA_TABLE_ACCESS_READ_V1 | MF_BDA_TABLE_ACCESS_WRITE_V1) &&
+                          be92[1].access_flags ==
+                              (MF_BDA_TABLE_ACCESS_READ_V1 | MF_BDA_TABLE_ACCESS_WRITE_V1),
+                      592);
+                  MF_TEST_REQUIRE(cuMemFree_v2(d_inv92) == CUDA_SUCCESS &&
+                                      cuMemFree_v2(d_fi92) == CUDA_SUCCESS &&
+                                      cuMemFree_v2(d_g92) == CUDA_SUCCESS &&
+                                      cuLibraryUnload(lib_592) == CUDA_SUCCESS,
+                                  592);
+                }
 #undef MF_591_FILL_SUM
                 MF_TEST_REQUIRE(cuMemFree_v2(d_dx32_91) == CUDA_SUCCESS &&
                                     cuMemFree_v2(d_g91) == CUDA_SUCCESS &&
