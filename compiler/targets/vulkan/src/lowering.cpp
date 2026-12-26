@@ -46641,11 +46641,14 @@ std::string build_general_fused_adam_spirv_mlir(const compiler::Kernel& kernel) 
   //            arg0..3 unused (bind valid dummy buffers); arg4=u32[num_tensors*16] (64 B/entry):
   //            {[0..1]=w_va, [2..3]=g_va, [4..5]=m_va, [6..7]=v_va (byte device addresses, u64 lo/hi),
   //             [8]=count, [9]=wg_end (cumulative virtual WGs), [10]=step_idx (into arg5),
-  //             [11]=wd_bits (used if bit12=0x1000), [12]=lr_bits (used if bit13=0x2000), [13..15]=0}.
+  //             [11]=wd_bits (used if bit12=0x1000), [12]=lr_bits (used if bit13=0x2000),
+  //             [13]=0 (reserved), [14..15]=step_va (u64 lo/hi byte addr of RO f32[1] step, used if bit14=0x4000)}.
   //            Implies is_mt=1 & !amsgrad (bit10 ignored when bit11=1).
   //            Per-tensor alignment: ((w_va|g_va|m_va|v_va)&15)==0 enables vec4/vec2x4/vec8; else scalar.
   //            bit12 (0x1000)=per_tensor_wd (with bit11, overrides arg14 with entry[11]).
   //            bit13 (0x2000)=per_tensor_lr (with bit11, overrides arg11/arg6 with entry[12]).
+  //            bit14 (0x4000)=per_tensor_step_va (with bit11, ignores entry[10]/arg5 and loads RO f32[1]
+  //              step from entry[14..15] byte VA; lane 0 only, caches clamped u32 step >= 1 in v_mt_si/v_mt_psi).
   const std::string fn_sym = mlir_symbol(kernel.name);
   const char* const sbI16 = "!spirv.ptr<!spirv.struct<(!spirv.rtarray<i16, stride=2> [0])>, StorageBuffer>";
   const char* const sbF32 = "!spirv.ptr<!spirv.struct<(!spirv.rtarray<f32, stride=4> [0])>, StorageBuffer>";
@@ -46743,6 +46746,7 @@ std::string build_general_fused_adam_spirv_mlir(const compiler::Kernel& kernel) 
       << "    %c11_ad = spirv.Constant 11 : i32\n"
       << "    %c12_ad = spirv.Constant 12 : i32\n"
       << "    %c13_ad = spirv.Constant 13 : i32\n"
+      << "    %c14_ad = spirv.Constant 14 : i32\n"
       << "    %c15_ad = spirv.Constant 15 : i32\n"
       << "    %c16 = spirv.Constant 16 : i32\n"
       << "    %c1_64 = spirv.Constant 1 : i64\n"
@@ -47007,6 +47011,10 @@ std::string build_general_fused_adam_spirv_mlir(const compiler::Kernel& kernel) 
       << "    %f_plr_b = spirv.BitwiseAnd %f_plr_sh, %c1 : i32\n"
       << "    %raw_plr = spirv.INotEqual %f_plr_b, %c0 : i32\n"
       << "    %has_per_lr = spirv.LogicalAnd %raw_plr, %is_bda : i1\n"
+      << "    %f_psv_sh = spirv.ShiftRightLogical %flags, %c14_ad : i32, i32\n"
+      << "    %f_psv_b = spirv.BitwiseAnd %f_psv_sh, %c1 : i32\n"
+      << "    %raw_psv = spirv.INotEqual %f_psv_b, %c0 : i32\n"
+      << "    %has_per_step_va = spirv.LogicalAnd %raw_psv, %is_bda : i1\n"
       << "    %has_per_hp = spirv.LogicalOr %has_per_wd, %has_per_lr : i1\n"
       << "    %mt_sh = spirv.Select %is_bda, %c4, %c3 : i1, i32\n"
       << "    %mt_wge_off = spirv.Select %is_bda, %c9, %c5 : i1, i32\n"
@@ -47195,7 +47203,8 @@ std::string build_general_fused_adam_spirv_mlir(const compiler::Kernel& kernel) 
       << "      spirv.Store \"Function\" %v_mt_lrb, %lr_bits : i32\n"
       << "      spirv.Store \"Function\" %v_mt_cnt, %count : i32\n"
       << "      spirv.Store \"Function\" %v_mt_si, %c0 : i32\n"
-      << "      spirv.Store \"Function\" %v_mt_psi, %cm1 : i32\n"
+      << "      %psi_init = spirv.Select %has_per_step_va, %c0, %cm1 : i1, i32\n"
+      << "      spirv.Store \"Function\" %v_mt_psi, %psi_init : i32\n"
       << "      spirv.mlir.loop {\n"
       << "        spirv.Branch ^mt_lh\n"
       << "      ^mt_lh:\n"
@@ -47249,17 +47258,46 @@ std::string build_general_fused_adam_spirv_mlir(const compiler::Kernel& kernel) 
       << "              spirv.mlir.selection {\n"
       << "                spirv.BranchConditional %is_bda, ^bs_ld_bda, ^bs_ld_b10\n"
       << "              ^bs_ld_bda:\n";
-  static const char* const bda_vars[11] = {
+  static const char* const bda_vars[10] = {
       "%v_mt_wlo", "%v_mt_whi", "%v_mt_glo", "%v_mt_ghi",
       "%v_mt_mlo", "%v_mt_mhi", "%v_mt_vlo", "%v_mt_vhi",
-      "%v_mt_cnt", "%v_mt_wge", "%v_mt_si"};
-  for (int mi = 0; mi < 11; ++mi) {
-    const std::string idx_c = (mi < 10) ? ("%c" + std::to_string(mi)) : "%c10_ad";
+      "%v_mt_cnt", "%v_mt_wge"};
+  for (int mi = 0; mi < 10; ++mi) {
+    const std::string idx_c = "%c" + std::to_string(mi);
     out << "                %bsb_i" << mi << " = spirv.IAdd %bs_tb, " << idx_c << " : i32\n"
         << "                %bsb_p" << mi << " = spirv.AccessChain %b4_u32[%c0, %bsb_i" << mi << "] : " << sbI32R << ", i32, i32 -> !spirv.ptr<i32, StorageBuffer>\n"
         << "                %bsb_v" << mi << " = spirv.Load \"StorageBuffer\" %bsb_p" << mi << " : i32\n"
         << "                spirv.Store \"Function\" " << bda_vars[mi] << ", %bsb_v" << mi << " : i32\n";
   }
+  out << "                spirv.mlir.selection {\n"
+      << "                  spirv.BranchConditional %has_per_step_va, ^bsb_psva, ^bsb_sidx\n"
+      << "                ^bsb_psva:\n"
+      << "                  %bsb_isl = spirv.IAdd %bs_tb, %c14_ad : i32\n"
+      << "                  %bsb_ish = spirv.IAdd %bs_tb, %c15_ad : i32\n"
+      << "                  %bsb_psl = spirv.AccessChain %b4_u32[%c0, %bsb_isl] : " << sbI32R << ", i32, i32 -> !spirv.ptr<i32, StorageBuffer>\n"
+      << "                  %bsb_psh = spirv.AccessChain %b4_u32[%c0, %bsb_ish] : " << sbI32R << ", i32, i32 -> !spirv.ptr<i32, StorageBuffer>\n"
+      << "                  %bsb_slo = spirv.Load \"StorageBuffer\" %bsb_psl : i32\n"
+      << "                  %bsb_shi = spirv.Load \"StorageBuffer\" %bsb_psh : i32\n"
+      << "                  %bsb_sv2 = spirv.CompositeConstruct %bsb_slo, %bsb_shi : (i32, i32) -> vector<2xi32>\n"
+      << "                  %bsb_sva = spirv.Bitcast %bsb_sv2 : vector<2xi32> to i64\n"
+      << "                  %bsb_sp = spirv.ConvertUToPtr %bsb_sva : i64 to " << pbF32 << "\n"
+      << "                  %bsb_sf = spirv.Load \"PhysicalStorageBuffer\" %bsb_sp [\"Aligned\", 4] : f32\n"
+      << "                  %bsb_ge1 = spirv.FOrdGreaterThanEqual %bsb_sf, %one_f : f32\n"
+      << "                  %bsb_fc = spirv.Select %bsb_ge1, %bsb_sf, %one_f : i1, f32\n"
+      << "                  %bsb_u0 = spirv.ConvertFToU %bsb_fc : f32 to i32\n"
+      << "                  %bsb_z = spirv.IEqual %bsb_u0, %c0 : i32\n"
+      << "                  %bsb_st = spirv.Select %bsb_z, %c1, %bsb_u0 : i1, i32\n"
+      << "                  spirv.Store \"Function\" %v_mt_si, %bsb_st : i32\n"
+      << "                  spirv.Branch ^bsb_stpd\n"
+      << "                ^bsb_sidx:\n"
+      << "                  %bsb_i10 = spirv.IAdd %bs_tb, %c10_ad : i32\n"
+      << "                  %bsb_p10 = spirv.AccessChain %b4_u32[%c0, %bsb_i10] : " << sbI32R << ", i32, i32 -> !spirv.ptr<i32, StorageBuffer>\n"
+      << "                  %bsb_v10 = spirv.Load \"StorageBuffer\" %bsb_p10 : i32\n"
+      << "                  spirv.Store \"Function\" %v_mt_si, %bsb_v10 : i32\n"
+      << "                  spirv.Branch ^bsb_stpd\n"
+      << "                ^bsb_stpd:\n"
+      << "                  spirv.mlir.merge\n"
+      << "                }\n";
   out << "                spirv.mlir.selection {\n"
       << "                  spirv.BranchConditional %has_per_wd, ^bsb_pwd, ^bsb_pwdd\n"
       << "                ^bsb_pwd:\n"
@@ -47393,20 +47431,30 @@ std::string build_general_fused_adam_spirv_mlir(const compiler::Kernel& kernel) 
       << "            spirv.mlir.selection {\n"
       << "              spirv.BranchConditional %elected, ^f64_lane0, ^f64_done\n"
       << "            ^f64_lane0:\n"
-      << "              %stp_p = spirv.AccessChain %b5_f32[%c0, %cur_si] : " << sbF32 << ", i32, i32 -> !spirv.ptr<f32, StorageBuffer>\n"
-      << "              %stp_f = spirv.Load \"StorageBuffer\" %stp_p : f32\n"
-      << "              %stp_ge1 = spirv.FOrdGreaterThanEqual %stp_f, %one_f : f32\n"
-      << "              %stp_fc = spirv.Select %stp_ge1, %stp_f, %one_f : i1, f32\n"
-      << "              %stp_u0 = spirv.ConvertFToU %stp_fc : f32 to i32\n"
-      << "              %stp_z = spirv.IEqual %stp_u0, %c0 : i32\n"
-      << "              %step = spirv.Select %stp_z, %c1, %stp_u0 : i1, i32\n"
+      << "              spirv.mlir.selection {\n"
+      << "                spirv.BranchConditional %has_per_step_va, ^stp_psva, ^stp_arg5\n"
+      << "              ^stp_psva:\n"
+      << "                spirv.Store \"Function\" %v_exp, %cur_si : i32\n"
+      << "                spirv.Branch ^stp_done\n"
+      << "              ^stp_arg5:\n"
+      << "                %stp_p = spirv.AccessChain %b5_f32[%c0, %cur_si] : " << sbF32 << ", i32, i32 -> !spirv.ptr<f32, StorageBuffer>\n"
+      << "                %stp_f = spirv.Load \"StorageBuffer\" %stp_p : f32\n"
+      << "                %stp_ge1 = spirv.FOrdGreaterThanEqual %stp_f, %one_f : f32\n"
+      << "                %stp_fc = spirv.Select %stp_ge1, %stp_f, %one_f : i1, f32\n"
+      << "                %stp_u0 = spirv.ConvertFToU %stp_fc : f32 to i32\n"
+      << "                %stp_z = spirv.IEqual %stp_u0, %c0 : i32\n"
+      << "                %stp_v = spirv.Select %stp_z, %c1, %stp_u0 : i1, i32\n"
+      << "                spirv.Store \"Function\" %v_exp, %stp_v : i32\n"
+      << "                spirv.Branch ^stp_done\n"
+      << "              ^stp_done:\n"
+      << "                spirv.mlir.merge\n"
+      << "              }\n"
       << "              %b1_d = spirv.FConvert %beta1 : f32 to f64\n"
       << "              %b2_d = spirv.FConvert %beta2 : f32 to f64\n"
       << "              spirv.Store \"Function\" %v_b1p, %one_d : f64\n"
       << "              spirv.Store \"Function\" %v_b1b, %b1_d : f64\n"
       << "              spirv.Store \"Function\" %v_b2p, %one_d : f64\n"
       << "              spirv.Store \"Function\" %v_b2b, %b2_d : f64\n"
-      << "              spirv.Store \"Function\" %v_exp, %step : i32\n"
       << "              spirv.mlir.loop {\n"
       << "                spirv.Branch ^pw_h\n"
       << "              ^pw_h:\n"
@@ -67220,6 +67268,8 @@ std::string build_general_amp_gradscaler_bda_spirv_mlir(
   //     arg5 (ScalarU32): reserved (0)
   //   Fast paths:
   //     - Contiguous chunk partitioning across NumWorkgroups.x (1 UDiv at startup, 0 in loop).
+  //       Recommend grid_x = total_wgs (no 65535 cap on GPUs with maxComputeWorkGroupCount[0] > 65535,
+  //       e.g. RADV): skips UDiv/UMod and runs 1 vWG/WG for peak DRAM bandwidth (114-116 GB/s on 780M).
   //     - Binary search over wg_end[] only when transitioning tensors (unlimited num_tensors).
   //     - inv_scale == 1.0f skips ALL stores & uses branchless SWAR non-finite scans (no unpack!).
   //     - |inv_scale| <= 1.0f checks input only; |inv_scale| > 1.0f checks input & output
