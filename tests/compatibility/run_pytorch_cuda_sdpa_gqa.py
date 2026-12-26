@@ -513,11 +513,11 @@ def run_harness(args: argparse.Namespace) -> int:
         mod_match = LOADED_MODULES_RE.search(daemon_output)
         loaded_modules = int(mod_match.group("count")) if mod_match else -1
 
-        # Batch 160 dead mf_lp_sc / union-covered lazy_tmp discards dropped SDPA/GQA
-        # dispatches further (3963 -> 3848; earlier 4000+ -> 3983) with 0 CPU fallbacks.
-        if vk_hits < 3700:
+        # Batch 162 amp_gradscaler_bda + sqrt_div_add dropped SDPA/GQA dispatches further
+        # (3848 -> 3696; earlier 4000+ -> 3963 -> 3848) with 0 CPU fallbacks.
+        if vk_hits < 3500:
             raise RuntimeError(
-                f"expected >= 3700 MF_VULKAN_EXECUTION dispatches for SDPA/GQA training+graph, observed {vk_hits}"
+                f"expected >= 3500 MF_VULKAN_EXECUTION dispatches for SDPA/GQA training+graph, observed {vk_hits}"
             )
         if cpu_hits != 0:
             raise RuntimeError(f"expected 0 MF_CPU_EXECUTION fallbacks, observed {cpu_hits}")
