@@ -27925,6 +27925,154 @@ bool test_live_batch146_fusions_and_gemm(LiveVulkanGpu& gpu) {
   return ok;
 }
 
+bool test_live_fused_adam_mt_bit10(LiveVulkanGpu& gpu) {
+  SpirvLoweredModule mod{};
+  if (metaflux::backend::vulkan::lower_kernel(
+          make_general_stub("metaflux_general_fused_adam", 9U, 7U), target(), {128U, 1U, 1U}, &mod)
+          .status != LoweringStatus::success) {
+    return false;
+  }
+  auto pipe = gpu.create_pipeline(mod.spirv_binary, mod.entry_point, 16U, true);
+  if (pipe.pipe == VK_NULL_HANDLE) return false;
+  std::uint64_t sc = 0U, lds = 0U, vg = 0U, sp = 0U;
+  if (!gpu.inspect_pipeline_stats(pipe, "metaflux_general_fused_adam(bit10)", &sc, &lds, false, &vg,
+                                  false, nullptr, false, nullptr, &sp) ||
+      sc != 0U || lds != 0U || vg > 64U || sp != 0U) {
+    std::cerr << "fused_adam bit10 RADV gate failed sc=" << sc << " lds=" << lds << " vg=" << vg
+              << " sp=" << sp << "\n";
+    gpu.destroy_pipeline(pipe);
+    return false;
+  }
+  auto bLr = gpu.create_buf(16U), bGs = gpu.create_buf(16U), bFi = gpu.create_buf(16U);
+  const float lr = 3e-4f, b1 = 0.9f, b2 = 0.999f, wd = 0.1f, eps = 1e-8f, zero = 0.0f;
+  std::memcpy(bLr.mapped, &lr, 4U);
+  std::memcpy(bGs.mapped, &zero, 4U);
+  std::memcpy(bFi.mapped, &zero, 4U);
+  bool ok = true;
+  for (std::uint32_t dt : {0U, 1U, 2U}) {
+    const std::uint32_t vbits = (dt == 0U) ? 0x200U : 0x100U;
+    const std::uint32_t vshift = 3U, vmask = 7U, al = (dt == 0U) ? 4U : 8U;
+    struct MTEntry { std::uint32_t w_off, g_off, m_off, v_off, cnt, step_idx; };
+    const std::uint32_t c0 = 768U, c1 = 517U, c2 = 13U, c3 = 1024U, c4 = 33U;
+    const std::uint32_t o1 = ((c0 + al - 1U) / al) * al;
+    const std::uint32_t o2 = o1 + ((c1 + al - 1U) / al) * al;
+    const std::uint32_t o3 = o2 + ((c2 + al - 1U) / al) * al;
+    const std::uint32_t o4 = o3 + ((c3 + al - 1U) / al) * al + 1U;  // misaligned -> scalar fallback
+    const std::uint32_t tot_el = o4 + c4 + 16U;
+    const std::vector<MTEntry> ents = {
+        {0U, 0U, 0U, 0U, c0, 0U},
+        {o1, o1, o1, o1, 0U, 0U},  // empty tensor edge case
+        {o1, o1, o1, o1, c1, 1U},
+        {o2, o2, o2, o2, c2, 0U},
+        {o3, o3, o3, o3, c3, 2U},
+        {o4, o4, o4, o4, c4, 1U},
+    };
+    std::vector<std::uint32_t> table(ents.size() * 8U, 0U);
+    std::uint32_t cum = 0U;
+    for (std::size_t t = 0U; t < ents.size(); ++t) {
+      const bool aligned =
+          (((ents[t].w_off | ents[t].g_off | ents[t].m_off | ents[t].v_off) & (al - 1U)) == 0U);
+      const std::uint32_t eff =
+          aligned ? ((ents[t].cnt >> vshift) + ((ents[t].cnt & vmask) ? 1U : 0U)) : ents[t].cnt;
+      cum += (eff + 127U) / 128U;
+      table[t * 8U + 0U] = ents[t].w_off;
+      table[t * 8U + 1U] = ents[t].g_off;
+      table[t * 8U + 2U] = ents[t].m_off;
+      table[t * 8U + 3U] = ents[t].v_off;
+      table[t * 8U + 4U] = ents[t].cnt;
+      table[t * 8U + 5U] = cum;
+      table[t * 8U + 6U] = ents[t].step_idx;
+    }
+    std::vector<float> w0(tot_el, 0.25f), g0(tot_el, 0.1f), m0(tot_el, 0.05f), v0(tot_el, 0.2f);
+    for (std::uint32_t i = 0U; i < tot_el; ++i) {
+      w0[i] = quantize_dt(det_val(i + 11U, 1.5f), dt);
+      g0[i] = quantize_dt(det_val(i + 47U, 0.6f), dt);
+      m0[i] = quantize_dt(det_val(i + 89U, 0.4f), dt);
+      v0[i] = quantize_dt(std::fabs(det_val(i + 131U, 0.3f)) + 0.03f, dt);
+    }
+    auto wb = pack_floats_dt(w0, dt), gb = pack_floats_dt(g0, dt),
+         mb = pack_floats_dt(m0, dt), vb = pack_floats_dt(v0, dt);
+    auto bW = gpu.create_buf(wb.size()), bG = gpu.create_buf(gb.size()),
+         bM = gpu.create_buf(mb.size()), bV = gpu.create_buf(vb.size()),
+         bTbl = gpu.create_buf(table.size() * 4U), bSt = gpu.create_buf(16U);
+    std::memcpy(bW.mapped, wb.data(), wb.size());
+    std::memcpy(bG.mapped, gb.data(), gb.size());
+    std::memcpy(bM.mapped, mb.data(), mb.size());
+    std::memcpy(bV.mapped, vb.data(), vb.size());
+    std::memcpy(bTbl.mapped, table.data(), table.size() * 4U);
+    const float steps[3] = {1.0f, 10.0f, 100.0f};
+    std::memcpy(bSt.mapped, steps, sizeof(steps));
+    const std::uint32_t mt_flags = dt | 4U | vbits | 0x400U;
+    // Persistent grid_x = 2 < cum exercises binary search, empty entry, step_idx cache, and loop!
+    const bool ok_d = gpu.dispatch(
+        pipe, {bW, bG, bM, bV, bTbl, bSt, bLr, bGs, bFi},
+        {static_cast<std::uint32_t>(ents.size()), mt_flags, f32_to_bits(lr), f32_to_bits(b1),
+         f32_to_bits(b2), f32_to_bits(wd), f32_to_bits(eps)},
+        2U);
+    if (!ok_d) ok = false;
+    if (ok_d) {
+      std::vector<std::uint8_t> wr(wb.size()), mr(mb.size()), vr(vb.size());
+      std::memcpy(wr.data(), bW.mapped, wr.size());
+      std::memcpy(mr.data(), bM.mapped, mr.size());
+      std::memcpy(vr.data(), bV.mapped, vr.size());
+      const auto gw = unpack_floats_dt(wr, tot_el, dt);
+      const auto gm = unpack_floats_dt(mr, tot_el, dt);
+      const auto gv = unpack_floats_dt(vr, tot_el, dt);
+      const float tol = (dt == 0U) ? 1e-5f : 2e-2f;
+      for (std::size_t t = 0U; t < ents.size() && ok; ++t) {
+        if (ents[t].cnt == 0U) continue;
+        const double st = steps[ents[t].step_idx];
+        const double bc1 = 1.0 - std::pow(static_cast<double>(b1), st);
+        const double bc2 = 1.0 - std::pow(static_cast<double>(b2), st);
+        const double ss = static_cast<double>(lr) / bc1, bc2s = std::sqrt(bc2);
+        for (std::uint32_t i = 0U; i < ents[t].cnt && ok; ++i) {
+          double w = w0[ents[t].w_off + i], g = g0[ents[t].g_off + i],
+                 m = m0[ents[t].m_off + i], v = v0[ents[t].v_off + i];
+          w -= lr * wd * w;
+          m = b1 * m + (1.0 - b1) * g;
+          v = b2 * v + (1.0 - b2) * g * g;
+          w -= ss * m / (std::sqrt(v) / bc2s + eps);
+          const float rw = quantize_dt(static_cast<float>(w), dt);
+          const float rm = quantize_dt(static_cast<float>(m), dt);
+          const float rv = quantize_dt(static_cast<float>(v), dt);
+          if (std::fabs(gw[ents[t].w_off + i] - rw) > std::max(tol, std::fabs(rw) * tol) ||
+              std::fabs(gm[ents[t].m_off + i] - rm) > std::max(tol, std::fabs(rm) * tol) ||
+              std::fabs(gv[ents[t].v_off + i] - rv) > std::max(tol, std::fabs(rv) * tol)) {
+            std::cerr << "mt_adam bit10 MISMATCH dt=" << dt << " t=" << t << " i=" << i
+                      << " w=" << gw[ents[t].w_off + i] << "/" << rw << "\n";
+            ok = false;
+          }
+        }
+      }
+    }
+    // Verify found_inf=1 skips all updates in bit10 mode.
+    if (ok && dt == 0U) {
+      std::vector<std::uint8_t> before(wb.size());
+      std::memcpy(before.data(), bW.mapped, before.size());
+      const float one = 1.0f;
+      std::memcpy(bFi.mapped, &one, 4U);
+      const bool ok_s = gpu.dispatch(
+          pipe, {bW, bG, bM, bV, bTbl, bSt, bLr, bGs, bFi},
+          {static_cast<std::uint32_t>(ents.size()), mt_flags | 0x80U, f32_to_bits(lr),
+           f32_to_bits(b1), f32_to_bits(b2), f32_to_bits(wd), f32_to_bits(eps)},
+          cum);
+      std::memcpy(bFi.mapped, &zero, 4U);
+      if (!ok_s || std::memcmp(before.data(), bW.mapped, before.size()) != 0) {
+        std::cerr << "mt_adam bit10 found_inf skip FAILED\n";
+        ok = false;
+      }
+    }
+    gpu.destroy_buf(bW); gpu.destroy_buf(bG); gpu.destroy_buf(bM);
+    gpu.destroy_buf(bV); gpu.destroy_buf(bTbl); gpu.destroy_buf(bSt);
+  }
+  gpu.destroy_buf(bLr); gpu.destroy_buf(bGs); gpu.destroy_buf(bFi);
+  gpu.destroy_pipeline(pipe);
+  if (ok) {
+    std::cout << "  live GPU metaflux_general_fused_adam bit10 multi-tensor (f32/bf16/f16 + empty + odd + misaligned + mixed steps + found_inf + persistent, 0 spills): PASSED\n";
+  }
+  return ok;
+}
+
 bool valid_live_gpu_numerical_parity() {
 #if METAFLUX_HAS_VULKAN_HEADER
   LiveVulkanGpu gpu{};
@@ -27986,7 +28134,8 @@ bool valid_live_gpu_numerical_parity() {
          test_live_batch143_m3_gemm_nll(gpu) &&
          test_live_batch144_ufnt_ce_f16fwd(gpu) &&
          test_live_batch145_uftn_odd_k_and_softmax(gpu) &&
-         test_live_batch146_fusions_and_gemm(gpu);
+         test_live_batch146_fusions_and_gemm(gpu) &&
+         test_live_fused_adam_mt_bit10(gpu);
 #else
   return true;
 #endif
