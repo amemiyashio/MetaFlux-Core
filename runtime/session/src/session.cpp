@@ -228,7 +228,8 @@ LaunchResult Session::launch_impl(Kernel& module, std::span<const backend::Argum
     return result;
   }
   if (!bda_patches.empty() && mode != backend::LaunchMode::Async &&
-      mode != backend::LaunchMode::AsyncNoBarrier) {
+      mode != backend::LaunchMode::AsyncNoBarrier &&
+      mode != backend::LaunchMode::AsyncBarrierAll) {
     LaunchResult result;
     result.status = MF_SHARED_INVALID_ARGUMENT;
     result.diagnostic = "BDA-patched launches require async mode";

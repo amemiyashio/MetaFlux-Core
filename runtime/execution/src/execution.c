@@ -32,7 +32,7 @@ mf_backend_status_v1 mf_runtime_submit(mf_runtime_execution* context,const mf_ba
   if (status!=MF_BACKEND_SUCCESS) return status;
   if (!launch || launch->struct_size!=sizeof(*launch) || !launch->kernel_id ||
       (launch->argument_size && !launch->argument_bytes) || launch->reserved_word ||
-      (launch->flags & ~(MF_BACKEND_LAUNCH_NO_COMPLETION|MF_BACKEND_LAUNCH_DEFER_DOORBELL|MF_BACKEND_LAUNCH_AGENT_COHERENCE|MF_BACKEND_LAUNCH_NO_BARRIER)) ||
+      (launch->flags & ~(MF_BACKEND_LAUNCH_NO_COMPLETION|MF_BACKEND_LAUNCH_DEFER_DOORBELL|MF_BACKEND_LAUNCH_AGENT_COHERENCE|MF_BACKEND_LAUNCH_NO_BARRIER|MF_BACKEND_LAUNCH_BARRIER_ALL)) ||
       !launch->grid[0] || !launch->grid[1] || !launch->grid[2] ||
       !launch->block[0] || !launch->block[1] || !launch->block[2] ||
       launch->block[0]>UINT16_MAX || launch->block[1]>UINT16_MAX || launch->block[2]>UINT16_MAX)

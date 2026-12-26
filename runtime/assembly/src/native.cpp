@@ -235,9 +235,14 @@ public:
     }
 
     if (request.mode == backend::LaunchMode::Async ||
-        request.mode == backend::LaunchMode::AsyncNoBarrier) {
+        request.mode == backend::LaunchMode::AsyncNoBarrier ||
+        request.mode == backend::LaunchMode::AsyncBarrierAll) {
       const std::uint32_t launch_flags =
-          (request.mode == backend::LaunchMode::AsyncNoBarrier) ? MF_BACKEND_LAUNCH_NO_BARRIER : 0U;
+          (request.mode == backend::LaunchMode::AsyncBarrierAll)
+              ? MF_BACKEND_LAUNCH_BARRIER_ALL
+              : ((request.mode == backend::LaunchMode::AsyncNoBarrier)
+                     ? MF_BACKEND_LAUNCH_NO_BARRIER
+                     : 0U);
       backend::vulkan::VulkanAsyncTicket ticket{};
       if (route_->submit_async(*module_, launch_views, dispatch_threads, launch_flags, ticket,
                                result.diagnostic)) {
@@ -270,7 +275,8 @@ public:
     }
     LaunchResult result = make_result();
     if (request.mode != backend::LaunchMode::Async &&
-        request.mode != backend::LaunchMode::AsyncNoBarrier) {
+        request.mode != backend::LaunchMode::AsyncNoBarrier &&
+        request.mode != backend::LaunchMode::AsyncBarrierAll) {
       result.status = MF_SHARED_INVALID_ARGUMENT;
       result.diagnostic = "vulkan bda launch: async mode required";
       return result;
@@ -350,7 +356,11 @@ public:
                   stack_patch_count)
             : std::span<const backend::vulkan::VulkanBdaTablePatch>(heap_patches);
     const std::uint32_t launch_flags =
-        (request.mode == backend::LaunchMode::AsyncNoBarrier) ? MF_BACKEND_LAUNCH_NO_BARRIER : 0U;
+        (request.mode == backend::LaunchMode::AsyncBarrierAll)
+            ? MF_BACKEND_LAUNCH_BARRIER_ALL
+            : ((request.mode == backend::LaunchMode::AsyncNoBarrier)
+                   ? MF_BACKEND_LAUNCH_NO_BARRIER
+                   : 0U);
     backend::vulkan::VulkanAsyncTicket ticket{};
     if (route_->submit_async_with_bda_table(*module_, launch_views, dispatch_threads_for(request),
                                             launch_flags, translated_patches, ticket,
