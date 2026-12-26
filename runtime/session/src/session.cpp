@@ -1,7 +1,11 @@
 #include "metaflux/runtime/session.hpp"
 #include <array>
 #include <atomic>
+#include <cstddef>
+#include <new>
+#include <type_traits>
 #include <utility>
+#include <variant>
 #include <vector>
 namespace metaflux::runtime {
 DeviceBuffer::DeviceBuffer(std::shared_ptr<Provider> provider,
@@ -164,6 +168,14 @@ LaunchResult Session::launch_async(Kernel& module, std::span<const backend::Argu
                                    std::stop_token cancellation, backend::LaunchMode mode) {
   return launch_impl(module, arguments, dimensions, cancellation, mode);
 }
+LaunchResult Session::launch_async_with_bda_table(Kernel& module,
+                                                  std::span<const backend::Argument> arguments,
+                                                  backend::LaunchDimensions dimensions,
+                                                  std::stop_token cancellation,
+                                                  std::span<const BdaTablePatch> bda_patches,
+                                                  backend::LaunchMode mode) {
+  return launch_impl(module, arguments, dimensions, cancellation, mode, bda_patches);
+}
 mf_shared_status_v1 Session::flush() {
   for (const auto& entry : state_->providers.entries_) {
     const auto status = entry.provider->flush_provider();
@@ -208,23 +220,36 @@ mf_shared_status_v1 Session::wait_launch(std::uint64_t ticket, std::uint64_t tim
 }
 LaunchResult Session::launch_impl(Kernel& module, std::span<const backend::Argument> arguments,
                                   backend::LaunchDimensions dimensions,
-                                  std::stop_token cancellation, backend::LaunchMode mode) {
-  LaunchResult result;
+                                  std::stop_token cancellation, backend::LaunchMode mode,
+                                  std::span<const BdaTablePatch> bda_patches) {
   if (module.state_->owner != state_->generation || cancellation.stop_requested()) {
+    LaunchResult result;
     result.status = MF_SHARED_STALE_HANDLE;
     return result;
   }
-  // Normalize once on the stack for <= 16 arguments (zero heap allocation on hot path).
+  if (!bda_patches.empty() && mode != backend::LaunchMode::Async &&
+      mode != backend::LaunchMode::AsyncNoBarrier) {
+    LaunchResult result;
+    result.status = MF_SHARED_INVALID_ARGUMENT;
+    result.diagnostic = "BDA-patched launches require async mode";
+    return result;
+  }
+  // Normalize once on the stack for <= 16 arguments (zero heap allocation and
+  // zero redundant stack zero-fill on the hot path).
+  static_assert(std::is_trivially_destructible_v<mf_buffer_view_v1>);
   constexpr std::size_t kStackArgs = 16U;
-  std::array<std::uint64_t, kStackArgs> stack_scalars{};
-  std::array<mf_buffer_view_v1, kStackArgs> stack_views{};
+  struct alignas(mf_buffer_view_v1) RawViewSlot {
+    std::byte bytes[sizeof(mf_buffer_view_v1)];
+  };
+  std::array<std::uint64_t, kStackArgs> stack_scalars;
+  std::array<RawViewSlot, kStackArgs> stack_views;
   std::vector<std::uint64_t> heap_scalars;
   std::vector<mf_buffer_view_v1> heap_views;
   std::uint64_t* scalars = stack_scalars.data();
-  mf_buffer_view_v1* views = stack_views.data();
+  auto* views = reinterpret_cast<mf_buffer_view_v1*>(stack_views.data());
   const std::size_t arg_count = arguments.size();
   if (arg_count > kStackArgs) {
-    heap_scalars.resize(arg_count, 0U);
+    heap_scalars.resize(arg_count);
     heap_views.resize(arg_count);
     scalars = heap_scalars.data();
     views = heap_views.data();
@@ -234,27 +259,37 @@ LaunchResult Session::launch_impl(Kernel& module, std::span<const backend::Argum
   bool native_compatible = true;
   bool has_device_buffers = false;
   for (std::size_t i = 0; i < arg_count; ++i) {
-    const auto& argument = arguments[i];
-    if (const auto* buffer = std::get_if<backend::BufferArgument>(&argument)) {
-      views[i] = {reinterpret_cast<std::byte*>(buffer->words.data()), buffer->words.size_bytes(),
-                  buffer->writable, 0};
-    } else if (const auto* dev_buf = std::get_if<backend::DeviceBufferArgument>(&argument)) {
-      has_device_buffers = true;
-      native_compatible = false;
-      views[i] = {nullptr, 0U, dev_buf->writable, 0};
-    } else {
-      std::size_t bytes = sizeof(std::uint32_t);
-      if (const auto* integer = std::get_if<std::uint32_t>(&argument))
-        scalars[i] = count = *integer;
-      else if (const auto* value = std::get_if<backend::Float32Argument>(&argument))
-        scalars[i] = value->bits;
-      else if (const auto* wide = std::get_if<backend::Float64Argument>(&argument)) {
-        scalars[i] = wide->bits;
-        bytes = sizeof(std::uint64_t);
-        native_compatible = false;
-      }
-      views[i] = {reinterpret_cast<std::byte*>(&scalars[i]), bytes, false, 0};
-    }
+    std::visit(
+        [&](const auto& arg) {
+          using T = std::decay_t<decltype(arg)>;
+          if constexpr (std::is_same_v<T, backend::BufferArgument>) {
+            ::new (static_cast<void*>(&views[i]))
+                mf_buffer_view_v1{reinterpret_cast<std::byte*>(arg.words.data()),
+                                  arg.words.size_bytes(), arg.writable, 0};
+          } else if constexpr (std::is_same_v<T, backend::DeviceBufferArgument>) {
+            has_device_buffers = true;
+            native_compatible = false;
+            ::new (static_cast<void*>(&views[i])) mf_buffer_view_v1{nullptr, 0U, arg.writable, 0};
+          } else if constexpr (std::is_same_v<T, std::uint32_t>) {
+            scalars[i] = count = arg;
+            ::new (static_cast<void*>(&views[i]))
+                mf_buffer_view_v1{reinterpret_cast<std::byte*>(&scalars[i]),
+                                  sizeof(std::uint32_t), false, 0};
+          } else if constexpr (std::is_same_v<T, backend::Float32Argument>) {
+            scalars[i] = arg.bits;
+            ::new (static_cast<void*>(&views[i]))
+                mf_buffer_view_v1{reinterpret_cast<std::byte*>(&scalars[i]),
+                                  sizeof(std::uint32_t), false, 0};
+          } else {
+            static_assert(std::is_same_v<T, backend::Float64Argument>);
+            scalars[i] = arg.bits;
+            native_compatible = false;
+            ::new (static_cast<void*>(&views[i]))
+                mf_buffer_view_v1{reinterpret_cast<std::byte*>(&scalars[i]),
+                                  sizeof(std::uint64_t), false, 0};
+          }
+        },
+        arguments[i]);
   }
 
   const LaunchRequest request{arguments,
@@ -265,12 +300,22 @@ LaunchResult Session::launch_impl(Kernel& module, std::span<const backend::Argum
                               native_compatible,
                               mode,
                               has_device_buffers};
-  for (auto& candidate : module.state_->candidates) {
-    if (candidate.call->supports(request))
-      return candidate.call->launch(request);
+  if (bda_patches.empty()) {
+    for (auto& candidate : module.state_->candidates) {
+      if (candidate.call->supports(request))
+        return candidate.call->launch(request);
+    }
+  } else {
+    for (auto& candidate : module.state_->candidates) {
+      if (candidate.call->supports_bda_table_patches() && candidate.call->supports(request))
+        return candidate.call->launch_with_bda_patches(request, bda_patches);
+    }
   }
+  LaunchResult result;
   result.status = MF_SHARED_NOT_SUPPORTED;
-  result.diagnostic = "No prepared implementation supports this launch";
+  result.diagnostic = bda_patches.empty()
+                          ? "No prepared implementation supports this launch"
+                          : "No prepared implementation supports this BDA-patched launch";
   return result;
 }
 

@@ -11,11 +11,14 @@
 #include "metaflux/backend/vulkan_worker.hpp"
 #endif
 #include <array>
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 namespace metaflux::runtime {
 namespace {
@@ -88,21 +91,94 @@ public:
 #endif
 #if METAFLUX_RUNTIME_VULKAN
 class VulkanCall final : public PreparedCall {
+  static constexpr std::size_t kStackViews = 16U;
+  static_assert(std::is_trivially_destructible_v<backend::vulkan::VulkanLaunchBuffer>);
+  static_assert(std::is_trivially_destructible_v<backend::vulkan::VulkanBdaTablePatch>);
+  struct alignas(backend::vulkan::VulkanLaunchBuffer) RawLaunchViewSlot {
+    std::byte bytes[sizeof(backend::vulkan::VulkanLaunchBuffer)];
+  };
+  struct alignas(backend::vulkan::VulkanBdaTablePatch) RawBdaPatchSlot {
+    std::byte bytes[sizeof(backend::vulkan::VulkanBdaTablePatch)];
+  };
+
   std::shared_ptr<backend::vulkan::VulkanExecutionRoute> route_;
   std::unique_ptr<backend::vulkan::VulkanKernelModule> module_;
   bool elementwise_count_bound_ = false;
   bool uses_y_axis_ = false;
   bool accepts_f64_scalars_ = false;
+  std::uint32_t binding_count_ = 0U;
+  std::array<std::uint8_t, backend::vulkan::kMaxBindingArguments> binding_sources_{};
+  std::array<std::uint8_t, backend::vulkan::kMaxBindingArguments> binding_roles_{};
+
+  LaunchResult make_result(mf_shared_status_v1 status = MF_SHARED_SYSTEM_ERROR) const {
+    return LaunchResult{
+        .status = status,
+        .backend = backend(),
+        .memory_active = false,
+        .executor_name = "vulkan-native",
+        .diagnostic = {},
+        .async_ticket = 0U,
+    };
+  }
+
+  static std::uint32_t dispatch_threads_for(const LaunchRequest& request) noexcept {
+    const auto d = request.dimensions;
+    const std::uint64_t threads = static_cast<std::uint64_t>(d.grid_x) * d.block_x;
+    return threads > 0U ? static_cast<std::uint32_t>(threads) : request.element_count;
+  }
+
+  bool resolve_launch_views(const LaunchRequest& request,
+                            std::array<RawLaunchViewSlot, kStackViews>& stack_views,
+                            std::vector<backend::vulkan::VulkanLaunchBuffer>& heap_views,
+                            std::span<const backend::vulkan::VulkanLaunchBuffer>& out_views,
+                            std::string& out_diagnostic) const {
+    out_views = request.buffers;
+    if (!request.has_device_buffers) {
+      return true;
+    }
+    const std::size_t arg_count = request.arguments.size();
+    auto* dst_views = reinterpret_cast<backend::vulkan::VulkanLaunchBuffer*>(stack_views.data());
+    if (arg_count > kStackViews) {
+      heap_views.resize(arg_count);
+      dst_views = heap_views.data();
+    }
+    for (std::size_t i = 0U; i < arg_count; ++i) {
+      if (const auto* dev_buf = std::get_if<backend::DeviceBufferArgument>(&request.arguments[i])) {
+        void* ptr = nullptr;
+        std::uint64_t total_bytes = 0U;
+        if (!route_->lookup_device_buffer(dev_buf->handle, ptr, total_bytes) || ptr == nullptr ||
+            dev_buf->byte_count == 0U || dev_buf->offset_bytes > total_bytes ||
+            dev_buf->byte_count > total_bytes - dev_buf->offset_bytes) {
+          out_diagnostic = "vulkan launch: invalid device buffer argument";
+          return false;
+        }
+        ::new (static_cast<void*>(&dst_views[i])) backend::vulkan::VulkanLaunchBuffer{
+            static_cast<std::byte*>(ptr) + dev_buf->offset_bytes,
+            static_cast<std::size_t>(dev_buf->byte_count), dev_buf->writable, 0};
+      } else {
+        ::new (static_cast<void*>(&dst_views[i]))
+            backend::vulkan::VulkanLaunchBuffer(request.buffers[i]);
+      }
+    }
+    out_views = std::span<const backend::vulkan::VulkanLaunchBuffer>(dst_views, arg_count);
+    return true;
+  }
 
 public:
   VulkanCall(std::shared_ptr<backend::vulkan::VulkanExecutionRoute> route,
              std::unique_ptr<backend::vulkan::VulkanKernelModule> module,
-             bool elementwise_count_bound, bool uses_y_axis, bool accepts_f64_scalars)
+             bool elementwise_count_bound, bool uses_y_axis, bool accepts_f64_scalars,
+             std::uint32_t binding_count,
+             const std::array<std::uint8_t, backend::vulkan::kMaxBindingArguments>& binding_sources,
+             const std::array<std::uint8_t, backend::vulkan::kMaxBindingArguments>& binding_roles)
       : route_(std::move(route)),
         module_(std::move(module)),
         elementwise_count_bound_(elementwise_count_bound),
         uses_y_axis_(uses_y_axis),
-        accepts_f64_scalars_(accepts_f64_scalars) {}
+        accepts_f64_scalars_(accepts_f64_scalars),
+        binding_count_(binding_count),
+        binding_sources_(binding_sources),
+        binding_roles_(binding_roles) {}
   BackendKind backend() const noexcept override { return BackendKind::Vulkan; }
   bool supports(const LaunchRequest& request) const noexcept override {
     if (request.has_device_buffers) {
@@ -142,44 +218,20 @@ public:
     }
     return true;
   }
+  bool supports_bda_table_patches() const noexcept override {
+    return route_ && route_->ready() && binding_count_ > 0U &&
+           binding_count_ <= backend::vulkan::kMaxBindingArguments;
+  }
   LaunchResult launch(const LaunchRequest& request) override {
-    LaunchResult result;
-    result.backend = backend();
-    result.executor_name = "vulkan-native";
-    const auto d = request.dimensions;
-    const std::uint64_t threads = static_cast<std::uint64_t>(d.grid_x) * d.block_x;
-    const std::uint32_t dispatch_threads =
-        threads > 0U ? static_cast<std::uint32_t>(threads) : request.element_count;
+    LaunchResult result = make_result();
+    const std::uint32_t dispatch_threads = dispatch_threads_for(request);
 
-    constexpr std::size_t kStackViews = 16U;
-    std::array<backend::vulkan::VulkanLaunchBuffer, kStackViews> stack_views{};
+    std::array<RawLaunchViewSlot, kStackViews> stack_views;
     std::vector<backend::vulkan::VulkanLaunchBuffer> heap_views;
-    std::span<const backend::vulkan::VulkanLaunchBuffer> launch_views = request.buffers;
-    if (request.has_device_buffers) {
-      const std::size_t arg_count = request.arguments.size();
-      backend::vulkan::VulkanLaunchBuffer* dst_views = stack_views.data();
-      if (arg_count > kStackViews) {
-        heap_views.resize(arg_count);
-        dst_views = heap_views.data();
-      }
-      for (std::size_t i = 0U; i < arg_count; ++i) {
-        if (const auto* dev_buf = std::get_if<backend::DeviceBufferArgument>(&request.arguments[i])) {
-          void* ptr = nullptr;
-          std::uint64_t total_bytes = 0U;
-          if (!route_->lookup_device_buffer(dev_buf->handle, ptr, total_bytes) || ptr == nullptr ||
-              dev_buf->byte_count == 0U || dev_buf->offset_bytes > total_bytes ||
-              dev_buf->byte_count > total_bytes - dev_buf->offset_bytes) {
-            result.status = MF_SHARED_INVALID_ARGUMENT;
-            result.diagnostic = "vulkan launch: invalid device buffer argument";
-            return result;
-          }
-          dst_views[i] = {static_cast<std::byte*>(ptr) + dev_buf->offset_bytes,
-                          static_cast<std::size_t>(dev_buf->byte_count), dev_buf->writable, 0};
-        } else {
-          dst_views[i] = request.buffers[i];
-        }
-      }
-      launch_views = std::span<const backend::vulkan::VulkanLaunchBuffer>(dst_views, arg_count);
+    std::span<const backend::vulkan::VulkanLaunchBuffer> launch_views;
+    if (!resolve_launch_views(request, stack_views, heap_views, launch_views, result.diagnostic)) {
+      result.status = MF_SHARED_INVALID_ARGUMENT;
+      return result;
     }
 
     if (request.mode == backend::LaunchMode::Async ||
@@ -209,6 +261,107 @@ public:
         frame->complete(result.diagnostic);
     result.status = completed ? MF_SHARED_SUCCESS : MF_SHARED_DEVICE_LOST;
     result.memory_active = completed;
+    return result;
+  }
+  LaunchResult launch_with_bda_patches(const LaunchRequest& request,
+                                       std::span<const BdaTablePatch> bda_patches) override {
+    if (bda_patches.empty()) {
+      return launch(request);
+    }
+    LaunchResult result = make_result();
+    if (request.mode != backend::LaunchMode::Async &&
+        request.mode != backend::LaunchMode::AsyncNoBarrier) {
+      result.status = MF_SHARED_INVALID_ARGUMENT;
+      result.diagnostic = "vulkan bda launch: async mode required";
+      return result;
+    }
+    if (!route_ || !route_->ready() || binding_count_ == 0U ||
+        binding_count_ > backend::vulkan::kMaxBindingArguments) {
+      result.status = MF_SHARED_INVALID_ARGUMENT;
+      result.diagnostic = "vulkan bda launch: execution route or reflection unavailable";
+      return result;
+    }
+
+    constexpr std::size_t kStackPatches = 64U;
+    std::array<RawBdaPatchSlot, kStackPatches> stack_patches;
+    std::size_t stack_patch_count = 0U;
+    std::vector<backend::vulkan::VulkanBdaTablePatch> heap_patches;
+    auto append_patch = [&](const backend::vulkan::VulkanBdaTablePatch& patch) {
+      if (heap_patches.empty() && stack_patch_count < kStackPatches) {
+        auto* dst = reinterpret_cast<backend::vulkan::VulkanBdaTablePatch*>(
+            stack_patches[stack_patch_count++].bytes);
+        ::new (static_cast<void*>(dst)) backend::vulkan::VulkanBdaTablePatch(patch);
+        return;
+      }
+      if (heap_patches.empty()) {
+        heap_patches.reserve(stack_patch_count + 16U);
+        const auto* base = reinterpret_cast<const backend::vulkan::VulkanBdaTablePatch*>(
+            stack_patches.data());
+        heap_patches.insert(heap_patches.end(), base, base + stack_patch_count);
+      }
+      heap_patches.push_back(patch);
+    };
+
+    for (const auto& patch : bda_patches) {
+      if (patch.device_address == 0U || (patch.byte_offset % 4U) != 0U ||
+          patch.arg_index >= request.buffers.size() ||
+          patch.arg_index >= request.arguments.size() ||
+          (!std::holds_alternative<backend::BufferArgument>(request.arguments[patch.arg_index]) &&
+           !std::holds_alternative<backend::DeviceBufferArgument>(
+               request.arguments[patch.arg_index]))) {
+        result.status = MF_SHARED_INVALID_ARGUMENT;
+        result.diagnostic = "vulkan bda launch: invalid BDA table patch";
+        return result;
+      }
+      bool matched = false;
+      for (std::uint32_t binding = 0U; binding < binding_count_; ++binding) {
+        if (binding_sources_[binding] != patch.arg_index) {
+          continue;
+        }
+        if (binding_roles_[binding] == backend::vulkan::kBindingRoleWrite) {
+          result.status = MF_SHARED_INVALID_ARGUMENT;
+          result.diagnostic = "vulkan bda launch: writable BDA table patch unsupported";
+          return result;
+        }
+        append_patch(
+            backend::vulkan::VulkanBdaTablePatch{binding, patch.byte_offset, patch.device_address});
+        matched = true;
+      }
+      if (!matched) {
+        result.status = MF_SHARED_INVALID_ARGUMENT;
+        result.diagnostic = "vulkan bda launch: BDA table arg_index has no kernel binding";
+        return result;
+      }
+    }
+
+    std::array<RawLaunchViewSlot, kStackViews> stack_views;
+    std::vector<backend::vulkan::VulkanLaunchBuffer> heap_views;
+    std::span<const backend::vulkan::VulkanLaunchBuffer> launch_views;
+    if (!resolve_launch_views(request, stack_views, heap_views, launch_views, result.diagnostic)) {
+      result.status = MF_SHARED_INVALID_ARGUMENT;
+      return result;
+    }
+
+    const std::span<const backend::vulkan::VulkanBdaTablePatch> translated_patches =
+        heap_patches.empty()
+            ? std::span<const backend::vulkan::VulkanBdaTablePatch>(
+                  reinterpret_cast<const backend::vulkan::VulkanBdaTablePatch*>(
+                      stack_patches.data()),
+                  stack_patch_count)
+            : std::span<const backend::vulkan::VulkanBdaTablePatch>(heap_patches);
+    const std::uint32_t launch_flags =
+        (request.mode == backend::LaunchMode::AsyncNoBarrier) ? MF_BACKEND_LAUNCH_NO_BARRIER : 0U;
+    backend::vulkan::VulkanAsyncTicket ticket{};
+    if (route_->submit_async_with_bda_table(*module_, launch_views, dispatch_threads_for(request),
+                                            launch_flags, translated_patches, ticket,
+                                            result.diagnostic)) {
+      result.async_ticket = ticket.event_handle;
+      result.status = MF_SHARED_SUCCESS;
+      result.memory_active = true;
+      return result;
+    }
+    // Never fall back to synchronous prepare_launch with unpatched caller memory.
+    result.status = MF_SHARED_DEVICE_LOST;
     return result;
   }
 };
@@ -388,6 +541,9 @@ public:
         break;
       }
     }
+    const std::uint32_t binding_count = lowered.reflection.argument_count;
+    const auto binding_sources = lowered.reflection.argument_sources;
+    const auto binding_roles = lowered.reflection.argument_roles;
     backend::vulkan::VulkanProgram program{std::move(lowered.entry_point), lowered.requirements,
                                            std::move(lowered.reflection),
                                            std::move(lowered.spirv_binary)};
@@ -396,7 +552,8 @@ public:
     if (!module)
       return {};
     return std::make_unique<VulkanCall>(route_, std::move(module), elementwise_count_bound,
-                                        uses_y_axis, accepts_f64_scalars);
+                                        uses_y_axis, accepts_f64_scalars, binding_count,
+                                        binding_sources, binding_roles);
   }
 };
 #endif

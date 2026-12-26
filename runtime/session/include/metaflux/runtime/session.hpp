@@ -82,6 +82,11 @@ public:
   [[nodiscard]] LaunchResult launch_async(Kernel&, std::span<const backend::Argument>,
                                           backend::LaunchDimensions, std::stop_token,
                                           backend::LaunchMode mode = backend::LaunchMode::Async);
+  [[nodiscard]] LaunchResult
+  launch_async_with_bda_table(Kernel&, std::span<const backend::Argument>,
+                              backend::LaunchDimensions, std::stop_token,
+                              std::span<const BdaTablePatch>,
+                              backend::LaunchMode mode = backend::LaunchMode::Async);
   [[nodiscard]] mf_shared_status_v1 flush();
   [[nodiscard]] mf_shared_status_v1 synchronize();
   [[nodiscard]] mf_shared_status_v1 poll_launch(std::uint64_t ticket, bool& out_complete);
@@ -96,7 +101,8 @@ public:
 private:
   [[nodiscard]] LaunchResult launch_impl(Kernel&, std::span<const backend::Argument>,
                                          backend::LaunchDimensions, std::stop_token,
-                                         backend::LaunchMode);
+                                         backend::LaunchMode,
+                                         std::span<const BdaTablePatch> = {});
   struct State;
   std::unique_ptr<State> state_;
 };

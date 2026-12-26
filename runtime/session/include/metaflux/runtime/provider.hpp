@@ -47,6 +47,11 @@ struct PrepareRequest {
   std::uint32_t operation;
   CpuKernel cpu;
 };
+struct BdaTablePatch {
+  std::uint32_t arg_index = 0U;
+  std::uint32_t byte_offset = 0U;
+  std::uint64_t device_address = 0U;
+};
 struct LaunchRequest {
   std::span<const backend::Argument> arguments;
   std::span<const mf_buffer_view_v1> buffers;
@@ -65,6 +70,23 @@ public:
   [[nodiscard]] virtual bool supports(const LaunchRequest&) const noexcept = 0;
   // Errors after this entry are final; runtime never retries another provider.
   [[nodiscard]] virtual LaunchResult launch(const LaunchRequest&) = 0;
+  // Optional fast path: submit an async launch with eviction-safe BDA table
+  // patches written into an execution-owner ring slot without mutating host memory.
+  [[nodiscard]] virtual bool supports_bda_table_patches() const noexcept { return false; }
+  // Errors after this entry are final; runtime never retries another provider
+  // or falls back to launching unpatched caller memory.
+  [[nodiscard]] virtual LaunchResult
+  launch_with_bda_patches(const LaunchRequest& request,
+                          std::span<const BdaTablePatch> bda_patches) {
+    if (bda_patches.empty()) {
+      return launch(request);
+    }
+    LaunchResult result;
+    result.backend = backend();
+    result.status = MF_SHARED_NOT_SUPPORTED;
+    result.diagnostic = "provider does not support direct BDA table patches";
+    return result;
+  }
 };
 class Provider {
 public:
