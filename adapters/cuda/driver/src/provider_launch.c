@@ -2839,6 +2839,8 @@ static CUresult mf_cuda_materialize_pytorch_baseline_locked(mf_cuda_object* modu
     materialized_variant = UINT32_C(35);
   } else if (strcmp(operation_name, "general-fused-adam") == 0) {
     materialized_variant = UINT32_C(36);
+  } else if (strcmp(operation_name, "general-fused-adam-bda") == 0) {
+    materialized_variant = UINT32_C(46);
   } else if (strcmp(operation_name, "general-rnn-cell") == 0) {
     materialized_variant = UINT32_C(37);
   } else if (strcmp(operation_name, "general-cdist") == 0) {
@@ -10078,9 +10080,9 @@ static int mf_adam_try_emit_bit11_locked(
       ae[p].value = UINT64_C(0);
     }
     ae[4].kind = MF_ARGUMENT_KIND_BUFFER;
-    /* lowering.cpp marks general-fused-adam binding 4 as kBindingRoleWrite (for amsgrad v_max),
-       so declare READ|WRITE on arg4 even when bit11 treats it as a read-only BDA table. */
-    ae[4].flags = MF_ARGUMENT_BUFFER_READ | MF_ARGUMENT_BUFFER_WRITE;
+    /* metaflux_general_fused_adam_bda sets roles[4] = kBindingRoleRead (pure async bit11/bit10
+       descriptor table; !amsgrad is enforced above). */
+    ae[4].flags = MF_ARGUMENT_BUFFER_READ;
     ae[4].object_id = ro_mem->remote_id;
     ae[4].object_generation = ro_mem->remote_generation;
     ae[4].value = (uint64_t)slot_off_b;
@@ -10131,8 +10133,9 @@ static int mf_adam_try_emit_bit11_locked(
         context_index, context, func_index, func_gen, mod_index, mod_gen, stream_idx, stream_gen,
         gx, UINT32_C(128), ae, UINT32_C(16), bmi, bmg, UINT32_C(9), bda_entries,
         nt * UINT32_C(4), MF_CLIENT_KERNEL_REQUEST_OPERATION_ELEMENTWISE_ADD_F32_V1,
-        mf_pytorch_baseline_general_fused_adam_ptx,
-        sizeof(mf_pytorch_baseline_general_fused_adam_ptx) - 1U, "general-fused-adam", &ahit);
+        mf_pytorch_baseline_general_fused_adam_bda_ptx,
+        sizeof(mf_pytorch_baseline_general_fused_adam_bda_ptx) - 1U, "general-fused-adam-bda",
+        &ahit);
     if (mf_adam_bit10_debug_enabled() != 0) {
       fprintf(stderr,
               "MF_ADAM_BIT11 path=%s group=%u/%u tensors=%u wgs=%u gx=%u flags=0x%x "
@@ -10319,7 +10322,7 @@ static int mf_adam_try_emit_step_add_bda_locked(
     ae[p].value = UINT64_C(0);
   }
   ae[4].kind = MF_ARGUMENT_KIND_BUFFER;
-  ae[4].flags = MF_ARGUMENT_BUFFER_READ | MF_ARGUMENT_BUFFER_WRITE;
+  ae[4].flags = MF_ARGUMENT_BUFFER_READ;
   ae[4].object_id = ro_mem->remote_id;
   ae[4].object_generation = ro_mem->remote_generation;
   ae[4].value = (uint64_t)slot_off_b;
@@ -10363,8 +10366,9 @@ static int mf_adam_try_emit_step_add_bda_locked(
       context_index, context, func_index, func_gen, mod_index, mod_gen, stream_idx, stream_gen,
       gx, UINT32_C(128), ae, UINT32_C(16), bmi, bmg, UINT32_C(9), bda_entries,
       nt * UINT32_C(4), MF_CLIENT_KERNEL_REQUEST_OPERATION_ELEMENTWISE_ADD_F32_V1,
-      mf_pytorch_baseline_general_fused_adam_ptx,
-      sizeof(mf_pytorch_baseline_general_fused_adam_ptx) - 1U, "general-fused-adam", &ahit);
+      mf_pytorch_baseline_general_fused_adam_bda_ptx,
+      sizeof(mf_pytorch_baseline_general_fused_adam_bda_ptx) - 1U, "general-fused-adam-bda",
+      &ahit);
   if (mf_adam_bit10_debug_enabled() != 0) {
     fprintf(stderr,
             "MF_ADAM_BIT11 path=step_add tensors=%u gx=%u desc_cache=%s arg_cache=%s rc=%d\n",
@@ -37356,11 +37360,40 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
         }
         uint32_t eps_bits = UINT32_C(0);
         (void)memcpy(&eps_bits, &eps_val, sizeof(eps_bits));
-        /* Batch 153 W3: Keep GammaBetaBackward (modes 4/5/6/7) on FP32 dY until
-           lowering.cpp vectorizes its dy_16b column loop (measured 9.01 -> 20.84 ms
-           fp16 / 9.15 -> 21.31 ms bf16 with dy_16b, vs dX modes 0/1 8.53 -> 3.09 ms). */
+        /* Batch 155 W3: Re-enable GammaBetaBackward (modes 4/5/6/7) dy_16b consumption of
+           mf_lazy_cast16 now that lowering.cpp vectorizes ^do_cf16_v4 (94-101.5 GB/s). */
         uint32_t gb_dy_flag = UINT32_C(0);
-        const int gb_dy_16b = 0;
+        int gb_dy_16b = 0;
+        const uint64_t gb_ec64 = (uint64_t)rows * (uint64_t)cols;
+        const uint64_t gb_dy_al = (cols & UINT32_C(3)) == UINT32_C(0) ? UINT64_C(7) : UINT64_C(1);
+        const int gb_x_al_ok =
+            ((cols & UINT32_C(3)) != UINT32_C(0)) || ((x_p & UINT64_C(15)) == UINT64_C(0));
+        if (!is_norm_bwd_16b && gb_x_al_ok != 0 && mf_lazy_cast16.active != UINT32_C(0) &&
+            stream == (CUstream)0 &&
+            atomic_load_explicit(&mf_cuda_global.active_graph_captures, memory_order_acquire) ==
+                UINT32_C(0) &&
+            mf_lazy_cast16.ctx_index == context_index &&
+            mf_lazy_cast16.ctx_gen == context->generation &&
+            dy_p == mf_lazy_cast16.dst_f32 &&
+            gb_ec64 == (uint64_t)mf_lazy_cast16.elem_count &&
+            gb_ec64 <= (uint64_t)UINT32_MAX / UINT64_C(4) &&
+            (mf_lazy_cast16.src_16b & gb_dy_al) == UINT64_C(0)) {
+          const uint64_t f32_b = gb_ec64 * UINT64_C(4);
+          const uint64_t d16_b = gb_ec64 * UINT64_C(2);
+          const uint64_t out_b = (uint64_t)cols * UINT64_C(4);
+          if (mf_adam_ranges_overlap(x_p, f32_b, mf_lazy_cast16.dst_f32, f32_b) == 0 &&
+              (dst0 == UINT64_C(0) ||
+               (mf_adam_ranges_overlap(dst0, out_b, mf_lazy_cast16.dst_f32, f32_b) == 0 &&
+                mf_adam_ranges_overlap(dst0, out_b, mf_lazy_cast16.src_16b, d16_b) == 0)) &&
+              (dst1 == UINT64_C(0) ||
+               (mf_adam_ranges_overlap(dst1, out_b, mf_lazy_cast16.dst_f32, f32_b) == 0 &&
+                mf_adam_ranges_overlap(dst1, out_b, mf_lazy_cast16.src_16b, d16_b) == 0))) {
+            gb_dy_flag =
+                (mf_lazy_cast16.is_bf16 != UINT32_C(0)) ? UINT32_C(0x08) : UINT32_C(0x04);
+            gb_dy_16b = 1;
+            dy_p = mf_lazy_cast16.src_16b;
+          }
+        }
         const uint32_t gb_elem_sz = gb_dy_16b != 0 ? UINT32_C(2) : nb_elem_sz;
         CUdeviceptr stats_buf = (CUdeviceptr)0;
         result = mf_cuda_bn_scratch_locked(context_index, context, (size_t)rows * (size_t)8,
