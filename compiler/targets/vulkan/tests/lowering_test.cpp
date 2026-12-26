@@ -52,6 +52,7 @@ using VkSemaphore = struct VkSemaphore_T*;
 using VkFence = struct VkFence_T*;
 
 constexpr VkResult VK_SUCCESS = 0;
+constexpr VkBool32 VK_FALSE = 0U;
 constexpr VkBool32 VK_TRUE = 1U;
 constexpr std::nullptr_t VK_NULL_HANDLE = nullptr;
 constexpr std::uint32_t VK_API_VERSION_1_3 = 4206592U;
@@ -2536,15 +2537,20 @@ bool valid_spirv16_turbo_codegen() {
   for (int i = 0; i < 3; ++i) be_params.push_back(Parameter{.kind = ParameterKind::ScalarU32});
   for (const char* bename : {"metaflux_general_bwd_elem_f32", "metaflux_general_bwd_elem_bf16",
                              "metaflux_general_bwd_elem_f16"}) {
+    // Only bwd_elem_f32 (m155_qkv_pack LDS transpose tile) uses 6 KB Workgroup storage (@shQk).
+    const bool expect_lds = std::string(bename) == "metaflux_general_bwd_elem_f32";
     SpirvLoweredModule be_mod{};
     if (metaflux::backend::vulkan::lower_kernel(make_stub(bename, be_params), target(),
                                                 {128U, 1U, 1U}, &be_mod)
             .status != LoweringStatus::success ||
-        be_mod.mlir_text.find(", Workgroup>") != std::string::npos ||
+        (expect_lds ? (be_mod.mlir_text.find("@shQk") == std::string::npos ||
+                       be_mod.mlir_text.find("^qkl_tile:") == std::string::npos ||
+                       !be_mod.reflection.has_workgroup_storage)
+                    : (be_mod.mlir_text.find(", Workgroup>") != std::string::npos ||
+                       be_mod.reflection.has_workgroup_storage)) ||
         be_mod.mlir_text.find("PhysicalStorageBuffer64") == std::string::npos ||
         be_mod.mlir_text.find("^m156_bda_do:") == std::string::npos ||
         be_mod.mlir_text.find("spirv.ULessThan %mode") == std::string::npos ||
-        be_mod.reflection.has_workgroup_storage ||
         be_mod.reflection.argument_roles[0] != metaflux::backend::vulkan::kBindingRoleWrite ||
         be_mod.reflection.argument_roles[1] != metaflux::backend::vulkan::kBindingRoleRead) {
       std::cerr << "Turbo check failed for " << bename << '\n';
@@ -8993,8 +8999,9 @@ bool test_live_bwd_elem(LiveVulkanGpu& gpu) {
       return false;
     }
     std::uint64_t scratch = 0U, lds = 0U, vgprs = 0U;
+    const std::uint64_t max_lds = (v.dt == 0U) ? 6144U : 0U;
     if (!gpu.inspect_pipeline_stats(pipe, v.name, &scratch, &lds, false, &vgprs) ||
-        scratch != 0U || lds != 0U || (vgprs > 0U && vgprs > 40U)) {
+        scratch != 0U || lds > max_lds || (vgprs > 0U && vgprs > 40U)) {
       std::cerr << "live " << v.name << ": bad RADV stats scratch=" << scratch << " lds=" << lds
                 << " vgprs=" << vgprs << "\n";
       gpu.destroy_pipeline(pipe);
@@ -17888,9 +17895,10 @@ bool test_live_batch121_roofline_and_ops(LiveVulkanGpu& gpu) {
       auto pipe = gpu.create_pipeline(mod.spirv_binary, mod.entry_point, 7U, true);
       if (pipe.pipe == VK_NULL_HANDLE) return false;
       std::uint64_t sc = 0U, lds = 0U, vg = 0U, sg = 0U, sp = 0U;
+      const std::uint64_t max_lds = (bv.dt == 0U) ? 6144U : 0U;
       if (!gpu.inspect_pipeline_stats(pipe, bv.name, &sc, &lds, false, &vg, false, nullptr,
                                       false, &sg, &sp) ||
-          sc != 0U || sp != 0U || lds != 0U || (vg > 0U && vg > 40U)) {
+          sc != 0U || sp != 0U || lds > max_lds || (vg > 0U && vg > 40U)) {
         std::cerr << "b121 " << bv.name << " bad stats sc=" << sc << " sp=" << sp << " lds=" << lds
                   << " vg=" << vg << "\n";
         gpu.destroy_pipeline(pipe);
@@ -19256,9 +19264,10 @@ bool test_live_batch122_roofline_and_ops(LiveVulkanGpu& gpu) {
       auto pipe = gpu.create_pipeline(mod.spirv_binary, mod.entry_point, 7U, true);
       if (pipe.pipe == VK_NULL_HANDLE) return false;
       std::uint64_t sc = 0U, lds = 0U, vg = 0U, sg = 0U, sp = 0U;
+      const std::uint64_t max_lds = (bv.dt == 0U) ? 6144U : 0U;
       if (!gpu.inspect_pipeline_stats(pipe, bv.name, &sc, &lds, false, &vg, false, nullptr,
                                       false, &sg, &sp) ||
-          sc != 0U || sp != 0U || lds != 0U || (vg > 0U && vg > 40U)) {
+          sc != 0U || sp != 0U || lds > max_lds || (vg > 0U && vg > 40U)) {
         std::cerr << "b122 " << bv.name << " bad stats sc=" << sc << " sp=" << sp << " lds=" << lds
                   << " vg=" << vg << "\n";
         gpu.destroy_pipeline(pipe);
@@ -21134,9 +21143,10 @@ bool test_live_batch123_roofline_and_ops(LiveVulkanGpu& gpu) {
         return false;
       }
       std::uint64_t sc = 0U, lds = 0U, vg = 0U, sg = 0U, sp = 0U;
+      const std::uint64_t max_lds = (i == 0) ? 6144U : 0U;
       if (!gpu.inspect_pipeline_stats(pipes[i], names[i], &sc, &lds, false, &vg, false, nullptr,
                                       false, &sg, &sp) ||
-          sc != 0U || sp != 0U || lds != 0U || (vg > 0U && vg > 40U)) {
+          sc != 0U || sp != 0U || lds > max_lds || (vg > 0U && vg > 40U)) {
         std::cerr << "b123 " << names[i] << " bad stats sc=" << sc << " sp=" << sp
                   << " lds=" << lds << " vg=" << vg << "\n";
         for (int j = 0; j <= i; ++j) gpu.destroy_pipeline(pipes[j]);
@@ -29031,9 +29041,10 @@ bool test_live_batch148_clip_grad_mt(LiveVulkanGpu& gpu) {
       auto pipe = gpu.create_pipeline(mod.spirv_binary, mod.entry_point, 7U, true);
       if (pipe.pipe == VK_NULL_HANDLE) return false;
       std::uint64_t sc = 0U, lds = 0U, vg = 0U, sp = 0U;
+      const std::uint64_t max_lds = (ti == 0) ? 6144U : 0U;
       if (!gpu.inspect_pipeline_stats(pipe, names[ti], &sc, &lds, false, &vg, false, nullptr, false,
                                       nullptr, &sp) ||
-          sc != 0U || lds != 0U || vg > 64U || sp != 0U) {
+          sc != 0U || lds > max_lds || vg > 64U || sp != 0U) {
         std::cerr << "b148 m156 RADV gate failed " << names[ti] << " sc=" << sc << " lds=" << lds
                   << " vg=" << vg << " sp=" << sp << "\n";
         gpu.destroy_pipeline(pipe);
@@ -31277,9 +31288,10 @@ bool test_live_batch150_clip_grad_bda(LiveVulkanGpu& gpu) {
       break;
     }
     std::uint64_t sc = 0U, lds = 0U, vg = 0U, sg = 0U, sp = 0U;
+    const std::uint64_t max_lds = (ti == 0) ? 6144U : 0U;
     if (!gpu.inspect_pipeline_stats(s_pipes[ti], s_names[ti], &sc, &lds, false, &vg, false,
                                     nullptr, false, &sg, &sp) ||
-        sc != 0U || lds != 0U || vg > 40U || sp != 0U) {
+        sc != 0U || lds > max_lds || vg > 40U || sp != 0U) {
       std::cerr << "b150 m156 BDA RADV gate failed " << s_names[ti] << " sc=" << sc
                 << " lds=" << lds << " vg=" << vg << " sg=" << sg << " sp=" << sp << "\n";
       ok = false;
@@ -32185,7 +32197,8 @@ bool test_live_b158_act_bwd_and_fusions(LiveVulkanGpu& gpu) {
     std::uint64_t sc = 0U, lds = 0U, vg = 0U, sg = 0U, sp = 0U;
     ok = ok && gpu.inspect_pipeline_stats(bp, bv.name, &sc, &lds, false, &vg, false, nullptr,
                                           false, &sg, &sp);
-    if (sc != 0U || sp != 0U || lds != 0U || (vg > 0U && vg > 32U) || (sg > 0U && sg < 16U)) {
+    const std::uint64_t max_lds = (bv.dt == 0U) ? 6144U : 0U;
+    if (sc != 0U || sp != 0U || lds > max_lds || (vg > 0U && vg > 32U) || (sg > 0U && sg < 16U)) {
       std::cerr << "b158 " << bv.name << " bad stats sc=" << sc << " sp=" << sp << " lds=" << lds
                 << " vg=" << vg << " sg=" << sg << "\n";
       ok = false;
