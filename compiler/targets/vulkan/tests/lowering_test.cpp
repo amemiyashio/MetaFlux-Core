@@ -30196,7 +30196,13 @@ bool test_live_b152_goldmines(LiveVulkanGpu& gpu, bool do_bench) {
       gpu.destroy_buf(b_du);
     }
     // Check mode 6 (dg/db) & mode 7 (RMS dg + sum0) with dy_f16 (0x04) & dy_bf16 (0x08)
-    // across multiple-of-4 (768, 764 -> vectorized ^do_cf16_v4/^dbo_v4_dy16) and odd cols (765 -> scalar).
+    // across multiple-of-8 (768 -> ^dbo_v8_dy16 128-bit), multiple-of-4 (764 -> ^dbo_v4),
+    // and odd cols (765 -> ^dbo_sc).
+    if (mod.mlir_text.find("^dbo_v8_dy16:") == std::string::npos ||
+        mod.mlir_text.find("@arg2_v8") == std::string::npos) {
+      std::cerr << "b155 norm_bwd_f32 missing ^dbo_v8_dy16 / @arg2_v8\n";
+      ok = false;
+    }
     for (std::uint32_t cols : {768U, 764U, 765U}) {
       for (std::uint32_t cb : {0x04U, 0x08U}) {
         if (!ok) break;
@@ -30272,6 +30278,39 @@ bool test_live_b152_goldmines(LiveVulkanGpu& gpu, bool do_bench) {
         gpu.destroy_buf(b_x); gpu.destroy_buf(b_dy); gpu.destroy_buf(b_st);
         gpu.destroy_buf(b_dg); gpu.destroy_buf(b_db); gpu.destroy_buf(b_du);
       }
+    }
+    // Check M=2048, N=768 mixed fp16/bf16 -> fp32 sum(dim=0) accuracy on ^dbo_v8_dy16 (hmask=6/10).
+    for (std::uint32_t cb : {0x04U, 0x08U}) {
+      if (!ok) break;
+      constexpr std::uint32_t rows = 2048U, cols = 768U, n = rows * cols;
+      const std::uint32_t dy_dt = (cb & 8U) ? 1U : 2U;
+      std::vector<float> dy(n);
+      for (std::size_t i = 0U; i < n; ++i) {
+        dy[i] = quantize_dt(0.05f + det_val(i * 7U + 13U, 0.5f), dy_dt);
+      }
+      auto dy_b = pack_floats_dt(dy, dy_dt);
+      auto b_dy = gpu.create_buf(dy_b.size()), b_db = gpu.create_buf(cols * 4U),
+           b_du = gpu.create_buf(64U);
+      std::memcpy(b_dy.mapped, dy_b.data(), dy_b.size());
+      std::memset(b_db.mapped, 0, cols * 4U);
+      ok = ok && gpu.dispatch(pipe, {b_du, b_db, b_dy, b_dy, b_du},
+                              {rows, cols, f32_to_bits(eps), 2U | cb, 7U}, (cols + 127U) / 128U);
+      std::vector<float> got_db(cols);
+      std::memcpy(got_db.data(), b_db.mapped, cols * 4U);
+      float max_e = 0.0f;
+      for (std::uint32_t j = 0U; j < cols; ++j) {
+        double rb = 0.0;
+        for (std::uint32_t r = 0U; r < rows; ++r) {
+          rb += dy[static_cast<std::size_t>(r) * cols + j];
+        }
+        max_e = std::max(max_e, std::fabs(got_db[j] - static_cast<float>(rb)));
+      }
+      if (!std::isfinite(max_e) || max_e > 3e-5f) {
+        std::cerr << "b155 norm_bwd mode7 sum0 M=2048 dy16 MISMATCH cb=0x" << std::hex << cb
+                  << std::dec << " max_e=" << max_e << "\n";
+        ok = false;
+      }
+      gpu.destroy_buf(b_dy); gpu.destroy_buf(b_db); gpu.destroy_buf(b_du);
     }
     if (ok && do_bench) {
       constexpr std::uint32_t M = 2048U, N = 768U, elems = M * N;
