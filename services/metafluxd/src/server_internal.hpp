@@ -1434,7 +1434,6 @@ private:
     bool flushed = false;
     bool writes_host_memory = false;
     std::vector<std::uint64_t> pinned_ids;
-    std::vector<L2SlabPool::Entry> bda_ro_entries;
   };
   struct TierStats final {
     std::uint64_t l1_hits = 0U;
@@ -1517,9 +1516,6 @@ private:
   [[nodiscard]] bool acquire_l2_entry(std::uint64_t logical_bytes,
                                       L2SlabPool::Entry& out) noexcept;
   void recycle_l2_entry(L2SlabPool::Entry&& entry) noexcept;
-  [[nodiscard]] bool acquire_bda_ro_entry(std::uint64_t min_bytes,
-                                          L2SlabPool::Entry& out) noexcept;
-  void recycle_bda_ro_entries(std::vector<L2SlabPool::Entry>& entries) noexcept;
   void update_l3_stride_detector(Object& cur_obj, std::uint32_t cur_slot_idx, bool for_write,
                                  std::uint8_t arg_slot, bool multi_tensor_launch,
                                  std::int64_t& out_stride, std::uint32_t& out_streak) noexcept;
@@ -1578,13 +1574,11 @@ private:
                                                     std::uint64_t& timeline, std::uint64_t& detail,
                                                     bool& memory_active,
                                                     std::uint64_t& async_ticket,
-                                                    std::vector<std::uint64_t>& pinned_ids,
-                                                    std::vector<L2SlabPool::Entry>& bda_ro_entries);
+                                                    std::vector<std::uint64_t>& pinned_ids);
   [[nodiscard]] mf_shared_status_v1 process_launch(const mf_ring_descriptor_v1& command,
                                                    bool& memory_active,
                                                    std::uint64_t& out_async_ticket,
-                                                   std::vector<std::uint64_t>& out_pinned_ids,
-                                                   std::vector<L2SlabPool::Entry>& out_bda_ro_entries);
+                                                   std::vector<std::uint64_t>& out_pinned_ids);
   [[nodiscard]] bool process_admitted() const noexcept {
     return process_registered_ && process_admission_ != nullptr &&
            process_admission_->admitted.load(std::memory_order_acquire);
@@ -1666,11 +1660,11 @@ private:
     std::uint64_t table_slice_offset = 0U;
     std::size_t slice_size = 0U;
     bool writable = false;
-    L2SlabPool::Entry ro_entry;
     std::vector<std::uint8_t> bytes;
     std::vector<std::uint32_t> patched_offsets;
   };
   std::vector<PatchedTableSlot> patched_tables_;
+  std::vector<runtime::BdaTablePatch> launch_bda_patches_;
   std::optional<mf_ring_descriptor_v1> pending_completion_;
   std::optional<mf_ring_descriptor_v1> deferred_ring_command_;
   std::deque<PendingGpuLaunch> in_flight_launches_;
@@ -1714,8 +1708,6 @@ private:
   // destruction order stops/joins workers, drops detached buffers, clears pooled slabs, and
   // only then destroys runtime_session_.
   L2SlabPool l2_slab_pool_;
-  L2SlabPool bda_ro_pool_;
-  bool bda_ro_pool_configured_ = false;
   NvmePrefetcher nvme_prefetcher_;
   NvmeSpiller nvme_spiller_;
   std::optional<ReceivedPacket> deferred_control_;
