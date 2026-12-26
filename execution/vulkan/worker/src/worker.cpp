@@ -17,6 +17,7 @@ extern "C" const mf_backend_api_v1* mf_execution_vulkan_get_api_v1(void);
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <memory>
 #include <string>
@@ -120,6 +121,10 @@ struct SharedBackendOwner final {
   std::uint8_t* scalar_arena_mapped = nullptr;
   std::uint64_t scalar_slot_stride = 256U;
   std::uint64_t scalar_arena_bytes = 0U;
+  mf_backend_memory_v1 bda_arena = 0U;
+  std::uint8_t* bda_arena_mapped = nullptr;
+  std::uint64_t bda_slot_stride = 0U;
+  std::uint64_t bda_arena_bytes = 0U;
 
   [[nodiscard]] bool is_ready() const noexcept {
     return api != nullptr && instance != 0U && context != 0U && queue != 0U &&
@@ -146,6 +151,13 @@ struct SharedBackendOwner final {
         api->destroy_event(instance, ev);
         ev = 0U;
       }
+    }
+    if (bda_arena != 0U) {
+      api->free_memory(instance, bda_arena);
+      bda_arena = 0U;
+      bda_arena_mapped = nullptr;
+      bda_slot_stride = 0U;
+      bda_arena_bytes = 0U;
     }
     if (scalar_arena != 0U) {
       api->free_memory(instance, scalar_arena);
@@ -229,6 +241,77 @@ struct VulkanExecutionRoute::State final {
     }
     out_slot = slot;
     out_event = ev;
+    return true;
+  }
+
+  [[nodiscard]] bool ensure_bda_arena_locked(std::uint64_t required_bytes,
+                                             std::string& diagnostic) noexcept {
+    static constexpr std::uint64_t kDefaultBdaSlotBytes = UINT64_C(65536);
+    static constexpr std::uint64_t kMaxBdaSlotBytes =
+        UINT64_C(4) * UINT64_C(1024) * UINT64_C(1024);
+    auto& b = *backend;
+    if (required_bytes == 0U || required_bytes > kMaxBdaSlotBytes) {
+      return false;
+    }
+    if (b.bda_arena != 0U && b.bda_arena_mapped != nullptr &&
+        b.bda_slot_stride >= required_bytes) {
+      return true;
+    }
+    if (b.fp == nullptr || b.fp->allocate_memory_ex == nullptr ||
+        b.fp->get_memory_info == nullptr) {
+      diagnostic = "vulkan bda ring: fastpath allocation extension unavailable";
+      return false;
+    }
+    const std::uint64_t align = std::max<std::uint64_t>(256U, ssbo_offset_align);
+    const std::uint64_t target = std::max<std::uint64_t>(kDefaultBdaSlotBytes, required_bytes);
+    const std::uint64_t new_stride = (target + align - 1U) & ~(align - 1U);
+    const std::uint64_t new_total =
+        static_cast<std::uint64_t>(SharedBackendOwner::kEventRingSlots) * new_stride;
+    if (b.bda_arena != 0U) {
+      auto flush_fn = (b.fp != nullptr && b.fp->flush_queue != nullptr)
+                          ? b.fp->flush_queue
+                          : (b.uni_ext != nullptr ? b.uni_ext->flush_queue : nullptr);
+      if (flush_fn != nullptr) {
+        (void)flush_fn(b.instance, b.queue);
+      }
+      if (b.api->synchronize_queue != nullptr) {
+        if (b.api->synchronize_queue(b.instance, b.queue, UINT64_C(10000000000)) !=
+            MF_BACKEND_SUCCESS) {
+          diagnostic = "vulkan bda ring: queue synchronize failed before grow";
+          return false;
+        }
+      }
+      const std::uint64_t sub_tl = submitted_timeline.load(std::memory_order_acquire);
+      if (sub_tl > 0U) {
+        mark_timeline_completed(sub_tl);
+      }
+      has_unflushed_async.store(false, std::memory_order_release);
+      b.api->free_memory(b.instance, b.bda_arena);
+      b.bda_arena = 0U;
+      b.bda_arena_mapped = nullptr;
+      b.bda_slot_stride = 0U;
+      b.bda_arena_bytes = 0U;
+    }
+    mf_backend_memory_v1 mem = 0U;
+    if (b.fp->allocate_memory_ex(b.instance, b.context, new_total, align,
+                                 MF_BACKEND_MEM_HOST_CACHED, &mem) != MF_BACKEND_SUCCESS ||
+        mem == 0U) {
+      diagnostic = "vulkan bda ring: allocate_memory_ex failed";
+      return false;
+    }
+    void* mapped = nullptr;
+    std::uint64_t bda = 0U;
+    if (b.fp->get_memory_info(b.instance, mem, &mapped, &bda) != MF_BACKEND_SUCCESS ||
+        mapped == nullptr) {
+      b.api->free_memory(b.instance, mem);
+      diagnostic = "vulkan bda ring: get_memory_info failed";
+      return false;
+    }
+    std::memset(mapped, 0, static_cast<std::size_t>(new_total));
+    b.bda_arena = mem;
+    b.bda_arena_mapped = static_cast<std::uint8_t*>(mapped);
+    b.bda_slot_stride = new_stride;
+    b.bda_arena_bytes = new_total;
     return true;
   }
 
@@ -834,6 +917,182 @@ bool VulkanExecutionRoute::submit_async(VulkanKernelModule& module,
   return true;
 }
 
+bool VulkanExecutionRoute::submit_async_with_bda_table(
+    VulkanKernelModule& module, std::span<const VulkanLaunchBuffer> buffers,
+    std::uint32_t element_count, std::uint32_t launch_flags,
+    std::span<const VulkanBdaTablePatch> bda_patches, VulkanAsyncTicket& out_ticket,
+    std::string& diagnostic) {
+  if (bda_patches.empty()) {
+    return submit_async(module, buffers, element_count, launch_flags, out_ticket, diagnostic);
+  }
+  out_ticket = {};
+  if (!state_ || !state_->is_ready()) {
+    diagnostic = "vulkan async bda submit: execution route is not ready";
+    return false;
+  }
+  VulkanKernelModule::State& state = *module.state();
+  if (state.module_handle == 0U || buffers.size() < state.argument_count) {
+    diagnostic = "vulkan async bda submit: module is not dispatchable";
+    return false;
+  }
+  if (state.generation != state_->generation || state.backend != state_->backend) {
+    diagnostic = "vulkan async bda submit: module belongs to another execution owner";
+    return false;
+  }
+
+  const auto& sources = state.lowered.reflection.argument_sources;
+  const auto& roles = state.lowered.reflection.argument_roles;
+  std::array<bool, kMaxBindingArguments> has_patch{};
+  for (const auto& patch : bda_patches) {
+    if (patch.binding_index >= state.argument_count || patch.device_address == 0U ||
+        (patch.byte_offset % 4U) != 0U || roles[patch.binding_index] == kBindingRoleWrite) {
+      diagnostic = "vulkan async bda submit: invalid BDA table patch entry";
+      return false;
+    }
+    const std::uint8_t src = sources[patch.binding_index];
+    if (src >= buffers.size() || buffers[src].bytes == nullptr ||
+        patch.byte_offset > buffers[src].size_bytes ||
+        8U > buffers[src].size_bytes - patch.byte_offset) {
+      diagnostic = "vulkan async bda submit: BDA table patch offset out of bounds";
+      return false;
+    }
+    has_patch[patch.binding_index] = true;
+  }
+
+  std::lock_guard<std::mutex> launch_lock(state_->launch_mutex);
+  auto& b = *state_->backend;
+  std::uint32_t ev_slot = 0U;
+  mf_backend_event_v1 ev = 0U;
+  if (!state_->acquire_event_slot_locked(ev_slot, ev, diagnostic)) {
+    return false;
+  }
+
+  alignas(8) std::array<std::uint8_t, kMaxBindingArguments * kPackedArgRecordSize> packed_args{};
+  const std::uint32_t scalar_frame = state_->next_scalar_frame;
+  const std::uint64_t bda_align = std::max<std::uint64_t>(256U, state_->ssbo_offset_align);
+  std::uint64_t bda_slot_used = 0U;
+  bool used_scalar_frame = false;
+  std::uint64_t direct_inc = 0U;
+  std::uint64_t staged_inc = 0U;
+
+  {
+    std::lock_guard<std::mutex> map_lock(state_->buffer_map_mutex);
+    for (std::uint32_t binding = 0U; binding < state.argument_count; ++binding) {
+      const std::uint8_t source = sources[binding];
+      if (source >= buffers.size()) {
+        diagnostic = "vulkan async bda submit: binding source exceeds the launch arguments";
+        return false;
+      }
+      const std::size_t bytes = buffers[source].size_bytes;
+      if (!bytes || !buffers[source].bytes ||
+          (roles[binding] == kBindingRoleWrite && !buffers[source].writable)) {
+        diagnostic = "vulkan async bda submit: invalid buffer view";
+        return false;
+      }
+      if (has_patch[binding]) {
+        const std::uint64_t aligned_used = (bda_slot_used + bda_align - 1U) & ~(bda_align - 1U);
+        if (bytes > std::numeric_limits<std::uint64_t>::max() - aligned_used) {
+          diagnostic = "vulkan async bda submit: BDA ring size overflow";
+          return false;
+        }
+        const std::uint64_t needed = aligned_used + static_cast<std::uint64_t>(bytes);
+        if (!state_->ensure_bda_arena_locked(needed, diagnostic)) {
+          if (diagnostic.empty()) {
+            diagnostic = "vulkan async bda submit: BDA table exceeds ring slot limit";
+          }
+          return false;
+        }
+        const std::uint64_t slot_offset =
+            static_cast<std::uint64_t>(ev_slot) * b.bda_slot_stride + aligned_used;
+        std::uint8_t* dst = b.bda_arena_mapped + slot_offset;
+        std::memcpy(dst, buffers[source].bytes, bytes);
+        for (const auto& patch : bda_patches) {
+          if (patch.binding_index == binding) {
+            const auto lo = static_cast<std::uint32_t>(patch.device_address & UINT64_C(0xffffffff));
+            const auto hi = static_cast<std::uint32_t>(patch.device_address >> 32U);
+            std::memcpy(dst + patch.byte_offset, &lo, sizeof(lo));
+            std::memcpy(dst + patch.byte_offset + 4U, &hi, sizeof(hi));
+          }
+        }
+        pack_buffer_arg(packed_args.data() + binding * kPackedArgRecordSize,
+                        MF_BACKEND_ARG_BUFFER_ACCESS_RO, b.bda_arena, slot_offset,
+                        static_cast<std::uint64_t>(bytes));
+        bda_slot_used = needed;
+        ++staged_inc;
+        continue;
+      }
+      mf_backend_memory_v1 direct_handle = 0U;
+      std::uint64_t direct_offset = 0U;
+      if (state_->find_direct_buffer_locked(reinterpret_cast<std::uintptr_t>(buffers[source].bytes),
+                                            bytes, direct_handle, direct_offset)) {
+        const std::uint32_t access =
+            (roles[binding] == kBindingRoleWrite)
+                ? (binding_is_aliased_with_read(binding, state.argument_count, roles, sources,
+                                                buffers)
+                       ? MF_BACKEND_ARG_BUFFER_ACCESS_RW
+                       : MF_BACKEND_ARG_BUFFER_ACCESS_WO)
+                : MF_BACKEND_ARG_BUFFER_ACCESS_RO;
+        pack_buffer_arg(packed_args.data() + binding * kPackedArgRecordSize, access, direct_handle,
+                        direct_offset, static_cast<std::uint64_t>(bytes));
+        ++direct_inc;
+        continue;
+      }
+      if (roles[binding] != kBindingRoleWrite && bytes <= b.scalar_slot_stride &&
+          b.scalar_arena != 0U && b.scalar_arena_mapped != nullptr) {
+        const std::uint64_t slot_offset =
+            (static_cast<std::uint64_t>(scalar_frame) * kMaxBindingArguments + binding) *
+            b.scalar_slot_stride;
+        std::memcpy(b.scalar_arena_mapped + slot_offset, buffers[source].bytes, bytes);
+        pack_buffer_arg(packed_args.data() + binding * kPackedArgRecordSize,
+                        MF_BACKEND_ARG_BUFFER_ACCESS_RO, b.scalar_arena, slot_offset,
+                        static_cast<std::uint64_t>(bytes));
+        used_scalar_frame = true;
+        ++staged_inc;
+        continue;
+      }
+      diagnostic = "vulkan async bda submit: unregistered host buffer requires synchronous launch";
+      return false;
+    }
+  }
+
+  const std::uint32_t groups =
+      element_count / kWorkgroupSizeX + (element_count % kWorkgroupSizeX != 0U ? 1U : 0U);
+  mf_backend_launch_v1 real_launch{};
+  real_launch.struct_size = static_cast<std::uint32_t>(sizeof(real_launch));
+  real_launch.flags = launch_flags;
+  real_launch.module = state.module_handle;
+  real_launch.argument_bytes = packed_args.data();
+  real_launch.argument_size = static_cast<std::uint64_t>(state.argument_count) * kPackedArgRecordSize;
+  real_launch.grid[0] = groups == 0U ? 1U : groups;
+  real_launch.grid[1] = 1U;
+  real_launch.grid[2] = 1U;
+  real_launch.block[0] = kWorkgroupSizeX;
+  real_launch.block[1] = 1U;
+  real_launch.block[2] = 1U;
+
+  if (b.api->submit(b.instance, b.queue, &real_launch, ev) != MF_BACKEND_SUCCESS) {
+    diagnostic = "vulkan async bda submit: backend submit failed";
+    return false;
+  }
+
+  const std::uint64_t tl = state_->timeline_value.fetch_add(1U, std::memory_order_relaxed);
+  state_->event_slot_timeline[ev_slot] = tl;
+  state_->next_event_slot = (ev_slot + 1U) % SharedBackendOwner::kEventRingSlots;
+  if (used_scalar_frame) {
+    state_->next_scalar_frame = (scalar_frame + 1U) % SharedBackendOwner::kScalarRingFrames;
+  }
+  state_->submitted_timeline.store(tl, std::memory_order_release);
+  state_->has_unflushed_async.store(true, std::memory_order_release);
+  if (direct_inc > 0U) {
+    state_->direct_bindings.fetch_add(direct_inc, std::memory_order_relaxed);
+  }
+  if (staged_inc > 0U) {
+    state_->staged_copies.fetch_add(staged_inc, std::memory_order_relaxed);
+  }
+  out_ticket = VulkanAsyncTicket{ev, tl};
+  return true;
+}
+
 bool VulkanExecutionRoute::flush_async(std::string& diagnostic) {
   if (!state_ || !state_->is_ready()) {
     diagnostic = "vulkan async flush: execution route is not ready";
@@ -1276,6 +1535,15 @@ std::uint64_t VulkanExecutionRoute::staged_copy_count() const noexcept { return 
 bool VulkanExecutionRoute::submit_async(VulkanKernelModule&, std::span<const VulkanLaunchBuffer>,
                                         std::uint32_t, std::uint32_t, VulkanAsyncTicket&,
                                         std::string& diagnostic) {
+  diagnostic = "vulkan execution route is not built into this daemon";
+  return false;
+}
+bool VulkanExecutionRoute::submit_async_with_bda_table(VulkanKernelModule&,
+                                                       std::span<const VulkanLaunchBuffer>,
+                                                       std::uint32_t, std::uint32_t,
+                                                       std::span<const VulkanBdaTablePatch>,
+                                                       VulkanAsyncTicket&,
+                                                       std::string& diagnostic) {
   diagnostic = "vulkan execution route is not built into this daemon";
   return false;
 }

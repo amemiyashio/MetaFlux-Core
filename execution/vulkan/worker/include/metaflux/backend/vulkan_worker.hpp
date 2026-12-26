@@ -42,6 +42,15 @@ private:
 // mark that selects the copy-back set after the device dispatch.
 using VulkanLaunchBuffer = mf_buffer_view_v1;
 
+// One eviction-safe BDA descriptor table patch bound to a per-launch slot of
+// the route's kEventRingSlots-indexed GPU BDA ring (zero mutation of client
+// memory, zero race across concurrent async launches).
+struct VulkanBdaTablePatch {
+  std::uint32_t binding_index = 0U;
+  std::uint32_t byte_offset = 0U;
+  std::uint64_t device_address = 0U;
+};
+
 // Non-blocking completion ticket returned by VulkanExecutionRoute::submit_async.
 struct VulkanAsyncTicket {
   std::uint64_t event_handle = 0U;
@@ -109,6 +118,13 @@ public:
                                   std::span<const VulkanLaunchBuffer> buffers,
                                   std::uint32_t element_count, std::uint32_t launch_flags,
                                   VulkanAsyncTicket& out_ticket, std::string& diagnostic);
+  [[nodiscard]] bool submit_async_with_bda_table(VulkanKernelModule& module,
+                                                 std::span<const VulkanLaunchBuffer> buffers,
+                                                 std::uint32_t element_count,
+                                                 std::uint32_t launch_flags,
+                                                 std::span<const VulkanBdaTablePatch> bda_patches,
+                                                 VulkanAsyncTicket& out_ticket,
+                                                 std::string& diagnostic);
   [[nodiscard]] bool flush_async(std::string& diagnostic);
   [[nodiscard]] bool poll_ticket(const VulkanAsyncTicket& ticket,
                                  bool& out_complete) const noexcept;
