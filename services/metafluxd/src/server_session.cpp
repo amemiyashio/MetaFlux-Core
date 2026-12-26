@@ -4117,11 +4117,12 @@ void Session::proactive_writeback_cold_dirty_l2(std::span<const std::uint64_t> e
   }
   const std::size_t max_spill_slots =
       nvme_spiller_.enabled() ? nvme_spiller_.max_slots() : NvmeSpiller::kMaxSlots;
-  constexpr std::size_t kReservedUrgentSlots = 2U;
-  if (max_spill_slots <= kReservedUrgentSlots) {
+  const std::size_t reserved_urgent_slots = std::max<std::size_t>(
+      std::size_t{2U}, std::min<std::size_t>(std::size_t{16U}, max_spill_slots / std::size_t{4U}));
+  if (max_spill_slots <= reserved_urgent_slots) {
     return;
   }
-  const std::size_t proactive_limit = max_spill_slots - kReservedUrgentSlots;
+  const std::size_t proactive_limit = max_spill_slots - reserved_urgent_slots;
   if (nvme_spiller_.enabled() && nvme_spiller_.active_slot_count() >= proactive_limit) {
     return;
   }
@@ -4219,10 +4220,16 @@ void Session::proactive_writeback_cold_dirty_l2(std::span<const std::uint64_t> e
         return;
       }
     }
+    const std::uint64_t max_spill_bytes = nvme_spiller_.max_queued_spill_bytes();
+    const std::uint64_t reserved_urgent_bytes = std::min<std::uint64_t>(
+        UINT64_C(256) * UINT64_C(1024) * UINT64_C(1024),
+        std::max<std::uint64_t>(
+            max_spill_bytes / UINT64_C(4),
+            std::min<std::uint64_t>(UINT64_C(32) * UINT64_C(1024) * UINT64_C(1024),
+                                    max_spill_bytes / UINT64_C(2))));
     if (nvme_spiller_.active_slot_count() >= proactive_limit ||
         (nvme_spiller_.active_slot_count() > 0U &&
-         nvme_spiller_.active_bytes() + osz + UINT64_C(32) * UINT64_C(1024) * UINT64_C(1024) >
-             nvme_spiller_.max_queued_spill_bytes())) {
+         nvme_spiller_.active_bytes() + osz + reserved_urgent_bytes > max_spill_bytes)) {
       break;
     }
     if (nvme_spiller_.enqueue_writeback(obj->id, static_cast<std::uint32_t>(obj->generation), osz,
