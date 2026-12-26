@@ -7586,32 +7586,52 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
        19.9 ms net incl. 16B vec4 copy, diff=0.0). Pitching A +64 elems (+128 B off
        0 mod 512 B) keeps 16B alignment for ufnt/nt64 and avoids copying B when
        ldb % 512 != 0 (e.g. N=768). When ldb % 512 == 0 (e.g. N=1024), pitch B too. */
+    /* Pitch 0-mod-512B-aliased A (and 0-mod-1024B-aliased B) to eliminate cache-set/subchannel
+       aliasing in: (1) large FP16/BF16 NT GEMM (k >= 8192, e.g. 2048x768x50240: 35.8->19.9 ms
+       net incl. 16B vec4 copy, 1.80x, diff=0.0), and (2) large >=2560^3-class NN/NT GEMM with
+       lda % 512 == 0 (e.g. 2560^3 NN: 4.67->4.11 ms, 3072^3 NN: 8.48->6.54 ms [1.30x],
+       4096^3 NN: 17.82->14.55 ms [1.22x], 4096^3 NT: 17.93->16.83 ms, all diff=0.0).
+       2048^3 NN/NT stays unpitched because 8-16 MiB copy exceeds the kernel win net. */
+    const int pitch_nt_8k =
+        (mm_ta == UINT32_C(0) && mm_tb == UINT32_C(1) &&
+         (mm_lda & UINT32_C(255)) == UINT32_C(0) &&
+         mm_m >= UINT32_C(512) && mm_n >= UINT32_C(256) && mm_k >= UINT32_C(8192))
+            ? 1
+            : 0;
+    const int pitch_big_512 =
+        (mm_ta == UINT32_C(0) && (mm_tb == UINT32_C(0) || mm_tb == UINT32_C(1)) &&
+         (mm_lda & UINT32_C(511)) == UINT32_C(0) &&
+         mm_m >= UINT32_C(2560) && mm_n >= UINT32_C(2560) && mm_k >= UINT32_C(2560))
+            ? 1
+            : 0;
+    const uint32_t b_rows = (mm_tb == UINT32_C(1)) ? mm_n : mm_k;
+    const uint32_t b_cols = (mm_tb == UINT32_C(1)) ? mm_k : mm_n;
+    const int pitch_b_allowed =
+        ((mm_ldb & UINT32_C(511)) == UINT32_C(0) && (b_rows & UINT32_C(7)) == UINT32_C(0) &&
+         mm_ldb >= b_rows)
+            ? 1
+            : 0;
     if (has_epilogue == 0 && beta_f32_bits == UINT32_C(0) && alpha_f32_bits != UINT32_C(0) &&
         (target_op == MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_F16_V1 ||
          target_op == MF_CLIENT_KERNEL_REQUEST_OPERATION_MATMUL_BF16_V1) &&
-        mm_ta == UINT32_C(0) && mm_tb == UINT32_C(1) &&
+        (pitch_nt_8k != 0 || pitch_big_512 != 0) &&
         (mm_lda & UINT32_C(7)) == UINT32_C(0) && (mm_ldb & UINT32_C(7)) == UINT32_C(0) &&
-        (mm_lda & UINT32_C(255)) == UINT32_C(0) && (mm_m & UINT32_C(7)) == UINT32_C(0) &&
-        mm_m >= UINT32_C(512) && mm_n >= UINT32_C(256) && mm_k >= UINT32_C(8192) &&
+        (mm_m & UINT32_C(7)) == UINT32_C(0) &&
         mm_lda >= mm_m && subphases != (mf_subphase_step*)0) {
       uint32_t lda_pad = (mm_m + UINT32_C(63)) & ~UINT32_C(63);
       if ((lda_pad & UINT32_C(255)) == UINT32_C(0)) {
         lda_pad += UINT32_C(64);
       }
-      const int need_pad_b =
-          ((mm_ldb & UINT32_C(511)) == UINT32_C(0) && (mm_n & UINT32_C(7)) == UINT32_C(0) &&
-           mm_ldb >= mm_n)
-              ? 1
-              : 0;
+      const int need_pad_b = pitch_b_allowed;
       uint32_t ldb_pad = mm_ldb;
       uint64_t pad_b_elems = UINT64_C(0);
       uint64_t pad_b_bytes = UINT64_C(0);
       if (need_pad_b != 0) {
-        ldb_pad = (mm_n + UINT32_C(63)) & ~UINT32_C(63);
+        ldb_pad = (b_rows + UINT32_C(63)) & ~UINT32_C(63);
         if ((ldb_pad & UINT32_C(255)) == UINT32_C(0)) {
           ldb_pad += UINT32_C(64);
         }
-        pad_b_elems = (uint64_t)mm_k * (uint64_t)ldb_pad;
+        pad_b_elems = (uint64_t)b_cols * (uint64_t)ldb_pad;
         pad_b_bytes = pad_b_elems * UINT64_C(2);
       }
       const uint64_t pad_elems = (uint64_t)mm_k * (uint64_t)lda_pad;
@@ -7621,7 +7641,7 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
       const uint64_t total_pad_bytes = pad_a_aligned + pad_b_bytes;
       if (lda_pad >= mm_m && pad_elems <= UINT32_MAX && out_cnt64 <= UINT32_MAX &&
           left_span <= UINT32_MAX &&
-          (need_pad_b == 0 || (ldb_pad >= mm_n && pad_b_elems <= UINT32_MAX &&
+          (need_pad_b == 0 || (ldb_pad >= b_rows && pad_b_elems <= UINT32_MAX &&
                                right_span <= UINT32_MAX)) &&
           total_pad_bytes <= UINT64_C(536870912)) {
         CUdeviceptr sc_base = (CUdeviceptr)0;
@@ -7646,11 +7666,11 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
           }
           if (need_pad_b != 0) {
             const uint32_t dst_st_b[3] = {(uint32_t)pad_b_elems, ldb_pad, UINT32_C(1)};
-            const uint32_t src_st_b[3] = {mm_k * mm_ldb, mm_ldb, UINT32_C(1)};
+            const uint32_t src_st_b[3] = {b_cols * mm_ldb, mm_ldb, UINT32_C(1)};
             mf_subphase_init_strided_copy_3d(&subphases[nsp], sc_b, normalized_pointers[2],
-                                             (uint32_t)pad_b_elems, right_span, UINT32_C(1), mm_k,
-                                             mm_n, dst_st_b, src_st_b, 1, UINT32_C(0));
-            subphases[nsp].overwrite_all_mask = (ldb_pad == mm_n) ? UINT32_C(1) : UINT32_C(0);
+                                             (uint32_t)pad_b_elems, right_span, UINT32_C(1), b_cols,
+                                             b_rows, dst_st_b, src_st_b, 1, UINT32_C(0));
+            subphases[nsp].overwrite_all_mask = (ldb_pad == b_rows) ? UINT32_C(1) : UINT32_C(0);
             nsp += UINT32_C(1);
           }
           mf_subphase_step* s1 = &subphases[nsp++];
@@ -27220,6 +27240,9 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
           normalized_parameters[3] = &normalized_pointers[3];
           normalized_parameters[4] = &normalized_pointers[4];
           normalized_buffer_count = UINT32_C(5);
+          /* Keep wire write_mask=3 to match compiled general-nll-loss-* ABI (shared with
+             nll_loss_fwd where arg1=total_wt is writable); daemon_launch masks bit1 out for
+             lazy-hazard checks because bit5 (fuse_logsm_bwd) only reads arg1 (logp). */
           normalized_write_mask = UINT32_C(3);
           normalized_output_read = UINT32_C(1);
           normalized_overwrite_all_mask = (dx_ptr == y_ptr) ? UINT32_C(0) : UINT32_C(1);
@@ -45940,10 +45963,17 @@ daemon_launch:
     }
   }
   if (result == CUDA_SUCCESS && mf_adam_ph_has_lazy() != 0) {
+    uint32_t lazy_write_mask = normalized_write_mask;
+    if (mf_route_id == UINT32_C(80) && normalized_buffer_count == UINT32_C(5) &&
+        normalized_entry_total == UINT32_C(9) &&
+        (normalized_scalars[8] & UINT64_C(0x20)) != UINT64_C(0)) {
+      /* general-nll-loss-* bit5 (fuse_logsm_bwd) only reads arg1 (logp). */
+      lazy_write_mask &= ~UINT32_C(2);
+    }
     result = mf_adam_ph_check_lazy_for_launch_locked(
         context_index, context, normalized_buffer_count, normalized_kinds, memories, offsets,
         normalized_buffer_element_counts, element_count, normalized_output_element_size,
-        normalized_input_element_size, normalized_write_mask, normalized_output_read,
+        normalized_input_element_size, lazy_write_mask, normalized_output_read,
         normalized_overwrite_all_mask, function_record->aux);
   }
   if (result == CUDA_SUCCESS) {
