@@ -27,6 +27,7 @@ TIER_LOG_RE = re.compile(
     r"(?:\s+l2_pool_hits=(?P<l2_pool_hits>\d+)\s+l2_pool_misses=(?P<l2_pool_misses>\d+)"
     r"\s+l2_pool_recycles=(?P<l2_pool_recycles>\d+)\s+l3_prefetch_hits=(?P<l3_prefetch_hits>\d+)"
     r"\s+l3_prefetch_enqueued=(?P<l3_prefetch_enqueued>\d+)\s+l3_prefetch_cancels=(?P<l3_prefetch_cancels>\d+))?"
+    r"(?:\s+l3_prefetch_queued_evicts=(?P<l3_prefetch_queued_evicts>\d+))?"
     r"(?:\s+async_spills=(?P<async_spills>\d+)\s+async_spill_reclaims=(?P<async_spill_reclaims>\d+)"
     r"\s+zero_sync_evicts=(?P<zero_sync_evicts>\d+))?"
     r"(?:\s+l3_load_skips=(?P<l3_load_skips>\d+))?"
