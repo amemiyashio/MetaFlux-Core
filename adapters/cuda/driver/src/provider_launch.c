@@ -2097,8 +2097,15 @@ typedef struct mf_cuda_const_buf_slot {
   uint64_t runtime_ctx;
 } mf_cuda_const_buf_slot;
 
-#define MF_CUDA_CONST_BUF_COUNT UINT32_C(8)
+#define MF_CUDA_CONST_BUF_COUNT UINT32_C(9)
 static mf_cuda_const_buf_slot mf_cuda_const_bufs[MF_CUDA_CONST_BUF_COUNT];
+static CUdeviceptr mf_const_one_ready_ptr = (CUdeviceptr)0;
+static uint64_t mf_const_one_ready_remote_id = UINT64_C(0);
+static uint64_t mf_const_one_ready_remote_gen = UINT64_C(0);
+static uint32_t mf_const_one_ready_ctx_index = MF_CUDA_INDEX_NONE;
+static uint32_t mf_const_one_ready_ctx_gen = UINT32_C(0);
+static uint32_t mf_const_one_ready_mem_gen = UINT32_C(0);
+static uint64_t mf_const_one_ready_runtime_ctx = UINT64_C(0);
 
 static CUresult mf_cuda_const_buf_locked(uint32_t context_index, const mf_cuda_object* context,
                                          uint32_t slot_idx, size_t min_bytes, CUdeviceptr* out_ptr,
@@ -3524,6 +3531,21 @@ static mf_lazy_norm_state mf_lazy_norm_slots[MF_LAZY_NORM_SLOTS];
 static uint32_t mf_lazy_norm_count;
 static uint32_t mf_lazy_norm_next_seq;
 
+typedef struct mf_lazy_fill1f_state {
+  uint32_t active;
+  uint32_t ctx_index;
+  uint32_t ctx_gen;
+  uint32_t func_index;
+  uint32_t func_gen;
+  uint32_t mod_index;
+  uint32_t mod_gen;
+  CUstream stream;
+  uint32_t per_thread;
+  uint64_t addr;
+} mf_lazy_fill1f_state;
+
+static mf_lazy_fill1f_state mf_lazy_fill1f;
+
 typedef struct mf_lazy_norm_bwd_state {
   uint32_t active;
   uint32_t ctx_index;
@@ -3602,6 +3624,18 @@ static CUresult mf_zslice_check_range_locked(uint32_t context_index, mf_cuda_obj
                                              int check_src);
 static CUresult mf_zslice_materialize_all_locked(uint32_t context_index, mf_cuda_object* context);
 static CUresult mf_lazy_nll_materialize_locked(uint32_t context_index, mf_cuda_object* context);
+static CUresult mf_adam_ph_check_lazy_for_launch_locked(
+    uint32_t context_index, mf_cuda_object* context, uint32_t buf_count,
+    const uint32_t* kinds, mf_cuda_object* const* memories, const uint64_t* offsets,
+    const uint32_t* req_elems, uint32_t elem_count, uint32_t out_elem_sz, uint32_t in_elem_sz,
+    uint32_t write_mask, uint32_t output_read, uint32_t overwrite_all_mask,
+    uint32_t incoming_mod_index);
+static CUresult mf_lazy_fill1f_materialize_locked(uint32_t context_index, mf_cuda_object* context);
+static CUresult mf_cuda_const_one_buf_locked(uint32_t context_index, mf_cuda_object* context,
+                                             uint32_t fill_func_index, uint32_t fill_func_gen,
+                                             uint32_t fill_mod_index, uint32_t fill_mod_gen,
+                                             CUstream stream, uint32_t per_thread,
+                                             CUdeviceptr* out_ptr);
 static CUresult mf_lazy_cast16_materialize_locked(uint32_t context_index, mf_cuda_object* context);
 static CUresult mf_lazy_add_materialize_locked(uint32_t context_index, mf_cuda_object* context);
 static CUresult mf_lazy_qkv_materialize_locked(uint32_t context_index, mf_cuda_object* context);
@@ -3631,6 +3665,7 @@ static void mf_adam_ph_update_flags(void) {
       (mf_adam_ph.lazy_count > UINT32_C(0) || mf_lp_sc.count > UINT32_C(0) ||
        mf_lp_vec.active != UINT32_C(0) || mf_zslice.count > UINT32_C(0) ||
        mf_lazy_nll.active != UINT32_C(0) || mf_lazy_cast16.active != UINT32_C(0) ||
+       mf_lazy_fill1f.active != UINT32_C(0) ||
        mf_lazy_add.active != UINT32_C(0) || mf_lazy_qkv.active != UINT32_C(0) ||
        mf_lazy_norm_count != UINT32_C(0) || mf_lazy_norm_bwd.active != UINT32_C(0) ||
        mf_cg_lp.state != MF_CG_LP_IDLE || mf_cg_mul.active != UINT32_C(0) ||
@@ -4227,6 +4262,12 @@ CUresult mf_cuda_adam_ph_flush_locked(uint32_t context_index, mf_cuda_object* co
   }
   if (mf_lazy_nll.active != UINT32_C(0)) {
     const CUresult rc = mf_lazy_nll_materialize_locked(context_index, context);
+    if (first_err == CUDA_SUCCESS && rc != CUDA_SUCCESS) {
+      first_err = rc;
+    }
+  }
+  if (mf_lazy_fill1f.active != UINT32_C(0)) {
+    const CUresult rc = mf_lazy_fill1f_materialize_locked(context_index, context);
     if (first_err == CUDA_SUCCESS && rc != CUDA_SUCCESS) {
       first_err = rc;
     }
@@ -6939,6 +6980,10 @@ static int mf_zslice_try_defer_fill_locked(uint32_t context_index, mf_cuda_objec
       return 0;
     }
   }
+  if (mf_lazy_fill1f.active != UINT32_C(0) &&
+      mf_adam_ranges_overlap(dst_ptr, total_bytes, mf_lazy_fill1f.addr, UINT64_C(4)) != 0) {
+    return 0;
+  }
   if (mf_lazy_norm_count != UINT32_C(0)) {
     for (uint32_t li = UINT32_C(0); li < MF_LAZY_NORM_SLOTS; ++li) {
       if (mf_lazy_norm_slots[li].active == UINT32_C(0)) {
@@ -7057,6 +7102,11 @@ static int mf_zslice_try_defer_copy_locked(uint32_t context_index, mf_cuda_objec
         mf_adam_ranges_overlap(dst_ptr, span_bytes, mf_lazy_add.b_f32, ab) != 0) {
       return 0;
     }
+  }
+  if (mf_lazy_fill1f.active != UINT32_C(0) &&
+      (mf_adam_ranges_overlap(src_ptr, src_bytes, mf_lazy_fill1f.addr, UINT64_C(4)) != 0 ||
+       mf_adam_ranges_overlap(dst_ptr, span_bytes, mf_lazy_fill1f.addr, UINT64_C(4)) != 0)) {
+    return 0;
   }
   if (mf_lazy_norm_count != UINT32_C(0)) {
     for (uint32_t li = UINT32_C(0); li < MF_LAZY_NORM_SLOTS; ++li) {
@@ -7213,6 +7263,7 @@ static int mf_zslice_try_merge_add_locked(uint32_t context_index, mf_cuda_object
       return 0;
     }
     if (mf_lazy_nll.active != UINT32_C(0) || mf_lazy_cast16.active != UINT32_C(0) ||
+        mf_lazy_fill1f.active != UINT32_C(0) ||
         mf_lazy_add.active != UINT32_C(0) || mf_lazy_qkv.active != UINT32_C(0) ||
         mf_lazy_norm_count != UINT32_C(0) || mf_lazy_norm_bwd.active != UINT32_C(0)) {
       return 0;
@@ -7960,6 +8011,132 @@ static CUresult mf_lazy_qkv_materialize_locked(uint32_t context_index, mf_cuda_o
   return first_err;
 }
 
+static CUresult mf_lazy_fill1f_materialize_locked(uint32_t context_index, mf_cuda_object* context) {
+  if (mf_lazy_fill1f.active == UINT32_C(0)) {
+    return CUDA_SUCCESS;
+  }
+  const mf_lazy_fill1f_state f = mf_lazy_fill1f;
+  mf_lazy_fill1f.active = UINT32_C(0);
+  mf_adam_ph_update_flags();
+  if (f.ctx_index != context_index || f.ctx_gen != context->generation) {
+    return CUDA_SUCCESS;
+  }
+  mf_subphase_step sp;
+  mf_subphase_init_fill_i32(&sp, f.addr, UINT32_C(0x3f800000), UINT32_C(1));
+  mf_adam_mod_snapshot snap;
+  mf_adam_mod_save(&snap, f.mod_index);
+  const CUresult rc = mf_cuda_submit_subphase_direct_locked(
+      f.ctx_index, context, f.func_index, f.func_gen, f.mod_index, f.mod_gen, f.stream,
+      f.per_thread, &sp);
+  mf_adam_mod_restore(&snap);
+  return rc;
+}
+
+static CUresult mf_cuda_const_one_buf_locked(uint32_t context_index, mf_cuda_object* context,
+                                             uint32_t fill_func_index, uint32_t fill_func_gen,
+                                             uint32_t fill_mod_index, uint32_t fill_mod_gen,
+                                             CUstream stream, uint32_t per_thread,
+                                             CUdeviceptr* out_ptr) {
+  if (fill_mod_index >= MF_CUDA_MODULE_CAPACITY ||
+      mf_cuda_global.modules[fill_mod_index].generation != fill_mod_gen) {
+    return CUDA_ERROR_INVALID_HANDLE;
+  }
+  CUdeviceptr buf = (CUdeviceptr)0;
+  uint32_t fill_w = UINT32_C(0);
+  CUresult rc = mf_cuda_const_buf_locked(context_index, context, UINT32_C(8), (size_t)64, &buf,
+                                         &fill_w);
+  if (rc != CUDA_SUCCESS) {
+    return rc;
+  }
+  const mf_cuda_const_buf_slot* slot = &mf_cuda_const_bufs[UINT32_C(8)];
+  if (fill_w == UINT32_C(0) && mf_const_one_ready_ptr == buf &&
+      mf_const_one_ready_remote_id == slot->remote_id &&
+      mf_const_one_ready_remote_gen == slot->remote_gen &&
+      mf_const_one_ready_ctx_index == context_index &&
+      mf_const_one_ready_ctx_gen == context->generation &&
+      mf_const_one_ready_mem_gen == slot->mem_gen &&
+      mf_const_one_ready_runtime_ctx == slot->runtime_ctx) {
+    *out_ptr = buf;
+    return CUDA_SUCCESS;
+  }
+  mf_subphase_step sp;
+  mf_subphase_init_fill_i32(&sp, (uint64_t)buf, UINT32_C(0x3f800000), UINT32_C(1));
+  mf_adam_mod_snapshot snap;
+  mf_adam_mod_save(&snap, fill_mod_index);
+  rc = mf_cuda_submit_subphase_direct_locked(context_index, context, fill_func_index, fill_func_gen,
+                                             fill_mod_index, fill_mod_gen, stream, per_thread,
+                                             &sp);
+  mf_adam_mod_restore(&snap);
+  if (rc != CUDA_SUCCESS) {
+    return rc;
+  }
+  mf_const_one_ready_ptr = buf;
+  mf_const_one_ready_remote_id = slot->remote_id;
+  mf_const_one_ready_remote_gen = slot->remote_gen;
+  mf_const_one_ready_ctx_index = context_index;
+  mf_const_one_ready_ctx_gen = context->generation;
+  mf_const_one_ready_mem_gen = slot->mem_gen;
+  mf_const_one_ready_runtime_ctx = slot->runtime_ctx;
+  *out_ptr = buf;
+  return CUDA_SUCCESS;
+}
+
+static int mf_lazy_fill1f_try_defer_locked(uint32_t context_index, mf_cuda_object* context,
+                                           uint32_t func_index, uint32_t func_gen,
+                                           uint32_t mod_index, uint32_t mod_gen, CUstream stream,
+                                           uint32_t per_thread, uint64_t dst_ptr, uint32_t n_u32,
+                                           uint32_t val_u32) {
+  if (val_u32 != UINT32_C(0x3f800000) || n_u32 != UINT32_C(1) || stream != (CUstream)0 ||
+      atomic_load_explicit(&mf_cuda_global.active_graph_captures, memory_order_acquire) !=
+          UINT32_C(0) ||
+      (dst_ptr & UINT64_C(3)) != UINT64_C(0) || mf_adam_ph.step_count != UINT32_C(0)) {
+    return 0;
+  }
+  mf_cuda_object* dm = (mf_cuda_object*)0;
+  uint64_t doff = UINT64_C(0);
+  if (mf_cuda_memory_locked((CUdeviceptr)dst_ptr, (size_t)4, &dm, &doff) != CUDA_SUCCESS ||
+      dm == (mf_cuda_object*)0 || dm->owner_context != context_index ||
+      dm->host_ptr != (void*)0 ||
+      (dm->flags & (MF_CUDA_MEMORY_FLAG_MANAGED | MF_CUDA_MEMORY_FLAG_HOST_PINNED |
+                    MF_CUDA_MEMORY_FLAG_HOST_REGISTERED)) != UINT32_C(0)) {
+    return 0;
+  }
+  if (mf_lazy_fill1f.active != UINT32_C(0)) {
+    if (mf_lazy_fill1f.ctx_index == context_index &&
+        mf_lazy_fill1f.ctx_gen == context->generation && mf_lazy_fill1f.addr == dst_ptr) {
+      mf_lazy_fill1f.active = UINT32_C(0);
+      mf_adam_ph_update_flags();
+    } else {
+      const CUresult mrc = mf_lazy_fill1f_materialize_locked(context_index, context);
+      if (mrc != CUDA_SUCCESS) {
+        return 0;
+      }
+    }
+  }
+  if (mf_adam_ph_has_lazy() != 0) {
+    const uint32_t k_f[1] = {0};
+    const uint32_t r_f[1] = {UINT32_C(1)};
+    const CUresult lrc = mf_adam_ph_check_lazy_for_launch_locked(
+        context_index, context, UINT32_C(1), k_f, &dm, &doff, r_f, UINT32_C(1), UINT32_C(4),
+        UINT32_C(4), UINT32_C(1), UINT32_C(0), UINT32_C(1), mod_index);
+    if (lrc != CUDA_SUCCESS) {
+      return 0;
+    }
+  }
+  mf_lazy_fill1f.active = UINT32_C(1);
+  mf_lazy_fill1f.ctx_index = context_index;
+  mf_lazy_fill1f.ctx_gen = context->generation;
+  mf_lazy_fill1f.func_index = func_index;
+  mf_lazy_fill1f.func_gen = func_gen;
+  mf_lazy_fill1f.mod_index = mod_index;
+  mf_lazy_fill1f.mod_gen = mod_gen;
+  mf_lazy_fill1f.stream = stream;
+  mf_lazy_fill1f.per_thread = per_thread;
+  mf_lazy_fill1f.addr = dst_ptr;
+  mf_adam_ph_update_flags();
+  return 1;
+}
+
 static CUresult mf_lazy_nll_materialize_locked(uint32_t context_index, mf_cuda_object* context) {
   if (mf_lazy_nll.active == UINT32_C(0)) {
     return CUDA_SUCCESS;
@@ -8236,6 +8413,10 @@ CUresult mf_cuda_adam_ph_flush_all_locked(uint32_t context_index, mf_cuda_object
   CUresult rc3 = mf_lp_sc_materialize_all_locked(context_index, context);
   CUresult rc4 = mf_zslice_materialize_all_locked(context_index, context);
   CUresult rc5 = mf_lazy_nll_materialize_locked(context_index, context);
+  CUresult rc5b = mf_lazy_fill1f_materialize_locked(context_index, context);
+  if (rc5 == CUDA_SUCCESS && rc5b != CUDA_SUCCESS) {
+    rc5 = rc5b;
+  }
   CUresult rc6 = mf_lazy_cast16_materialize_locked(context_index, context);
   CUresult rc7 = mf_lazy_add_materialize_locked(context_index, context);
   CUresult rc8 = mf_lazy_qkv_materialize_locked(context_index, context);
@@ -8414,6 +8595,25 @@ CUresult mf_cuda_adam_ph_sync_copy_locked(uint32_t context_index, mf_cuda_object
       mf_adam_ph_update_flags();
     } else if (rd_dst != 0 || wr_dst != 0 || wr_src != 0) {
       const CUresult rc = mf_lazy_cast16_materialize_locked(context_index, context);
+      if (first_err == CUDA_SUCCESS && rc != CUDA_SUCCESS) {
+        first_err = rc;
+      }
+    }
+  }
+  if (mf_lazy_fill1f.active != UINT32_C(0) && bytes > UINT64_C(0)) {
+    const int rd_f1 =
+        (direction != MF_CUDA_COPY_H2D &&
+         mf_adam_ranges_overlap(src_addr, bytes, mf_lazy_fill1f.addr, UINT64_C(4)) != 0);
+    const int wr_f1 =
+        (direction != MF_CUDA_COPY_D2H &&
+         mf_adam_ranges_overlap(dst_addr, bytes, mf_lazy_fill1f.addr, UINT64_C(4)) != 0);
+    if (wr_f1 != 0 && rd_f1 == 0 && dst_addr <= mf_lazy_fill1f.addr &&
+        dst_addr <= UINT64_MAX - bytes && mf_lazy_fill1f.addr <= UINT64_MAX - UINT64_C(4) &&
+        dst_addr + bytes >= mf_lazy_fill1f.addr + UINT64_C(4)) {
+      mf_lazy_fill1f.active = UINT32_C(0);
+      mf_adam_ph_update_flags();
+    } else if (rd_f1 != 0 || wr_f1 != 0) {
+      const CUresult rc = mf_lazy_fill1f_materialize_locked(context_index, context);
       if (first_err == CUDA_SUCCESS && rc != CUDA_SUCCESS) {
         first_err = rc;
       }
@@ -8639,6 +8839,11 @@ CUresult mf_cuda_adam_ph_on_free_locked(uint32_t context_index, mf_cuda_object* 
       }
     }
   }
+  if (mf_lazy_fill1f.active != UINT32_C(0) &&
+      mf_adam_ranges_overlap(addr, bytes, mf_lazy_fill1f.addr, UINT64_C(4)) != 0) {
+    mf_lazy_fill1f.active = UINT32_C(0);
+    mf_adam_ph_update_flags();
+  }
   if (mf_lazy_add.active != UINT32_C(0)) {
     const uint64_t ab = (uint64_t)mf_lazy_add.elem_count * UINT64_C(4);
     if (mf_adam_ranges_overlap(addr, bytes, mf_lazy_add.dst_f32, ab) != 0) {
@@ -8710,6 +8915,7 @@ static CUresult mf_adam_ph_check_lazy_for_launch_locked(
   if (mf_adam_ph.lazy_count == UINT32_C(0) && mf_lp_sc.count == UINT32_C(0) &&
       mf_lp_vec.active == UINT32_C(0) && mf_zslice.count == UINT32_C(0) &&
       mf_lazy_nll.active == UINT32_C(0) && mf_lazy_cast16.active == UINT32_C(0) &&
+      mf_lazy_fill1f.active == UINT32_C(0) &&
       mf_lazy_add.active == UINT32_C(0) && mf_lazy_qkv.active == UINT32_C(0) &&
       mf_lazy_norm_count == UINT32_C(0) && mf_lazy_norm_bwd.active == UINT32_C(0) &&
       mf_cg_lp.state == MF_CG_LP_IDLE && mf_cg_mul.active == UINT32_C(0) &&
@@ -9128,6 +9334,57 @@ static CUresult mf_adam_ph_check_lazy_for_launch_locked(
       }
     } else if (full_discard != 0) {
       mf_lazy_cast16.active = UINT32_C(0);
+    }
+  }
+  if (mf_lazy_fill1f.active != UINT32_C(0)) {
+    int full_discard = 0;
+    int need_mat = 0;
+    for (uint32_t bi = UINT32_C(0); bi < buf_count; ++bi) {
+      if (kinds[bi] != UINT32_C(0) || memories[bi] == (mf_cuda_object*)0) {
+        continue;
+      }
+      const uint64_t eb = (bi == UINT32_C(0)) ? (uint64_t)out_elem_sz : (uint64_t)in_elem_sz;
+      const uint32_t re = req_elems[bi] != UINT32_C(0) ? req_elems[bi] : elem_count;
+      const uint64_t b_addr = memories[bi]->address + offsets[bi];
+      const uint64_t b_bytes = (uint64_t)re * eb;
+      const int is_w = ((write_mask >> bi) & UINT32_C(1)) != UINT32_C(0);
+      if (mf_adam_ranges_overlap(b_addr, b_bytes, mf_lazy_fill1f.addr, UINT64_C(4)) != 0) {
+        int other_alias = 0;
+        for (uint32_t bj = UINT32_C(0); bj < buf_count; ++bj) {
+          if (bj == bi || kinds[bj] != UINT32_C(0) || memories[bj] == (mf_cuda_object*)0) {
+            continue;
+          }
+          const uint64_t oeb = (bj == UINT32_C(0)) ? (uint64_t)out_elem_sz : (uint64_t)in_elem_sz;
+          const uint32_t ore = req_elems[bj] != UINT32_C(0) ? req_elems[bj] : elem_count;
+          if (mf_adam_ranges_overlap(memories[bj]->address + offsets[bj],
+                                     (uint64_t)ore * oeb, mf_lazy_fill1f.addr, UINT64_C(4)) != 0) {
+            other_alias = 1;
+            break;
+          }
+        }
+        if (is_w != 0 && output_read == UINT32_C(0) && other_alias == 0 && bi < UINT32_C(32) &&
+            ((overwrite_all_mask >> bi) & UINT32_C(1)) != UINT32_C(0) &&
+            b_addr <= mf_lazy_fill1f.addr && b_addr <= UINT64_MAX - b_bytes &&
+            mf_lazy_fill1f.addr <= UINT64_MAX - UINT64_C(4) &&
+            b_addr + b_bytes >= mf_lazy_fill1f.addr + UINT64_C(4)) {
+          full_discard = 1;
+        } else {
+          need_mat = 1;
+          break;
+        }
+      }
+    }
+    if (need_mat != 0) {
+      if (did_emit == 0) {
+        mf_adam_mod_save(&snap, incoming_mod_index);
+        did_emit = 1;
+      }
+      const CUresult rc = mf_lazy_fill1f_materialize_locked(context_index, context);
+      if (first_err == CUDA_SUCCESS && rc != CUDA_SUCCESS) {
+        first_err = rc;
+      }
+    } else if (full_discard != 0) {
+      mf_lazy_fill1f.active = UINT32_C(0);
     }
   }
   if (mf_lazy_add.active != UINT32_C(0)) {
@@ -18615,12 +18872,13 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
                   if (frc_fa == CUDA_SUCCESS &&
                       (mf_lp_sc.count > UINT32_C(0) || mf_lp_vec.active != UINT32_C(0) ||
                        mf_lazy_nll.active != UINT32_C(0) || mf_lazy_cast16.active != UINT32_C(0) ||
+                       mf_lazy_fill1f.active != UINT32_C(0) ||
                        mf_lazy_add.active != UINT32_C(0) || mf_lazy_qkv.active != UINT32_C(0) ||
                        mf_lazy_norm_count != UINT32_C(0) ||
                        mf_lazy_norm_bwd.active != UINT32_C(0) ||
                        mf_cg_res.active != UINT32_C(0))) {
                     const uint64_t ep[3] = {mt_adam_lr_ptr, mt_adam_gs_ptr, mt_adam_fi_ptr};
-                    int hit_sc = 0, hit_cg = 0, hit_nll = 0, hit_c16 = 0;
+                    int hit_sc = 0, hit_cg = 0, hit_nll = 0, hit_c16 = 0, hit_f1f = 0;
                     int hit_add = 0, hit_qkv = 0, hit_ln = 0, hit_lnb = 0;
                     const uint64_t nll_b =
                         mf_lazy_nll.active != UINT32_C(0)
@@ -18690,6 +18948,10 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
                                                      (uint64_t)mf_lazy_cast16.elem_count *
                                                          UINT64_C(2)) != 0))) {
                           hit_c16 = 1;
+                        }
+                        if (mf_lazy_fill1f.active != UINT32_C(0) &&
+                            mf_adam_ranges_overlap(ra, rl, mf_lazy_fill1f.addr, UINT64_C(4)) != 0) {
+                          hit_f1f = 1;
                         }
                         if (mf_lazy_add.active != UINT32_C(0) &&
                             (mf_adam_ranges_overlap(ra, rl, mf_lazy_add.dst_f32, add_b) != 0 ||
@@ -18769,6 +19031,18 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
                     }
                     if (hit_c16 != 0 && frc_fa == CUDA_SUCCESS) {
                       frc_fa = mf_lazy_cast16_materialize_locked(context_index, context);
+                    }
+                    if (mf_lazy_fill1f.active != UINT32_C(0)) {
+                      for (uint32_t ei = UINT32_C(0); ei < UINT32_C(3); ++ei) {
+                        if (ep[ei] != UINT64_C(0) &&
+                            mf_adam_ranges_overlap(ep[ei], UINT64_C(4), mf_lazy_fill1f.addr,
+                                                   UINT64_C(4)) != 0) {
+                          hit_f1f = 1;
+                        }
+                      }
+                    }
+                    if (hit_f1f != 0 && frc_fa == CUDA_SUCCESS) {
+                      frc_fa = mf_lazy_fill1f_materialize_locked(context_index, context);
                     }
                     if (hit_add != 0 && frc_fa == CUDA_SUCCESS) {
                       frc_fa = mf_lazy_add_materialize_locked(context_index, context);
@@ -20635,6 +20909,16 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
       }
       module_record = &mf_cuda_global.modules[function_record->aux];
       if (mf_zslice_try_defer_fill_locked(context_index, context, function_index,
+                                          function_record->generation, function_record->aux,
+                                          module_record->generation, stream, per_thread_default,
+                                          (uint64_t)normalized_pointers[0],
+                                          normalized_element_count,
+                                          (uint32_t)normalized_scalars[2]) != 0) {
+        mf_cuda_queue_unlock();
+        return CUDA_SUCCESS;
+      }
+      if (is_16b_fill == 0 && is_i64_fill == 0 &&
+          mf_lazy_fill1f_try_defer_locked(context_index, context, function_index,
                                           function_record->generation, function_record->aux,
                                           module_record->generation, stream, per_thread_default,
                                           (uint64_t)normalized_pointers[0],
@@ -35986,11 +36270,21 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
             p2 = mf_lazy_cast16.src_16b;
           }
         }
+        CUdeviceptr nll_w_arg = (CUdeviceptr)p4;
+        if (has_w == 0) {
+          /* Avoid aliasing unused dummy weights(arg4) to loss(arg0) so lazy-fill1f
+             full-overwrite discard on arg0/arg1 sees other_alias == 0. */
+          result = mf_cuda_bn_scratch_locked(context_index, context, (size_t)16, &nll_w_arg);
+          if (result != CUDA_SUCCESS) {
+            mf_cuda_queue_unlock();
+            return result;
+          }
+        }
         normalized_pointers[0] = (CUdeviceptr)p0;
         normalized_pointers[1] = (CUdeviceptr)p1;
         normalized_pointers[2] = (CUdeviceptr)p2;
         normalized_pointers[3] = (CUdeviceptr)p3;
-        normalized_pointers[4] = (CUdeviceptr)(has_w != 0 ? p4 : p0);
+        normalized_pointers[4] = nll_w_arg;
         normalized_buffer_element_counts[0] = use_bit6_fwd != 0 ? UINT32_C(2) : UINT32_C(1);
         normalized_buffer_element_counts[1] = use_bit6_fwd != 0 ? UINT32_C(2) : UINT32_C(1);
         normalized_buffer_element_counts[2] = nframe * nclasses;
@@ -36000,6 +36294,10 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
                               : (has_w != 0 ? nclasses : UINT32_C(1));
         normalized_write_mask = UINT32_C(3);
         normalized_output_read = UINT32_C(0);
+        if (p0 != p1 && p0 != p2 && p0 != p3 && p1 != p2 && p1 != p3 &&
+            p0 != (uint64_t)nll_w_arg && p1 != (uint64_t)nll_w_arg) {
+          normalized_overwrite_all_mask = UINT32_C(3);
+        }
         grid_x = UINT32_C(1);
       } else {
         int32_t nf32 = 0, nc32 = 0;
@@ -36015,6 +36313,29 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
         nframe = (uint32_t)nf32;
         nclasses = (uint32_t)nc32;
         ignore_u32 = (uint32_t)(int32_t)ign64;
+        /* Substitute deferred fill(1.0f) grad_out with the persistent read-only 1.0f device
+           constant buffer so cross_entropy backward drops the 1-float fill-i32 launch. */
+        if (is_nll_16b == 0 && mf_lazy_fill1f.active != UINT32_C(0) && stream == (CUstream)0 &&
+            atomic_load_explicit(&mf_cuda_global.active_graph_captures, memory_order_acquire) ==
+                UINT32_C(0) &&
+            mf_lazy_fill1f.ctx_index == context_index &&
+            mf_lazy_fill1f.ctx_gen == context->generation && p1 == mf_lazy_fill1f.addr &&
+            mf_adam_ranges_overlap(p0, (uint64_t)nframe * (uint64_t)nclasses * UINT64_C(4),
+                                   mf_lazy_fill1f.addr, UINT64_C(4)) == 0 &&
+            mf_adam_ranges_overlap(p2, (uint64_t)nframe * UINT64_C(8), mf_lazy_fill1f.addr,
+                                   UINT64_C(4)) == 0 &&
+            mf_adam_ranges_overlap(p4, UINT64_C(4), mf_lazy_fill1f.addr, UINT64_C(4)) == 0 &&
+            (has_w == 0 || mf_adam_ranges_overlap(p3, (uint64_t)nclasses * UINT64_C(4),
+                                                  mf_lazy_fill1f.addr, UINT64_C(4)) == 0)) {
+          CUdeviceptr one_ptr = (CUdeviceptr)0;
+          if (mf_cuda_const_one_buf_locked(context_index, context, mf_lazy_fill1f.func_index,
+                                           mf_lazy_fill1f.func_gen, mf_lazy_fill1f.mod_index,
+                                           mf_lazy_fill1f.mod_gen, stream, per_thread_default,
+                                           &one_ptr) == CUDA_SUCCESS &&
+              one_ptr != (CUdeviceptr)0) {
+            p1 = (uint64_t)one_ptr;
+          }
+        }
         /* Defer nll_loss_backward_reduce_2d (f32/bf16/f16, weighted or unweighted) so a
            following cast(f32->16b) and/or log_softmax_backward_data fuses directly into
            general-nll-loss-{f32,bf16} bit5 (| bit6 when AMP). */

@@ -23030,6 +23030,141 @@ int main(void) {
                 }
                 MF_TEST_REQUIRE(cuLibraryUnload(lib_587) == CUDA_SUCCESS, 587);
               }
+              /* Check 588: mf_lazy_fill1f defers 1-float fill(1.0f), substitutes const_one_buf
+                 into nll_loss_backward_reduce_2d (both deferred and direct), discards on
+                 overwrite/free, and materializes exact 0x3f800000 on DtoH read. */
+              {
+                static const char kPtx588[] =
+                    ".version 7.0\n.target sm_70\n.address_size 64\n"
+                    ".visible .entry _ZN2at6native29vectorized_elementwise_kernelILi4ENS0_11FillFunctorIfEENS_6detail5ArrayIPcLi1EEEEEviT0_T1_() { ret; }\n";
+                CUlibrary lib_588 = (CUlibrary)0;
+                CUmodule mod_588 = (CUmodule)0;
+                CUfunction fn_fill88 = (CUfunction)0;
+                CUdeviceptr d_go88 = (CUdeviceptr)0, d_dx88 = (CUdeviceptr)0;
+                CUdeviceptr d_tgt88 = (CUdeviceptr)0, d_tw88 = (CUdeviceptr)0;
+                MF_TEST_REQUIRE(
+                    cuLibraryLoadData(&lib_588, kPtx588, (CUjit_option*)0, (void**)0, 0U,
+                                      (CUjit_option*)0, (void**)0, 0U) == CUDA_SUCCESS &&
+                        cuLibraryGetModule(&mod_588, lib_588) == CUDA_SUCCESS &&
+                        cuModuleGetFunction(
+                            &fn_fill88, mod_588,
+                            "_ZN2at6native29vectorized_elementwise_kernelILi4ENS0_11FillFunctorIfEENS_6detail5ArrayIPcLi1EEEEEviT0_T1_") ==
+                            CUDA_SUCCESS &&
+                        cuMemAlloc_v2(&d_go88, 64U) == CUDA_SUCCESS &&
+                        cuMemAlloc_v2(&d_dx88, 64U * 4U * 16U) == CUDA_SUCCESS &&
+                        cuMemAlloc_v2(&d_tgt88, 64U * 8U) == CUDA_SUCCESS &&
+                        cuMemAlloc_v2(&d_tw88, 64U) == CUDA_SUCCESS,
+                    588);
+                uint32_t n1_88 = 1U, f1 = UINT32_C(0x3f800000), f2 = UINT32_C(0x40000000);
+                void* p_d1[1] = {(void*)(uintptr_t)d_go88};
+                void* p_fill1[3] = {&n1_88, &f1, p_d1};
+                void* p_fill2[3] = {&n1_88, &f2, p_d1};
+                uint64_t pdx = (uint64_t)d_dx88, pgo = (uint64_t)d_go88;
+                uint64_t ptgt = (uint64_t)d_tgt88, pnull = 0ULL, ptw = (uint64_t)d_tw88;
+                uint8_t sa = 1U;
+                int32_t nf_s = 16, nc_s = 32, pad0 = 0;
+                int64_t ign = -100;
+                void* p_nll_s[10] = {&pdx, &pgo, &ptgt, &pnull, &ptw,
+                                     &sa,  &nf_s, &nc_s, &pad0, &ign};
+                /* (a) Defer fill(1.0f): 0 registrations. */
+                const uint32_t reg0 =
+                    atomic_load_explicit(&fixture.argument_register_calls, memory_order_acquire);
+                MF_TEST_REQUIRE(cuLaunchKernel(fn_fill88, 1U, 1U, 1U, 128U, 1U, 1U, 0U,
+                                               (CUstream)0, p_fill1, (void**)0) == CUDA_SUCCESS &&
+                                    cuStreamSynchronize((CUstream)0) == CUDA_SUCCESS &&
+                                    atomic_load_explicit(&fixture.argument_register_calls,
+                                                         memory_order_acquire) == reg0,
+                                588);
+                /* (b) First direct nll_bwd initializes const_one_buf once (1 fill + 1 nll). */
+                MF_TEST_REQUIRE(cuLaunchKernel(fn_nll_rb_f32, 1U, 1U, 1U, 32U, 1U, 1U, 0U,
+                                               (CUstream)0, p_nll_s, (void**)0) == CUDA_SUCCESS &&
+                                    atomic_load_explicit(&fixture.argument_register_calls,
+                                                         memory_order_acquire) ==
+                                        reg0 + UINT32_C(2),
+                                588);
+                mf_argument_block_header_v1 h88;
+                mf_argument_entry_v1 e88[16];
+                MF_TEST_REQUIRE(mf_test_copy_latest_arg_block(&fixture, &h88, e88) != 0 &&
+                                    h88.entry_count == UINT32_C(9),
+                                588);
+                const uint64_t one_oid = e88[2].object_id;
+                /* (c) Second step: fill(1.0f) + nll_bwd hits arg_cache with 0 new registrations. */
+                const uint32_t reg1 =
+                    atomic_load_explicit(&fixture.argument_register_calls, memory_order_acquire);
+                MF_TEST_REQUIRE(cuLaunchKernel(fn_fill88, 1U, 1U, 1U, 128U, 1U, 1U, 0U,
+                                               (CUstream)0, p_fill1, (void**)0) == CUDA_SUCCESS &&
+                                    cuLaunchKernel(fn_nll_rb_f32, 1U, 1U, 1U, 32U, 1U, 1U, 0U,
+                                                   (CUstream)0, p_nll_s,
+                                                   (void**)0) == CUDA_SUCCESS &&
+                                    cuStreamSynchronize((CUstream)0) == CUDA_SUCCESS &&
+                                    atomic_load_explicit(&fixture.argument_register_calls,
+                                                         memory_order_acquire) == reg1 &&
+                                    one_oid != UINT64_C(0),
+                                588);
+                /* (d) DtoH read of d_go88 materializes fill-i32(d_go88, 0x3f800000, 1). */
+                uint32_t host_go = 0U;
+                MF_TEST_REQUIRE(cuMemcpyDtoH_v2(&host_go, d_go88, 4U) == CUDA_SUCCESS &&
+                                    atomic_load_explicit(&fixture.argument_register_calls,
+                                                         memory_order_acquire) ==
+                                        reg1 + UINT32_C(1) &&
+                                    mf_test_copy_latest_arg_block(&fixture, &h88, e88) != 0 &&
+                                    h88.entry_count == UINT32_C(4) &&
+                                    e88[0].object_id != one_oid &&
+                                    e88[2].value == UINT64_C(0x3f800000) &&
+                                    e88[3].value == UINT64_C(1),
+                                588);
+                /* (e) fill(1.0f) followed by non-1.0f fill(2.0f) discards 1.0f and runs only 2.0f. */
+                const uint32_t reg2 =
+                    atomic_load_explicit(&fixture.argument_register_calls, memory_order_acquire);
+                MF_TEST_REQUIRE(cuLaunchKernel(fn_fill88, 1U, 1U, 1U, 128U, 1U, 1U, 0U,
+                                               (CUstream)0, p_fill1, (void**)0) == CUDA_SUCCESS &&
+                                    atomic_load_explicit(&fixture.argument_register_calls,
+                                                         memory_order_acquire) == reg2 &&
+                                    cuLaunchKernel(fn_fill88, 1U, 1U, 1U, 128U, 1U, 1U, 0U,
+                                                   (CUstream)0, p_fill2,
+                                                   (void**)0) == CUDA_SUCCESS &&
+                                    atomic_load_explicit(&fixture.argument_register_calls,
+                                                         memory_order_acquire) ==
+                                        reg2 + UINT32_C(1) &&
+                                    mf_test_copy_latest_arg_block(&fixture, &h88, e88) != 0 &&
+                                    e88[2].value == UINT64_C(0x40000000),
+                                588);
+                /* (f) fill(1.0f) followed by unweighted nll_fwd overwriting loss(arg0) discards
+                   without materializing fill-i32 (no dummy arg4 alias to arg0). */
+                {
+                  int64_t nf64_88 = 16, nc64_88 = 32;
+                  void* p_nf88[10] = {&pgo, &ptw, &pdx, &ptgt, &pnull,
+                                      &sa,  &nf64_88, &nc64_88, &ign, &ign};
+                  const uint32_t reg_nf =
+                      atomic_load_explicit(&fixture.argument_register_calls, memory_order_acquire);
+                  MF_TEST_REQUIRE(cuLaunchKernel(fn_fill88, 1U, 1U, 1U, 128U, 1U, 1U, 0U,
+                                                 (CUstream)0, p_fill1, (void**)0) == CUDA_SUCCESS &&
+                                      cuLaunchKernel(fn_nll_f_f32, 1U, 1U, 1U, 128U, 1U, 1U, 0U,
+                                                     (CUstream)0, p_nf88,
+                                                     (void**)0) == CUDA_SUCCESS &&
+                                      atomic_load_explicit(&fixture.argument_register_calls,
+                                                           memory_order_acquire) ==
+                                          reg_nf + UINT32_C(1) &&
+                                      mf_test_copy_latest_arg_block(&fixture, &h88, e88) != 0 &&
+                                      h88.entry_count == UINT32_C(9) &&
+                                      e88[4].object_id != e88[0].object_id,
+                                  588);
+                }
+                /* (g) fill(1.0f) followed by cuMemFree discards without launch. */
+                const uint32_t reg3 =
+                    atomic_load_explicit(&fixture.argument_register_calls, memory_order_acquire);
+                MF_TEST_REQUIRE(cuLaunchKernel(fn_fill88, 1U, 1U, 1U, 128U, 1U, 1U, 0U,
+                                               (CUstream)0, p_fill1, (void**)0) == CUDA_SUCCESS &&
+                                    cuMemFree_v2(d_go88) == CUDA_SUCCESS &&
+                                    atomic_load_explicit(&fixture.argument_register_calls,
+                                                         memory_order_acquire) == reg3,
+                                588);
+                MF_TEST_REQUIRE(cuMemFree_v2(d_dx88) == CUDA_SUCCESS &&
+                                    cuMemFree_v2(d_tgt88) == CUDA_SUCCESS &&
+                                    cuMemFree_v2(d_tw88) == CUDA_SUCCESS &&
+                                    cuLibraryUnload(lib_588) == CUDA_SUCCESS,
+                                588);
+              }
             }
             MF_TEST_REQUIRE(cuMemFree_v2(dw_b) == CUDA_SUCCESS &&
                                 cuMemFree_v2(dw_a) == CUDA_SUCCESS &&
