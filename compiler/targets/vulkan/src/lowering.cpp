@@ -9092,7 +9092,8 @@ std::string build_general_gemm_f16_coopmat_spirv_mlir(const compiler::Kernel& ke
     if (is_tb) {
       out << "        %" << lp << "_ir3 = spirv.BitwiseAnd %in_col, %c3 : i32\n";
     } else if (is_ta) {
-      out << "        %" << lp << "_ir3 = spirv.BitwiseAnd %in_row, %c3 : i32\n";
+      out << "        %" << lp << "_ir3_0 = spirv.BitwiseAnd %in_row, %c3 : i32\n"
+          << "        %" << lp << "_ir3 = spirv.Select %rb_full, %c0, %" << lp << "_ir3_0 : i1, i32\n";
     } else {
       out << "        %" << lp << "_ksrc = spirv.Select %nt_ge32, %in_col, %in_row : i1, i32\n"
           << "        %" << lp << "_ir3 = spirv.BitwiseAnd %" << lp << "_ksrc, %c3 : i32\n";
@@ -57848,6 +57849,19 @@ std::string build_general_softmax_spirv_mlir(const compiler::Kernel& kernel, boo
               << "            %on_c6143 = spirv.Constant 6143 : i32\n"
               << "            %on_c6144 = spirv.Constant 6144 : i32\n"
               << "            %on_c6400 = spirv.Constant 6400 : i32\n"
+              << "            %on_c2048x = spirv.Constant 2048 : i32\n"
+              << "            %on_c4096x = spirv.Constant 4096 : i32\n"
+              << "            %on_w0b = spirv.BitwiseAnd %wid, %c1 : i32\n"
+              << "            %on_w0 = spirv.INotEqual %on_w0b, %c0 : i32\n"
+              << "            %on_w1b = spirv.BitwiseAnd %wid, %c2 : i32\n"
+              << "            %on_w1 = spirv.INotEqual %on_w1b, %c0 : i32\n"
+              << "            %on_sb0 = spirv.Select %on_w0, %on_c2048x, %c0 : i1, i32\n"
+              << "            %on_sb1t = spirv.Select %on_w0, %c0, %on_c2048x : i1, i32\n"
+              << "            %on_sb1 = spirv.Select %on_w1, %on_c4096x, %on_sb1t : i1, i32\n"
+              << "            %on_sb2 = spirv.Select %on_w1, %on_sb1t, %on_c4096x : i1, i32\n"
+              << "            %on_vsc0 = spirv.IAdd %on_vstart, %on_sb0 : i32\n"
+              << "            %on_vsc1 = spirv.IAdd %on_vstart, %on_sb1 : i32\n"
+              << "            %on_vsc2 = spirv.IAdd %on_vstart, %on_sb2 : i32\n"
               << "            %on_is_f48 = spirv.UGreaterThanEqual %on_vcnt, %on_c6144 : i32\n"
               << "            %on_ge6143 = spirv.UGreaterThanEqual %on_vcnt, %on_c6143 : i32\n"
               << "            %on_le6400 = spirv.ULessThanEqual %on_vcnt, %on_c6400 : i32\n"
@@ -57874,6 +57888,11 @@ std::string build_general_softmax_spirv_mlir(const compiler::Kernel& kernel, boo
             if (pfx == "gr") {
               out << "                %" << p << "_jr = spirv.BitwiseXor %" << p << "_j, %on_rxor : i32\n"
                   << "                %" << p << "_idx = spirv.IAdd %on_vstart, %" << p << "_jr : i32\n";
+            } else if (pfx == "f48") {
+              const char* const vsc = (k < 16) ? "%on_vsc0" : ((k < 32) ? "%on_vsc1" : "%on_vsc2");
+              out << "                %" << p << "_loff = spirv.Constant " << ((k % 16) * 128) << " : i32\n"
+                  << "                %" << p << "_lj = spirv.IAdd %tid, %" << p << "_loff : i32\n"
+                  << "                %" << p << "_idx = spirv.IAdd " << vsc << ", %" << p << "_lj : i32\n";
             } else {
               out << "                %" << p << "_idx = spirv.IAdd %on_vstart, %" << p << "_j : i32\n";
             }
@@ -58295,7 +58314,10 @@ std::string build_general_softmax_spirv_mlir(const compiler::Kernel& kernel, boo
               << "              %vc_nrm_l2 = spirv.FMul %vc_nrm, %log2e_f : f32\n"
               << "              %vc_lse_l2 = spirv.FMul %vc_lse, %log2e_f : f32\n"
               << "              %vc_bias_l2 = spirv.FSub %vc_nrm_l2, %vc_lse_l2 : f32\n"
-              << "              %vc_vbase = spirv.IAdd %on_vstart, %tid : i32\n";
+              << "              %vc_vbase = spirv.IAdd %on_vstart, %tid : i32\n"
+              << "              %vc_vbc0 = spirv.IAdd %vc_vbase, %on_sb0 : i32\n"
+              << "              %vc_vbc1 = spirv.IAdd %vc_vbase, %on_sb1 : i32\n"
+              << "              %vc_vbc2 = spirv.IAdd %vc_vbase, %on_sb2 : i32\n";
           if (is_bf16) {
             // If any element in the row was NaN/sNaN, vc_esum is NaN: fill canonical qNaN (0x7fc0)
             // so RADV ieee_mode=0 cannot leak unquieted sNaN payload bits in vclgk.
@@ -58439,6 +58461,10 @@ std::string build_general_softmax_spirv_mlir(const compiler::Kernel& kernel, boo
             if (pk.rfind("vcmk", 0) == 0) {
               out << "                  %" << pk << "_offr = spirv.BitwiseXor %" << pk << "_off, %on_rxor : i32\n"
                   << "                  %" << pk << "_di = spirv.IAdd %vc_vbase, %" << pk << "_offr : i32\n";
+            } else if (k < 48) {
+              const char* const vbc = (k < 16) ? "%vc_vbc0" : ((k < 32) ? "%vc_vbc1" : "%vc_vbc2");
+              out << "                  %" << pk << "_loff = spirv.Constant " << ((k % 16) * 128) << " : i32\n"
+                  << "                  %" << pk << "_di = spirv.IAdd " << vbc << ", %" << pk << "_loff : i32\n";
             } else {
               out << "                  %" << pk << "_di = spirv.IAdd %vc_vbase, %" << pk << "_off : i32\n";
             }
