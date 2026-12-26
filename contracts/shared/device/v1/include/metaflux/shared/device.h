@@ -230,6 +230,16 @@ typedef int32_t mf_shared_status_v1;
 #define MF_ARGUMENT_BLOCK_FLAG_COPY_REGION_V1 UINT32_C(2)
 #define MF_ARGUMENT_BLOCK_KNOWN_FLAGS_V1                                                           \
   (MF_ARGUMENT_BLOCK_FLAG_LAUNCH_DIMENSIONS_XY_V1 | MF_ARGUMENT_BLOCK_FLAG_COPY_REGION_V1)
+#define MF_ARGUMENT_BLOCK_FLAG_BDA_TABLE_V1 UINT32_C(4)
+#define MF_ARGUMENT_BLOCK_EXTENDED_FLAGS_V1                                                        \
+  (MF_ARGUMENT_BLOCK_KNOWN_FLAGS_V1 | MF_ARGUMENT_BLOCK_FLAG_BDA_TABLE_V1)
+#define MF_SHARED_BDA_TABLE_MAGIC_V1 UINT32_C(0x3142464d)
+
+#define MF_BDA_TABLE_ACCESS_READ_V1 UINT32_C(1)
+#define MF_BDA_TABLE_ACCESS_WRITE_V1 UINT32_C(2)
+#define MF_BDA_TABLE_ACCESS_DISCARD_V1 UINT32_C(4)
+#define MF_BDA_TABLE_ACCESS_KNOWN_FLAGS_V1                                                         \
+  (MF_BDA_TABLE_ACCESS_READ_V1 | MF_BDA_TABLE_ACCESS_WRITE_V1 | MF_BDA_TABLE_ACCESS_DISCARD_V1)
 #define MF_ARGUMENT_BLOCK_LAUNCH_GRID_X_INDEX_V1 UINT32_C(0)
 #define MF_ARGUMENT_BLOCK_LAUNCH_GRID_Y_INDEX_V1 UINT32_C(1)
 #define MF_ARGUMENT_BLOCK_LAUNCH_BLOCK_X_INDEX_V1 UINT32_C(2)
@@ -286,6 +296,33 @@ typedef struct mf_argument_entry_v1 {
   uint64_t object_generation;
   uint64_t value;
 } mf_argument_entry_v1;
+
+/* Trailing eviction-safe BDA descriptor patch table (v1).
+ * Present when (mf_argument_block_header_v1.flags & MF_ARGUMENT_BLOCK_FLAG_BDA_TABLE_V1) != 0:
+ *   [0 .. 64):                               mf_argument_block_header_v1
+ *   [64 .. 64 + entry_count * 32):           mf_argument_entry_v1[entry_count]
+ *   [table_off .. table_off + 32):           mf_bda_table_header_v1
+ *   [table_off + 32 .. total_size):          mf_bda_table_entry_v1[bda_header.entry_count]
+ * May be combined with MF_ARGUMENT_BLOCK_FLAG_LAUNCH_DIMENSIONS_XY_V1 (0x5).
+ * Mutually exclusive with MF_ARGUMENT_BLOCK_FLAG_COPY_REGION_V1 (0x2). */
+typedef struct mf_bda_table_header_v1 {
+  uint32_t magic;
+  uint32_t abi_version;
+  uint32_t entry_size;
+  uint32_t entry_count;
+  uint64_t reserved[2];
+} mf_bda_table_header_v1;
+
+typedef struct mf_bda_table_entry_v1 {
+  uint32_t table_arg_index;
+  uint32_t table_byte_off;
+  uint64_t object_id;
+  uint64_t object_generation;
+  uint64_t byte_off;
+  uint64_t byte_len;
+  uint32_t access_flags;
+  uint32_t reserved;
+} mf_bda_table_entry_v1;
 
 typedef struct MF_SHARED_ALIGNED(64) mf_virtual_device_identity_v1 {
   uint64_t identity_record_id;
@@ -738,6 +775,16 @@ MF_SHARED_STATIC_ASSERT(offsetof(mf_argument_block_header_v1, total_size) == 24,
                         "argument block total size offset");
 MF_SHARED_STATIC_ASSERT(offsetof(mf_argument_entry_v1, object_id) == 8,
                         "argument entry object offset");
+MF_SHARED_STATIC_ASSERT(sizeof(mf_bda_table_header_v1) == 32, "BDA table header size");
+MF_SHARED_STATIC_ASSERT(sizeof(mf_bda_table_entry_v1) == 48, "BDA table entry size");
+MF_SHARED_STATIC_ASSERT(offsetof(mf_bda_table_header_v1, entry_count) == 12,
+                        "BDA table header entry count offset");
+MF_SHARED_STATIC_ASSERT(offsetof(mf_bda_table_entry_v1, object_id) == 8,
+                        "BDA table entry object offset");
+MF_SHARED_STATIC_ASSERT(offsetof(mf_bda_table_entry_v1, byte_off) == 24,
+                        "BDA table entry byte_off offset");
+MF_SHARED_STATIC_ASSERT(offsetof(mf_bda_table_entry_v1, access_flags) == 40,
+                        "BDA table entry access_flags offset");
 MF_SHARED_STATIC_ASSERT(sizeof(mf_virtual_device_identity_v1) == 256, "identity record size");
 MF_SHARED_STATIC_ASSERT(sizeof(mf_view_admission_control_v1) == 64, "view admission size");
 MF_SHARED_STATIC_ASSERT(sizeof(mf_registry_view_control_v1) == 128, "view control size");
