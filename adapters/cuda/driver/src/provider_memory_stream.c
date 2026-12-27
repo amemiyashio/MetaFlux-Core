@@ -1510,6 +1510,21 @@ CUresult mf_cuda_h2d_async_locked(uint32_t context_index, mf_cuda_object* contex
                                        UINT32_C(1), per_thread_default, UINT32_C(0), UINT8_C(0));
 }
 
+CUresult mf_cuda_d2d_async_locked(uint32_t context_index, mf_cuda_object* context,
+                                  CUdeviceptr destination_device, CUdeviceptr source_device,
+                                  size_t bytes, CUstream stream, uint32_t per_thread_default) {
+  if (bytes == (size_t)0) {
+    return CUDA_SUCCESS;
+  }
+  if (context == (mf_cuda_object*)0 || destination_device == (CUdeviceptr)0 ||
+      source_device == (CUdeviceptr)0) {
+    return CUDA_ERROR_INVALID_VALUE;
+  }
+  return mf_cuda_copy_impl_core_locked(context_index, context, MF_CUDA_COPY_D2D, destination_device,
+                                       (void*)0, source_device, (const void*)0, bytes, stream,
+                                       UINT32_C(1), per_thread_default, UINT32_C(0), UINT8_C(0));
+}
+
 static CUresult mf_cuda_copy_impl(uint32_t direction, CUdeviceptr destination_device,
                                   void* destination_host, CUdeviceptr source_device,
                                   const void* source_host, size_t bytes, CUstream stream,
