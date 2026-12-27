@@ -15,6 +15,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -1091,6 +1092,13 @@ mf_backend_status_v1 vuni_submit(mf_backend_instance_v1 instance, mf_backend_que
                                                       &resolve_memory_slot, &resolve_ctx,
                                                       &timeline);
   if (st != MF_BACKEND_SUCCESS) {
+    std::fprintf(stderr,
+                 "vulkan-uni: vuni_submit record_dispatch failed status=%d q=%llu mod=%llu ev=%llu grid=[%u,%u,%u] arg_bytes=%llu\n",
+                 static_cast<int>(st), static_cast<unsigned long long>(queue),
+                 static_cast<unsigned long long>(launch->module),
+                 static_cast<unsigned long long>(completion_event), launch->grid[0],
+                 launch->grid[1], launch->grid[2],
+                 static_cast<unsigned long long>(launch->argument_size));
     return st;
   }
   if (ev != nullptr) {

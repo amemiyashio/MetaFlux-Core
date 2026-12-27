@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <thread>
@@ -478,6 +479,11 @@ mf_backend_status_v1 UniQueue::ensure_retired_locked(std::uint64_t target_timeli
   std::uint64_t observed = 0U;
   const VkResult qres = d.get_semaphore_counter_value(dev, timeline_sem_, &observed);
   if (qres != VK_SUCCESS) {
+    std::fprintf(stderr,
+                 "vulkan-uni: ensure_retired get_semaphore_counter_value failed vk=%d target=%llu retired=%llu submitted=%llu\n",
+                 static_cast<int>(qres), static_cast<unsigned long long>(target_timeline),
+                 static_cast<unsigned long long>(retired_timeline_),
+                 static_cast<unsigned long long>(submitted_timeline_));
     return qres == VK_ERROR_DEVICE_LOST ? MF_BACKEND_DEVICE_LOST : MF_BACKEND_INTERNAL_ERROR;
   }
   if (observed > retired_timeline_) {
@@ -511,8 +517,18 @@ mf_backend_status_v1 UniQueue::ensure_retired_locked(std::uint64_t target_timeli
     return MF_BACKEND_SUCCESS;
   }
   if (wres == VK_TIMEOUT) {
+    std::fprintf(stderr,
+                 "vulkan-uni: ensure_retired wait_semaphores timeout vk=%d target=%llu retired=%llu submitted=%llu\n",
+                 static_cast<int>(wres), static_cast<unsigned long long>(target_timeline),
+                 static_cast<unsigned long long>(retired_timeline_),
+                 static_cast<unsigned long long>(submitted_timeline_));
     return MF_BACKEND_TIMEOUT;
   }
+  std::fprintf(stderr,
+               "vulkan-uni: ensure_retired wait_semaphores failed vk=%d target=%llu retired=%llu submitted=%llu\n",
+               static_cast<int>(wres), static_cast<unsigned long long>(target_timeline),
+               static_cast<unsigned long long>(retired_timeline_),
+               static_cast<unsigned long long>(submitted_timeline_));
   return wres == VK_ERROR_DEVICE_LOST ? MF_BACKEND_DEVICE_LOST : MF_BACKEND_INTERNAL_ERROR;
 }
 
@@ -602,18 +618,33 @@ mf_backend_status_v1 UniQueue::prepare_active_slot_locked(std::uint64_t timeline
     }
   }
   if (slot.fallback_pool != VK_NULL_HANDLE) {
-    if (d.reset_descriptor_pool(dev, slot.fallback_pool, 0U) != VK_SUCCESS) {
+    const VkResult rp_res = d.reset_descriptor_pool(dev, slot.fallback_pool, 0U);
+    if (rp_res != VK_SUCCESS) {
+      std::fprintf(stderr,
+                   "vulkan-uni: prepare_active_slot reset_descriptor_pool failed vk=%d slot=%u tl=%llu\n",
+                   static_cast<int>(rp_res), active_slot_,
+                   static_cast<unsigned long long>(timeline_value));
       return MF_BACKEND_INTERNAL_ERROR;
     }
   }
-  if (d.reset_command_buffer(slot.cmd, 0U) != VK_SUCCESS) {
+  const VkResult rcb_res = d.reset_command_buffer(slot.cmd, 0U);
+  if (rcb_res != VK_SUCCESS) {
+    std::fprintf(stderr,
+                 "vulkan-uni: prepare_active_slot reset_command_buffer failed vk=%d slot=%u tl=%llu\n",
+                 static_cast<int>(rcb_res), active_slot_,
+                 static_cast<unsigned long long>(timeline_value));
     return MF_BACKEND_INTERNAL_ERROR;
   }
 
   VkCommandBufferBeginInfo begin{};
   begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
   begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-  if (d.begin_command_buffer(slot.cmd, &begin) != VK_SUCCESS) {
+  const VkResult bcb_res = d.begin_command_buffer(slot.cmd, &begin);
+  if (bcb_res != VK_SUCCESS) {
+    std::fprintf(stderr,
+                 "vulkan-uni: prepare_active_slot begin_command_buffer failed vk=%d slot=%u tl=%llu\n",
+                 static_cast<int>(bcb_res), active_slot_,
+                 static_cast<unsigned long long>(timeline_value));
     return MF_BACKEND_INTERNAL_ERROR;
   }
 
@@ -750,7 +781,12 @@ mf_backend_status_v1 UniQueue::flush_pending_graphs_locked(bool need_host_visibi
   auto& slot = slots_[active_slot_];
   const auto& d = device_.ddisp();
   emit_batch_epilogue_locked(slot.cmd, seq, need_host_visibility);
-  if (d.end_command_buffer(slot.cmd) != VK_SUCCESS) {
+  const VkResult end_res = d.end_command_buffer(slot.cmd);
+  if (end_res != VK_SUCCESS) {
+    std::fprintf(stderr,
+                 "vulkan-uni: flush_pending_graphs end_command_buffer failed vk=%d slot=%u count=%u seq=%llu\n",
+                 static_cast<int>(end_res), active_slot_, count,
+                 static_cast<unsigned long long>(seq));
     slot.recording = false;
     return MF_BACKEND_INTERNAL_ERROR;
   }
@@ -797,6 +833,13 @@ mf_backend_status_v1 UniQueue::flush_pending_graphs_locked(bool need_host_visibi
   }
   slot.recording = false;
   if (res != VK_SUCCESS) {
+    std::fprintf(stderr,
+                 "vulkan-uni: flush_pending_graphs queue_submit2 failed vk=%d slot=%u count=%u dispatches=%u waits=%u seq=%llu submitted=%llu completed=%llu retired=%llu\n",
+                 static_cast<int>(res), active_slot_, count, dispatches, wait_count,
+                 static_cast<unsigned long long>(seq),
+                 static_cast<unsigned long long>(submitted_timeline_),
+                 static_cast<unsigned long long>(completed_timeline_),
+                 static_cast<unsigned long long>(retired_timeline_));
     return res == VK_ERROR_DEVICE_LOST ? MF_BACKEND_DEVICE_LOST : MF_BACKEND_INTERNAL_ERROR;
   }
 
@@ -823,7 +866,12 @@ mf_backend_status_v1 UniQueue::flush_locked(bool need_host_visibility) noexcept 
   }
   const auto& d = device_.ddisp();
   emit_batch_epilogue_locked(slot.cmd, slot.pending_timeline, need_host_visibility);
-  if (d.end_command_buffer(slot.cmd) != VK_SUCCESS) {
+  const VkResult end_res = d.end_command_buffer(slot.cmd);
+  if (end_res != VK_SUCCESS) {
+    std::fprintf(stderr,
+                 "vulkan-uni: flush_locked end_command_buffer failed vk=%d slot=%u dispatches=%u tl=%llu\n",
+                 static_cast<int>(end_res), active_slot_, slot.dispatch_count,
+                 static_cast<unsigned long long>(slot.pending_timeline));
     slot.recording = false;
     return MF_BACKEND_INTERNAL_ERROR;
   }
@@ -866,6 +914,13 @@ mf_backend_status_v1 UniQueue::flush_locked(bool need_host_visibility) noexcept 
   }
   slot.recording = false;
   if (res != VK_SUCCESS) {
+    std::fprintf(stderr,
+                 "vulkan-uni: flush_locked queue_submit2 failed vk=%d slot=%u dispatches=%u waits=%u tl=%llu submitted=%llu completed=%llu retired=%llu\n",
+                 static_cast<int>(res), active_slot_, slot.dispatch_count, wait_count,
+                 static_cast<unsigned long long>(slot.pending_timeline),
+                 static_cast<unsigned long long>(submitted_timeline_),
+                 static_cast<unsigned long long>(completed_timeline_),
+                 static_cast<unsigned long long>(retired_timeline_));
     return res == VK_ERROR_DEVICE_LOST ? MF_BACKEND_DEVICE_LOST : MF_BACKEND_INTERNAL_ERROR;
   }
 
@@ -966,6 +1021,9 @@ mf_backend_status_v1 UniQueue::record_dispatch(const UniPipeline& pipeline,
     if (kind == kPackedArgKindBuffer) {
       UniAllocation alloc{};
       if (!resolve_fn(resolve_ctx, val, alloc)) {
+        std::fprintf(stderr,
+                     "vulkan-uni: record_dispatch resolve_fn failed arg=%zu handle=%llu\n", i,
+                     static_cast<unsigned long long>(val));
         return MF_BACKEND_INVALID_ARGUMENT;
       }
       std::uint64_t arg_offset = 0U;
@@ -974,11 +1032,21 @@ mf_backend_status_v1 UniQueue::record_dispatch(const UniPipeline& pipeline,
       std::memcpy(&arg_range, rec + kPackedArgByteRangeOffset, sizeof(arg_range));
       if (arg_offset != 0U) {
         if (arg_offset >= alloc.requested_size) {
+          std::fprintf(stderr,
+                       "vulkan-uni: record_dispatch arg_offset OOB arg=%zu handle=%llu off=%llu req=%llu\n",
+                       i, static_cast<unsigned long long>(val),
+                       static_cast<unsigned long long>(arg_offset),
+                       static_cast<unsigned long long>(alloc.requested_size));
           return MF_BACKEND_INVALID_ARGUMENT;
         }
         if (!is_bda) {
           const VkDeviceSize align = device_.info().min_storage_buffer_offset_alignment;
           if (((alloc.offset + arg_offset) % align) != 0U) {
+            std::fprintf(stderr,
+                         "vulkan-uni: record_dispatch unaligned ssbo arg=%zu handle=%llu off=%llu align=%llu\n",
+                         i, static_cast<unsigned long long>(val),
+                         static_cast<unsigned long long>(alloc.offset + arg_offset),
+                         static_cast<unsigned long long>(align));
             return MF_BACKEND_INVALID_ARGUMENT;
           }
         }
@@ -1171,7 +1239,8 @@ mf_backend_status_v1 UniQueue::record_dispatch(const UniPipeline& pipeline,
       ds_alloc.descriptorPool = slot.fallback_pool;
       ds_alloc.descriptorSetCount = 1U;
       ds_alloc.pSetLayouts = &dsl;
-      if (d.allocate_descriptor_sets(device_.handle(), &ds_alloc, &set) != VK_SUCCESS) {
+      const VkResult ds_res = d.allocate_descriptor_sets(device_.handle(), &ds_alloc, &set);
+      if (ds_res != VK_SUCCESS) {
         const auto fl_st = flush_locked(false);
         if (fl_st != MF_BACKEND_SUCCESS) {
           return fl_st;
@@ -1184,7 +1253,11 @@ mf_backend_status_v1 UniQueue::record_dispatch(const UniPipeline& pipeline,
         d.cmd_bind_pipeline(next_slot.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.handle());
         next_slot.last_pipeline = pipeline.handle();
         ds_alloc.descriptorPool = next_slot.fallback_pool;
-        if (d.allocate_descriptor_sets(device_.handle(), &ds_alloc, &set) != VK_SUCCESS) {
+        const VkResult ds_res2 = d.allocate_descriptor_sets(device_.handle(), &ds_alloc, &set);
+        if (ds_res2 != VK_SUCCESS) {
+          std::fprintf(stderr,
+                       "vulkan-uni: record_dispatch allocate_descriptor_sets failed vk=%d vk2=%d slot=%u\n",
+                       static_cast<int>(ds_res), static_cast<int>(ds_res2), active_slot_);
           return MF_BACKEND_INTERNAL_ERROR;
         }
       }
