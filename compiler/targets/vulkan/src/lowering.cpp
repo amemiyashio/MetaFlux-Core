@@ -9063,7 +9063,7 @@ std::string build_general_gemm_f16_coopmat_spirv_mlir(const compiler::Kernel& ke
     // B168 zero-padding 1024 B DRAM/L2 bank skew (b00002222): prefetch B half-1 (bv4..7)
     // +2 K64 tiles (+256 B) ahead of av0..3 & bv0..3 via a 2-slot VGPR ring (0 spills,
     // Pre-Sched VGPRs 200->214, 4 SG/SIMD, +0 B LDS). Exact for ALL K>=64 via modulo wrap.
-    const bool b_skew2 = (is_ta && !is_tb) || (!is_ta && !is_tb) || (is_bf16 && !is_ta && is_tb);
+    const bool b_skew2 = (is_ta && !is_tb) || !is_ta;
     out << "        %" << lp << "_lda2 = spirv.ShiftLeftLogical %lda_v, %c1 : i32, i32\n"
         << "        %" << lp << "_lda16 = spirv.ShiftLeftLogical %lda_v, %c4 : i32, i32\n"
         << "        %" << lp << "_lda32 = spirv.ShiftLeftLogical %lda_v, %c5 : i32, i32\n"
@@ -9146,7 +9146,10 @@ std::string build_general_gemm_f16_coopmat_spirv_mlir(const compiler::Kernel& ke
         << "        %" << lp << "_ktge2 = spirv.UGreaterThanEqual %" << lp << "_ktf, %c2 : i32\n"
         << "        %" << lp << "_ktfs = spirv.Select %" << lp << "_ktge2, %" << lp << "_ktf, %c1 : i1, i32\n";
     if (is_tb) {
-      out << "        %" << lp << "_ir3 = spirv.BitwiseAnd %in_col, %c3 : i32\n";
+      // On non-rb_full tall-M/wide-N nt64 (e.g., sq4096_nt, sq2048_nt), keep k0t=0 lockstep
+      // so all WGs in the cband share A (4x) and B (6x) in L2 simultaneously.
+      out << "        %" << lp << "_ksrc = spirv.Select %rb_full, %in_col, %c0 : i1, i32\n"
+          << "        %" << lp << "_ir3 = spirv.BitwiseAnd %" << lp << "_ksrc, %c3 : i32\n";
     } else if (is_ta) {
       // On rb_full tall-K tn64, keep lockstep k0t=0 for staggered row strides (e.g., padded
       // ld=3136/4160) to maximize L2 B-reuse, but rotate k0t via {0,1,4,5} when lda or ldb is
