@@ -1515,7 +1515,7 @@ void NvmeSpiller::worker_loop() noexcept {
         std::size_t allowed_writers = max_active_writers_;
         if (demand_read_waiter) {
           allowed_writers = std::min<std::size_t>(
-              allowed_writers, critical_write_backlog ? std::size_t{2U} : std::size_t{1U});
+              allowed_writers, critical_write_backlog ? std::size_t{3U} : std::size_t{1U});
         } else if (spill_waiter || critical_write_backlog) {
           // Under spill_waiter or critical backlog with no demand-read waiter, unleash all
           // max_active_writers_ (up to 6 write lanes matching MF_KVSTORE_WRITE_LANES).
@@ -1614,7 +1614,7 @@ void NvmeSpiller::worker_loop() noexcept {
         std::size_t dma_cap = max_active_writers_;
         if (demand_waiter) {
           dma_cap = std::min<std::size_t>(
-              dma_cap, critical_backlog ? std::size_t{2U} : std::size_t{1U});
+              dma_cap, critical_backlog ? std::size_t{3U} : std::size_t{1U});
         } else if (spill_waiter || critical_backlog) {
           // Keep full wQD (up to max_active_writers_) while session is blocked on spills or
           // backlog is critical and no demand-read waiter is active.

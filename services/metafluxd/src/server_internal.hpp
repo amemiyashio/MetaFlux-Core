@@ -1199,28 +1199,33 @@ public:
     if (key.cur_anchor == 0U || target_id == 0U) {
       return;
     }
-    const bool is_order2 = (key.prev_anchor != 0U);
-    Entry* table = is_order2 ? order2_entries_.get() : order1_entries_.get();
-    if (table == nullptr) {
-      return;
-    }
-    Entry* hit = find_exact(table, is_order2 ? kOrder2Sets : kOrder1Sets, key);
-    if (hit == nullptr) {
-      return;
-    }
-    std::uint8_t out_n = 0U;
-    for (std::uint8_t i = 0U; i < hit->target_count; ++i) {
-      if (hit->targets[i] != target_id) {
-        hit->targets[out_n++] = hit->targets[i];
+    auto prune_in = [&](Entry* table, std::size_t num_sets, const LaunchGroupKey& k) noexcept {
+      if (table == nullptr) {
+        return;
       }
+      Entry* hit = find_exact(table, num_sets, k);
+      if (hit == nullptr) {
+        return;
+      }
+      std::uint8_t out_n = 0U;
+      for (std::uint8_t i = 0U; i < hit->target_count; ++i) {
+        if (hit->targets[i] != target_id) {
+          hit->targets[out_n++] = hit->targets[i];
+        }
+      }
+      for (std::uint8_t i = out_n; i < kMaxTargets; ++i) {
+        hit->targets[i] = 0U;
+      }
+      hit->target_count = out_n;
+      if (out_n == 0U) {
+        hit->valid = false;
+      }
+    };
+    if (key.prev_anchor != 0U) {
+      prune_in(order2_entries_.get(), kOrder2Sets, key);
     }
-    for (std::uint8_t i = out_n; i < kMaxTargets; ++i) {
-      hit->targets[i] = 0U;
-    }
-    hit->target_count = out_n;
-    if (out_n == 0U) {
-      hit->valid = false;
-    }
+    prune_in(order1_entries_.get(), kOrder1Sets,
+             LaunchGroupKey{0U, key.cur_anchor, key.group_sig});
   }
 
 private:
