@@ -2935,7 +2935,9 @@ void Session::enqueue_prefetch_candidates(
       L2SlabPool::Entry stale_entry;
       std::uint64_t cancels = 0U;
       std::uint64_t queued_evicts = 0U;
-      const bool allow_s0_ready = (s0_ready_evicts < s0_ready_evict_limit);
+      const bool allow_s0_ready =
+          (pure_ro_streaming || pf_miss_streak_ >= UINT32_C(2)) &&
+          (s0_ready_evicts < s0_ready_evict_limit);
       if (nvme_prefetcher_.evict_stale_slot(keep_span, stale_entry, cancels, &queued_evicts,
                                             allow_s0_ready)) {
         tier_stats_.l3_prefetch_queued_evicts += queued_evicts;
@@ -3463,6 +3465,9 @@ void Session::maybe_schedule_prefetch(std::uint32_t cur_slot_idx, std::uint64_t 
   if (!in_flight_launches_.empty()) {
     (void)retire_completed_gpu_launches(false);
   }
+  if (nvme_prefetcher_.active_slot_count() == 0U) {
+    pf_miss_streak_ = 0U;
+  }
   const std::size_t max_slots =
       std::min<std::size_t>(nvme_prefetch_slots_, NvmePrefetcher::kMaxSlots);
   std::size_t effective_max_slots = max_slots;
@@ -3516,6 +3521,7 @@ void Session::maybe_schedule_prefetch(std::uint32_t cur_slot_idx, std::uint64_t 
     return;
   }
   if (!nvme_prefetcher_.enabled()) {
+    pf_miss_streak_ = 0U;
     nvme_prefetcher_.start(nvme_supervisor_, view_id_.daemon_incarnation, process_session_id_,
                            nvme_prefetch_slots_, &notify_spiller_demand_zero, &nvme_spiller_);
     if (!nvme_prefetcher_.enabled()) {
@@ -3584,6 +3590,9 @@ void Session::run_post_launch_prefetch(bool just_launched_async) noexcept {
   }
   reap_completed_spills();
 
+  if (nvme_prefetcher_.active_slot_count() == 0U) {
+    pf_miss_streak_ = 0U;
+  }
   const std::size_t max_slots =
       std::min<std::size_t>(nvme_prefetch_slots_, NvmePrefetcher::kMaxSlots);
   std::array<PrefetchCandidate, NvmePrefetcher::kMaxSlots> candidates{};
@@ -3910,6 +3919,7 @@ void Session::run_post_launch_prefetch(bool just_launched_async) noexcept {
     (void)retire_completed_gpu_launches(false);
   }
   if (!nvme_prefetcher_.enabled()) {
+    pf_miss_streak_ = 0U;
     nvme_prefetcher_.start(nvme_supervisor_, view_id_.daemon_incarnation, process_session_id_,
                            nvme_prefetch_slots_, &notify_spiller_demand_zero, &nvme_spiller_);
     if (!nvme_prefetcher_.enabled()) {
@@ -5126,18 +5136,24 @@ mf_shared_status_v1 Session::ensure_object_resident(
     L2SlabPool::Entry entry;
     const NvmePrefetcher::ClaimStatus claim_st = try_claim_prefetch(object.id, obj_gen, entry);
     if (claim_st == NvmePrefetcher::ClaimStatus::kReady) {
+      pf_miss_streak_ = 0U;
       ++tier_stats_.l3_prefetch_hits;
       if (l2_used_bytes_ + nvme_prefetcher_.reserved_bytes() + sz > nvme_policy_.l2_budget_bytes) {
         evict_l2_to_l3(sz, object.id);
       }
     } else {
       if (claim_st == NvmePrefetcher::ClaimStatus::kQueued) {
+        pf_miss_streak_ = 0U;
         // Reused the prefetcher's already-reserved slab directly; evict only if over budget.
         if (l2_used_bytes_ + nvme_prefetcher_.reserved_bytes() + sz >
             nvme_policy_.l2_budget_bytes) {
           evict_l2_to_l3(sz, object.id);
         }
       } else {
+        if (nvme_prefetcher_.active_slot_count() > 0U &&
+            pf_miss_streak_ < std::numeric_limits<std::uint32_t>::max()) {
+          ++pf_miss_streak_;
+        }
         if (for_write) {
           invalidate_object_prefetch(object.id, obj_gen);
         }

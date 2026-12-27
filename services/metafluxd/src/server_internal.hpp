@@ -1755,6 +1755,7 @@ private:
   std::uint64_t pf_wide_cooldown_enqueues_ = 0U;
   std::uint64_t pf_wide_backoff_mult_ = 1U;
   std::uint64_t pf_pure_ro_clean_streak_ = 0U;
+  std::uint32_t pf_miss_streak_ = 0U;
   bool nvme_async_spill_enabled_ = false;
   std::array<StrideStream, kStrideStreamCount> stride_streams_{};
   std::uint64_t stride_clock_ = 0U;
