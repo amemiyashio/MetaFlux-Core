@@ -27,16 +27,31 @@ Session::Session(UniqueFd peer, ucred credentials, std::shared_ptr<CpuExecutionE
   if (nvme_supervisor_ != nullptr && nvme_supervisor_->active()) {
     nvme_tier_enabled_ = true;
     nvme_policy_ = nvme_supervisor_->policy();
+    nvme_async_spill_enabled_ = true;
+    if (const char* asp = std::getenv("METAFLUX_NVME_ASYNC_SPILL");
+        asp != nullptr && std::string_view(asp) == "0") {
+      nvme_async_spill_enabled_ = false;
+    }
     const std::uint64_t oct_l2 =
         (nvme_policy_.l2_budget_bytes >
          std::numeric_limits<std::uint64_t>::max() / UINT64_C(8))
             ? std::numeric_limits<std::uint64_t>::max()
             : (nvme_policy_.l2_budget_bytes * UINT64_C(8));
+    // Co-scale L2SlabPool with NvmeSpiller (2 GiB + 512 MiB L2 headroom) so draining a full
+    // async spill burst never trims and re-imports slabs (prevents l2_pool_misses spikes).
+    const std::uint64_t pool_floor =
+        (nvme_async_spill_enabled_ &&
+         nvme_policy_.l2_budget_bytes >= UINT64_C(256) * UINT64_C(1024) * UINT64_C(1024))
+            ? (NvmeSpiller::kMaxQueuedSpillBytes + UINT64_C(512) * UINT64_C(1024) * UINT64_C(1024))
+            : UINT64_C(0);
     const std::uint64_t pool_cap = std::clamp<std::uint64_t>(
-        oct_l2,
+        std::max<std::uint64_t>(oct_l2, pool_floor),
         UINT64_C(128) * UINT64_C(1024) * UINT64_C(1024),
-        UINT64_C(1024) * UINT64_C(1024) * UINT64_C(1024));
-    l2_slab_pool_.configure(pool_cap, std::size_t{256U});
+        UINT64_C(2560) * UINT64_C(1024) * UINT64_C(1024));
+    const std::size_t pool_entries =
+        (pool_cap > UINT64_C(1024) * UINT64_C(1024) * UINT64_C(1024)) ? std::size_t{512U}
+                                                                      : std::size_t{256U};
+    l2_slab_pool_.configure(pool_cap, pool_entries);
     l1_resident_objects_.reserve(64U);
     l2_resident_objects_.reserve(64U);
     pending_post_launch_prefetch_.deferred_refs.reserve(8U);
@@ -58,11 +73,6 @@ Session::Session(UniqueFd peer, ucred credentials, std::shared_ptr<CpuExecutionE
         nvme_prefetch_slots_ =
             std::min<std::size_t>(static_cast<std::size_t>(parsed), NvmePrefetcher::kMaxSlots);
       }
-    }
-    nvme_async_spill_enabled_ = true;
-    if (const char* asp = std::getenv("METAFLUX_NVME_ASYNC_SPILL");
-        asp != nullptr && std::string_view(asp) == "0") {
-      nvme_async_spill_enabled_ = false;
     }
   }
 }
@@ -725,23 +735,33 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
           (launch_group_write_mask << 8U);
       if (last_launch_anchor_id_ != 0U &&
           (cur_anchor != last_launch_anchor_id_ || group_sig != last_launch_group_sig_)) {
+        bool skip_discard_suppressed = false;
+        for (std::size_t ti = 0U; ti < pending_post_launch_prefetch_.cur_target_count; ++ti) {
+          if (const Object* tobj = find(pending_post_launch_prefetch_.cur_targets[ti]);
+              tobj != nullptr && tobj->nvme_discard_suppressed) {
+            skip_discard_suppressed = true;
+            break;
+          }
+        }
         const std::span<const std::uint64_t> cur_span(
             pending_post_launch_prefetch_.cur_targets.data(),
             pending_post_launch_prefetch_.cur_target_count);
-        if (prev_launch_anchor_id_ != 0U) {
-          launch_group_markov_.record(
-              LaunchGroupKey{prev_launch_anchor_id_, last_launch_anchor_id_,
-                             last_launch_group_sig_},
-              cur_span, group_sig);
-        }
-        if (group_sig == last_launch_group_sig_ ||
-            !launch_group_markov_.has_order1(last_launch_anchor_id_, last_launch_group_sig_)) {
-          launch_group_markov_.record(
-              LaunchGroupKey{0U, last_launch_anchor_id_, last_launch_group_sig_}, cur_span,
-              group_sig);
-        } else {
-          launch_group_markov_.observe_order1(last_launch_anchor_id_, last_launch_group_sig_,
-                                              cur_span, group_sig);
+        if (!skip_discard_suppressed) {
+          if (prev_launch_anchor_id_ != 0U) {
+            launch_group_markov_.record(
+                LaunchGroupKey{prev_launch_anchor_id_, last_launch_anchor_id_,
+                               last_launch_group_sig_},
+                cur_span, group_sig);
+          }
+          if (group_sig == last_launch_group_sig_ ||
+              !launch_group_markov_.has_order1(last_launch_anchor_id_, last_launch_group_sig_)) {
+            launch_group_markov_.record(
+                LaunchGroupKey{0U, last_launch_anchor_id_, last_launch_group_sig_}, cur_span,
+                group_sig);
+          } else {
+            launch_group_markov_.observe_order1(last_launch_anchor_id_, last_launch_group_sig_,
+                                                cur_span, group_sig);
+          }
         }
         prev_launch_anchor_id_ = last_launch_anchor_id_;
         last_launch_anchor_id_ = cur_anchor;

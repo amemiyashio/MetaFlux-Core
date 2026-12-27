@@ -1509,9 +1509,15 @@ void NvmeSpiller::worker_loop() noexcept {
              demand_read_waiter_->load(std::memory_order_acquire) > 0U);
         const bool spill_waiter =
             (spill_waiter_active_.load(std::memory_order_acquire) > 0U);
+        // Pin critical backlog threshold at <= 512 MiB / <= 32 slots so scaling the spill queue
+        // to 128 slots / 2 GiB does not relax writer pressure detection.
+        const std::uint64_t crit_bytes_thr =
+            std::min<std::uint64_t>(max_queued_spill_bytes_ / UINT64_C(2),
+                                    UINT64_C(512) * UINT64_C(1024) * UINT64_C(1024));
+        const std::size_t crit_slots_thr =
+            std::min<std::size_t>(max_slots_ / std::size_t{2U}, std::size_t{32U});
         const bool critical_write_backlog =
-            (pending_bytes >= (max_queued_spill_bytes_ / UINT64_C(2))) ||
-            (pending_total >= (max_slots_ / std::size_t{2U}));
+            (pending_bytes >= crit_bytes_thr) || (pending_total >= crit_slots_thr);
         std::size_t allowed_writers = max_active_writers_;
         if (demand_read_waiter) {
           allowed_writers = std::min<std::size_t>(
@@ -1587,9 +1593,13 @@ void NvmeSpiller::worker_loop() noexcept {
         const std::size_t done_slots = completed_slots_.load(std::memory_order_acquire);
         const std::size_t pending_slots = (act_slots > done_slots) ? (act_slots - done_slots) : 0U;
         const std::uint64_t pending_bytes = active_bytes_.load(std::memory_order_acquire);
+        const std::uint64_t crit_bytes_thr =
+            std::min<std::uint64_t>(max_queued_spill_bytes_ / UINT64_C(2),
+                                    UINT64_C(512) * UINT64_C(1024) * UINT64_C(1024));
+        const std::size_t crit_slots_thr =
+            std::min<std::size_t>(max_slots_ / std::size_t{2U}, std::size_t{32U});
         const bool critical_backlog =
-            (pending_bytes >= (max_queued_spill_bytes_ / UINT64_C(2))) ||
-            (pending_slots >= (max_slots_ / std::size_t{2U}));
+            (pending_bytes >= crit_bytes_thr) || (pending_slots >= crit_slots_thr);
         const bool high_backlog =
             (pending_bytes >= UINT64_C(256) * UINT64_C(1024) * UINT64_C(1024)) ||
             (pending_slots >= 20U);
@@ -4046,7 +4056,11 @@ std::size_t Session::effective_wide_prefetch_cap(std::size_t max_slots,
 void Session::invalidate_object_prefetch(std::uint64_t object_id,
                                          std::uint32_t generation,
                                          bool trigger_cooldown,
-                                         bool prune_markov_on_discard) noexcept {
+                                         bool prune_markov_on_discard,
+                                         bool* out_had_cancel) noexcept {
+  if (out_had_cancel != nullptr) {
+    *out_had_cancel = false;
+  }
   if (nvme_prefetcher_.active_slot_count() == 0U) {
     return;
   }
@@ -4059,6 +4073,9 @@ void Session::invalidate_object_prefetch(std::uint64_t object_id,
   nvme_prefetcher_.invalidate(object_id, generation, reclaimed, count, cancels, &queued_evicts,
                               prune_markov_on_discard ? &cancelled_keys : nullptr,
                               prune_markov_on_discard ? &cancelled_key_count : nullptr);
+  if (out_had_cancel != nullptr && cancels > 0U) {
+    *out_had_cancel = true;
+  }
   tier_stats_.l3_prefetch_queued_evicts += queued_evicts;
   if (prune_markov_on_discard) {
     for (std::size_t ki = 0U; ki < cancelled_key_count; ++ki) {
@@ -4927,8 +4944,12 @@ mf_shared_status_v1 Session::ensure_object_resident(
   if (object.memory_tier == MemoryTier::kL3Nvme) {
     const std::uint32_t obj_gen = static_cast<std::uint32_t>(object.generation);
     if (for_write && discard_contents) {
+      bool had_cancel = false;
       invalidate_object_prefetch(object.id, obj_gen, true,
-                                 /*prune_markov_on_discard=*/true);
+                                 /*prune_markov_on_discard=*/true, &had_cancel);
+      if (had_cancel) {
+        object.nvme_discard_suppressed = true;
+      }
       L2SlabPool::Entry entry;
       bool reclaimed_spill = false;
       if (object.nvme_spill_in_flight) {
@@ -5218,6 +5239,8 @@ mf_shared_status_v1 Session::ensure_object_resident(
       object.nvme_mutated_after_spill = true;
       object.l3_markov_next_id = 0U;
       object.l3_markov_prev_id = 0U;
+    } else {
+      object.nvme_discard_suppressed = false;
     }
     l3_used_bytes_ = (l3_used_bytes_ >= sz) ? (l3_used_bytes_ - sz) : 0U;
     l2_used_bytes_ += sz;

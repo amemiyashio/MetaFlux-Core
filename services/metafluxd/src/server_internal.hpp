@@ -857,9 +857,9 @@ struct CompletedSpill final {
 // BEFORE calling NvmeTierSupervisor::put_tensor(); zero lock nesting with NvmePrefetcher::mu_.
 class NvmeSpiller final {
 public:
-  static constexpr std::size_t kMaxSlots = 64U;
+  static constexpr std::size_t kMaxSlots = 128U;
   static constexpr std::uint64_t kMaxQueuedSpillBytes =
-      UINT64_C(1024) * UINT64_C(1024) * UINT64_C(1024);
+      UINT64_C(2048) * UINT64_C(1024) * UINT64_C(1024);
   static constexpr std::size_t kWorkerCount = 6U;
 
   NvmeSpiller() = default;
@@ -1302,6 +1302,7 @@ struct Object final {
   bool nvme_spill_in_flight = false;
   bool nvme_mutated_after_spill = false;
   bool l3_first_spill_recorded = false;
+  bool nvme_discard_suppressed = false;
   std::shared_ptr<PreparedModule> prepared_module;
   std::unique_ptr<runtime::Kernel> runtime_kernel;
   uint32_t kernel_operation = 0U;
@@ -1636,7 +1637,8 @@ private:
                                                         bool pure_ro_streaming) const noexcept;
   void invalidate_object_prefetch(std::uint64_t object_id, std::uint32_t generation,
                                   bool trigger_cooldown = true,
-                                  bool prune_markov_on_discard = false) noexcept;
+                                  bool prune_markov_on_discard = false,
+                                  bool* out_had_cancel = nullptr) noexcept;
   void shutdown_prefetcher() noexcept;
   void apply_completed_spill(CompletedSpill& cs, bool* out_any_failed = nullptr) noexcept;
   void reap_completed_spills(bool* out_any_failed = nullptr) noexcept;
