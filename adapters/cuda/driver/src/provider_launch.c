@@ -2528,6 +2528,31 @@ static int mf_buf_aligned(const mf_cuda_object* mem, uint64_t off, uint64_t alig
   return ((off & mask) == UINT64_C(0) && ((mem->address + off) & mask) == UINT64_C(0)) ? 1 : 0;
 }
 
+static uint32_t mf_cast_16b_upgrade_vec4(int f32_to_16b, uint32_t elem_count,
+                                         const mf_cuda_object* m0, uint64_t o0,
+                                         const mf_cuda_object* m1, uint64_t o1,
+                                         uint64_t* flags_io, uint32_t* grid_x_io,
+                                         uint32_t block_x) {
+  if ((*flags_io & UINT64_C(0x6)) != UINT64_C(0) || elem_count == UINT32_C(0) ||
+      block_x == UINT32_C(0)) {
+    return UINT32_C(1);
+  }
+  const uint64_t a0 = f32_to_16b != 0 ? UINT64_C(8) : UINT64_C(16);
+  const uint64_t a1 = f32_to_16b != 0 ? UINT64_C(16) : UINT64_C(8);
+  if ((elem_count & UINT32_C(3)) == UINT32_C(0) &&
+      mf_buf_aligned(m0, o0, a0) != 0 && mf_buf_aligned(m1, o1, a1) != 0) {
+    *flags_io |= UINT64_C(0x2);
+    const uint64_t vec_elems = (uint64_t)elem_count >> UINT32_C(2);
+    const uint64_t vec_grid =
+        (vec_elems + (uint64_t)block_x - UINT64_C(1)) / (uint64_t)block_x;
+    if (vec_grid > UINT64_C(0) && vec_grid <= UINT32_MAX) {
+      *grid_x_io = (uint32_t)vec_grid;
+    }
+    return UINT32_C(4);
+  }
+  return UINT32_C(1);
+}
+
 static CUresult mf_cuda_materialize_pytorch_baseline_slow_locked(
     mf_cuda_object* module_record, uint32_t module_index, uint32_t operation,
     uint32_t materialized_variant, uint8_t vec_kind, const char* ptx, size_t ptx_size,
@@ -4142,6 +4167,10 @@ static CUresult mf_cuda_submit_subphase_direct_locked(
         }
       }
     }
+  } else if ((vkind == UINT8_C(5) || vkind == UINT8_C(6)) &&
+             sp->buffer_count == UINT32_C(2) && sp->entry_total == UINT32_C(4)) {
+    (void)mf_cast_16b_upgrade_vec4(vkind == UINT8_C(5), element_count, memories[0], offsets[0],
+                                   memories[1], offsets[1], &scalars[3], &grid_x, block_x);
   }
   mf_cuda_add_argument_block arguments;
   (void)memset(&arguments, 0, sizeof(arguments));
@@ -8113,13 +8142,9 @@ static CUresult mf_lazy_cast16_materialize_one_locked(uint32_t context_index,
   sp.scalars[2] = (uint64_t)c.elem_count;
   uint64_t mode_flags = c.is_bf16 != UINT32_C(0) ? UINT64_C(1) : UINT64_C(0);
   uint32_t vw = UINT32_C(1);
-  if ((c.elem_count & UINT32_C(7)) == UINT32_C(0) &&
-      ((c.dst_f32 | c.src_16b) & UINT64_C(15)) == UINT64_C(0)) {
-    mode_flags |= UINT64_C(4);
-    vw = UINT32_C(8);
-  } else if ((c.elem_count & UINT32_C(3)) == UINT32_C(0) &&
-             (c.dst_f32 & UINT64_C(15)) == UINT64_C(0) &&
-             (c.src_16b & UINT64_C(7)) == UINT64_C(0)) {
+  if ((c.elem_count & UINT32_C(3)) == UINT32_C(0) &&
+      (c.dst_f32 & UINT64_C(15)) == UINT64_C(0) &&
+      (c.src_16b & UINT64_C(7)) == UINT64_C(0)) {
     mode_flags |= UINT64_C(2);
     vw = UINT32_C(4);
   }
@@ -29288,9 +29313,10 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
         mt_block_idx = UINT32_C(0);
         goto mt_next_block;
       }
-      /* Defer large contiguous out-of-place mixed-dtype add (f32 + f16/bf16 -> f32,
-         alpha=1.0f) so a following cast(f32->matching 16b) fuses into 4-buffer
-         general-add-cast-f32-to-16b (saving 1 launch and f32/16b re-reads per residual). */
+      /* Defer large contiguous out-of-place or in-place (ptrs[0] == lazy_a) mixed-dtype add
+         (f32 + f16/bf16 -> f32, alpha=1.0f) so a following cast(f32->matching 16b) fuses into
+         general-add-cast-f32-to-16b (out-of-place) or general-add-inplace-cast-f32-to-16b
+         bit3=0x8 (in-place). */
       if (is_mul_mx == 0 && alpha_bits == UINT32_C(0x3f800000) &&
           dt_codes[0] == UINT32_C(0) &&
           normalized_element_count >= UINT32_C(65536) &&
@@ -29328,14 +29354,20 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
           const uint64_t d16_b_mx = (uint64_t)normalized_element_count * UINT64_C(2);
           mf_cuda_object* m_mx[3] = {(mf_cuda_object*)0, (mf_cuda_object*)0, (mf_cuda_object*)0};
           uint64_t o_mx[3] = {UINT64_C(0), UINT64_C(0), UINT64_C(0)};
-          if (mf_adam_ranges_overlap(d_ptr, f32_b_mx, lazy_a, f32_b_mx) == 0 &&
-              mf_adam_ranges_overlap(d_ptr, f32_b_mx, lazy_b16, d16_b_mx) == 0 &&
+          const int mx_is_oob =
+              (mf_adam_ranges_overlap(d_ptr, f32_b_mx, lazy_a, f32_b_mx) == 0 &&
+               mf_adam_ranges_overlap(d_ptr, f32_b_mx, lazy_b16, d16_b_mx) == 0);
+          const int mx_is_inp =
+              (d_ptr == lazy_a &&
+               mf_adam_ranges_overlap(d_ptr, f32_b_mx, lazy_b16, d16_b_mx) == 0);
+          if ((mx_is_oob != 0 || mx_is_inp != 0) &&
               mf_cuda_memory_locked((CUdeviceptr)d_ptr, (size_t)f32_b_mx, &m_mx[0], &o_mx[0]) ==
                   CUDA_SUCCESS &&
               mf_cuda_memory_locked((CUdeviceptr)lazy_a, (size_t)f32_b_mx, &m_mx[1], &o_mx[1]) ==
                   CUDA_SUCCESS &&
               mf_cuda_memory_locked((CUdeviceptr)lazy_b16, (size_t)d16_b_mx, &m_mx[2], &o_mx[2]) ==
                   CUDA_SUCCESS) {
+            const uint32_t mx_new_inp = mx_is_oob != 0 ? UINT32_C(0) : UINT32_C(1);
             CUresult lrc = CUDA_SUCCESS;
             if (mf_lazy_add.active != UINT32_C(0)) {
               const uint64_t old_ab = (uint64_t)mf_lazy_add.elem_count * UINT64_C(4);
@@ -29364,8 +29396,8 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
                                         normalized_element_count / UINT32_C(2)};
               lrc = mf_adam_ph_check_lazy_for_launch_locked(
                   context_index, context, UINT32_C(3), k_mx, m_mx, o_mx, r_mx,
-                  normalized_element_count, UINT32_C(4), UINT32_C(4), UINT32_C(1), UINT32_C(0),
-                  UINT32_C(1), function_record->aux);
+                  normalized_element_count, UINT32_C(4), UINT32_C(4), UINT32_C(1), mx_new_inp,
+                  mx_new_inp != UINT32_C(0) ? UINT32_C(0) : UINT32_C(1), function_record->aux);
             }
             if (lrc != CUDA_SUCCESS) {
               mf_cuda_queue_unlock();
@@ -29385,7 +29417,7 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
             mf_lazy_add.a_f32 = lazy_a;
             mf_lazy_add.b_f32 = UINT64_C(0);
             mf_lazy_add.elem_count = normalized_element_count;
-            mf_lazy_add.is_inplace = UINT32_C(0);
+            mf_lazy_add.is_inplace = mx_new_inp;
             mf_lazy_add.b_src_16b = lazy_b16;
             mf_lazy_add.b_is_bf16 = lazy_b_is_bf16;
             mf_adam_ph_update_flags();
@@ -56719,20 +56751,13 @@ daemon_launch:
           }
         }
       } else if ((vkind == UINT8_C(5) || vkind == UINT8_C(6)) &&
-                 normalized_buffer_count == UINT32_C(2) && normalized_entry_total == UINT32_C(4) &&
-                 (normalized_scalars[3] & UINT64_C(0x6)) == UINT64_C(0)) {
-        if ((element_count & UINT32_C(7)) == UINT32_C(0) &&
-            mf_buf_aligned(memories[0], offsets[0], UINT64_C(16)) != 0 &&
-            mf_buf_aligned(memories[1], offsets[1], UINT64_C(16)) != 0) {
-          normalized_scalars[3] |= UINT64_C(0x4);
-          vec_width = UINT32_C(8);
-        } else if ((element_count & UINT32_C(3)) == UINT32_C(0) &&
-                   mf_buf_aligned(memories[0], offsets[0],
-                                  vkind == UINT8_C(5) ? UINT64_C(8) : UINT64_C(16)) != 0 &&
-                   mf_buf_aligned(memories[1], offsets[1],
-                                  vkind == UINT8_C(5) ? UINT64_C(16) : UINT64_C(8)) != 0) {
-          normalized_scalars[3] |= UINT64_C(0x2);
-          vec_width = UINT32_C(4);
+                 normalized_buffer_count == UINT32_C(2) && normalized_entry_total == UINT32_C(4)) {
+        uint32_t c_gx = grid_x;
+        vec_width = mf_cast_16b_upgrade_vec4(vkind == UINT8_C(5), element_count, memories[0],
+                                             offsets[0], memories[1], offsets[1],
+                                             &normalized_scalars[3], &c_gx, block_x);
+        if (vec_width > UINT32_C(1)) {
+          grid_x = (unsigned int)c_gx;
         }
       } else if ((vkind == UINT8_C(7) || vkind == UINT8_C(8)) &&
                  normalized_buffer_count == UINT32_C(2) && normalized_entry_total == UINT32_C(16) &&
