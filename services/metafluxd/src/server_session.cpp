@@ -358,6 +358,7 @@ bool NvmePrefetcher::enqueue(std::uint64_t object_id, std::uint32_t generation,
     slot.enqueue_seq = ++next_seq_;
     slot.cancelled = false;
     slot.dma_started = false;
+    slot.demand_wait_state.store(0U, std::memory_order_relaxed);
     slot.entry = std::move(entry);
     reserved_bytes_ += logical_bytes;
     active_slots_.fetch_add(1U, std::memory_order_release);
@@ -391,17 +392,38 @@ NvmePrefetcher::ClaimStatus NvmePrefetcher::try_claim(
         lock.lock();
       }
       if (s.state == PrefetchState::kLoading) {
+        // Track DMA wait separately from post-DMA CPU decompression so NvmeSpiller is only
+        // throttled to 1U while the waited prefetch slot still has NVMe read DMA in flight.
         struct DemandWaitGuard final {
-          std::atomic<std::size_t>* counter;
-          explicit DemandWaitGuard(std::atomic<std::size_t>* c) noexcept : counter(c) {
+          std::atomic<std::size_t>* counter = nullptr;
+          std::atomic<std::uint8_t>* state = nullptr;
+          bool active = false;
+          DemandWaitGuard(std::atomic<std::size_t>* c, std::atomic<std::uint8_t>* st) noexcept
+              : counter(c), state(st) {
             counter->fetch_add(1U, std::memory_order_acq_rel);
+            const std::uint8_t prev = state->fetch_or(2U, std::memory_order_acq_rel);
+            if ((prev & 1U) != 0U) {
+              state->fetch_and(static_cast<std::uint8_t>(~2U), std::memory_order_acq_rel);
+              counter->fetch_sub(1U, std::memory_order_release);
+              return;
+            }
+            active = true;
           }
-          ~DemandWaitGuard() { counter->fetch_sub(1U, std::memory_order_release); }
+          ~DemandWaitGuard() {
+            if (!active) {
+              return;
+            }
+            const std::uint8_t after =
+                state->fetch_and(static_cast<std::uint8_t>(~2U), std::memory_order_acq_rel);
+            if ((after & 1U) == 0U) {
+              counter->fetch_sub(1U, std::memory_order_release);
+            }
+          }
         };
         if (out_waited != nullptr) {
           *out_waited = true;
         }
-        const DemandWaitGuard dw_guard{&demand_wait_active_};
+        const DemandWaitGuard dw_guard{&demand_wait_active_, &s.demand_wait_state};
         const std::uint64_t wait_t0 = monotonic_time_ns();
         ++session_waiters_;
         cv_session_.wait(lock, [&]() { return s.state != PrefetchState::kLoading; });
@@ -772,11 +794,19 @@ void NvmePrefetcher::worker_loop() noexcept {
       std::mutex* dma_mu = nullptr;
       std::condition_variable* dma_cv = nullptr;
       std::size_t* dma_active = nullptr;
+      std::atomic<std::uint8_t>* wait_state = nullptr;
+      std::atomic<std::size_t>* demand_wait_active = nullptr;
       bool gate_used = false;
       bool released = false;
       void release() noexcept {
         if (!released) {
           released = true;
+          if (wait_state != nullptr && demand_wait_active != nullptr) {
+            const std::uint8_t prev = wait_state->fetch_or(1U, std::memory_order_acq_rel);
+            if (prev == 2U) {
+              demand_wait_active->fetch_sub(1U, std::memory_order_release);
+            }
+          }
           if (in_flight != nullptr) {
             in_flight->fetch_sub(1U, std::memory_order_acq_rel);
           }
@@ -825,8 +855,9 @@ void NvmePrefetcher::worker_loop() noexcept {
       }
     } else {
       in_flight_reads_.fetch_add(1U, std::memory_order_acq_rel);
-      DmaPermitGuard dma_guard{&in_flight_reads_, &dma_mu_, &dma_cv_, &dma_active_, use_dma_gate,
-                               false};
+      DmaPermitGuard dma_guard{&in_flight_reads_, &dma_mu_, &dma_cv_, &dma_active_,
+                               &slots_[chosen].demand_wait_state, &demand_wait_active_,
+                               use_dma_gate, false};
       const auto on_dma_done = [](void* ctx) noexcept {
         static_cast<DmaPermitGuard*>(ctx)->release();
       };
@@ -3302,6 +3333,20 @@ void Session::enqueue_prefetch_candidates(
                                  cand.nvme_stored_bytes)) {
       ++tier_stats_.l3_prefetch_enqueued;
       ++pf_window_enqueued_;
+      if (pure_ro_streaming) {
+        ++pf_pure_ro_clean_streak_;
+        // Reset mixed-R/W cooldown and stale window counters after 32 clean pure-RO enqueues
+        // so read-only streaming recovers full 12-slot lookahead without waiting out 256 layers.
+        if (pf_pure_ro_clean_streak_ >= UINT64_C(32) &&
+            (pf_wide_cooldown_enqueues_ > 0U || pf_wide_backoff_mult_ > UINT64_C(1))) {
+          pf_wide_cooldown_enqueues_ = 0U;
+          pf_wide_backoff_mult_ = UINT64_C(1);
+          pf_window_enqueued_ = 0U;
+          pf_window_cancels_ = 0U;
+        }
+      } else {
+        pf_pure_ro_clean_streak_ = 0U;
+      }
       if (pf_wide_cooldown_enqueues_ > 0U) {
         --pf_wide_cooldown_enqueues_;
       }
@@ -3862,6 +3907,7 @@ void Session::record_prefetch_cancels(std::uint64_t cancels) noexcept {
   }
   tier_stats_.l3_prefetch_cancels += cancels;
   pf_window_cancels_ += cancels;
+  pf_pure_ro_clean_streak_ = 0U;
   if (cancels >= UINT64_C(4) ||
       (pf_window_enqueued_ >= UINT64_C(16) &&
        pf_window_cancels_ * UINT64_C(10) >= pf_window_enqueued_)) {
@@ -5924,7 +5970,12 @@ mf_shared_status_v1 Session::process_command(const mf_ring_descriptor_v1& comman
         module_object->prepared_module->executor_name(),
         module_object->prepared_module->accesses_global_memory(),module_object->prepared_module};
     module_object->runtime_kernel=runtime_session_.prepare(*parsed.kernel,module_object->kernel_operation,cpu);
-    if (!module_object->runtime_kernel) return MF_SHARED_SYSTEM_ERROR;
+    if (!module_object->runtime_kernel) {
+      (void)release_object(result_id, result_generation, ObjectKind::kModule);
+      result_id = command.target_id;
+      result_generation = 0U;
+      return MF_SHARED_SYSTEM_ERROR;
+    }
     backend_kind_=module_object->runtime_kernel->preferred_backend();
     return MF_SHARED_SUCCESS;
   }
