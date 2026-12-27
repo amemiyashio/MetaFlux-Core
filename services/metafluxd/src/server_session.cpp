@@ -2926,7 +2926,10 @@ void Session::enqueue_prefetch_candidates(
       std::uint64_t queued_evicts = 0U;
       if (nvme_prefetcher_.evict_stale_slot(keep_span, stale_entry, cancels, &queued_evicts)) {
         tier_stats_.l3_prefetch_queued_evicts += queued_evicts;
-        record_prefetch_cancels(cancels);
+        const bool pure_ro_non_overflow =
+            pure_ro_streaming &&
+            (l2_used_bytes_ + nvme_prefetcher_.reserved_bytes() <= nvme_policy_.l2_budget_bytes);
+        record_prefetch_cancels(cancels, /*trigger_cooldown=*/!pure_ro_non_overflow);
         recycle_l2_entry(std::move(stale_entry));
       } else {
         break;
@@ -3086,7 +3089,18 @@ void Session::enqueue_prefetch_candidates(
     }
     // 2. Evict stale prefetch slots only if still short on L2 budget (never for small
     //    < markov_min_bytes candidates or empty cur_targets launches!).
-    if (can_evict_stale) {
+    //    Under pure_ro_streaming with >= 6 slots (256 MiB+ L2) or >= 4 slots already
+    //    queued/ready (matching Step 1's allow_blocking_retire threshold), an L2 shortfall
+    //    is transient pinning from in-flight GPU launches (infl=4..8), not capacity overflow
+    //    from wide lookahead — let ready lookahead drain naturally instead of cancelling
+    //    kReady slots (s2_ro) and triggering cooldown clamps.
+    const std::size_t ro_pin_pressure_slots =
+        (nvme_policy_.l2_budget_bytes >= UINT64_C(256) * UINT64_C(1024) * UINT64_C(1024))
+            ? std::size_t{6U}
+            : std::size_t{4U};
+    const bool transient_ro_pin_pressure =
+        pure_ro_streaming && (nvme_prefetcher_.active_slot_count() >= ro_pin_pressure_slots);
+    if (can_evict_stale && !transient_ro_pin_pressure) {
       while (l2_used_bytes_ + nvme_prefetcher_.reserved_bytes() + cand.logical_bytes >
              nvme_policy_.l2_budget_bytes) {
         L2SlabPool::Entry stale_entry;
@@ -3099,6 +3113,11 @@ void Session::enqueue_prefetch_candidates(
         record_prefetch_cancels(cancels);
         recycle_l2_entry(std::move(stale_entry));
       }
+    }
+    if (transient_ro_pin_pressure &&
+        l2_used_bytes_ + nvme_prefetcher_.reserved_bytes() + cand.logical_bytes >
+            nvme_policy_.l2_budget_bytes) {
+      break;
     }
     // 3. If still short on L2 budget and active_slot_count() < dirty_spill_pf_cap, allow up to
     //    48 non-blocking (<1 us) evictions so 20-48 x 2 MiB cold small-pool blocks can be evicted
@@ -3919,11 +3938,14 @@ void Session::run_post_launch_prefetch(bool just_launched_async) noexcept {
       std::span<const std::uint64_t>(wb_exclude.data(), wb_exclude_count));
 }
 
-void Session::record_prefetch_cancels(std::uint64_t cancels) noexcept {
+void Session::record_prefetch_cancels(std::uint64_t cancels, bool trigger_cooldown) noexcept {
   if (cancels == 0U) {
     return;
   }
   tier_stats_.l3_prefetch_cancels += cancels;
+  if (!trigger_cooldown) {
+    return;
+  }
   pf_window_cancels_ += cancels;
   pf_pure_ro_clean_streak_ = 0U;
   if (cancels >= UINT64_C(4) ||

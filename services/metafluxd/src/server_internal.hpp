@@ -1591,7 +1591,7 @@ private:
                                std::uint64_t prev_object_id = 0U) noexcept;
   void run_post_launch_prefetch(bool just_launched_async) noexcept;
   void record_first_spill_markov(Object& victim) noexcept;
-  void record_prefetch_cancels(std::uint64_t cancels) noexcept;
+  void record_prefetch_cancels(std::uint64_t cancels, bool trigger_cooldown = true) noexcept;
   [[nodiscard]] std::size_t effective_wide_prefetch_cap(std::size_t max_slots,
                                                         bool pure_ro_streaming) const noexcept;
   void invalidate_object_prefetch(std::uint64_t object_id, std::uint32_t generation) noexcept;
