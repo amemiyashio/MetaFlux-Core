@@ -1,0 +1,41 @@
+.version 9.0
+.target sm_70
+.address_size 64
+.visible .entry metaflux_general_res_add_layernorm_f32_d1024(
+  .param .u64 x_out_f32,
+  .param .u64 y_f32,
+  .param .u64 mean_f32,
+  .param .u64 rstd_f32,
+  .param .u64 y_16b,
+  .param .u64 a_f32,
+  .param .u64 b,
+  .param .u64 gamma_f32,
+  .param .u64 beta_f32,
+  .param .u32 rows,
+  .param .u32 cols,
+  .param .f32 eps,
+  .param .u32 flags
+)
+{
+  .reg .b64 %rd<9>;
+  .reg .f32 %f<4>;
+  ld.param.u64 %rd0, [x_out_f32];
+  ld.param.u64 %rd1, [y_f32];
+  ld.param.u64 %rd2, [mean_f32];
+  ld.param.u64 %rd3, [rstd_f32];
+  ld.param.u64 %rd4, [y_16b];
+  ld.param.u64 %rd5, [a_f32];
+  ld.param.u64 %rd6, [b];
+  ld.param.u64 %rd7, [gamma_f32];
+  ld.param.u64 %rd8, [beta_f32];
+  ld.global.f32 %f0, [%rd5];
+  ld.global.f32 %f1, [%rd6];
+  ld.global.f32 %f2, [%rd7];
+  ld.global.f32 %f3, [%rd8];
+  st.global.f32 [%rd0], %f0;
+  st.global.f32 [%rd1], %f1;
+  st.global.f32 [%rd2], %f2;
+  st.global.f32 [%rd3], %f3;
+  st.global.f32 [%rd4], %f0;
+  ret;
+}
