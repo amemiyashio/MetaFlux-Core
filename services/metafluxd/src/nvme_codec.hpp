@@ -11587,6 +11587,17 @@ rans7_enc_4x_avx512(const std::uint8_t* __restrict sym_in, std::size_t n_elems,
   return true;
 }
 
+__attribute__((always_inline, target("avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2,bmi2"))) inline void
+rans7_emit_esc_bwd_unchecked_avx512(bool is_exp8, __m512i sym, __m512i raw_val, __m512i m7f,
+                                    __m512i c63, std::uint8_t*& esc_ptr) noexcept {
+  const __mmask64 is_esc = _mm512_cmpeq_epi8_mask(sym, c63);
+  const unsigned ce = static_cast<unsigned>(__builtin_popcountll(is_esc));
+  esc_ptr -= ce;
+  const __m512i ev =
+      _mm512_maskz_compress_epi8(is_esc, is_exp8 ? raw_val : _mm512_and_si512(raw_val, m7f));
+  _mm512_mask_storeu_epi8(esc_ptr, static_cast<__mmask64>(_bzhi_u64(~UINT64_C(0), ce)), ev);
+}
+
 __attribute__((always_inline, target("avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2,bmi2"))) inline bool
 rans7_emit_esc_bwd_avx512(bool is_exp8, __m512i sym, __m512i raw_val, __m512i m7f, __m512i c63,
                           std::uint8_t*& esc_ptr, const std::uint8_t* esc_base) noexcept {
@@ -12071,6 +12082,12 @@ rans7_encode_avx512_impl(const std::uint8_t* __restrict src, std::size_t n_elems
   } else if constexpr (kKind == 0 && kHasLoNt) {
     if (has_p1_nt && off >= 512U) {
       for (; off >= 512U; off -= 512U) {
+        if (__builtin_expect(static_cast<std::size_t>(esc_ptr - esc_out) < 512U ||
+                                 ptr < rans_min ||
+                                 static_cast<std::size_t>(ptr - rans_min) < 512U,
+                             0)) {
+          break;
+        }
         const std::size_t base = off - 512U;
         for (std::size_t k = 8U; k-- > 0U;) {
           const std::size_t idx = base + k * 64U;
@@ -12092,22 +12109,13 @@ rans7_encode_avx512_impl(const std::uint8_t* __restrict src, std::size_t n_elems
         }
         const __m512i lut0_l = _mm512_loadu_si512(enc_sym_lut);
         const __m512i lut1_l = _mm512_loadu_si512(enc_sym_lut + 64U);
-        for (std::size_t k = 8U; k-- > 0U;) {
-          const __m512i raw_val = _mm512_load_si512(val_stg + k * 64U);
-          const __m512i sym = _mm512_permutex2var_epi8(lut0_l, raw_val, lut1_l);
-          if (__builtin_expect(!rans7_emit_esc_bwd_avx512(true, sym, raw_val, m7f, c63, esc_ptr,
-                                                          esc_out),
-                               0)) {
-            return false;
-          }
-          _mm512_store_si512(val_stg + k * 64U, sym);
-        }
         for (std::size_t p = 4U; p-- > 0U;) {
-          if (__builtin_expect(ptr < rans_min, 0)) {
-            return false;
-          }
-          const __m512i sy23 = _mm512_load_si512(val_stg + (p * 2U + 1U) * 64U);
-          const __m512i sy01 = _mm512_load_si512(val_stg + (p * 2U) * 64U);
+          const __m512i raw23 = _mm512_load_si512(val_stg + (p * 2U + 1U) * 64U);
+          const __m512i sy23 = _mm512_permutex2var_epi8(lut0_l, raw23, lut1_l);
+          rans7_emit_esc_bwd_unchecked_avx512(true, sy23, raw23, m7f, c63, esc_ptr);
+          const __m512i raw01 = _mm512_load_si512(val_stg + (p * 2U) * 64U);
+          const __m512i sy01 = _mm512_permutex2var_epi8(lut0_l, raw01, lut1_l);
+          rans7_emit_esc_bwd_unchecked_avx512(true, sy01, raw01, m7f, c63, esc_ptr);
           rans7_step128(sy23, sy01);
         }
       }
