@@ -47769,9 +47769,12 @@ std::string build_general_fused_adam_spirv_mlir(const compiler::Kernel& kernel) 
   //     arg0 (RW): W, arg1 (RO): g, arg2 (RW): m, arg3 (RW): v, arg4 (RW): v_max
   //     arg5 (RO): step_f32[1], arg6 (RO): lr_ptr[1],
   //     arg7 (RO): grad_scale/clip_coef params:
-  //       bit6=1, bit15=0: {grad_scale_f32} (4 B);
-  //       bit6=0, bit15=1: {norm_f32, max_norm_f32, eps_f32} (12 B);
-  //       bit6=1, bit15=1: {grad_scale_f32, norm_f32, max_norm_f32, eps_f32} (16 B),
+  //       bit6=1, bit15=0, bit16=0: {grad_scale_f32} (4 B);
+  //       bit6=0, bit15=1, bit16=0: {norm_f32, max_norm_f32, eps_f32} (12 B);
+  //       bit6=1, bit15=1, bit16=0: {grad_scale_f32, norm_f32, max_norm_f32, eps_f32} (16 B);
+  //       bit6=1, bit15=0, bit16=1 (with bit11): {gs_va_u64} (8 B);
+  //       bit6=0, bit15=1, bit16=1 (with bit11): {norm_va_u64, max_norm_f32, eps_f32} (16 B);
+  //       bit6=1, bit15=1, bit16=1 (with bit11): {gs_va_u64, norm_va_u64, max_norm_f32, eps_f32} (24 B),
   //     arg8 (RO): found_inf_ptr[1]
   //     arg9..15 (ScalarU32): count, flags, lr_bits, beta1_bits, beta2_bits, wd_bits, eps_bits
   //   flags: bits[1:0]=dt (0=f32,1=bf16,2=f16), bit2=adamw, bit3=amsgrad, bit4=maximize,
@@ -47796,6 +47799,8 @@ std::string build_general_fused_adam_spirv_mlir(const compiler::Kernel& kernel) 
   //            bit15 (0x8000)=has_clip_coef (fuses m156_bda clip_grad_norm_ scaling into g1 = g0 * inv_gscale;
   //              lane 0 computes clip = (raw < 1.0f || isnan(raw)) ? raw : 1.0f where raw = max_norm / (norm + eps)
   //              and if bit6=1 multiplies (1.0 / double(grad_scale)) * double(clip) rounded to f32; entry[13] stays reserved).
+  //            bit16 (0x10000)=direct_arg7_bda_ptrs (with bit11, replaces inline grad_scale_f32 / norm_f32 in
+  //              arg7 with 64-bit RO f32[1] device pointers gs_va / norm_va; max_norm_f32 and eps_f32 remain inline).
   const std::string fn_sym = mlir_symbol(kernel.name);
   const char* const sbI16 = "!spirv.ptr<!spirv.struct<(!spirv.rtarray<i16, stride=2> [0])>, StorageBuffer>";
   const char* const sbF32 = "!spirv.ptr<!spirv.struct<(!spirv.rtarray<f32, stride=4> [0])>, StorageBuffer>";
@@ -47829,8 +47834,8 @@ std::string build_general_fused_adam_spirv_mlir(const compiler::Kernel& kernel) 
           << "  spirv.GlobalVariable @arg" << i << "_v4i bind(0, " << i << ")" << nw << " : " << sbV4I << "\n"
           << "  spirv.GlobalVariable @arg" << i << "_v2i bind(0, " << i << ")" << nw << " : " << sbV2I << "\n";
     }
-    if (i == 4U) {
-      out << "  spirv.GlobalVariable @arg4_u32 bind(0, 4) {non_writable} : " << sbI32R << "\n";
+    if (i == 4U || i == 7U) {
+      out << "  spirv.GlobalVariable @arg" << i << "_u32 bind(0, " << i << ") {non_writable} : " << sbI32R << "\n";
     }
   }
   for (std::size_t i = 9U; i < 16U; ++i) {
@@ -47915,7 +47920,8 @@ std::string build_general_fused_adam_spirv_mlir(const compiler::Kernel& kernel) 
       << "    %tid = spirv.CompositeExtract %lid_v[0 : i32] : vector<3xi32>\n"
       << "    %wid = spirv.CompositeExtract %wid_v[0 : i32] : vector<3xi32>\n"
       << "    %nwg = spirv.CompositeExtract %nwg_v[0 : i32] : vector<3xi32>\n"
-      << "    %b4_u32 = spirv.mlir.addressof @arg4_u32 : " << sbI32R << "\n";
+      << "    %b4_u32 = spirv.mlir.addressof @arg4_u32 : " << sbI32R << "\n"
+      << "    %b7_u32 = spirv.mlir.addressof @arg7_u32 : " << sbI32R << "\n";
   for (std::size_t i = 0U; i < 9U; ++i) {
     out << "    %b" << i << "_f32 = spirv.mlir.addressof @arg" << i << "_f32 : " << sbF32 << "\n"
         << "    %b" << i << "_i16 = spirv.mlir.addressof @arg" << i << " : " << sbI16 << "\n";
@@ -48183,6 +48189,10 @@ std::string build_general_fused_adam_spirv_mlir(const compiler::Kernel& kernel) 
       << "    %f_cl_sh = spirv.ShiftRightLogical %flags, %c15_ad : i32, i32\n"
       << "    %f_cl_b = spirv.BitwiseAnd %f_cl_sh, %c1 : i32\n"
       << "    %has_clip_coef = spirv.INotEqual %f_cl_b, %c0 : i32\n"
+      << "    %f_a7p_sh = spirv.ShiftRightLogical %flags, %c16 : i32, i32\n"
+      << "    %f_a7p_b = spirv.BitwiseAnd %f_a7p_sh, %c1 : i32\n"
+      << "    %raw_a7p = spirv.INotEqual %f_a7p_b, %c0 : i32\n"
+      << "    %has_arg7_bda = spirv.LogicalAnd %raw_a7p, %is_bda : i1\n"
       << "    %has_eff_gscale = spirv.LogicalOr %has_grad_scale, %has_clip_coef : i1\n"
       << "    %f_fi_sh = spirv.ShiftRightLogical %flags, %c7 : i32, i32\n"
       << "    %f_fi_b = spirv.BitwiseAnd %f_fi_sh, %c1 : i32\n"
@@ -48274,8 +48284,28 @@ std::string build_general_fused_adam_spirv_mlir(const compiler::Kernel& kernel) 
       << "          spirv.mlir.selection {\n"
       << "            spirv.BranchConditional %has_grad_scale, ^gs_inv, ^gs_inv_d\n"
       << "          ^gs_inv:\n"
-      << "            %gsp = spirv.AccessChain %b7_f32[%c0, %c0] : " << sbF32 << ", i32, i32 -> !spirv.ptr<f32, StorageBuffer>\n"
-      << "            %gsv = spirv.Load \"StorageBuffer\" %gsp : f32\n"
+      << "            spirv.mlir.selection {\n"
+      << "              spirv.BranchConditional %has_arg7_bda, ^gs_inv_p, ^gs_inv_d0\n"
+      << "            ^gs_inv_p:\n"
+      << "              %gsp_lo_p = spirv.AccessChain %b7_u32[%c0, %c0] : " << sbI32R << ", i32, i32 -> !spirv.ptr<i32, StorageBuffer>\n"
+      << "              %gsp_hi_p = spirv.AccessChain %b7_u32[%c0, %c1] : " << sbI32R << ", i32, i32 -> !spirv.ptr<i32, StorageBuffer>\n"
+      << "              %gsp_lo = spirv.Load \"StorageBuffer\" %gsp_lo_p : i32\n"
+      << "              %gsp_hi = spirv.Load \"StorageBuffer\" %gsp_hi_p : i32\n"
+      << "              %gsp_v2 = spirv.CompositeConstruct %gsp_lo, %gsp_hi : (i32, i32) -> vector<2xi32>\n"
+      << "              %gsp_va = spirv.Bitcast %gsp_v2 : vector<2xi32> to i64\n"
+      << "              %gsp_ptr = spirv.ConvertUToPtr %gsp_va : i64 to " << pbF32 << "\n"
+      << "              %gsp_v = spirv.Load \"PhysicalStorageBuffer\" %gsp_ptr [\"Aligned\", 4] : f32\n"
+      << "              spirv.Store \"Function\" %v_ld, %gsp_v : f32\n"
+      << "              spirv.Branch ^gs_inv_m\n"
+      << "            ^gs_inv_d0:\n"
+      << "              %gsp = spirv.AccessChain %b7_f32[%c0, %c0] : " << sbF32 << ", i32, i32 -> !spirv.ptr<f32, StorageBuffer>\n"
+      << "              %gsv_d0 = spirv.Load \"StorageBuffer\" %gsp : f32\n"
+      << "              spirv.Store \"Function\" %v_ld, %gsv_d0 : f32\n"
+      << "              spirv.Branch ^gs_inv_m\n"
+      << "            ^gs_inv_m:\n"
+      << "              spirv.mlir.merge\n"
+      << "            }\n"
+      << "            %gsv = spirv.Load \"Function\" %v_ld : f32\n"
       << "            %gs_d = spirv.FConvert %gsv : f32 to f64\n"
       << "            %igs_d0 = spirv.FDiv %one_d, %gs_d : f64\n"
       << "            spirv.Store \"Function\" %v_b1p, %igs_d0 : f64\n"
@@ -48287,13 +48317,35 @@ std::string build_general_fused_adam_spirv_mlir(const compiler::Kernel& kernel) 
       << "          spirv.mlir.selection {\n"
       << "            spirv.BranchConditional %has_clip_coef, ^cl_ld, ^cl_no\n"
       << "          ^cl_ld:\n"
-      << "            %cl_base = spirv.Select %has_grad_scale, %c1, %c0 : i1, i32\n"
-      << "            %cl_i1 = spirv.IAdd %cl_base, %c1 : i32\n"
-      << "            %cl_i2 = spirv.IAdd %cl_base, %c2 : i32\n"
-      << "            %cl_pn = spirv.AccessChain %b7_f32[%c0, %cl_base] : " << sbF32 << ", i32, i32 -> !spirv.ptr<f32, StorageBuffer>\n"
+      << "            %cl_stride = spirv.Select %has_arg7_bda, %c2, %c1 : i1, i32\n"
+      << "            %cl_base = spirv.Select %has_grad_scale, %cl_stride, %c0 : i1, i32\n"
+      << "            %cl_i1 = spirv.IAdd %cl_base, %cl_stride : i32\n"
+      << "            %cl_i2 = spirv.IAdd %cl_i1, %c1 : i32\n"
+      << "            spirv.mlir.selection {\n"
+      << "              spirv.BranchConditional %has_arg7_bda, ^cl_np, ^cl_nd\n"
+      << "            ^cl_np:\n"
+      << "              %cl_b1 = spirv.IAdd %cl_base, %c1 : i32\n"
+      << "              %cl_lo_p = spirv.AccessChain %b7_u32[%c0, %cl_base] : " << sbI32R << ", i32, i32 -> !spirv.ptr<i32, StorageBuffer>\n"
+      << "              %cl_hi_p = spirv.AccessChain %b7_u32[%c0, %cl_b1] : " << sbI32R << ", i32, i32 -> !spirv.ptr<i32, StorageBuffer>\n"
+      << "              %cl_lo = spirv.Load \"StorageBuffer\" %cl_lo_p : i32\n"
+      << "              %cl_hi = spirv.Load \"StorageBuffer\" %cl_hi_p : i32\n"
+      << "              %cl_v2 = spirv.CompositeConstruct %cl_lo, %cl_hi : (i32, i32) -> vector<2xi32>\n"
+      << "              %cl_va = spirv.Bitcast %cl_v2 : vector<2xi32> to i64\n"
+      << "              %cl_nptr = spirv.ConvertUToPtr %cl_va : i64 to " << pbF32 << "\n"
+      << "              %cl_nv = spirv.Load \"PhysicalStorageBuffer\" %cl_nptr [\"Aligned\", 4] : f32\n"
+      << "              spirv.Store \"Function\" %v_ld, %cl_nv : f32\n"
+      << "              spirv.Branch ^cl_nm\n"
+      << "            ^cl_nd:\n"
+      << "              %cl_pn = spirv.AccessChain %b7_f32[%c0, %cl_base] : " << sbF32 << ", i32, i32 -> !spirv.ptr<f32, StorageBuffer>\n"
+      << "              %cl_ndv = spirv.Load \"StorageBuffer\" %cl_pn : f32\n"
+      << "              spirv.Store \"Function\" %v_ld, %cl_ndv : f32\n"
+      << "              spirv.Branch ^cl_nm\n"
+      << "            ^cl_nm:\n"
+      << "              spirv.mlir.merge\n"
+      << "            }\n"
+      << "            %cl_norm = spirv.Load \"Function\" %v_ld : f32\n"
       << "            %cl_pm = spirv.AccessChain %b7_f32[%c0, %cl_i1] : " << sbF32 << ", i32, i32 -> !spirv.ptr<f32, StorageBuffer>\n"
       << "            %cl_pe = spirv.AccessChain %b7_f32[%c0, %cl_i2] : " << sbF32 << ", i32, i32 -> !spirv.ptr<f32, StorageBuffer>\n"
-      << "            %cl_norm = spirv.Load \"StorageBuffer\" %cl_pn : f32\n"
       << "            %cl_max = spirv.Load \"StorageBuffer\" %cl_pm : f32\n"
       << "            %cl_eps = spirv.Load \"StorageBuffer\" %cl_pe : f32\n"
       << "            %cl_den = spirv.FAdd %cl_norm, %cl_eps : f32\n"
@@ -49515,8 +49567,8 @@ std::string build_general_fused_adam_spirv_mlir(const compiler::Kernel& kernel) 
     if (i < 5U) {
       out << ", @arg" << i << "_v4, @arg" << i << "_v4i, @arg" << i << "_v2i";
     }
-    if (i == 4U) {
-      out << ", @arg4_u32";
+    if (i == 4U || i == 7U) {
+      out << ", @arg" << i << "_u32";
     }
   }
   for (std::size_t i = 9U; i < 16U; ++i) {
