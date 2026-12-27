@@ -975,6 +975,37 @@ bool VulkanExecutionRoute::submit_async_with_bda_table(
   std::uint64_t direct_inc = 0U;
   std::uint64_t staged_inc = 0U;
 
+  // Pre-compute total aligned BDA arena bytes and grow ONCE before packing any binding:
+  // growing mid-loop frees the old b.bda_arena handle and discards earlier patched tables.
+  std::uint64_t total_bda_bytes = 0U;
+  for (std::uint32_t binding = 0U; binding < state.argument_count; ++binding) {
+    if (!has_patch[binding]) {
+      continue;
+    }
+    const std::uint8_t source = sources[binding];
+    if (source >= buffers.size()) {
+      diagnostic = "vulkan async bda submit: binding source exceeds the launch arguments";
+      return false;
+    }
+    const std::size_t bytes = buffers[source].size_bytes;
+    if (!bytes || !buffers[source].bytes) {
+      diagnostic = "vulkan async bda submit: invalid buffer view";
+      return false;
+    }
+    const std::uint64_t aligned_used = (total_bda_bytes + bda_align - 1U) & ~(bda_align - 1U);
+    if (bytes > std::numeric_limits<std::uint64_t>::max() - aligned_used) {
+      diagnostic = "vulkan async bda submit: BDA ring size overflow";
+      return false;
+    }
+    total_bda_bytes = aligned_used + static_cast<std::uint64_t>(bytes);
+  }
+  if (total_bda_bytes > 0U && !state_->ensure_bda_arena_locked(total_bda_bytes, diagnostic)) {
+    if (diagnostic.empty()) {
+      diagnostic = "vulkan async bda submit: BDA table exceeds ring slot limit";
+    }
+    return false;
+  }
+
   {
     std::lock_guard<std::mutex> map_lock(state_->buffer_map_mutex);
     for (std::uint32_t binding = 0U; binding < state.argument_count; ++binding) {
@@ -991,17 +1022,7 @@ bool VulkanExecutionRoute::submit_async_with_bda_table(
       }
       if (has_patch[binding]) {
         const std::uint64_t aligned_used = (bda_slot_used + bda_align - 1U) & ~(bda_align - 1U);
-        if (bytes > std::numeric_limits<std::uint64_t>::max() - aligned_used) {
-          diagnostic = "vulkan async bda submit: BDA ring size overflow";
-          return false;
-        }
         const std::uint64_t needed = aligned_used + static_cast<std::uint64_t>(bytes);
-        if (!state_->ensure_bda_arena_locked(needed, diagnostic)) {
-          if (diagnostic.empty()) {
-            diagnostic = "vulkan async bda submit: BDA table exceeds ring slot limit";
-          }
-          return false;
-        }
         const std::uint64_t slot_offset =
             static_cast<std::uint64_t>(ev_slot) * b.bda_slot_stride + aligned_used;
         std::uint8_t* dst = b.bda_arena_mapped + slot_offset;
