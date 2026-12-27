@@ -2553,6 +2553,17 @@ static uint32_t mf_cast_16b_upgrade_vec4(int f32_to_16b, uint32_t elem_count,
   return UINT32_C(1);
 }
 
+static int mf_fmha_d64_use_kval(uint32_t fmha_dt, uint32_t head_count, uint32_t k_bshd,
+                                uint32_t v_bshd) {
+  if (fmha_dt == UINT32_C(1)) {
+    return 1;
+  }
+  return (head_count >= UINT32_C(4) && (head_count & (head_count - UINT32_C(1))) == UINT32_C(0) &&
+          (k_bshd != UINT32_C(0) || v_bshd != UINT32_C(0)))
+             ? 1
+             : 0;
+}
+
 static CUresult mf_cuda_materialize_pytorch_baseline_slow_locked(
     mf_cuda_object* module_record, uint32_t module_index, uint32_t operation,
     uint32_t materialized_variant, uint8_t vec_kind, const char* ptx, size_t ptx_size,
@@ -2931,6 +2942,8 @@ static CUresult mf_cuda_materialize_pytorch_baseline_locked(mf_cuda_object* modu
     materialized_variant = UINT32_C(59);
   } else if (strcmp(operation_name, "general-res-add-layernorm-f32-d1024") == 0) {
     materialized_variant = UINT32_C(60);
+  } else if (strcmp(operation_name, "general-fmha-bwd-coopmat-d64-kval") == 0) {
+    materialized_variant = UINT32_C(61);
   }
   if (module_record->remote_id != UINT64_C(0) && module_record->remote_generation != UINT64_C(0) &&
       mf_module_materialized_operation[module_index] == operation &&
@@ -14600,6 +14613,7 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
   uint32_t fmha_bwd_wgs[4];
   uint32_t fmha_bwd_flags[4];
   int fmha_bwd_use_coopmat = 0;
+  int fmha_bwd_dkv_kval = 0;
   uint32_t ctc_phase_kind = UINT32_C(0);
   uint32_t ctc_dt = UINT32_C(0);
   uint32_t ctc_is_i32 = UINT32_C(0);
@@ -20968,16 +20982,26 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
           }
           if (mt_is_lpnorm == 5) {
             const uint32_t ph = mt_block_idx;
-            if (fmha_bwd_use_coopmat != 0 && ph == UINT32_C(1)) {
-              const int use_d64 = (fmha_bwd_use_coopmat == 2) ? 1 : 0;
+            if (fmha_bwd_use_coopmat != 0 &&
+                (ph == UINT32_C(1) || (ph == UINT32_C(2) && fmha_bwd_dkv_kval != 0))) {
+              const int use_kval = (ph == UINT32_C(2) && fmha_bwd_dkv_kval != 0) ? 1 : 0;
+              const int use_d64 = (use_kval == 0 && fmha_bwd_use_coopmat == 2) ? 1 : 0;
               module_record = &mf_cuda_global.modules[function_record->aux];
               result = mf_cuda_materialize_pytorch_baseline_locked(
                   module_record, MF_CLIENT_KERNEL_REQUEST_OPERATION_ELEMENTWISE_ADD_F32_V1,
-                  use_d64 != 0 ? mf_pytorch_baseline_general_fmha_bwd_coopmat_d64_ptx
-                               : mf_pytorch_baseline_general_fmha_bwd_coopmat_ptx,
-                  use_d64 != 0 ? (sizeof(mf_pytorch_baseline_general_fmha_bwd_coopmat_d64_ptx) - 1U)
-                               : (sizeof(mf_pytorch_baseline_general_fmha_bwd_coopmat_ptx) - 1U),
-                  use_d64 != 0 ? "general-fmha-bwd-coopmat-d64" : "general-fmha-bwd-coopmat");
+                  use_kval != 0
+                      ? mf_pytorch_baseline_general_fmha_bwd_coopmat_d64_kval_ptx
+                      : (use_d64 != 0 ? mf_pytorch_baseline_general_fmha_bwd_coopmat_d64_ptx
+                                      : mf_pytorch_baseline_general_fmha_bwd_coopmat_ptx),
+                  use_kval != 0
+                      ? (sizeof(mf_pytorch_baseline_general_fmha_bwd_coopmat_d64_kval_ptx) - 1U)
+                      : (use_d64 != 0
+                             ? (sizeof(mf_pytorch_baseline_general_fmha_bwd_coopmat_d64_ptx) - 1U)
+                             : (sizeof(mf_pytorch_baseline_general_fmha_bwd_coopmat_ptx) - 1U)),
+                  use_kval != 0
+                      ? "general-fmha-bwd-coopmat-d64-kval"
+                      : (use_d64 != 0 ? "general-fmha-bwd-coopmat-d64"
+                                      : "general-fmha-bwd-coopmat"));
               if (result != CUDA_SUCCESS) {
                 mf_cuda_queue_unlock();
                 return result;
@@ -31689,24 +31713,39 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
           (void)memset(bs, 0, sizeof(*bs));
           bs->operation = MF_CLIENT_KERNEL_REQUEST_OPERATION_ELEMENTWISE_ADD_F32_V1;
           if (ph_coop != 0) {
+            const int ph_kval =
+                (K == UINT32_C(64) && mat_fuse_dkdv != 0 && ph == UINT32_C(2) &&
+                 mf_fmha_d64_use_kval(fmha_dt, H, k_bshd, v_bshd) != 0)
+                    ? 1
+                    : 0;
             const int ph_d64 =
-                (K == UINT32_C(64) && (ph == UINT32_C(1) || mat_fuse_dkdv != 0)) ? 1 : 0;
+                (ph_kval == 0 && K == UINT32_C(64) && (ph == UINT32_C(1) || mat_fuse_dkdv != 0))
+                    ? 1
+                    : 0;
             const int ph_dq128 = (K == UINT32_C(128) && ph == UINT32_C(1)) ? 1 : 0;
-            bs->ptx = ph_d64 != 0
-                          ? mf_pytorch_baseline_general_fmha_bwd_coopmat_d64_ptx
-                          : (ph_dq128 != 0
-                                 ? mf_pytorch_baseline_general_fmha_bwd_dq_coopmat_ptx
-                                 : mf_pytorch_baseline_general_fmha_bwd_coopmat_ptx);
+            bs->ptx = ph_kval != 0
+                          ? mf_pytorch_baseline_general_fmha_bwd_coopmat_d64_kval_ptx
+                          : (ph_d64 != 0
+                                 ? mf_pytorch_baseline_general_fmha_bwd_coopmat_d64_ptx
+                                 : (ph_dq128 != 0
+                                        ? mf_pytorch_baseline_general_fmha_bwd_dq_coopmat_ptx
+                                        : mf_pytorch_baseline_general_fmha_bwd_coopmat_ptx));
             bs->ptx_size =
-                ph_d64 != 0
-                    ? (sizeof(mf_pytorch_baseline_general_fmha_bwd_coopmat_d64_ptx) - 1U)
-                    : (ph_dq128 != 0
-                           ? (sizeof(mf_pytorch_baseline_general_fmha_bwd_dq_coopmat_ptx) - 1U)
-                           : (sizeof(mf_pytorch_baseline_general_fmha_bwd_coopmat_ptx) - 1U));
+                ph_kval != 0
+                    ? (sizeof(mf_pytorch_baseline_general_fmha_bwd_coopmat_d64_kval_ptx) - 1U)
+                    : (ph_d64 != 0
+                           ? (sizeof(mf_pytorch_baseline_general_fmha_bwd_coopmat_d64_ptx) - 1U)
+                           : (ph_dq128 != 0
+                                  ? (sizeof(mf_pytorch_baseline_general_fmha_bwd_dq_coopmat_ptx) -
+                                     1U)
+                                  : (sizeof(mf_pytorch_baseline_general_fmha_bwd_coopmat_ptx) -
+                                     1U)));
             bs->op_name =
-                ph_d64 != 0 ? "general-fmha-bwd-coopmat-d64"
-                            : (ph_dq128 != 0 ? "general-fmha-bwd-dq-coopmat"
-                                             : "general-fmha-bwd-coopmat");
+                ph_kval != 0
+                    ? "general-fmha-bwd-coopmat-d64-kval"
+                    : (ph_d64 != 0 ? "general-fmha-bwd-coopmat-d64"
+                                   : (ph_dq128 != 0 ? "general-fmha-bwd-dq-coopmat"
+                                                    : "general-fmha-bwd-coopmat"));
             bs->elem_count = ph_wgs[ph];
             bs->write_mask = (UINT32_C(1) << 0) | (UINT32_C(1) << 7);
             bs->grid_x = ph_wgs[ph];
@@ -31851,6 +31890,11 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
       const int fmha_bwd_fuse_dkdv =
           (fmha_bwd_use_coopmat != 0 &&
            (K == UINT32_C(64) || (K == UINT32_C(128) && (N % UINT32_C(16)) == UINT32_C(0))));
+      fmha_bwd_dkv_kval =
+          (fmha_bwd_use_coopmat == 2 && fmha_bwd_fuse_dkdv != 0 &&
+           mf_fmha_d64_use_kval(fmha_dt, H, k_bshd, v_bshd) != 0)
+              ? 1
+              : 0;
       fmha_bwd_wgs[0] = UINT32_C(0);
       fmha_bwd_wgs[1] = B * H * ((M + UINT32_C(63)) / UINT32_C(64));
       fmha_bwd_wgs[2] = B * H * ((N + UINT32_C(63)) / UINT32_C(64));
@@ -40879,24 +40923,40 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
               (void)memset(bs, 0, sizeof(*bs));
               bs->operation = MF_CLIENT_KERNEL_REQUEST_OPERATION_ELEMENTWISE_ADD_F32_V1;
               if (use_bwd_coopmat != 0) {
+                const int ph_kval =
+                    (D == UINT32_C(64) && fuse_dkdv != 0 && ph == UINT32_C(1) &&
+                     mf_fmha_d64_use_kval(fmha_dt, H, k_bshd, v_bshd) != 0)
+                        ? 1
+                        : 0;
                 const int ph_d64 =
-                    (D == UINT32_C(64) && (ph == UINT32_C(0) || fuse_dkdv != 0)) ? 1 : 0;
+                    (ph_kval == 0 && D == UINT32_C(64) && (ph == UINT32_C(0) || fuse_dkdv != 0))
+                        ? 1
+                        : 0;
                 const int ph_dq128 = (D == UINT32_C(128) && ph == UINT32_C(0)) ? 1 : 0;
-                bs->ptx = ph_d64 != 0
-                              ? mf_pytorch_baseline_general_fmha_bwd_coopmat_d64_ptx
-                              : (ph_dq128 != 0
-                                     ? mf_pytorch_baseline_general_fmha_bwd_dq_coopmat_ptx
-                                     : mf_pytorch_baseline_general_fmha_bwd_coopmat_ptx);
+                bs->ptx = ph_kval != 0
+                              ? mf_pytorch_baseline_general_fmha_bwd_coopmat_d64_kval_ptx
+                              : (ph_d64 != 0
+                                     ? mf_pytorch_baseline_general_fmha_bwd_coopmat_d64_ptx
+                                     : (ph_dq128 != 0
+                                            ? mf_pytorch_baseline_general_fmha_bwd_dq_coopmat_ptx
+                                            : mf_pytorch_baseline_general_fmha_bwd_coopmat_ptx));
                 bs->ptx_size =
-                    ph_d64 != 0
-                        ? (sizeof(mf_pytorch_baseline_general_fmha_bwd_coopmat_d64_ptx) - 1U)
-                        : (ph_dq128 != 0
-                               ? (sizeof(mf_pytorch_baseline_general_fmha_bwd_dq_coopmat_ptx) - 1U)
-                               : (sizeof(mf_pytorch_baseline_general_fmha_bwd_coopmat_ptx) - 1U));
+                    ph_kval != 0
+                        ? (sizeof(mf_pytorch_baseline_general_fmha_bwd_coopmat_d64_kval_ptx) - 1U)
+                        : (ph_d64 != 0
+                               ? (sizeof(mf_pytorch_baseline_general_fmha_bwd_coopmat_d64_ptx) - 1U)
+                               : (ph_dq128 != 0
+                                      ? (sizeof(
+                                             mf_pytorch_baseline_general_fmha_bwd_dq_coopmat_ptx) -
+                                         1U)
+                                      : (sizeof(mf_pytorch_baseline_general_fmha_bwd_coopmat_ptx) -
+                                         1U)));
                 bs->op_name =
-                    ph_d64 != 0 ? "general-fmha-bwd-coopmat-d64"
-                                : (ph_dq128 != 0 ? "general-fmha-bwd-dq-coopmat"
-                                                 : "general-fmha-bwd-coopmat");
+                    ph_kval != 0
+                        ? "general-fmha-bwd-coopmat-d64-kval"
+                        : (ph_d64 != 0 ? "general-fmha-bwd-coopmat-d64"
+                                       : (ph_dq128 != 0 ? "general-fmha-bwd-dq-coopmat"
+                                                        : "general-fmha-bwd-coopmat"));
                 bs->elem_count = ph_wgs[ph];
                 bs->write_mask = (UINT32_C(1) << 0U) | (UINT32_C(1) << 7U);
                 bs->grid_x = ph_wgs[ph];

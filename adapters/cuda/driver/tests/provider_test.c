@@ -85,6 +85,9 @@ typedef struct mf_cuda_fixture {
   uint32_t worker_started;
   uint64_t last_launch_module_id;
   uint64_t last_launch_module_gen;
+  uint32_t recent_launch_tag[8];
+  uint64_t recent_launch_flags[8];
+  uint32_t recent_launch_head;
 } mf_cuda_fixture;
 
 typedef struct mf_cuda_context_thread_args {
@@ -1250,11 +1253,65 @@ static mf_shared_status_v1 mf_test_process_command(mf_cuda_fixture* fixture,
                   source->bytes + (size_t)source_offset, (size_t)byte_count);
     return MF_SHARED_SUCCESS;
   }
-  case MF_RING_OPCODE_LAUNCH:
+  case MF_RING_OPCODE_LAUNCH: {
+    mf_test_object* r_mod = (mf_test_object*)0;
+    mf_test_object* r_art = (mf_test_object*)0;
+    mf_test_object* r_arg = (mf_test_object*)0;
+    uint32_t r_tag = UINT32_C(0);
+    uint64_t r_flags = UINT64_C(0);
     *result_generation = command->arguments[0];
     fixture->last_launch_module_id = command->target_id;
     fixture->last_launch_module_gen = command->arguments[0];
+    if (mf_test_resolve(fixture, command->target_id, command->arguments[0],
+                        MF_TEST_OBJECT_MODULE, &r_mod) == MF_SHARED_SUCCESS &&
+        mf_test_resolve(fixture, r_mod->linked_id, r_mod->linked_generation,
+                        MF_TEST_OBJECT_ARTIFACT, &r_art) == MF_SHARED_SUCCESS &&
+        r_art->bytes != (const uint8_t*)0 &&
+        r_art->byte_count > (uint64_t)MF_CLIENT_KERNEL_REQUEST_HEADER_SIZE_V1) {
+      const size_t ptx_off = (size_t)MF_CLIENT_KERNEL_REQUEST_HEADER_SIZE_V1;
+      const size_t ptx_len = (size_t)r_art->byte_count - ptx_off;
+      const uint8_t* ptx = r_art->bytes + ptx_off;
+      static const char kKval[] = "metaflux_general_fmha_bwd_coopmat_d64_kval(";
+      static const char kD64[] = "metaflux_general_fmha_bwd_coopmat_d64(";
+      const size_t n_kv = sizeof(kKval) - 1U;
+      const size_t n_d64 = sizeof(kD64) - 1U;
+      for (size_t pi = 0U; pi + n_kv <= ptx_len; ++pi) {
+        if (memcmp(ptx + pi, kKval, n_kv) == 0) {
+          r_tag = UINT32_C(2);
+          break;
+        }
+      }
+      if (r_tag == UINT32_C(0)) {
+        for (size_t pi = 0U; pi + n_d64 <= ptx_len; ++pi) {
+          if (memcmp(ptx + pi, kD64, n_d64) == 0) {
+            r_tag = UINT32_C(1);
+            break;
+          }
+        }
+      }
+    }
+    if (mf_test_resolve(fixture, command->arguments[2], command->arguments[3],
+                        MF_TEST_OBJECT_ARGUMENT_BLOCK, &r_arg) == MF_SHARED_SUCCESS &&
+        r_arg->bytes != (const uint8_t*)0 &&
+        r_arg->byte_count >= sizeof(mf_argument_block_header_v1) +
+                                 10U * sizeof(mf_argument_entry_v1)) {
+      mf_argument_block_header_v1 rhdr;
+      mf_argument_entry_v1 re9;
+      (void)memcpy(&rhdr, r_arg->bytes, sizeof(rhdr));
+      if (rhdr.entry_count == UINT32_C(16)) {
+        (void)memcpy(&re9, r_arg->bytes + sizeof(rhdr) + 9U * sizeof(mf_argument_entry_v1),
+                     sizeof(re9));
+        r_flags = re9.value;
+      }
+    }
+    {
+      const uint32_t rslot = fixture->recent_launch_head & UINT32_C(7);
+      fixture->recent_launch_tag[rslot] = r_tag;
+      fixture->recent_launch_flags[rslot] = r_flags;
+      fixture->recent_launch_head += UINT32_C(1);
+    }
     return mf_test_launch(fixture, command);
+  }
   case MF_RING_OPCODE_EVENT_RECORD:
     *result_generation = command->arguments[0];
     if (command->target_id != MF_TEST_EVENT_ID ||
@@ -26538,6 +26595,245 @@ int main(void) {
                             cuLibraryUnload(lib_b132) == CUDA_SUCCESS,
                         563);
       }
+    }
+
+    /* Check 600: Batch 176 W3 — metaflux_general_fmha_bwd_coopmat_d64_kval routing across
+       all 3 FMHA backward dispatch sites (Site 3 PyTorch flash, Site 1 xformers direct,
+       Site 2 xformers strided/materialized). Predicate:
+       mode == 3 && D == 64 && (is_bf16 || (pow2(H) && H >= 4 && (k_bshd || v_bshd))). */
+    {
+      static const char kPtx600[] =
+          ".version 7.0\n.target sm_70\n.address_size 64\n"
+          ".visible .entry _ZN13pytorch_flash42flash_bwd_dq_dk_dv_loop_seqk_parallel_kernelIN7cutlass6half_tELb0EEEvNS_16Flash_bwd_paramsE() { ret; }\n"
+          ".visible .entry _ZN13pytorch_flash42flash_bwd_dq_dk_dv_loop_seqk_parallel_kernelIN7cutlass10bfloat16_tELb0EEEvNS_16Flash_bwd_paramsE() { ret; }\n"
+          ".visible .entry _ZN7cutlass13fmha_cutlassB_f16_aligned_64x64_rf_sm80Ev() { ret; }\n"
+          ".visible .entry _ZN7cutlass13fmha_cutlassB_bf16_aligned_64x64_rf_sm80Ev() { ret; }\n";
+      CUlibrary lib_600 = (CUlibrary)0;
+      CUmodule mod_600 = (CUmodule)0;
+      CUfunction fn_pf_f16 = (CUfunction)0, fn_pf_bf16 = (CUfunction)0;
+      CUfunction fn_xf_f16 = (CUfunction)0, fn_xf_bf16 = (CUfunction)0;
+      CUdeviceptr dq6 = 0, dk6 = 0, dv6 = 0, do6 = 0, go6 = 0;
+      CUdeviceptr gdq6 = 0, gdk6 = 0, gdv6 = 0, lse6 = 0, del6 = 0;
+      MF_TEST_REQUIRE(
+          cuLibraryLoadData(&lib_600, kPtx600, (CUjit_option*)0, (void**)0, 0U,
+                            (CUjit_option*)0, (void**)0, 0U) == CUDA_SUCCESS &&
+              cuLibraryGetModule(&mod_600, lib_600) == CUDA_SUCCESS &&
+              cuModuleGetFunction(
+                  &fn_pf_f16, mod_600,
+                  "_ZN13pytorch_flash42flash_bwd_dq_dk_dv_loop_seqk_parallel_kernelIN7cutlass6half_tELb0EEEvNS_16Flash_bwd_paramsE") ==
+                  CUDA_SUCCESS &&
+              cuModuleGetFunction(
+                  &fn_pf_bf16, mod_600,
+                  "_ZN13pytorch_flash42flash_bwd_dq_dk_dv_loop_seqk_parallel_kernelIN7cutlass10bfloat16_tELb0EEEvNS_16Flash_bwd_paramsE") ==
+                  CUDA_SUCCESS &&
+              cuModuleGetFunction(&fn_xf_f16, mod_600,
+                                  "_ZN7cutlass13fmha_cutlassB_f16_aligned_64x64_rf_sm80Ev") ==
+                  CUDA_SUCCESS &&
+              cuModuleGetFunction(&fn_xf_bf16, mod_600,
+                                  "_ZN7cutlass13fmha_cutlassB_bf16_aligned_64x64_rf_sm80Ev") ==
+                  CUDA_SUCCESS &&
+              cuMemAlloc_v2(&dq6, (size_t)262144U) == CUDA_SUCCESS &&
+              cuMemAlloc_v2(&dk6, (size_t)262144U) == CUDA_SUCCESS &&
+              cuMemAlloc_v2(&dv6, (size_t)262144U) == CUDA_SUCCESS &&
+              cuMemAlloc_v2(&do6, (size_t)262144U) == CUDA_SUCCESS &&
+              cuMemAlloc_v2(&go6, (size_t)262144U) == CUDA_SUCCESS &&
+              cuMemAlloc_v2(&gdq6, (size_t)524288U) == CUDA_SUCCESS &&
+              cuMemAlloc_v2(&gdk6, (size_t)524288U) == CUDA_SUCCESS &&
+              cuMemAlloc_v2(&gdv6, (size_t)524288U) == CUDA_SUCCESS &&
+              cuMemAlloc_v2(&lse6, (size_t)65536U) == CUDA_SUCCESS &&
+              cuMemAlloc_v2(&del6, (size_t)65536U) == CUDA_SUCCESS,
+          600);
+      /* Site 3: PyTorch flash bwd (D=64, M=N=64, B=1 -> bwd_force_bhsd=0). */
+      {
+        const struct {
+          int is_bf16;
+          int32_t H;
+          int is_bshd;
+          uint32_t exp_dkv_tag; /* 1=d64, 2=d64_kval */
+        } pf_cases[6] = {
+            {0, 4, 0, UINT32_C(1)},  /* f16 bhsd stays on d64 */
+            {1, 4, 0, UINT32_C(2)},  /* bf16 bhsd -> d64_kval */
+            {1, 8, 1, UINT32_C(2)},  /* bf16 bshd -> d64_kval */
+            {0, 8, 1, UINT32_C(2)},  /* f16 H=8 bshd -> d64_kval */
+            {0, 12, 1, UINT32_C(1)}, /* f16 H=12 bshd stays on d64 */
+            {0, 2, 1, UINT32_C(1)},  /* f16 H=2 bshd stays on d64 */
+        };
+        for (size_t ci = 0U; ci < 6U; ++ci) {
+          const int32_t H = pf_cases[ci].H;
+          const int32_t S = 64, D = 64, B = 1, wneg = -1;
+          const int64_t sb = (int64_t)H * S * D;
+          const int64_t sm = pf_cases[ci].is_bshd != 0 ? (int64_t)(H * D) : (int64_t)D;
+          const int64_t sh = pf_cases[ci].is_bshd != 0 ? (int64_t)D : (int64_t)(S * D);
+          uint8_t fp[648];
+          uint64_t pq = (uint64_t)dq6, pk = (uint64_t)dk6, pv = (uint64_t)dv6;
+          uint64_t po = (uint64_t)do6, pgo = (uint64_t)go6;
+          uint64_t pdq = (uint64_t)gdq6, pdk = (uint64_t)gdk6, pdv = (uint64_t)gdv6;
+          uint64_t plse = (uint64_t)lse6, pdel = (uint64_t)del6;
+          float sc = 0.125f, kp = 1.0f;
+          void* args[1] = {fp};
+          (void)memset(fp, 0, sizeof(fp));
+          (void)memcpy(fp + 0x000U, &pq, 8U);
+          (void)memcpy(fp + 0x008U, &pk, 8U);
+          (void)memcpy(fp + 0x010U, &pv, 8U);
+          (void)memcpy(fp + 0x018U, &sb, 8U); (void)memcpy(fp + 0x020U, &sb, 8U);
+          (void)memcpy(fp + 0x028U, &sb, 8U);
+          (void)memcpy(fp + 0x030U, &sm, 8U); (void)memcpy(fp + 0x038U, &sm, 8U);
+          (void)memcpy(fp + 0x040U, &sm, 8U);
+          (void)memcpy(fp + 0x048U, &sh, 8U); (void)memcpy(fp + 0x050U, &sh, 8U);
+          (void)memcpy(fp + 0x058U, &sh, 8U);
+          (void)memcpy(fp + 0x060U, &H, 4U); (void)memcpy(fp + 0x064U, &H, 4U);
+          (void)memcpy(fp + 0x070U, &po, 8U);
+          (void)memcpy(fp + 0x080U, &sb, 8U); (void)memcpy(fp + 0x088U, &sm, 8U);
+          (void)memcpy(fp + 0x090U, &sh, 8U);
+          (void)memcpy(fp + 0x0a0U, &plse, 8U);
+          (void)memcpy(fp + 0x0b0U, &B, 4U);
+          (void)memcpy(fp + 0x0b4U, &S, 4U); (void)memcpy(fp + 0x0b8U, &S, 4U);
+          (void)memcpy(fp + 0x0c0U, &D, 4U); (void)memcpy(fp + 0x0c4U, &S, 4U);
+          (void)memcpy(fp + 0x0d8U, &sc, 4U);
+          (void)memcpy(fp + 0x174U, &kp, 4U);
+          (void)memcpy(fp + 0x184U, &wneg, 4U); (void)memcpy(fp + 0x188U, &wneg, 4U);
+          fp[0x1b8U] = (uint8_t)pf_cases[ci].is_bf16;
+          (void)memcpy(fp + 0x1d8U, &pgo, 8U);
+          (void)memcpy(fp + 0x1e0U, &pdq, 8U); (void)memcpy(fp + 0x1e8U, &pdk, 8U);
+          (void)memcpy(fp + 0x1f0U, &pdv, 8U);
+          (void)memcpy(fp + 0x210U, &sb, 8U); (void)memcpy(fp + 0x218U, &sm, 8U);
+          (void)memcpy(fp + 0x220U, &sh, 8U);
+          (void)memcpy(fp + 0x228U, &sb, 8U); (void)memcpy(fp + 0x230U, &sb, 8U);
+          (void)memcpy(fp + 0x238U, &sb, 8U);
+          (void)memcpy(fp + 0x240U, &sm, 8U); (void)memcpy(fp + 0x248U, &sm, 8U);
+          (void)memcpy(fp + 0x250U, &sm, 8U);
+          (void)memcpy(fp + 0x258U, &sh, 8U); (void)memcpy(fp + 0x260U, &sh, 8U);
+          (void)memcpy(fp + 0x268U, &sh, 8U);
+          (void)memcpy(fp + 0x270U, &pdel, 8U);
+          const uint32_t h0 = fixture.recent_launch_head;
+          CUfunction f = pf_cases[ci].is_bf16 != 0 ? fn_pf_bf16 : fn_pf_f16;
+          MF_TEST_REQUIRE(
+              cuLaunchKernel(f, 1U, 1U, 1U, 128U, 1U, 1U, 0U, (CUstream)0, args, (void**)0) ==
+                      CUDA_SUCCESS &&
+                  cuStreamSynchronize((CUstream)0) == CUDA_SUCCESS &&
+                  (fixture.recent_launch_head - h0) == UINT32_C(2),
+              600);
+          const uint32_t s_dq = (h0 + UINT32_C(0)) & UINT32_C(7);
+          const uint32_t s_kv = (h0 + UINT32_C(1)) & UINT32_C(7);
+          /* mode=0 (dQ) always stays on d64; mode=3 (dKV) follows d64_kval predicate. */
+          MF_TEST_REQUIRE(fixture.recent_launch_tag[s_dq] == UINT32_C(1) &&
+                              ((fixture.recent_launch_flags[s_dq] >> 5U) & UINT64_C(3)) ==
+                                  UINT64_C(0) &&
+                              fixture.recent_launch_tag[s_kv] == pf_cases[ci].exp_dkv_tag &&
+                              ((fixture.recent_launch_flags[s_kv] >> 5U) & UINT64_C(3)) ==
+                                  UINT64_C(3),
+                          600);
+        }
+      }
+      /* Site 1 (xformers direct, mt_is_lpnorm==5) & Site 2 (xformers gQKV_strideM_multiplier=3). */
+      {
+        struct {
+          uint64_t query_ptr, key_ptr, value_ptr, bias_ptr, logsumexp_ptr, output_ptr;
+          uint64_t grad_output_ptr, delta_ptr, cu_seqlens_q_ptr, cu_seqlens_k_ptr;
+          uint64_t grad_query_ptr, grad_key_ptr, grad_value_ptr, grad_bias_ptr;
+          uint64_t workspace, workspace_gv, workspace_gq;
+          int32_t window_size;
+          float scale;
+          int32_t head_dim, head_dim_value, num_queries, num_keys, num_heads;
+          uint8_t custom_mask_type, _pad0[3];
+          int64_t q_strideM, k_strideM, v_strideM, bias_strideM, gO_strideM, gB_strideM;
+          int8_t gQKV_strideM_multiplier, _pad1[7];
+          uint64_t rng_engine_inputs[4], dropout_batch_head_rng_offset;
+          float dropout_prob;
+          uint32_t _pad2;
+          int64_t o_strideH;
+          int32_t q_strideH, k_strideH, v_strideH;
+          uint32_t _pad3;
+          int64_t bias_strideH, o_strideB, q_strideB, k_strideB, v_strideB, bias_strideB;
+          int64_t lse_strideB, lse_strideH, delta_strideB, delta_strideH;
+          int32_t num_batches;
+          int16_t num_splits_key;
+          uint16_t _pad4;
+          int64_t gO_strideB, gQ_strideB, gK_strideB, gV_strideB, gB_strideB;
+          int64_t gO_strideH, gQ_strideH, gK_strideH, gV_strideH, gB_strideH;
+        } xp;
+        const struct {
+          int is_bf16;
+          int32_t H;
+          int is_bshd;
+          int8_t gqkv_mult;
+          uint32_t exp_dkv_tag;
+        } xf_cases[7] = {
+            {0, 4, 0, 1, UINT32_C(1)},  /* Site 1: f16 bhsd -> d64 */
+            {1, 4, 0, 1, UINT32_C(2)},  /* Site 1: bf16 bhsd -> d64_kval */
+            {0, 8, 1, 1, UINT32_C(2)},  /* Site 1: f16 H=8 bshd -> d64_kval */
+            {0, 12, 1, 1, UINT32_C(1)}, /* Site 1: f16 H=12 bshd -> d64 */
+            {0, 8, 1, 3, UINT32_C(2)},  /* Site 2: f16 H=8 bshd scatter -> d64_kval */
+            {1, 4, 1, 3, UINT32_C(2)},  /* Site 2: bf16 H=4 bshd scatter -> d64_kval */
+            {0, 12, 1, 3, UINT32_C(1)}, /* Site 2: f16 H=12 bshd scatter -> d64 */
+        };
+        for (size_t ci = 0U; ci < 7U; ++ci) {
+          const int32_t H = xf_cases[ci].H;
+          const int32_t S = 64, D = 64;
+          const int64_t sb = (int64_t)H * S * D;
+          const int64_t sm = xf_cases[ci].is_bshd != 0 ? (int64_t)(H * D) : (int64_t)D;
+          const int32_t sh = xf_cases[ci].is_bshd != 0 ? D : (S * D);
+          (void)memset(&xp, 0, sizeof(xp));
+          xp.query_ptr = (uint64_t)dq6;
+          xp.key_ptr = (uint64_t)dk6;
+          xp.value_ptr = (uint64_t)dv6;
+          xp.output_ptr = (uint64_t)do6;
+          xp.grad_output_ptr = (uint64_t)go6;
+          xp.logsumexp_ptr = (uint64_t)lse6;
+          xp.delta_ptr = (uint64_t)del6;
+          xp.grad_query_ptr = (uint64_t)gdq6;
+          xp.grad_key_ptr = (uint64_t)gdk6;
+          xp.grad_value_ptr = (uint64_t)gdv6;
+          xp.scale = 0.125f;
+          xp.head_dim = D;
+          xp.head_dim_value = D;
+          xp.num_queries = S;
+          xp.num_keys = S;
+          xp.num_heads = H;
+          xp.num_batches = 1;
+          xp.q_strideM = xp.k_strideM = xp.v_strideM = xp.gO_strideM = sm;
+          xp.q_strideH = xp.k_strideH = xp.v_strideH = sh;
+          xp.o_strideH = xp.gO_strideH = xp.gQ_strideH = xp.gK_strideH = xp.gV_strideH = sh;
+          xp.q_strideB = xp.k_strideB = xp.v_strideB = xp.o_strideB = sb;
+          xp.gO_strideB = xp.gQ_strideB = xp.gK_strideB = xp.gV_strideB = sb;
+          xp.lse_strideH = xp.delta_strideH = S;
+          xp.lse_strideB = xp.delta_strideB = (int64_t)H * S;
+          xp.gQKV_strideM_multiplier = xf_cases[ci].gqkv_mult;
+          void* args[1] = {&xp};
+          const uint32_t h0 = fixture.recent_launch_head;
+          CUfunction f = xf_cases[ci].is_bf16 != 0 ? fn_xf_bf16 : fn_xf_f16;
+          MF_TEST_REQUIRE(
+              cuLaunchKernel(f, 1U, 1U, 1U, 128U, 1U, 1U, 0U, (CUstream)0, args, (void**)0) ==
+                      CUDA_SUCCESS &&
+                  cuStreamSynchronize((CUstream)0) == CUDA_SUCCESS,
+              600);
+          /* Site 1 emits 3 launches (delta, dQ, dKV); Site 2 emits 3 + 3 scatter = 6 launches. */
+          const uint32_t n_em = fixture.recent_launch_head - h0;
+          const uint32_t exp_em = xf_cases[ci].gqkv_mult > 1 ? UINT32_C(6) : UINT32_C(3);
+          const uint32_t s_dq = (h0 + UINT32_C(1)) & UINT32_C(7);
+          const uint32_t s_kv = (h0 + UINT32_C(2)) & UINT32_C(7);
+          MF_TEST_REQUIRE(n_em == exp_em &&
+                              fixture.recent_launch_tag[s_dq] == UINT32_C(1) &&
+                              ((fixture.recent_launch_flags[s_dq] >> 5U) & UINT64_C(3)) ==
+                                  UINT64_C(0) &&
+                              fixture.recent_launch_tag[s_kv] == xf_cases[ci].exp_dkv_tag &&
+                              ((fixture.recent_launch_flags[s_kv] >> 5U) & UINT64_C(3)) ==
+                                  UINT64_C(3),
+                          600);
+        }
+      }
+      MF_TEST_REQUIRE(cuMemFree_v2(del6) == CUDA_SUCCESS &&
+                          cuMemFree_v2(lse6) == CUDA_SUCCESS &&
+                          cuMemFree_v2(gdv6) == CUDA_SUCCESS &&
+                          cuMemFree_v2(gdk6) == CUDA_SUCCESS &&
+                          cuMemFree_v2(gdq6) == CUDA_SUCCESS &&
+                          cuMemFree_v2(go6) == CUDA_SUCCESS &&
+                          cuMemFree_v2(do6) == CUDA_SUCCESS &&
+                          cuMemFree_v2(dv6) == CUDA_SUCCESS &&
+                          cuMemFree_v2(dk6) == CUDA_SUCCESS &&
+                          cuMemFree_v2(dq6) == CUDA_SUCCESS &&
+                          cuLibraryUnload(lib_600) == CUDA_SUCCESS,
+                      600);
     }
 
     MF_TEST_REQUIRE(cuModuleUnload(mm_bf16_m122) == CUDA_SUCCESS &&
