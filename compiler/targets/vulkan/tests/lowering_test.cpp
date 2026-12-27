@@ -21934,6 +21934,8 @@ bool test_live_batch124_roofline_and_ops(LiveVulkanGpu& gpu) {
       return ms;
     };
     if (ok) {
+      // Warm GPU clocks before timing the baseline non-causal D=128 dispatch.
+      (void)bench_d128("warmup_f16_bhsd_c0", 2U, 8U, 2048U, 2048U, 2U, 0U, true);
       const double f16_c0 = bench_d128("f16_2x8x2048_bhsd_c0", 2U, 8U, 2048U, 2048U, 2U, 0U, true);
       const double f16_c1 = bench_d128("f16_2x8x2048_bhsd_c1", 2U, 8U, 2048U, 2048U, 2U, 1U, true);
       (void)bench_d128("f16_2x8x2048_bhsd_c2", 2U, 8U, 2048U, 2048U, 2U, 2U, true);
