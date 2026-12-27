@@ -524,7 +524,8 @@ void NvmePrefetcher::reap_failed(std::array<L2SlabPool::Entry, kMaxSlots>& out_r
 bool NvmePrefetcher::evict_stale_slot(std::span<const std::uint64_t> keep_ids,
                                       L2SlabPool::Entry& out_reclaimed,
                                       std::uint64_t& out_cancels,
-                                      std::uint64_t* out_queued_evicts) noexcept {
+                                      std::uint64_t* out_queued_evicts,
+                                      bool allow_ready_evict) noexcept {
   if (active_slots_.load(std::memory_order_acquire) == 0U) {
     return false;
   }
@@ -558,7 +559,7 @@ bool NvmePrefetcher::evict_stale_slot(std::span<const std::uint64_t> keep_ids,
     }
   }
   // 3. Finally prefer kReady with highest enqueue_seq (never discard soonest-needed lookahead).
-  if (best >= max_slots_) {
+  if (best >= max_slots_ && allow_ready_evict) {
     std::uint64_t max_seq = 0U;
     for (std::size_t i = 0U; i < max_slots_; ++i) {
       const PrefetchSlot& s = slots_[i];
@@ -2907,6 +2908,12 @@ void Session::enqueue_prefetch_candidates(
       std::min<std::size_t>(NvmePrefetcher::kDefaultMaxDmaReaders,
                             std::max<std::size_t>({std::size_t{1U}, active_stream_count,
                                                    cand_count})));
+  const std::size_t s0_ready_evict_limit =
+      pure_ro_streaming ? std::size_t{1U}
+                        : std::max<std::size_t>(std::size_t{1U},
+                                                std::min<std::size_t>(std::size_t{2U},
+                                                                      active_stream_count));
+  std::size_t s0_ready_evicts = 0U;
 
   for (std::size_t c = 0U; c < cand_count; ++c) {
     const PrefetchCandidate& cand = candidates[c];
@@ -2924,8 +2931,13 @@ void Session::enqueue_prefetch_candidates(
       L2SlabPool::Entry stale_entry;
       std::uint64_t cancels = 0U;
       std::uint64_t queued_evicts = 0U;
-      if (nvme_prefetcher_.evict_stale_slot(keep_span, stale_entry, cancels, &queued_evicts)) {
+      const bool allow_s0_ready = (s0_ready_evicts < s0_ready_evict_limit);
+      if (nvme_prefetcher_.evict_stale_slot(keep_span, stale_entry, cancels, &queued_evicts,
+                                            allow_s0_ready)) {
         tier_stats_.l3_prefetch_queued_evicts += queued_evicts;
+        if (cancels > 0U) {
+          ++s0_ready_evicts;
+        }
         const bool pure_ro_non_overflow =
             pure_ro_streaming &&
             (l2_used_bytes_ + nvme_prefetcher_.reserved_bytes() <= nvme_policy_.l2_budget_bytes);
@@ -3106,7 +3118,10 @@ void Session::enqueue_prefetch_candidates(
         L2SlabPool::Entry stale_entry;
         std::uint64_t cancels = 0U;
         std::uint64_t queued_evicts = 0U;
-        if (!nvme_prefetcher_.evict_stale_slot(keep_span, stale_entry, cancels, &queued_evicts)) {
+        // Only reclaim kFailed/kQueued slots before Step 3 async dirty spills; kReady slots
+        // are evicted in Step 2b only if non-blocking L2 spills still leave us short.
+        if (!nvme_prefetcher_.evict_stale_slot(keep_span, stale_entry, cancels, &queued_evicts,
+                                               /*allow_ready_evict=*/false)) {
           break;
         }
         tier_stats_.l3_prefetch_queued_evicts += queued_evicts;
@@ -3353,6 +3368,23 @@ void Session::enqueue_prefetch_candidates(
           victim->device_buffer = std::move(spill_entry.device_buffer);
           break;
         }
+      }
+    }
+    // 2b. Fallback after Step 3: only evict kReady stale slots if non-blocking dirty spills
+    //     still left us short on L2 budget.
+    if (can_evict_stale && !transient_ro_pin_pressure) {
+      while (l2_used_bytes_ + nvme_prefetcher_.reserved_bytes() + cand.logical_bytes >
+             nvme_policy_.l2_budget_bytes) {
+        L2SlabPool::Entry stale_entry;
+        std::uint64_t cancels = 0U;
+        std::uint64_t queued_evicts = 0U;
+        if (!nvme_prefetcher_.evict_stale_slot(keep_span, stale_entry, cancels, &queued_evicts,
+                                               /*allow_ready_evict=*/true)) {
+          break;
+        }
+        tier_stats_.l3_prefetch_queued_evicts += queued_evicts;
+        record_prefetch_cancels(cancels);
+        recycle_l2_entry(std::move(stale_entry));
       }
     }
     if (l2_used_bytes_ + nvme_prefetcher_.reserved_bytes() + cand.logical_bytes >
@@ -3985,7 +4017,8 @@ std::size_t Session::effective_wide_prefetch_cap(std::size_t max_slots,
 }
 
 void Session::invalidate_object_prefetch(std::uint64_t object_id,
-                                         std::uint32_t generation) noexcept {
+                                         std::uint32_t generation,
+                                         bool trigger_cooldown) noexcept {
   if (nvme_prefetcher_.active_slot_count() == 0U) {
     return;
   }
@@ -3995,7 +4028,7 @@ void Session::invalidate_object_prefetch(std::uint64_t object_id,
   std::uint64_t queued_evicts = 0U;
   nvme_prefetcher_.invalidate(object_id, generation, reclaimed, count, cancels, &queued_evicts);
   tier_stats_.l3_prefetch_queued_evicts += queued_evicts;
-  record_prefetch_cancels(cancels);
+  record_prefetch_cancels(cancels, trigger_cooldown);
   for (std::size_t i = 0U; i < count; ++i) {
     recycle_l2_entry(std::move(reclaimed[i]));
   }
@@ -5500,7 +5533,8 @@ mf_shared_status_v1 Session::release_object(std::uint64_t id, std::uint64_t gene
     } else {
       device_memory_bytes_ = 0U;
     }
-    invalidate_object_prefetch(object->id, static_cast<std::uint32_t>(object->generation));
+    invalidate_object_prefetch(object->id, static_cast<std::uint32_t>(object->generation),
+                               /*trigger_cooldown=*/false);
     if (object->nvme_spill_in_flight) {
       bool wrote_ok = false;
       if (object->memory_tier == MemoryTier::kL2ZeroCopy) {

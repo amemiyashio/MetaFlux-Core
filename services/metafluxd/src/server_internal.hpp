@@ -764,7 +764,8 @@ public:
   [[nodiscard]] bool evict_stale_slot(std::span<const std::uint64_t> keep_ids,
                                       L2SlabPool::Entry& out_reclaimed,
                                       std::uint64_t& out_cancels,
-                                      std::uint64_t* out_queued_evicts = nullptr) noexcept;
+                                      std::uint64_t* out_queued_evicts = nullptr,
+                                      bool allow_ready_evict = true) noexcept;
   [[nodiscard]] bool evict_one_slot(L2SlabPool::Entry& out_reclaimed,
                                     std::uint64_t& out_cancels,
                                     void (*before_wait)(void*) noexcept = nullptr,
@@ -1594,7 +1595,8 @@ private:
   void record_prefetch_cancels(std::uint64_t cancels, bool trigger_cooldown = true) noexcept;
   [[nodiscard]] std::size_t effective_wide_prefetch_cap(std::size_t max_slots,
                                                         bool pure_ro_streaming) const noexcept;
-  void invalidate_object_prefetch(std::uint64_t object_id, std::uint32_t generation) noexcept;
+  void invalidate_object_prefetch(std::uint64_t object_id, std::uint32_t generation,
+                                  bool trigger_cooldown = true) noexcept;
   void shutdown_prefetcher() noexcept;
   void apply_completed_spill(CompletedSpill& cs, bool* out_any_failed = nullptr) noexcept;
   void reap_completed_spills(bool* out_any_failed = nullptr) noexcept;

@@ -4926,7 +4926,7 @@ s224_unpack_rank_vpermb_fast_avx512(const std::uint8_t* b2_t0_in, const std::uin
   return true;
 }
 
-template <bool kHasEsc = true, bool kBranchEsc = true>
+template <bool kHasEsc = true, int kEscMode = 0>
 __attribute__((always_inline, target("avx512f,avx512bw,avx512vbmi,avx512vbmi2,bmi2"))) inline __m512i
 s224_unpack_rank1_pad_avx512(const std::uint8_t* p0, const std::uint8_t*& t1p,
                              const std::uint8_t*& t2p, const std::uint8_t*& ep, __m512i dlut,
@@ -4967,11 +4967,18 @@ s224_unpack_rank1_pad_avx512(const std::uint8_t* p0, const std::uint8_t*& t1p,
   __m512i ae = _mm512_permutexvar_epi8(rank, dlut);
   const __mmask64 me = _mm512_cmpeq_epi8_mask(rank, c21);
   if constexpr (kHasEsc) {
-    if constexpr (kBranchEsc) {
+    // kEscMode == 0: branchless vpexpandb; == 1: branch on me != 0 with 1-byte broadcast fast path
+    // (0-cycle not-taken branch on sparse blocks; avoids vpexpandb+popcntq stalls on <=1 esc/block).
+    if constexpr (kEscMode == 1) {
       if (__builtin_expect(me != 0U, 0)) {
-        const __m512i ev = _mm512_loadu_si512(ep);
-        ep += static_cast<std::size_t>(__builtin_popcountll(me));
-        ae = _mm512_mask_expand_epi8(ae, me, ev);
+        if (__builtin_expect((me & (me - 1U)) == 0U, 1)) {
+          ae = _mm512_mask_set1_epi8(ae, me, static_cast<char>(*ep));
+          ++ep;
+        } else {
+          const __m512i ev = _mm512_loadu_si512(ep);
+          ep += static_cast<std::size_t>(__builtin_popcountll(me));
+          ae = _mm512_mask_expand_epi8(ae, me, ev);
+        }
       }
     } else {
       const __m512i ev = _mm512_loadu_si512(ep);
@@ -4992,8 +4999,8 @@ s224_unpack_rank4_pad_avx512(const std::uint8_t* b2_t0_in, const std::uint8_t*& 
                              __m512i ae_out[4], __mmask64* bad_esc = nullptr) noexcept {
   // Sequential 1-block padded unpack eliminates the 3-stage GPR array spills (174->98 in m13).
   for (int k = 0; k < 4; ++k) {
-    ae_out[k] = s224_unpack_rank1_pad_avx512<kHasEsc, kBranchEsc>(b2_t0_in + k * 16, t1p, t2p, ep,
-                                                                  dlut, bad_esc);
+    ae_out[k] = s224_unpack_rank1_pad_avx512<kHasEsc, kBranchEsc ? 1 : 0>(
+        b2_t0_in + k * 16, t1p, t2p, ep, dlut, bad_esc);
   }
 }
 
@@ -5602,13 +5609,33 @@ u16_s122_or_s224_decode_avx512_impl(const std::uint8_t* __restrict lo_in,
       __m512i t0_prev = t0_nt->prev;                                                             \
       bool t0_first = t0_nt->first;                                                              \
       std::uint8_t* t0_head = t0_nt->head_buf;                                                   \
-      auto mp1_one = [&](std::size_t idx, std::size_t k)                                         \
-                         __attribute__((always_inline, target(TGT_STR))) noexcept -> __m128i {   \
+      auto emit_nt_next = [&](__m512i v, std::uint8_t* __restrict dst_p, std::size_t& wr,        \
+                              __m512i& prev_r)                                                   \
+                              __attribute__((always_inline, target(TGT_STR))) noexcept {         \
+        const __m512i aligned =                                                                  \
+            kLeadZero ? prev_r : _mm512_permutex2var_epi8(prev_r, lo_shift, v);                  \
+        _mm512_stream_si512(reinterpret_cast<__m512i*>(dst_p + wr), aligned);                    \
+        wr += 64U;                                                                               \
+        prev_r = v;                                                                              \
+      };                                                                                         \
+      auto emit_nt_first = [&](__m512i v, __m512i& prev_r, std::uint8_t* head_p)                 \
+                               __attribute__((always_inline, target(TGT_STR))) noexcept {        \
+        prev_r = v;                                                                              \
+        if constexpr (!kLeadZero) {                                                              \
+          _mm512_store_si512(head_p, v);                                                         \
+        }                                                                                        \
+      };                                                                                         \
+      auto mp1_one_ex =                                                                          \
+          [&](std::size_t idx, std::size_t k, bool is_first_lo)                                  \
+              __attribute__((always_inline, target(TGT_STR))) noexcept -> __m128i {              \
         const __m512i v0 = _mm512_loadu_si512(src + idx * 2U);                                   \
         const __m512i v1 = _mm512_loadu_si512(src + idx * 2U + 64U);                             \
         const __m512i lv = _mm512_permutex2var_epi8(v0, idx_lo, v1);                             \
-        zmm_nt_emit_local(lv, lo_dst, lo_written, kLeadZero ? 0U : 1U, lo_prev, lo_shift,        \
-                          lo_first, lo_head);                                                    \
+        if (is_first_lo) {                                                                       \
+          emit_nt_first(lv, lo_prev, lo_head);                                                   \
+        } else {                                                                                 \
+          emit_nt_next(lv, lo_dst, lo_written, lo_prev);                                         \
+        }                                                                                        \
         const __m512i h = _mm512_permutex2var_epi8(v0, idx_hi, v1);                              \
         const __m512i se5 = _mm512_srli_epi16(h, 2);                                             \
         const std::uint64_t sm = static_cast<std::uint64_t>(_mm512_movepi8_mask(h));             \
@@ -5618,27 +5645,43 @@ u16_s122_or_s224_decode_avx512_impl(const std::uint8_t* __restrict lo_in,
         _mm512_store_si512(ae_stg + k * 64U, se5);                                               \
         return PACK2B_FN(_mm512_and_si512(h, m03));                                              \
       };                                                                                         \
-      for (std::size_t i = 0U; i + 256U <= n_elems; i += 256U) {                                 \
-        /* Pass 1: lo_nt + m2_nt + ae_stg[256] (low ZMM pressure, zero spills). */               \
-        __m512i m2_acc = _mm512_castsi128_si512(mp1_one(i, 0U));                                 \
-        m2_acc = _mm512_inserti32x4(m2_acc, mp1_one(i + 64U, 1U), 1);                            \
-        m2_acc = _mm512_inserti32x4(m2_acc, mp1_one(i + 128U, 2U), 2);                           \
-        m2_acc = _mm512_inserti32x4(m2_acc, mp1_one(i + 192U, 3U), 3);                           \
-        zmm_nt_emit_local(m2_acc, m2_dst, m2_written, kLeadZero ? 0U : 1U, m2_prev, lo_shift,    \
-                          m2_first, m2_head);                                                    \
+      auto mp2_one = [&](std::size_t k)                                                          \
+                         __attribute__((always_inline, target(TGT_STR))) noexcept -> __m128i {   \
+        const __m512i se5 = _mm512_load_si512(ae_stg + k * 64U);                                 \
+        const __m512i rank = _mm512_permutexvar_epi8(se5, lut);                                  \
+        return PACK_RANK_RET_FN<true>(se5, rank, t1p, t2p, esc_out, en);                         \
+      };                                                                                         \
+      std::size_t i = 0U;                                                                        \
+      if (lo_first && m2_first && t0_first) {                                                    \
+        /* Peel iteration 0 so the hot 256-elem loop drops all 3 `if (first)` branches. */       \
+        __m512i m2_acc0 = _mm512_castsi128_si512(mp1_one_ex(0U, 0U, true));                      \
+        m2_acc0 = _mm512_inserti32x4(m2_acc0, mp1_one_ex(64U, 1U, false), 1);                    \
+        m2_acc0 = _mm512_inserti32x4(m2_acc0, mp1_one_ex(128U, 2U, false), 2);                   \
+        m2_acc0 = _mm512_inserti32x4(m2_acc0, mp1_one_ex(192U, 3U, false), 3);                   \
+        emit_nt_first(m2_acc0, m2_prev, m2_head);                                                \
+        __m512i t0_acc0 = _mm512_castsi128_si512(mp2_one(0U));                                   \
+        t0_acc0 = _mm512_inserti32x4(t0_acc0, mp2_one(1U), 1);                                   \
+        t0_acc0 = _mm512_inserti32x4(t0_acc0, mp2_one(2U), 2);                                   \
+        t0_acc0 = _mm512_inserti32x4(t0_acc0, mp2_one(3U), 3);                                   \
+        emit_nt_first(t0_acc0, t0_prev, t0_head);                                                \
+        lo_first = false;                                                                        \
+        m2_first = false;                                                                        \
+        t0_first = false;                                                                        \
+        i = 256U;                                                                                \
+      }                                                                                          \
+      for (; i + 256U <= n_elems; i += 256U) {                                                   \
+        /* Pass 1: lo_nt + m2_nt + ae_stg[256] (low ZMM pressure, zero first-branches). */       \
+        __m512i m2_acc = _mm512_castsi128_si512(mp1_one_ex(i, 0U, false));                       \
+        m2_acc = _mm512_inserti32x4(m2_acc, mp1_one_ex(i + 64U, 1U, false), 1);                  \
+        m2_acc = _mm512_inserti32x4(m2_acc, mp1_one_ex(i + 128U, 2U, false), 2);                 \
+        m2_acc = _mm512_inserti32x4(m2_acc, mp1_one_ex(i + 192U, 3U, false), 3);                 \
+        emit_nt_next(m2_acc, m2_dst, m2_written, m2_prev);                                       \
         /* Pass 2: s224_pack_rank from L1 ae_stg[256] + t0_nt (disjoint ZMM pressure). */        \
-        auto mp2_one = [&](std::size_t k)                                                        \
-                           __attribute__((always_inline, target(TGT_STR))) noexcept -> __m128i { \
-          const __m512i se5 = _mm512_load_si512(ae_stg + k * 64U);                               \
-          const __m512i rank = _mm512_permutexvar_epi8(se5, lut);                                \
-          return PACK_RANK_RET_FN<true>(se5, rank, t1p, t2p, esc_out, en);                       \
-        };                                                                                       \
         __m512i t0_acc = _mm512_castsi128_si512(mp2_one(0U));                                    \
         t0_acc = _mm512_inserti32x4(t0_acc, mp2_one(1U), 1);                                     \
         t0_acc = _mm512_inserti32x4(t0_acc, mp2_one(2U), 2);                                     \
         t0_acc = _mm512_inserti32x4(t0_acc, mp2_one(3U), 3);                                     \
-        zmm_nt_emit_local(t0_acc, t0_dst, t0_written, kLeadZero ? 0U : 1U, t0_prev, lo_shift,    \
-                          t0_first, t0_head);                                                    \
+        emit_nt_next(t0_acc, t0_dst, t0_written, t0_prev);                                       \
       }                                                                                          \
       m2_nt->prev = m2_prev;                                                                     \
       m2_nt->written = m2_written;                                                               \
@@ -5859,59 +5902,51 @@ se5_s224_decode_avx512_impl(const std::uint8_t* __restrict lo_in,
           store512_opt<kNt>(dst + idx * 2U + 64U, _mm512_permutex2var_epi8(l, pb1, h));
         };
     if constexpr (kHasEsc) {
-      // 1-block rank1_pad + immediate emit1 cuts m13_dec code size 49% (8.9->4.5 KB,
-      // noesc 2.8->1.6 KB) and overlaps lo_in/m2_in/dst streaming across cold DRAM.
-      alignas(64) std::uint8_t esc_pad[512];
-      if (esc_total <= 256U) {
-        if (esc_total > 0U) std::memcpy(esc_pad, esc_in, esc_total);
-        std::memset(esc_pad + esc_total, 0, 256U);
-        const std::uint8_t* ep = esc_pad;
-        const std::uint8_t* const ep_lim = esc_pad + esc_total;
-        if (esc_total * 6U >= (n_elems >> 6U)) {
+      alignas(64) std::uint8_t esc_pad[128];
+      const std::size_t n_blocks = n_elems >> 6U;
+      const bool use_branch_esc = (esc_total * 2U <= n_blocks);
+      const std::uint8_t* ep = esc_in;
+      if (esc_total > 64U) {
+        const std::uint8_t* const ep_lim = esc_in + (esc_total - 64U);
+        if (use_branch_esc) {
           for (; i + 128U <= n_elems && t1p <= t1_safe && t2p <= t2_safe && ep <= ep_lim;
                i += 64U) {
-            emit1(s224_unpack_rank1_pad_avx512<true, false>(b2_t0 + i / 4U, t1p, t2p, ep, dlut),
-                  i);
+            emit1(s224_unpack_rank1_pad_avx512<true, 1>(b2_t0 + i / 4U, t1p, t2p, ep, dlut), i);
           }
         } else {
           for (; i + 128U <= n_elems && t1p <= t1_safe && t2p <= t2_safe && ep <= ep_lim;
                i += 64U) {
-            emit1(s224_unpack_rank1_pad_avx512<true, true>(b2_t0 + i / 4U, t1p, t2p, ep, dlut),
-                  i);
+            emit1(s224_unpack_rank1_pad_avx512<true, 0>(b2_t0 + i / 4U, t1p, t2p, ep, dlut), i);
           }
-        }
-        en = static_cast<std::size_t>(ep - esc_pad);
-        if (__builtin_expect(en > esc_total, 0)) return false;
-      } else {
-        const std::uint8_t* ep = esc_in;
-        const std::uint8_t* const ep_lim = esc_in + (esc_total - 256U);
-        for (; i + 128U <= n_elems && t1p <= t1_safe && t2p <= t2_safe && ep <= ep_lim;
-             i += 64U) {
-          emit1(s224_unpack_rank1_pad_avx512<true, false>(b2_t0 + i / 4U, t1p, t2p, ep, dlut),
-                i);
         }
         en = static_cast<std::size_t>(ep - esc_in);
-        if (i + 128U <= n_elems && t1p <= t1_safe && t2p <= t2_safe && (esc_total - en) <= 256U) {
-          const std::size_t rem_esc = esc_total - en;
-          if (rem_esc > 0U) std::memcpy(esc_pad, esc_in + en, rem_esc);
-          std::memset(esc_pad + rem_esc, 0, 256U);
-          ep = esc_pad;
-          const std::uint8_t* const ep_lim_b = esc_pad + rem_esc;
+      }
+      const std::size_t rem_esc = esc_total - en;
+      if (i + 128U <= n_elems && t1p <= t1_safe && t2p <= t2_safe && rem_esc <= 64U) {
+        if (rem_esc > 0U) std::memcpy(esc_pad, esc_in + en, rem_esc);
+        std::memset(esc_pad + rem_esc, 0, 64U);
+        ep = esc_pad;
+        const std::uint8_t* const ep_lim_b = esc_pad + rem_esc;
+        if (use_branch_esc) {
           for (; i + 128U <= n_elems && t1p <= t1_safe && t2p <= t2_safe && ep <= ep_lim_b;
                i += 64U) {
-            emit1(s224_unpack_rank1_pad_avx512<true, false>(b2_t0 + i / 4U, t1p, t2p, ep, dlut),
-                  i);
+            emit1(s224_unpack_rank1_pad_avx512<true, 1>(b2_t0 + i / 4U, t1p, t2p, ep, dlut), i);
           }
-          const std::size_t used_esc = static_cast<std::size_t>(ep - esc_pad);
-          if (__builtin_expect(used_esc > rem_esc, 0)) return false;
-          en += used_esc;
+        } else {
+          for (; i + 128U <= n_elems && t1p <= t1_safe && t2p <= t2_safe && ep <= ep_lim_b;
+               i += 64U) {
+            emit1(s224_unpack_rank1_pad_avx512<true, 0>(b2_t0 + i / 4U, t1p, t2p, ep, dlut), i);
+          }
         }
+        const std::size_t used_esc = static_cast<std::size_t>(ep - esc_pad);
+        if (__builtin_expect(used_esc > rem_esc, 0)) return false;
+        en += used_esc;
       }
     } else {
       const std::uint8_t* ep_unused = nullptr;
       for (; i + 128U <= n_elems && t1p <= t1_safe && t2p <= t2_safe; i += 64U) {
-        emit1(s224_unpack_rank1_pad_avx512<false, false>(b2_t0 + i / 4U, t1p, t2p, ep_unused, dlut,
-                                                         &bad_esc),
+        emit1(s224_unpack_rank1_pad_avx512<false, 0>(b2_t0 + i / 4U, t1p, t2p, ep_unused, dlut,
+                                                     &bad_esc),
               i);
       }
     }
@@ -9250,7 +9285,8 @@ fp32_exp8_emit_block_raw_avx512(std::size_t idx, __m512i exp8, __m512i m7_raw,
     const __m512i e_hi = _mm512_and_si512(e_shr, m7f);
     std::uint64_t sm = 0U;
     std::memcpy(&sm, sgn_in + (idx >> 3U), 8U);
-    b3 = _mm512_mask_add_epi8(e_hi, sm, e_hi, m80);
+    // e_hi in [0, 127]: subtracting 0x80 mod 256 sets bit 7 in 1 masked vpsubb (avoids or+blend).
+    b3 = _mm512_mask_sub_epi8(e_hi, sm, e_hi, m80);
   } else {
     b3 = _mm512_and_si512(e_shr, m7f);
   }
@@ -9332,7 +9368,8 @@ fp32_exp8_emit_block_raw_vpermt2_avx512(std::size_t idx, __m512i exp8, __m512i m
     const __m512i e_hi = _mm512_and_si512(e_shr, m7f);
     std::uint64_t sm = 0U;
     std::memcpy(&sm, sgn_in + (idx >> 3U), 8U);
-    b3 = _mm512_mask_add_epi8(e_hi, sm, e_hi, m80);
+    // e_hi in [0, 127]: subtracting 0x80 mod 256 sets bit 7 in 1 masked vpsubb (avoids or+blend).
+    b3 = _mm512_mask_sub_epi8(e_hi, sm, e_hi, m80);
   } else {
     b3 = _mm512_and_si512(e_shr, m7f);
   }
@@ -9384,69 +9421,60 @@ fp32_exp8_s224_decode_avx512_impl(const std::uint8_t* __restrict lo16,
     const std::uint8_t* const t2_safe = t2_end - 32U;
     auto emit1 = [&](__m512i ae, std::size_t idx)
         __attribute__((always_inline, target("avx512f,avx512bw,avx512vbmi,avx512vbmi2,bmi2"))) noexcept {
-          const __m512i m7_raw = unpack7b_64_raw_avx512(m7_p, 64U);
-          m7_p += 56U;
+          const __m512i m7_raw = unpack7b_64_raw_avx512(m7_in + (idx >> 3U) * 7U, 64U);
           fp32_exp8_emit_block_raw_vpermt2_avx512<kSignMode, kNt>(
               idx, ae, m7_raw, lo16, sgn_in, dst, m80, m7f, pb0, pb1, pw0, pw1);
         };
     if constexpr (kHasEsc) {
-      // 1-block rank1_pad + immediate emit1 cuts m26_dec code size 55% (11.4->5.2 KB)
-      // and GPR spills 205->100, overlapping m7/lo16/dst streaming across DRAM-cold 16 MiB+ tensors.
-      alignas(64) std::uint8_t esc_pad[512];
-      if (esc_total <= 256U) {
-        if (esc_total > 0U) std::memcpy(esc_pad, esc_in, esc_total);
-        std::memset(esc_pad + esc_total, 0, 256U);
-        const std::uint8_t* ep = esc_pad;
-        const std::uint8_t* const ep_lim = esc_pad + esc_total;
-        if (esc_total * 6U >= (n_floats >> 6U)) {
+      alignas(64) std::uint8_t esc_pad[128];
+      const std::size_t n_blocks = n_floats >> 6U;
+      const bool use_branch_esc = (esc_total * 2U <= n_blocks);
+      const std::uint8_t* ep = esc_in;
+      if (esc_total > 64U) {
+        const std::uint8_t* const ep_lim = esc_in + (esc_total - 64U);
+        if (use_branch_esc) {
           for (; i + 128U <= n_floats && t1p <= t1_safe && t2p <= t2_safe && ep <= ep_lim;
                i += 64U) {
-            emit1(s224_unpack_rank1_pad_avx512<true, false>(b2_t0_in + i / 4U, t1p, t2p, ep, dlut),
-                  i);
+            emit1(s224_unpack_rank1_pad_avx512<true, 1>(b2_t0_in + i / 4U, t1p, t2p, ep, dlut), i);
           }
         } else {
           for (; i + 128U <= n_floats && t1p <= t1_safe && t2p <= t2_safe && ep <= ep_lim;
                i += 64U) {
-            emit1(s224_unpack_rank1_pad_avx512<true, true>(b2_t0_in + i / 4U, t1p, t2p, ep, dlut),
-                  i);
+            emit1(s224_unpack_rank1_pad_avx512<true, 0>(b2_t0_in + i / 4U, t1p, t2p, ep, dlut), i);
           }
-        }
-        en = static_cast<std::size_t>(ep - esc_pad);
-        if (__builtin_expect(en > esc_total, 0)) return false;
-      } else {
-        const std::uint8_t* ep = esc_in;
-        const std::uint8_t* const ep_lim = esc_in + (esc_total - 256U);
-        for (; i + 128U <= n_floats && t1p <= t1_safe && t2p <= t2_safe && ep <= ep_lim;
-             i += 64U) {
-          emit1(s224_unpack_rank1_pad_avx512<true, false>(b2_t0_in + i / 4U, t1p, t2p, ep, dlut),
-                i);
         }
         en = static_cast<std::size_t>(ep - esc_in);
-        if (i + 128U <= n_floats && t1p <= t1_safe && t2p <= t2_safe &&
-            (esc_total - en) <= 256U) {
-          const std::size_t rem_esc = esc_total - en;
-          if (rem_esc > 0U) std::memcpy(esc_pad, esc_in + en, rem_esc);
-          std::memset(esc_pad + rem_esc, 0, 256U);
-          ep = esc_pad;
-          const std::uint8_t* const ep_lim_b = esc_pad + rem_esc;
+      }
+      const std::size_t rem_esc = esc_total - en;
+      if (i + 128U <= n_floats && t1p <= t1_safe && t2p <= t2_safe && rem_esc <= 64U) {
+        if (rem_esc > 0U) std::memcpy(esc_pad, esc_in + en, rem_esc);
+        std::memset(esc_pad + rem_esc, 0, 64U);
+        ep = esc_pad;
+        const std::uint8_t* const ep_lim_b = esc_pad + rem_esc;
+        if (use_branch_esc) {
           for (; i + 128U <= n_floats && t1p <= t1_safe && t2p <= t2_safe && ep <= ep_lim_b;
                i += 64U) {
-            emit1(s224_unpack_rank1_pad_avx512<true, false>(b2_t0_in + i / 4U, t1p, t2p, ep, dlut),
-                  i);
+            emit1(s224_unpack_rank1_pad_avx512<true, 1>(b2_t0_in + i / 4U, t1p, t2p, ep, dlut), i);
           }
-          const std::size_t used_esc = static_cast<std::size_t>(ep - esc_pad);
-          if (__builtin_expect(used_esc > rem_esc, 0)) return false;
-          en += used_esc;
+        } else {
+          for (; i + 128U <= n_floats && t1p <= t1_safe && t2p <= t2_safe && ep <= ep_lim_b;
+               i += 64U) {
+            emit1(s224_unpack_rank1_pad_avx512<true, 0>(b2_t0_in + i / 4U, t1p, t2p, ep, dlut), i);
+          }
         }
+        const std::size_t used_esc = static_cast<std::size_t>(ep - esc_pad);
+        if (__builtin_expect(used_esc > rem_esc, 0)) return false;
+        en += used_esc;
       }
     } else {
       const std::uint8_t* ep_unused = nullptr;
       for (; i + 128U <= n_floats && t1p <= t1_safe && t2p <= t2_safe; i += 64U) {
-        emit1(s224_unpack_rank1_pad_avx512<false, false>(b2_t0_in + i / 4U, t1p, t2p, ep_unused,
-                                                         dlut, &bad_esc),
+        emit1(s224_unpack_rank1_pad_avx512<false, 0>(b2_t0_in + i / 4U, t1p, t2p, ep_unused, dlut,
+                                                     &bad_esc),
               i);
       }
     }
+    m7_p = m7_in + (i >> 3U) * 7U;
     for (; i + 128U <= n_floats && t1p <= t1_safe && t2p <= t2_safe; i += 64U) {
       const __m512i m7_raw = unpack7b_64_raw_avx512(m7_p, 64U);
       m7_p += 56U;
