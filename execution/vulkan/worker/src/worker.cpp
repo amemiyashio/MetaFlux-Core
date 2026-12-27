@@ -263,8 +263,20 @@ struct VulkanExecutionRoute::State final {
       return false;
     }
     const std::uint64_t align = std::max<std::uint64_t>(256U, ssbo_offset_align);
-    const std::uint64_t target = std::max<std::uint64_t>(kDefaultBdaSlotBytes, required_bytes);
+    const std::uint64_t aligned_req = (required_bytes + align - 1U) & ~(align - 1U);
+    if (aligned_req > kMaxBdaSlotBytes) {
+      return false;
+    }
+    const std::uint64_t doubled =
+        (b.bda_slot_stride > kMaxBdaSlotBytes / UINT64_C(2)) ? kMaxBdaSlotBytes
+                                                             : (b.bda_slot_stride * UINT64_C(2));
+    const std::uint64_t target = std::min<std::uint64_t>(
+        kMaxBdaSlotBytes,
+        std::max<std::uint64_t>({kDefaultBdaSlotBytes, aligned_req, doubled}));
     const std::uint64_t new_stride = (target + align - 1U) & ~(align - 1U);
+    if (new_stride < required_bytes || new_stride > kMaxBdaSlotBytes) {
+      return false;
+    }
     const std::uint64_t new_total =
         static_cast<std::uint64_t>(SharedBackendOwner::kEventRingSlots) * new_stride;
     if (b.bda_arena != 0U) {
