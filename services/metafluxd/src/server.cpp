@@ -342,7 +342,8 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
         }
         if (!nvme_prefetcher_.enabled()) {
           nvme_prefetcher_.start(nvme_supervisor_, view_id_.daemon_incarnation, process_session_id_,
-                                 nvme_prefetch_slots_);
+                                 nvme_prefetch_slots_, &Session::notify_spiller_demand_zero,
+                                 &nvme_spiller_);
           if (!nvme_prefetcher_.enabled()) {
             break;
           }

@@ -646,6 +646,14 @@ private:
   std::uint64_t seq_ = 0U;
 };
 
+struct LaunchGroupKey final {
+  std::uint32_t prev_anchor = 0U;
+  std::uint32_t cur_anchor = 0U;
+  std::uint32_t group_sig = 0U;
+
+  [[nodiscard]] bool operator==(const LaunchGroupKey&) const noexcept = default;
+};
+
 enum class PrefetchState : std::uint8_t {
   kEmpty = 0U,
   kQueued = 1U,
@@ -663,6 +671,7 @@ struct PrefetchSlot final {
   std::uint64_t enqueue_seq = 0U;
   bool cancelled = false;
   bool dma_started = false;
+  LaunchGroupKey pf_group_key{};
   std::atomic<std::uint8_t> demand_wait_state{0U};
   L2SlabPool::Entry entry;
 };
@@ -751,7 +760,8 @@ public:
   [[nodiscard]] bool has_object(std::uint64_t object_id, std::uint32_t generation) noexcept;
   [[nodiscard]] bool enqueue(std::uint64_t object_id, std::uint32_t generation,
                              std::uint64_t logical_bytes, L2SlabPool::Entry& entry,
-                             std::uint32_t hint_stored_bytes = 0U) noexcept;
+                             std::uint32_t hint_stored_bytes = 0U,
+                             LaunchGroupKey pf_group_key = {}) noexcept;
   [[nodiscard]] ClaimStatus try_claim(std::uint64_t object_id, std::uint32_t generation,
                                       L2SlabPool::Entry& out_entry,
                                       std::array<L2SlabPool::Entry, kMaxSlots>& out_reclaimed,
@@ -774,7 +784,9 @@ public:
   void invalidate(std::uint64_t object_id, std::uint32_t generation,
                   std::array<L2SlabPool::Entry, kMaxSlots>& out_reclaimed,
                   std::size_t& out_reclaimed_count, std::uint64_t& out_cancels,
-                  std::uint64_t* out_queued_evicts = nullptr) noexcept;
+                  std::uint64_t* out_queued_evicts = nullptr,
+                  std::array<LaunchGroupKey, kMaxSlots>* out_cancelled_keys = nullptr,
+                  std::size_t* out_cancelled_key_count = nullptr) noexcept;
 
 private:
   void worker_loop() noexcept;
@@ -995,14 +1007,6 @@ private:
   std::array<std::thread, kWorkerCount> workers_{};
 };
 
-struct LaunchGroupKey final {
-  std::uint32_t prev_anchor = 0U;
-  std::uint32_t cur_anchor = 0U;
-  std::uint32_t group_sig = 0U;
-
-  [[nodiscard]] bool operator==(const LaunchGroupKey&) const noexcept = default;
-};
-
 // Split 2nd-order + 1st-order context-tagged launch-group Markov predictor
 // mapping (prev_anchor, cur_anchor, group_sig) -> up to 6 target object IDs.
 // Lazily heap-allocated (0 B heap when NVMe tiering is unused).
@@ -1189,6 +1193,34 @@ public:
       }
     }
     return LookupResult{};
+  }
+
+  void prune_target(const LaunchGroupKey& key, std::uint64_t target_id) noexcept {
+    if (key.cur_anchor == 0U || target_id == 0U) {
+      return;
+    }
+    const bool is_order2 = (key.prev_anchor != 0U);
+    Entry* table = is_order2 ? order2_entries_.get() : order1_entries_.get();
+    if (table == nullptr) {
+      return;
+    }
+    Entry* hit = find_exact(table, is_order2 ? kOrder2Sets : kOrder1Sets, key);
+    if (hit == nullptr) {
+      return;
+    }
+    std::uint8_t out_n = 0U;
+    for (std::uint8_t i = 0U; i < hit->target_count; ++i) {
+      if (hit->targets[i] != target_id) {
+        hit->targets[out_n++] = hit->targets[i];
+      }
+    }
+    for (std::uint8_t i = out_n; i < kMaxTargets; ++i) {
+      hit->targets[i] = 0U;
+    }
+    hit->target_count = out_n;
+    if (out_n == 0U) {
+      hit->valid = false;
+    }
   }
 
 private:
@@ -1529,6 +1561,7 @@ private:
     std::uint32_t generation = 0U;
     std::uint32_t nvme_stored_bytes = 0U;
     std::uint64_t logical_bytes = 0U;
+    LaunchGroupKey pf_group_key{};
   };
   struct PendingPostLaunchPrefetch final {
     std::array<std::uint64_t, LaunchGroupMarkov::kMaxTargets> cur_targets{};
@@ -1563,6 +1596,7 @@ private:
   void synchronize_in_flight_launches() noexcept;
   void flush_gpu_batch_if_dirty() noexcept;
   static void flush_gpu_before_nvme_wait(void* ctx) noexcept;
+  static void notify_spiller_demand_zero(void* ctx) noexcept;
   [[nodiscard]] bool acquire_l2_entry(std::uint64_t logical_bytes,
                                       L2SlabPool::Entry& out) noexcept;
   void recycle_l2_entry(L2SlabPool::Entry&& entry) noexcept;
@@ -1596,7 +1630,8 @@ private:
   [[nodiscard]] std::size_t effective_wide_prefetch_cap(std::size_t max_slots,
                                                         bool pure_ro_streaming) const noexcept;
   void invalidate_object_prefetch(std::uint64_t object_id, std::uint32_t generation,
-                                  bool trigger_cooldown = true) noexcept;
+                                  bool trigger_cooldown = true,
+                                  bool prune_markov_on_discard = false) noexcept;
   void shutdown_prefetcher() noexcept;
   void apply_completed_spill(CompletedSpill& cs, bool* out_any_failed = nullptr) noexcept;
   void reap_completed_spills(bool* out_any_failed = nullptr) noexcept;

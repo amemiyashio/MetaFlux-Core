@@ -5955,12 +5955,8 @@ se5_s224_decode_avx512_impl(const std::uint8_t* __restrict lo_in,
                             const std::uint8_t* __restrict esc_in, std::size_t esc_total,
                             const std::uint8_t dec_lut64[64], std::size_t n_elems,
                             std::uint8_t* __restrict dst) noexcept {
-  const __m512i pb0 = _mm512_set_epi8(
-      95, 31, 94, 30, 93, 29, 92, 28, 91, 27, 90, 26, 89, 25, 88, 24,
-      87, 23, 86, 22, 85, 21, 84, 20, 83, 19, 82, 18, 81, 17, 80, 16,
-      79, 15, 78, 14, 77, 13, 76, 12, 75, 11, 74, 10, 73, 9, 72, 8,
-      71, 7, 70, 6, 69, 5, 68, 4, 67, 3, 66, 2, 65, 1, 64, 0);
-  const __m512i pb1 = _mm512_add_epi8(pb0, _mm512_set1_epi8(32));
+  const __m512i pq0 = _mm512_set_epi64(11, 10, 3, 2, 9, 8, 1, 0);
+  const __m512i pq1 = _mm512_set_epi64(15, 14, 7, 6, 13, 12, 5, 4);
   const __m512i mfc = _mm512_set1_epi8(static_cast<char>(0xFC));
   const __m512i m20 = _mm512_set1_epi8(0x20);
   const __m512i dlut = _mm512_loadu_si512(dec_lut64);
@@ -5989,15 +5985,17 @@ se5_s224_decode_avx512_impl(const std::uint8_t* __restrict lo_in,
           const __m128i c = _mm_loadu_si128(reinterpret_cast<const __m128i*>(m2_in + idx / 4U));
           const __m512i mm = unpack2b_avx512(c);
           const __m512i h = _mm512_ternarylogic_epi32(mm, _mm512_slli_epi16(ae, 2), mfc, 0xD8);
-          store512_opt<kNt>(dst + idx * 2U, _mm512_permutex2var_epi8(l, pb0, h));
-          store512_opt<kNt>(dst + idx * 2U + 64U, _mm512_permutex2var_epi8(l, pb1, h));
+          const __m512i u0 = _mm512_unpacklo_epi8(l, h);
+          const __m512i u1 = _mm512_unpackhi_epi8(l, h);
+          store512_opt<kNt>(dst + idx * 2U, _mm512_permutex2var_epi64(u0, pq0, u1));
+          store512_opt<kNt>(dst + idx * 2U + 64U, _mm512_permutex2var_epi64(u0, pq1, u1));
         };
     auto pf_m13 = [&](std::size_t idx) __attribute__((always_inline)) noexcept {
       if constexpr (kNt) {
-        _mm_prefetch(reinterpret_cast<const char*>(lo_in + idx + 512U), _MM_HINT_T0);
-        _mm_prefetch(reinterpret_cast<const char*>(lo_in + idx + 576U), _MM_HINT_T0);
-        _mm_prefetch(reinterpret_cast<const char*>(m2_in + idx / 4U + 128U), _MM_HINT_T0);
-        _mm_prefetch(reinterpret_cast<const char*>(b2_t0 + idx / 4U + 128U), _MM_HINT_T0);
+        _mm_prefetch(reinterpret_cast<const char*>(lo_in + idx + 1024U), _MM_HINT_NTA);
+        _mm_prefetch(reinterpret_cast<const char*>(lo_in + idx + 1088U), _MM_HINT_NTA);
+        _mm_prefetch(reinterpret_cast<const char*>(m2_in + idx / 4U + 256U), _MM_HINT_NTA);
+        _mm_prefetch(reinterpret_cast<const char*>(b2_t0 + idx / 4U + 256U), _MM_HINT_NTA);
       }
     };
     if constexpr (kHasEsc) {
@@ -9537,8 +9535,14 @@ fp32_exp8_emit_block_raw_vpermt2_avx512(std::size_t idx, __m512i exp8, __m512i m
   } else {
     b3 = _mm512_and_si512(e_shr, m7f);
   }
-  const __m512i h0 = _mm512_permutex2var_epi8(b2_dec, pb0, b3);
-  const __m512i h1 = _mm512_permutex2var_epi8(b2_dec, pb1, b3);
+  const __m512i pq0 = _mm512_set_epi64(11, 10, 3, 2, 9, 8, 1, 0);
+  const __m512i pq1 = _mm512_set_epi64(15, 14, 7, 6, 13, 12, 5, 4);
+  const __m512i hu0 = _mm512_unpacklo_epi8(b2_dec, b3);
+  const __m512i hu1 = _mm512_unpackhi_epi8(b2_dec, b3);
+  const __m512i h0 = _mm512_permutex2var_epi64(hu0, pq0, hu1);
+  const __m512i h1 = _mm512_permutex2var_epi64(hu0, pq1, hu1);
+  (void)pb0;
+  (void)pb1;
   const __m512i l0 = _mm512_loadu_si512(lo16 + idx * 2U);
   const __m512i l1 = _mm512_loadu_si512(lo16 + idx * 2U + 64U);
   store512_opt<kNt>(dst + idx * 4U, _mm512_permutex2var_epi16(l0, pw0, h0));
