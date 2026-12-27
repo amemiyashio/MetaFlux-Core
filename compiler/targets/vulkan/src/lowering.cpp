@@ -9117,8 +9117,23 @@ std::string build_general_gemm_f16_coopmat_spirv_mlir(const compiler::Kernel& ke
     if (is_tb) {
       out << "        %" << lp << "_ir3 = spirv.BitwiseAnd %in_col, %c3 : i32\n";
     } else if (is_ta) {
+      // On rb_full tall-K tn64, keep lockstep k0t=0 for staggered row strides (e.g., padded
+      // ld=3136/4160) to maximize L2 B-reuse, but rotate k0t via {0,1,4,5} when lda or ldb is
+      // a multiple of 512 elems (1024 B, e.g., K=2048/3072/4096): combined with b_skew2 (+2),
+      // av/bv0..3={0,1,4,5} U bv4..7={2,3,6,7} covers all 8 128 B banks with zero collisions.
       out << "        %" << lp << "_ir3_0 = spirv.BitwiseAnd %in_row, %c3 : i32\n"
-          << "        %" << lp << "_ir3 = spirv.Select %rb_full, %c0, %" << lp << "_ir3_0 : i1, i32\n";
+          << "        %" << lp << "_ir_b0 = spirv.BitwiseAnd %in_row, %c1 : i32\n"
+          << "        %" << lp << "_ir_b1 = spirv.BitwiseAnd %in_row, %c2 : i32\n"
+          << "        %" << lp << "_ir_b2 = spirv.ShiftLeftLogical %" << lp << "_ir_b1, %c1 : i32, i32\n"
+          << "        %" << lp << "_ir0145 = spirv.BitwiseOr %" << lp << "_ir_b0, %" << lp << "_ir_b2 : i32\n"
+          << "        %" << lp << "_c511 = spirv.Constant 511 : i32\n"
+          << "        %" << lp << "_ldab = spirv.BitwiseAnd %lda, %" << lp << "_c511 : i32\n"
+          << "        %" << lp << "_ldbb = spirv.BitwiseAnd %ldb, %" << lp << "_c511 : i32\n"
+          << "        %" << lp << "_ldam = spirv.IEqual %" << lp << "_ldab, %c0 : i32\n"
+          << "        %" << lp << "_ldbm = spirv.IEqual %" << lp << "_ldbb, %c0 : i32\n"
+          << "        %" << lp << "_ldal = spirv.LogicalOr %" << lp << "_ldam, %" << lp << "_ldbm : i1\n"
+          << "        %" << lp << "_ir_rb = spirv.Select %" << lp << "_ldal, %" << lp << "_ir0145, %c0 : i1, i32\n"
+          << "        %" << lp << "_ir3 = spirv.Select %rb_full, %" << lp << "_ir_rb, %" << lp << "_ir3_0 : i1, i32\n";
     } else {
       out << "        %" << lp << "_ksrc = spirv.Select %nt_ge32, %in_col, %in_row : i1, i32\n"
           << "        %" << lp << "_ir3 = spirv.BitwiseAnd %" << lp << "_ksrc, %c3 : i32\n";

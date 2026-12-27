@@ -35183,6 +35183,134 @@ bool test_live_b168_gemm_b_skew2(LiveVulkanGpu& gpu) {
   return ok;
 }
 
+bool test_live_b171_tn64_rbfull_alias_k0t(LiveVulkanGpu& gpu) {
+  auto val_spirv = [](const SpirvLoweredModule& mod, const char* label) -> bool {
+#ifdef METAFLUX_VULKAN_SPIRV_VAL
+    const char* tdir = std::getenv("TMPDIR");
+    std::string tmpl_str = std::string((tdir != nullptr && tdir[0] != '\0') ? tdir : "/tmp") +
+                           "/metaflux-b171-spv-XXXXXX";
+    std::vector<char> tmpl(tmpl_str.begin(), tmpl_str.end());
+    tmpl.push_back('\0');
+    const int fd = mkstemp(tmpl.data());
+    if (fd < 0) return false;
+    const std::size_t nbytes = mod.spirv_binary.size() * sizeof(std::uint32_t);
+    const auto* ptr = reinterpret_cast<const char*>(mod.spirv_binary.data());
+    std::size_t done = 0U;
+    while (done < nbytes) {
+      const ssize_t w = write(fd, ptr + done, nbytes - done);
+      if (w <= 0) {
+        close(fd);
+        unlink(tmpl.data());
+        return false;
+      }
+      done += static_cast<std::size_t>(w);
+    }
+    close(fd);
+    int status = 0;
+    const pid_t child = ::fork();
+    if (child == 0) {
+      ::execl(METAFLUX_VULKAN_SPIRV_VAL, "spirv-val", "--target-env", "vulkan1.3", tmpl.data(),
+              static_cast<char*>(nullptr));
+      _exit(127);
+    }
+    if (child > 0) (void)::waitpid(child, &status, 0);
+    unlink(tmpl.data());
+    if (child <= 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+      std::cerr << "b171 spirv-val FAILED for " << label << "\n";
+      return false;
+    }
+#else
+    (void)mod;
+    (void)label;
+#endif
+    return true;
+  };
+  bool ok = true;
+  for (std::uint32_t dt : {2U, 1U}) {
+    if (!ok) break;
+    const char* kn = (dt == 2U) ? "metaflux_general_gemm_f16" : "metaflux_general_gemm_bf16_coopmat";
+    SpirvLoweredModule gm{};
+    if (metaflux::backend::vulkan::lower_kernel(make_general_stub(kn, 3U, 11U), target(),
+                                                {128U, 1U, 1U}, &gm).status != LoweringStatus::success) {
+      return false;
+    }
+    if (gm.mlir_text.find("%tn_ir0145") == std::string::npos ||
+        gm.mlir_text.find("%tn_c511") == std::string::npos) {
+      std::cerr << "b171 missing alias-gated {0,1,4,5} k0t in " << kn << "\n";
+      return false;
+    }
+    ok = ok && val_spirv(gm, kn);
+    auto gp = gpu.create_pipeline(gm.spirv_binary, gm.entry_point, 14U, true, false);
+    if (gp.pipe == VK_NULL_HANDLE) return false;
+    std::uint64_t sc = 0U, sp = 0U, lds = 0U, sg = 0U;
+    ok = ok && gpu.inspect_pipeline_stats(gp, kn, &sc, &lds, false, nullptr, false, nullptr, false,
+                                          &sg, &sp);
+    if (sc != 0U || sp != 0U || lds > 27648U || (sg > 0U && sg < 4U)) {
+      std::cerr << "b171 gemm bad stats " << kn << " sc=" << sc << " sp=" << sp
+                << " lds=" << lds << " sg=" << sg << "\n";
+      ok = false;
+    }
+    struct GCase { std::uint32_t M, N, K, ld; };
+    const GCase gcases[] = {
+        {256U, 256U, 2048U, 2048U}, // rb_full aliased K=2048 (m_tiles=4, ktf=32)
+        {384U, 256U, 3072U, 3072U}, // rb_full aliased K=3072 (m_tiles=6, covers in_row={0..5})
+        {384U, 256U, 3072U, 3136U}, // rb_full non-aliased padded ld=3136 (keeps k0t=0)
+        {256U, 256U, 4096U, 4096U}, // rb_full aliased K=4096
+        {256U, 256U, 320U, 512U},   // aliased ld=512 with ktf=5 < 6 (modulo wrap of 5)
+        {256U, 256U, 384U, 512U},   // aliased ld=512 with ktf=6 (exact {0,1,4,5})
+    };
+    for (const auto& gc : gcases) {
+      if (!ok) break;
+      const std::size_t sa = static_cast<std::size_t>(gc.M) * gc.ld;
+      const std::size_t sb = static_cast<std::size_t>(gc.N) * gc.ld;
+      const std::size_t sc_n = static_cast<std::size_t>(gc.M) * gc.N;
+      std::vector<float> A(sa), B(sb);
+      for (std::size_t i = 0U; i < sa; ++i) A[i] = quantize_dt(det_val(i + 23U, 0.02f), dt);
+      for (std::size_t i = 0U; i < sb; ++i) B[i] = quantize_dt(det_val(i + 71U, 0.02f), dt);
+      const auto rawA = pack_floats_dt(A, dt);
+      const auto rawB = pack_floats_dt(B, dt);
+      auto bC = gpu.create_buf(sc_n * 2U), bA = gpu.create_buf(rawA.size()), bB = gpu.create_buf(rawB.size());
+      std::memcpy(bA.mapped, rawA.data(), rawA.size());
+      std::memcpy(bB.mapped, rawB.data(), rawB.size());
+      std::memset(bC.mapped, 0, bC.size);
+      const std::uint32_t gx = (gc.M / 64U) * (gc.N / 128U);
+      ok = ok && gpu.dispatch(gp, {bC, bA, bB},
+                              {static_cast<std::uint32_t>(sc_n), 1U, 0U, gc.M, gc.N, gc.K,
+                               gc.ld, gc.ld, gc.M, f32_to_bits(1.0f), f32_to_bits(0.0f)},
+                              gx);
+      if (ok) {
+        std::vector<std::uint8_t> rawC(bC.size);
+        std::memcpy(rawC.data(), bC.mapped, rawC.size());
+        const auto got = unpack_floats_dt(rawC, sc_n, dt);
+        const float tol = (dt == 2U) ? 2e-2f : 8e-2f;
+        float me = 0.0f;
+        for (std::uint32_t c = 0U; c < gc.N; c += 29U) {
+          for (std::uint32_t r = 0U; r < gc.M; r += 17U) {
+            double acc = 0.0;
+            for (std::uint32_t k = 0U; k < gc.K; ++k) {
+              acc += static_cast<double>(A[static_cast<std::size_t>(r) * gc.ld + k]) *
+                     static_cast<double>(B[static_cast<std::size_t>(c) * gc.ld + k]);
+            }
+            me = std::max(me, std::fabs(got[r + static_cast<std::size_t>(c) * gc.M] -
+                                        quantize_dt(static_cast<float>(acc), dt)));
+          }
+        }
+        if (!std::isfinite(me) || me > tol) {
+          std::cerr << "b171 tn64 alias k0t MISMATCH " << kn << " M=" << gc.M << " N=" << gc.N
+                    << " K=" << gc.K << " ld=" << gc.ld << " me=" << me << "\n";
+          ok = false;
+        }
+      }
+      gpu.destroy_buf(bC); gpu.destroy_buf(bA); gpu.destroy_buf(bB);
+    }
+    gpu.destroy_pipeline(gp);
+  }
+  if (ok) {
+    std::cout << "  live GPU Batch 171 (tn64 rb_full alias-gated {0,1,4,5} k0t bijection stats/parity): PASSED\n";
+  }
+  return ok;
+}
+
 bool test_live_b169_adamw_gs_and_nll_add_cast(LiveVulkanGpu& gpu, bool do_bench) {
   auto val_spirv = [](const SpirvLoweredModule& mod, const char* label) -> bool {
 #ifdef METAFLUX_VULKAN_SPIRV_VAL
@@ -36196,6 +36324,7 @@ bool valid_live_gpu_numerical_parity() {
          test_live_b165_odd_ld_gemm(gpu, false) &&
          test_live_b167_fmha_d64_and_softmax_swizzle(gpu) &&
          test_live_b168_gemm_b_skew2(gpu) &&
+         test_live_b171_tn64_rbfull_alias_k0t(gpu) &&
          test_live_b169_adamw_gs_and_nll_add_cast(gpu, false) &&
          test_live_b170_add_cast_f32_to_16b(gpu, false);
 #else
