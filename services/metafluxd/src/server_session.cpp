@@ -2530,6 +2530,8 @@ void Session::collect_ref_prefetch_candidates(
 
   // Skip forward per-object l3_markov_next_id when active unit-stride is moving in the
   // opposite direction (e.g. reverse Backward pass); step 2 stride lookahead still runs.
+  // Allow non-adjacent backward freelist jumps (markov_delta < -1, != prev_object_id) on
+  // active_stride == +1 so SlotTable reuse does not discard valid forward Markov chains.
   bool skip_markov_opposite_dir = false;
   if (has_clean_markov && active_streak >= 1U && (active_stride == 1 || active_stride == -1)) {
     const std::uint32_t markov_next_slot =
@@ -2537,7 +2539,9 @@ void Session::collect_ref_prefetch_candidates(
             cur_obj->l3_markov_next_id);
     const std::int64_t markov_delta =
         static_cast<std::int64_t>(markov_next_slot) - static_cast<std::int64_t>(cur_slot_idx);
-    if (markov_delta * active_stride < 0) {
+    if (markov_delta * active_stride < 0 &&
+        (active_stride == -1 || markov_delta == -active_stride ||
+         (prev_object_id != 0U && cur_obj->l3_markov_next_id == prev_object_id))) {
       skip_markov_opposite_dir = true;
     }
   }
