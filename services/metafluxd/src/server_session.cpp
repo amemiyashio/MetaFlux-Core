@@ -92,13 +92,25 @@ extern "C" void nvme_spiller_on_reserved_cb(void* ctx) {
 struct SpillWaiterGuard final {
   std::atomic<std::size_t>* active = nullptr;
   std::condition_variable* cv_worker = nullptr;
+  std::mutex* reserve_mu = nullptr;
+  std::condition_variable* reserve_cv = nullptr;
   explicit SpillWaiterGuard(std::atomic<std::size_t>* a,
-                            std::condition_variable* cv) noexcept
-      : active(a), cv_worker(cv) {
+                            std::condition_variable* cv,
+                            std::mutex* rmu = nullptr,
+                            std::condition_variable* rcv = nullptr) noexcept
+      : active(a), cv_worker(cv), reserve_mu(rmu), reserve_cv(rcv) {
     if (active != nullptr) {
       const std::size_t prev = active->fetch_add(1U, std::memory_order_acq_rel);
-      if (prev == 0U && cv_worker != nullptr) {
-        cv_worker->notify_all();
+      if (prev == 0U) {
+        if (cv_worker != nullptr) {
+          cv_worker->notify_all();
+        }
+        if (reserve_mu != nullptr && reserve_cv != nullptr) {
+          {
+            std::lock_guard<std::mutex> rlock(*reserve_mu);
+          }
+          reserve_cv->notify_all();
+        }
       }
     }
   }
@@ -1173,7 +1185,7 @@ bool NvmeSpiller::wait_one_completed(CompletedSpill& out_completed,
     }
     const std::uint64_t wait_t0 = monotonic_time_ns();
     {
-      SpillWaiterGuard waiter_guard(&spill_waiter_active_, &cv_worker_);
+      SpillWaiterGuard waiter_guard(&spill_waiter_active_, &cv_worker_, &reserve_mu_, &reserve_cv_);
       ++session_waiters_;
       cv_session_.wait(lock, [&]() { return find_completed() < max_slots_ || !has_pending_work(); });
       --session_waiters_;
@@ -1266,7 +1278,8 @@ bool NvmeSpiller::reclaim_object(std::uint64_t object_id, std::uint32_t generati
       if (s.state == SpillState::kWriting) {
         const std::uint64_t wait_t0 = monotonic_time_ns();
         {
-          SpillWaiterGuard waiter_guard(&spill_waiter_active_, &cv_worker_);
+          SpillWaiterGuard waiter_guard(&spill_waiter_active_, &cv_worker_, &reserve_mu_,
+                                        &reserve_cv_);
           ++session_waiters_;
           cv_session_.wait(lock, [&]() { return s.state != SpillState::kWriting; });
           --session_waiters_;
@@ -1346,7 +1359,8 @@ bool NvmeSpiller::wait_borrowed_complete(std::uint64_t object_id, std::uint32_t 
       if (s.state == SpillState::kWriting) {
         const std::uint64_t wait_t0 = monotonic_time_ns();
         {
-          SpillWaiterGuard waiter_guard(&spill_waiter_active_, &cv_worker_);
+          SpillWaiterGuard waiter_guard(&spill_waiter_active_, &cv_worker_, &reserve_mu_,
+                                        &reserve_cv_);
           ++session_waiters_;
           cv_session_.wait(lock, [&]() { return s.state != SpillState::kWriting; });
           --session_waiters_;
@@ -1440,7 +1454,11 @@ void NvmeSpiller::worker_loop() noexcept {
           allowed_writers = std::min<std::size_t>(
               allowed_writers, critical_write_backlog ? std::size_t{2U} : std::size_t{1U});
         } else if (spill_waiter || critical_write_backlog) {
-          allowed_writers = std::min<std::size_t>(allowed_writers, std::size_t{4U});
+          // Only clamp to 4 when reads are active/recent; pure-write bursts use all
+          // max_active_writers_ (up to 6 write lanes matching MF_KVSTORE_WRITE_LANES).
+          if (prefetch_reading || recent_read) {
+            allowed_writers = std::min<std::size_t>(allowed_writers, std::size_t{4U});
+          }
         } else if (prefetch_reading) {
           const std::size_t read_active_cap =
               high_write_backlog ? std::size_t{3U} : std::size_t{2U};
@@ -1503,23 +1521,53 @@ void NvmeSpiller::worker_loop() noexcept {
         if (next_reserve_seq_ != my_seq) {
           return false;
         }
-        std::size_t dma_cap = allowed_dma_writers_.load(std::memory_order_acquire);
+        // Recompute DMA cap from live atomics so threads woken after demand_read_waiter
+        // drops or spill_waiter activates never stall on a stale allowed_dma_writers_.
         const std::size_t act_slots = active_slots_.load(std::memory_order_acquire);
         const std::size_t done_slots = completed_slots_.load(std::memory_order_acquire);
         const std::size_t pending_slots = (act_slots > done_slots) ? (act_slots - done_slots) : 0U;
+        const std::uint64_t pending_bytes = active_bytes_.load(std::memory_order_acquire);
         const bool critical_backlog =
-            (active_bytes_.load(std::memory_order_acquire) >=
-             (max_queued_spill_bytes_ / UINT64_C(2))) ||
+            (pending_bytes >= (max_queued_spill_bytes_ / UINT64_C(2))) ||
             (pending_slots >= (max_slots_ / std::size_t{2U}));
-        if (demand_read_waiter_ != nullptr &&
-            demand_read_waiter_->load(std::memory_order_acquire) > 0U) {
+        const bool high_backlog =
+            (pending_bytes >= UINT64_C(256) * UINT64_C(1024) * UINT64_C(1024)) ||
+            (pending_slots >= 20U);
+        const bool demand_waiter =
+            (demand_read_waiter_ != nullptr &&
+             demand_read_waiter_->load(std::memory_order_acquire) > 0U);
+        const bool spill_waiter =
+            (spill_waiter_active_.load(std::memory_order_acquire) > 0U);
+        const bool pf_reading =
+            (prefetch_in_flight_ != nullptr &&
+             prefetch_in_flight_->load(std::memory_order_acquire) > 0U);
+        bool recent_read = pf_reading;
+        if (!recent_read && last_read_ns_ != nullptr) {
+          const std::uint64_t lr = last_read_ns_->load(std::memory_order_relaxed);
+          if (lr != 0U) {
+            const std::uint64_t now = monotonic_time_ns();
+            if (now >= lr && (now - lr) < UINT64_C(5000000)) {
+              recent_read = true;
+            }
+          }
+        }
+        std::size_t dma_cap = max_active_writers_;
+        if (demand_waiter) {
           dma_cap = std::min<std::size_t>(
               dma_cap, critical_backlog ? std::size_t{2U} : std::size_t{1U});
-        } else if (!critical_backlog &&
-                   spill_waiter_active_.load(std::memory_order_acquire) == 0U &&
-                   prefetch_in_flight_ != nullptr &&
-                   prefetch_in_flight_->load(std::memory_order_acquire) > 0U) {
-          dma_cap = std::min<std::size_t>(dma_cap, std::size_t{3U});
+        } else if (spill_waiter || critical_backlog) {
+          if (pf_reading || recent_read) {
+            dma_cap = std::min<std::size_t>(dma_cap, std::size_t{4U});
+          }
+        } else if (pf_reading) {
+          dma_cap = std::min<std::size_t>(
+              dma_cap, high_backlog ? std::size_t{3U} : std::size_t{2U});
+        } else if (recent_read) {
+          const std::size_t recent_cap =
+              (pending_bytes >= UINT64_C(384) * UINT64_C(1024) * UINT64_C(1024))
+                  ? std::size_t{4U}
+                  : (high_backlog ? std::size_t{3U} : std::size_t{2U});
+          dma_cap = std::min<std::size_t>(dma_cap, recent_cap);
         }
         dma_cap = std::max<std::size_t>(std::size_t{1U}, dma_cap);
         return dma_active_ < dma_cap;
@@ -3261,8 +3309,9 @@ void Session::enqueue_prefetch_candidates(
         if (pf_window_cancels_ * UINT64_C(10) >= pf_window_enqueued_) {
           pf_wide_cooldown_enqueues_ = UINT64_C(64) * pf_wide_backoff_mult_;
           pf_wide_backoff_mult_ =
-              std::min<std::uint64_t>(pf_wide_backoff_mult_ * UINT64_C(2), UINT64_C(8));
-        } else if (pf_window_cancels_ == 0U && pf_wide_cooldown_enqueues_ == 0U &&
+              std::min<std::uint64_t>(pf_wide_backoff_mult_ * UINT64_C(2), UINT64_C(4));
+        } else if (pf_window_cancels_ * UINT64_C(20) <= pf_window_enqueued_ &&
+                   pf_wide_cooldown_enqueues_ == 0U &&
                    pf_wide_backoff_mult_ > UINT64_C(1)) {
           pf_wide_backoff_mult_ =
               std::max<std::uint64_t>(UINT64_C(1), pf_wide_backoff_mult_ / UINT64_C(2));
@@ -3813,12 +3862,12 @@ void Session::record_prefetch_cancels(std::uint64_t cancels) noexcept {
   }
   tier_stats_.l3_prefetch_cancels += cancels;
   pf_window_cancels_ += cancels;
-  if (cancels >= UINT64_C(2) ||
-      (pf_window_enqueued_ >= UINT64_C(8) &&
+  if (cancels >= UINT64_C(4) ||
+      (pf_window_enqueued_ >= UINT64_C(16) &&
        pf_window_cancels_ * UINT64_C(10) >= pf_window_enqueued_)) {
     pf_wide_cooldown_enqueues_ = UINT64_C(64) * pf_wide_backoff_mult_;
     pf_wide_backoff_mult_ =
-        std::min<std::uint64_t>(pf_wide_backoff_mult_ * UINT64_C(2), UINT64_C(8));
+        std::min<std::uint64_t>(pf_wide_backoff_mult_ * UINT64_C(2), UINT64_C(4));
     pf_window_enqueued_ = 0U;
     pf_window_cancels_ = 0U;
   }

@@ -859,6 +859,10 @@ public:
       std::lock_guard<std::mutex> lock(mu_);
     }
     cv_worker_.notify_all();
+    {
+      std::lock_guard<std::mutex> rlock(reserve_mu_);
+    }
+    reserve_cv_.notify_all();
   }
   void stop_worker() noexcept;
   void clear_remaining_slots() noexcept;
