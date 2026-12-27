@@ -1,0 +1,21 @@
+.version 9.0
+.target sm_70
+.address_size 64
+.visible .entry metaflux_general_reduce_fused(
+  .param .u64 dst,
+  .param .u64 src_x,
+  .param .u64 src_y,
+  .param .u32 count,
+  .param .u32 dst_offset,
+  .param .u32 mode_flags
+)
+{
+  .reg .f32 %f0;
+  .reg .u64 %rd<3>;
+  ld.param.u64 %rd0, [dst];
+  ld.param.u64 %rd1, [src_x];
+  ld.param.u64 %rd2, [src_y];
+  ld.global.f32 %f0, [%rd1];
+  st.global.f32 [%rd0], %f0;
+  ret;
+}
