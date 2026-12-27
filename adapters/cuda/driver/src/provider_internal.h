@@ -785,6 +785,7 @@ void mf_cuda_module_reset_test_state_locked(void);
 int mf_cuda_adam_ph_has_pending(void);
 int mf_cuda_adam_ph_has_any(void);
 CUresult mf_cuda_adam_ph_flush_locked(uint32_t context_index, mf_cuda_object* context);
+CUresult mf_cuda_adam_ph_flush_for_sync_locked(uint32_t context_index, mf_cuda_object* context);
 CUresult mf_cuda_adam_ph_flush_all_locked(uint32_t context_index, mf_cuda_object* context);
 CUresult mf_cuda_adam_ph_sync_copy_locked(uint32_t context_index, mf_cuda_object* context,
                                           uint32_t direction, uint64_t dst_addr,

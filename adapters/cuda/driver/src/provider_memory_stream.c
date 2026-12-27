@@ -2496,7 +2496,7 @@ static CUresult mf_cuda_stream_synchronize(CUstream stream, uint32_t per_thread_
     }
   }
   if (result == CUDA_SUCCESS && mf_cuda_adam_ph_has_pending() != 0) {
-    result = mf_cuda_adam_ph_flush_locked(context_index, context);
+    result = mf_cuda_adam_ph_flush_for_sync_locked(context_index, context);
   }
   if (result == CUDA_SUCCESS) {
     /* Capture target_request after flushing pending deferred launches so the drain and
