@@ -718,7 +718,9 @@ public:
   NvmePrefetcher& operator=(const NvmePrefetcher&) = delete;
 
   void start(NvmeTierSupervisor* supervisor, std::uint64_t incarnation, std::uint64_t session_id,
-             std::size_t max_slots) noexcept;
+             std::size_t max_slots,
+             void (*on_demand_wait_zero)(void*) noexcept = nullptr,
+             void* on_demand_wait_zero_ctx = nullptr) noexcept;
   void shutdown() noexcept;
 
   [[nodiscard]] bool enabled() const noexcept { return running_ && max_slots_ > 0U; }
@@ -790,6 +792,8 @@ private:
   std::atomic<std::size_t> demand_wait_active_{0U};
   std::atomic<std::uint64_t> wait_ns_{0U};
   std::atomic<std::uint64_t> read_ns_{0U};
+  void (*on_demand_wait_zero_)(void*) noexcept = nullptr;
+  void* on_demand_wait_zero_ctx_ = nullptr;
 
   std::mutex dma_mu_;
   std::condition_variable dma_cv_;
@@ -860,6 +864,12 @@ public:
       std::lock_guard<std::mutex> lock(mu_);
     }
     cv_worker_.notify_all();
+    {
+      std::lock_guard<std::mutex> rlock(reserve_mu_);
+    }
+    reserve_cv_.notify_all();
+  }
+  void notify_demand_wait_released() noexcept {
     {
       std::lock_guard<std::mutex> rlock(reserve_mu_);
     }

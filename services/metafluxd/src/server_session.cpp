@@ -15,6 +15,12 @@ inline constexpr std::uint64_t kPureRoDirtyToleranceBytes =
 // bursts (>10 s default in runtime/session.hpp) complete instead of timing out.
 inline constexpr std::uint64_t kGpuLaunchWaitTimeoutNs = UINT64_C(60000000000);
 
+void notify_spiller_demand_zero(void* ctx) noexcept {
+  if (ctx != nullptr) {
+    static_cast<NvmeSpiller*>(ctx)->notify_demand_wait_released();
+  }
+}
+
 [[nodiscard]] std::size_t parse_nvme_concurrency_env(const char* name,
                                                      std::size_t default_value,
                                                      std::size_t max_value) noexcept {
@@ -208,13 +214,17 @@ void L2SlabPool::trim_to_budget(std::uint64_t incoming_bytes) noexcept {
 }
 
 void NvmePrefetcher::start(NvmeTierSupervisor* supervisor, std::uint64_t incarnation,
-                           std::uint64_t session_id, std::size_t max_slots) noexcept {
+                           std::uint64_t session_id, std::size_t max_slots,
+                           void (*on_demand_wait_zero)(void*) noexcept,
+                           void* on_demand_wait_zero_ctx) noexcept {
   if (running_ || supervisor == nullptr || max_slots == 0U) {
     return;
   }
   supervisor_ = supervisor;
   incarnation_ = incarnation;
   session_id_ = session_id;
+  on_demand_wait_zero_ = on_demand_wait_zero;
+  on_demand_wait_zero_ctx_ = on_demand_wait_zero_ctx;
   max_slots_ = std::min<std::size_t>(max_slots, kMaxSlots);
   max_active_readers_ =
       parse_nvme_concurrency_env("METAFLUX_NVME_MAX_ACTIVE_READERS", kWorkerCount, kWorkerCount);
@@ -301,6 +311,8 @@ void NvmePrefetcher::shutdown() noexcept {
   in_flight_reads_.store(0U, std::memory_order_release);
   running_ = false;
   stop_ = false;
+  on_demand_wait_zero_ = nullptr;
+  on_demand_wait_zero_ctx_ = nullptr;
   {
     std::lock_guard<std::mutex> dlock(dma_mu_);
     dma_active_ = 0U;
@@ -796,6 +808,8 @@ void NvmePrefetcher::worker_loop() noexcept {
       std::size_t* dma_active = nullptr;
       std::atomic<std::uint8_t>* wait_state = nullptr;
       std::atomic<std::size_t>* demand_wait_active = nullptr;
+      void (*on_demand_wait_zero)(void*) noexcept = nullptr;
+      void* on_demand_wait_zero_ctx = nullptr;
       bool gate_used = false;
       bool released = false;
       void release() noexcept {
@@ -804,7 +818,10 @@ void NvmePrefetcher::worker_loop() noexcept {
           if (wait_state != nullptr && demand_wait_active != nullptr) {
             const std::uint8_t prev = wait_state->fetch_or(1U, std::memory_order_acq_rel);
             if (prev == 2U) {
-              demand_wait_active->fetch_sub(1U, std::memory_order_release);
+              if (demand_wait_active->fetch_sub(1U, std::memory_order_release) == 1U &&
+                  on_demand_wait_zero != nullptr) {
+                on_demand_wait_zero(on_demand_wait_zero_ctx);
+              }
             }
           }
           if (in_flight != nullptr) {
@@ -857,6 +874,7 @@ void NvmePrefetcher::worker_loop() noexcept {
       in_flight_reads_.fetch_add(1U, std::memory_order_acq_rel);
       DmaPermitGuard dma_guard{&in_flight_reads_, &dma_mu_, &dma_cv_, &dma_active_,
                                &slots_[chosen].demand_wait_state, &demand_wait_active_,
+                               on_demand_wait_zero_, on_demand_wait_zero_ctx_,
                                use_dma_gate, false};
       const auto on_dma_done = [](void* ctx) noexcept {
         static_cast<DmaPermitGuard*>(ctx)->release();
@@ -3335,9 +3353,9 @@ void Session::enqueue_prefetch_candidates(
       ++pf_window_enqueued_;
       if (pure_ro_streaming) {
         ++pf_pure_ro_clean_streak_;
-        // Reset mixed-R/W cooldown and stale window counters after 32 clean pure-RO enqueues
-        // so read-only streaming recovers full 12-slot lookahead without waiting out 256 layers.
-        if (pf_pure_ro_clean_streak_ >= UINT64_C(32) &&
+        // Reset mixed-R/W cooldown and stale window counters after 16 clean pure-RO enqueues
+        // so read-only streaming recovers full lookahead without waiting out 256 layers.
+        if (pf_pure_ro_clean_streak_ >= UINT64_C(16) &&
             (pf_wide_cooldown_enqueues_ > 0U || pf_wide_backoff_mult_ > UINT64_C(1))) {
           pf_wide_cooldown_enqueues_ = 0U;
           pf_wide_backoff_mult_ = UINT64_C(1);
@@ -3444,7 +3462,7 @@ void Session::maybe_schedule_prefetch(std::uint32_t cur_slot_idx, std::uint64_t 
   }
   if (!nvme_prefetcher_.enabled()) {
     nvme_prefetcher_.start(nvme_supervisor_, view_id_.daemon_incarnation, process_session_id_,
-                           nvme_prefetch_slots_);
+                           nvme_prefetch_slots_, &notify_spiller_demand_zero, &nvme_spiller_);
     if (!nvme_prefetcher_.enabled()) {
       return;
     }
@@ -3838,7 +3856,7 @@ void Session::run_post_launch_prefetch(bool just_launched_async) noexcept {
   }
   if (!nvme_prefetcher_.enabled()) {
     nvme_prefetcher_.start(nvme_supervisor_, view_id_.daemon_incarnation, process_session_id_,
-                           nvme_prefetch_slots_);
+                           nvme_prefetch_slots_, &notify_spiller_demand_zero, &nvme_spiller_);
     if (!nvme_prefetcher_.enabled()) {
       proactive_writeback_cold_dirty_l2(exclude_ids);
       return;
@@ -3925,7 +3943,21 @@ std::size_t Session::effective_wide_prefetch_cap(std::size_t max_slots,
       UINT64_C(256) * UINT64_C(1024) * UINT64_C(1024);
   if (pure_ro_streaming && nvme_policy_.l2_budget_bytes >= kWidePrefetchMinL2Bytes &&
       pf_wide_cooldown_enqueues_ == 0U) {
-    return max_slots;
+    // Reserve 80 MiB (4 x 16 MiB pinned in-flight launches + x/y/scratch) so wide
+    // lookahead never overflows L2 (12*16 + 4*16 + 4 = 260 > 256 MiB -> s2_ro cancels).
+    constexpr std::uint64_t kPureRoLaunchHeadroomBytes =
+        UINT64_C(80) * UINT64_C(1024) * UINT64_C(1024);
+    constexpr std::uint64_t kPureRoSlotBytes =
+        UINT64_C(16) * UINT64_C(1024) * UINT64_C(1024);
+    const std::size_t budget_safe_slots =
+        (nvme_policy_.l2_budget_bytes > kPureRoLaunchHeadroomBytes)
+            ? std::max<std::size_t>(
+                  NvmePrefetcher::kDefaultMaxDmaReaders,
+                  static_cast<std::size_t>(
+                      (nvme_policy_.l2_budget_bytes - kPureRoLaunchHeadroomBytes) /
+                      kPureRoSlotBytes))
+            : NvmePrefetcher::kDefaultMaxDmaReaders;
+    return std::min<std::size_t>(max_slots, budget_safe_slots);
   }
   return std::min<std::size_t>(max_slots, NvmePrefetcher::kDefaultMaxDmaReaders);
 }
