@@ -28623,10 +28623,35 @@ std::string build_general_fmha_bwd_coopmat_d64_spirv_mlir(const compiler::Kernel
       << "      %R_dim = spirv.Select %is_dq, %M, %N : i1, i32\n"
       << "      %rp63 = spirv.IAdd %R_dim, %c63 : i32\n"
       << "      %r_tiles = spirv.ShiftRightLogical %rp63, %c6 : i32, i32\n"
-      << "      %rt_raw = spirv.UMod %wid, %r_tiles : i32\n"
-      << "      %bh_id = spirv.UDiv %wid, %r_tiles : i32\n"
-      << "      %h_id = spirv.UMod %bh_id, %H : i32\n"
-      << "      %b_id = spirv.UDiv %bh_id, %H : i32\n"
+      << "      %rt_def = spirv.UMod %wid, %r_tiles : i32\n"
+      << "      %bh_def = spirv.UDiv %wid, %r_tiles : i32\n"
+      << "      %h_def = spirv.UMod %bh_def, %H : i32\n"
+      << "      %b_def = spirv.UDiv %bh_def, %H : i32\n"
+      << "      %swz_hm1 = spirv.ISub %H, %c1 : i32\n"
+      << "      %swz_ha = spirv.BitwiseAnd %H, %swz_hm1 : i32\n"
+      << "      %swz_hp2 = spirv.IEqual %swz_ha, %c0 : i32\n"
+      << "      %swz_hge4 = spirv.UGreaterThanEqual %H, %c4 : i32\n"
+      << "      %swz_p2g4 = spirv.LogicalAnd %swz_hp2, %swz_hge4 : i1\n"
+      << "      %swz_bshd = spirv.LogicalOr %q_bshd, %go_bshd : i1\n"
+      << "      %swz_on0 = spirv.LogicalAnd %swz_bshd, %swz_p2g4 : i1\n"
+      << "      %swz_on = spirv.LogicalAnd %is_dq, %swz_on0 : i1\n"
+      << "      %swz_ge8 = spirv.UGreaterThanEqual %H, %c8 : i32\n"
+      << "      %swz_hg = spirv.Select %swz_ge8, %c8, %c4 : i1, i32\n"
+      << "      %swz_nhg = spirv.UDiv %H, %swz_hg : i32\n"
+      << "      %swz_hing = spirv.UMod %wid, %swz_hg : i32\n"
+      << "      %swz_t0 = spirv.UDiv %wid, %swz_hg : i32\n"
+      << "      %rt_swz = spirv.UMod %swz_t0, %r_tiles : i32\n"
+      << "      %swz_t1 = spirv.UDiv %swz_t0, %r_tiles : i32\n"
+      << "      %swz_hgrp = spirv.UMod %swz_t1, %swz_nhg : i32\n"
+      << "      %b_swz = spirv.UDiv %swz_t1, %swz_nhg : i32\n"
+      << "      %swz_hb = spirv.IMul %swz_hgrp, %swz_hg : i32\n"
+      << "      %h_swz = spirv.IAdd %swz_hb, %swz_hing : i32\n"
+      << "      %swz_b0 = spirv.IMul %b_swz, %H : i32\n"
+      << "      %bh_swz = spirv.IAdd %swz_b0, %h_swz : i32\n"
+      << "      %rt_raw = spirv.Select %swz_on, %rt_swz, %rt_def : i1, i32\n"
+      << "      %bh_id = spirv.Select %swz_on, %bh_swz, %bh_def : i1, i32\n"
+      << "      %h_id = spirv.Select %swz_on, %h_swz, %h_def : i1, i32\n"
+      << "      %b_id = spirv.Select %swz_on, %b_swz, %b_def : i1, i32\n"
       << "      %rt_m1 = spirv.ISub %r_tiles, %c1 : i32\n"
       << "      %rt_rev = spirv.ISub %rt_m1, %rt_raw : i32\n"
       << "      %rev_sched = spirv.LogicalAnd %is_dq, %has_causal : i1\n"
@@ -28873,9 +28898,7 @@ std::string build_general_fmha_bwd_coopmat_d64_spirv_mlir(const compiler::Kernel
       << "              spirv.ControlBarrier <Workgroup>, <Workgroup>, <AcquireRelease|WorkgroupMemory>\n"
       << "              spirv.Branch ^ddq_step_done\n"
       << "            ^ddq_tail6:\n";
-  if (dq_only) {
-    emit_load_32x64_shkv_load("ddq_v", "%b3_v4", "%v_bh_v", "%v_sm_v", "%ddq_ts", "%ddq_tl");
-  }
+  emit_load_32x64_shkv_load("ddq_v", "%b3_v4", "%v_bh_v", "%v_sm_v", "%ddq_ts", "%ddq_tl");
   out << "            spirv.mlir.selection {\n"
       << "              spirv.BranchConditional %ddq_swk, ^ddq_s1, ^ddq_s1e\n"
       << "            ^ddq_s1:\n";
@@ -28899,15 +28922,9 @@ std::string build_general_fmha_bwd_coopmat_d64_spirv_mlir(const compiler::Kernel
       << "              spirv.mlir.merge\n"
       << "            }\n"
       << "            spirv.ControlBarrier <Workgroup>, <Workgroup>, <AcquireRelease|WorkgroupMemory>\n";
-  if (dq_only) {
-    emit_load_32x64_shkv_store("ddq_v");
-  } else {
-    emit_load_32x64_shkv("ddq_v", "%b3_v4", "%v_bh_v", "%v_sm_v", "%ddq_ts", "%ddq_tl");
-  }
+  emit_load_32x64_shkv_store("ddq_v");
   out << "            spirv.ControlBarrier <Workgroup>, <Workgroup>, <AcquireRelease|WorkgroupMemory>\n";
-  if (dq_only) {
-    emit_load_xpose_64x32_shkv_load("ddq_xk", "%b2_v4", "%k_bh_v", "%k_sm_v", "%ddq_ts", "%ddq_tl");
-  }
+  emit_load_xpose_64x32_shkv_load("ddq_xk", "%b2_v4", "%k_bh_v", "%k_sm_v", "%ddq_ts", "%ddq_tl");
   out << "            spirv.mlir.selection {\n"
       << "              spirv.BranchConditional %ddq_swk, ^ddq_s2, ^ddq_s2e\n"
       << "            ^ddq_s2:\n";
@@ -28921,11 +28938,7 @@ std::string build_general_fmha_bwd_coopmat_d64_spirv_mlir(const compiler::Kernel
       << "              spirv.mlir.merge\n"
       << "            }\n"
       << "            spirv.ControlBarrier <Workgroup>, <Workgroup>, <AcquireRelease|WorkgroupMemory>\n";
-  if (dq_only) {
-    emit_load_xpose_64x32_shkv_store("ddq_xk");
-  } else {
-    emit_load_xpose_64x32_shkv("ddq_xk", "%b2_v4", "%k_bh_v", "%k_sm_v", "%ddq_ts", "%ddq_tl");
-  }
+  emit_load_xpose_64x32_shkv_store("ddq_xk");
   out << "            spirv.ControlBarrier <Workgroup>, <Workgroup>, <AcquireRelease|WorkgroupMemory>\n"
       << "            spirv.mlir.selection {\n"
       << "              spirv.BranchConditional %ddq_swk, ^ddq_s3, ^ddq_s3e\n"
@@ -28974,9 +28987,8 @@ std::string build_general_fmha_bwd_coopmat_d64_spirv_mlir(const compiler::Kernel
   emit_load_32x64_shkv("dq_k", "%b2_v4", "%k_bh_v", "%k_sm_v", "%dq_ts", "%dq_tl");
   out << "            spirv.ControlBarrier <Workgroup>, <Workgroup>, <AcquireRelease|WorkgroupMemory>\n"
       << "            %dq_full_k = spirv.IEqual %dq_tl, %c32 : i32\n"
-      << (dq_only ? "            %dq_fast2_ok0 = spirv.LogicalAnd %not_bf16, %dq_full_k : i1\n"
-                    "            %dq_fast2_ok = spirv.LogicalAnd %dq_fast2_ok0, %not_qg_al : i1\n"
-                  : "            %dq_fast2_ok = spirv.LogicalAnd %not_bf16, %dq_full_k : i1\n")
+      << "            %dq_fast2_ok0 = spirv.LogicalAnd %not_bf16, %dq_full_k : i1\n"
+      << "            %dq_fast2_ok = spirv.LogicalAnd %dq_fast2_ok0, %not_qg_al : i1\n"
       << "            spirv.mlir.selection {\n"
       << "              spirv.BranchConditional %dq_fast2_ok, ^dq_fast2, ^dq_tail6\n"
       << "            ^dq_fast2:\n"
@@ -28985,7 +28997,7 @@ std::string build_general_fmha_bwd_coopmat_d64_spirv_mlir(const compiler::Kernel
       << "              ^dq_fswk:\n";
   // 4-barrier FP16 BSHD/tail-M fast path: keeps K in @shKV, streams f16 V from L0v/L1,
   // then in-LDS transpose K -> K^T. Dual-half Q/dO staging halves shS stores & SG barriers.
-  emit_reg_dual_ab_t_d64("dqf_g1", "%v_ra", false, nullptr, nullptr, nullptr, "", dq_only);
+  emit_reg_dual_ab_t_d64("dqf_g1", "%v_ra", false, nullptr, nullptr, nullptr, "", true);
   for (int h = 0; h < 2; ++h) {
     const std::string hp = "dqf_g1_h" + std::to_string(h);
     out << "                %sf_" << hp << " = spirv.Load \"Function\" %vs" << h << " : " << cmC << "\n"
@@ -29030,13 +29042,11 @@ std::string build_general_fmha_bwd_coopmat_d64_spirv_mlir(const compiler::Kernel
       << "              spirv.ControlBarrier <Workgroup>, <Workgroup>, <AcquireRelease|WorkgroupMemory>\n"
       << "              spirv.Branch ^dq_step_done\n"
       << "            ^dq_tail6:\n";
-  if (dq_only) {
-    emit_load_32x64_shkv_load("dq_v", "%b3_v4", "%v_bh_v", "%v_sm_v", "%dq_ts", "%dq_tl");
-  }
+  emit_load_32x64_shkv_load("dq_v", "%b3_v4", "%v_bh_v", "%v_sm_v", "%dq_ts", "%dq_tl");
   out << "            spirv.mlir.selection {\n"
       << "              spirv.BranchConditional %dq_swk, ^dq_s1, ^dq_s1e\n"
       << "            ^dq_s1:\n";
-  emit_reg_dual_ab_t_d64("dq_g1", "%v_ra", false, nullptr, nullptr, nullptr, "", dq_only);
+  emit_reg_dual_ab_t_d64("dq_g1", "%v_ra", false, nullptr, nullptr, nullptr, "", true);
   for (int h = 0; h < 2; ++h) {
     const std::string hp = "dq_g1_h" + std::to_string(h);
     out << "              %sf_" << hp << " = spirv.Load \"Function\" %vs" << h << " : " << cmC << "\n"
@@ -29059,15 +29069,9 @@ std::string build_general_fmha_bwd_coopmat_d64_spirv_mlir(const compiler::Kernel
       << "              spirv.mlir.merge\n"
       << "            }\n"
       << "            spirv.ControlBarrier <Workgroup>, <Workgroup>, <AcquireRelease|WorkgroupMemory>\n";
-  if (dq_only) {
-    emit_load_32x64_shkv_store("dq_v");
-  } else {
-    emit_load_32x64_shkv("dq_v", "%b3_v4", "%v_bh_v", "%v_sm_v", "%dq_ts", "%dq_tl");
-  }
+  emit_load_32x64_shkv_store("dq_v");
   out << "            spirv.ControlBarrier <Workgroup>, <Workgroup>, <AcquireRelease|WorkgroupMemory>\n";
-  if (dq_only) {
-    emit_load_xpose_64x32_shkv_load("dq_xk", "%b2_v4", "%k_bh_v", "%k_sm_v", "%dq_ts", "%dq_tl");
-  }
+  emit_load_xpose_64x32_shkv_load("dq_xk", "%b2_v4", "%k_bh_v", "%k_sm_v", "%dq_ts", "%dq_tl");
   out << "            spirv.mlir.selection {\n"
       << "              spirv.BranchConditional %dq_swk, ^dq_s2, ^dq_s2e\n"
       << "            ^dq_s2:\n";
@@ -29084,11 +29088,7 @@ std::string build_general_fmha_bwd_coopmat_d64_spirv_mlir(const compiler::Kernel
       << "              spirv.mlir.merge\n"
       << "            }\n"
       << "            spirv.ControlBarrier <Workgroup>, <Workgroup>, <AcquireRelease|WorkgroupMemory>\n";
-  if (dq_only) {
-    emit_load_xpose_64x32_shkv_store("dq_xk");
-  } else {
-    emit_load_xpose_64x32_shkv("dq_xk", "%b2_v4", "%k_bh_v", "%k_sm_v", "%dq_ts", "%dq_tl");
-  }
+  emit_load_xpose_64x32_shkv_store("dq_xk");
   out << "            spirv.ControlBarrier <Workgroup>, <Workgroup>, <AcquireRelease|WorkgroupMemory>\n"
       << "            spirv.mlir.selection {\n"
       << "              spirv.BranchConditional %dq_swk, ^dq_s3, ^dq_s3e\n"
