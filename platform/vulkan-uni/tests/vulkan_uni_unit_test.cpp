@@ -1201,6 +1201,24 @@ void run_tier_roundtrip(const mf_backend_api_v1* api, const mf_backend_vulkan_un
     api->free_memory(inst, d_pc_out);
   }
 
+  // 10i. Sub-buffer SSBO offset alignment API stays decoupled from >=256B fastpath allocation align.
+  {
+    const auto* fp_ext = mf_backend_find_fastpath_ext_v1(api);
+    assert(fp_ext != nullptr && fp_ext->query_fastpath_caps != nullptr);
+    mf_backend_fastpath_caps_v1 fp_caps{};
+    fp_caps.struct_size = static_cast<std::uint32_t>(sizeof(fp_caps));
+    assert(fp_ext->query_fastpath_caps(inst, 0U, &fp_caps) == MF_BACKEND_SUCCESS);
+    assert(fp_caps.min_buffer_alignment >= 256ULL);
+    const std::uint64_t ssbo_align = mf_platform_vulkan_uni_min_ssbo_offset_alignment_v1(inst, 0U);
+    assert(ssbo_align > 0ULL && ssbo_align <= fp_caps.min_buffer_alignment);
+    assert((ssbo_align & (ssbo_align - 1ULL)) == 0ULL);
+    assert(mf_platform_vulkan_uni_min_ssbo_offset_alignment_v1(0U, 0U) == 0ULL);
+    assert(mf_platform_vulkan_uni_min_ssbo_offset_alignment_v1(inst, 9999U) == 0ULL);
+    std::printf("vulkan-uni (%s): ssbo_offset_align=%lluB fastpath_min_buffer_align=%lluB\n",
+                tier_name, static_cast<unsigned long long>(ssbo_align),
+                static_cast<unsigned long long>(fp_caps.min_buffer_alignment));
+  }
+
   mf_backend_metrics_v1 metrics{};
   metrics.struct_size = sizeof(metrics);
   assert(api->read_metrics(inst, 0U, &metrics) == MF_BACKEND_SUCCESS);

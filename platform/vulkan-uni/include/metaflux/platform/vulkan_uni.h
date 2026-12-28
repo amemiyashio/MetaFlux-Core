@@ -42,6 +42,12 @@ typedef struct mf_vulkan_uni_spec_const_v1 {
  * (exporting both MF_BACKEND_EXT_DESCRIPTOR_V1 and MF_BACKEND_EXT_VULKAN_UNI_V1). */
 const mf_backend_api_v1* mf_platform_vulkan_uni_get_api_v1(void);
 
+/* Returns the device's effective VkPhysicalDeviceLimits::minStorageBufferOffsetAlignment
+ * for SSBO descriptor sub-buffer offsets (distinct from fastpath min_buffer_alignment,
+ * which remains >= 256 for base allocations). Returns 0 if invalid or unavailable. */
+uint64_t mf_platform_vulkan_uni_min_ssbo_offset_alignment_v1(
+    mf_backend_instance_v1 instance, uint32_t device_index);
+
 #ifdef __cplusplus
 }
 #endif

@@ -2634,3 +2634,17 @@ extern "C" const mf_backend_api_v1* mf_platform_vulkan_uni_get_api_v1(void) {
 
   return &kApi;
 }
+
+extern "C" std::uint64_t mf_platform_vulkan_uni_min_ssbo_offset_alignment_v1(
+    mf_backend_instance_v1 instance, std::uint32_t device_index) {
+  auto inst = lookup_instance(instance);
+  if (!inst) {
+    return 0ULL;
+  }
+  std::shared_lock lock(inst->table_mutex);
+  if (!inst->uni || device_index >= inst->uni->devices().size()) {
+    return 0ULL;
+  }
+  return static_cast<std::uint64_t>(
+      inst->uni->devices()[device_index].min_storage_buffer_offset_alignment);
+}
