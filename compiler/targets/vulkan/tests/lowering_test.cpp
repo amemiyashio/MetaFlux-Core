@@ -39148,6 +39148,7 @@ bool test_live_b179_fmha_d64_dq_and_lpnorm_16b(LiveVulkanGpu& gpu, bool do_bench
     const BShape shapes[] = {
         {"4x12x512x64", 4U, 12U, 512U, 4U, 12U},
         {"4x8x512x64",  4U,  8U, 512U, 4U, 12U},
+        {"2x16x1024x64", 2U, 16U, 1024U, 3U, 8U},
         {"2x8x2048x64", 2U,  8U, 2048U, 2U, 6U},
     };
     constexpr int ROUNDS = 5;
@@ -40616,7 +40617,91 @@ bool test_live_b180_fmha_d64_dkv_and_reduce_fused(LiveVulkanGpu& gpu, bool do_be
     }
   }
   if (ok) {
-    std::cout << "  [B180 reduce_fused parity] worst_rel=" << worst_rf_rel
+    // Batch 184: verify unaligned 16b offsets (x_off16=bits[15:13], y_off16=bits[18:16])
+    // including unequal offsets (x_off16 != y_off16), equal offsets, and unary +2B..+14B!
+    const std::uint32_t ucnts[] = {0U, 1U, 2U, 7U, 8U, 9U, 15U, 16U, 17U, 1024U, 65537U};
+    const std::pair<std::uint32_t, std::uint32_t> off_pairs[] = {
+        {0U, 0U}, {1U, 1U}, {1U, 0U}, {0U, 1U}, {1U, 2U}, {3U, 7U}, {7U, 0U}, {6U, 3U}, {2U, 5U}};
+    for (std::uint32_t dt : {1U, 2U}) {
+      for (std::uint32_t cnt : ucnts) {
+        if (!ok) break;
+        const std::size_t pad = 16U;
+        auto bX = gpu.create_buf((cnt + pad) * 2U + 16U);
+        auto bY = gpu.create_buf((cnt + pad) * 2U + 16U);
+        auto bDst = gpu.create_buf(256U * 4U);
+        std::vector<float> xv(cnt), yv(cnt);
+        for (std::uint32_t i = 0U; i < cnt; ++i) {
+          xv[i] = quantize_dt(det_val(i + 31U + dt * 5U, 0.90f), dt);
+          yv[i] = quantize_dt(det_val(i + 113U + dt * 11U, 0.85f), dt);
+        }
+        auto px = pack_floats_dt(xv, dt), py = pack_floats_dt(yv, dt);
+        for (const auto& [xo, yo] : off_pairs) {
+          if (!ok) break;
+          // Fill surrounding guard bytes with NaN to catch any out-of-slice read!
+          std::vector<std::uint16_t> fill((cnt + pad) + 8U, (dt == 1U) ? 0x7FC0U : 0x7E00U);
+          std::memcpy(bX.mapped, fill.data(), fill.size() * 2U);
+          std::memcpy(bY.mapped, fill.data(), fill.size() * 2U);
+          if (cnt > 0U) {
+            std::memcpy(static_cast<std::uint8_t*>(bX.mapped) + xo * 2U, px.data(), px.size());
+            std::memcpy(static_cast<std::uint8_t*>(bY.mapped) + yo * 2U, py.data(), py.size());
+          }
+          for (std::uint32_t op = 0U; op < 4U && ok; ++op) {
+            const double ref = cpu_rf(xv, yv, op);
+            const std::uint32_t off_bits = (xo << 13U) | (yo << 16U);
+            const std::uint32_t fl = op | (dt << 8U) | 0x800U | off_bits;
+            std::memset(bDst.mapped, 0, bDst.size);
+            const std::uint32_t gx = (cnt >= 4096U) ? 8U : 4U;
+            ok = ok && gpu.dispatch(rf_pipe, {bDst, bX, bY}, {cnt, 0U, fl}, gx);
+            float got = 0.0f;
+            std::uint32_t ctr = 99U;
+            std::memcpy(&got, bDst.mapped, 4U);
+            std::memcpy(&ctr, static_cast<const std::uint8_t*>(bDst.mapped) + 4U, 4U);
+            if (ctr != 0U) {
+              std::cerr << "b184 reduce_fused unaligned ctr!=0\n";
+              ok = false;
+            }
+            check_rf(got, ref, "unaligned_gl_f32", dt, op, cnt, false);
+          }
+        }
+        gpu.destroy_buf(bX);
+        gpu.destroy_buf(bY);
+        gpu.destroy_buf(bDst);
+      }
+      // NaN strictly inside slice (head=0, middle, tail) with xo=1, yo=0
+      if (ok) {
+        const std::uint32_t cnt = 139U;
+        for (std::uint32_t nan_pos : {0U, 6U, 7U, 70U, 138U}) {
+          if (!ok) break;
+          auto bX = gpu.create_buf((cnt + 16U) * 2U + 16U);
+          auto bY = gpu.create_buf((cnt + 16U) * 2U + 16U);
+          auto bDst = gpu.create_buf(256U * 4U);
+          std::vector<float> xv(cnt, 0.25f), yv(cnt, 0.5f);
+          auto px = pack_floats_dt(xv, dt), py = pack_floats_dt(yv, dt);
+          const std::uint16_t qnan = (dt == 1U) ? 0x7FC0U : 0x7E00U;
+          std::memcpy(px.data() + nan_pos * 2U, &qnan, 2U);
+          std::memset(bX.mapped, 0, bX.size);
+          std::memset(bY.mapped, 0, bY.size);
+          std::memcpy(static_cast<std::uint8_t*>(bX.mapped) + 2U, px.data(), px.size());
+          std::memcpy(bY.mapped, py.data(), py.size());
+          for (std::uint32_t op : {1U, 3U}) {
+            std::memset(bDst.mapped, 0, bDst.size);
+            ok = ok && gpu.dispatch(rf_pipe, {bDst, bX, bY},
+                                    {cnt, 0U, op | (dt << 8U) | 0x800U | (1U << 13U)}, 4U);
+            float gn = 0.0f;
+            std::memcpy(&gn, bDst.mapped, 4U);
+            if (!std::isnan(gn)) {
+              std::cerr << "b184 reduce_fused unaligned NaN FAILED dt=" << dt << " op=" << op
+                        << " pos=" << nan_pos << " got=" << gn << "\n";
+              ok = false;
+            }
+          }
+          gpu.destroy_buf(bX);
+          gpu.destroy_buf(bY);
+          gpu.destroy_buf(bDst);
+        }
+      }
+    }
+    std::cout << "  [B184 reduce_fused unaligned parity] worst_rel=" << worst_rf_rel
               << " worst_ulp=" << worst_rf_ulp << "\n";
   }
 
@@ -40698,6 +40783,89 @@ bool test_live_b180_fmha_d64_dkv_and_reduce_fused(LiveVulkanGpu& gpu, bool do_be
                                                 {N, 0U, 3U | (dt << 8U)}, 64U, 1U, 1U, 3U, 10U);
         std::cout << "  [B180 102M bench " << dtn << " mse_stage1 gx=64] ms=" << ms
                   << " BW=" << (static_cast<double>(2U * bytes) / (ms * 1e6)) << " GB/s\n";
+      }
+      if (dt != 0U) {
+        // B184: exact 102,926,336 unaligned (+2B x_off16=1) parity + bench vs aligned
+        const std::uint32_t Nu = N - 8U;
+        auto bXu = gpu.create_dev_buf(bytes);
+        auto bYu = gpu.create_dev_buf(bytes);
+        std::memcpy(bXu.mapped, bX.mapped, bytes);
+        std::memcpy(bYu.mapped, bY.mapped, bytes);
+        const std::uint32_t fl_m_al = 1U | (dt << 8U) | 0x800U;
+        const std::uint32_t fl_m_u1 = 1U | (dt << 8U) | 0x800U | (1U << 13U);
+        const std::uint32_t fl_s_u1 = 0U | (dt << 8U) | 0x800U | (1U << 13U);
+        const std::uint32_t fl_mse_eq = 3U | (dt << 8U) | 0x800U | (1U << 13U) | (1U << 16U);
+        const std::uint32_t fl_mse_ne = 3U | (dt << 8U) | 0x800U | (1U << 13U);
+        const double ubw1 = static_cast<double>(Nu) * 2.0;
+        const double ubw2 = static_cast<double>(Nu) * 4.0;
+        auto run_rf_b = [&](const char* lbl, std::uint32_t cnt, std::uint32_t fl, std::uint32_t gx,
+                            double bw_b) {
+          std::memset(bDst.mapped, 0, 4096U * 4U);
+          const double ms = gpu.dispatch_bench_ms(rf_pipe, {bDst, bXu, bYu}, {cnt, 0U, fl}, gx,
+                                                  1U, 1U, 5U, 15U);
+          std::cout << "  [B184 102M " << dtn << " " << lbl << " gx=" << gx << "] ms=" << ms
+                    << " BW=" << (bw_b / (ms * 1e6)) << " GB/s\n";
+        };
+        {
+          std::memset(bDst.mapped, 0, 4096U * 4U);
+          ok = ok && gpu.dispatch(rf_pipe, {bDst, bXu, bYu}, {Nu, 0U, fl_m_u1}, 96U);
+          float got_m = 0.0f;
+          std::memcpy(&got_m, bDst.mapped, 4U);
+          double ref_um = 0.0, ref_us = 0.0, ref_umse_eq = 0.0, ref_umse_ne = 0.0;
+          const auto* x16 = static_cast<const std::uint16_t*>(bXu.mapped);
+          const auto* y16 = static_cast<const std::uint16_t*>(bYu.mapped);
+          for (std::uint32_t i = 0U; i < Nu; ++i) {
+            const double x = static_cast<double>(dt == 1U ? bf16_bits_to_f32(x16[i + 1U])
+                                                          : f16_bits_to_f32(x16[i + 1U]));
+            const double ye = static_cast<double>(dt == 1U ? bf16_bits_to_f32(y16[i + 1U])
+                                                           : f16_bits_to_f32(y16[i + 1U]));
+            const double yn = static_cast<double>(dt == 1U ? bf16_bits_to_f32(y16[i])
+                                                           : f16_bits_to_f32(y16[i]));
+            ref_us += x;
+            ref_umse_eq += (x - ye) * (x - ye);
+            ref_umse_ne += (x - yn) * (x - yn);
+          }
+          ref_um = ref_us / static_cast<double>(Nu);
+          ref_umse_eq /= static_cast<double>(Nu);
+          ref_umse_ne /= static_cast<double>(Nu);
+          const double rel_m = std::fabs(static_cast<double>(got_m) - ref_um) /
+                               std::max(1e-6, std::fabs(ref_um));
+          std::memset(bDst.mapped, 0, 4096U * 4U);
+          ok = ok && gpu.dispatch(rf_pipe, {bDst, bXu, bYu}, {Nu, 0U, fl_s_u1}, 96U);
+          float got_s = 0.0f;
+          std::memcpy(&got_s, bDst.mapped, 4U);
+          const double rel_s = std::fabs(static_cast<double>(got_s) - ref_us) /
+                               std::max(1e-6, std::fabs(ref_us));
+          std::memset(bDst.mapped, 0, 4096U * 4U);
+          ok = ok && gpu.dispatch(rf_pipe, {bDst, bXu, bYu}, {Nu, 0U, fl_mse_eq}, 96U);
+          float got_eq = 0.0f;
+          std::memcpy(&got_eq, bDst.mapped, 4U);
+          const double rel_eq = std::fabs(static_cast<double>(got_eq) - ref_umse_eq) /
+                                std::max(1e-6, std::fabs(ref_umse_eq));
+          std::memset(bDst.mapped, 0, 4096U * 4U);
+          ok = ok && gpu.dispatch(rf_pipe, {bDst, bXu, bYu}, {Nu, 0U, fl_mse_ne}, 96U);
+          float got_ne = 0.0f;
+          std::memcpy(&got_ne, bDst.mapped, 4U);
+          const double rel_ne = std::fabs(static_cast<double>(got_ne) - ref_umse_ne) /
+                                std::max(1e-6, std::fabs(ref_umse_ne));
+          std::cout << "  [B184 102M unaligned parity " << dtn << "] mean_rel=" << rel_m
+                    << " sum_rel=" << rel_s << " mse_eq_rel=" << rel_eq
+                    << " mse_ne_rel=" << rel_ne << "\n";
+          if (!std::isfinite(got_m) || rel_m > 1e-4 || !std::isfinite(got_s) || rel_s > 1e-4 ||
+              !std::isfinite(got_eq) || rel_eq > 1e-4 || !std::isfinite(got_ne) || rel_ne > 1e-4) {
+            std::cerr << "b184 102M unaligned parity FAILED\n";
+            ok = false;
+          }
+        }
+        for (std::uint32_t gx : {64U, 96U, 256U}) {
+          run_rf_b("mean_aligned", Nu, fl_m_al, gx, ubw1);
+          run_rf_b("mean_xoff1", Nu, fl_m_u1, gx, ubw1);
+          run_rf_b("sum_xoff1", Nu, fl_s_u1, gx, ubw1);
+          run_rf_b("mse_eq_off1", Nu, fl_mse_eq, gx, ubw2);
+          run_rf_b("mse_xoff1_y0", Nu, fl_mse_ne, gx, ubw2);
+        }
+        gpu.destroy_buf(bXu);
+        gpu.destroy_buf(bYu);
       }
       gpu.destroy_buf(bX);
       gpu.destroy_buf(bY);
