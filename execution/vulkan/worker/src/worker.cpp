@@ -10,6 +10,9 @@
 #include "metaflux/backend/vulkan.h"
 
 extern "C" const mf_backend_api_v1* mf_execution_vulkan_get_api_v1(void);
+extern "C" __attribute__((weak)) std::uint64_t
+mf_platform_vulkan_uni_min_ssbo_offset_alignment_v1(mf_backend_instance_v1 instance,
+                                                    std::uint32_t device_index);
 
 #include <algorithm>
 #include <array>
@@ -699,12 +702,24 @@ struct VulkanExecutionRoute::State final {
 
   [[nodiscard]] bool find_direct_buffer_locked(std::uintptr_t addr, std::size_t bytes,
                                                mf_backend_memory_v1& out_handle,
-                                               std::uint64_t& out_offset) const noexcept {
+                                               std::uint64_t& out_offset,
+                                               MappedBuffer* last_hint = nullptr) const noexcept {
     if (sorted_buffers.empty() || bytes == 0U || addr < min_mapped_addr ||
         addr >= max_mapped_end || bytes > max_mapped_end - addr) {
       return false;
     }
     if (!has_overlapping_ranges) {
+      if (last_hint != nullptr && last_hint->handle != 0U && addr >= last_hint->base_addr) {
+        const std::uint64_t off = static_cast<std::uint64_t>(addr - last_hint->base_addr);
+        if (off < last_hint->byte_count && bytes <= last_hint->byte_count - off) {
+          if (!is_offset_aligned(off)) {
+            return false;
+          }
+          out_handle = last_hint->handle;
+          out_offset = off;
+          return true;
+        }
+      }
       const std::size_t slot = (addr >> 12U) & (kDirectCacheSlots - 1U);
       const auto& reg = direct_cache[slot];
       if (reg.handle != 0U && addr >= reg.base_addr) {
@@ -712,6 +727,9 @@ struct VulkanExecutionRoute::State final {
         if (off < reg.byte_count && bytes <= reg.byte_count - off) {
           if (!is_offset_aligned(off)) {
             return false;
+          }
+          if (last_hint != nullptr) {
+            *last_hint = reg;
           }
           out_handle = reg.handle;
           out_offset = off;
@@ -739,6 +757,9 @@ struct VulkanExecutionRoute::State final {
     }
     if (!has_overlapping_ranges) {
       direct_cache[(addr >> 12U) & (kDirectCacheSlots - 1U)] = reg;
+      if (last_hint != nullptr) {
+        *last_hint = reg;
+      }
     }
     out_handle = reg.handle;
     out_offset = off;
@@ -1252,6 +1273,7 @@ bool VulkanExecutionRoute::submit_async(VulkanKernelModule& module,
 
   // launch_mutex is held here and by all buffer-map mutators (allocate/register/free),
   // so no nested buffer_map_mutex lock is needed on the launch hot path.
+  State::MappedBuffer last_direct{};
   {
     for (std::uint32_t binding = 0U; binding < arg_count; ++binding) {
       const std::uint8_t source = sources[binding];
@@ -1281,7 +1303,8 @@ bool VulkanExecutionRoute::submit_async(VulkanKernelModule& module,
         // (compute_semantics.cpp:425, vulkan_worker_nvme_ooc.cpp:282).
         mf_backend_memory_v1 direct_handle = 0U;
         std::uint64_t direct_offset = 0U;
-        if (state_->find_direct_buffer_locked(view_addr, bytes, direct_handle, direct_offset)) {
+        if (state_->find_direct_buffer_locked(view_addr, bytes, direct_handle, direct_offset,
+                                              &last_direct)) {
           ++direct_inc;
         } else {
           ++staged_inc;
@@ -1290,7 +1313,8 @@ bool VulkanExecutionRoute::submit_async(VulkanKernelModule& module,
       }
       mf_backend_memory_v1 direct_handle = 0U;
       std::uint64_t direct_offset = 0U;
-      if (state_->find_direct_buffer_locked(view_addr, bytes, direct_handle, direct_offset)) {
+      if (state_->find_direct_buffer_locked(view_addr, bytes, direct_handle, direct_offset,
+                                            &last_direct)) {
         const std::uint32_t access =
             (roles[binding] == kBindingRoleWrite)
                 ? (binding_is_aliased_with_read(binding, arg_count, roles, sources, push_mask,
@@ -1985,11 +2009,18 @@ std::shared_ptr<VulkanExecutionRoute> create_vulkan_execution_route() {
     if (fp->query_fastpath_caps(b.instance, 0U, &fp_caps) == MF_BACKEND_SUCCESS &&
         fp_caps.min_buffer_alignment >= 16U) {
       st.ssbo_offset_align = fp_caps.min_buffer_alignment;
-      st.ssbo_offset_align_pow2 =
-          (st.ssbo_offset_align & (st.ssbo_offset_align - 1U)) == 0U;
-      st.ssbo_offset_align_mask = st.ssbo_offset_align - 1U;
     }
   }
+  if (mf_platform_vulkan_uni_min_ssbo_offset_alignment_v1 != nullptr) {
+    const std::uint64_t ssbo_align =
+        mf_platform_vulkan_uni_min_ssbo_offset_alignment_v1(b.instance, 0U);
+    if (ssbo_align > 0U) {
+      st.ssbo_offset_align = ssbo_align;
+    }
+  }
+  st.ssbo_offset_align_pow2 =
+      (st.ssbo_offset_align & (st.ssbo_offset_align - 1U)) == 0U;
+  st.ssbo_offset_align_mask = st.ssbo_offset_align - 1U;
   // Persistent HostCached scalar arena: 128-slot content-addressed read-only cache at offset 0
   // (32 KiB, hot in the first dTLB page) followed by the 512-frame x 16-binding event-indexed
   // fallback ring (2 MiB) so high-churn scalars never stall.
