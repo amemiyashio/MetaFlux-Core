@@ -348,6 +348,11 @@ public:
   [[nodiscard]] mf_shared_status_v1 adjust_memory(std::uint64_t byte_count, bool allocate) noexcept;
   [[nodiscard]] mf_shared_status_v1 record_work(std::uint64_t start_ns, std::uint64_t end_ns,
                                                 bool memory_active) noexcept;
+  [[nodiscard]] mf_shared_status_v1 record_work_batch(std::uint64_t count,
+                                                      std::uint64_t min_start_ns,
+                                                      std::uint64_t end_ns,
+                                                      std::uint64_t mem_min_start_ns,
+                                                      bool any_memory_active) noexcept;
   [[nodiscard]] mf_shared_status_v1 refresh_telemetry() noexcept;
   [[nodiscard]] mf_shared_status_v1 update_policy(std::uint64_t identity_record_id,
                                                   std::uint64_t policy_mask,

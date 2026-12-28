@@ -143,9 +143,84 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
   } pin_guard{this, &out_pinned_ids, true};
 
   bool uses_l2_tier = false;
+  bool nvme_fast_l1_only = false;
+  std::array<Object*, 16> fast_resolved_objects{};
   std::uint64_t launch_l2_pinned_bytes = 0U;
   std::uint32_t launch_group_write_mask = 0U;
   if (nvme_tier_enabled_) {
+    if (bda_header == nullptr && header->entry_count <= fast_resolved_objects.size()) {
+      const std::uint64_t markov_min_bytes =
+          std::max<std::uint64_t>(nvme_policy_.min_tier_bytes,
+                                  nvme_policy_.l2_budget_bytes / UINT64_C(16));
+      bool can_fast = true;
+      for (std::uint32_t index = 0; index < header->entry_count; ++index) {
+        const mf_argument_entry_v1& entry = entries[index];
+        if (entry.kind != MF_ARGUMENT_KIND_BUFFER) {
+          fast_resolved_objects[index] = nullptr;
+          continue;
+        }
+        Object* memory = nullptr;
+        const bool writable = (entry.flags & MF_ARGUMENT_BUFFER_WRITE) != 0U;
+        const bool readable = (entry.flags & MF_ARGUMENT_BUFFER_READ) != 0U;
+        mf_shared_status_v1 status =
+            resolve_memory(entry.object_id, entry.object_generation, writable, memory);
+        if (status == MF_SHARED_SUCCESS && readable &&
+            memory->kind == ObjectKind::kHostMemory &&
+            (memory->access_flags & MF_CLIENT_CONTROL_FLAG_READ) == 0U) {
+          status = MF_SHARED_INVALID_ARGUMENT;
+        }
+        if (status != MF_SHARED_SUCCESS) {
+          return status;
+        }
+        fast_resolved_objects[index] = memory;
+        if (memory->kind == ObjectKind::kDeviceMemory &&
+            memory->memory_tier != MemoryTier::kNone) {
+          if (memory->memory_tier != MemoryTier::kL1Gpu || memory->nvme_spilled ||
+              memory->nvme_spill_in_flight || memory->nvme_zero_backed ||
+              memory->nvme_lazy_alloc || memory->logical_byte_size >= markov_min_bytes) {
+            can_fast = false;
+            break;
+          }
+        }
+      }
+      if (can_fast) {
+        nvme_fast_l1_only = true;
+        for (std::uint32_t index = 0; index < header->entry_count; ++index) {
+          Object* memory = fast_resolved_objects[index];
+          if (memory == nullptr || memory->kind != ObjectKind::kDeviceMemory ||
+              memory->memory_tier == MemoryTier::kNone) {
+            continue;
+          }
+          const bool writable = (entries[index].flags & MF_ARGUMENT_BUFFER_WRITE) != 0U;
+          bool duplicate = false;
+          for (std::uint32_t prev = 0; prev < index; ++prev) {
+            if (fast_resolved_objects[prev] == memory) {
+              duplicate = true;
+              break;
+            }
+          }
+          if (duplicate) {
+            if (writable) {
+              memory->tier_lru_tick = std::max(memory->tier_lru_tick, tier_clock_ + UINT64_C(8));
+              memory->nvme_dirty = true;
+            }
+            continue;
+          }
+          ++tier_clock_;
+          memory->tier_lru_tick = writable ? (tier_clock_ + UINT64_C(8)) : tier_clock_;
+          memory->tier_last_touch_tick = tier_clock_;
+          if (writable) {
+            memory->nvme_dirty = true;
+          }
+          ++tier_stats_.l1_hits;
+          if (memory->tier_touch_count < std::numeric_limits<std::uint32_t>::max()) {
+            ++memory->tier_touch_count;
+          }
+        }
+      }
+    }
+  }
+  if (nvme_tier_enabled_ && !nvme_fast_l1_only) {
     auto& unique_refs = launch_unique_refs_;
     unique_refs.clear();
     unique_refs.reserve(header->entry_count +
@@ -445,6 +520,9 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
     }
   }
 
+  if (!module->runtime_kernel) return MF_SHARED_MALFORMED;
+  const runtime::BackendKind preferred_backend = module->runtime_kernel->preferred_backend();
+  const bool is_plugin_backend = (preferred_backend == runtime::BackendKind::Plugin);
   auto& arguments = launch_arguments_;
   arguments.clear();
   arguments.reserve(header->entry_count);
@@ -474,27 +552,30 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
 
     Object* memory = nullptr;
     const bool writable = (entry.flags & MF_ARGUMENT_BUFFER_WRITE) != 0U;
-    mf_shared_status_v1 status =
-        resolve_memory(entry.object_id, entry.object_generation, writable, memory);
-    if (status == MF_SHARED_SUCCESS && (entry.flags & MF_ARGUMENT_BUFFER_READ) != 0U &&
-        memory->kind == ObjectKind::kHostMemory &&
-        (memory->access_flags & MF_CLIENT_CONTROL_FLAG_READ) == 0U) {
-      status = MF_SHARED_INVALID_ARGUMENT;
-    }
-    if (status != MF_SHARED_SUCCESS) {
-      return status;
+    if (nvme_fast_l1_only) {
+      memory = fast_resolved_objects[index];
+    } else {
+      mf_shared_status_v1 status =
+          resolve_memory(entry.object_id, entry.object_generation, writable, memory);
+      if (status == MF_SHARED_SUCCESS && (entry.flags & MF_ARGUMENT_BUFFER_READ) != 0U &&
+          memory->kind == ObjectKind::kHostMemory &&
+          (memory->access_flags & MF_CLIENT_CONTROL_FLAG_READ) == 0U) {
+        status = MF_SHARED_INVALID_ARGUMENT;
+      }
+      if (status != MF_SHARED_SUCCESS) {
+        return status;
+      }
     }
     if (entry.value > memory->byte_size()) {
       return MF_SHARED_INVALID_ARGUMENT;
     }
-    if (!nvme_tier_enabled_ || memory->kind != ObjectKind::kDeviceMemory) {
+    if (!nvme_tier_enabled_ || nvme_fast_l1_only || memory->kind != ObjectKind::kDeviceMemory) {
       extra_pin_objects.push_back(memory);
     }
     if (writable && memory->kind == ObjectKind::kHostMemory) {
       last_launch_writes_host_memory_ = true;
     }
-    if (memory->has_device_buffer() && module->runtime_kernel != nullptr &&
-        module->runtime_kernel->preferred_backend() == runtime::BackendKind::Plugin) {
+    if (memory->has_device_buffer() && is_plugin_backend) {
       if ((entry.value % alignof(std::uint32_t)) != 0U) {
         return MF_SHARED_INVALID_ARGUMENT;
       }
@@ -655,7 +736,7 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
   const bool try_async =
       daemon_async_launch_ && !has_writable_patched_table &&
       (!has_bda_table || ro_tables_fit_async) &&
-      module->runtime_kernel->preferred_backend() == runtime::BackendKind::Vulkan;
+      preferred_backend == runtime::BackendKind::Vulkan;
   if (has_bda_table && !try_async) {
     for (auto& slot : patched_tables_) {
       slot.bytes.resize(slot.slice_size);
@@ -696,7 +777,7 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
       });
     }
     const std::uint64_t epoch = pin_dedup_clock_;
-    if (nvme_tier_enabled_) {
+    if (nvme_tier_enabled_ && !nvme_fast_l1_only) {
       for (const std::uint64_t already_id : out_pinned_ids) {
         if (Object* existing = find(already_id); existing != nullptr) {
           existing->pin_dedup_epoch = epoch;

@@ -1935,9 +1935,33 @@ mf_shared_status_v1 Session::retire_completed_gpu_launches(bool wait_all) noexce
   if (in_flight_launches_.empty()) {
     return MF_SHARED_SUCCESS;
   }
+  if (!wait_all && in_flight_launches_.front().async_ticket != 0U &&
+      !in_flight_launches_.front().flushed) {
+    return MF_SHARED_SUCCESS;
+  }
   if (wait_all) {
     flush_gpu_batch_if_dirty();
   }
+  std::uint64_t retired_count = 0U;
+  std::uint64_t min_start_ns = UINT64_MAX;
+  std::uint64_t mem_min_start_ns = UINT64_MAX;
+  bool any_mem_active = false;
+  std::uint64_t batch_now_ns = monotonic_time_ns_coarse();
+  bool batch_admitted = process_admitted();
+  auto flush_work_batch = [&]() noexcept {
+    if (retired_count > 0U) {
+      const std::uint64_t end_ns =
+          batch_now_ns >= min_start_ns ? batch_now_ns : min_start_ns;
+      (void)registry_authority_->record_work_batch(
+          retired_count, min_start_ns,
+          (any_mem_active && end_ns < mem_min_start_ns) ? mem_min_start_ns : end_ns,
+          mem_min_start_ns, any_mem_active);
+      retired_count = 0U;
+      min_start_ns = UINT64_MAX;
+      mem_min_start_ns = UINT64_MAX;
+      any_mem_active = false;
+    }
+  };
   while (!in_flight_launches_.empty()) {
     auto& front = in_flight_launches_.front();
     if (front.async_ticket != 0U) {
@@ -1948,7 +1972,10 @@ mf_shared_status_v1 Session::retire_completed_gpu_launches(bool wait_all) noexce
         if (nvme_tier_enabled_) {
           tier_stats_.retire_wait_ns += monotonic_time_ns() - rt0;
         }
+        batch_now_ns = monotonic_time_ns_coarse();
+        batch_admitted = process_admitted();
         if (wst == MF_SHARED_TIMEOUT) {
+          flush_work_batch();
           return MF_SHARED_RETRY;
         }
         if (wst != MF_SHARED_SUCCESS) {
@@ -1973,11 +2000,19 @@ mf_shared_status_v1 Session::retire_completed_gpu_launches(bool wait_all) noexce
     }
     unpin_launch_objects(front.pinned_ids);
     recycle_pinned_ids(front.pinned_ids);
-    const std::uint64_t now_ns = monotonic_time_ns_coarse();
-    (void)registry_authority_->record_work(
-        front.work_start_ns, now_ns >= front.work_start_ns ? now_ns : front.work_start_ns,
-        front.memory_active);
-    if (!process_admitted()) {
+    if (front.work_start_ns != 0U) {
+      ++retired_count;
+      if (front.work_start_ns < min_start_ns) {
+        min_start_ns = front.work_start_ns;
+      }
+      if (front.memory_active) {
+        any_mem_active = true;
+        if (front.work_start_ns < mem_min_start_ns) {
+          mem_min_start_ns = front.work_start_ns;
+        }
+      }
+    }
+    if (!batch_admitted) {
       front.completion.arguments[0] = static_cast<std::uint32_t>(MF_SHARED_STALE_HANDLE);
       terminate_after_response_ = true;
     }
@@ -1986,15 +2021,19 @@ mf_shared_status_v1 Session::retire_completed_gpu_launches(bool wait_all) noexce
     const mf_shared_status_v1 sub = mf_client_ring_try_submit_v1(&completion_, &comp);
     if (sub == MF_SHARED_WOULD_BLOCK) {
       pending_completion_ = comp;
+      flush_work_batch();
       return MF_SHARED_WOULD_BLOCK;
     }
     if (sub != MF_SHARED_SUCCESS) {
+      flush_work_batch();
       return sub;
     }
     if (terminate_after_response_) {
+      flush_work_batch();
       return MF_SHARED_STALE_HANDLE;
     }
   }
+  flush_work_batch();
   return MF_SHARED_SUCCESS;
 }
 
@@ -6834,36 +6873,59 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
   std::uint32_t hot_ring_streak = 0U;
   std::uint32_t idle_wait_rounds = 0U;
   std::uint32_t gpu_coalesce_rounds = 0U;
+  std::uint32_t ctrl_poll_skip = 0U;
   std::uint64_t last_async_flushes = tier_stats_.async_flushes;
 #ifdef PR_SET_TIMERSLACK
   // Tighten session-thread futex timer slack so 20-100 us ring waits do not overshoot by ~50 us.
   (void)prctl(PR_SET_TIMERSLACK, 1000UL, 0UL, 0UL, 0UL);
 #endif
+  auto ring_readable_fast = [&]() noexcept -> bool {
+    const std::uint64_t pos =
+        __atomic_load_n(&submission_.header->consumer.position, __ATOMIC_RELAXED);
+    const std::uint32_t mask = submission_.capacity - UINT32_C(1);
+    const mf_ring_descriptor_v1* slot =
+        &submission_.descriptors[pos & static_cast<std::uint64_t>(mask)];
+    return __atomic_load_n(&slot->sequence, __ATOMIC_ACQUIRE) == pos + UINT64_C(1);
+  };
   auto wait_ring_or_ctrl = [&](std::uint64_t wait_ns) noexcept -> bool {
-    if (mf_client_ring_wait_readable_v1(&submission_, 0U) == MF_SHARED_SUCCESS) {
+    if (ring_readable_fast()) {
       return true;
     }
-    const std::uint64_t deadline = monotonic_time_ns() + wait_ns;
-    for (;;) {
+    if (wait_ns == 0U) {
+      return false;
+    }
+    // Pure pause-count backoff (~1 us per 64 pauses) avoids HPET CLOCK_MONOTONIC
+    // (~1,480 ns/call) and cross-core RDTSC skew; coarse deadline bounds worst case.
+    const std::uint32_t max_rounds = static_cast<std::uint32_t>(
+        std::clamp<std::uint64_t>((wait_ns + UINT64_C(999)) / UINT64_C(1000), 1U, 1024U));
+    const std::uint64_t coarse_deadline =
+        (max_rounds >= 32U)
+            ? (monotonic_time_ns_coarse() + std::max<std::uint64_t>(wait_ns, UINT64_C(2000000)))
+            : UINT64_C(0);
+    for (std::uint32_t round = 1U; round <= max_rounds; ++round) {
       for (std::uint32_t spin = 0U; spin < 64U; ++spin) {
 #if defined(__x86_64__) || defined(_M_X64)
         __builtin_ia32_pause();
 #elif defined(__aarch64__)
         __asm__ __volatile__("yield");
 #endif
-        if (mf_client_ring_wait_readable_v1(&submission_, 0U) == MF_SHARED_SUCCESS) {
+        if (ring_readable_fast()) {
           return true;
         }
       }
-      pollfd ctrl_check{.fd = peer_.get(), .events = POLLIN, .revents = 0};
-      int ready = -1;
-      do {
-        ready = poll(&ctrl_check, 1U, 0);
-      } while (ready < 0 && errno == EINTR && shutdown_requested == 0);
-      if (ready != 0 || monotonic_time_ns() >= deadline) {
-        return false;
+      if ((round & 15U) == 0U && round < max_rounds) {
+        pollfd ctrl_check{.fd = peer_.get(), .events = POLLIN, .revents = 0};
+        int ready = -1;
+        do {
+          ready = poll(&ctrl_check, 1U, 0);
+        } while (ready < 0 && errno == EINTR && shutdown_requested == 0);
+        if (ready != 0 ||
+            (coarse_deadline != 0U && monotonic_time_ns_coarse() >= coarse_deadline)) {
+          return false;
+        }
       }
     }
+    return false;
   };
   while (shutdown_requested == 0 && !stop_token.stop_requested()) {
     if (tombstone_deadline_expired()) {
@@ -6910,14 +6972,18 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
                                ;
     if (gpu_batch_dirty_ && !pending_l2_flush_ && !tombstoned && !pending_completion_.has_value() &&
         in_flight_launches_.size() < kMaxInFlightGpuLaunches) {
+      int ctrl_ready = 0;
       pollfd ctrl_poll{.fd = peer_.get(), .events = POLLIN, .revents = 0};
-      int ctrl_ready = -1;
-      do {
-        ctrl_ready = poll(&ctrl_poll, 1U, 0);
-      } while (ctrl_ready < 0 && errno == EINTR && shutdown_requested == 0);
-      if (ctrl_ready < 0 || (ctrl_poll.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
-        flush_gpu_batch_if_dirty();
-        return;
+      const bool check_ctrl_now =
+          (gpu_coalesce_rounds == 0U && !did_work) || ((ctrl_poll_skip++ & 15U) == 0U);
+      if (check_ctrl_now) {
+        do {
+          ctrl_ready = poll(&ctrl_poll, 1U, 0);
+        } while (ctrl_ready < 0 && errno == EINTR && shutdown_requested == 0);
+        if (ctrl_ready < 0 || (ctrl_poll.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+          flush_gpu_batch_if_dirty();
+          return;
+        }
       }
       if (ctrl_ready > 0 && (ctrl_poll.revents & POLLIN) != 0 && gpu_coalesce_rounds < 8U) {
         ReceivedPacket packet;
@@ -6944,8 +7010,8 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
           !pending_l2_flush_ && (unflushed_l2_launches_ < l2_flush_launch_limit(false)) &&
           (unflushed_l2_pinned_bytes_ < (nvme_policy_.l2_budget_bytes / UINT64_C(2)));
       const bool allow_l1_coalesce_wait =
-          ((unflushed_l2_launches_ == 0U) || allow_light_l2_coalesce) &&
-          (gpu_coalesce_rounds < 4U);
+          ((unflushed_l2_launches_ == 0U && gpu_coalesce_rounds < 64U) ||
+           (allow_light_l2_coalesce && gpu_coalesce_rounds < 4U));
       if (can_ring_wait && allow_l1_coalesce_wait) {
         const std::uint64_t coalesce_wait_ns = UINT64_C(40000);
         if (wait_ring_or_ctrl(coalesce_wait_ns)) {
@@ -7006,20 +7072,20 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
       idle_wait_rounds = 0U;
     }
     if (can_ring_wait && (did_work || has_in_flight) && hot_ring_streak < 32U) {
-      pollfd hot_ctrl{.fd = peer_.get(), .events = POLLIN, .revents = 0};
-      int hot_ctrl_ready = -1;
-      do {
-        hot_ctrl_ready = poll(&hot_ctrl, 1U, 0);
-      } while (hot_ctrl_ready < 0 && errno == EINTR && shutdown_requested == 0);
+      int hot_ctrl_ready = 0;
+      if ((hot_ring_streak & 7U) == 0U) {
+        pollfd hot_ctrl{.fd = peer_.get(), .events = POLLIN, .revents = 0};
+        do {
+          hot_ctrl_ready = poll(&hot_ctrl, 1U, 0);
+        } while (hot_ctrl_ready < 0 && errno == EINTR && shutdown_requested == 0);
+      }
       if (hot_ctrl_ready == 0) {
         ++hot_ring_streak;
         if (!has_in_flight) {
           if (wait_ring_or_ctrl(UINT64_C(50000))) {
             continue;
           }
-        } else if (mf_client_ring_wait_readable_v1(&submission_, UINT64_C(20000)) ==
-                       MF_SHARED_SUCCESS ||
-                   has_in_flight) {
+        } else if (wait_ring_or_ctrl(UINT64_C(10000)) || has_in_flight) {
           continue;
         }
       }

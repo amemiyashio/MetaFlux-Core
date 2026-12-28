@@ -242,29 +242,42 @@ mf_shared_status_v1 RegistryAuthority::adjust_memory(std::uint64_t byte_count,
 
 mf_shared_status_v1 RegistryAuthority::record_work(std::uint64_t start_ns, std::uint64_t end_ns,
                                                    bool memory_active) noexcept {
-  if (start_ns == 0U || end_ns < start_ns) {
+  return record_work_batch(1U, start_ns, end_ns, memory_active ? start_ns : UINT64_C(0),
+                           memory_active);
+}
+
+mf_shared_status_v1 RegistryAuthority::record_work_batch(std::uint64_t count,
+                                                         std::uint64_t min_start_ns,
+                                                         std::uint64_t end_ns,
+                                                         std::uint64_t mem_min_start_ns,
+                                                         bool any_memory_active) noexcept {
+  if (count == 0U) {
+    return MF_SHARED_SUCCESS;
+  }
+  if (min_start_ns == 0U || end_ns < min_start_ns ||
+      (any_memory_active && (mem_min_start_ns == 0U || end_ns < mem_min_start_ns))) {
     return MF_SHARED_INVALID_ARGUMENT;
   }
   const std::scoped_lock lock(mutex_);
-  if (committed_work_items_ == UINT64_MAX || completed_work_items_ == UINT64_MAX) {
+  if (committed_work_items_ > UINT64_MAX - count || completed_work_items_ > UINT64_MAX - count) {
     return MF_SHARED_OVERFLOW;
   }
-  if (end_ns == start_ns) {
+  if (end_ns == min_start_ns || (any_memory_active && end_ns == mem_min_start_ns)) {
     if (end_ns == UINT64_MAX) {
       return MF_SHARED_OVERFLOW;
     }
     ++end_ns;
   }
   try {
-    insert_interval_locked(compute_intervals_, {start_ns, end_ns});
-    if (memory_active) {
-      insert_interval_locked(memory_intervals_, {start_ns, end_ns});
+    insert_interval_locked(compute_intervals_, {min_start_ns, end_ns});
+    if (any_memory_active) {
+      insert_interval_locked(memory_intervals_, {mem_min_start_ns, end_ns});
     }
   } catch (const std::bad_alloc&) {
     return MF_SHARED_RESOURCE_EXHAUSTED;
   }
-  ++committed_work_items_;
-  ++completed_work_items_;
+  committed_work_items_ += count;
+  completed_work_items_ += count;
   return publish_locked(end_ns);
 }
 
