@@ -416,18 +416,38 @@ int main(int argc, char** argv) {
       std::strcpy(profile.target_environment, "schema=metaflux.vulkan.target.v1");
       std::memset(profile.target_digest, 0x4AU, sizeof(profile.target_digest));
 
-      auto pack_mfspv1 = [](const vk::SpirvLoweredModule& lowered) -> std::vector<std::uint8_t> {
-        static constexpr char kSpv1Magic[8] = {'M', 'F', 'S', 'P', 'V', '\0', '\0', '\0'};
+      auto pack_mfspv = [](const vk::SpirvLoweredModule& lowered) -> std::vector<std::uint8_t> {
         const auto name_len = static_cast<std::uint32_t>(lowered.entry_point.size());
         const std::size_t spv_bytes = lowered.spirv_binary.size() * sizeof(std::uint32_t);
         std::vector<std::uint8_t> env;
-        env.reserve(12U + name_len + spv_bytes);
-        env.insert(env.end(), reinterpret_cast<const std::uint8_t*>(kSpv1Magic),
-                   reinterpret_cast<const std::uint8_t*>(kSpv1Magic) + 8U);
-        const auto* lp = reinterpret_cast<const std::uint8_t*>(&name_len);
-        env.insert(env.end(), lp, lp + sizeof(name_len));
-        env.insert(env.end(), reinterpret_cast<const std::uint8_t*>(lowered.entry_point.data()),
-                   reinterpret_cast<const std::uint8_t*>(lowered.entry_point.data()) + name_len);
+        auto push_u32 = [&](std::uint32_t v) {
+          const auto* p = reinterpret_cast<const std::uint8_t*>(&v);
+          env.insert(env.end(), p, p + sizeof(v));
+        };
+        if (lowered.reflection.push_constant_bytes > 0U) {
+          static constexpr char kSpv2Magic[8] = {'M', 'F', 'S', 'P', 'V', '2', '\0', '\0'};
+          const std::size_t pad = (4U - (name_len & 3U)) & 3U;
+          env.reserve(32U + name_len + pad + spv_bytes);
+          env.insert(env.end(), reinterpret_cast<const std::uint8_t*>(kSpv2Magic),
+                     reinterpret_cast<const std::uint8_t*>(kSpv2Magic) + 8U);
+          push_u32(1U); // MF_VULKAN_UNI_MODE_SSBO_PUSH_DESC
+          push_u32(0U); // required_subgroup_size
+          push_u32(lowered.reflection.push_constant_bytes);
+          push_u32(lowered.reflection.ssbo_binding_count);
+          push_u32(name_len);
+          push_u32(0U); // spec_const_count
+          env.insert(env.end(), reinterpret_cast<const std::uint8_t*>(lowered.entry_point.data()),
+                     reinterpret_cast<const std::uint8_t*>(lowered.entry_point.data()) + name_len);
+          env.insert(env.end(), pad, 0U);
+        } else {
+          static constexpr char kSpv1Magic[8] = {'M', 'F', 'S', 'P', 'V', '\0', '\0', '\0'};
+          env.reserve(12U + name_len + spv_bytes);
+          env.insert(env.end(), reinterpret_cast<const std::uint8_t*>(kSpv1Magic),
+                     reinterpret_cast<const std::uint8_t*>(kSpv1Magic) + 8U);
+          push_u32(name_len);
+          env.insert(env.end(), reinterpret_cast<const std::uint8_t*>(lowered.entry_point.data()),
+                     reinterpret_cast<const std::uint8_t*>(lowered.entry_point.data()) + name_len);
+        }
         const auto* sp = reinterpret_cast<const std::uint8_t*>(lowered.spirv_binary.data());
         env.insert(env.end(), sp, sp + spv_bytes);
         return env;
@@ -476,7 +496,7 @@ int main(int argc, char** argv) {
         assert(lowered.spirv_binary.size() > 5U && lowered.spirv_binary[0] == 0x07230203U);
         assert(lowered.reflection.argument_count == 4U);
 
-        const auto env = pack_mfspv1(lowered);
+        const auto env = pack_mfspv(lowered);
         mf_backend_module_v1 ptx_mod = 0U;
         assert(api.load_module(h, 0U, env.data(), env.size(), &ptx_mod) == MF_BACKEND_SUCCESS);
 
@@ -490,10 +510,16 @@ int main(int argc, char** argv) {
         for (std::uint32_t b = 0U; b < 4U; ++b) {
           const std::uint8_t src_idx = lowered.reflection.argument_sources[b];
           assert(src_idx < 4U);
-          const std::uint32_t access = (lowered.reflection.argument_roles[b] == vk::kBindingRoleWrite)
-                                           ? MF_BACKEND_ARG_BUFFER_ACCESS_WO
-                                           : MF_BACKEND_ARG_BUFFER_ACCESS_RO;
-          pack_arg(ptx_args + b * 48U, 1U, access, 8U, param_mems[src_idx]);
+          if ((lowered.reflection.push_constant_mask & (1U << b)) != 0U) {
+            const std::uint32_t sz = lowered.reflection.push_constant_sizes[b];
+            assert(sz == 4U && src_idx == 3U);
+            pack_arg(ptx_args + b * 48U, 0U, 0U, sz, static_cast<std::uint64_t>(active_count));
+          } else {
+            const std::uint32_t access = (lowered.reflection.argument_roles[b] == vk::kBindingRoleWrite)
+                                             ? MF_BACKEND_ARG_BUFFER_ACCESS_WO
+                                             : MF_BACKEND_ARG_BUFFER_ACCESS_RO;
+            pack_arg(ptx_args + b * 48U, 1U, access, 8U, param_mems[src_idx]);
+          }
         }
 
         mf_backend_launch_v1 ptx_launch{};
