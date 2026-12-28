@@ -328,6 +328,11 @@ struct VkWriteDescriptorSet {
   const VkDescriptorBufferInfo* pBufferInfo;
   const std::uint64_t* pTexelBufferView;
 };
+struct VkPushConstantRange {
+  VkShaderStageFlags stageFlags;
+  std::uint32_t offset;
+  std::uint32_t size;
+};
 struct VkPipelineLayoutCreateInfo {
   VkStructureType sType;
   const void* pNext;
@@ -335,7 +340,7 @@ struct VkPipelineLayoutCreateInfo {
   std::uint32_t setLayoutCount;
   const VkDescriptorSetLayout* pSetLayouts;
   std::uint32_t pushConstantRangeCount;
-  const void* pPushConstantRanges;
+  const VkPushConstantRange* pPushConstantRanges;
 };
 struct VkPipelineShaderStageRequiredSubgroupSizeCreateInfo {
   VkStructureType sType;
@@ -495,6 +500,7 @@ using PFN_vkCreateComputePipelines = VkResult (*)(VkDevice, VkPipelineCache, std
 using PFN_vkDestroyPipeline = void (*)(VkDevice, VkPipeline, const VkAllocationCallbacks*);
 using PFN_vkCmdBindPipeline = void (*)(VkCommandBuffer, std::int32_t, VkPipeline);
 using PFN_vkCmdBindDescriptorSets = void (*)(VkCommandBuffer, std::int32_t, VkPipelineLayout, std::uint32_t, std::uint32_t, const VkDescriptorSet*, std::uint32_t, const std::uint32_t*);
+using PFN_vkCmdPushConstants = void (*)(VkCommandBuffer, VkPipelineLayout, VkShaderStageFlags, std::uint32_t, std::uint32_t, const void*);
 using PFN_vkCmdDispatch = void (*)(VkCommandBuffer, std::uint32_t, std::uint32_t, std::uint32_t);
 using PFN_vkCmdPipelineBarrier = void (*)(VkCommandBuffer, VkPipelineStageFlags, VkPipelineStageFlags, VkFlags, std::uint32_t, const VkMemoryBarrier*, std::uint32_t, const void*, std::uint32_t, const void*);
 using PFN_vkQueueSubmit = VkResult (*)(VkQueue, std::uint32_t, const VkSubmitInfo*, VkFence);
@@ -3477,6 +3483,7 @@ struct LiveVulkanGpu {
   PFN_vkDestroyPipeline destroy_pipe = nullptr;
   PFN_vkCmdBindPipeline cmd_bind_pipe = nullptr;
   PFN_vkCmdBindDescriptorSets cmd_bind_ds = nullptr;
+  PFN_vkCmdPushConstants cmd_push_constants = nullptr;
   PFN_vkCmdDispatch cmd_dispatch = nullptr;
   PFN_vkCmdPipelineBarrier cmd_pipeline_barrier = nullptr;
   PFN_vkQueueSubmit queue_submit = nullptr;
@@ -3500,7 +3507,24 @@ struct LiveVulkanGpu {
     VkPipelineLayout pl = VK_NULL_HANDLE;
     VkPipeline pipe = VK_NULL_HANDLE;
     std::uint32_t bindings = 0U;
+    bool has_push_constants = false;
   };
+
+  static bool spirv_has_push_constant(const std::vector<std::uint32_t>& words) noexcept {
+    std::size_t idx = 5U;
+    while (idx < words.size()) {
+      const std::uint32_t wc = words[idx] >> 16U;
+      const std::uint32_t op = words[idx] & 0xFFFFU;
+      if (wc == 0U || idx + wc > words.size() || op == 54U) {
+        break;
+      }
+      if (op == 59U && wc >= 4U && words[idx + 3U] == 9U) {
+        return true;
+      }
+      idx += wc;
+    }
+    return false;
+  }
 
   ~LiveVulkanGpu() {
     if (dev != VK_NULL_HANDLE) {
@@ -3743,6 +3767,7 @@ struct LiveVulkanGpu {
         !load_d(gdpa, "vkDestroyPipeline", destroy_pipe) ||
         !load_d(gdpa, "vkCmdBindPipeline", cmd_bind_pipe) ||
         !load_d(gdpa, "vkCmdBindDescriptorSets", cmd_bind_ds) ||
+        !load_d(gdpa, "vkCmdPushConstants", cmd_push_constants) ||
         !load_d(gdpa, "vkCmdDispatch", cmd_dispatch) ||
         !load_d(gdpa, "vkCmdPipelineBarrier", cmd_pipeline_barrier) ||
         !load_d(gdpa, "vkQueueSubmit", queue_submit) ||
@@ -3858,6 +3883,7 @@ struct LiveVulkanGpu {
                            bool capture_ir = false) {
     Pipeline p{};
     p.bindings = num_bindings;
+    p.has_push_constants = spirv_has_push_constant(spirv);
     VkShaderModuleCreateInfo smci{};
     smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
     smci.codeSize = spirv.size() * sizeof(std::uint32_t);
@@ -3879,10 +3905,16 @@ struct LiveVulkanGpu {
       destroy_pipeline(p);
       return {};
     }
+    VkPushConstantRange pcr{};
+    pcr.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    pcr.offset = 0U;
+    pcr.size = 128U;
     VkPipelineLayoutCreateInfo plci{};
     plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
     plci.setLayoutCount = 1U;
     plci.pSetLayouts = &p.dsl;
+    plci.pushConstantRangeCount = 1U;
+    plci.pPushConstantRanges = &pcr;
     if (create_pl(dev, &plci, nullptr, &p.pl) != VK_SUCCESS) {
       destroy_pipeline(p);
       return {};
@@ -4031,16 +4063,20 @@ struct LiveVulkanGpu {
                 const std::vector<std::uint32_t>& scalars, std::uint32_t gx, std::uint32_t gy = 1U,
                 std::uint32_t gz = 1U) {
     if (bufs.size() + scalars.size() != p.bindings) return false;
+    const std::uint32_t desc_count =
+        p.has_push_constants ? static_cast<std::uint32_t>(bufs.size()) : p.bindings;
     std::vector<Buffer> sbufs;
-    sbufs.reserve(scalars.size());
-    for (std::uint32_t sv : scalars) {
-      Buffer sb = create_buf(16U);
-      if (sb.buf == VK_NULL_HANDLE) {
-        for (auto& x : sbufs) destroy_buf(x);
-        return false;
+    if (!p.has_push_constants) {
+      sbufs.reserve(scalars.size());
+      for (std::uint32_t sv : scalars) {
+        Buffer sb = create_buf(16U);
+        if (sb.buf == VK_NULL_HANDLE) {
+          for (auto& x : sbufs) destroy_buf(x);
+          return false;
+        }
+        std::memcpy(sb.mapped, &sv, sizeof(sv));
+        sbufs.push_back(sb);
       }
-      std::memcpy(sb.mapped, &sv, sizeof(sv));
-      sbufs.push_back(sb);
     }
 
     VkDescriptorPoolSize dps{};
@@ -4064,9 +4100,9 @@ struct LiveVulkanGpu {
       ok = (alloc_ds(dev, &dsai, &ds) == VK_SUCCESS);
     }
     if (ok) {
-      std::vector<VkDescriptorBufferInfo> dbis(p.bindings);
-      std::vector<VkWriteDescriptorSet> writes(p.bindings);
-      for (std::uint32_t i = 0U; i < p.bindings; ++i) {
+      std::vector<VkDescriptorBufferInfo> dbis(desc_count);
+      std::vector<VkWriteDescriptorSet> writes(desc_count);
+      for (std::uint32_t i = 0U; i < desc_count; ++i) {
         const Buffer& b = (i < bufs.size()) ? bufs[i] : sbufs[i - bufs.size()];
         dbis[i].buffer = b.buf;
         dbis[i].offset = 0U;
@@ -4079,7 +4115,7 @@ struct LiveVulkanGpu {
         writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         writes[i].pBufferInfo = &dbis[i];
       }
-      update_ds(dev, p.bindings, writes.data(), 0U, nullptr);
+      update_ds(dev, desc_count, writes.data(), 0U, nullptr);
     }
 
     VkCommandBuffer cmd = VK_NULL_HANDLE;
@@ -4100,6 +4136,11 @@ struct LiveVulkanGpu {
     if (ok) {
       cmd_bind_pipe(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipe);
       cmd_bind_ds(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.pl, 0U, 1U, &ds, 0U, nullptr);
+      if (p.has_push_constants && !scalars.empty()) {
+        cmd_push_constants(cmd, p.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0U,
+                           static_cast<std::uint32_t>(scalars.size() * sizeof(std::uint32_t)),
+                           scalars.data());
+      }
       cmd_dispatch(cmd, gx, gy, gz);
       ok = (end_cmd(cmd) == VK_SUCCESS);
     }
@@ -4122,16 +4163,20 @@ struct LiveVulkanGpu {
                            std::uint32_t gx, std::uint32_t gy, std::uint32_t gz,
                            std::uint32_t warmup = 3U, std::uint32_t iters = 15U) {
     if (bufs.size() + scalars.size() != p.bindings) return -1.0;
+    const std::uint32_t desc_count =
+        p.has_push_constants ? static_cast<std::uint32_t>(bufs.size()) : p.bindings;
     std::vector<Buffer> sbufs;
-    sbufs.reserve(scalars.size());
-    for (std::uint32_t sv : scalars) {
-      Buffer sb = create_dev_buf(16U);
-      if (sb.buf == VK_NULL_HANDLE) {
-        for (auto& x : sbufs) destroy_buf(x);
-        return -1.0;
+    if (!p.has_push_constants) {
+      sbufs.reserve(scalars.size());
+      for (std::uint32_t sv : scalars) {
+        Buffer sb = create_dev_buf(16U);
+        if (sb.buf == VK_NULL_HANDLE) {
+          for (auto& x : sbufs) destroy_buf(x);
+          return -1.0;
+        }
+        std::memcpy(sb.mapped, &sv, sizeof(sv));
+        sbufs.push_back(sb);
       }
-      std::memcpy(sb.mapped, &sv, sizeof(sv));
-      sbufs.push_back(sb);
     }
     VkDescriptorPoolSize dps{};
     dps.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
@@ -4153,9 +4198,9 @@ struct LiveVulkanGpu {
       ok = (alloc_ds(dev, &dsai, &ds) == VK_SUCCESS);
     }
     if (ok) {
-      std::vector<VkDescriptorBufferInfo> dbis(p.bindings);
-      std::vector<VkWriteDescriptorSet> writes(p.bindings);
-      for (std::uint32_t i = 0U; i < p.bindings; ++i) {
+      std::vector<VkDescriptorBufferInfo> dbis(desc_count);
+      std::vector<VkWriteDescriptorSet> writes(desc_count);
+      for (std::uint32_t i = 0U; i < desc_count; ++i) {
         const Buffer& b = (i < bufs.size()) ? bufs[i] : sbufs[i - bufs.size()];
         dbis[i].buffer = b.buf;
         dbis[i].offset = 0U;
@@ -4168,7 +4213,7 @@ struct LiveVulkanGpu {
         writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         writes[i].pBufferInfo = &dbis[i];
       }
-      update_ds(dev, p.bindings, writes.data(), 0U, nullptr);
+      update_ds(dev, desc_count, writes.data(), 0U, nullptr);
     }
     auto run_n = [&](std::uint32_t n_dispatches) -> double {
       VkCommandBuffer cmd = VK_NULL_HANDLE;
@@ -4185,6 +4230,11 @@ struct LiveVulkanGpu {
       if (rok) {
         cmd_bind_pipe(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipe);
         cmd_bind_ds(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.pl, 0U, 1U, &ds, 0U, nullptr);
+        if (p.has_push_constants && !scalars.empty()) {
+          cmd_push_constants(cmd, p.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0U,
+                             static_cast<std::uint32_t>(scalars.size() * sizeof(std::uint32_t)),
+                             scalars.data());
+        }
         VkMemoryBarrier mb{};
         mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
         mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
@@ -45427,7 +45477,170 @@ bool valid_live_gpu_numerical_parity() {
 #endif
 }
 
+bool valid_push_constant_lowering() {
+  auto validate_spv = [](const SpirvLoweredModule& m) -> bool {
+#ifdef METAFLUX_VULKAN_SPIRV_VAL
+    char path[] = "/tmp/metaflux-vulkan-pc-XXXXXX";
+    const int fd = ::mkstemp(path);
+    if (fd < 0) return false;
+    const auto* bytes = reinterpret_cast<const std::uint8_t*>(m.spirv_binary.data());
+    std::size_t rem = m.spirv_binary.size() * sizeof(std::uint32_t);
+    while (rem != 0U) {
+      const ssize_t w = ::write(fd, bytes, rem);
+      if (w <= 0) {
+        (void)::close(fd);
+        (void)::unlink(path);
+        return false;
+      }
+      bytes += w;
+      rem -= static_cast<std::size_t>(w);
+    }
+    (void)::close(fd);
+    const pid_t child = ::fork();
+    if (child == 0) {
+      ::execl(METAFLUX_VULKAN_SPIRV_VAL, "spirv-val", "--target-env", "vulkan1.3", path,
+              static_cast<char*>(nullptr));
+      _exit(127);
+    }
+    if (child < 0) {
+      (void)::unlink(path);
+      return false;
+    }
+    int status = 0;
+    const bool waited = ::waitpid(child, &status, 0) == child;
+    (void)::unlink(path);
+    return waited && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+#else
+    static_cast<void>(m);
+    return true;
+#endif
+  };
+  const auto prof = target();
+  std::size_t total = 0U, pushed = 0U;
+  auto check_k = [&](const Kernel& k, std::uint32_t wgx, std::uint32_t exp_pc,
+                     std::uint32_t exp_ssbo, std::uint32_t exp_mask) -> bool {
+    ++total;
+    SpirvLoweredModule m{};
+    if (metaflux::backend::vulkan::lower_kernel(k, prof, {wgx, 1U, 1U}, &m).status !=
+        LoweringStatus::success) {
+      std::cerr << "push-const lower failed: " << k.name << '\n';
+      return false;
+    }
+    if (m.reflection.push_constant_bytes > 0U) ++pushed;
+    if (m.reflection.push_constant_bytes != exp_pc ||
+        m.reflection.ssbo_binding_count != exp_ssbo ||
+        m.reflection.push_constant_mask != exp_mask || !validate_spv(m)) {
+      std::cerr << "push-const mismatch for " << k.name
+                << ": pc=" << m.reflection.push_constant_bytes << " (exp " << exp_pc
+                << ") ssbo=" << m.reflection.ssbo_binding_count << " (exp " << exp_ssbo
+                << ") mask=0x" << std::hex << m.reflection.push_constant_mask << " (exp 0x"
+                << exp_mask << std::dec << ")\n";
+      return false;
+    }
+    return true;
+  };
+  // Template path: add_u32 ({left, right, out, count} -> count at off=0, sz=4)
+  if (!check_k(add_kernel(), 128U, 4U, 3U, 1U << 3U)) return false;
+  // General path with mixed i32 + f64 scalars: verify 8-byte alignment (off 0 and off 8, total 16)
+  {
+    SpirvLoweredModule m{};
+    ++total;
+    if (metaflux::backend::vulkan::lower_kernel(general_f64_norm_kernel(), prof, {8U, 1U, 1U}, &m)
+                .status != LoweringStatus::success ||
+        m.reflection.push_constant_bytes != 16U || m.reflection.ssbo_binding_count != 3U ||
+        m.reflection.push_constant_mask != ((1U << 3U) | (1U << 4U)) ||
+        m.reflection.push_constant_offsets[3] != 0U || m.reflection.push_constant_sizes[3] != 4U ||
+        m.reflection.push_constant_offsets[4] != 8U || m.reflection.push_constant_sizes[4] != 8U ||
+        !validate_spv(m)) {
+      std::cerr << "push-const f64 alignment check failed: pc="
+                << m.reflection.push_constant_bytes
+                << " off3=" << unsigned(m.reflection.push_constant_offsets[3])
+                << " off4=" << unsigned(m.reflection.push_constant_offsets[4]) << '\n';
+      return false;
+    }
+    ++pushed;
+  }
+  // Direct SPIR-V path: gemm_f16 (3 bufs + 11 scalars = 44 B)
+  if (!check_k(make_general_stub("metaflux_general_gemm_f16", 3U, 11U), 128U, 44U, 3U,
+               0x3FF8U)) {
+    return false;
+  }
+  // Structured MLIR path with injected helper & aliased buffer: mask_cond_u8 (4 bufs + 12 scalars)
+  if (!check_k(make_general_stub("metaflux_general_mask_cond_u8", 4U, 12U), 128U, 48U, 4U,
+               0xFFF0U)) {
+    return false;
+  }
+  // B188..B193 split kernels
+  const std::array<std::tuple<const char*, std::size_t, std::size_t>, 7> split_kernels{{
+      {"metaflux_general_maxpool2d_2x2s2_fwd", 2U, 5U},
+      {"metaflux_general_maxpool2d_2x2s2_bwd", 2U, 5U},
+      {"metaflux_general_avgpool2d_2x2s2_fwd", 2U, 5U},
+      {"metaflux_general_avgpool2d_2x2s2_bwd", 2U, 5U},
+      {"metaflux_general_maxpool2d_3x3s2_fwd", 2U, 5U},
+      {"metaflux_general_avgpool2d_3x3s2_fwd", 2U, 5U},
+      {"metaflux_general_im2col_col2im", 2U, 14U},
+  }};
+  for (const auto& [name, nb, ns] : split_kernels) {
+    const std::uint32_t exp_mask = ((1U << ns) - 1U) << nb;
+    if (!check_k(make_general_stub(name, nb, ns), 128U, static_cast<std::uint32_t>(ns * 4U),
+                 static_cast<std::uint32_t>(nb), exp_mask)) {
+      return false;
+    }
+  }
+  // Corpus coverage measurement across representative lowered kernels with scalar args
+  const std::array<std::pair<const char*, std::pair<std::size_t, std::size_t>>, 20> corpus{{
+      {"metaflux_general_gemm_f32", {3U, 11U}},
+      {"metaflux_general_gemm_bias_f16", {4U, 12U}},
+      {"metaflux_general_gemm_bf16", {3U, 11U}},
+      {"metaflux_general_batched_gemm_f16", {3U, 13U}},
+      {"metaflux_general_batched_gemm_f32", {3U, 13U}},
+      {"metaflux_general_fmha_fwd", {6U, 10U}},
+      {"metaflux_general_fmha_fwd_coopmat_d64", {6U, 10U}},
+      {"metaflux_general_fmha_bwd_coopmat_d64", {8U, 8U}},
+      {"metaflux_general_batchnorm", {11U, 5U}},
+      {"metaflux_general_batchnorm_elem", {8U, 5U}},
+      {"metaflux_general_bwd_elem_f32", {4U, 3U}},
+      {"metaflux_general_cast_f32_to_16b", {2U, 2U}},
+      {"metaflux_general_cast_16b_to_f32", {2U, 2U}},
+      {"metaflux_general_add_cast_f32_to_16b", {4U, 2U}},
+      {"metaflux_general_add_inplace_cast_f32_to_16b", {3U, 2U}},
+      {"metaflux_general_fused_adam", {9U, 7U}},
+      {"metaflux_general_fused_adam_bda", {9U, 7U}},
+      {"metaflux_general_amp_gradscaler_f32", {3U, 6U}},
+      {"metaflux_general_amp_gradscaler_bda", {3U, 3U}},
+      {"metaflux_general_gemv_decode", {4U, 12U}},
+  }};
+  std::size_t corpus_ok = 0U, corpus_pushed = 0U;
+  for (const auto& [name, dims] : corpus) {
+    SpirvLoweredModule m{};
+    if (metaflux::backend::vulkan::lower_kernel(
+            make_general_stub(name, dims.first, dims.second), prof, {128U, 1U, 1U}, &m)
+            .status != LoweringStatus::success) {
+      continue;
+    }
+    ++corpus_ok;
+    if (m.reflection.push_constant_bytes > 0U) {
+      ++corpus_pushed;
+      if (!validate_spv(m)) {
+        std::cerr << "push-const corpus spirv-val failed: " << name << '\n';
+        return false;
+      }
+    }
+  }
+  std::cout << "  [PushConstant lowering]: core=" << pushed << "/" << total
+            << " corpus=" << corpus_pushed << "/" << corpus_ok << " ("
+            << (corpus_ok > 0U ? (100.0 * static_cast<double>(corpus_pushed) /
+                                  static_cast<double>(corpus_ok))
+                               : 0.0)
+            << "%)\n";
+  return corpus_ok > 0U && corpus_pushed == corpus_ok;
+}
+
 int main() {
+  if (!valid_push_constant_lowering()) {
+    std::cerr << "Vulkan lowering stage failed: push-constant\n";
+    return 1;
+  }
   if (!valid_add_lowering()) {
     std::cerr << "Vulkan lowering stage failed: add\n";
     return 1;

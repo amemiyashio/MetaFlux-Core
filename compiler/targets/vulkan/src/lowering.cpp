@@ -15,6 +15,7 @@
 #include "mlir/IR/Diagnostics.h"
 #include "mlir/IR/DialectRegistry.h"
 #include "mlir/IR/MLIRContext.h"
+#include "mlir/IR/SymbolTable.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Parser/Parser.h"
 #include "mlir/Pass/Pass.h"
@@ -34,6 +35,7 @@
 #include <string>
 #include <utility>
 
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/raw_ostream.h"
 
@@ -799,6 +801,280 @@ void apply_binding_roles(SpirvLoweredModule& module) {
     roles[3] = kBindingRoleScalar;
     sources[3] = 3U;
   }
+}
+
+// Replaces all eligible read-only scalar StorageBuffer globals
+// (argument_roles[b] == kBindingRoleScalar) with one compacted PushConstant
+// struct block (@__mf_push_consts) matching uni_queue.cpp's align_up_sz cursor
+// rule, and compacts remaining SSBO bindings to [0, ssbo_binding_count).
+// All-or-nothing per module: leaves the module untouched if any scalar binding
+// is ineligible, aliased, non-scalar, or exceeds Vulkan's 128 B guaranteed
+// push-constant floor.
+bool rewrite_scalar_ssbos_to_push_constants(mlir::spirv::ModuleOp spirv_module,
+                                             SpirvReflection& reflection) {
+  reflection.push_constant_bytes = 0U;
+  reflection.ssbo_binding_count = 0U;
+  reflection.push_constant_mask = 0U;
+  reflection.push_constant_offsets.fill(0U);
+  reflection.push_constant_sizes.fill(0U);
+
+  const std::uint32_t arg_count = reflection.argument_count;
+  if (arg_count == 0U || arg_count > kMaxBindingArguments) {
+    return false;
+  }
+
+  bool any_scalar_role = false;
+  for (std::uint32_t b = 0U; b < arg_count; ++b) {
+    if (reflection.argument_roles[b] == kBindingRoleScalar) {
+      any_scalar_role = true;
+      break;
+    }
+  }
+  if (!any_scalar_role) {
+    return false;
+  }
+
+  std::array<llvm::SmallVector<mlir::spirv::GlobalVariableOp, 2>, kMaxBindingArguments>
+      globals_by_binding;
+  for (auto gv : spirv_module.getOps<mlir::spirv::GlobalVariableOp>()) {
+    auto ptr_ty = llvm::dyn_cast<mlir::spirv::PointerType>(gv.getType());
+    if (!ptr_ty) {
+      continue;
+    }
+    if (ptr_ty.getStorageClass() == mlir::spirv::StorageClass::PushConstant) {
+      return false;
+    }
+    if (ptr_ty.getStorageClass() != mlir::spirv::StorageClass::StorageBuffer) {
+      continue;
+    }
+    const auto ds = gv.getDescriptorSet();
+    const auto binding = gv.getBinding();
+    if (!ds.has_value() || !binding.has_value() || *ds != 0U || *binding >= arg_count) {
+      return false;
+    }
+    if (gv.getBuiltIn().has_value() || gv.getInitializer().has_value()) {
+      return false;
+    }
+    globals_by_binding[*binding].push_back(gv);
+  }
+
+  struct ScalarPlan {
+    std::uint32_t binding = 0U;
+    std::uint32_t member_index = 0U;
+    std::uint32_t size_bytes = 0U;
+    mlir::Type elem_type;
+    mlir::spirv::GlobalVariableOp gv;
+    llvm::SmallVector<mlir::spirv::AddressOfOp, 4> addr_ops;
+    llvm::SmallVector<mlir::spirv::AccessChainOp, 4> ac_ops;
+    llvm::SmallVector<mlir::spirv::LoadOp, 4> load_ops;
+  };
+
+  llvm::SmallVector<ScalarPlan, 16> scalar_plans;
+  llvm::SmallVector<mlir::Type, 16> member_types;
+  llvm::SmallVector<mlir::spirv::StructType::OffsetInfo, 16> member_offsets;
+  std::array<std::uint32_t, kMaxBindingArguments> new_ssbo_binding{};
+  std::array<std::uint8_t, kMaxBindingArguments> offsets{};
+  std::array<std::uint8_t, kMaxBindingArguments> sizes{};
+  std::uint32_t mask = 0U;
+  std::uint32_t cursor = 0U;
+  std::uint32_t ssbo_count = 0U;
+
+  for (std::uint32_t b = 0U; b < arg_count; ++b) {
+    if (reflection.argument_roles[b] != kBindingRoleScalar) {
+      new_ssbo_binding[b] = ssbo_count++;
+      continue;
+    }
+    if (globals_by_binding[b].size() != 1U) {
+      return false;
+    }
+    mlir::spirv::GlobalVariableOp gv = globals_by_binding[b][0];
+    auto ptr_ty = llvm::cast<mlir::spirv::PointerType>(gv.getType());
+    auto struct_ty = llvm::dyn_cast<mlir::spirv::StructType>(ptr_ty.getPointeeType());
+    if (!struct_ty || struct_ty.getNumElements() != 1U || !struct_ty.hasOffset() ||
+        struct_ty.getMemberOffset(0U) != 0U) {
+      return false;
+    }
+    mlir::Type elem_ty = struct_ty.getElementType(0U);
+    std::uint32_t sz = 0U;
+    if (elem_ty.isInteger(32) || elem_ty.isF32()) {
+      sz = 4U;
+    } else if (elem_ty.isInteger(64) || elem_ty.isF64()) {
+      sz = 8U;
+    } else {
+      return false;
+    }
+
+    ScalarPlan plan{};
+    plan.binding = b;
+    plan.member_index = static_cast<std::uint32_t>(member_types.size());
+    plan.size_bytes = sz;
+    plan.elem_type = elem_ty;
+    plan.gv = gv;
+
+    const auto uses = mlir::SymbolTable::getSymbolUses(gv, spirv_module.getOperation());
+    if (!uses.has_value()) {
+      return false;
+    }
+    for (const auto& use : *uses) {
+      mlir::Operation* user = use.getUser();
+      if (llvm::isa<mlir::spirv::EntryPointOp>(user)) {
+        continue;
+      }
+      auto addr_op = llvm::dyn_cast<mlir::spirv::AddressOfOp>(user);
+      if (!addr_op || addr_op.getType() != gv.getType()) {
+        return false;
+      }
+      plan.addr_ops.push_back(addr_op);
+      for (mlir::Operation* addr_user : addr_op.getResult().getUsers()) {
+        auto ac_op = llvm::dyn_cast<mlir::spirv::AccessChainOp>(addr_user);
+        if (!ac_op || ac_op.getBasePtr() != addr_op.getResult() ||
+            ac_op.getIndices().size() != 1U) {
+          return false;
+        }
+        auto idx_const = ac_op.getIndices()[0].getDefiningOp<mlir::spirv::ConstantOp>();
+        if (!idx_const) {
+          return false;
+        }
+        auto idx_attr = llvm::dyn_cast<mlir::IntegerAttr>(idx_const.getValue());
+        if (!idx_attr || !idx_attr.getValue().isZero()) {
+          return false;
+        }
+        auto ac_ptr_ty = llvm::dyn_cast<mlir::spirv::PointerType>(ac_op.getType());
+        if (!ac_ptr_ty || ac_ptr_ty.getPointeeType() != elem_ty ||
+            ac_ptr_ty.getStorageClass() != mlir::spirv::StorageClass::StorageBuffer) {
+          return false;
+        }
+        plan.ac_ops.push_back(ac_op);
+        for (mlir::Operation* ac_user : ac_op.getResult().getUsers()) {
+          auto load_op = llvm::dyn_cast<mlir::spirv::LoadOp>(ac_user);
+          if (!load_op || load_op.getPtr() != ac_op.getResult() ||
+              load_op.getType() != elem_ty) {
+            return false;
+          }
+          if (const auto ma = load_op.getMemoryAccess();
+              ma.has_value() && *ma != mlir::spirv::MemoryAccess::None) {
+            return false;
+          }
+          plan.load_ops.push_back(load_op);
+        }
+      }
+    }
+
+    cursor = (cursor + (sz - 1U)) & ~(sz - 1U);
+    if (cursor + sz > 128U) {
+      return false;
+    }
+    member_types.push_back(elem_ty);
+    member_offsets.push_back(static_cast<mlir::spirv::StructType::OffsetInfo>(cursor));
+    offsets[b] = static_cast<std::uint8_t>(cursor);
+    sizes[b] = static_cast<std::uint8_t>(sz);
+    mask |= (1U << b);
+    cursor += sz;
+    scalar_plans.push_back(std::move(plan));
+  }
+
+  const std::uint32_t total_bytes = (cursor + 3U) & ~3U;
+  if (scalar_plans.empty() || total_bytes == 0U || total_bytes > 128U || ssbo_count == 0U) {
+    return false;
+  }
+
+  mlir::MLIRContext* ctx = spirv_module.getContext();
+  std::string pc_name = "__mf_push_consts";
+  while (spirv_module.lookupSymbol(pc_name) != nullptr) {
+    pc_name.push_back('_');
+  }
+  auto pc_struct_ty = mlir::spirv::StructType::get(member_types, member_offsets);
+  auto pc_ptr_ty =
+      mlir::spirv::PointerType::get(pc_struct_ty, mlir::spirv::StorageClass::PushConstant);
+  auto i32_ty = mlir::IntegerType::get(ctx, 32U);
+
+  mlir::Block& mod_body = spirv_module.getBodyRegion().front();
+  mlir::OpBuilder mb(&mod_body, mod_body.begin());
+  mlir::spirv::GlobalVariableOp::create(mb, spirv_module.getLoc(), pc_ptr_ty, pc_name,
+                                        mlir::FlatSymbolRefAttr{});
+
+  llvm::DenseSet<mlir::StringAttr> removed_syms;
+  for (auto& plan : scalar_plans) {
+    removed_syms.insert(plan.gv.getSymNameAttr());
+    auto pc_elem_ptr_ty =
+        mlir::spirv::PointerType::get(plan.elem_type, mlir::spirv::StorageClass::PushConstant);
+    llvm::DenseMap<mlir::spirv::AddressOfOp, mlir::spirv::AddressOfOp> addr_map;
+    for (auto addr_op : plan.addr_ops) {
+      mlir::OpBuilder ab(addr_op);
+      auto new_addr = mlir::spirv::AddressOfOp::create(ab, addr_op.getLoc(), pc_ptr_ty, pc_name);
+      addr_map[addr_op] = new_addr;
+    }
+    llvm::DenseMap<mlir::spirv::AccessChainOp, mlir::spirv::AccessChainOp> ac_map;
+    for (auto ac_op : plan.ac_ops) {
+      auto old_addr = llvm::cast<mlir::spirv::AddressOfOp>(ac_op.getBasePtr().getDefiningOp());
+      auto new_addr = addr_map.lookup(old_addr);
+      mlir::OpBuilder ab(ac_op);
+      auto idx_const = mlir::spirv::ConstantOp::create(
+          ab, ac_op.getLoc(), i32_ty,
+          ab.getI32IntegerAttr(static_cast<std::int32_t>(plan.member_index)));
+      auto new_ac = mlir::spirv::AccessChainOp::create(ab, ac_op.getLoc(), pc_elem_ptr_ty,
+                                                       new_addr, mlir::ValueRange{idx_const});
+      ac_map[ac_op] = new_ac;
+    }
+    for (auto load_op : plan.load_ops) {
+      auto old_ac = llvm::cast<mlir::spirv::AccessChainOp>(load_op.getPtr().getDefiningOp());
+      auto new_ac = ac_map.lookup(old_ac);
+      mlir::OpBuilder lb(load_op);
+      auto new_load = mlir::spirv::LoadOp::create(lb, load_op.getLoc(), new_ac);
+      load_op.replaceAllUsesWith(new_load.getResult());
+      load_op.erase();
+    }
+    for (auto ac_op : plan.ac_ops) {
+      ac_op.erase();
+    }
+    for (auto addr_op : plan.addr_ops) {
+      addr_op.erase();
+    }
+  }
+
+  auto vce = spirv_module.getVceTripleAttr();
+  const bool need_iface_v14 =
+      static_cast<bool>(vce) && vce.getVersion() >= mlir::spirv::Version::V_1_4;
+  auto pc_sym_ref = mlir::SymbolRefAttr::get(ctx, pc_name);
+  for (auto ep : spirv_module.getOps<mlir::spirv::EntryPointOp>()) {
+    llvm::SmallVector<mlir::Attribute, 16> new_iface;
+    bool removed_any = false;
+    bool has_pc = false;
+    for (mlir::Attribute attr : ep.getInterface()) {
+      auto ref = llvm::dyn_cast<mlir::FlatSymbolRefAttr>(attr);
+      if (ref && removed_syms.contains(ref.getAttr())) {
+        removed_any = true;
+        continue;
+      }
+      if (ref && ref.getValue() == pc_name) {
+        has_pc = true;
+      }
+      new_iface.push_back(attr);
+    }
+    if (!has_pc && (removed_any || need_iface_v14)) {
+      new_iface.push_back(pc_sym_ref);
+    }
+    ep.setInterfaceAttr(mlir::ArrayAttr::get(ctx, new_iface));
+  }
+
+  for (auto& plan : scalar_plans) {
+    plan.gv.erase();
+  }
+  for (std::uint32_t b = 0U; b < arg_count; ++b) {
+    if (reflection.argument_roles[b] == kBindingRoleScalar) {
+      continue;
+    }
+    for (auto gv : globals_by_binding[b]) {
+      gv.setBinding(new_ssbo_binding[b]);
+    }
+  }
+
+  reflection.push_constant_bytes = total_bytes;
+  reflection.ssbo_binding_count = ssbo_count;
+  reflection.push_constant_mask = mask;
+  reflection.push_constant_offsets = offsets;
+  reflection.push_constant_sizes = sizes;
+  return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -2332,6 +2608,8 @@ LoweringResult emit_general_spirv(const compiler::Kernel& kernel,
       }
     });
 
+    apply_general_binding_roles(kernel, *module);
+    (void)rewrite_scalar_ssbos_to_push_constants(spirv_module, module->reflection);
     llvm::SmallVector<std::uint32_t, 0> binary;
     if (mlir::failed(mlir::spirv::serialize(spirv_module, binary))) {
       context.getDiagEngine().eraseHandler(handler);
@@ -2345,7 +2623,6 @@ LoweringResult emit_general_spirv(const compiler::Kernel& kernel,
     context.getDiagEngine().eraseHandler(handler);
     module->mlir_text = std::move(lowered_text);
     module->spirv_binary.assign(binary.begin(), binary.end());
-    apply_general_binding_roles(kernel, *module);
     return {.status = LoweringStatus::success, .diagnostic = {}};
   } catch (const std::exception& error) {
     return {.status = LoweringStatus::resource_exhausted,
@@ -5463,7 +5740,9 @@ std::string build_general_structured_mlir(const compiler::Kernel& kernel,
         << "                %m11_uc64 = arith.cmpi ne, %m11_uc64b, %c0 : i32\n"
         << "                %m11_upmb = arith.andi %pred_op, %c4 : i32\n"
         << "                %m11_use_perm = arith.cmpi ne, %m11_upmb, %c0 : i32\n"
-        << "                %m11_ucnt, %m11_upl, %m11_uph, %m11_rlen = scf.for %m11_ui = %c0_idx to %m11_un step %c1_idx "
+        << "                %m11_upos = arith.cmpi ugt, %arg4, %c0 : i32\n"
+        << "                %m11_ucnt, %m11_upl, %m11_uph, %m11_rlen = scf.if %m11_upos -> (i32, i32, i32, i32) {\n"
+        << "                %m11_ucnt_l, %m11_upl_l, %m11_uph_l, %m11_rlen_l = scf.for %m11_ui = %c0_idx to %m11_un step %c1_idx "
         << "iter_args(%uc = %c0, %pl = %c0, %ph = %c0, %rl = %c0) -> (i32, i32, i32, i32) {\n"
         << "                  %ui32 = arith.index_cast %m11_ui : index to i32\n"
         << "                  %uvl, %uvh = scf.if %m11_ueb1 -> (i32, i32) {\n"
@@ -5597,6 +5876,10 @@ std::string build_general_structured_mlir(const compiler::Kernel& kernel,
     emit_store_i8_at("%m11iv7", "%uibo", "%c7", "%c0_i8", "                    ");
     out << "                  }\n"
         << "                  scf.yield %unc, %uvl, %uvh, %nrl : i32, i32, i32, i32\n"
+        << "                }\n"
+        << "                scf.yield %m11_ucnt_l, %m11_upl_l, %m11_uph_l, %m11_rlen_l : i32, i32, i32, i32\n"
+        << "                } else {\n"
+        << "                  scf.yield %c0, %c0, %c0, %c0 : i32, i32, i32, i32\n"
         << "                }\n"
         << "                scf.if %m11_is_s5 {\n"
         << "                  %uk0 = arith.trunci %m11_ucnt : i32 to i8\n"
@@ -99655,23 +99938,6 @@ LoweringResult emit_general_structured_spirv(const compiler::Kernel& kernel,
           }
         });
       }
-      llvm::SmallVector<std::uint32_t, 0> binary;
-      if (mlir::failed(mlir::spirv::serialize(*parsed, binary))) {
-        context.getDiagEngine().eraseHandler(handler);
-        return {.status = LoweringStatus::unsupported_semantics,
-                .diagnostic = "coopmat SPIR-V serialization failed: " + diagnostics};
-      }
-      context.getDiagEngine().eraseHandler(handler);
-      module->mlir_text = source;
-      module->spirv_binary.assign(binary.begin(), binary.end());
-      module->reflection.builtin_flags |= kReflectionBuiltinLocalInvocationId |
-                                          kReflectionBuiltinWorkgroupId |
-                                          kReflectionBuiltinWorkgroupSize |
-                                          ((direct_nll_loss || direct_lpnorm_f32 ||
-                                            direct_reduce_fused || direct_bwd_elem ||
-                                            direct_amp_gradscaler_bda || direct_batchnorm_elem)
-                                               ? kReflectionBuiltinNumWorkgroups
-                                               : 0U);
       apply_general_binding_roles(kernel, *module);
       if (direct_fmha_fwd || direct_fmha_fwd_coopmat || direct_fmha_fwd_coopmat_d64 ||
           direct_pool2d || direct_maxpool2d_3x3s2_fwd || direct_maxpool2d_2x2s2_fwd ||
@@ -99713,6 +99979,24 @@ LoweringResult emit_general_structured_spirv(const compiler::Kernel& kernel,
         module->requirements.workgroup_size = {256U, 1U, 1U};
         module->reflection.workgroup_size = {256U, 1U, 1U};
       }
+      (void)rewrite_scalar_ssbos_to_push_constants(*parsed, module->reflection);
+      llvm::SmallVector<std::uint32_t, 0> binary;
+      if (mlir::failed(mlir::spirv::serialize(*parsed, binary))) {
+        context.getDiagEngine().eraseHandler(handler);
+        return {.status = LoweringStatus::unsupported_semantics,
+                .diagnostic = "coopmat SPIR-V serialization failed: " + diagnostics};
+      }
+      module->mlir_text = source;
+      context.getDiagEngine().eraseHandler(handler);
+      module->spirv_binary.assign(binary.begin(), binary.end());
+      module->reflection.builtin_flags |= kReflectionBuiltinLocalInvocationId |
+                                          kReflectionBuiltinWorkgroupId |
+                                          kReflectionBuiltinWorkgroupSize |
+                                          ((direct_nll_loss || direct_lpnorm_f32 ||
+                                            direct_reduce_fused || direct_bwd_elem ||
+                                            direct_amp_gradscaler_bda || direct_batchnorm_elem)
+                                               ? kReflectionBuiltinNumWorkgroups
+                                               : 0U);
       return {.status = LoweringStatus::success, .diagnostic = {}};
     }
     const auto source = build_general_structured_mlir(kernel, kind, workgroup_size);
@@ -100444,22 +100728,6 @@ LoweringResult emit_general_structured_spirv(const compiler::Kernel& kernel,
       }
     });
 
-    llvm::SmallVector<std::uint32_t, 0> binary;
-    if (mlir::failed(mlir::spirv::serialize(spirv_module, binary))) {
-      context.getDiagEngine().eraseHandler(handler);
-      return {.status = LoweringStatus::unsupported_semantics,
-              .diagnostic = "general structured SPIR-V serialization failed: " + diagnostics};
-    }
-    std::string lowered_text;
-    llvm::raw_string_ostream text_stream(lowered_text);
-    parsed->print(text_stream);
-    text_stream.flush();
-    context.getDiagEngine().eraseHandler(handler);
-    module->mlir_text = std::move(lowered_text);
-    module->spirv_binary.assign(binary.begin(), binary.end());
-    module->reflection.builtin_flags |= kReflectionBuiltinLocalInvocationId |
-                                        kReflectionBuiltinWorkgroupId |
-                                        kReflectionBuiltinWorkgroupSize;
     apply_general_binding_roles(kernel, *module);
     if (kind == GeneralStructuredKind::nll_loss_f32 ||
         kind == GeneralStructuredKind::nll_loss_bf16 ||
@@ -100476,6 +100744,23 @@ LoweringResult emit_general_structured_spirv(const compiler::Kernel& kernel,
         kind == GeneralStructuredKind::fmha_fwd) {
       module->reflection.argument_roles[1] = kBindingRoleWrite;
     }
+    (void)rewrite_scalar_ssbos_to_push_constants(spirv_module, module->reflection);
+    llvm::SmallVector<std::uint32_t, 0> binary;
+    if (mlir::failed(mlir::spirv::serialize(spirv_module, binary))) {
+      context.getDiagEngine().eraseHandler(handler);
+      return {.status = LoweringStatus::unsupported_semantics,
+              .diagnostic = "general structured SPIR-V serialization failed: " + diagnostics};
+    }
+    std::string lowered_text;
+    llvm::raw_string_ostream text_stream(lowered_text);
+    parsed->print(text_stream);
+    text_stream.flush();
+    context.getDiagEngine().eraseHandler(handler);
+    module->mlir_text = std::move(lowered_text);
+    module->spirv_binary.assign(binary.begin(), binary.end());
+    module->reflection.builtin_flags |= kReflectionBuiltinLocalInvocationId |
+                                        kReflectionBuiltinWorkgroupId |
+                                        kReflectionBuiltinWorkgroupSize;
     return {.status = LoweringStatus::success, .diagnostic = {}};
   } catch (const std::exception& error) {
     return {.status = LoweringStatus::resource_exhausted,
@@ -100628,6 +100913,8 @@ LoweringResult emit_actual_spirv(const compiler::Kernel& kernel,
       }
     });
 
+    apply_binding_roles(*module);
+    (void)rewrite_scalar_ssbos_to_push_constants(spirv_module, module->reflection);
     llvm::SmallVector<std::uint32_t, 0> binary;
     if (mlir::failed(mlir::spirv::serialize(spirv_module, binary))) {
       context.getDiagEngine().eraseHandler(handler);
@@ -100641,7 +100928,6 @@ LoweringResult emit_actual_spirv(const compiler::Kernel& kernel,
     context.getDiagEngine().eraseHandler(handler);
     module->mlir_text = std::move(lowered_text);
     module->spirv_binary.assign(binary.begin(), binary.end());
-    apply_binding_roles(*module);
     return {.status = LoweringStatus::success, .diagnostic = {}};
   } catch (const std::exception& error) {
     return {.status = LoweringStatus::resource_exhausted,
