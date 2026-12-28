@@ -232,8 +232,8 @@ struct VulkanExecutionRoute::State final {
   std::uintptr_t min_mapped_addr = std::numeric_limits<std::uintptr_t>::max();
   std::uintptr_t max_mapped_end = 0U;
   bool has_overlapping_ranges = false;
-  mutable std::array<MappedBuffer, 4U> mru_buffers{};
-  mutable std::uint32_t mru_next = 0U;
+  static constexpr std::size_t kDirectCacheSlots = 256U;
+  mutable std::array<MappedBuffer, kDirectCacheSlots> direct_cache{};
   std::atomic<std::uint64_t> timeline_value{1U};
   std::atomic<std::uint64_t> submitted_timeline{0U};
   std::atomic<std::uint64_t> completed_timeline{0U};
@@ -318,8 +318,7 @@ struct VulkanExecutionRoute::State final {
   }
 
   void rebuild_buffer_bounds_locked() noexcept {
-    mru_buffers = {};
-    mru_next = 0U;
+    direct_cache = {};
     if (sorted_buffers.empty()) {
       min_mapped_addr = std::numeric_limits<std::uintptr_t>::max();
       max_mapped_end = 0U;
@@ -710,17 +709,17 @@ struct VulkanExecutionRoute::State final {
       return false;
     }
     if (!has_overlapping_ranges) {
-      for (const auto& reg : mru_buffers) {
-        if (reg.handle != 0U && addr >= reg.base_addr) {
-          const std::uint64_t off = static_cast<std::uint64_t>(addr - reg.base_addr);
-          if (off < reg.byte_count && bytes <= reg.byte_count - off) {
-            if (!is_offset_aligned(off)) {
-              return false;
-            }
-            out_handle = reg.handle;
-            out_offset = off;
-            return true;
+      const std::size_t slot = (addr >> 12U) & (kDirectCacheSlots - 1U);
+      const auto& reg = direct_cache[slot];
+      if (reg.handle != 0U && addr >= reg.base_addr) {
+        const std::uint64_t off = static_cast<std::uint64_t>(addr - reg.base_addr);
+        if (off < reg.byte_count && bytes <= reg.byte_count - off) {
+          if (!is_offset_aligned(off)) {
+            return false;
           }
+          out_handle = reg.handle;
+          out_offset = off;
+          return true;
         }
       }
     }
@@ -743,8 +742,7 @@ struct VulkanExecutionRoute::State final {
       return false;
     }
     if (!has_overlapping_ranges) {
-      mru_buffers[mru_next & 3U] = reg;
-      ++mru_next;
+      direct_cache[(addr >> 12U) & (kDirectCacheSlots - 1U)] = reg;
     }
     out_handle = reg.handle;
     out_offset = off;
@@ -1122,6 +1120,7 @@ bool VulkanExecutionRoute::allocate_device_buffer(std::uint64_t byte_count, std:
   std::memset(mapped, 0, static_cast<std::size_t>(byte_count));
   const auto base_addr = reinterpret_cast<std::uintptr_t>(mapped);
   {
+    std::lock_guard<std::mutex> launch_lock(state_->launch_mutex);
     std::lock_guard<std::mutex> map_lock(state_->buffer_map_mutex);
     state_->upsert_buffer_locked(
         VulkanExecutionRoute::State::MappedBuffer{mem, base_addr, byte_count});
@@ -1174,6 +1173,7 @@ bool VulkanExecutionRoute::register_host_buffer(void* host_ptr, std::uint64_t by
   }
   const auto base_addr = reinterpret_cast<std::uintptr_t>(host_ptr);
   {
+    std::lock_guard<std::mutex> launch_lock(state_->launch_mutex);
     std::lock_guard<std::mutex> map_lock(state_->buffer_map_mutex);
     state_->upsert_buffer_locked(
         VulkanExecutionRoute::State::MappedBuffer{mem, base_addr, byte_count});
@@ -1251,8 +1251,9 @@ bool VulkanExecutionRoute::submit_async(VulkanKernelModule& module,
   std::uint64_t direct_inc = 0U;
   std::uint64_t staged_inc = 0U;
 
+  // launch_mutex is held here and by all buffer-map mutators (allocate/register/free),
+  // so no nested buffer_map_mutex lock is needed on the launch hot path.
   {
-    std::lock_guard<std::mutex> map_lock(state_->buffer_map_mutex);
     for (std::uint32_t binding = 0U; binding < state.argument_count; ++binding) {
       const std::uint8_t source = sources[binding];
       if (source >= buffers.size()) {
@@ -1355,7 +1356,8 @@ bool VulkanExecutionRoute::submit_async(VulkanKernelModule& module,
     return false;
   }
 
-  const std::uint64_t tl = state_->timeline_value.fetch_add(1U, std::memory_order_relaxed);
+  const std::uint64_t tl = state_->timeline_value.load(std::memory_order_relaxed);
+  state_->timeline_value.store(tl + 1U, std::memory_order_relaxed);
   state_->event_slots[ev_slot].timeline.store(tl, std::memory_order_release);
   if (touched_scalar_count > 0U) {
     state_->commit_scalar_cache_slots_locked(touched_scalar_slots, touched_scalar_count, tl);
@@ -1364,10 +1366,14 @@ bool VulkanExecutionRoute::submit_async(VulkanKernelModule& module,
   state_->submitted_timeline.store(tl, std::memory_order_release);
   state_->has_unflushed_async.store(true, std::memory_order_release);
   if (direct_inc > 0U) {
-    state_->direct_bindings.fetch_add(direct_inc, std::memory_order_relaxed);
+    state_->direct_bindings.store(
+        state_->direct_bindings.load(std::memory_order_relaxed) + direct_inc,
+        std::memory_order_relaxed);
   }
   if (staged_inc > 0U) {
-    state_->staged_copies.fetch_add(staged_inc, std::memory_order_relaxed);
+    state_->staged_copies.store(
+        state_->staged_copies.load(std::memory_order_relaxed) + staged_inc,
+        std::memory_order_relaxed);
   }
   out_ticket = VulkanAsyncTicket{ev, tl};
   return true;
@@ -1484,8 +1490,8 @@ bool VulkanExecutionRoute::submit_async_with_bda_table(
     }
   }
 
+  // launch_mutex is held here and by all buffer-map mutators (allocate/register/free).
   {
-    std::lock_guard<std::mutex> map_lock(state_->buffer_map_mutex);
     for (std::uint32_t binding = 0U; binding < state.argument_count; ++binding) {
       const std::uint8_t source = sources[binding];
       if (source >= buffers.size()) {
@@ -1606,7 +1612,8 @@ bool VulkanExecutionRoute::submit_async_with_bda_table(
     return false;
   }
 
-  const std::uint64_t tl = state_->timeline_value.fetch_add(1U, std::memory_order_relaxed);
+  const std::uint64_t tl = state_->timeline_value.load(std::memory_order_relaxed);
+  state_->timeline_value.store(tl + 1U, std::memory_order_relaxed);
   state_->event_slots[ev_slot].timeline.store(tl, std::memory_order_release);
   if (touched_scalar_count > 0U) {
     state_->commit_scalar_cache_slots_locked(touched_scalar_slots, touched_scalar_count, tl);
@@ -1618,10 +1625,14 @@ bool VulkanExecutionRoute::submit_async_with_bda_table(
   state_->submitted_timeline.store(tl, std::memory_order_release);
   state_->has_unflushed_async.store(true, std::memory_order_release);
   if (direct_inc > 0U) {
-    state_->direct_bindings.fetch_add(direct_inc, std::memory_order_relaxed);
+    state_->direct_bindings.store(
+        state_->direct_bindings.load(std::memory_order_relaxed) + direct_inc,
+        std::memory_order_relaxed);
   }
   if (staged_inc > 0U) {
-    state_->staged_copies.fetch_add(staged_inc, std::memory_order_relaxed);
+    state_->staged_copies.store(
+        state_->staged_copies.load(std::memory_order_relaxed) + staged_inc,
+        std::memory_order_relaxed);
   }
   out_ticket = VulkanAsyncTicket{ev, tl};
   return true;
@@ -1759,8 +1770,8 @@ std::unique_ptr<VulkanLaunch> VulkanExecutionRoute::prepare_launch(
   std::uint32_t scalar_epoch = 0U;
   const std::uint32_t scalar_frame = frame->event_slot;
 
+  // frame->lock holds launch_mutex, which serializes all buffer-map mutators.
   {
-    std::lock_guard<std::mutex> map_lock(state_->buffer_map_mutex);
     for (std::uint32_t binding = 0U; binding < state.argument_count; ++binding) {
       const std::uint8_t source = sources[binding];
       if (source >= buffers.size()) {
