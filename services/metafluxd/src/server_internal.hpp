@@ -136,6 +136,7 @@ inline void cdev_release_reference(
 #endif
 
 [[nodiscard]] std::uint64_t monotonic_time_ns() noexcept;
+[[nodiscard]] std::uint64_t monotonic_time_ns_coarse() noexcept;
 void signal_handler(int signal_number);
 
 class UniqueFd final {
@@ -304,7 +305,7 @@ struct ProcessAdmission final {
   std::stop_source cancellation;
 
   [[nodiscard]] bool tombstone() noexcept {
-    const std::uint64_t now = monotonic_time_ns();
+    const std::uint64_t now = monotonic_time_ns_coarse();
     const std::uint64_t deadline =
         now > std::numeric_limits<std::uint64_t>::max() - kPrunedSessionDrainTimeoutNs
             ? std::numeric_limits<std::uint64_t>::max()
@@ -1303,6 +1304,10 @@ struct Object final {
   bool nvme_mutated_after_spill = false;
   bool l3_first_spill_recorded = false;
   bool nvme_discard_suppressed = false;
+  bool arg_block_validated = false;
+  bool arg_block_has_bda = false;
+  std::uint64_t arg_block_bda_offset = 0U;
+  std::uint64_t pin_dedup_epoch = 0U;
   std::shared_ptr<PreparedModule> prepared_module;
   std::unique_ptr<runtime::Kernel> runtime_kernel;
   uint32_t kernel_operation = 0U;
@@ -1690,11 +1695,11 @@ private:
   }
   [[nodiscard]] bool tombstone_deadline_expired() const noexcept {
     const std::uint64_t deadline = tombstone_deadline_ns();
-    return deadline != UINT64_C(0) && monotonic_time_ns() >= deadline;
+    return deadline != UINT64_C(0) && monotonic_time_ns_coarse() >= deadline;
   }
   [[nodiscard]] int tombstone_poll_timeout_ms() const noexcept {
     const std::uint64_t deadline = tombstone_deadline_ns();
-    const std::uint64_t now = monotonic_time_ns();
+    const std::uint64_t now = monotonic_time_ns_coarse();
     if (deadline == UINT64_C(0) || now >= deadline) {
       return 0;
     }
@@ -1793,6 +1798,8 @@ private:
   std::uint32_t last_launch_group_sig_ = 0U;
   std::atomic<std::uint64_t> last_l3_read_ns_{0U};
   TierStats tier_stats_{};
+  std::uint64_t pin_dedup_clock_ = 0U;
+  std::uint32_t pump_retire_skip_ = 0U;
   std::size_t nvme_prefetch_slots_ = 0U;
   std::uint64_t pf_window_enqueued_ = 0U;
   std::uint64_t pf_window_cancels_ = 0U;

@@ -105,10 +105,20 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
   if (command.arguments[1] != MF_KERNEL_PRIMARY_ENTRY_ID) {
     return MF_SHARED_INVALID_ARGUMENT;
   }
-  const mf_shared_status_v1 arg_status = validate_argument_block_v1(
-      argument_block->data(), argument_block->byte_size(), &bda_header, &bda_entries);
-  if (arg_status != MF_SHARED_SUCCESS) {
-    return arg_status;
+  if (argument_block->arg_block_validated) {
+    if (argument_block->arg_block_has_bda) {
+      const std::uint8_t* base = argument_block->data();
+      bda_header =
+          reinterpret_cast<const mf_bda_table_header_v1*>(base + argument_block->arg_block_bda_offset);
+      bda_entries = reinterpret_cast<const mf_bda_table_entry_v1*>(
+          base + argument_block->arg_block_bda_offset + sizeof(mf_bda_table_header_v1));
+    }
+  } else {
+    const mf_shared_status_v1 arg_status = validate_argument_block_v1(
+        argument_block->data(), argument_block->byte_size(), &bda_header, &bda_entries);
+    if (arg_status != MF_SHARED_SUCCESS) {
+      return arg_status;
+    }
   }
 
   const auto* header = reinterpret_cast<const mf_argument_block_header_v1*>(argument_block->data());
@@ -677,12 +687,28 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
     }
   }
   if (try_async) {
+    if (++pin_dedup_clock_ == 0U) {
+      pin_dedup_clock_ = 1U;
+      objects_.for_each([](std::uint64_t, std::unique_ptr<Object>& obj) {
+        if (obj != nullptr) {
+          obj->pin_dedup_epoch = 0U;
+        }
+      });
+    }
+    const std::uint64_t epoch = pin_dedup_clock_;
+    if (nvme_tier_enabled_) {
+      for (const std::uint64_t already_id : out_pinned_ids) {
+        if (Object* existing = find(already_id); existing != nullptr) {
+          existing->pin_dedup_epoch = epoch;
+        }
+      }
+    }
     extra_pin_objects.push_back(module);
     for (Object* pin_obj : extra_pin_objects) {
-      const std::uint64_t pid = pin_obj->id;
-      if (std::find(out_pinned_ids.begin(), out_pinned_ids.end(), pid) == out_pinned_ids.end()) {
+      if (pin_obj->pin_dedup_epoch != epoch) {
+        pin_obj->pin_dedup_epoch = epoch;
         ++pin_obj->tier_pin_count;
-        out_pinned_ids.push_back(pid);
+        out_pinned_ids.push_back(pin_obj->id);
       }
     }
   }
@@ -985,14 +1011,14 @@ void serve_peer(UniqueFd peer, ucred credentials, std::shared_ptr<CpuExecutionEn
                 const std::shared_ptr<std::atomic_bool>& finished,
                 std::stop_token stop_token) noexcept {
   try {
-    const std::uint64_t started = monotonic_time_ns();
+    const std::uint64_t started = monotonic_time_ns_coarse();
     const std::uint64_t handshake_deadline =
         started > std::numeric_limits<std::uint64_t>::max() - kHandshakeTimeoutNs
             ? std::numeric_limits<std::uint64_t>::max()
             : started + kHandshakeTimeoutNs;
     pollfd descriptor{.fd = peer.get(), .events = POLLIN, .revents = 0};
     while (shutdown_requested == 0 && !stop_token.stop_requested()) {
-      const std::uint64_t now = monotonic_time_ns();
+      const std::uint64_t now = monotonic_time_ns_coarse();
       if (now >= handshake_deadline) {
         finished->store(true, std::memory_order_release);
         return;
@@ -1015,7 +1041,7 @@ void serve_peer(UniqueFd peer, ucred credentials, std::shared_ptr<CpuExecutionEn
       if (result == 0) {
         continue;
       }
-      if (monotonic_time_ns() >= handshake_deadline) {
+      if (monotonic_time_ns_coarse() >= handshake_deadline) {
         finished->store(true, std::memory_order_release);
         return;
       }

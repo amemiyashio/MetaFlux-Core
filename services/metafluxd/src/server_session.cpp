@@ -1498,7 +1498,7 @@ void NvmeSpiller::worker_loop() noexcept {
         if (!recent_read && last_read_ns_ != nullptr) {
           const std::uint64_t lr = last_read_ns_->load(std::memory_order_relaxed);
           if (lr != 0U) {
-            const std::uint64_t now = monotonic_time_ns();
+            const std::uint64_t now = monotonic_time_ns_coarse();
             if (now >= lr && (now - lr) < UINT64_C(5000000)) {
               recent_read = true;
             }
@@ -1615,7 +1615,7 @@ void NvmeSpiller::worker_loop() noexcept {
         if (!recent_read && last_read_ns_ != nullptr) {
           const std::uint64_t lr = last_read_ns_->load(std::memory_order_relaxed);
           if (lr != 0U) {
-            const std::uint64_t now = monotonic_time_ns();
+            const std::uint64_t now = monotonic_time_ns_coarse();
             if (now >= lr && (now - lr) < UINT64_C(5000000)) {
               recent_read = true;
             }
@@ -1901,6 +1901,7 @@ void Session::flush_gpu_batch_if_dirty() noexcept {
   if (gpu_batch_dirty_) {
     (void)runtime_session_.flush();
     gpu_batch_dirty_ = false;
+    pump_retire_skip_ = 0U;
     for (auto& launch : in_flight_launches_) {
       launch.flushed = true;
     }
@@ -1972,8 +1973,10 @@ mf_shared_status_v1 Session::retire_completed_gpu_launches(bool wait_all) noexce
     }
     unpin_launch_objects(front.pinned_ids);
     recycle_pinned_ids(front.pinned_ids);
-    (void)registry_authority_->record_work(front.work_start_ns, monotonic_time_ns(),
-                                           front.memory_active);
+    const std::uint64_t now_ns = monotonic_time_ns_coarse();
+    (void)registry_authority_->record_work(
+        front.work_start_ns, now_ns >= front.work_start_ns ? now_ns : front.work_start_ns,
+        front.memory_active);
     if (!process_admitted()) {
       front.completion.arguments[0] = static_cast<std::uint32_t>(MF_SHARED_STALE_HANDLE);
       terminate_after_response_ = true;
@@ -2031,8 +2034,10 @@ bool Session::retire_oldest_in_flight_launch() noexcept {
       }
       unpin_launch_objects(front.pinned_ids);
       recycle_pinned_ids(front.pinned_ids);
-      (void)registry_authority_->record_work(front.work_start_ns, monotonic_time_ns(),
-                                             front.memory_active);
+      const std::uint64_t now_ns = monotonic_time_ns_coarse();
+      (void)registry_authority_->record_work(
+          front.work_start_ns, now_ns >= front.work_start_ns ? now_ns : front.work_start_ns,
+          front.memory_active);
       if (!process_admitted()) {
         front.completion.arguments[0] = static_cast<std::uint32_t>(MF_SHARED_STALE_HANDLE);
         terminate_after_response_ = true;
@@ -5151,7 +5156,7 @@ mf_shared_status_v1 Session::ensure_object_resident(
       }
       return MF_SHARED_SYSTEM_ERROR;
     }
-    last_l3_read_ns_.store(monotonic_time_ns(), std::memory_order_relaxed);
+    last_l3_read_ns_.store(monotonic_time_ns_coarse(), std::memory_order_relaxed);
     const std::uint64_t markov_min_bytes =
         std::max<std::uint64_t>(nvme_policy_.min_tier_bytes,
                                 nvme_policy_.l2_budget_bytes / UINT64_C(16));
@@ -5897,12 +5902,27 @@ ControlReply Session::control(const mf_client_control_request_v1& request, Uniqu
           status = MF_SHARED_NOT_SUPPORTED;
         }
       }
+      const mf_bda_table_header_v1* bda_hdr = nullptr;
+      const mf_bda_table_entry_v1* bda_ent = nullptr;
       if (status == MF_SHARED_SUCCESS) {
-        status = validate_argument_block_v1(mapping.data(), mapping.size());
+        status = validate_argument_block_v1(mapping.data(), mapping.size(), &bda_hdr, &bda_ent);
       }
       if (status == MF_SHARED_SUCCESS) {
+        const std::uint64_t bda_off =
+            (bda_hdr != nullptr)
+                ? static_cast<std::uint64_t>(reinterpret_cast<const std::uint8_t*>(bda_hdr) -
+                                             mapping.data())
+                : UINT64_C(0);
+        const bool has_bda = (bda_hdr != nullptr);
         status = add_mapped_object(ObjectKind::kArgumentBlock, 0U, std::move(mapping),
                                    ArtifactSourceRange{}, response_id, response_generation);
+        if (status == MF_SHARED_SUCCESS) {
+          if (Object* arg_obj = find(response_id); arg_obj != nullptr) {
+            arg_obj->arg_block_validated = true;
+            arg_obj->arg_block_has_bda = has_bda;
+            arg_obj->arg_block_bda_offset = bda_off;
+          }
+        }
       }
       break;
     }
@@ -6527,9 +6547,17 @@ mf_shared_status_v1 Session::pump_once() noexcept {
   }
 
   if (!in_flight_launches_.empty()) {
-    const mf_shared_status_v1 retire_st = retire_completed_gpu_launches(false);
-    if (retire_st != MF_SHARED_SUCCESS) {
-      return retire_st;
+    const std::size_t inflight_count = in_flight_launches_.size();
+    const bool must_poll =
+        inflight_count >= (kMaxInFlightGpuLaunches - 32U) || (pump_retire_skip_++ & 15U) == 0U;
+    if (must_poll) {
+      const mf_shared_status_v1 retire_st = retire_completed_gpu_launches(false);
+      if (retire_st != MF_SHARED_SUCCESS) {
+        return retire_st;
+      }
+      if (in_flight_launches_.size() < inflight_count) {
+        pump_retire_skip_ = 0U;
+      }
     }
     if (in_flight_launches_.size() >= kMaxInFlightGpuLaunches) {
       (void)retire_oldest_in_flight_launch();
@@ -6656,7 +6684,7 @@ mf_shared_status_v1 Session::pump_once() noexcept {
   scratch_pinned_ids_.clear();
   auto& pinned_ids = scratch_pinned_ids_;
   mf_shared_status_v1 command_status = MF_SHARED_SYSTEM_ERROR;
-  const std::uint64_t work_start_ns = monotonic_time_ns();
+  const std::uint64_t work_start_ns = monotonic_time_ns_coarse();
   bool memory_active = false;
   if (!process_admitted()) {
     if (!in_flight_launches_.empty()) {
@@ -6751,7 +6779,9 @@ mf_shared_status_v1 Session::pump_once() noexcept {
     });
     return pending_completion_.has_value() ? MF_SHARED_WOULD_BLOCK : MF_SHARED_SUCCESS;
   }
-  (void)registry_authority_->record_work(work_start_ns, monotonic_time_ns(), memory_active);
+  const std::uint64_t work_end_ns = monotonic_time_ns_coarse();
+  (void)registry_authority_->record_work(
+      work_start_ns, work_end_ns >= work_start_ns ? work_end_ns : work_start_ns, memory_active);
   const mf_shared_status_v1 submit_status = mf_client_ring_try_submit_v1(&completion_, &completion);
   if (submit_status == MF_SHARED_WOULD_BLOCK) {
     pending_completion_ = completion;
@@ -6948,6 +6978,7 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
       gpu_coalesce_rounds = 0U;
     }
     if (!in_flight_launches_.empty()) {
+      pump_retire_skip_ = 0U;
       const mf_shared_status_v1 retire_st = retire_completed_gpu_launches(false);
       if (retire_st == MF_SHARED_SUCCESS) {
         did_work = true;

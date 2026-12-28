@@ -85,7 +85,7 @@ mf_shared_status_v1 RegistryAuthority::initialize(mf_registry_view_id_v1 view_id
     return MF_SHARED_SYSTEM_ERROR;
   }
   lifecycle_ingress_.emplace(*lifecycle_);
-  return publish_locked(monotonic_time_ns());
+  return publish_locked(monotonic_time_ns_coarse());
 }
 
 std::uint64_t RegistryAuthority::device_generation() const noexcept {
@@ -233,7 +233,7 @@ mf_shared_status_v1 RegistryAuthority::adjust_memory(std::uint64_t byte_count,
   }
   const std::uint64_t previous = memory_used_;
   memory_used_ = allocate ? memory_used_ + byte_count : memory_used_ - byte_count;
-  const mf_shared_status_v1 status = publish_locked(monotonic_time_ns());
+  const mf_shared_status_v1 status = publish_locked(monotonic_time_ns_coarse());
   if (status != MF_SHARED_SUCCESS) {
     memory_used_ = previous;
   }
@@ -270,7 +270,7 @@ mf_shared_status_v1 RegistryAuthority::record_work(std::uint64_t start_ns, std::
 
 mf_shared_status_v1 RegistryAuthority::refresh_telemetry() noexcept {
   const std::scoped_lock lock(mutex_);
-  return publish_locked(monotonic_time_ns());
+  return publish_locked(monotonic_time_ns_coarse());
 }
 
 mf_shared_status_v1
@@ -329,7 +329,7 @@ RegistryAuthority::update_policy(std::uint64_t identity_record_id, std::uint64_t
     return status == MF_SHARED_SUCCESS ? MF_SHARED_SYSTEM_ERROR : status;
   }
   lifecycle_sequence_ = intended.lifecycle_sequence;
-  (void)publish_locked(monotonic_time_ns());
+  (void)publish_locked(monotonic_time_ns_coarse());
 
   status =
       view_.make_handle(0U, kIdentityRecordId, generation, MF_OBJECT_TYPE_CONTEXT, handle);

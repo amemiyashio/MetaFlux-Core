@@ -11,9 +11,21 @@ namespace metaflux::service::detail {
 volatile std::sig_atomic_t shutdown_requested = 0;
 
 [[nodiscard]] std::uint64_t monotonic_time_ns() noexcept {
-  const auto now = std::chrono::steady_clock::now().time_since_epoch();
-  const auto nanoseconds = std::chrono::duration_cast<std::chrono::nanoseconds>(now).count();
-  return nanoseconds <= 0 ? UINT64_C(0) : static_cast<std::uint64_t>(nanoseconds);
+  struct timespec ts{};
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0 || ts.tv_sec < 0 || ts.tv_nsec < 0) {
+    return UINT64_C(0);
+  }
+  return static_cast<std::uint64_t>(ts.tv_sec) * UINT64_C(1000000000) +
+         static_cast<std::uint64_t>(ts.tv_nsec);
+}
+
+[[nodiscard]] std::uint64_t monotonic_time_ns_coarse() noexcept {
+  struct timespec ts{};
+  if (clock_gettime(CLOCK_MONOTONIC_COARSE, &ts) != 0 || ts.tv_sec < 0 || ts.tv_nsec < 0) {
+    return UINT64_C(0);
+  }
+  return static_cast<std::uint64_t>(ts.tv_sec) * UINT64_C(1000000000) +
+         static_cast<std::uint64_t>(ts.tv_nsec);
 }
 
 void signal_handler(int signal_number) {
