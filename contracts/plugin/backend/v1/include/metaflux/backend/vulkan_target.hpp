@@ -74,6 +74,16 @@ struct SpirvReflection {
   // index; entries beyond argument_count are zero-filled.
   std::array<std::uint8_t, kMaxBindingArguments> argument_roles{};
   std::array<std::uint8_t, kMaxBindingArguments> argument_sources{};
+  // Optional inline push-constant lowering for read-only scalar bindings.
+  // When push_constant_bytes > 0, bindings set in push_constant_mask are
+  // packed into one PushConstant block at push_constant_offsets[b] with width
+  // push_constant_sizes[b] (4 or 8 B), and remaining SSBO bindings are
+  // compacted in ascending original order to [0, ssbo_binding_count).
+  std::uint32_t push_constant_bytes = 0U;
+  std::uint32_t ssbo_binding_count = 0U;
+  std::uint32_t push_constant_mask = 0U;
+  std::array<std::uint8_t, kMaxBindingArguments> push_constant_offsets{};
+  std::array<std::uint8_t, kMaxBindingArguments> push_constant_sizes{};
 };
 
 [[nodiscard]] TargetStatus validate_target_profile(const mf_vulkan_capability_profile_v1& profile,
