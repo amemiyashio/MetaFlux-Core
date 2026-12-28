@@ -31459,7 +31459,7 @@ int main(void) {
                 (e12[0].flags & (MF_ARGUMENT_BUFFER_READ | MF_ARGUMENT_BUFFER_WRITE)) ==
                     (MF_ARGUMENT_BUFFER_READ | MF_ARGUMENT_BUFFER_WRITE),
             612);
-        /* Odd S=15 fallback & f16 S=4 fallback & unaligned ptr fallback. */
+        /* Odd S=15 fallback & f16 S=4 vec4 16b shrink & unaligned ptr fallback. */
         mf_test_pta3 p_in_odd = {(uint64_t)d12_0, {4, 16, 15}, {240, 15, 1}};
         mf_test_pta3 p_out_odd = {(uint64_t)d12_1, {4, 16, 15}, {240, 15, 1}};
         void* p_xf_odd[7] = {&p_in_odd, &p_out_odd, &p_st, &p_st2, &p_st, &p_st2, &eps12};
@@ -31477,7 +31477,7 @@ int main(void) {
                 cuLaunchKernel(fn12_bn_xf16, 1U, 1U, 1U, 128U, 1U, 1U, 0U, (CUstream)0, p_xf_s4,
                                (void**)0) == CUDA_SUCCESS &&
                 mf_test_copy_latest_arg_block(&fixture, &h12, e12) != 0 &&
-                h12.reserved[MF_ARGUMENT_BLOCK_LAUNCH_GRID_X_INDEX_V1] == UINT64_C(2) &&
+                h12.reserved[MF_ARGUMENT_BLOCK_LAUNCH_GRID_X_INDEX_V1] == UINT64_C(1) &&
                 cuLaunchKernel(fn12_bn_xf32, 1U, 1U, 1U, 128U, 1U, 1U, 0U, (CUstream)0, p_xf_ua,
                                (void**)0) == CUDA_SUCCESS &&
                 mf_test_copy_latest_arg_block(&fixture, &h12, e12) != 0 &&
@@ -32287,6 +32287,7 @@ int main(void) {
         uint32_t cnt_r = 16U;
         uint64_t pd_r[2] = {(uint64_t)d13_1, (uint64_t)(uintptr_t)(h_r + 4U)};
         void* pc_r[5] = {&cnt_r, &z13, pd_r, oc13, oc13};
+        MF_TEST_REQUIRE(cuStreamSynchronize((CUstream)0) == CUDA_SUCCESS, 613);
         const uint32_t h0_r = fixture.recent_launch_head;
         const CUresult rc_r =
             cuLaunchKernel(fn13_cf16, 1U, 1U, 1U, 128U, 1U, 1U, 0U, (CUstream)0, pc_r, (void**)0);
@@ -32310,6 +32311,480 @@ int main(void) {
                           cuMemFree_v2(d13_0) == CUDA_SUCCESS &&
                           cuLibraryUnload(lib_613) == CUDA_SUCCESS,
                       613);
+    }
+
+    /* check 614: Batch 190 W3 routing regressions:
+       (a) batchnorm S=196 (S%4==0 && S%8!=0) vec4 16b shrink (8B-aligned odd-plane passes!)
+           + flags bit 15 (0x8000) force_scalar on unaligned m0/m1/m2/m3/m48/gn1/gn2/gn4/gn6
+           and tiny total_el <= 128 unaligned.
+       (b) im2col_3x3s2 vec8 (112->56 16b), +8B downgrade to vec4 (112->56 / 56->28 16b),
+           vec4 f32 (56->28), and odd-oW / W!=2*oW / +8B f32 / overlap fallbacks.
+       (c) cat2_u16 bit 31 (0x80000000) u32_pack_ok (grid_x = ceil((total>>1)/128)),
+           odd-span / +2B-aligned / overlap scalar fallback, and cat2_u32 untouched. */
+    {
+      typedef struct mf_test14_pta1 {
+        uint64_t data;
+        int32_t sizes[1];
+        int32_t strides[1];
+      } mf_test14_pta1;
+      typedef struct mf_test14_pta3 {
+        uint64_t data;
+        int32_t sizes[3];
+        int32_t strides[3];
+      } mf_test14_pta3;
+      static const char k_614_ptx[] = ".version 9.0\n";
+      CUlibrary lib_614 = (CUlibrary)0;
+      CUmodule mod_614 = (CUmodule)0;
+      CUfunction fn14_m0_bf = 0, fn14_m1_16 = 0, fn14_m1_bf = 0, fn14_m1_32 = 0;
+      CUfunction fn14_m2_16 = 0, fn14_m3_16 = 0, fn14_m48_16 = 0;
+      CUfunction fn14_gn1_16 = 0, fn14_gn2_bf = 0, fn14_gn4_bf = 0, fn14_gn6_16 = 0;
+      CUfunction fn14_ic_32 = 0, fn14_ic_16 = 0, fn14_ic_bf = 0;
+      CUfunction fn14_cat16 = 0, fn14_cat32 = 0;
+      CUdeviceptr d14_0 = 0, d14_1 = 0, d14_2 = 0, d14_3 = 0;
+      MF_TEST_REQUIRE(
+          cuLibraryLoadData(&lib_614, k_614_ptx, (CUjit_option*)0, (void**)0, UINT32_C(0),
+                            (CUjit_option*)0, (void**)0, UINT32_C(0)) == CUDA_SUCCESS &&
+              cuLibraryGetModule(&mod_614, lib_614) == CUDA_SUCCESS &&
+              cuModuleGetFunction(&fn14_m0_bf, mod_614, "_ZN2at6native36batch_norm_collect_statistics_kernelINS0_6InvStdEN3c108BFloat16EffiEEv") == CUDA_SUCCESS &&
+              cuModuleGetFunction(&fn14_m1_16, mod_614, "_ZN2at6native33batch_norm_transform_input_kernelIN3c104HalfEffLb1EiEEv") == CUDA_SUCCESS &&
+              cuModuleGetFunction(&fn14_m1_bf, mod_614, "_ZN2at6native33batch_norm_transform_input_kernelIN3c108BFloat16EffLb1EiEEv") == CUDA_SUCCESS &&
+              cuModuleGetFunction(&fn14_m1_32, mod_614, "_ZN2at6native33batch_norm_transform_input_kernelIfffLb1EiEEv") == CUDA_SUCCESS &&
+              cuModuleGetFunction(&fn14_m2_16, mod_614, "_ZN2at6native33batch_norm_backward_reduce_kernelIN3c104HalfEffiEEv") == CUDA_SUCCESS &&
+              cuModuleGetFunction(&fn14_m3_16, mod_614, "_ZN2at6native32batch_norm_backward_elemt_kernelIN3c104HalfEffiEEv") == CUDA_SUCCESS &&
+              cuModuleGetFunction(&fn14_m48_16, mod_614, "_ZN2at6native26batch_norm_backward_kernelIN3c104HalfEffiEEv") == CUDA_SUCCESS &&
+              cuModuleGetFunction(&fn14_gn1_16, mod_614, "_ZN2at6native18elementwise_kernelILi128ELi4E18__nv_hdl_wrapper_tILb0ELb0ELb0E11__nv_dl_tagIPFvRNS_18TensorIteratorBaseERKS2_ILb0ELb1ELb0ES3_IPFvRKNS_6TensorES8_S8_llllN3c104HalfERS6_SB_SB_EXadL_ZNS0_59_GLOBAL__N__133be68c_20_group_norm_kernel_cu_4c693f97_2813127GroupNormKernelImplInternalISA_EEvS8_S8_S8_llllT_SB_SB_SB_EELj1EEFSA_SA_SA_SA_EJEEEXadL_ZNS0_22gpu_kernel_impl_nocastISJ_EEvS5_RKSG_EELj1EEFviEJ16OffsetCalculatorILi4EjLb0EESt5arrayIPcLm4EESK_EEEEviT1_") == CUDA_SUCCESS,
+          614);
+      MF_TEST_REQUIRE(
+          cuModuleGetFunction(&fn14_gn2_bf, mod_614, "_ZN2at6native59_GLOBAL__N__133be68c_20_group_norm_kernel_cu_4c693f97_2813134ComputeInternalGradientsCUDAKernelIN3c108BFloat16EEEvlPKT_S7_PNS_14AccumulateTypeIS5_Lb1EE4typeESB_") == CUDA_SUCCESS &&
+              cuModuleGetFunction(&fn14_gn4_bf, mod_614, "_ZN2at6native18elementwise_kernelILi128ELi2E18__nv_hdl_wrapper_tILb0ELb0ELb0E11__nv_dl_tagIPFvRNS_18TensorIteratorBaseERKS2_ILb0ELb1ELb0ES3_IPFvRKNS_6TensorES8_S8_S8_S8_llllRS6_S9_S9_EXadL_ZNS0_59_GLOBAL__N__133be68c_20_group_norm_kernel_cu_4c693f97_2813135GroupNormBackwardKernelImplInternalIN3c108BFloat16EEEvS8_S8_S8_S8_S8_llllS9_S9_S9_EELj2EEFffffffEJEEEXadL_ZNS0_22gpu_kernel_impl_nocastISG_EEvS5_RKT_EELj1EEFviEJ16OffsetCalculatorILi6EjLb0EESt5arrayIPcLm6EESH_EEEEviT1_") == CUDA_SUCCESS &&
+              cuModuleGetFunction(&fn14_gn6_16, mod_614, "_ZN2at6native59_GLOBAL__N__133be68c_20_group_norm_kernel_cu_4c693f97_2813124RowwiseMomentsCUDAKernelIN3c104HalfEEEvlT_PKS5_PS5_S8_") == CUDA_SUCCESS &&
+              cuModuleGetFunction(&fn14_ic_32, mod_614, "_ZN2at6native13im2col_kernelIfEEvlPKT_llllllllllPS2_") == CUDA_SUCCESS &&
+              cuModuleGetFunction(&fn14_ic_16, mod_614, "_ZN2at6native13im2col_kernelIN3c104HalfEEEvlPKT_llllllllllPS3_") == CUDA_SUCCESS &&
+              cuModuleGetFunction(&fn14_ic_bf, mod_614, "_ZN2at6native13im2col_kernelIN3c108BFloat16EEEvlPKT_llllllllllPS3_") == CUDA_SUCCESS &&
+              cuModuleGetFunction(&fn14_cat16, mod_614, "_ZN2at6native19CatArrayBatchedCopyINS0_10OpaqueTypeILj2EEEjLi1ELi128ELi1EEEvPT_NS0_23CatArrInputTensorMetadataIS3_T0_XT2_EEES6_iS6_") == CUDA_SUCCESS &&
+              cuModuleGetFunction(&fn14_cat32, mod_614, "_ZN2at6native19CatArrayBatchedCopyINS0_10OpaqueTypeILj4EEEjLi1ELi128ELi1EEEvPT_NS0_23CatArrInputTensorMetadataIS3_T0_XT2_EEES6_iS6_") == CUDA_SUCCESS &&
+              cuMemAlloc_v2(&d14_0, 8388608U) == CUDA_SUCCESS &&
+              cuMemAlloc_v2(&d14_1, 8388608U) == CUDA_SUCCESS &&
+              cuMemAlloc_v2(&d14_2, 4194304U) == CUDA_SUCCESS &&
+              cuMemAlloc_v2(&d14_3, 65536U) == CUDA_SUCCESS,
+          614);
+      mf_argument_block_header_v1 h14;
+      mf_argument_entry_v1 e14[16];
+      float eps14 = 1e-5f;
+      uint16_t eps14_f16 = UINT16_C(0x1400);
+      float nf14 = 1.0f / (4.0f * 196.0f);
+      uint8_t tr14 = 1U;
+
+      /* 614(a): batchnorm/groupnorm S=196 (14x14) vec4 16b (8B-aligned) + bit 15 force_scalar. */
+      {
+        mf_test14_pta1 p_st = {(uint64_t)d14_2, {256}, {1}};
+        mf_test14_pta1 p_st2 = {(uint64_t)d14_3, {256}, {1}};
+        mf_test14_pta1 p_empty = {UINT64_C(0), {0}, {0}};
+        /* m1: N=4, C=256, S=196 -> total=200704; vec4 gx=392, scalar gx=1568. */
+        mf_test14_pta3 p_in8 = {(uint64_t)d14_0 + 8U, {4, 256, 196}, {50176, 196, 1}};
+        mf_test14_pta3 p_out8 = {(uint64_t)d14_1 + 8U, {4, 256, 196}, {50176, 196, 1}};
+        mf_test14_pta3 p_in4 = {(uint64_t)d14_0 + 4U, {4, 256, 196}, {50176, 196, 1}};
+        mf_test14_pta3 p_in2 = {(uint64_t)d14_0 + 2U, {4, 256, 196}, {50176, 196, 1}};
+        void* pm1_8[7] = {&p_in8, &p_out8, &p_st, &p_st2, &p_st, &p_st2, &eps14};
+        void* pm1_4[7] = {&p_in4, &p_out8, &p_st, &p_st2, &p_st, &p_st2, &eps14};
+        void* pm1_2[7] = {&p_in2, &p_out8, &p_st, &p_st2, &p_st, &p_st2, &eps14};
+        MF_TEST_REQUIRE(
+            cuLaunchKernel(fn14_m1_16, 1U, 1U, 1U, 128U, 1U, 1U, 0U, (CUstream)0, pm1_8,
+                           (void**)0) == CUDA_SUCCESS &&
+                cuStreamSynchronize((CUstream)0) == CUDA_SUCCESS &&
+                mf_test_copy_latest_arg_block(&fixture, &h14, e14) != 0 &&
+                h14.reserved[MF_ARGUMENT_BLOCK_LAUNCH_GRID_X_INDEX_V1] == UINT64_C(392) &&
+                (e14[11].value & UINT64_C(0x8000)) == UINT64_C(0) &&
+                cuLaunchKernel(fn14_m1_bf, 1U, 1U, 1U, 128U, 1U, 1U, 0U, (CUstream)0, pm1_8,
+                               (void**)0) == CUDA_SUCCESS &&
+                cuStreamSynchronize((CUstream)0) == CUDA_SUCCESS &&
+                mf_test_copy_latest_arg_block(&fixture, &h14, e14) != 0 &&
+                h14.reserved[MF_ARGUMENT_BLOCK_LAUNCH_GRID_X_INDEX_V1] == UINT64_C(392) &&
+                (e14[11].value & UINT64_C(0x8000)) == UINT64_C(0) &&
+                cuLaunchKernel(fn14_m1_16, 1U, 1U, 1U, 128U, 1U, 1U, 0U, (CUstream)0, pm1_4,
+                               (void**)0) == CUDA_SUCCESS &&
+                cuStreamSynchronize((CUstream)0) == CUDA_SUCCESS &&
+                mf_test_copy_latest_arg_block(&fixture, &h14, e14) != 0 &&
+                h14.reserved[MF_ARGUMENT_BLOCK_LAUNCH_GRID_X_INDEX_V1] == UINT64_C(1568) &&
+                (e14[11].value & UINT64_C(0x8000)) != UINT64_C(0) &&
+                cuLaunchKernel(fn14_m1_16, 1U, 1U, 1U, 128U, 1U, 1U, 0U, (CUstream)0, pm1_2,
+                               (void**)0) == CUDA_SUCCESS &&
+                cuStreamSynchronize((CUstream)0) == CUDA_SUCCESS &&
+                mf_test_copy_latest_arg_block(&fixture, &h14, e14) != 0 &&
+                h14.reserved[MF_ARGUMENT_BLOCK_LAUNCH_GRID_X_INDEX_V1] == UINT64_C(1568) &&
+                (e14[11].value & UINT64_C(0x8000)) != UINT64_C(0),
+            614);
+        /* Tiny total_el <= 128 (N=1, C=1, S=64) unaligned MUST set bit 15 force_scalar. */
+        mf_test14_pta1 p_st1 = {(uint64_t)d14_2, {1}, {1}};
+        mf_test14_pta1 p_st1b = {(uint64_t)d14_3, {1}, {1}};
+        mf_test14_pta3 p_t32 = {(uint64_t)d14_0 + 4U, {1, 1, 64}, {64, 64, 1}};
+        mf_test14_pta3 p_t16 = {(uint64_t)d14_0 + 8U, {1, 1, 64}, {64, 64, 1}};
+        mf_test14_pta3 p_to = {(uint64_t)d14_1, {1, 1, 64}, {64, 64, 1}};
+        void* pm1_t32[7] = {&p_t32, &p_to, &p_st1, &p_st1b, &p_st1, &p_st1b, &eps14};
+        void* pm1_t16[7] = {&p_t16, &p_to, &p_st1, &p_st1b, &p_st1, &p_st1b, &eps14};
+        MF_TEST_REQUIRE(
+            cuLaunchKernel(fn14_m1_32, 1U, 1U, 1U, 128U, 1U, 1U, 0U, (CUstream)0, pm1_t32,
+                           (void**)0) == CUDA_SUCCESS &&
+                cuStreamSynchronize((CUstream)0) == CUDA_SUCCESS &&
+                mf_test_copy_latest_arg_block(&fixture, &h14, e14) != 0 &&
+                h14.reserved[MF_ARGUMENT_BLOCK_LAUNCH_GRID_X_INDEX_V1] == UINT64_C(1) &&
+                (e14[11].value & UINT64_C(0x8000)) != UINT64_C(0) &&
+                cuLaunchKernel(fn14_m1_16, 1U, 1U, 1U, 128U, 1U, 1U, 0U, (CUstream)0, pm1_t16,
+                               (void**)0) == CUDA_SUCCESS &&
+                cuStreamSynchronize((CUstream)0) == CUDA_SUCCESS &&
+                mf_test_copy_latest_arg_block(&fixture, &h14, e14) != 0 &&
+                h14.reserved[MF_ARGUMENT_BLOCK_LAUNCH_GRID_X_INDEX_V1] == UINT64_C(1) &&
+                (e14[11].value & UINT64_C(0x8000)) != UINT64_C(0),
+            614);
+        /* m0, m2, m3, m48 (rflags & eflags) S=196: +8B ok (bit15=0), +4B force_scalar (bit15=1). */
+        void* pm0_8[5] = {&p_in8, &eps14, &eps14, &p_st, &p_st2};
+        void* pm0_4[5] = {&p_in4, &eps14, &eps14, &p_st, &p_st2};
+        mf_test14_pta3 p_dy8 = {(uint64_t)d14_1 + 8U, {4, 256, 196}, {50176, 196, 1}};
+        mf_test14_pta3 p_dy4 = {(uint64_t)d14_1 + 4U, {4, 256, 196}, {50176, 196, 1}};
+        void* pm2_8[8] = {&p_in8, &p_dy8, &p_st, &p_st2, &p_st, &p_st2, &p_st, &p_st2};
+        void* pm2_4[8] = {&p_in8, &p_dy4, &p_st, &p_st2, &p_st, &p_st2, &p_st, &p_st2};
+        void* pm3_8[9] = {&p_in8, &p_dy8, &p_st, &p_st2, &p_st, &p_st2, &p_st, &p_out8, &nf14};
+        void* pm3_4[9] = {&p_in4, &p_dy8, &p_st, &p_st2, &p_st, &p_st2, &p_st, &p_out8, &nf14};
+        void* pm48_8[12] = {&p_in8, &p_dy8, &p_out8, &p_st, &p_st2, &p_st,
+                            &p_st, &p_st2, &p_st, &p_st2, &tr14, &eps14};
+        void* pm48_4[12] = {&p_in4, &p_dy8, &p_out8, &p_st, &p_st2, &p_st,
+                            &p_st, &p_st2, &p_st, &p_st2, &tr14, &eps14};
+        void* pm48_r4[12] = {&p_in4, &p_dy8, &p_empty, &p_st, &p_st2, &p_st,
+                             &p_st, &p_st2, &p_st, &p_st2, &tr14, &eps14};
+        MF_TEST_REQUIRE(
+            cuLaunchKernel(fn14_m0_bf, 256U, 1U, 1U, 128U, 1U, 1U, 0U, (CUstream)0, pm0_8,
+                           (void**)0) == CUDA_SUCCESS &&
+                cuStreamSynchronize((CUstream)0) == CUDA_SUCCESS &&
+                mf_test_copy_latest_arg_block(&fixture, &h14, e14) != 0 &&
+                (e14[11].value & UINT64_C(0x8000)) == UINT64_C(0) &&
+                cuLaunchKernel(fn14_m0_bf, 256U, 1U, 1U, 128U, 1U, 1U, 0U, (CUstream)0, pm0_4,
+                               (void**)0) == CUDA_SUCCESS &&
+                cuStreamSynchronize((CUstream)0) == CUDA_SUCCESS &&
+                mf_test_copy_latest_arg_block(&fixture, &h14, e14) != 0 &&
+                (e14[11].value & UINT64_C(0x8000)) != UINT64_C(0) &&
+                cuLaunchKernel(fn14_m2_16, 256U, 1U, 1U, 128U, 1U, 1U, 0U, (CUstream)0, pm2_8,
+                               (void**)0) == CUDA_SUCCESS &&
+                cuStreamSynchronize((CUstream)0) == CUDA_SUCCESS &&
+                mf_test_copy_latest_arg_block(&fixture, &h14, e14) != 0 &&
+                (e14[11].value & UINT64_C(0x8000)) == UINT64_C(0) &&
+                cuLaunchKernel(fn14_m2_16, 256U, 1U, 1U, 128U, 1U, 1U, 0U, (CUstream)0, pm2_4,
+                               (void**)0) == CUDA_SUCCESS &&
+                cuStreamSynchronize((CUstream)0) == CUDA_SUCCESS &&
+                mf_test_copy_latest_arg_block(&fixture, &h14, e14) != 0 &&
+                (e14[11].value & UINT64_C(0x8000)) != UINT64_C(0),
+            614);
+        MF_TEST_REQUIRE(
+            cuLaunchKernel(fn14_m3_16, 256U, 1U, 1U, 128U, 1U, 1U, 0U, (CUstream)0, pm3_8,
+                           (void**)0) == CUDA_SUCCESS &&
+                cuStreamSynchronize((CUstream)0) == CUDA_SUCCESS &&
+                mf_test_copy_latest_arg_block(&fixture, &h14, e14) != 0 &&
+                h14.reserved[MF_ARGUMENT_BLOCK_LAUNCH_GRID_X_INDEX_V1] == UINT64_C(392) &&
+                (e14[11].value & UINT64_C(0x8000)) == UINT64_C(0) &&
+                cuLaunchKernel(fn14_m3_16, 256U, 1U, 1U, 128U, 1U, 1U, 0U, (CUstream)0, pm3_4,
+                               (void**)0) == CUDA_SUCCESS &&
+                cuStreamSynchronize((CUstream)0) == CUDA_SUCCESS &&
+                mf_test_copy_latest_arg_block(&fixture, &h14, e14) != 0 &&
+                h14.reserved[MF_ARGUMENT_BLOCK_LAUNCH_GRID_X_INDEX_V1] == UINT64_C(1568) &&
+                (e14[11].value & UINT64_C(0x8000)) != UINT64_C(0) &&
+                cuLaunchKernel(fn14_m48_16, 256U, 1U, 1U, 128U, 1U, 1U, 0U, (CUstream)0, pm48_8,
+                               (void**)0) == CUDA_SUCCESS &&
+                cuStreamSynchronize((CUstream)0) == CUDA_SUCCESS &&
+                mf_test_copy_latest_arg_block(&fixture, &h14, e14) != 0 &&
+                h14.reserved[MF_ARGUMENT_BLOCK_LAUNCH_GRID_X_INDEX_V1] == UINT64_C(392) &&
+                (e14[11].value & UINT64_C(0x8000)) == UINT64_C(0) &&
+                cuLaunchKernel(fn14_m48_16, 256U, 1U, 1U, 128U, 1U, 1U, 0U, (CUstream)0, pm48_4,
+                               (void**)0) == CUDA_SUCCESS &&
+                cuStreamSynchronize((CUstream)0) == CUDA_SUCCESS &&
+                mf_test_copy_latest_arg_block(&fixture, &h14, e14) != 0 &&
+                h14.reserved[MF_ARGUMENT_BLOCK_LAUNCH_GRID_X_INDEX_V1] == UINT64_C(1568) &&
+                (e14[11].value & UINT64_C(0x8000)) != UINT64_C(0) &&
+                cuLaunchKernel(fn14_m48_16, 256U, 1U, 1U, 128U, 1U, 1U, 0U, (CUstream)0, pm48_r4,
+                               (void**)0) == CUDA_SUCCESS &&
+                cuStreamSynchronize((CUstream)0) == CUDA_SUCCESS &&
+                mf_test_copy_latest_arg_block(&fixture, &h14, e14) != 0 &&
+                (e14[11].value & UINT64_C(0x8000)) != UINT64_C(0),
+            614);
+        /* gn2 & gn6 S=196: +8B ok, +4B force_scalar. */
+        int64_t hxw196 = 196;
+        uint64_t gx8 = (uint64_t)d14_0 + 8U, gx4 = (uint64_t)d14_0 + 4U;
+        uint64_t gdy8 = (uint64_t)d14_1 + 8U, gds = (uint64_t)d14_2, gdb = (uint64_t)d14_3;
+        void* pgn2_8[5] = {&hxw196, &gdy8, &gx8, &gds, &gdb};
+        void* pgn2_4[5] = {&hxw196, &gdy8, &gx4, &gds, &gdb};
+        void* pgn6_8[5] = {&hxw196, &eps14_f16, &gx8, &gds, &gdb};
+        void* pgn6_4[5] = {&hxw196, &eps14_f16, &gx4, &gds, &gdb};
+        MF_TEST_REQUIRE(
+            cuLaunchKernel(fn14_gn2_bf, 64U, 1U, 1U, 128U, 1U, 1U, 0U, (CUstream)0, pgn2_8,
+                           (void**)0) == CUDA_SUCCESS &&
+                cuStreamSynchronize((CUstream)0) == CUDA_SUCCESS &&
+                mf_test_copy_latest_arg_block(&fixture, &h14, e14) != 0 &&
+                (e14[11].value & UINT64_C(0x8000)) == UINT64_C(0) &&
+                cuLaunchKernel(fn14_gn2_bf, 64U, 1U, 1U, 128U, 1U, 1U, 0U, (CUstream)0, pgn2_4,
+                               (void**)0) == CUDA_SUCCESS &&
+                cuStreamSynchronize((CUstream)0) == CUDA_SUCCESS &&
+                mf_test_copy_latest_arg_block(&fixture, &h14, e14) != 0 &&
+                (e14[11].value & UINT64_C(0x8000)) != UINT64_C(0) &&
+                cuLaunchKernel(fn14_gn6_16, 128U, 1U, 1U, 128U, 1U, 1U, 0U, (CUstream)0, pgn6_8,
+                               (void**)0) == CUDA_SUCCESS &&
+                cuStreamSynchronize((CUstream)0) == CUDA_SUCCESS &&
+                mf_test_copy_latest_arg_block(&fixture, &h14, e14) != 0 &&
+                (e14[11].value & UINT64_C(0x8000)) == UINT64_C(0) &&
+                cuLaunchKernel(fn14_gn6_16, 128U, 1U, 1U, 128U, 1U, 1U, 0U, (CUstream)0, pgn6_4,
+                               (void**)0) == CUDA_SUCCESS &&
+                cuStreamSynchronize((CUstream)0) == CUDA_SUCCESS &&
+                mf_test_copy_latest_arg_block(&fixture, &h14, e14) != 0 &&
+                (e14[11].value & UINT64_C(0x8000)) != UINT64_C(0),
+            614);
+        /* gn1 & gn4 S=196 (N=4, C=256, S=196 -> total=200704; vec4 gx=392, scalar gx=1568). */
+        uint8_t cl14[1280];
+        uint32_t tot14 = UINT32_C(200704);
+        int32_t dims2 = INT32_C(2), dims3 = INT32_C(3);
+        uint32_t s196 = UINT32_C(196), s1024 = UINT32_C(1024), s8 = UINT32_C(8), s128 = UINT32_C(128);
+        uint32_t gs0[4] = {2U, 2U, 0U, 0U}, gs1[4] = {392U, 392U, 2U, 2U};
+        uint64_t gp4_8[4] = {(uint64_t)d14_1 + 8U, (uint64_t)d14_0 + 8U,
+                             (uint64_t)d14_2, (uint64_t)d14_3};
+        uint64_t gp4_4[4] = {(uint64_t)d14_1 + 8U, (uint64_t)d14_0 + 4U,
+                             (uint64_t)d14_2, (uint64_t)d14_3};
+        void* pgn[2] = {&tot14, cl14};
+        (void)memset(cl14, 0, sizeof(cl14));
+        (void)memcpy(cl14, &dims2, 4U);
+        (void)memcpy(cl14 + 4U, &s196, 4U);
+        (void)memcpy(cl14 + 16U, &s1024, 4U);
+        (void)memcpy(cl14 + 304U, gs0, 16U);
+        (void)memcpy(cl14 + 320U, gs1, 16U);
+        (void)memcpy(cl14 + 704U, gp4_8, 32U);
+        MF_TEST_REQUIRE(
+            cuLaunchKernel(fn14_gn1_16, 1U, 1U, 1U, 128U, 1U, 1U, 0U, (CUstream)0, pgn,
+                           (void**)0) == CUDA_SUCCESS &&
+                cuStreamSynchronize((CUstream)0) == CUDA_SUCCESS &&
+                mf_test_copy_latest_arg_block(&fixture, &h14, e14) != 0 &&
+                h14.reserved[MF_ARGUMENT_BLOCK_LAUNCH_GRID_X_INDEX_V1] == UINT64_C(392) &&
+                (e14[11].value & UINT64_C(0x8000)) == UINT64_C(0),
+            614);
+        (void)memcpy(cl14 + 704U, gp4_4, 32U);
+        MF_TEST_REQUIRE(
+            cuLaunchKernel(fn14_gn1_16, 1U, 1U, 1U, 128U, 1U, 1U, 0U, (CUstream)0, pgn,
+                           (void**)0) == CUDA_SUCCESS &&
+                cuStreamSynchronize((CUstream)0) == CUDA_SUCCESS &&
+                mf_test_copy_latest_arg_block(&fixture, &h14, e14) != 0 &&
+                h14.reserved[MF_ARGUMENT_BLOCK_LAUNCH_GRID_X_INDEX_V1] == UINT64_C(1568) &&
+                (e14[11].value & UINT64_C(0x8000)) != UINT64_C(0),
+            614);
+        uint32_t g4_s0[6] = {2U, 2U, 2U, 0U, 0U, 0U};
+        uint32_t g4_s1[6] = {392U, 392U, 392U, 4U, 0U, 0U};
+        uint32_t g4_s2[6] = {3136U, 3136U, 3136U, 32U, 4U, 4U};
+        uint64_t g4_p8[6] = {(uint64_t)d14_1 + 8U, (uint64_t)d14_0 + 8U,
+                             (uint64_t)d14_2 + 8U, (uint64_t)d14_3,
+                             (uint64_t)d14_3 + 1024U, (uint64_t)d14_3 + 2048U};
+        uint64_t g4_p4[6] = {(uint64_t)d14_1 + 8U, (uint64_t)d14_0 + 4U,
+                             (uint64_t)d14_2 + 8U, (uint64_t)d14_3,
+                             (uint64_t)d14_3 + 1024U, (uint64_t)d14_3 + 2048U};
+        (void)memset(cl14, 0, sizeof(cl14));
+        (void)memcpy(cl14, &dims3, 4U);
+        (void)memcpy(cl14 + 4U, &s196, 4U);
+        (void)memcpy(cl14 + 16U, &s8, 4U);
+        (void)memcpy(cl14 + 28U, &s128, 4U);
+        (void)memcpy(cl14 + 304U, g4_s0, 24U);
+        (void)memcpy(cl14 + 328U, g4_s1, 24U);
+        (void)memcpy(cl14 + 352U, g4_s2, 24U);
+        (void)memcpy(cl14 + 904U, g4_p8, 48U);
+        MF_TEST_REQUIRE(
+            cuLaunchKernel(fn14_gn4_bf, 1U, 1U, 1U, 128U, 1U, 1U, 0U, (CUstream)0, pgn,
+                           (void**)0) == CUDA_SUCCESS &&
+                cuStreamSynchronize((CUstream)0) == CUDA_SUCCESS &&
+                mf_test_copy_latest_arg_block(&fixture, &h14, e14) != 0 &&
+                h14.reserved[MF_ARGUMENT_BLOCK_LAUNCH_GRID_X_INDEX_V1] == UINT64_C(392) &&
+                (e14[11].value & UINT64_C(0x8000)) == UINT64_C(0),
+            614);
+        (void)memcpy(cl14 + 904U, g4_p4, 48U);
+        MF_TEST_REQUIRE(
+            cuLaunchKernel(fn14_gn4_bf, 1U, 1U, 1U, 128U, 1U, 1U, 0U, (CUstream)0, pgn,
+                           (void**)0) == CUDA_SUCCESS &&
+                cuStreamSynchronize((CUstream)0) == CUDA_SUCCESS &&
+                mf_test_copy_latest_arg_block(&fixture, &h14, e14) != 0 &&
+                h14.reserved[MF_ARGUMENT_BLOCK_LAUNCH_GRID_X_INDEX_V1] == UINT64_C(1568) &&
+                (e14[11].value & UINT64_C(0x8000)) != UINT64_C(0),
+            614);
+      }
+
+      /* 614(b): im2col_3x3s2 vec8/vec4 + odd/unaligned/overlap fallbacks. */
+      {
+        int64_t ns_112 = 64 * 56 * 56, h112 = 112, w112 = 112, oh56 = 56, ow56 = 56;
+        int64_t ns_56 = 256 * 28 * 28, h56 = 56, w56 = 56, oh28 = 28, ow28 = 28;
+        int64_t ns_15 = 16 * 15 * 15, h30 = 30, w30 = 30, oh15 = 15, ow15 = 15;
+        int64_t w55 = 55;
+        int64_t k3 = 3, p1 = 1, s2 = 2, d1 = 1;
+        uint64_t sp0 = (uint64_t)d14_0, dp1 = (uint64_t)d14_1;
+        uint64_t sp8 = (uint64_t)d14_0 + 8U, dp8 = (uint64_t)d14_1 + 8U;
+        /* f16 112->56 aligned: vec_shift=3 (flags=2|24=26), eff=64*56*7=25088, gx=196. */
+        void* p_ic112_16[15] = {&ns_112, &sp0, &h112, &w112, &k3, &k3, &p1, &p1,
+                                &s2, &s2, &d1, &d1, &oh56, &ow56, &dp1};
+        /* bf16 112->56 +8B: downgrades to vec_shift=2 (flags=1|16=17), eff=50176, gx=392. */
+        void* p_ic112_bf8[15] = {&ns_112, &sp8, &h112, &w112, &k3, &k3, &p1, &p1,
+                                 &s2, &s2, &d1, &d1, &oh56, &ow56, &dp1};
+        /* bf16 56->28 +8B: vec_shift=2 (flags=1|16=17), eff=256*28*7=50176, gx=392. */
+        void* p_ic56_bf8[15] = {&ns_56, &sp8, &h56, &w56, &k3, &k3, &p1, &p1,
+                                &s2, &s2, &d1, &d1, &oh28, &ow28, &dp8};
+        /* f32 56->28 aligned: vec_shift=2 (flags=0|16=16), eff=50176, gx=392. */
+        void* p_ic56_32[15] = {&ns_56, &sp0, &h56, &w56, &k3, &k3, &p1, &p1,
+                               &s2, &s2, &d1, &d1, &oh28, &ow28, &dp1};
+        /* f32 56->28 +8B: scalar fallback (vec_shift=0, flags=0). */
+        void* p_ic56_32u[15] = {&ns_56, &sp8, &h56, &w56, &k3, &k3, &p1, &p1,
+                                &s2, &s2, &d1, &d1, &oh28, &ow28, &dp1};
+        /* odd oW=15, W=55 != 2*oW, and overlap dst==src: all scalar fallback (vec_shift=0). */
+        void* p_ic_odd[15] = {&ns_15, &sp0, &h30, &w30, &k3, &k3, &p1, &p1,
+                              &s2, &s2, &d1, &d1, &oh15, &ow15, &dp1};
+        void* p_ic_w55[15] = {&ns_56, &sp0, &h56, &w55, &k3, &k3, &p1, &p1,
+                              &s2, &s2, &d1, &d1, &oh28, &ow28, &dp1};
+        void* p_ic_ov[15] = {&ns_56, &sp0, &h56, &w56, &k3, &k3, &p1, &p1,
+                             &s2, &s2, &d1, &d1, &oh28, &ow28, &sp0};
+        MF_TEST_REQUIRE(
+            cuLaunchKernel(fn14_ic_16, 1U, 1U, 1U, 128U, 1U, 1U, 0U, (CUstream)0, p_ic112_16,
+                           (void**)0) == CUDA_SUCCESS &&
+                cuStreamSynchronize((CUstream)0) == CUDA_SUCCESS &&
+                mf_test_copy_latest_arg_block(&fixture, &h14, e14) != 0 &&
+                e14[2].value == UINT64_C(25088) && e14[3].value == UINT64_C(26) &&
+                h14.reserved[MF_ARGUMENT_BLOCK_LAUNCH_GRID_X_INDEX_V1] == UINT64_C(196) &&
+                cuLaunchKernel(fn14_ic_bf, 1U, 1U, 1U, 128U, 1U, 1U, 0U, (CUstream)0, p_ic112_bf8,
+                               (void**)0) == CUDA_SUCCESS &&
+                cuStreamSynchronize((CUstream)0) == CUDA_SUCCESS &&
+                mf_test_copy_latest_arg_block(&fixture, &h14, e14) != 0 &&
+                e14[2].value == UINT64_C(50176) && e14[3].value == UINT64_C(17) &&
+                h14.reserved[MF_ARGUMENT_BLOCK_LAUNCH_GRID_X_INDEX_V1] == UINT64_C(392) &&
+                cuLaunchKernel(fn14_ic_bf, 1U, 1U, 1U, 128U, 1U, 1U, 0U, (CUstream)0, p_ic56_bf8,
+                               (void**)0) == CUDA_SUCCESS &&
+                cuStreamSynchronize((CUstream)0) == CUDA_SUCCESS &&
+                mf_test_copy_latest_arg_block(&fixture, &h14, e14) != 0 &&
+                e14[2].value == UINT64_C(50176) && e14[3].value == UINT64_C(17) &&
+                h14.reserved[MF_ARGUMENT_BLOCK_LAUNCH_GRID_X_INDEX_V1] == UINT64_C(392) &&
+                cuLaunchKernel(fn14_ic_32, 1U, 1U, 1U, 128U, 1U, 1U, 0U, (CUstream)0, p_ic56_32,
+                               (void**)0) == CUDA_SUCCESS &&
+                cuStreamSynchronize((CUstream)0) == CUDA_SUCCESS &&
+                mf_test_copy_latest_arg_block(&fixture, &h14, e14) != 0 &&
+                e14[2].value == UINT64_C(50176) && e14[3].value == UINT64_C(16) &&
+                h14.reserved[MF_ARGUMENT_BLOCK_LAUNCH_GRID_X_INDEX_V1] == UINT64_C(392),
+            614);
+        MF_TEST_REQUIRE(
+            cuLaunchKernel(fn14_ic_32, 1U, 1U, 1U, 128U, 1U, 1U, 0U, (CUstream)0, p_ic56_32u,
+                           (void**)0) == CUDA_SUCCESS &&
+                cuStreamSynchronize((CUstream)0) == CUDA_SUCCESS &&
+                mf_test_copy_latest_arg_block(&fixture, &h14, e14) != 0 &&
+                (e14[3].value & UINT64_C(0x18)) == UINT64_C(0) &&
+                cuLaunchKernel(fn14_ic_16, 1U, 1U, 1U, 128U, 1U, 1U, 0U, (CUstream)0, p_ic_odd,
+                               (void**)0) == CUDA_SUCCESS &&
+                cuStreamSynchronize((CUstream)0) == CUDA_SUCCESS &&
+                mf_test_copy_latest_arg_block(&fixture, &h14, e14) != 0 &&
+                (e14[3].value & UINT64_C(0x18)) == UINT64_C(0) &&
+                cuLaunchKernel(fn14_ic_16, 1U, 1U, 1U, 128U, 1U, 1U, 0U, (CUstream)0, p_ic_w55,
+                               (void**)0) == CUDA_SUCCESS &&
+                cuStreamSynchronize((CUstream)0) == CUDA_SUCCESS &&
+                mf_test_copy_latest_arg_block(&fixture, &h14, e14) != 0 &&
+                (e14[3].value & UINT64_C(0x18)) == UINT64_C(0) &&
+                cuLaunchKernel(fn14_ic_16, 1U, 1U, 1U, 128U, 1U, 1U, 0U, (CUstream)0, p_ic_ov,
+                               (void**)0) == CUDA_SUCCESS &&
+                cuStreamSynchronize((CUstream)0) == CUDA_SUCCESS &&
+                mf_test_copy_latest_arg_block(&fixture, &h14, e14) != 0 &&
+                (e14[3].value & UINT64_C(0x18)) == UINT64_C(0),
+            614);
+      }
+
+      /* 614(c): cat2_u16 bit 31 (0x80000000) u32_pack_ok + odd/unaligned/overlap/u32 fallbacks. */
+      {
+        uint8_t meta14[4096];
+        uint64_t out_p = (uint64_t)d14_0;
+        uint32_t ts_d = UINT32_C(0), cdim = UINT32_C(0), inner = UINT32_C(1);
+        void* p_cat[5] = {&out_p, meta14, &ts_d, &cdim, &inner};
+        uint64_t sptrs[2] = {(uint64_t)d14_1, (uint64_t)d14_2};
+        uint32_t soffs[2] = {0U, 512U}, sdims[2] = {512U, 512U}, selems[2] = {512U, 512U};
+        uint8_t sc[2] = {1U, 1U};
+        /* 1D 512+512 u16 aligned -> bit 31 set, gx=ceil(512/128)=4. */
+        (void)memset(meta14, 0, sizeof(meta14));
+        (void)memcpy(meta14, sptrs, 16U);
+        (void)memcpy(meta14 + 1024U, soffs, 8U);
+        (void)memcpy(meta14 + 1536U, sdims, 8U);
+        (void)memcpy(meta14 + 2048U, selems, 8U);
+        (void)memcpy(meta14 + 2560U, sc, 2U);
+        MF_TEST_REQUIRE(
+            cuLaunchKernel(fn14_cat16, 8U, 2U, 1U, 128U, 1U, 1U, 0U, (CUstream)0, p_cat,
+                           (void**)0) == CUDA_SUCCESS &&
+                cuStreamSynchronize((CUstream)0) == CUDA_SUCCESS &&
+                mf_test_copy_latest_arg_block(&fixture, &h14, e14) != 0 &&
+                e14[6].value == UINT64_C(0x80000001) &&
+                h14.reserved[MF_ARGUMENT_BLOCK_LAUNCH_GRID_X_INDEX_V1] == UINT64_C(4),
+            614);
+        /* outer=16, d0=5, d1=7, inner=2 (even spans 10, 14, total=384) -> bit 31 set, gx=2. */
+        inner = UINT32_C(2);
+        soffs[1] = 5U;
+        sdims[0] = 5U; sdims[1] = 7U;
+        selems[0] = 160U; selems[1] = 224U;
+        (void)memcpy(meta14 + 1024U, soffs, 8U);
+        (void)memcpy(meta14 + 1536U, sdims, 8U);
+        (void)memcpy(meta14 + 2048U, selems, 8U);
+        MF_TEST_REQUIRE(
+            cuLaunchKernel(fn14_cat16, 4U, 2U, 1U, 128U, 1U, 1U, 0U, (CUstream)0, p_cat,
+                           (void**)0) == CUDA_SUCCESS &&
+                cuStreamSynchronize((CUstream)0) == CUDA_SUCCESS &&
+                mf_test_copy_latest_arg_block(&fixture, &h14, e14) != 0 &&
+                e14[6].value == UINT64_C(0x80000002) &&
+                h14.reserved[MF_ARGUMENT_BLOCK_LAUNCH_GRID_X_INDEX_V1] == UINT64_C(2),
+            614);
+        /* +2B unaligned src0 -> bit 31 == 0, scalar gx=ceil(384/128)=3. */
+        sptrs[0] = (uint64_t)d14_1 + 2U;
+        (void)memcpy(meta14, sptrs, 16U);
+        MF_TEST_REQUIRE(
+            cuLaunchKernel(fn14_cat16, 4U, 2U, 1U, 128U, 1U, 1U, 0U, (CUstream)0, p_cat,
+                           (void**)0) == CUDA_SUCCESS &&
+                cuStreamSynchronize((CUstream)0) == CUDA_SUCCESS &&
+                mf_test_copy_latest_arg_block(&fixture, &h14, e14) != 0 &&
+                e14[6].value == UINT64_C(2) &&
+                h14.reserved[MF_ARGUMENT_BLOCK_LAUNCH_GRID_X_INDEX_V1] == UINT64_C(3),
+            614);
+        /* Overlapping dst == src0 -> bit 31 == 0, scalar gx=3. */
+        sptrs[0] = (uint64_t)d14_0;
+        (void)memcpy(meta14, sptrs, 16U);
+        MF_TEST_REQUIRE(
+            cuLaunchKernel(fn14_cat16, 4U, 2U, 1U, 128U, 1U, 1U, 0U, (CUstream)0, p_cat,
+                           (void**)0) == CUDA_SUCCESS &&
+                cuStreamSynchronize((CUstream)0) == CUDA_SUCCESS &&
+                mf_test_copy_latest_arg_block(&fixture, &h14, e14) != 0 &&
+                e14[6].value == UINT64_C(2) &&
+                h14.reserved[MF_ARGUMENT_BLOCK_LAUNCH_GRID_X_INDEX_V1] == UINT64_C(3),
+            614);
+        /* Odd span (outer=4, d0=5, d1=7, inner=1, total=48 -> gx=1) -> bit 31 == 0. */
+        sptrs[0] = (uint64_t)d14_1;
+        inner = UINT32_C(1);
+        selems[0] = 20U; selems[1] = 28U;
+        (void)memcpy(meta14, sptrs, 16U);
+        (void)memcpy(meta14 + 2048U, selems, 8U);
+        MF_TEST_REQUIRE(
+            cuLaunchKernel(fn14_cat16, 1U, 2U, 1U, 128U, 1U, 1U, 0U, (CUstream)0, p_cat,
+                           (void**)0) == CUDA_SUCCESS &&
+                cuStreamSynchronize((CUstream)0) == CUDA_SUCCESS &&
+                mf_test_copy_latest_arg_block(&fixture, &h14, e14) != 0 &&
+                e14[6].value == UINT64_C(1) &&
+                h14.reserved[MF_ARGUMENT_BLOCK_LAUNCH_GRID_X_INDEX_V1] == UINT64_C(1),
+            614);
+        /* cat2_u32 untouched (bit 31 == 0, gx=ceil(1024/128)=8). */
+        soffs[1] = 512U; sdims[0] = 512U; sdims[1] = 512U;
+        selems[0] = 512U; selems[1] = 512U;
+        (void)memcpy(meta14 + 1024U, soffs, 8U);
+        (void)memcpy(meta14 + 1536U, sdims, 8U);
+        (void)memcpy(meta14 + 2048U, selems, 8U);
+        MF_TEST_REQUIRE(
+            cuLaunchKernel(fn14_cat32, 8U, 2U, 1U, 128U, 1U, 1U, 0U, (CUstream)0, p_cat,
+                           (void**)0) == CUDA_SUCCESS &&
+                cuStreamSynchronize((CUstream)0) == CUDA_SUCCESS &&
+                mf_test_copy_latest_arg_block(&fixture, &h14, e14) != 0 &&
+                e14[6].value == UINT64_C(1) &&
+                h14.reserved[MF_ARGUMENT_BLOCK_LAUNCH_GRID_X_INDEX_V1] == UINT64_C(8),
+            614);
+      }
+
+      MF_TEST_REQUIRE(cuMemFree_v2(d14_3) == CUDA_SUCCESS &&
+                          cuMemFree_v2(d14_2) == CUDA_SUCCESS &&
+                          cuMemFree_v2(d14_1) == CUDA_SUCCESS &&
+                          cuMemFree_v2(d14_0) == CUDA_SUCCESS &&
+                          cuLibraryUnload(lib_614) == CUDA_SUCCESS,
+                      614);
     }
 
     MF_TEST_REQUIRE(cuModuleUnload(mm_bf16_m122) == CUDA_SUCCESS &&
