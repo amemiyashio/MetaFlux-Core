@@ -231,6 +231,7 @@ typedef struct mf_cuda_pending {
   uint32_t argument_cached;
   uint32_t synchronous;
   uint32_t submission_transport;
+  uint32_t memory_count;
 } mf_cuda_pending;
 
 typedef struct mf_cuda_pending_slot {
@@ -612,7 +613,7 @@ CUresult mf_cuda_argument_cache_release_locked(mf_cuda_argument_cache_scope scop
 int mf_cuda_argument_cache_is_empty_locked(void);
 CUresult mf_cuda_argument_cache_acquire_locked(
     const mf_cuda_add_argument_block* block, uint32_t context_index, uint32_t context_generation,
-    uint32_t module_index, uint32_t module_generation,
+    uint32_t module_index, uint32_t module_generation, uint32_t buffer_count,
     const uint32_t memory_indices[MF_CUDA_LAUNCH_BUFFER_CAPACITY],
     const uint32_t memory_generations[MF_CUDA_LAUNCH_BUFFER_CAPACITY], uint64_t* out_id,
     uint64_t* out_generation, uint32_t* out_cached);

@@ -68,14 +68,18 @@ static void mf_cuda_make_tls_key(void) {
 }
 
 static void* mf_cuda_heap_calloc(size_t count, size_t size) {
+#if defined(METAFLUX_PROVIDER_TESTING)
   (void)atomic_fetch_add_explicit(&mf_cuda_global.heap_allocation_attempts, UINT64_C(1),
                                   memory_order_relaxed);
+#endif
   return calloc(count, size);
 }
 
 static void* mf_cuda_heap_malloc(size_t size) {
+#if defined(METAFLUX_PROVIDER_TESTING)
   (void)atomic_fetch_add_explicit(&mf_cuda_global.heap_allocation_attempts, UINT64_C(1),
                                   memory_order_relaxed);
+#endif
   return malloc(size);
 }
 
@@ -140,8 +144,10 @@ CUresult mf_cuda_queue_lock(uint32_t create_thread_state) {
   mf_cuda_gate_lock(&mf_cuda_global.context_gates[context_index]);
   state->queue_depth = UINT32_C(1);
   state->queue_context_index = context_index;
+#if defined(METAFLUX_PROVIDER_TESTING)
   (void)atomic_fetch_add_explicit(&mf_cuda_global.queue_gate_acquisitions, UINT64_C(1),
                                   memory_order_relaxed);
+#endif
   return CUDA_SUCCESS;
 }
 
@@ -183,8 +189,10 @@ void mf_cuda_lock(void) {
   for (context_index = UINT32_C(0); context_index < bound; ++context_index) {
     mf_cuda_gate_lock(&mf_cuda_global.context_gates[context_index]);
   }
+#if defined(METAFLUX_PROVIDER_TESTING)
   (void)atomic_fetch_add_explicit(&mf_cuda_global.global_lock_acquisitions, UINT64_C(1),
                                   memory_order_relaxed);
+#endif
   state->lock_depth = UINT32_C(1);
 }
 
@@ -720,10 +728,18 @@ static void mf_cuda_arg_cache_refs_dec(
 }
 
 static void mf_cuda_pending_refs_mark(
-    const uint32_t memory_indices[MF_CUDA_LAUNCH_BUFFER_CAPACITY]) {
+    const uint32_t memory_indices[MF_CUDA_LAUNCH_BUFFER_CAPACITY], uint32_t buffer_count) {
+  const uint32_t limit =
+      buffer_count <= MF_CUDA_LAUNCH_BUFFER_CAPACITY ? buffer_count : MF_CUDA_LAUNCH_BUFFER_CAPACITY;
   uint32_t i = UINT32_C(0);
-  for (i = UINT32_C(0); i < MF_CUDA_LAUNCH_BUFFER_CAPACITY; ++i) {
-    mf_cuda_memory_ref_inc(mf_cuda_global.memory_pending_refs, memory_indices[i]);
+  for (i = UINT32_C(0); i < limit; ++i) {
+    const uint32_t mi = memory_indices[i];
+    if (mi < MF_CUDA_MEMORY_CAPACITY &&
+        atomic_load_explicit(&mf_cuda_global.memory_pending_refs[mi], memory_order_relaxed) ==
+            UINT32_C(0)) {
+      atomic_store_explicit(&mf_cuda_global.memory_pending_refs[mi], UINT32_C(1),
+                            memory_order_release);
+    }
   }
 }
 
@@ -759,6 +775,8 @@ static uint64_t mf_cuda_argument_cache_hash_key(const mf_cuda_add_argument_block
   return mf_cuda_mix64(h);
 }
 
+static int32_t mf_arg_last_slot[MF_CUDA_OBJECT_CAPACITY];
+
 static void mf_cuda_argument_cache_hash_ensure_nolock(void) {
   if (mf_cuda_global.argument_cache_hash_ready == UINT32_C(0)) {
     (void)memset(mf_cuda_global.argument_cache_hash, 0xff,
@@ -766,6 +784,7 @@ static void mf_cuda_argument_cache_hash_ensure_nolock(void) {
     (void)memset(mf_cuda_global.mem_arg_head, 0xff, sizeof(mf_cuda_global.mem_arg_head));
     (void)memset(mf_cuda_global.mem_arg_prev, 0xfe, sizeof(mf_cuda_global.mem_arg_prev));
     (void)memset(mf_cuda_global.mem_arg_next, 0xfe, sizeof(mf_cuda_global.mem_arg_next));
+    (void)memset(mf_arg_last_slot, 0xff, sizeof(mf_arg_last_slot));
     mf_cuda_global.argument_cache_free_hint = UINT32_C(0);
     mf_cuda_global.argument_cache_hash_ready = UINT32_C(1);
   }
@@ -778,6 +797,7 @@ void mf_cuda_argument_cache_hash_clear_locked(void) {
   (void)memset(mf_cuda_global.mem_arg_head, 0xff, sizeof(mf_cuda_global.mem_arg_head));
   (void)memset(mf_cuda_global.mem_arg_prev, 0xfe, sizeof(mf_cuda_global.mem_arg_prev));
   (void)memset(mf_cuda_global.mem_arg_next, 0xfe, sizeof(mf_cuda_global.mem_arg_next));
+  (void)memset(mf_arg_last_slot, 0xff, sizeof(mf_arg_last_slot));
   mf_cuda_global.argument_cache_free_hint = UINT32_C(0);
   mf_cuda_global.argument_cache_hash_ready = UINT32_C(1);
   mf_cuda_gate_unlock(&mf_cuda_global.argument_cache_gate);
@@ -1032,12 +1052,11 @@ int mf_cuda_argument_cache_is_empty_locked(void) {
 
 CUresult mf_cuda_argument_cache_acquire_locked(
     const mf_cuda_add_argument_block* block, uint32_t context_index, uint32_t context_generation,
-    uint32_t module_index, uint32_t module_generation,
+    uint32_t module_index, uint32_t module_generation, uint32_t buffer_count,
     const uint32_t memory_indices[MF_CUDA_LAUNCH_BUFFER_CAPACITY],
     const uint32_t memory_generations[MF_CUDA_LAUNCH_BUFFER_CAPACITY], uint64_t* out_id,
     uint64_t* out_generation, uint32_t* out_cached) {
-  const uint64_t key_hash = mf_cuda_argument_cache_hash_key(
-      block, context_index, context_generation, module_index, module_generation);
+  uint64_t key_hash = UINT64_C(0);
   const uint32_t hash_mask = MF_CUDA_ARGUMENT_CACHE_HASH_CAPACITY - UINT32_C(1);
   const uint32_t cap_mask = MF_CUDA_ARGUMENT_CACHE_CAPACITY - UINT32_C(1);
   uint32_t claimed_index = MF_CUDA_ARGUMENT_CACHE_CAPACITY;
@@ -1045,6 +1064,35 @@ CUresult mf_cuda_argument_cache_acquire_locked(
   *out_id = UINT64_C(0);
   *out_generation = UINT64_C(0);
   *out_cached = UINT32_C(0);
+
+  /* Fast 1-slot per-context hit before hashing or probing the 128 KiB table. */
+  mf_cuda_gate_lock(&mf_cuda_global.argument_cache_gate);
+  mf_cuda_argument_cache_hash_ensure_nolock();
+  if (context_index < MF_CUDA_OBJECT_CAPACITY) {
+    const int32_t last_slot = mf_arg_last_slot[context_index];
+    if (last_slot >= 0 && (uint32_t)last_slot < MF_CUDA_ARGUMENT_CACHE_CAPACITY) {
+      const mf_cuda_argument_cache_entry* entry =
+          &mf_cuda_global.argument_cache[(uint32_t)last_slot];
+      if (mf_atomic_load_u32_acquire(&entry->active) == MF_CUDA_CACHE_READY &&
+          entry->context_index == context_index &&
+          entry->context_generation == context_generation &&
+          entry->module_index == module_index &&
+          entry->module_generation == module_generation &&
+          entry->block.header.total_size == block->header.total_size &&
+          memcmp(&entry->block, block, (size_t)block->header.total_size) == 0) {
+        *out_id = entry->id;
+        *out_generation = entry->generation;
+        *out_cached = UINT32_C(1);
+        mf_cuda_gate_unlock(&mf_cuda_global.argument_cache_gate);
+        mf_cuda_pending_refs_mark(memory_indices, buffer_count);
+        return CUDA_SUCCESS;
+      }
+    }
+  }
+  mf_cuda_gate_unlock(&mf_cuda_global.argument_cache_gate);
+
+  key_hash = mf_cuda_argument_cache_hash_key(block, context_index, context_generation,
+                                             module_index, module_generation);
 
   /* O(1) open-addressed lookup + O(1) amortized free-slot claim under argument_cache_gate. */
   mf_cuda_gate_lock(&mf_cuda_global.argument_cache_gate);
@@ -1070,8 +1118,11 @@ CUresult mf_cuda_argument_cache_acquire_locked(
           *out_id = entry->id;
           *out_generation = entry->generation;
           *out_cached = UINT32_C(1);
+          if (context_index < MF_CUDA_OBJECT_CAPACITY) {
+            mf_arg_last_slot[context_index] = slot;
+          }
           mf_cuda_gate_unlock(&mf_cuda_global.argument_cache_gate);
-          mf_cuda_pending_refs_mark(memory_indices);
+          mf_cuda_pending_refs_mark(memory_indices, buffer_count);
           return CUDA_SUCCESS;
         }
       }
@@ -1179,6 +1230,9 @@ CUresult mf_cuda_argument_cache_acquire_locked(
     mf_cuda_gate_lock(&mf_cuda_global.argument_cache_gate);
     mf_cuda_arg_cache_mem_link_nolock(claimed_index, entry->memory_indices);
     mf_cuda_argument_cache_hash_insert_nolock(claimed_index, key_hash);
+    if (context_index < MF_CUDA_OBJECT_CAPACITY) {
+      mf_arg_last_slot[context_index] = (int32_t)claimed_index;
+    }
     mf_atomic_store_u32_release(&entry->active, MF_CUDA_CACHE_READY);
     mf_cuda_gate_unlock(&mf_cuda_global.argument_cache_gate);
     *out_cached = UINT32_C(1);
@@ -1190,7 +1244,7 @@ CUresult mf_cuda_argument_cache_acquire_locked(
     mf_cuda_gate_unlock(&mf_cuda_global.argument_cache_gate);
   }
   if (result == CUDA_SUCCESS) {
-    mf_cuda_pending_refs_mark(memory_indices);
+    mf_cuda_pending_refs_mark(memory_indices, buffer_count);
   }
   return result;
 }

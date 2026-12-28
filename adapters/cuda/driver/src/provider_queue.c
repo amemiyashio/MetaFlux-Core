@@ -109,7 +109,25 @@ static void mf_cuda_pending_release_slot(mf_cuda_pending_slot* slot, uint64_t ta
   if (close_payload != UINT32_C(0)) {
     mf_client_payload_close_v1(&slot->pending.host_payload);
   }
-  mf_cuda_pending_initialize(&slot->pending);
+  if (close_payload == UINT32_C(0) && slot->pending.kind == (uint32_t)MF_CUDA_PENDING_LAUNCH &&
+      slot->pending.host_id == UINT64_C(0) && slot->pending.host_payload.owned_fd < 0 &&
+      slot->pending.memory_count > UINT32_C(0) &&
+      slot->pending.memory_count <= MF_CUDA_LAUNCH_BUFFER_CAPACITY) {
+    const uint32_t mc = slot->pending.memory_count;
+    for (uint32_t mi = UINT32_C(0); mi < mc; ++mi) {
+      slot->pending.memory_indices[mi] = MF_CUDA_INDEX_NONE;
+    }
+    slot->pending.argument_id = UINT64_C(0);
+    slot->pending.argument_generation = UINT64_C(0);
+    slot->pending.request_id = UINT64_C(0);
+    slot->pending.kind = (uint32_t)MF_CUDA_PENDING_GENERIC;
+    slot->pending.defer_error = UINT32_C(0);
+    slot->pending.argument_cached = UINT32_C(0);
+    slot->pending.synchronous = UINT32_C(0);
+    slot->pending.memory_count = UINT32_C(0);
+  } else {
+    mf_cuda_pending_initialize(&slot->pending);
+  }
   (void)memset(&slot->completion, 0, sizeof(slot->completion));
   slot->completion_result = (int32_t)CUDA_SUCCESS;
   slot->ctx_next_slot = (int16_t)-1;
@@ -878,7 +896,42 @@ CUresult mf_cuda_enqueue_locked(const mf_cuda_command* command, mf_cuda_pending*
                                       ? MF_CUDA_SUBMISSION_CDEV
                                       : MF_CUDA_SUBMISSION_UNIX;
   pending->synchronous = pending->defer_error == UINT32_C(0) ? UINT32_C(1) : UINT32_C(0);
-  slot->pending = *pending;
+  if (pending->kind == (uint32_t)MF_CUDA_PENDING_LAUNCH &&
+      pending->host_id == UINT64_C(0) && pending->host_payload.owned_fd < 0 &&
+      pending->memory_count > UINT32_C(0) &&
+      pending->memory_count <= MF_CUDA_LAUNCH_BUFFER_CAPACITY) {
+    mf_cuda_pending* dst = &slot->pending;
+    const uint32_t mc = pending->memory_count;
+    dst->host_payload.mapping = (void*)0;
+    dst->host_payload.owned_fd = -1;
+    dst->host_destination = (void*)0;
+    dst->host_byte_count = UINT64_C(0);
+    dst->host_id = UINT64_C(0);
+    dst->host_generation = UINT64_C(0);
+    dst->argument_id = pending->argument_id;
+    dst->argument_generation = pending->argument_generation;
+    dst->request_id = request_id;
+    dst->context_index = pending->context_index;
+    dst->context_generation = pending->context_generation;
+    dst->stream_index = pending->stream_index;
+    dst->stream_generation = pending->stream_generation;
+    dst->event_index = pending->event_index;
+    dst->event_generation = pending->event_generation;
+    dst->module_index = pending->module_index;
+    dst->module_generation = pending->module_generation;
+    for (uint32_t mi = UINT32_C(0); mi < mc; ++mi) {
+      dst->memory_indices[mi] = pending->memory_indices[mi];
+      dst->memory_generations[mi] = pending->memory_generations[mi];
+    }
+    dst->kind = pending->kind;
+    dst->defer_error = pending->defer_error;
+    dst->argument_cached = pending->argument_cached;
+    dst->synchronous = pending->synchronous;
+    dst->submission_transport = pending->submission_transport;
+    dst->memory_count = mc;
+  } else {
+    slot->pending = *pending;
+  }
   slot->completion_result = (int32_t)CUDA_SUCCESS;
   mf_atomic_store_u64_relaxed(&slot->request_id, request_id);
   mf_atomic_store_u64_relaxed(
@@ -1019,15 +1072,20 @@ static int mf_cuda_pending_references(const mf_cuda_pending* pending, mf_cuda_re
     return pending->event_index == index && pending->event_generation == generation;
   case MF_CUDA_REFERENCE_MODULE:
     return pending->module_index == index && pending->module_generation == generation;
-  case MF_CUDA_REFERENCE_MEMORY:
-    for (memory_index = UINT32_C(0); memory_index < MF_CUDA_LAUNCH_BUFFER_CAPACITY;
-         ++memory_index) {
+  case MF_CUDA_REFERENCE_MEMORY: {
+    const uint32_t mem_limit =
+        (pending->memory_count > UINT32_C(0) &&
+         pending->memory_count <= MF_CUDA_LAUNCH_BUFFER_CAPACITY)
+            ? pending->memory_count
+            : MF_CUDA_LAUNCH_BUFFER_CAPACITY;
+    for (memory_index = UINT32_C(0); memory_index < mem_limit; ++memory_index) {
       if (pending->memory_indices[memory_index] == index &&
           pending->memory_generations[memory_index] == generation) {
         return 1;
       }
     }
     return 0;
+  }
   }
   return 0;
 }
@@ -1905,6 +1963,12 @@ CUresult mf_cuda_memory_batch_locked(uint32_t count, const uint32_t* kinds,
       result = CUDA_ERROR_INVALID_VALUE;
       break;
     }
+    if (idx > UINT32_C(0) && kinds[idx - UINT32_C(1)] == UINT32_C(0) &&
+        ptr == pointers[idx - UINT32_C(1)]) {
+      memories[idx] = memories[idx - UINT32_C(1)];
+      offsets[idx] = offsets[idx - UINT32_C(1)];
+      continue;
+    }
     hit = mf_cuda_memory_lookup_nolock((uint64_t)ptr, UINT64_C(1), &hit_offset);
     if (hit == (mf_cuda_object*)0) {
       result = CUDA_ERROR_INVALID_VALUE;
@@ -1923,6 +1987,10 @@ CUresult mf_cuda_memory_batch_locked(uint32_t count, const uint32_t* kinds,
                                             : (const mf_cuda_object*)0;
     for (idx = UINT32_C(0); idx < count; ++idx) {
       if (kinds[idx] != UINT32_C(0)) {
+        continue;
+      }
+      if (idx > UINT32_C(0) && kinds[idx - UINT32_C(1)] == UINT32_C(0) &&
+          memories[idx] == memories[idx - UINT32_C(1)]) {
         continue;
       }
       result = mf_cuda_validate_same_device_locked(memories[idx], memories[idx]->generation,

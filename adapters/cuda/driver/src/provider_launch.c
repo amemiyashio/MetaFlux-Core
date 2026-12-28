@@ -4846,8 +4846,9 @@ static CUresult mf_cuda_submit_subphase_direct_locked(
   uint64_t arg_id = UINT64_C(0), arg_gen = UINT64_C(0), req_id = UINT64_C(0);
   uint32_t arg_cached = UINT32_C(0);
   rc = mf_cuda_argument_cache_acquire_locked(&arguments, context_index, context->generation,
-                                             mod_index, mod_rec->generation, mem_indices,
-                                             mem_gens, &arg_id, &arg_gen, &arg_cached);
+                                             mod_index, mod_rec->generation, sp->buffer_count,
+                                             mem_indices, mem_gens, &arg_id, &arg_gen,
+                                             &arg_cached);
   if (rc != CUDA_SUCCESS) {
     return rc;
   }
@@ -4867,6 +4868,7 @@ static CUresult mf_cuda_submit_subphase_direct_locked(
     pending.memory_indices[pi] = mem_indices[pi];
     pending.memory_generations[pi] = mem_gens[pi];
   }
+  pending.memory_count = sp->buffer_count;
   pending.argument_id = arg_id;
   pending.argument_generation = arg_gen;
   pending.argument_cached = arg_cached;
@@ -16729,12 +16731,16 @@ static int mf_cuda_matrix_span(uint32_t rows, uint32_t columns, uint32_t leading
   return 1;
 }
 
-static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, unsigned int grid_y,
-                                      unsigned int grid_z, unsigned int block_x,
-                                      unsigned int block_y, unsigned int block_z,
-                                      unsigned int shared_memory_bytes, CUstream stream,
-                                      void** kernel_parameters, void** extra,
-                                      uint32_t per_thread_default) {
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static CUresult mf_cuda_launch_kernel_slow(CUfunction function, unsigned int grid_x,
+                                           unsigned int grid_y, unsigned int grid_z,
+                                           unsigned int block_x, unsigned int block_y,
+                                           unsigned int block_z,
+                                           unsigned int shared_memory_bytes, CUstream stream,
+                                           void** kernel_parameters, void** extra,
+                                           uint32_t per_thread_default) {
   uint32_t context_index = 0;
   uint32_t function_index = 0;
   uint32_t parameter_index = 0;
@@ -62878,7 +62884,8 @@ daemon_launch:
     }
     result = mf_cuda_argument_cache_acquire_locked(&arguments, context_index, context->generation,
                                                    function_record->aux, module_record->generation,
-                                                   memory_indices, memory_generations, &argument_id,
+                                                   normalized_buffer_count, memory_indices,
+                                                   memory_generations, &argument_id,
                                                    &argument_generation, &argument_cached);
   }
   if (result == CUDA_SUCCESS) {
@@ -62924,6 +62931,7 @@ daemon_launch:
       pending.memory_indices[parameter_index] = memory_indices[parameter_index];
       pending.memory_generations[parameter_index] = memory_generations[parameter_index];
     }
+    pending.memory_count = normalized_buffer_count;
     pending.argument_id = argument_id;
     pending.argument_generation = argument_generation;
     pending.argument_cached = argument_cached;
@@ -62952,6 +62960,261 @@ daemon_launch:
   (void)stream_last_request;
   mf_cuda_queue_unlock();
   return result;
+}
+
+typedef struct mf_cuda_small_arg_block_4 {
+  mf_argument_block_header_v1 header;
+  mf_argument_entry_v1 entries[4];
+} mf_cuda_small_arg_block_4;
+
+_Static_assert(offsetof(mf_cuda_small_arg_block_4, entries) ==
+                   offsetof(mf_cuda_add_argument_block, entries),
+               "small 4-entry argument block header layout must match mf_cuda_add_argument_block");
+
+static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, unsigned int grid_y,
+                                      unsigned int grid_z, unsigned int block_x,
+                                      unsigned int block_y, unsigned int block_z,
+                                      unsigned int shared_memory_bytes, CUstream stream,
+                                      void** kernel_parameters, void** extra,
+                                      uint32_t per_thread_default) {
+  if (grid_x == UINT32_C(0) || grid_y == UINT32_C(0) || grid_z == UINT32_C(0) ||
+      block_x == UINT32_C(0) || block_y == UINT32_C(0) || block_z == UINT32_C(0) ||
+      kernel_parameters == (void**)0 || extra != (void**)0) {
+    return CUDA_ERROR_INVALID_VALUE;
+  }
+  /* Fast path for warm mf_route_1 f32 add/sub (alpha = +-1.0f): avoids the
+     17 KiB stack frame, 4 stack probes, 400 B pending memset, and 128 KiB hash
+     probe when the previous argument block matches. */
+  if (grid_y == UINT32_C(1) && grid_z == UINT32_C(1) && block_y == UINT32_C(1) &&
+      block_z == UINT32_C(1) && shared_memory_bytes == UINT32_C(0) &&
+      mf_cuda_adam_ph_has_any() == 0 && mf_cuda_entry_trace_enabled() == 0 &&
+      atomic_load_explicit(&mf_cuda_global.active_graph_captures, memory_order_acquire) ==
+          UINT32_C(0) &&
+      mf_cg_res.active == UINT32_C(0) && mf_lp_sc.count == UINT32_C(0)) {
+    CUresult result = mf_cuda_queue_lock(UINT32_C(0));
+    if (result != CUDA_SUCCESS) {
+      return result;
+    }
+    uint32_t context_index = UINT32_C(0);
+    uint32_t function_index = UINT32_C(0);
+    mf_cuda_object* context = (mf_cuda_object*)0;
+    mf_cuda_object* function_record = (mf_cuda_object*)0;
+    result = mf_cuda_require_locked();
+    if (result == CUDA_SUCCESS) {
+      result = mf_cuda_current_locked(&context_index, &context);
+    }
+    if (result == CUDA_SUCCESS) {
+      result = mf_cuda_lookup_token_same_device_locked(
+          (void*)function, MF_CUDA_TAG_FUNCTION, MF_CUDA_OBJECT_FUNCTION, mf_cuda_global.functions,
+          context, &function_index, &function_record);
+    }
+    if (result == CUDA_SUCCESS && mf_module_deferred[function_record->aux] != UINT8_C(0) &&
+        function_record->reserved == UINT32_C(1) &&
+        mf_function_route_cache[function_index].sub_kind == UINT8_C(1) &&
+        function_record->size == UINT64_C(4) &&
+        (function_record->owner_context == MF_CUDA_INDEX_NONE ||
+         function_record->owner_context == context_index) &&
+        kernel_parameters[0] != (void*)0 && kernel_parameters[1] != (void*)0 &&
+        kernel_parameters[2] != (void*)0) {
+      uint32_t elem_count = UINT32_C(0);
+      float alpha_float = 0.0f;
+      (void)memcpy(&elem_count, kernel_parameters[0], sizeof(elem_count));
+      (void)memcpy(&alpha_float, kernel_parameters[1], sizeof(alpha_float));
+      if (elem_count != UINT32_C(0) && (alpha_float == 1.0f || alpha_float == -1.0f) &&
+          (elem_count < UINT32_C(65536) || stream != (CUstream)0)) {
+        void** add_data_array = (void**)kernel_parameters[2];
+        CUdeviceptr ptrs_in[3] = {
+            (CUdeviceptr)(uintptr_t)add_data_array[0],
+            (CUdeviceptr)(uintptr_t)add_data_array[1],
+            (CUdeviceptr)(uintptr_t)add_data_array[2],
+        };
+        if (ptrs_in[0] != (CUdeviceptr)0 && ptrs_in[1] != (CUdeviceptr)0 &&
+            ptrs_in[2] != (CUdeviceptr)0) {
+          const int is_sub = (alpha_float == -1.0f);
+          const uint32_t op = is_sub ? MF_CLIENT_KERNEL_REQUEST_OPERATION_ELEMENTWISE_SUB_F32_V1
+                                     : MF_CLIENT_KERNEL_REQUEST_OPERATION_ELEMENTWISE_ADD_F32_V1;
+          const uint32_t mod_index = function_record->aux;
+          mf_cuda_object* module_record = &mf_cuda_global.modules[mod_index];
+          const mf_cuda_module_mat_cache_entry* mat_cache = &mf_module_mat_cache[mod_index];
+          const char* expected_name = is_sub ? "elementwise-sub-f32" : "elementwise-add-f32";
+          if (module_record->remote_id != UINT64_C(0) &&
+              mat_cache->operation == op &&
+              mat_cache->remote_id == module_record->remote_id &&
+              mat_cache->remote_generation == module_record->remote_generation &&
+              mf_module_materialized_operation[mod_index] == op &&
+              mf_module_materialized_variant[mod_index] == mat_cache->variant &&
+              mat_cache->last_op_name != (const char*)0 &&
+              strcmp(mat_cache->last_op_name, expected_name) == 0) {
+            mf_cuda_object* stream_record = (mf_cuda_object*)0;
+            uint32_t stream_index = MF_CUDA_INDEX_NONE;
+            uint32_t stream_generation = UINT32_C(0);
+            uint64_t stream_last_request = UINT64_C(0);
+            mf_cuda_object* memories[3];
+            uint64_t offsets[3];
+            CUdeviceptr resolved[3];
+            static const uint32_t kZeroKinds[3] = {0, 0, 0};
+            void* ptr_params[3] = {&ptrs_in[0], &ptrs_in[1], &ptrs_in[2]};
+            result = mf_cuda_stream_same_device_locked(stream, context_index, context,
+                                                       &stream_record);
+            if (result == CUDA_SUCCESS) {
+              result = mf_cuda_stream_scope_locked(context_index, context, stream_record,
+                                                   per_thread_default, &stream_index,
+                                                   &stream_generation, &stream_last_request);
+            }
+            if (result == CUDA_SUCCESS) {
+              result = mf_cuda_memory_batch_locked(UINT32_C(3), kZeroKinds, ptr_params,
+                                                   context_index, resolved, memories, offsets);
+            }
+            if (result == CUDA_SUCCESS) {
+              for (uint32_t pi = UINT32_C(0); pi < UINT32_C(3); ++pi) {
+                if ((offsets[pi] & UINT64_C(3)) != UINT64_C(0) ||
+                    offsets[pi] > memories[pi]->size ||
+                    (uint64_t)elem_count > ((memories[pi]->size - offsets[pi]) >> 2U)) {
+                  result = CUDA_ERROR_INVALID_VALUE;
+                  break;
+                }
+              }
+            }
+            if (result == CUDA_SUCCESS) {
+              uint8_t is_vew = mf_function_route_cache[function_index].is_vec_ew_grid;
+              if (is_vew == UINT8_C(0)) {
+                const char* fn = mf_function_names[function_index];
+                is_vew = (fn[0] != '\0' &&
+                          (strstr(fn, "vectorized_elementwise_kernel") != (char*)0 ||
+                           strstr(fn, "unrolled_elementwise_kernel") != (char*)0) &&
+                          strstr(fn, "masked_scale_kernel") == (char*)0)
+                             ? UINT8_C(2)
+                             : UINT8_C(1);
+                mf_function_route_cache[function_index].is_vec_ew_grid = is_vew;
+              }
+              if (is_vew == UINT8_C(2)) {
+                const uint64_t req_grid =
+                    ((block_x & (block_x - UINT32_C(1))) == UINT32_C(0))
+                        ? (((uint64_t)elem_count + (uint64_t)block_x - UINT64_C(1)) >>
+                           (uint32_t)__builtin_ctz(block_x))
+                        : (((uint64_t)elem_count + (uint64_t)block_x - UINT64_C(1)) /
+                           (uint64_t)block_x);
+                if (req_grid > (uint64_t)grid_x && req_grid <= UINT32_MAX) {
+                  grid_x = (unsigned int)req_grid;
+                }
+              }
+              mf_cuda_small_arg_block_4 small_args;
+              small_args.header.magic = MF_SHARED_ARGUMENT_BLOCK_MAGIC;
+              small_args.header.abi_version = MF_SHARED_DEVICE_ABI_VERSION_1;
+              small_args.header.header_size = (uint32_t)sizeof(small_args.header);
+              small_args.header.entry_size = (uint32_t)sizeof(small_args.entries[0]);
+              small_args.header.entry_count = UINT32_C(4);
+              small_args.header.flags = MF_ARGUMENT_BLOCK_FLAG_LAUNCH_DIMENSIONS_XY_V1;
+              small_args.header.total_size =
+                  (uint64_t)(sizeof(small_args.header) +
+                             UINT32_C(4) * sizeof(small_args.entries[0]));
+              small_args.header.reserved[MF_ARGUMENT_BLOCK_LAUNCH_GRID_X_INDEX_V1] =
+                  (uint64_t)grid_x;
+              small_args.header.reserved[MF_ARGUMENT_BLOCK_LAUNCH_GRID_Y_INDEX_V1] = UINT64_C(1);
+              small_args.header.reserved[MF_ARGUMENT_BLOCK_LAUNCH_BLOCK_X_INDEX_V1] =
+                  (uint64_t)block_x;
+              small_args.header.reserved[MF_ARGUMENT_BLOCK_LAUNCH_BLOCK_Y_INDEX_V1] = UINT64_C(1);
+              uint32_t buf0_flags = MF_ARGUMENT_BUFFER_WRITE;
+              if (offsets[0] == UINT64_C(0) && memories[0]->size > UINT64_C(0) &&
+                  ((uint64_t)elem_count << 2U) == memories[0]->size &&
+                  memories[1] != memories[0] && memories[2] != memories[0]) {
+                buf0_flags |= MF_ARGUMENT_BUFFER_DISCARD_V1;
+              }
+              small_args.entries[0].kind = MF_ARGUMENT_KIND_BUFFER;
+              small_args.entries[0].flags = buf0_flags;
+              small_args.entries[0].object_id = memories[0]->remote_id;
+              small_args.entries[0].object_generation = memories[0]->remote_generation;
+              small_args.entries[0].value = offsets[0];
+              small_args.entries[1].kind = MF_ARGUMENT_KIND_BUFFER;
+              small_args.entries[1].flags = MF_ARGUMENT_BUFFER_READ;
+              small_args.entries[1].object_id = memories[1]->remote_id;
+              small_args.entries[1].object_generation = memories[1]->remote_generation;
+              small_args.entries[1].value = offsets[1];
+              small_args.entries[2].kind = MF_ARGUMENT_KIND_BUFFER;
+              small_args.entries[2].flags = MF_ARGUMENT_BUFFER_READ;
+              small_args.entries[2].object_id = memories[2]->remote_id;
+              small_args.entries[2].object_generation = memories[2]->remote_generation;
+              small_args.entries[2].value = offsets[2];
+              small_args.entries[3].kind = MF_ARGUMENT_KIND_U32;
+              small_args.entries[3].flags = UINT32_C(0);
+              small_args.entries[3].object_id = UINT64_C(0);
+              small_args.entries[3].object_generation = UINT64_C(0);
+              small_args.entries[3].value = (uint64_t)elem_count;
+              uint32_t mem_indices[MF_CUDA_LAUNCH_BUFFER_CAPACITY];
+              uint32_t mem_gens[MF_CUDA_LAUNCH_BUFFER_CAPACITY];
+              for (uint32_t pi = UINT32_C(0); pi < UINT32_C(3); ++pi) {
+                mem_indices[pi] = (uint32_t)(memories[pi] - mf_cuda_global.memories);
+                mem_gens[pi] = memories[pi]->generation;
+              }
+              uint64_t arg_id = UINT64_C(0);
+              uint64_t arg_gen = UINT64_C(0);
+              uint32_t arg_cached = UINT32_C(0);
+              result = mf_cuda_argument_cache_acquire_locked(
+                  (const mf_cuda_add_argument_block*)&small_args, context_index,
+                  context->generation, mod_index, module_record->generation, UINT32_C(3),
+                  mem_indices, mem_gens, &arg_id, &arg_gen, &arg_cached);
+              if (result == CUDA_SUCCESS) {
+                mf_cuda_command command = {MF_CUDA_COMMAND_LAUNCH,
+                                           module_record->remote_id,
+                                           {module_record->remote_generation,
+                                            function_record->remote_id, arg_id, arg_gen},
+                                           UINT32_C(0)};
+                mf_cuda_pending pending;
+                pending.host_payload.mapping = (void*)0;
+                pending.host_payload.owned_fd = -1;
+                pending.host_id = UINT64_C(0);
+                pending.argument_id = arg_id;
+                pending.argument_generation = arg_gen;
+                pending.request_id = UINT64_C(0);
+                pending.context_index = context_index;
+                pending.context_generation = context->generation;
+                pending.stream_index = stream_index;
+                pending.stream_generation = stream_generation;
+                pending.event_index = MF_CUDA_INDEX_NONE;
+                pending.event_generation = UINT32_C(0);
+                pending.module_index = mod_index;
+                pending.module_generation = module_record->generation;
+                pending.memory_indices[0] = mem_indices[0];
+                pending.memory_indices[1] = mem_indices[1];
+                pending.memory_indices[2] = mem_indices[2];
+                pending.memory_generations[0] = mem_gens[0];
+                pending.memory_generations[1] = mem_gens[1];
+                pending.memory_generations[2] = mem_gens[2];
+                pending.kind = (uint32_t)MF_CUDA_PENDING_LAUNCH;
+                pending.defer_error = UINT32_C(1);
+                pending.argument_cached = arg_cached;
+                pending.synchronous = UINT32_C(0);
+                pending.submission_transport = MF_CUDA_SUBMISSION_UNIX;
+                pending.memory_count = UINT32_C(3);
+                uint64_t request_id = UINT64_C(0);
+                if (mf_atomic_load_u32_acquire(&mf_cuda_global.pending_count) >=
+                    MF_CUDA_PENDING_CAPACITY - UINT32_C(16)) {
+                  result = mf_cuda_drain_pending_below_locked(MF_CUDA_PENDING_CAPACITY -
+                                                              UINT32_C(16));
+                }
+                if (result == CUDA_SUCCESS) {
+                  result = mf_cuda_enqueue_locked(&command, &pending, &request_id);
+                }
+                if (result != CUDA_SUCCESS && request_id == UINT64_C(0) &&
+                    arg_id != UINT64_C(0) && arg_cached == UINT32_C(0)) {
+                  (void)mf_cuda_control_locked(MF_CLIENT_CONTROL_ARGUMENT_BLOCK_RELEASE_V1,
+                                               UINT16_C(0), arg_id, arg_gen, (const void*)0,
+                                               UINT64_C(0), (uint64_t*)0, (uint64_t*)0);
+                }
+              }
+            }
+            (void)stream_last_request;
+            mf_cuda_queue_unlock();
+            return result;
+          }
+        }
+      }
+    }
+    mf_cuda_queue_unlock();
+  }
+  return mf_cuda_launch_kernel_slow(function, grid_x, grid_y, grid_z, block_x, block_y, block_z,
+                                    shared_memory_bytes, stream, kernel_parameters, extra,
+                                    per_thread_default);
 }
 
 CUresult cuLaunchKernel_ptsz(CUfunction function, unsigned int grid_x, unsigned int grid_y,

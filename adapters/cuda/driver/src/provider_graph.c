@@ -1135,8 +1135,8 @@ static CUresult mf_cuda_graph_replay_launch_nodes(const mf_cuda_graph_node_t* no
     }
     result = mf_cuda_argument_cache_acquire_locked(
         &launch->arguments, context_index, context->generation, launch->module_index,
-        launch->module_generation, launch->memory_indices, launch->memory_generations,
-        &argument_id, &argument_generation, &argument_cached);
+        launch->module_generation, launch->buffer_count, launch->memory_indices,
+        launch->memory_generations, &argument_id, &argument_generation, &argument_cached);
     if (result != CUDA_SUCCESS) {
       break;
     }
