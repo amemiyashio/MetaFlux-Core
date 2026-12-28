@@ -2579,7 +2579,7 @@ static uint32_t mf_cast_16b_upgrade_vec4(int f32_to_16b, uint32_t elem_count,
                                          const mf_cuda_object* m1, uint64_t o1,
                                          uint64_t* flags_io, uint32_t* grid_x_io,
                                          uint32_t block_x) {
-  if ((*flags_io & UINT64_C(0x7e)) != UINT64_C(0) || elem_count == UINT32_C(0) ||
+  if ((*flags_io & UINT64_C(0x3fe)) != UINT64_C(0) || elem_count == UINT32_C(0) ||
       block_x == UINT32_C(0)) {
     return UINT32_C(1);
   }
@@ -30611,25 +30611,53 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
             mf_cuda_memory_locked((CUdeviceptr)c_src, (size_t)b16, &m_src, &off_src) ==
                 CUDA_SUCCESS &&
             (off_src & UINT64_C(1)) == UINT64_C(0)) {
+          const uint64_t dst_al16 = c_dst & ~UINT64_C(15);
+          const uint32_t dst_off16 = (uint32_t)((c_dst & UINT64_C(15)) >> 1U);
+          const uint32_t dst_span_elems = n_c16 + dst_off16;
+          const uint64_t d16_al_b = (uint64_t)dst_span_elems * UINT64_C(2);
+          const uint64_t d16_al_b4 = (d16_al_b + UINT64_C(3)) & ~UINT64_C(3);
           const int dst_a4 = (need_al_dst == 0 && (off_dst & UINT64_C(3)) == UINT64_C(0)) ? 1 : 0;
+          const int dst_al_ok =
+              (dst_al16 >= m_dst->address && off_dst >= (uint64_t)dst_off16 * UINT64_C(2) &&
+               mf_buf_aligned(m_dst, dst_al16 - m_dst->address, UINT64_C(16)) != 0)
+                  ? 1
+                  : 0;
           const int src_al_ok =
               (src_al16 >= m_src->address && off_src >= (uint64_t)x_off16 * UINT64_C(2) &&
                mf_buf_aligned(m_src, src_al16 - m_src->address, UINT64_C(16)) != 0)
                   ? 1
                   : 0;
-          if (dst_a4 != 0 && src_al_ok != 0 &&
-              mf_adam_ranges_overlap(c_dst, b16, src_al16, s16_al_b) == 0) {
-            /* Direct 1-launch f16 <-> bf16 conversion via bit 6 (0x40), aligned or 2B-aligned
-               src (x_off16 in bits[5:3] + vec8 for 16B-aligned dst, scalar for 4B-aligned dst). */
+          const int direct_dst_off =
+              (dst_off16 != UINT32_C(0) && dst_al_ok != 0 && src_al_ok != 0 &&
+               mf_adam_ranges_overlap(dst_al16, d16_al_b4, src_al16, s16_al_b) == 0)
+                  ? 1
+                  : 0;
+          const int direct_dst_a4 =
+              (direct_dst_off == 0 && dst_a4 != 0 && src_al_ok != 0 &&
+               mf_adam_ranges_overlap(c_dst, b16, src_al16, s16_al_b) == 0)
+                  ? 1
+                  : 0;
+          if (direct_dst_a4 != 0 || direct_dst_off != 0) {
+            /* Direct 1-launch f16 <-> bf16 conversion via bit 6 (0x40):
+               - unaligned dst (dst_off16 in 1..7, incl. +4/+8/+12B to avoid Vulkan's 16B SSBO
+                 offset staging fallback): bits[9:7] + x_off16 in bits[5:3] + vec8 (16B-aligned
+                 v4i interior stores + OpAtomicAnd/Or boundary updates);
+               - 16B-aligned dst (dst_off16 == 0, or dst_al16 fallback for 4B-aligned dst):
+                 x_off16 in bits[5:3] (+ vec8 for 16B-aligned dst, scalar for 4B-aligned dst). */
+            const uint64_t eff_dst = direct_dst_off != 0 ? dst_al16 : c_dst;
+            const uint64_t eff_dst_off = direct_dst_off != 0 ? (dst_al16 - m_dst->address) : off_dst;
+            const uint32_t eff_dst_elems = direct_dst_off != 0 ? dst_span_elems : n_c16;
+            const uint32_t eff_out_rd = direct_dst_off != 0 ? UINT32_C(1) : UINT32_C(0);
+            const uint32_t eff_ov_all = direct_dst_off != 0 ? UINT32_C(0) : UINT32_C(1);
             CUresult lrc = CUDA_SUCCESS;
             if (mf_adam_ph_has_lazy() != 0) {
               mf_cuda_object* mr[2] = {m_dst, m_src};
-              uint64_t or_[2] = {off_dst, src_al16 - m_src->address};
+              uint64_t or_[2] = {eff_dst_off, src_al16 - m_src->address};
               const uint32_t kr[2] = {0, 0};
-              const uint32_t rr[2] = {n_c16, span_elems};
+              const uint32_t rr[2] = {eff_dst_elems, span_elems};
               lrc = mf_adam_ph_check_lazy_for_launch_locked(
                   context_index, context, UINT32_C(2), kr, mr, or_, rr, n_c16, UINT32_C(2),
-                  UINT32_C(2), UINT32_C(1), UINT32_C(0), UINT32_C(1), function_record->aux);
+                  UINT32_C(2), UINT32_C(1), eff_out_rd, eff_ov_all, function_record->aux);
             }
             if (lrc != CUDA_SUCCESS) {
               mf_cuda_queue_unlock();
@@ -30637,7 +30665,10 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
             }
             uint64_t c16_flags = UINT64_C(0x40) | (uint64_t)src_is_bf16;
             uint32_t c16_gx = (n_c16 + UINT32_C(127)) / UINT32_C(128);
-            if (x_off16 != UINT32_C(0)) {
+            if (direct_dst_off != 0) {
+              c16_flags |= ((uint64_t)x_off16 << 3U) | ((uint64_t)dst_off16 << 7U) | UINT64_C(0x4);
+              c16_gx = (n_c16 + UINT32_C(1023)) / UINT32_C(1024);
+            } else if (x_off16 != UINT32_C(0)) {
               c16_flags |= (uint64_t)x_off16 << 3U;
               if (((c_dst | off_dst) & UINT64_C(15)) == UINT64_C(0)) {
                 c16_flags |= UINT64_C(0x4);
@@ -30653,13 +30684,15 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
               c16_gx = ((n_c16 >> 2U) + UINT32_C(127)) / UINT32_C(128);
             }
             mf_subphase_step sp_d16;
-            mf_subphase_init_cast_16b_to_f32(&sp_d16, c_dst, src_al16, n_c16, src_is_bf16);
+            mf_subphase_init_cast_16b_to_f32(&sp_d16, eff_dst, src_al16, n_c16, src_is_bf16);
             sp_d16.out_elem_size = UINT32_C(2);
             sp_d16.in_elem_size = UINT32_C(2);
+            sp_d16.buf_elems[0] = eff_dst_elems;
             sp_d16.buf_elems[1] = span_elems;
             sp_d16.scalars[3] = c16_flags;
             sp_d16.grid_x = c16_gx;
-            sp_d16.overwrite_all_mask = UINT32_C(1);
+            sp_d16.output_read = eff_out_rd;
+            sp_d16.overwrite_all_mask = eff_ov_all;
             const uint32_t mod_gen_d16 = mf_cuda_global.modules[function_record->aux].generation;
             mf_adam_mod_snapshot snap_d16;
             mf_adam_mod_save(&snap_d16, function_record->aux);
@@ -30683,6 +30716,7 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
           CUdeviceptr sc_base = (CUdeviceptr)0;
           if ((need_al_dst == 0 || (c_dst & ~UINT64_C(3)) >= m_dst->address) &&
               (need_al_src == 0 || (c_src & ~UINT64_C(3)) >= m_src->address) &&
+              m_dst->remote_id != UINT64_C(0) && m_src->remote_id != UINT64_C(0) &&
               mf_cuda_bn_scratch_locked(context_index, context, sc_tot, &sc_base) == CUDA_SUCCESS &&
               mf_cuda_memory_locked(sc_base, sc_tot, &m_sc, &off_sc) == CUDA_SUCCESS &&
               (((uint64_t)sc_base | off_sc) & UINT64_C(15)) == UINT64_C(0) &&
@@ -31735,16 +31769,22 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
       }
     mf_route_33_plain_cast:
       if (normalized_element_count <= UINT32_MAX / UINT32_C(4) &&
-          ((uint64_t)normalized_pointers[0] & UINT64_C(3)) != UINT64_C(0) &&
+          ((uint64_t)normalized_pointers[0] & UINT64_C(15)) != UINT64_C(0) &&
           ((uint64_t)normalized_pointers[0] & UINT64_C(1)) == UINT64_C(0) &&
           ((uint64_t)normalized_pointers[1] & UINT64_C(3)) == UINT64_C(0)) {
-        /* 2B-aligned f32 -> 16b cast (e.g. dst[1:1+n].copy_(f32)): cast into 256B-aligned
-           scratch via general-cast-f32-to-16b (capped at 16 MiB chunks when non-overlapping),
-           then write back at byte offset dst & 3 via mode 8 preserving neighbor bytes. */
+        /* Non-16B-aligned dst f32 -> 16b cast (dst_off16 in 1..7, incl. +4/+8/+12B to avoid
+           Vulkan's 16B SSBO offset staging fallback): prefer direct 1-launch bits[9:7] dst_off16
+           (vec8 for 16B-aligned src, scalar atomic for 4B-aligned src); fall back to B185
+           scratch + mode 8 for 2B-aligned overlap/underflow, or aligned flags for 4B-aligned. */
         const uint64_t c_dst = (uint64_t)normalized_pointers[0];
         const uint64_t c_src = (uint64_t)normalized_pointers[1];
         const uint64_t d16_b = (uint64_t)normalized_element_count * UINT64_C(2);
         const uint64_t s32_b = (uint64_t)normalized_element_count * UINT64_C(4);
+        const uint64_t dst_al16 = c_dst & ~UINT64_C(15);
+        const uint32_t dst_off16 = (uint32_t)((c_dst & UINT64_C(15)) >> 1U);
+        const uint32_t dst_span_elems = normalized_element_count + dst_off16;
+        const uint64_t d16_al_b = (uint64_t)dst_span_elems * UINT64_C(2);
+        const uint64_t d16_al_b4 = (d16_al_b + UINT64_C(3)) & ~UINT64_C(3);
         const uint32_t max_m8 = UINT32_C(65535) * UINT32_C(128);
         const int c_ov = mf_adam_ranges_overlap(c_dst, d16_b, c_src, s32_b);
         const uint32_t sc_elems =
@@ -31760,15 +31800,69 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
         if (mf_cuda_memory_locked((CUdeviceptr)c_dst, (size_t)d16_b, &m_dst, &off_dst) ==
                 CUDA_SUCCESS &&
             (off_dst & UINT64_C(1)) == UINT64_C(0) &&
-            (c_dst & ~UINT64_C(3)) >= m_dst->address &&
             mf_cuda_memory_locked((CUdeviceptr)c_src, (size_t)s32_b, &m_src, &off_src) ==
                 CUDA_SUCCESS &&
-            (off_src & UINT64_C(3)) == UINT64_C(0) &&
-            mf_cuda_bn_scratch_locked(context_index, context, sc_b, &sc_u8) == CUDA_SUCCESS &&
-            mf_cuda_memory_locked(sc_u8, sc_b, &m_sc, &off_sc) == CUDA_SUCCESS &&
-            (((uint64_t)sc_u8 | off_sc) & UINT64_C(15)) == UINT64_C(0) &&
-            mf_adam_ranges_overlap((uint64_t)sc_u8, (uint64_t)sc_b, c_dst, d16_b) == 0 &&
-            mf_adam_ranges_overlap((uint64_t)sc_u8, (uint64_t)sc_b, c_src, s32_b) == 0) {
+            (off_src & UINT64_C(3)) == UINT64_C(0)) {
+          if (dst_off16 != UINT32_C(0) && dst_al16 >= m_dst->address &&
+              off_dst >= (uint64_t)dst_off16 * UINT64_C(2) &&
+              mf_buf_aligned(m_dst, dst_al16 - m_dst->address, UINT64_C(16)) != 0 &&
+              mf_adam_ranges_overlap(dst_al16, d16_al_b4, c_src, s32_b) == 0) {
+            /* Direct 1-launch unaligned f32 -> 16b cast via bits[9:7] dst_off16 (vec8 for
+               16B-aligned src, scalar atomic for 4B-aligned src). */
+            const int src_a16 =
+                (((c_src | off_src) & UINT64_C(15)) == UINT64_C(0) &&
+                 mf_buf_aligned(m_src, off_src, UINT64_C(16)) != 0)
+                    ? 1
+                    : 0;
+            normalized_pointers[0] = (CUdeviceptr)dst_al16;
+            normalized_pointers[1] = (CUdeviceptr)c_src;
+            normalized_parameters[0] = &normalized_pointers[0];
+            normalized_parameters[1] = &normalized_pointers[1];
+            normalized_buffer_count = UINT32_C(2);
+            normalized_write_mask = UINT32_C(1);
+            normalized_output_read = UINT32_C(1);
+            normalized_overwrite_all_mask = UINT32_C(0);
+            normalized_output_element_size = UINT32_C(2);
+            normalized_input_element_size = UINT32_C(4);
+            normalized_buffer_element_counts[0] = dst_span_elems;
+            normalized_buffer_element_counts[1] = normalized_element_count;
+            normalized_element_count_index = UINT32_C(2);
+            normalized_kinds[2] = MF_CUDA_NORMALIZED_KIND_U32;
+            normalized_scalars[2] = (uint64_t)normalized_element_count;
+            normalized_parameters[2] = &normalized_scalars[2];
+            normalized_kinds[3] = MF_CUDA_NORMALIZED_KIND_U32;
+            normalized_scalars[3] = (is_bf16_cast ? UINT64_C(1) : UINT64_C(0)) |
+                                    ((uint64_t)dst_off16 << 7U) |
+                                    (src_a16 != 0 ? UINT64_C(0x4) : UINT64_C(0));
+            normalized_parameters[3] = &normalized_scalars[3];
+            normalized_entry_total = UINT32_C(4);
+            block_x = UINT32_C(128);
+            block_y = UINT32_C(1);
+            grid_x = src_a16 != 0
+                         ? (normalized_element_count + UINT32_C(1023)) / UINT32_C(1024)
+                         : (normalized_element_count + UINT32_C(127)) / UINT32_C(128);
+            grid_y = UINT32_C(1);
+            shared_memory_bytes = UINT32_C(0);
+            module_record = &mf_cuda_global.modules[function_record->aux];
+            result = mf_cuda_materialize_pytorch_baseline_locked(
+                module_record, MF_CLIENT_KERNEL_REQUEST_OPERATION_CAST_TO_F32_V1,
+                mf_pytorch_baseline_general_cast_f32_to_16b_ptx,
+                sizeof(mf_pytorch_baseline_general_cast_f32_to_16b_ptx) - 1U,
+                "general-cast-f32-to-16b");
+            if (result != CUDA_SUCCESS) {
+              mf_cuda_queue_unlock();
+              return result;
+            }
+            kernel_parameters = normalized_parameters;
+            goto daemon_launch;
+          }
+          if ((c_dst & UINT64_C(3)) != UINT64_C(0) && (c_dst & ~UINT64_C(3)) >= m_dst->address &&
+              m_dst->remote_id != UINT64_C(0) && m_src->remote_id != UINT64_C(0) &&
+              mf_cuda_bn_scratch_locked(context_index, context, sc_b, &sc_u8) == CUDA_SUCCESS &&
+              mf_cuda_memory_locked(sc_u8, sc_b, &m_sc, &off_sc) == CUDA_SUCCESS &&
+              (((uint64_t)sc_u8 | off_sc) & UINT64_C(15)) == UINT64_C(0) &&
+              mf_adam_ranges_overlap((uint64_t)sc_u8, (uint64_t)sc_b, c_dst, d16_b) == 0 &&
+              mf_adam_ranges_overlap((uint64_t)sc_u8, (uint64_t)sc_b, c_src, s32_b) == 0) {
           CUresult lrc = CUDA_SUCCESS;
           if (mf_adam_ph_has_lazy() != 0) {
             mf_cuda_object* mr[2] = {m_dst, m_src};
@@ -31870,6 +31964,7 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
           mf_adam_mod_restore(&snap_u8);
           mf_cuda_queue_unlock();
           return c_rc;
+          }
         }
       }
       normalized_parameters[0] = &normalized_pointers[0];
@@ -61781,7 +61876,9 @@ daemon_launch:
         }
       } else if ((vkind == UINT8_C(5) || vkind == UINT8_C(6)) &&
                  normalized_buffer_count == UINT32_C(2) && normalized_entry_total == UINT32_C(4)) {
-        if (vkind == UINT8_C(6) && (normalized_scalars[3] & UINT64_C(0x38)) != UINT64_C(0)) {
+        const uint64_t off_mask =
+            (vkind == UINT8_C(6)) ? UINT64_C(0x3b8) : UINT64_C(0x380);
+        if ((normalized_scalars[3] & off_mask) != UINT64_C(0)) {
           if ((normalized_scalars[3] & UINT64_C(0x4)) != UINT64_C(0)) {
             vec_width = UINT32_C(8);
           }
@@ -61843,7 +61940,8 @@ daemon_launch:
         }
       }
       if (vec_width > UINT32_C(1) && vkind != UINT8_C(10) && vkind != UINT8_C(13) &&
-          !(vkind == UINT8_C(6) && (normalized_scalars[3] & UINT64_C(0x38)) != UINT64_C(0))) {
+          !((vkind == UINT8_C(5) && (normalized_scalars[3] & UINT64_C(0x380)) != UINT64_C(0)) ||
+            (vkind == UINT8_C(6) && (normalized_scalars[3] & UINT64_C(0x3b8)) != UINT64_C(0)))) {
         const uint64_t vec_elems = (uint64_t)element_count / (uint64_t)vec_width;
         const uint64_t vec_grid =
             (vec_elems + (uint64_t)block_x - UINT64_C(1)) / (uint64_t)block_x;
