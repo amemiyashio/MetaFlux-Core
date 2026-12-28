@@ -857,7 +857,7 @@ struct CompletedSpill final {
 // BEFORE calling NvmeTierSupervisor::put_tensor(); zero lock nesting with NvmePrefetcher::mu_.
 class NvmeSpiller final {
 public:
-  static constexpr std::size_t kMaxSlots = 128U;
+  static constexpr std::size_t kMaxSlots = 256U;
   static constexpr std::uint64_t kMaxQueuedSpillBytes =
       UINT64_C(2048) * UINT64_C(1024) * UINT64_C(1024);
   static constexpr std::size_t kWorkerCount = 6U;
