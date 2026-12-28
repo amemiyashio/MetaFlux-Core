@@ -71,9 +71,24 @@ void pack_buffer_arg(std::uint8_t* rec, std::uint32_t access_hint, mf_backend_me
   std::memcpy(rec + 40U, &byte_range, sizeof(byte_range));
 }
 
+void pack_scalar_arg(std::uint8_t* rec, std::uint32_t size_bytes, std::uint64_t val) noexcept {
+  const std::uint32_t kind = 0U;
+  const std::uint32_t zero32 = 0U;
+  const std::uint64_t zero64 = 0U;
+  std::memcpy(rec + 0U, &kind, sizeof(kind));
+  std::memcpy(rec + 4U, &zero32, sizeof(zero32));
+  std::memcpy(rec + 8U, &size_bytes, sizeof(size_bytes));
+  std::memcpy(rec + 12U, &zero32, sizeof(zero32));
+  std::memcpy(rec + 16U, &zero64, sizeof(zero64));
+  std::memcpy(rec + 24U, &val, sizeof(val));
+  std::memcpy(rec + 32U, &zero64, sizeof(zero64));
+  std::memcpy(rec + 40U, &zero64, sizeof(zero64));
+}
+
 bool binding_is_aliased_with_read(std::uint32_t binding, std::uint32_t argument_count,
                                   const std::array<std::uint8_t, kMaxBindingArguments>& roles,
                                   const std::array<std::uint8_t, kMaxBindingArguments>& sources,
+                                  std::uint32_t push_constant_mask,
                                   std::span<const VulkanLaunchBuffer> buffers) noexcept {
   const std::uint8_t write_src = sources[binding];
   if (write_src >= buffers.size() || !buffers[write_src].bytes || !buffers[write_src].size_bytes) {
@@ -82,7 +97,8 @@ bool binding_is_aliased_with_read(std::uint32_t binding, std::uint32_t argument_
   const std::uintptr_t w_start = reinterpret_cast<std::uintptr_t>(buffers[write_src].bytes);
   const std::uintptr_t w_end = w_start + buffers[write_src].size_bytes;
   for (std::uint32_t other = 0U; other < argument_count; ++other) {
-    if (other == binding || roles[other] == kBindingRoleWrite) {
+    if (other == binding || roles[other] == kBindingRoleWrite ||
+        (push_constant_mask & (1U << other)) != 0U) {
       continue;
     }
     const std::uint8_t other_src = sources[other];
@@ -999,9 +1015,18 @@ std::unique_ptr<VulkanKernelModule> VulkanExecutionRoute::prepare(const VulkanPr
     return nullptr;
   }
 
+  const auto& refl = state.lowered.reflection;
+  if (refl.push_constant_bytes > 128U || (refl.push_constant_bytes & 3U) != 0U ||
+      (refl.push_constant_bytes > 0U &&
+       (refl.push_constant_mask == 0U || refl.ssbo_binding_count > state.argument_count))) {
+    diagnostic = "vulkan lowering: invalid push-constant reflection";
+    return nullptr;
+  }
+
   // Wrap lowered SPIR-V + entry_point in MFSPV2 (Wave32 required subgroup size for
   // CooperativeMatrixKHR and direct SPIR-V 1.6 compute kernels, unlocking RDNA3 Wave32
-  // WMMA and VOPD dual-issue FP32) or MFSPV1 envelope for platform/vulkan-uni.
+  // WMMA and VOPD dual-issue FP32, and/or inline push constants) or MFSPV1 envelope
+  // for platform/vulkan-uni.
   const auto name_len = static_cast<std::uint32_t>(state.lowered.entry_point.size());
   const std::size_t spv_bytes = state.lowered.spirv_binary.size() * sizeof(std::uint32_t);
   const bool is_spv_16 =
@@ -1010,7 +1035,7 @@ std::unique_ptr<VulkanKernelModule> VulkanExecutionRoute::prepare(const VulkanPr
                             state_->profile.subgroup_size_min <= 32U &&
                             state_->profile.subgroup_size_max >= 32U;
   std::vector<std::uint8_t> envelope;
-  if (needs_wave32) {
+  if (needs_wave32 || refl.push_constant_bytes > 0U) {
     struct Spv2Header {
       std::uint8_t magic[8];
       std::uint32_t mode;
@@ -1022,9 +1047,10 @@ std::unique_ptr<VulkanKernelModule> VulkanExecutionRoute::prepare(const VulkanPr
     } hdr{};
     std::memcpy(hdr.magic, kSpv2Magic, sizeof(hdr.magic));
     hdr.mode = kSpv2ModeSsboPushDesc;
-    hdr.required_subgroup_size = 32U;
-    hdr.push_constant_bytes = 0U;
-    hdr.ssbo_binding_count = state.argument_count;
+    hdr.required_subgroup_size = needs_wave32 ? 32U : 0U;
+    hdr.push_constant_bytes = refl.push_constant_bytes;
+    hdr.ssbo_binding_count =
+        refl.push_constant_bytes > 0U ? refl.ssbo_binding_count : state.argument_count;
     hdr.entry_name_len = name_len;
     hdr.spec_const_count = 0U;
     const std::size_t padded_name = (static_cast<std::size_t>(name_len) + 3U) & ~std::size_t{3U};
@@ -1213,12 +1239,14 @@ bool VulkanExecutionRoute::submit_async(VulkanKernelModule& module,
     return false;
   }
 
-  const auto& sources = state.lowered.reflection.argument_sources;
-  const auto& roles = state.lowered.reflection.argument_roles;
+  const auto& refl = state.lowered.reflection;
+  const auto& sources = refl.argument_sources;
+  const auto& roles = refl.argument_roles;
+  const std::uint32_t push_mask = refl.push_constant_bytes > 0U ? refl.push_constant_mask : 0U;
   alignas(8) std::array<std::uint8_t, kMaxBindingArguments * kPackedArgRecordSize> packed_args;
   std::array<std::int16_t, kMaxBindingArguments> touched_scalar_slots;
   std::uint32_t touched_scalar_count = 0U;
-  const std::uint32_t scalar_epoch = state_->next_scalar_cache_epoch_locked();
+  std::uint32_t scalar_epoch = 0U;
   const std::uint32_t scalar_frame = ev_slot;
   std::uint64_t direct_inc = 0U;
   std::uint64_t staged_inc = 0U;
@@ -1237,6 +1265,30 @@ bool VulkanExecutionRoute::submit_async(VulkanKernelModule& module,
         diagnostic = "vulkan async submit: invalid buffer view";
         return false;
       }
+      if ((push_mask & (1U << binding)) != 0U) {
+        const std::uint32_t expected_sz = refl.push_constant_sizes[binding];
+        if (roles[binding] != kBindingRoleScalar ||
+            (expected_sz != 4U && expected_sz != 8U) || bytes != expected_sz) {
+          diagnostic = "vulkan async submit: push-constant scalar size mismatch";
+          return false;
+        }
+        std::uint64_t val = 0U;
+        std::memcpy(&val, buffers[source].bytes, expected_sz);
+        pack_scalar_arg(packed_args.data() + binding * kPackedArgRecordSize, expected_sz, val);
+        // Zero scalar_arena/cache touch and zero descriptor write; preserve
+        // registered-vs-unregistered counter accounting for existing tests
+        // (compute_semantics.cpp:425, vulkan_worker_nvme_ooc.cpp:282).
+        mf_backend_memory_v1 direct_handle = 0U;
+        std::uint64_t direct_offset = 0U;
+        if (state_->find_direct_buffer_locked(
+                reinterpret_cast<std::uintptr_t>(buffers[source].bytes), bytes, direct_handle,
+                direct_offset)) {
+          ++direct_inc;
+        } else {
+          ++staged_inc;
+        }
+        continue;
+      }
       mf_backend_memory_v1 direct_handle = 0U;
       std::uint64_t direct_offset = 0U;
       if (state_->find_direct_buffer_locked(reinterpret_cast<std::uintptr_t>(buffers[source].bytes),
@@ -1244,7 +1296,7 @@ bool VulkanExecutionRoute::submit_async(VulkanKernelModule& module,
         const std::uint32_t access =
             (roles[binding] == kBindingRoleWrite)
                 ? (binding_is_aliased_with_read(binding, state.argument_count, roles, sources,
-                                                buffers)
+                                                push_mask, buffers)
                        ? MF_BACKEND_ARG_BUFFER_ACCESS_RW
                        : MF_BACKEND_ARG_BUFFER_ACCESS_WO)
                 : MF_BACKEND_ARG_BUFFER_ACCESS_RO;
@@ -1255,6 +1307,9 @@ bool VulkanExecutionRoute::submit_async(VulkanKernelModule& module,
       }
       if (roles[binding] != kBindingRoleWrite && bytes <= b.scalar_slot_stride &&
           b.scalar_arena != 0U && b.scalar_arena_mapped != nullptr) {
+        if (scalar_epoch == 0U) {
+          scalar_epoch = state_->next_scalar_cache_epoch_locked();
+        }
         bool copied = false;
         std::uint64_t slot_offset = state_->stage_scalar_cached_locked(
             buffers[source].bytes, bytes, scalar_epoch, touched_scalar_slots, touched_scalar_count,
@@ -1341,12 +1396,15 @@ bool VulkanExecutionRoute::submit_async_with_bda_table(
     return false;
   }
 
-  const auto& sources = state.lowered.reflection.argument_sources;
-  const auto& roles = state.lowered.reflection.argument_roles;
+  const auto& refl = state.lowered.reflection;
+  const auto& sources = refl.argument_sources;
+  const auto& roles = refl.argument_roles;
+  const std::uint32_t push_mask = refl.push_constant_bytes > 0U ? refl.push_constant_mask : 0U;
   std::array<bool, kMaxBindingArguments> has_patch{};
   for (const auto& patch : bda_patches) {
     if (patch.binding_index >= state.argument_count || patch.device_address == 0U ||
-        (patch.byte_offset % 4U) != 0U || roles[patch.binding_index] == kBindingRoleWrite) {
+        (patch.byte_offset % 4U) != 0U || roles[patch.binding_index] == kBindingRoleWrite ||
+        (push_mask & (1U << patch.binding_index)) != 0U) {
       diagnostic = "vulkan async bda submit: invalid BDA table patch entry";
       return false;
     }
@@ -1372,7 +1430,7 @@ bool VulkanExecutionRoute::submit_async_with_bda_table(
   std::array<std::uint8_t*, kMaxBindingArguments> patched_dst;
   std::array<std::int16_t, kMaxBindingArguments> touched_scalar_slots;
   std::uint32_t touched_scalar_count = 0U;
-  const std::uint32_t scalar_epoch = state_->next_scalar_cache_epoch_locked();
+  std::uint32_t scalar_epoch = 0U;
   const std::uint32_t scalar_frame = ev_slot;
   const std::uint64_t bda_align = std::max<std::uint64_t>(256U, state_->ssbo_offset_align);
   std::uint64_t bda_slot_used = 0U;
@@ -1454,6 +1512,27 @@ bool VulkanExecutionRoute::submit_async_with_bda_table(
         ++staged_inc;
         continue;
       }
+      if ((push_mask & (1U << binding)) != 0U) {
+        const std::uint32_t expected_sz = refl.push_constant_sizes[binding];
+        if (roles[binding] != kBindingRoleScalar ||
+            (expected_sz != 4U && expected_sz != 8U) || bytes != expected_sz) {
+          diagnostic = "vulkan async bda submit: push-constant scalar size mismatch";
+          return false;
+        }
+        std::uint64_t val = 0U;
+        std::memcpy(&val, buffers[source].bytes, expected_sz);
+        pack_scalar_arg(packed_args.data() + binding * kPackedArgRecordSize, expected_sz, val);
+        mf_backend_memory_v1 direct_handle = 0U;
+        std::uint64_t direct_offset = 0U;
+        if (state_->find_direct_buffer_locked(
+                reinterpret_cast<std::uintptr_t>(buffers[source].bytes), bytes, direct_handle,
+                direct_offset)) {
+          ++direct_inc;
+        } else {
+          ++staged_inc;
+        }
+        continue;
+      }
       mf_backend_memory_v1 direct_handle = 0U;
       std::uint64_t direct_offset = 0U;
       if (state_->find_direct_buffer_locked(reinterpret_cast<std::uintptr_t>(buffers[source].bytes),
@@ -1461,7 +1540,7 @@ bool VulkanExecutionRoute::submit_async_with_bda_table(
         const std::uint32_t access =
             (roles[binding] == kBindingRoleWrite)
                 ? (binding_is_aliased_with_read(binding, state.argument_count, roles, sources,
-                                                buffers)
+                                                push_mask, buffers)
                        ? MF_BACKEND_ARG_BUFFER_ACCESS_RW
                        : MF_BACKEND_ARG_BUFFER_ACCESS_WO)
                 : MF_BACKEND_ARG_BUFFER_ACCESS_RO;
@@ -1472,6 +1551,9 @@ bool VulkanExecutionRoute::submit_async_with_bda_table(
       }
       if (roles[binding] != kBindingRoleWrite && bytes <= b.scalar_slot_stride &&
           b.scalar_arena != 0U && b.scalar_arena_mapped != nullptr) {
+        if (scalar_epoch == 0U) {
+          scalar_epoch = state_->next_scalar_cache_epoch_locked();
+        }
         bool copied = false;
         std::uint64_t slot_offset = state_->stage_scalar_cached_locked(
             buffers[source].bytes, bytes, scalar_epoch, touched_scalar_slots, touched_scalar_count,
@@ -1666,13 +1748,15 @@ std::unique_ptr<VulkanLaunch> VulkanExecutionRoute::prepare_launch(
   if (!state_->acquire_event_slot_locked(frame->event_slot, frame->event_handle, diagnostic)) {
     return nullptr;
   }
-  const auto& sources = state.lowered.reflection.argument_sources;
-  const auto& roles = state.lowered.reflection.argument_roles;
+  const auto& refl = state.lowered.reflection;
+  const auto& sources = refl.argument_sources;
+  const auto& roles = refl.argument_roles;
+  const std::uint32_t push_mask = refl.push_constant_bytes > 0U ? refl.push_constant_mask : 0U;
   frame->packed_args.resize(static_cast<std::size_t>(state.argument_count) * kPackedArgRecordSize);
   frame->skip_writeback.assign(state.argument_count, 0U);
   frame->direct_binding.assign(state.argument_count, 0U);
 
-  const std::uint32_t scalar_epoch = state_->next_scalar_cache_epoch_locked();
+  std::uint32_t scalar_epoch = 0U;
   const std::uint32_t scalar_frame = frame->event_slot;
 
   {
@@ -1689,6 +1773,30 @@ std::unique_ptr<VulkanLaunch> VulkanExecutionRoute::prepare_launch(
         diagnostic = "vulkan launch: invalid buffer view";
         return nullptr;
       }
+      if ((push_mask & (1U << binding)) != 0U) {
+        const std::uint32_t expected_sz = refl.push_constant_sizes[binding];
+        if (roles[binding] != kBindingRoleScalar ||
+            (expected_sz != 4U && expected_sz != 8U) || bytes != expected_sz) {
+          diagnostic = "vulkan launch: push-constant scalar size mismatch";
+          return nullptr;
+        }
+        std::uint64_t val = 0U;
+        std::memcpy(&val, buffers[source].bytes, expected_sz);
+        frame->direct_binding[binding] = 1U;
+        frame->skip_writeback[binding] = 1U;
+        pack_scalar_arg(frame->packed_args.data() + binding * kPackedArgRecordSize, expected_sz,
+                        val);
+        mf_backend_memory_v1 direct_handle = 0U;
+        std::uint64_t direct_offset = 0U;
+        if (state_->find_direct_buffer_locked(
+                reinterpret_cast<std::uintptr_t>(buffers[source].bytes), bytes, direct_handle,
+                direct_offset)) {
+          state_->direct_bindings.fetch_add(1U, std::memory_order_relaxed);
+        } else {
+          state_->staged_copies.fetch_add(1U, std::memory_order_relaxed);
+        }
+        continue;
+      }
       mf_backend_memory_v1 direct_handle = 0U;
       std::uint64_t direct_offset = 0U;
       if (state_->find_direct_buffer_locked(reinterpret_cast<std::uintptr_t>(buffers[source].bytes),
@@ -1699,7 +1807,7 @@ std::unique_ptr<VulkanLaunch> VulkanExecutionRoute::prepare_launch(
         const std::uint32_t access =
             (roles[binding] == kBindingRoleWrite)
                 ? (binding_is_aliased_with_read(binding, state.argument_count, roles, sources,
-                                                buffers)
+                                                push_mask, buffers)
                        ? MF_BACKEND_ARG_BUFFER_ACCESS_RW
                        : MF_BACKEND_ARG_BUFFER_ACCESS_WO)
                 : MF_BACKEND_ARG_BUFFER_ACCESS_RO;
@@ -1709,6 +1817,9 @@ std::unique_ptr<VulkanLaunch> VulkanExecutionRoute::prepare_launch(
       }
       if (roles[binding] != kBindingRoleWrite && bytes <= b.scalar_slot_stride &&
           b.scalar_arena != 0U && b.scalar_arena_mapped != nullptr) {
+        if (scalar_epoch == 0U) {
+          scalar_epoch = state_->next_scalar_cache_epoch_locked();
+        }
         bool copied = false;
         std::uint64_t slot_offset = state_->stage_scalar_cached_locked(
             buffers[source].bytes, bytes, scalar_epoch, frame->touched_scalar_slots,
