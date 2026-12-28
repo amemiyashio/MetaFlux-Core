@@ -499,6 +499,39 @@ static void mf_subphase_init_pool2d(mf_subphase_step* step, const uint64_t ptrs[
   }
 }
 
+static void mf_subphase_init_compact_pool(mf_subphase_step* step, const char* ptx, size_t ptx_size,
+                                          const char* op_name, uint32_t buf_count,
+                                          uint32_t scalar_count, uint32_t elem_count_idx,
+                                          uint32_t elem_count, uint32_t write_mask,
+                                          uint32_t output_read, uint32_t overwrite_all_mask,
+                                          const uint64_t* ptrs, const uint32_t* words,
+                                          const uint32_t* svals, uint32_t grid_x_val) {
+  (void)memset(step, 0, sizeof(*step));
+  step->operation = MF_CLIENT_KERNEL_REQUEST_OPERATION_ELEMENTWISE_ADD_F32_V1;
+  step->ptx = ptx;
+  step->ptx_size = ptx_size;
+  step->op_name = op_name;
+  step->buffer_count = buf_count;
+  step->entry_total = buf_count + scalar_count;
+  step->elem_count_idx = elem_count_idx;
+  step->elem_count = elem_count;
+  step->write_mask = write_mask;
+  step->output_read = output_read;
+  step->overwrite_all_mask = overwrite_all_mask;
+  step->out_elem_size = UINT32_C(2);
+  step->in_elem_size = UINT32_C(2);
+  step->grid_x = grid_x_val;
+  step->block_x = UINT32_C(128);
+  for (uint32_t bi = UINT32_C(0); bi < buf_count; ++bi) {
+    step->ptrs[bi] = ptrs[bi];
+    step->buf_elems[bi] = words[bi];
+  }
+  for (uint32_t si = UINT32_C(0); si < scalar_count; ++si) {
+    step->kinds[buf_count + si] = MF_CUDA_NORMALIZED_KIND_U32;
+    step->scalars[buf_count + si] = (uint64_t)svals[si];
+  }
+}
+
 typedef struct mf_tensor_info_parsed {
   uint64_t data;
   uint64_t sizes[8];
@@ -2574,12 +2607,23 @@ static int mf_buf_aligned(const mf_cuda_object* mem, uint64_t off, uint64_t alig
   return ((off & mask) == UINT64_C(0) && ((mem->address + off) & mask) == UINT64_C(0)) ? 1 : 0;
 }
 
+static int mf_split_buf_ok_locked(uint64_t ptr, uint64_t bytes, uint64_t align_bytes) {
+  mf_cuda_object* m = (mf_cuda_object*)0;
+  uint64_t off = UINT64_C(0);
+  return (ptr != UINT64_C(0) && bytes > UINT64_C(0) &&
+          mf_cuda_memory_locked((CUdeviceptr)ptr, (size_t)bytes, &m, &off) == CUDA_SUCCESS &&
+          m->remote_id != UINT64_C(0) && m->remote_generation != UINT64_C(0) &&
+          mf_buf_aligned(m, off, align_bytes) != 0)
+             ? 1
+             : 0;
+}
+
 static uint32_t mf_cast_16b_upgrade_vec4(int f32_to_16b, uint32_t elem_count,
                                          const mf_cuda_object* m0, uint64_t o0,
                                          const mf_cuda_object* m1, uint64_t o1,
                                          uint64_t* flags_io, uint32_t* grid_x_io,
                                          uint32_t block_x) {
-  if ((*flags_io & UINT64_C(0x3fe)) != UINT64_C(0) || elem_count == UINT32_C(0) ||
+  if ((*flags_io & UINT64_C(0xffe)) != UINT64_C(0) || elem_count == UINT32_C(0) ||
       block_x == UINT32_C(0)) {
     return UINT32_C(1);
   }
@@ -3084,6 +3128,18 @@ static CUresult mf_cuda_materialize_pytorch_baseline_locked(mf_cuda_object* modu
     materialized_variant = UINT32_C(63);
   } else if (strcmp(operation_name, "general-fmha-bwd-coopmat-d64-dkv") == 0) {
     materialized_variant = UINT32_C(64);
+  } else if (strcmp(operation_name, "general-dwconv2d-3x3s1-fwd-bwdin") == 0) {
+    materialized_variant = UINT32_C(65);
+  } else if (strcmp(operation_name, "general-dwconv2d-3x3s1-bwdwt") == 0) {
+    materialized_variant = UINT32_C(66);
+  } else if (strcmp(operation_name, "general-maxpool2d-3x3s2-fwd") == 0) {
+    materialized_variant = UINT32_C(67);
+  } else if (strcmp(operation_name, "general-maxpool2d-3x3s2-bwd") == 0) {
+    materialized_variant = UINT32_C(68);
+  } else if (strcmp(operation_name, "general-avgpool2d-3x3s2-fwd") == 0) {
+    materialized_variant = UINT32_C(69);
+  } else if (strcmp(operation_name, "general-avgpool2d-3x3s2-bwd") == 0) {
+    materialized_variant = UINT32_C(70);
   }
   if (module_record->remote_id != UINT64_C(0) && module_record->remote_generation != UINT64_C(0) &&
       mf_module_materialized_operation[module_index] == operation &&
@@ -31841,13 +31897,17 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
       }
     mf_route_33_plain_cast:
       if (normalized_element_count <= UINT32_MAX / UINT32_C(4) &&
-          ((uint64_t)normalized_pointers[0] & UINT64_C(15)) != UINT64_C(0) &&
+          (((uint64_t)normalized_pointers[0] & UINT64_C(15)) != UINT64_C(0) ||
+           ((uint64_t)normalized_pointers[1] & UINT64_C(15)) != UINT64_C(0)) &&
           ((uint64_t)normalized_pointers[0] & UINT64_C(1)) == UINT64_C(0) &&
           ((uint64_t)normalized_pointers[1] & UINT64_C(3)) == UINT64_C(0)) {
-        /* Non-16B-aligned dst f32 -> 16b cast (dst_off16 in 1..7, incl. +4/+8/+12B to avoid
-           Vulkan's 16B SSBO offset staging fallback): prefer direct 1-launch bits[9:7] dst_off16
-           (vec8 for 16B-aligned src, scalar atomic for 4B-aligned src); fall back to B185
-           scratch + mode 8 for 2B-aligned overlap/underflow, or aligned flags for 4B-aligned. */
+        /* Non-16B-aligned dst and/or src f32 -> 16b cast (x_off32 in 0..3, dst_off16 in 0..7):
+           - x_off32 in 1..3 (dst_off16 in 0..7): direct 1-launch bits[11:10]=x_off32 +
+             bits[9:7]=dst_off16 + bit1=vec4 (beat vec8 18/18 in B188), arg1=src&~15ULL.
+           - x_off32 == 0, dst_off16 in 1..7: direct 1-launch bits[9:7]=dst_off16 (vec8 for
+             16B-aligned src, scalar atomic fallback when src_al_ok fails or overlaps src_al16).
+           - Fall back to B185 scratch + mode 8 for 2B-aligned overlap/underflow, or aligned
+             flags for 4B-aligned dst / 16B-aligned dst overlap. */
         const uint64_t c_dst = (uint64_t)normalized_pointers[0];
         const uint64_t c_src = (uint64_t)normalized_pointers[1];
         const uint64_t d16_b = (uint64_t)normalized_element_count * UINT64_C(2);
@@ -31857,6 +31917,10 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
         const uint32_t dst_span_elems = normalized_element_count + dst_off16;
         const uint64_t d16_al_b = (uint64_t)dst_span_elems * UINT64_C(2);
         const uint64_t d16_al_b4 = (d16_al_b + UINT64_C(3)) & ~UINT64_C(3);
+        const uint64_t src_al16 = c_src & ~UINT64_C(15);
+        const uint32_t x_off32 = (uint32_t)((c_src & UINT64_C(15)) >> 2U);
+        const uint32_t src_span_elems = normalized_element_count + x_off32;
+        const uint64_t s32_al_b = (uint64_t)src_span_elems * UINT64_C(4);
         const uint32_t max_m8 = UINT32_C(65535) * UINT32_C(128);
         const int c_ov = mf_adam_ranges_overlap(c_dst, d16_b, c_src, s32_b);
         const uint32_t sc_elems =
@@ -31875,19 +31939,33 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
             mf_cuda_memory_locked((CUdeviceptr)c_src, (size_t)s32_b, &m_src, &off_src) ==
                 CUDA_SUCCESS &&
             (off_src & UINT64_C(3)) == UINT64_C(0)) {
-          if (dst_off16 != UINT32_C(0) && dst_al16 >= m_dst->address &&
-              off_dst >= (uint64_t)dst_off16 * UINT64_C(2) &&
-              mf_buf_aligned(m_dst, dst_al16 - m_dst->address, UINT64_C(16)) != 0 &&
-              mf_adam_ranges_overlap(dst_al16, d16_al_b4, c_src, s32_b) == 0) {
-            /* Direct 1-launch unaligned f32 -> 16b cast via bits[9:7] dst_off16 (vec8 for
-               16B-aligned src, scalar atomic for 4B-aligned src). */
+          const int dst_al_ok =
+              (dst_al16 >= m_dst->address && off_dst >= (uint64_t)dst_off16 * UINT64_C(2) &&
+               mf_buf_aligned(m_dst, dst_al16 - m_dst->address, UINT64_C(16)) != 0)
+                  ? 1
+                  : 0;
+          const int src_al_ok =
+              (src_al16 >= m_src->address && off_src >= (uint64_t)x_off32 * UINT64_C(4) &&
+               mf_buf_aligned(m_src, src_al16 - m_src->address, UINT64_C(16)) != 0)
+                  ? 1
+                  : 0;
+          const int direct_x_off32 =
+              (x_off32 != UINT32_C(0) && dst_al_ok != 0 && src_al_ok != 0 &&
+               m_dst->remote_id != UINT64_C(0) && m_src->remote_id != UINT64_C(0) &&
+               mf_adam_ranges_overlap(dst_al16, d16_al_b4, src_al16, s32_al_b) == 0)
+                  ? 1
+                  : 0;
+          if (direct_x_off32 != 0 ||
+              (dst_off16 != UINT32_C(0) && dst_al_ok != 0 &&
+               mf_adam_ranges_overlap(dst_al16, d16_al_b4, c_src, s32_b) == 0)) {
+            const int use_v4_xoff = (direct_x_off32 != 0) ? 1 : 0;
             const int src_a16 =
-                (((c_src | off_src) & UINT64_C(15)) == UINT64_C(0) &&
+                (use_v4_xoff == 0 && ((c_src | off_src) & UINT64_C(15)) == UINT64_C(0) &&
                  mf_buf_aligned(m_src, off_src, UINT64_C(16)) != 0)
                     ? 1
                     : 0;
             normalized_pointers[0] = (CUdeviceptr)dst_al16;
-            normalized_pointers[1] = (CUdeviceptr)c_src;
+            normalized_pointers[1] = (CUdeviceptr)(use_v4_xoff != 0 ? src_al16 : c_src);
             normalized_parameters[0] = &normalized_pointers[0];
             normalized_parameters[1] = &normalized_pointers[1];
             normalized_buffer_count = UINT32_C(2);
@@ -31897,22 +31975,27 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
             normalized_output_element_size = UINT32_C(2);
             normalized_input_element_size = UINT32_C(4);
             normalized_buffer_element_counts[0] = dst_span_elems;
-            normalized_buffer_element_counts[1] = normalized_element_count;
+            normalized_buffer_element_counts[1] =
+                use_v4_xoff != 0 ? src_span_elems : normalized_element_count;
             normalized_element_count_index = UINT32_C(2);
             normalized_kinds[2] = MF_CUDA_NORMALIZED_KIND_U32;
             normalized_scalars[2] = (uint64_t)normalized_element_count;
             normalized_parameters[2] = &normalized_scalars[2];
             normalized_kinds[3] = MF_CUDA_NORMALIZED_KIND_U32;
-            normalized_scalars[3] = (is_bf16_cast ? UINT64_C(1) : UINT64_C(0)) |
-                                    ((uint64_t)dst_off16 << 7U) |
-                                    (src_a16 != 0 ? UINT64_C(0x4) : UINT64_C(0));
+            normalized_scalars[3] =
+                (is_bf16_cast ? UINT64_C(1) : UINT64_C(0)) |
+                ((uint64_t)dst_off16 << 7U) |
+                (use_v4_xoff != 0 ? (((uint64_t)x_off32 << 10U) | UINT64_C(0x2))
+                                  : (src_a16 != 0 ? UINT64_C(0x4) : UINT64_C(0)));
             normalized_parameters[3] = &normalized_scalars[3];
             normalized_entry_total = UINT32_C(4);
             block_x = UINT32_C(128);
             block_y = UINT32_C(1);
-            grid_x = src_a16 != 0
-                         ? (normalized_element_count + UINT32_C(1023)) / UINT32_C(1024)
-                         : (normalized_element_count + UINT32_C(127)) / UINT32_C(128);
+            grid_x = use_v4_xoff != 0
+                         ? (normalized_element_count + UINT32_C(511)) / UINT32_C(512)
+                         : (src_a16 != 0
+                                ? (normalized_element_count + UINT32_C(1023)) / UINT32_C(1024)
+                                : (normalized_element_count + UINT32_C(127)) / UINT32_C(128));
             grid_y = UINT32_C(1);
             shared_memory_bytes = UINT32_C(0);
             module_record = &mf_cuda_global.modules[function_record->aux];
@@ -38574,28 +38657,66 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
         mf_cuda_queue_unlock();
         return CUDA_ERROR_NOT_SUPPORTED;
       }
-      const uint64_t pptrs[4] = {dst_p, idx_p, src_p, src_p};
-      const uint32_t pwords[4] = {(uint32_t)nthreads * words_per_el,
-                                  (uint32_t)nthreads * UINT32_C(4),
-                                  (uint32_t)in_el * words_per_el,
-                                  (uint32_t)in_el * words_per_el};
-      const uint32_t pvals[12] = {
-          (uint32_t)nthreads,
-          p_dt | (UINT32_C(0) << 2),
-          (uint32_t)h_dim,
-          (uint32_t)w_dim,
-          (uint32_t)oh_dim,
-          (uint32_t)ow_dim,
-          ((uint32_t)kh_dim & UINT32_C(0xFFFF)) | (((uint32_t)kw_dim & UINT32_C(0xFFFF)) << 16),
-          ((uint32_t)ph_dim & UINT32_C(0xFFFF)) | (((uint32_t)pw_dim & UINT32_C(0xFFFF)) << 16),
-          ((uint32_t)sh_dim & UINT32_C(0xFFFF)) | (((uint32_t)sw_dim & UINT32_C(0xFFFF)) << 16),
-          ((uint32_t)dh_dim & UINT32_C(0xFFFF)) | (((uint32_t)dw_dim & UINT32_C(0xFFFF)) << 16),
-          UINT32_C(0),
-          (((uint32_t)n_dim & UINT32_C(0xFFFF)) << 16) | ((uint32_t)c_dim & UINT32_C(0xFFFF)),
-      };
-      mf_subphase_init_pool2d(&subphases[0], pptrs, pwords, pvals,
-                              ((uint32_t)nthreads + UINT32_C(127)) / UINT32_C(128));
-      subphases[0].overwrite_all_mask = UINT32_C(3);
+      const uint64_t mpf_el_b = (p_dt == UINT32_C(0)) ? UINT64_C(4) : UINT64_C(2);
+      const uint64_t mpf_out_b = (uint64_t)nthreads * mpf_el_b;
+      const uint64_t mpf_idx_b = (uint64_t)nthreads * UINT64_C(8);
+      const uint64_t mpf_in_b = in_el * mpf_el_b;
+      if (p_dt <= UINT32_C(2) && kh_dim == 3 && kw_dim == 3 && sh_dim == 2 && sw_dim == 2 &&
+          ph_dim == 1 && pw_dim == 1 && dh_dim == 1 && dw_dim == 1 &&
+          h_dim <= 65535 && w_dim <= 65535 && oh_dim <= 65535 && ow_dim <= 65535 &&
+          (uint64_t)h_dim * (uint64_t)w_dim <= (uint64_t)INT32_MAX &&
+          (int64_t)(oh_dim - 1) * 2 <= h_dim && (int64_t)(ow_dim - 1) * 2 <= w_dim &&
+          mf_split_buf_ok_locked(dst_p, mpf_out_b, mpf_el_b) != 0 &&
+          mf_split_buf_ok_locked(idx_p, mpf_idx_b, UINT64_C(8)) != 0 &&
+          mf_split_buf_ok_locked(src_p, mpf_in_b, mpf_el_b) != 0) {
+        const uint64_t sp_ptrs[3] = {dst_p, idx_p, src_p};
+        const uint32_t sp_words[3] = {(uint32_t)nthreads * words_per_el,
+                                      (uint32_t)nthreads * UINT32_C(4),
+                                      (uint32_t)in_el * words_per_el};
+        const uint32_t sp_vals[4] = {
+            (uint32_t)nthreads,
+            p_dt,
+            (((uint32_t)h_dim & UINT32_C(0xFFFF)) << 16) | ((uint32_t)w_dim & UINT32_C(0xFFFF)),
+            (((uint32_t)oh_dim & UINT32_C(0xFFFF)) << 16) | ((uint32_t)ow_dim & UINT32_C(0xFFFF)),
+        };
+        const int mpf_src_ov =
+            (mf_adam_ranges_overlap(dst_p, mpf_out_b, src_p, mpf_in_b) != 0 ||
+             mf_adam_ranges_overlap(idx_p, mpf_idx_b, src_p, mpf_in_b) != 0)
+                ? 1
+                : 0;
+        const int mpf_di_ov =
+            (mf_adam_ranges_overlap(dst_p, mpf_out_b, idx_p, mpf_idx_b) != 0) ? 1 : 0;
+        mf_subphase_init_compact_pool(
+            &subphases[0], mf_pytorch_baseline_general_maxpool2d_3x3s2_fwd_ptx,
+            sizeof(mf_pytorch_baseline_general_maxpool2d_3x3s2_fwd_ptx) - 1U,
+            "general-maxpool2d-3x3s2-fwd", UINT32_C(3), UINT32_C(4), UINT32_C(3),
+            (uint32_t)nthreads, UINT32_C(0x03), mpf_src_ov != 0 ? UINT32_C(1) : UINT32_C(0),
+            (mpf_src_ov == 0 && mpf_di_ov == 0) ? UINT32_C(3) : UINT32_C(0), sp_ptrs, sp_words,
+            sp_vals, ((uint32_t)nthreads + UINT32_C(127)) / UINT32_C(128));
+      } else {
+        const uint64_t pptrs[4] = {dst_p, idx_p, src_p, src_p};
+        const uint32_t pwords[4] = {(uint32_t)nthreads * words_per_el,
+                                    (uint32_t)nthreads * UINT32_C(4),
+                                    (uint32_t)in_el * words_per_el,
+                                    (uint32_t)in_el * words_per_el};
+        const uint32_t pvals[12] = {
+            (uint32_t)nthreads,
+            p_dt | (UINT32_C(0) << 2),
+            (uint32_t)h_dim,
+            (uint32_t)w_dim,
+            (uint32_t)oh_dim,
+            (uint32_t)ow_dim,
+            ((uint32_t)kh_dim & UINT32_C(0xFFFF)) | (((uint32_t)kw_dim & UINT32_C(0xFFFF)) << 16),
+            ((uint32_t)ph_dim & UINT32_C(0xFFFF)) | (((uint32_t)pw_dim & UINT32_C(0xFFFF)) << 16),
+            ((uint32_t)sh_dim & UINT32_C(0xFFFF)) | (((uint32_t)sw_dim & UINT32_C(0xFFFF)) << 16),
+            ((uint32_t)dh_dim & UINT32_C(0xFFFF)) | (((uint32_t)dw_dim & UINT32_C(0xFFFF)) << 16),
+            UINT32_C(0),
+            (((uint32_t)n_dim & UINT32_C(0xFFFF)) << 16) | ((uint32_t)c_dim & UINT32_C(0xFFFF)),
+        };
+        mf_subphase_init_pool2d(&subphases[0], pptrs, pwords, pvals,
+                                ((uint32_t)nthreads + UINT32_C(127)) / UINT32_C(128));
+        subphases[0].overwrite_all_mask = UINT32_C(3);
+      }
       mt_is_lpnorm = 6;
       mt_block_total = UINT32_C(1);
       mt_block_idx = UINT32_C(0);
@@ -38672,32 +38793,66 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
         mf_cuda_queue_unlock();
         return CUDA_ERROR_NOT_SUPPORTED;
       }
-      const uint64_t pptrs[4] = {gi_p, gi_p, go_p, idx_p};
-      const uint32_t pwords[4] = {(uint32_t)in_el * words_per_el,
-                                  (uint32_t)in_el * words_per_el,
-                                  (uint32_t)out_el * words_per_el,
-                                  (uint32_t)out_el * UINT32_C(4)};
-      const uint32_t pvals[12] = {
-          (uint32_t)in_el,
-          p_dt | (UINT32_C(1) << 2),
-          (uint32_t)h_dim,
-          (uint32_t)w_dim,
-          (uint32_t)oh_dim,
-          (uint32_t)ow_dim,
-          ((uint32_t)kh_dim & UINT32_C(0xFFFF)) | (((uint32_t)kw_dim & UINT32_C(0xFFFF)) << 16),
-          ((uint32_t)ph_dim & UINT32_C(0xFFFF)) | (((uint32_t)pw_dim & UINT32_C(0xFFFF)) << 16),
-          ((uint32_t)sh_dim & UINT32_C(0xFFFF)) | (((uint32_t)sw_dim & UINT32_C(0xFFFF)) << 16),
-          ((uint32_t)dh_dim & UINT32_C(0xFFFF)) | (((uint32_t)dw_dim & UINT32_C(0xFFFF)) << 16),
-          UINT32_C(0),
-          (((uint32_t)n_dim & UINT32_C(0xFFFF)) << 16) | ((uint32_t)c_dim & UINT32_C(0xFFFF)),
-      };
-      const uint32_t mp_bwd_rd = (gi_p == go_p || gi_p == idx_p) ? UINT32_C(1) : UINT32_C(0);
-      mf_subphase_init_pool2d(&subphases[0], pptrs, pwords, pvals,
-                              ((uint32_t)in_el + UINT32_C(127)) / UINT32_C(128));
-      /* lowering.cpp marks argument_roles[1] = kBindingRoleWrite for general-pool2d,
-         so slot 1 stays aliased to gi_p (write_mask=0x03, DISCARD_V1=0). */
-      subphases[0].output_read = mp_bwd_rd;
-      subphases[0].overwrite_all_mask = UINT32_C(0);
+      const uint64_t mpb_el_b = (p_dt == UINT32_C(0)) ? UINT64_C(4) : UINT64_C(2);
+      const uint64_t mpb_in_b = in_el * mpb_el_b;
+      const uint64_t mpb_out_b = out_el * mpb_el_b;
+      const uint64_t mpb_idx_b = out_el * UINT64_C(8);
+      if (p_dt <= UINT32_C(2) && kh_dim == 3 && kw_dim == 3 && sh_dim == 2 && sw_dim == 2 &&
+          ph_dim == 1 && pw_dim == 1 && dh_dim == 1 && dw_dim == 1 &&
+          h_dim <= 65535 && w_dim <= 65535 && oh_dim <= 65535 && ow_dim <= 65535 &&
+          (uint64_t)h_dim * (uint64_t)w_dim <= (uint64_t)INT32_MAX &&
+          mf_split_buf_ok_locked(gi_p, mpb_in_b, mpb_el_b) != 0 &&
+          mf_split_buf_ok_locked(go_p, mpb_out_b, mpb_el_b) != 0 &&
+          mf_split_buf_ok_locked(idx_p, mpb_idx_b, UINT64_C(4)) != 0) {
+        const uint64_t sp_ptrs[3] = {gi_p, go_p, idx_p};
+        const uint32_t sp_words[3] = {(uint32_t)in_el * words_per_el,
+                                      (uint32_t)out_el * words_per_el,
+                                      (uint32_t)out_el * UINT32_C(4)};
+        const uint32_t sp_vals[4] = {
+            (uint32_t)in_el,
+            p_dt,
+            (((uint32_t)h_dim & UINT32_C(0xFFFF)) << 16) | ((uint32_t)w_dim & UINT32_C(0xFFFF)),
+            (((uint32_t)oh_dim & UINT32_C(0xFFFF)) << 16) | ((uint32_t)ow_dim & UINT32_C(0xFFFF)),
+        };
+        const uint32_t mpb_rd =
+            (mf_adam_ranges_overlap(gi_p, mpb_in_b, go_p, mpb_out_b) != 0 ||
+             mf_adam_ranges_overlap(gi_p, mpb_in_b, idx_p, mpb_idx_b) != 0)
+                ? UINT32_C(1)
+                : UINT32_C(0);
+        mf_subphase_init_compact_pool(
+            &subphases[0], mf_pytorch_baseline_general_maxpool2d_3x3s2_bwd_ptx,
+            sizeof(mf_pytorch_baseline_general_maxpool2d_3x3s2_bwd_ptx) - 1U,
+            "general-maxpool2d-3x3s2-bwd", UINT32_C(3), UINT32_C(4), UINT32_C(3), (uint32_t)in_el,
+            UINT32_C(0x01), mpb_rd, mpb_rd == UINT32_C(0) ? UINT32_C(1) : UINT32_C(0), sp_ptrs,
+            sp_words, sp_vals, ((uint32_t)in_el + UINT32_C(127)) / UINT32_C(128));
+      } else {
+        const uint64_t pptrs[4] = {gi_p, gi_p, go_p, idx_p};
+        const uint32_t pwords[4] = {(uint32_t)in_el * words_per_el,
+                                    (uint32_t)in_el * words_per_el,
+                                    (uint32_t)out_el * words_per_el,
+                                    (uint32_t)out_el * UINT32_C(4)};
+        const uint32_t pvals[12] = {
+            (uint32_t)in_el,
+            p_dt | (UINT32_C(1) << 2),
+            (uint32_t)h_dim,
+            (uint32_t)w_dim,
+            (uint32_t)oh_dim,
+            (uint32_t)ow_dim,
+            ((uint32_t)kh_dim & UINT32_C(0xFFFF)) | (((uint32_t)kw_dim & UINT32_C(0xFFFF)) << 16),
+            ((uint32_t)ph_dim & UINT32_C(0xFFFF)) | (((uint32_t)pw_dim & UINT32_C(0xFFFF)) << 16),
+            ((uint32_t)sh_dim & UINT32_C(0xFFFF)) | (((uint32_t)sw_dim & UINT32_C(0xFFFF)) << 16),
+            ((uint32_t)dh_dim & UINT32_C(0xFFFF)) | (((uint32_t)dw_dim & UINT32_C(0xFFFF)) << 16),
+            UINT32_C(0),
+            (((uint32_t)n_dim & UINT32_C(0xFFFF)) << 16) | ((uint32_t)c_dim & UINT32_C(0xFFFF)),
+        };
+        const uint32_t mp_bwd_rd = (gi_p == go_p || gi_p == idx_p) ? UINT32_C(1) : UINT32_C(0);
+        mf_subphase_init_pool2d(&subphases[0], pptrs, pwords, pvals,
+                                ((uint32_t)in_el + UINT32_C(127)) / UINT32_C(128));
+        /* lowering.cpp marks argument_roles[1] = kBindingRoleWrite for general-pool2d,
+           so slot 1 stays aliased to gi_p (write_mask=0x03, DISCARD_V1=0). */
+        subphases[0].output_read = mp_bwd_rd;
+        subphases[0].overwrite_all_mask = UINT32_C(0);
+      }
       mt_is_lpnorm = 6;
       mt_block_total = UINT32_C(1);
       mt_block_idx = UINT32_C(0);
@@ -38776,27 +38931,59 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
       }
       const uint32_t dst_w = (uint32_t)((is_bwd_ap != 0 ? in_el : out_el) * (uint64_t)words_per_el);
       const uint32_t src_w = (uint32_t)((is_bwd_ap != 0 ? out_el : in_el) * (uint64_t)words_per_el);
-      const uint64_t pptrs[4] = {dst_p, dst_p, src_p, src_p};
-      const uint32_t pwords[4] = {dst_w, dst_w, src_w, src_w};
-      const uint32_t pvals[12] = {
-          (uint32_t)nthreads,
-          p_dt | ((is_bwd_ap != 0 ? UINT32_C(3) : UINT32_C(2)) << 2) |
-              ((count_inc_pad != UINT8_C(0) ? UINT32_C(1) : UINT32_C(0)) << 6),
-          (uint32_t)h_dim,
-          (uint32_t)w_dim,
-          (uint32_t)oh_dim,
-          (uint32_t)ow_dim,
-          ((uint32_t)kh_dim & UINT32_C(0xFFFF)) | (((uint32_t)kw_dim & UINT32_C(0xFFFF)) << 16),
-          ((uint32_t)ph_dim & UINT32_C(0xFFFF)) | (((uint32_t)pw_dim & UINT32_C(0xFFFF)) << 16),
-          ((uint32_t)sh_dim & UINT32_C(0xFFFF)) | (((uint32_t)sw_dim & UINT32_C(0xFFFF)) << 16),
-          UINT32_C(0x00010001),
-          use_divisor != UINT8_C(0) ? (uint32_t)div_ovr : UINT32_C(0),
-          (((uint32_t)n_dim & UINT32_C(0xFFFF)) << 16) | ((uint32_t)c_dim & UINT32_C(0xFFFF)),
-      };
-      mf_subphase_init_pool2d(&subphases[0], pptrs, pwords, pvals,
-                              ((uint32_t)nthreads + UINT32_C(127)) / UINT32_C(128));
-      subphases[0].output_read = (dst_p == src_p) ? UINT32_C(1) : UINT32_C(0);
-      subphases[0].overwrite_all_mask = UINT32_C(0);
+      const uint64_t ap_el_b = (p_dt == UINT32_C(0)) ? UINT64_C(4) : UINT64_C(2);
+      const uint64_t ap_dst_b = (uint64_t)dst_w * UINT64_C(2);
+      const uint64_t ap_src_b = (uint64_t)src_w * UINT64_C(2);
+      if (p_dt <= UINT32_C(2) && kh_dim == 3 && kw_dim == 3 && sh_dim == 2 && sw_dim == 2 &&
+          ph_dim == 1 && pw_dim == 1 && h_dim <= 65535 && w_dim <= 65535 &&
+          oh_dim <= 65535 && ow_dim <= 65535 &&
+          mf_split_buf_ok_locked(dst_p, ap_dst_b, ap_el_b) != 0 &&
+          mf_split_buf_ok_locked(src_p, ap_src_b, ap_el_b) != 0) {
+        const uint64_t sp_ptrs[2] = {dst_p, src_p};
+        const uint32_t sp_words[2] = {dst_w, src_w};
+        const uint32_t sp_vals[5] = {
+            (uint32_t)nthreads,
+            p_dt | ((count_inc_pad != UINT8_C(0) ? UINT32_C(1) : UINT32_C(0)) << 6),
+            (((uint32_t)h_dim & UINT32_C(0xFFFF)) << 16) | ((uint32_t)w_dim & UINT32_C(0xFFFF)),
+            (((uint32_t)oh_dim & UINT32_C(0xFFFF)) << 16) | ((uint32_t)ow_dim & UINT32_C(0xFFFF)),
+            use_divisor != UINT8_C(0) ? (uint32_t)div_ovr : UINT32_C(0),
+        };
+        const uint32_t ap_rd =
+            (mf_adam_ranges_overlap(dst_p, ap_dst_b, src_p, ap_src_b) != 0) ? UINT32_C(1)
+                                                                            : UINT32_C(0);
+        mf_subphase_init_compact_pool(
+            &subphases[0],
+            is_bwd_ap != 0 ? mf_pytorch_baseline_general_avgpool2d_3x3s2_bwd_ptx
+                           : mf_pytorch_baseline_general_avgpool2d_3x3s2_fwd_ptx,
+            is_bwd_ap != 0 ? sizeof(mf_pytorch_baseline_general_avgpool2d_3x3s2_bwd_ptx) - 1U
+                           : sizeof(mf_pytorch_baseline_general_avgpool2d_3x3s2_fwd_ptx) - 1U,
+            is_bwd_ap != 0 ? "general-avgpool2d-3x3s2-bwd" : "general-avgpool2d-3x3s2-fwd",
+            UINT32_C(2), UINT32_C(5), UINT32_C(2), (uint32_t)nthreads, UINT32_C(0x01), ap_rd,
+            ap_rd == UINT32_C(0) ? UINT32_C(1) : UINT32_C(0), sp_ptrs, sp_words, sp_vals,
+            ((uint32_t)nthreads + UINT32_C(127)) / UINT32_C(128));
+      } else {
+        const uint64_t pptrs[4] = {dst_p, dst_p, src_p, src_p};
+        const uint32_t pwords[4] = {dst_w, dst_w, src_w, src_w};
+        const uint32_t pvals[12] = {
+            (uint32_t)nthreads,
+            p_dt | ((is_bwd_ap != 0 ? UINT32_C(3) : UINT32_C(2)) << 2) |
+                ((count_inc_pad != UINT8_C(0) ? UINT32_C(1) : UINT32_C(0)) << 6),
+            (uint32_t)h_dim,
+            (uint32_t)w_dim,
+            (uint32_t)oh_dim,
+            (uint32_t)ow_dim,
+            ((uint32_t)kh_dim & UINT32_C(0xFFFF)) | (((uint32_t)kw_dim & UINT32_C(0xFFFF)) << 16),
+            ((uint32_t)ph_dim & UINT32_C(0xFFFF)) | (((uint32_t)pw_dim & UINT32_C(0xFFFF)) << 16),
+            ((uint32_t)sh_dim & UINT32_C(0xFFFF)) | (((uint32_t)sw_dim & UINT32_C(0xFFFF)) << 16),
+            UINT32_C(0x00010001),
+            use_divisor != UINT8_C(0) ? (uint32_t)div_ovr : UINT32_C(0),
+            (((uint32_t)n_dim & UINT32_C(0xFFFF)) << 16) | ((uint32_t)c_dim & UINT32_C(0xFFFF)),
+        };
+        mf_subphase_init_pool2d(&subphases[0], pptrs, pwords, pvals,
+                                ((uint32_t)nthreads + UINT32_C(127)) / UINT32_C(128));
+        subphases[0].output_read = (dst_p == src_p) ? UINT32_C(1) : UINT32_C(0);
+        subphases[0].overwrite_all_mask = UINT32_C(0);
+      }
       mt_is_lpnorm = 6;
       mt_block_total = UINT32_C(1);
       mt_block_idx = UINT32_C(0);
@@ -39060,33 +39247,114 @@ static CUresult mf_cuda_launch_kernel(CUfunction function, unsigned int grid_x, 
         pptrs[1] = bias_p;
         pwords[1] = (uint32_t)cout_dim * words_per_el;
       }
-      dw_grid = mf_dw3x3_grid_x_locked(
-          p_dt, dw_mode, (uint32_t)n_dim, (uint32_t)cin_dim, (uint32_t)cout_dim,
-          (uint32_t)h_dim, (uint32_t)w_dim, (uint32_t)oh_dim, (uint32_t)ow_dim,
-          (uint32_t)kh_dim, (uint32_t)kw_dim, (uint32_t)ph_dim, (uint32_t)pw_dim,
-          (uint32_t)sh_dim, (uint32_t)sw_dim, (uint32_t)dh_dim, (uint32_t)dw_dim,
-          dw_total, pptrs[0], pptrs[2], pptrs[3]);
-      const uint32_t pvals[12] = {
-          dw_total,
-          p_dt | (dw_mode << 2) | (dw_has_bias != 0 ? (UINT32_C(1) << 6U) : UINT32_C(0)),
-          (uint32_t)h_dim,
-          (uint32_t)w_dim,
-          (uint32_t)oh_dim,
-          (uint32_t)ow_dim,
-          ((uint32_t)kh_dim & UINT32_C(0xFFFF)) | (((uint32_t)kw_dim & UINT32_C(0xFFFF)) << 16),
-          ((uint32_t)ph_dim & UINT32_C(0xFFFF)) | (((uint32_t)pw_dim & UINT32_C(0xFFFF)) << 16),
-          ((uint32_t)sh_dim & UINT32_C(0xFFFF)) | (((uint32_t)sw_dim & UINT32_C(0xFFFF)) << 16),
-          ((uint32_t)dh_dim & UINT32_C(0xFFFF)) | (((uint32_t)dw_dim & UINT32_C(0xFFFF)) << 16),
-          (uint32_t)cin_dim,
-          (((uint32_t)n_dim & UINT32_C(0xFFFF)) << 16) | ((uint32_t)cout_dim & UINT32_C(0xFFFF)),
-      };
       uint32_t nsp = UINT32_C(0);
-      mf_subphase_init_pool2d(&subphases[nsp], pptrs, pwords, pvals, dw_grid);
-      subphases[nsp].output_read =
-          (dw_has_bias != 0 || pptrs[0] == pptrs[2] || pptrs[0] == pptrs[3])
-              ? UINT32_C(1)
-              : UINT32_C(0);
-      subphases[nsp].overwrite_all_mask = UINT32_C(0);
+      const uint32_t dw_vsh = (p_dt == UINT32_C(0)) ? UINT32_C(2) : UINT32_C(3);
+      const int64_t dw_vw = (int64_t)(UINT32_C(1) << dw_vsh);
+      const uint64_t dw_el_b = (p_dt == UINT32_C(0)) ? UINT64_C(4) : UINT64_C(2);
+      const int dw_split_shape =
+          (p_dt <= UINT32_C(2) && kh_dim == 3 && kw_dim == 3 && ph_dim == 1 && pw_dim == 1 &&
+           sh_dim == 1 && sw_dim == 1 && dh_dim == 1 && dw_dim == 1 && cin_dim == cout_dim &&
+           oh_dim == h_dim && ow_dim == w_dim && n_dim >= 1 && n_dim <= 65535 &&
+           cout_dim >= 1 && cout_dim <= 65535 && h_dim >= 1 && h_dim <= 65535 &&
+           w_dim >= dw_vw && w_dim <= 65535 && (w_dim & (dw_vw - 1)) == 0)
+              ? 1
+              : 0;
+      int dw_used_split = 0;
+      if (dw_split_shape != 0 && (dw_mode == UINT32_C(6) || dw_mode == UINT32_C(7))) {
+        const uint64_t b0 = (uint64_t)pwords[0] * UINT64_C(2);
+        const uint64_t b2 = (uint64_t)pwords[2] * UINT64_C(2);
+        const uint64_t b3 = (uint64_t)pwords[3] * UINT64_C(2);
+        const uint64_t bb = dw_has_bias != 0 ? ((uint64_t)pwords[1] * UINT64_C(2)) : UINT64_C(0);
+        if (mf_split_buf_ok_locked(pptrs[0], b0, UINT64_C(16)) != 0 &&
+            mf_split_buf_ok_locked(pptrs[2], b2, UINT64_C(16)) != 0 &&
+            mf_split_buf_ok_locked(pptrs[3], b3, dw_el_b) != 0 &&
+            (dw_has_bias == 0 || mf_split_buf_ok_locked(bias_p, bb, dw_el_b) != 0)) {
+          /* When bias is unused, bind arg1 (non_writable Read) to src so it never falsely
+             aliases dst (arg0) and blocks DISCARD_V1 on exact-size non-overlapping outputs. */
+          const uint64_t sp_ptrs[4] = {pptrs[0], dw_has_bias != 0 ? bias_p : pptrs[2],
+                                       pptrs[2], pptrs[3]};
+          const uint32_t sp_words[4] = {pwords[0], dw_has_bias != 0 ? pwords[1] : pwords[2],
+                                        pwords[2], pwords[3]};
+          const uint32_t sp_vals[3] = {
+              p_dt | (dw_mode == UINT32_C(7) ? UINT32_C(4) : UINT32_C(0)) |
+                  (dw_has_bias != 0 ? (UINT32_C(1) << 6U) : UINT32_C(0)),
+              (((uint32_t)n_dim & UINT32_C(0xFFFF)) << 16) |
+                  ((uint32_t)cout_dim & UINT32_C(0xFFFF)),
+              (((uint32_t)h_dim & UINT32_C(0xFFFF)) << 16) | ((uint32_t)w_dim & UINT32_C(0xFFFF)),
+          };
+          const uint32_t dw_rd =
+              (mf_adam_ranges_overlap(pptrs[0], b0, pptrs[2], b2) != 0 ||
+               mf_adam_ranges_overlap(pptrs[0], b0, pptrs[3], b3) != 0 ||
+               (dw_has_bias != 0 && mf_adam_ranges_overlap(pptrs[0], b0, bias_p, bb) != 0))
+                  ? UINT32_C(1)
+                  : UINT32_C(0);
+          mf_subphase_init_compact_pool(
+              &subphases[nsp], mf_pytorch_baseline_general_dwconv2d_3x3s1_fwd_bwdin_ptx,
+              sizeof(mf_pytorch_baseline_general_dwconv2d_3x3s1_fwd_bwdin_ptx) - 1U,
+              "general-dwconv2d-3x3s1-fwd-bwdin", UINT32_C(4), UINT32_C(3), UINT32_C(5),
+              sp_vals[1], UINT32_C(0x01), dw_rd,
+              dw_rd == UINT32_C(0) ? UINT32_C(1) : UINT32_C(0), sp_ptrs, sp_words, sp_vals,
+              ((dw_total >> dw_vsh) + UINT32_C(127)) / UINT32_C(128));
+          dw_used_split = 1;
+        }
+      } else if (dw_split_shape != 0 && dw_mode == UINT32_C(8)) {
+        const uint64_t b0 = (uint64_t)pwords[0] * UINT64_C(2);
+        const uint64_t b2 = (uint64_t)pwords[2] * UINT64_C(2);
+        const uint64_t b3 = (uint64_t)pwords[3] * UINT64_C(2);
+        if (mf_split_buf_ok_locked(pptrs[0], b0, dw_el_b) != 0 &&
+            mf_split_buf_ok_locked(pptrs[2], b2, UINT64_C(16)) != 0 &&
+            mf_split_buf_ok_locked(pptrs[3], b3, UINT64_C(16)) != 0) {
+          const uint64_t sp_ptrs[3] = {pptrs[0], pptrs[2], pptrs[3]};
+          const uint32_t sp_words[3] = {pwords[0], pwords[2], pwords[3]};
+          const uint32_t sp_vals[3] = {
+              p_dt,
+              (((uint32_t)n_dim & UINT32_C(0xFFFF)) << 16) |
+                  ((uint32_t)cout_dim & UINT32_C(0xFFFF)),
+              (((uint32_t)h_dim & UINT32_C(0xFFFF)) << 16) | ((uint32_t)w_dim & UINT32_C(0xFFFF)),
+          };
+          const uint32_t dw_rd =
+              (mf_adam_ranges_overlap(pptrs[0], b0, pptrs[2], b2) != 0 ||
+               mf_adam_ranges_overlap(pptrs[0], b0, pptrs[3], b3) != 0)
+                  ? UINT32_C(1)
+                  : UINT32_C(0);
+          mf_subphase_init_compact_pool(
+              &subphases[nsp], mf_pytorch_baseline_general_dwconv2d_3x3s1_bwdwt_ptx,
+              sizeof(mf_pytorch_baseline_general_dwconv2d_3x3s1_bwdwt_ptx) - 1U,
+              "general-dwconv2d-3x3s1-bwdwt", UINT32_C(3), UINT32_C(3), UINT32_C(4),
+              sp_vals[1], UINT32_C(0x01), dw_rd,
+              dw_rd == UINT32_C(0) ? UINT32_C(1) : UINT32_C(0), sp_ptrs, sp_words, sp_vals,
+              (uint32_t)cout_dim);
+          dw_used_split = 1;
+        }
+      }
+      if (dw_used_split == 0) {
+        dw_grid = mf_dw3x3_grid_x_locked(
+            p_dt, dw_mode, (uint32_t)n_dim, (uint32_t)cin_dim, (uint32_t)cout_dim,
+            (uint32_t)h_dim, (uint32_t)w_dim, (uint32_t)oh_dim, (uint32_t)ow_dim,
+            (uint32_t)kh_dim, (uint32_t)kw_dim, (uint32_t)ph_dim, (uint32_t)pw_dim,
+            (uint32_t)sh_dim, (uint32_t)sw_dim, (uint32_t)dh_dim, (uint32_t)dw_dim,
+            dw_total, pptrs[0], pptrs[2], pptrs[3]);
+        const uint32_t pvals[12] = {
+            dw_total,
+            p_dt | (dw_mode << 2) | (dw_has_bias != 0 ? (UINT32_C(1) << 6U) : UINT32_C(0)),
+            (uint32_t)h_dim,
+            (uint32_t)w_dim,
+            (uint32_t)oh_dim,
+            (uint32_t)ow_dim,
+            ((uint32_t)kh_dim & UINT32_C(0xFFFF)) | (((uint32_t)kw_dim & UINT32_C(0xFFFF)) << 16),
+            ((uint32_t)ph_dim & UINT32_C(0xFFFF)) | (((uint32_t)pw_dim & UINT32_C(0xFFFF)) << 16),
+            ((uint32_t)sh_dim & UINT32_C(0xFFFF)) | (((uint32_t)sw_dim & UINT32_C(0xFFFF)) << 16),
+            ((uint32_t)dh_dim & UINT32_C(0xFFFF)) | (((uint32_t)dw_dim & UINT32_C(0xFFFF)) << 16),
+            (uint32_t)cin_dim,
+            (((uint32_t)n_dim & UINT32_C(0xFFFF)) << 16) | ((uint32_t)cout_dim & UINT32_C(0xFFFF)),
+        };
+        mf_subphase_init_pool2d(&subphases[nsp], pptrs, pwords, pvals, dw_grid);
+        subphases[nsp].output_read =
+            (dw_has_bias != 0 || pptrs[0] == pptrs[2] || pptrs[0] == pptrs[3])
+                ? UINT32_C(1)
+                : UINT32_C(0);
+        subphases[nsp].overwrite_all_mask = UINT32_C(0);
+      }
       nsp += UINT32_C(1);
       mt_is_lpnorm = 6;
       mt_block_total = nsp;
@@ -62017,10 +62285,13 @@ daemon_launch:
       } else if ((vkind == UINT8_C(5) || vkind == UINT8_C(6)) &&
                  normalized_buffer_count == UINT32_C(2) && normalized_entry_total == UINT32_C(4)) {
         const uint64_t off_mask =
-            (vkind == UINT8_C(6)) ? UINT64_C(0x3b8) : UINT64_C(0x380);
+            (vkind == UINT8_C(6)) ? UINT64_C(0x3b8) : UINT64_C(0xf80);
         if ((normalized_scalars[3] & off_mask) != UINT64_C(0)) {
           if ((normalized_scalars[3] & UINT64_C(0x4)) != UINT64_C(0)) {
             vec_width = UINT32_C(8);
+          } else if (vkind == UINT8_C(5) &&
+                     (normalized_scalars[3] & UINT64_C(0x2)) != UINT64_C(0)) {
+            vec_width = UINT32_C(4);
           }
         } else {
           uint32_t c_gx = grid_x;
@@ -62080,7 +62351,7 @@ daemon_launch:
         }
       }
       if (vec_width > UINT32_C(1) && vkind != UINT8_C(10) && vkind != UINT8_C(13) &&
-          !((vkind == UINT8_C(5) && (normalized_scalars[3] & UINT64_C(0x380)) != UINT64_C(0)) ||
+          !((vkind == UINT8_C(5) && (normalized_scalars[3] & UINT64_C(0xf80)) != UINT64_C(0)) ||
             (vkind == UINT8_C(6) && (normalized_scalars[3] & UINT64_C(0x3b8)) != UINT64_C(0)))) {
         const uint64_t vec_elems = (uint64_t)element_count / (uint64_t)vec_width;
         const uint64_t vec_grid =
