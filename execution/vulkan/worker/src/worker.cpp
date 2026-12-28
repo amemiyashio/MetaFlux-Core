@@ -18,7 +18,6 @@ extern "C" const mf_backend_api_v1* mf_execution_vulkan_get_api_v1(void);
 #include <cstdlib>
 #include <cstring>
 #include <limits>
-#include <map>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -57,13 +56,16 @@ bool spirv_uses_coopmat_khr(const std::vector<std::uint32_t>& words) noexcept {
 }
 
 void pack_buffer_arg(std::uint8_t* rec, std::uint32_t access_hint, mf_backend_memory_v1 handle,
-                     std::uint64_t byte_offset = 0U, std::uint64_t byte_range = 0U) {
+                     std::uint64_t byte_offset = 0U, std::uint64_t byte_range = 0U) noexcept {
   const std::uint32_t kind = 1U;
   const std::uint32_t sz = 8U;
-  std::memset(rec, 0, kPackedArgRecordSize);
+  const std::uint32_t zero32 = 0U;
+  const std::uint64_t zero64 = 0U;
   std::memcpy(rec + 0U, &kind, sizeof(kind));
   std::memcpy(rec + 4U, &access_hint, sizeof(access_hint));
   std::memcpy(rec + 8U, &sz, sizeof(sz));
+  std::memcpy(rec + 12U, &zero32, sizeof(zero32));
+  std::memcpy(rec + 16U, &zero64, sizeof(zero64));
   std::memcpy(rec + 24U, &handle, sizeof(handle));
   std::memcpy(rec + 32U, &byte_offset, sizeof(byte_offset));
   std::memcpy(rec + 40U, &byte_range, sizeof(byte_range));
@@ -107,8 +109,9 @@ bool bytes_all_zero(const std::uint8_t* p, std::size_t n) noexcept {
 }
 
 struct SharedBackendOwner final {
-  static constexpr std::uint32_t kEventRingSlots = 32U;
-  static constexpr std::uint32_t kScalarRingFrames = 64U;
+  static constexpr std::uint32_t kEventRingSlots = 512U;
+  static constexpr std::uint32_t kScalarRingFrames = kEventRingSlots;
+  static constexpr std::uint32_t kBdaRingSlots = 32U;
 
   const mf_backend_api_v1* api = nullptr;
   const mf_backend_fastpath_ext_v1* fp = nullptr;
@@ -190,21 +193,140 @@ struct VulkanExecutionRoute::State final {
   mf_vulkan_capability_profile_v1 profile{};
   std::uint64_t generation = next_generation.fetch_add(1U, std::memory_order_relaxed);
   std::uint64_t ssbo_offset_align = 256U;
+  std::uint64_t ssbo_offset_align_mask = 255U;
+  bool ssbo_offset_align_pow2 = true;
   std::mutex launch_mutex;
   std::mutex buffer_map_mutex;
-  std::map<std::uintptr_t, MappedBuffer> buffers_by_addr;
-  std::unordered_map<std::uint64_t, std::uintptr_t> addr_by_handle;
+  std::vector<MappedBuffer> sorted_buffers;
+  std::unordered_map<std::uint64_t, MappedBuffer> addr_by_handle;
+  std::uintptr_t min_mapped_addr = std::numeric_limits<std::uintptr_t>::max();
+  std::uintptr_t max_mapped_end = 0U;
+  bool has_overlapping_ranges = false;
+  mutable std::array<MappedBuffer, 4U> mru_buffers{};
+  mutable std::uint32_t mru_next = 0U;
   std::atomic<std::uint64_t> timeline_value{1U};
   std::atomic<std::uint64_t> submitted_timeline{0U};
   std::atomic<std::uint64_t> completed_timeline{0U};
   std::atomic<bool> has_unflushed_async{false};
-  std::array<std::uint64_t, SharedBackendOwner::kEventRingSlots> event_slot_timeline{};
+  struct EventSlot final {
+    mf_backend_event_v1 handle = 0U;
+    std::atomic<std::uint64_t> timeline{0U};
+  };
+
+  std::array<EventSlot, SharedBackendOwner::kEventRingSlots> event_slots{};
+  std::unordered_map<mf_backend_event_v1, std::uint32_t> event_slot_by_handle;
+  mf_backend_event_v1 event_handle_base = 0U;
+  bool event_handles_contiguous = false;
+  std::array<std::uint64_t, SharedBackendOwner::kBdaRingSlots> bda_slot_timeline{};
+  std::array<mf_backend_event_v1, SharedBackendOwner::kBdaRingSlots> bda_slot_event{};
   std::uint32_t next_event_slot = 0U;
-  std::uint32_t next_scalar_frame = 0U;
+  std::uint32_t next_bda_slot = 0U;
   std::atomic<std::uint64_t> direct_bindings{0U};
   std::atomic<std::uint64_t> staged_copies{0U};
 
   [[nodiscard]] bool is_ready() const noexcept { return backend && backend->is_ready(); }
+
+  void init_event_slot_index() {
+    auto& b = *backend;
+    event_handle_base = b.event_ring[0U];
+    event_handles_contiguous = true;
+    for (std::uint32_t i = 0U; i < SharedBackendOwner::kEventRingSlots; ++i) {
+      event_slots[i].handle = b.event_ring[i];
+      event_slots[i].timeline.store(0U, std::memory_order_relaxed);
+      if (b.event_ring[i] != event_handle_base + i) {
+        event_handles_contiguous = false;
+      }
+    }
+    if (!event_handles_contiguous) {
+      event_slot_by_handle.clear();
+      event_slot_by_handle.reserve(SharedBackendOwner::kEventRingSlots);
+      for (std::uint32_t i = 0U; i < SharedBackendOwner::kEventRingSlots; ++i) {
+        event_slot_by_handle.emplace(b.event_ring[i], i);
+      }
+    }
+  }
+
+  [[nodiscard]] std::uint64_t resolve_event_slot_timeline(
+      mf_backend_event_v1 handle) const noexcept {
+    if (event_handles_contiguous) {
+      const std::uint64_t delta = handle - event_handle_base;
+      if (delta < SharedBackendOwner::kEventRingSlots) {
+        const auto& slot = event_slots[static_cast<std::size_t>(delta)];
+        if (slot.handle == handle) {
+          return slot.timeline.load(std::memory_order_acquire);
+        }
+      }
+      return 0U;
+    }
+    const auto it = event_slot_by_handle.find(handle);
+    if (it == event_slot_by_handle.end()) {
+      return 0U;
+    }
+    return event_slots[it->second].timeline.load(std::memory_order_acquire);
+  }
+
+  void rebuild_buffer_bounds_locked() noexcept {
+    mru_buffers = {};
+    mru_next = 0U;
+    if (sorted_buffers.empty()) {
+      min_mapped_addr = std::numeric_limits<std::uintptr_t>::max();
+      max_mapped_end = 0U;
+      has_overlapping_ranges = false;
+      return;
+    }
+    min_mapped_addr = sorted_buffers.front().base_addr;
+    std::uintptr_t max_end = 0U;
+    bool overlap = false;
+    for (std::size_t i = 0U; i < sorted_buffers.size(); ++i) {
+      const auto& reg = sorted_buffers[i];
+      const std::uintptr_t end =
+          (reg.byte_count > std::numeric_limits<std::uintptr_t>::max() - reg.base_addr)
+              ? std::numeric_limits<std::uintptr_t>::max()
+              : (reg.base_addr + static_cast<std::uintptr_t>(reg.byte_count));
+      if (i > 0U && max_end > reg.base_addr) {
+        overlap = true;
+      }
+      if (end > max_end) {
+        max_end = end;
+      }
+    }
+    max_mapped_end = max_end;
+    has_overlapping_ranges = overlap;
+  }
+
+  void upsert_buffer_locked(const MappedBuffer& buf) {
+    auto it = std::lower_bound(
+        sorted_buffers.begin(), sorted_buffers.end(), buf.base_addr,
+        [](const MappedBuffer& entry, std::uintptr_t addr) { return entry.base_addr < addr; });
+    if (it != sorted_buffers.end() && it->base_addr == buf.base_addr) {
+      *it = buf;
+    } else {
+      sorted_buffers.insert(it, buf);
+    }
+    addr_by_handle[buf.handle] = buf;
+    rebuild_buffer_bounds_locked();
+  }
+
+  void erase_buffer_locked(std::uint64_t handle) noexcept {
+    const auto it = addr_by_handle.find(handle);
+    if (it == addr_by_handle.end()) {
+      return;
+    }
+    const std::uintptr_t base_addr = it->second.base_addr;
+    addr_by_handle.erase(it);
+    auto sit = std::lower_bound(
+        sorted_buffers.begin(), sorted_buffers.end(), base_addr,
+        [](const MappedBuffer& entry, std::uintptr_t addr) { return entry.base_addr < addr; });
+    if (sit != sorted_buffers.end() && sit->base_addr == base_addr && sit->handle == handle) {
+      sorted_buffers.erase(sit);
+      rebuild_buffer_bounds_locked();
+    }
+  }
+
+  [[nodiscard]] bool is_offset_aligned(std::uint64_t off) const noexcept {
+    return ssbo_offset_align_pow2 ? ((off & ssbo_offset_align_mask) == 0U)
+                                  : ((off % ssbo_offset_align) == 0U);
+  }
 
   void mark_timeline_completed(std::uint64_t tl) noexcept {
     std::uint64_t cur = completed_timeline.load(std::memory_order_acquire);
@@ -219,8 +341,8 @@ struct VulkanExecutionRoute::State final {
                                                std::string& diagnostic) noexcept {
     auto& b = *backend;
     const std::uint32_t slot = next_event_slot;
-    const mf_backend_event_v1 ev = b.event_ring[slot];
-    const std::uint64_t prev_tl = event_slot_timeline[slot];
+    const mf_backend_event_v1 ev = event_slots[slot].handle;
+    const std::uint64_t prev_tl = event_slots[slot].timeline.load(std::memory_order_acquire);
     if (prev_tl != 0U && prev_tl > completed_timeline.load(std::memory_order_acquire)) {
       std::uint32_t done = 0U;
       if (b.api->query_event != nullptr) {
@@ -241,6 +363,34 @@ struct VulkanExecutionRoute::State final {
     }
     out_slot = slot;
     out_event = ev;
+    return true;
+  }
+
+  [[nodiscard]] bool acquire_bda_slot_locked(std::uint32_t& out_bda_slot,
+                                             std::string& diagnostic) noexcept {
+    auto& b = *backend;
+    const std::uint32_t slot = next_bda_slot;
+    const std::uint64_t prev_tl = bda_slot_timeline[slot];
+    if (prev_tl != 0U && prev_tl > completed_timeline.load(std::memory_order_acquire)) {
+      const mf_backend_event_v1 ev = bda_slot_event[slot];
+      std::uint32_t done = 0U;
+      if (b.api->query_event != nullptr) {
+        const auto qst = b.api->query_event(b.instance, ev, &done);
+        if (qst != MF_BACKEND_SUCCESS) {
+          diagnostic = "vulkan bda ring: query_event failed";
+          return false;
+        }
+      }
+      if (done == 0U) {
+        const auto wst = b.api->wait_event(b.instance, ev, UINT64_C(10000000000));
+        if (wst != MF_BACKEND_SUCCESS) {
+          diagnostic = "vulkan bda ring: wait_event on recycled slot failed";
+          return false;
+        }
+      }
+      mark_timeline_completed(prev_tl);
+    }
+    out_bda_slot = slot;
     return true;
   }
 
@@ -278,7 +428,7 @@ struct VulkanExecutionRoute::State final {
       return false;
     }
     const std::uint64_t new_total =
-        static_cast<std::uint64_t>(SharedBackendOwner::kEventRingSlots) * new_stride;
+        static_cast<std::uint64_t>(SharedBackendOwner::kBdaRingSlots) * new_stride;
     if (b.bda_arena != 0U) {
       auto flush_fn = (b.fp != nullptr && b.fp->flush_queue != nullptr)
                           ? b.fp->flush_queue
@@ -330,15 +480,33 @@ struct VulkanExecutionRoute::State final {
   [[nodiscard]] bool find_direct_buffer_locked(std::uintptr_t addr, std::size_t bytes,
                                                mf_backend_memory_v1& out_handle,
                                                std::uint64_t& out_offset) const noexcept {
-    if (buffers_by_addr.empty() || bytes == 0U) {
+    if (sorted_buffers.empty() || bytes == 0U || addr < min_mapped_addr ||
+        addr >= max_mapped_end || bytes > max_mapped_end - addr) {
       return false;
     }
-    auto it = buffers_by_addr.upper_bound(addr);
-    if (it == buffers_by_addr.begin()) {
+    if (!has_overlapping_ranges) {
+      for (const auto& reg : mru_buffers) {
+        if (reg.handle != 0U && addr >= reg.base_addr) {
+          const std::uint64_t off = static_cast<std::uint64_t>(addr - reg.base_addr);
+          if (off < reg.byte_count && bytes <= reg.byte_count - off) {
+            if (!is_offset_aligned(off)) {
+              return false;
+            }
+            out_handle = reg.handle;
+            out_offset = off;
+            return true;
+          }
+        }
+      }
+    }
+    auto it = std::upper_bound(
+        sorted_buffers.begin(), sorted_buffers.end(), addr,
+        [](std::uintptr_t target, const MappedBuffer& entry) { return target < entry.base_addr; });
+    if (it == sorted_buffers.begin()) {
       return false;
     }
     --it;
-    const auto& reg = it->second;
+    const auto& reg = *it;
     if (addr < reg.base_addr) {
       return false;
     }
@@ -346,8 +514,12 @@ struct VulkanExecutionRoute::State final {
     if (off >= reg.byte_count || bytes > reg.byte_count - off) {
       return false;
     }
-    if ((off % ssbo_offset_align) != 0U) {
+    if (!is_offset_aligned(off)) {
       return false;
+    }
+    if (!has_overlapping_ranges) {
+      mru_buffers[mru_next & 3U] = reg;
+      ++mru_next;
     }
     out_handle = reg.handle;
     out_offset = off;
@@ -462,7 +634,8 @@ struct VulkanLaunch::State final {
         return fl;
       }
     }
-    self.owner->event_slot_timeline[self.event_slot] = self.timeline;
+    self.owner->event_slots[self.event_slot].timeline.store(self.timeline,
+                                                            std::memory_order_release);
     self.owner->next_event_slot =
         (self.event_slot + 1U) % SharedBackendOwner::kEventRingSlots;
     self.owner->submitted_timeline.store(self.timeline, std::memory_order_release);
@@ -709,9 +882,8 @@ bool VulkanExecutionRoute::allocate_device_buffer(std::uint64_t byte_count, std:
   const auto base_addr = reinterpret_cast<std::uintptr_t>(mapped);
   {
     std::lock_guard<std::mutex> map_lock(state_->buffer_map_mutex);
-    state_->buffers_by_addr[base_addr] =
-        VulkanExecutionRoute::State::MappedBuffer{mem, base_addr, byte_count};
-    state_->addr_by_handle[mem] = base_addr;
+    state_->upsert_buffer_locked(
+        VulkanExecutionRoute::State::MappedBuffer{mem, base_addr, byte_count});
   }
   out_handle = mem;
   out_mapped_ptr = mapped;
@@ -726,11 +898,7 @@ void VulkanExecutionRoute::free_device_buffer(std::uint64_t handle) noexcept {
   std::lock_guard<std::mutex> launch_lock(state_->launch_mutex);
   {
     std::lock_guard<std::mutex> map_lock(state_->buffer_map_mutex);
-    const auto it = state_->addr_by_handle.find(handle);
-    if (it != state_->addr_by_handle.end()) {
-      state_->buffers_by_addr.erase(it->second);
-      state_->addr_by_handle.erase(it);
-    }
+    state_->erase_buffer_locked(handle);
   }
   auto& b = *state_->backend;
   b.api->free_memory(b.instance, static_cast<mf_backend_memory_v1>(handle));
@@ -766,9 +934,8 @@ bool VulkanExecutionRoute::register_host_buffer(void* host_ptr, std::uint64_t by
   const auto base_addr = reinterpret_cast<std::uintptr_t>(host_ptr);
   {
     std::lock_guard<std::mutex> map_lock(state_->buffer_map_mutex);
-    state_->buffers_by_addr[base_addr] =
-        VulkanExecutionRoute::State::MappedBuffer{mem, base_addr, byte_count};
-    state_->addr_by_handle[mem] = base_addr;
+    state_->upsert_buffer_locked(
+        VulkanExecutionRoute::State::MappedBuffer{mem, base_addr, byte_count});
   }
   out_handle = mem;
   out_device_address = bda;
@@ -791,12 +958,8 @@ bool VulkanExecutionRoute::lookup_device_buffer(std::uint64_t handle, void*& out
   if (hit == state_->addr_by_handle.end()) {
     return false;
   }
-  const auto reg_it = state_->buffers_by_addr.find(hit->second);
-  if (reg_it == state_->buffers_by_addr.end()) {
-    return false;
-  }
-  out_ptr = reinterpret_cast<void*>(reg_it->second.base_addr);
-  out_byte_count = reg_it->second.byte_count;
+  out_ptr = reinterpret_cast<void*>(hit->second.base_addr);
+  out_byte_count = hit->second.byte_count;
   return true;
 }
 
@@ -837,9 +1000,8 @@ bool VulkanExecutionRoute::submit_async(VulkanKernelModule& module,
 
   const auto& sources = state.lowered.reflection.argument_sources;
   const auto& roles = state.lowered.reflection.argument_roles;
-  alignas(8) std::array<std::uint8_t, kMaxBindingArguments * kPackedArgRecordSize> packed_args{};
-  const std::uint32_t scalar_frame = state_->next_scalar_frame;
-  bool used_scalar_frame = false;
+  alignas(8) std::array<std::uint8_t, kMaxBindingArguments * kPackedArgRecordSize> packed_args;
+  const std::uint32_t scalar_frame = ev_slot;
   std::uint64_t direct_inc = 0U;
   std::uint64_t staged_inc = 0U;
 
@@ -882,7 +1044,6 @@ bool VulkanExecutionRoute::submit_async(VulkanKernelModule& module,
         pack_buffer_arg(packed_args.data() + binding * kPackedArgRecordSize,
                         MF_BACKEND_ARG_BUFFER_ACCESS_RO, b.scalar_arena, slot_offset,
                         static_cast<std::uint64_t>(bytes));
-        used_scalar_frame = true;
         ++staged_inc;
         continue;
       }
@@ -912,11 +1073,8 @@ bool VulkanExecutionRoute::submit_async(VulkanKernelModule& module,
   }
 
   const std::uint64_t tl = state_->timeline_value.fetch_add(1U, std::memory_order_relaxed);
-  state_->event_slot_timeline[ev_slot] = tl;
+  state_->event_slots[ev_slot].timeline.store(tl, std::memory_order_release);
   state_->next_event_slot = (ev_slot + 1U) % SharedBackendOwner::kEventRingSlots;
-  if (used_scalar_frame) {
-    state_->next_scalar_frame = (scalar_frame + 1U) % SharedBackendOwner::kScalarRingFrames;
-  }
   state_->submitted_timeline.store(tl, std::memory_order_release);
   state_->has_unflushed_async.store(true, std::memory_order_release);
   if (direct_inc > 0U) {
@@ -978,12 +1136,16 @@ bool VulkanExecutionRoute::submit_async_with_bda_table(
   if (!state_->acquire_event_slot_locked(ev_slot, ev, diagnostic)) {
     return false;
   }
+  std::uint32_t bda_slot = 0U;
+  if (!state_->acquire_bda_slot_locked(bda_slot, diagnostic)) {
+    return false;
+  }
 
-  alignas(8) std::array<std::uint8_t, kMaxBindingArguments * kPackedArgRecordSize> packed_args{};
-  const std::uint32_t scalar_frame = state_->next_scalar_frame;
+  alignas(8) std::array<std::uint8_t, kMaxBindingArguments * kPackedArgRecordSize> packed_args;
+  std::array<std::uint8_t*, kMaxBindingArguments> patched_dst;
+  const std::uint32_t scalar_frame = ev_slot;
   const std::uint64_t bda_align = std::max<std::uint64_t>(256U, state_->ssbo_offset_align);
   std::uint64_t bda_slot_used = 0U;
-  bool used_scalar_frame = false;
   std::uint64_t direct_inc = 0U;
   std::uint64_t staged_inc = 0U;
 
@@ -1036,17 +1198,10 @@ bool VulkanExecutionRoute::submit_async_with_bda_table(
         const std::uint64_t aligned_used = (bda_slot_used + bda_align - 1U) & ~(bda_align - 1U);
         const std::uint64_t needed = aligned_used + static_cast<std::uint64_t>(bytes);
         const std::uint64_t slot_offset =
-            static_cast<std::uint64_t>(ev_slot) * b.bda_slot_stride + aligned_used;
+            static_cast<std::uint64_t>(bda_slot) * b.bda_slot_stride + aligned_used;
         std::uint8_t* dst = b.bda_arena_mapped + slot_offset;
         std::memcpy(dst, buffers[source].bytes, bytes);
-        for (const auto& patch : bda_patches) {
-          if (patch.binding_index == binding) {
-            const auto lo = static_cast<std::uint32_t>(patch.device_address & UINT64_C(0xffffffff));
-            const auto hi = static_cast<std::uint32_t>(patch.device_address >> 32U);
-            std::memcpy(dst + patch.byte_offset, &lo, sizeof(lo));
-            std::memcpy(dst + patch.byte_offset + 4U, &hi, sizeof(hi));
-          }
-        }
+        patched_dst[binding] = dst;
         pack_buffer_arg(packed_args.data() + binding * kPackedArgRecordSize,
                         MF_BACKEND_ARG_BUFFER_ACCESS_RO, b.bda_arena, slot_offset,
                         static_cast<std::uint64_t>(bytes));
@@ -1079,13 +1234,19 @@ bool VulkanExecutionRoute::submit_async_with_bda_table(
         pack_buffer_arg(packed_args.data() + binding * kPackedArgRecordSize,
                         MF_BACKEND_ARG_BUFFER_ACCESS_RO, b.scalar_arena, slot_offset,
                         static_cast<std::uint64_t>(bytes));
-        used_scalar_frame = true;
         ++staged_inc;
         continue;
       }
       diagnostic = "vulkan async bda submit: unregistered host buffer requires synchronous launch";
       return false;
     }
+  }
+  for (const auto& patch : bda_patches) {
+    std::uint8_t* dst = patched_dst[patch.binding_index];
+    const auto lo = static_cast<std::uint32_t>(patch.device_address & UINT64_C(0xffffffff));
+    const auto hi = static_cast<std::uint32_t>(patch.device_address >> 32U);
+    std::memcpy(dst + patch.byte_offset, &lo, sizeof(lo));
+    std::memcpy(dst + patch.byte_offset + 4U, &hi, sizeof(hi));
   }
 
   const std::uint32_t groups =
@@ -1109,11 +1270,11 @@ bool VulkanExecutionRoute::submit_async_with_bda_table(
   }
 
   const std::uint64_t tl = state_->timeline_value.fetch_add(1U, std::memory_order_relaxed);
-  state_->event_slot_timeline[ev_slot] = tl;
+  state_->event_slots[ev_slot].timeline.store(tl, std::memory_order_release);
   state_->next_event_slot = (ev_slot + 1U) % SharedBackendOwner::kEventRingSlots;
-  if (used_scalar_frame) {
-    state_->next_scalar_frame = (scalar_frame + 1U) % SharedBackendOwner::kScalarRingFrames;
-  }
+  state_->bda_slot_event[bda_slot] = ev;
+  state_->bda_slot_timeline[bda_slot] = tl;
+  state_->next_bda_slot = (bda_slot + 1U) % SharedBackendOwner::kBdaRingSlots;
   state_->submitted_timeline.store(tl, std::memory_order_release);
   state_->has_unflushed_async.store(true, std::memory_order_release);
   if (direct_inc > 0U) {
@@ -1156,8 +1317,13 @@ bool VulkanExecutionRoute::poll_ticket(const VulkanAsyncTicket& ticket,
     out_complete = true;
     return true;
   }
-  if (ticket.timeline != 0U &&
-      ticket.timeline <= state_->completed_timeline.load(std::memory_order_acquire)) {
+  const std::uint64_t effective_tl =
+      (ticket.timeline != 0U)
+          ? ticket.timeline
+          : state_->resolve_event_slot_timeline(
+                static_cast<mf_backend_event_v1>(ticket.event_handle));
+  if (effective_tl != 0U &&
+      effective_tl <= state_->completed_timeline.load(std::memory_order_acquire)) {
     out_complete = true;
     return true;
   }
@@ -1171,8 +1337,8 @@ bool VulkanExecutionRoute::poll_ticket(const VulkanAsyncTicket& ticket,
     return false;
   }
   out_complete = (done != 0U);
-  if (out_complete && ticket.timeline != 0U) {
-    state_->mark_timeline_completed(ticket.timeline);
+  if (out_complete && effective_tl != 0U) {
+    state_->mark_timeline_completed(effective_tl);
   }
   return true;
 }
@@ -1185,8 +1351,13 @@ bool VulkanExecutionRoute::wait_ticket(const VulkanAsyncTicket& ticket,
   if (ticket.event_handle == 0U) {
     return true;
   }
-  if (ticket.timeline != 0U &&
-      ticket.timeline <= state_->completed_timeline.load(std::memory_order_acquire)) {
+  const std::uint64_t effective_tl =
+      (ticket.timeline != 0U)
+          ? ticket.timeline
+          : state_->resolve_event_slot_timeline(
+                static_cast<mf_backend_event_v1>(ticket.event_handle));
+  if (effective_tl != 0U &&
+      effective_tl <= state_->completed_timeline.load(std::memory_order_acquire)) {
     return true;
   }
   auto& b = *state_->backend;
@@ -1194,8 +1365,8 @@ bool VulkanExecutionRoute::wait_ticket(const VulkanAsyncTicket& ticket,
                         timeout_ns) != MF_BACKEND_SUCCESS) {
     return false;
   }
-  if (ticket.timeline != 0U) {
-    state_->mark_timeline_completed(ticket.timeline);
+  if (effective_tl != 0U) {
+    state_->mark_timeline_completed(effective_tl);
   }
   return true;
 }
@@ -1234,14 +1405,16 @@ std::unique_ptr<VulkanLaunch> VulkanExecutionRoute::prepare_launch(
   }
 
   auto& b = *state_->backend;
+  if (!state_->acquire_event_slot_locked(frame->event_slot, frame->event_handle, diagnostic)) {
+    return nullptr;
+  }
   const auto& sources = state.lowered.reflection.argument_sources;
   const auto& roles = state.lowered.reflection.argument_roles;
   frame->packed_args.resize(static_cast<std::size_t>(state.argument_count) * kPackedArgRecordSize);
   frame->skip_writeback.assign(state.argument_count, 0U);
   frame->direct_binding.assign(state.argument_count, 0U);
 
-  const std::uint32_t scalar_frame = state_->next_scalar_frame;
-  bool used_scalar_frame = false;
+  const std::uint32_t scalar_frame = frame->event_slot;
 
   {
     std::lock_guard<std::mutex> map_lock(state_->buffer_map_mutex);
@@ -1287,7 +1460,6 @@ std::unique_ptr<VulkanLaunch> VulkanExecutionRoute::prepare_launch(
         pack_buffer_arg(frame->packed_args.data() + binding * kPackedArgRecordSize,
                         MF_BACKEND_ARG_BUFFER_ACCESS_RO, b.scalar_arena, slot_offset,
                         static_cast<std::uint64_t>(bytes));
-        used_scalar_frame = true;
         continue;
       }
       if (roles[binding] == kBindingRoleWrite) {
@@ -1346,12 +1518,6 @@ std::unique_ptr<VulkanLaunch> VulkanExecutionRoute::prepare_launch(
     }
   }
 
-  if (!state_->acquire_event_slot_locked(frame->event_slot, frame->event_handle, diagnostic)) {
-    return nullptr;
-  }
-  if (used_scalar_frame) {
-    state_->next_scalar_frame = (scalar_frame + 1U) % SharedBackendOwner::kScalarRingFrames;
-  }
   frame->timeline = state_->timeline_value.fetch_add(1U, std::memory_order_relaxed);
   const std::uint32_t groups =
       element_count / kWorkgroupSizeX + (element_count % kWorkgroupSizeX != 0U ? 1U : 0U);
@@ -1430,16 +1596,20 @@ std::shared_ptr<VulkanExecutionRoute> create_vulkan_execution_route() {
       return nullptr;
     }
   }
+  st.init_event_slot_index();
   if (fp != nullptr && fp->query_fastpath_caps != nullptr) {
     mf_backend_fastpath_caps_v1 fp_caps{};
     fp_caps.struct_size = static_cast<std::uint32_t>(sizeof(fp_caps));
     if (fp->query_fastpath_caps(b.instance, 0U, &fp_caps) == MF_BACKEND_SUCCESS &&
         fp_caps.min_buffer_alignment >= 16U) {
       st.ssbo_offset_align = fp_caps.min_buffer_alignment;
+      st.ssbo_offset_align_pow2 =
+          (st.ssbo_offset_align & (st.ssbo_offset_align - 1U)) == 0U;
+      st.ssbo_offset_align_mask = st.ssbo_offset_align - 1U;
     }
   }
-  // Persistent ring-buffered HostCached scalar arena (64 frames x 16 bindings x >=256B = 256 KiB):
-  // eliminates hidden vuni_copy -> uni_q.synchronize() stalls on stack-resident scalar arguments.
+  // Persistent ring-buffered HostCached scalar arena (512 frames x 16 bindings x >=256B = 2 MiB):
+  // indexed by ev_slot so scalar writes are strictly protected by the 512-slot event ring.
   b.scalar_slot_stride = std::max<std::uint64_t>(256U, st.ssbo_offset_align);
   b.scalar_arena_bytes = static_cast<std::uint64_t>(SharedBackendOwner::kScalarRingFrames) *
                          kMaxBindingArguments * b.scalar_slot_stride;
