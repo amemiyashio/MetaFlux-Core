@@ -4610,6 +4610,10 @@ void Session::proactive_writeback_cold_dirty_l2(std::span<const std::uint64_t> e
       continue;
     }
     const bool is_small = (obj->logical_byte_size < large_slab_threshold);
+    if (is_small &&
+        (obj->nvme_mutated_after_spill || obj->nvme_spilled || obj->tier_touch_count >= 2U)) {
+      continue;
+    }
     const std::uint64_t idle_ticks =
         (cur_clock >= obj->tier_last_touch_tick) ? (cur_clock - obj->tier_last_touch_tick) : 0U;
     if (is_small && idle_ticks < kColdSmallIdleTicks) {

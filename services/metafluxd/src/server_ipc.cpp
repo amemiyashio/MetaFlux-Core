@@ -309,6 +309,77 @@ __attribute__((target("avx2"))) void copy_avx2_nt(std::uint8_t* dst, const std::
   }
   _mm_sfence();
 }
+
+__attribute__((target("avx512f"))) void zero_avx512_nt(std::uint8_t* dst,
+                                                       std::size_t bytes) noexcept {
+  const auto addr = reinterpret_cast<std::uintptr_t>(dst);
+  const std::size_t head = (64U - (addr & static_cast<std::uintptr_t>(63U))) & 63U;
+  if (head >= bytes) {
+    std::memset(dst, 0, bytes);
+    return;
+  }
+  if (head > 0U) {
+    std::memset(dst, 0, head);
+    dst += head;
+    bytes -= head;
+  }
+  const __m512i z = _mm512_setzero_si512();
+  std::size_t i = 0U;
+  for (; i + 256U <= bytes; i += 256U) {
+    _mm512_stream_si512(reinterpret_cast<__m512i*>(dst + i), z);
+    _mm512_stream_si512(reinterpret_cast<__m512i*>(dst + i + 64U), z);
+    _mm512_stream_si512(reinterpret_cast<__m512i*>(dst + i + 128U), z);
+    _mm512_stream_si512(reinterpret_cast<__m512i*>(dst + i + 192U), z);
+  }
+  for (; i + 64U <= bytes; i += 64U) {
+    _mm512_stream_si512(reinterpret_cast<__m512i*>(dst + i), z);
+  }
+  if (i < bytes) {
+    std::memset(dst + i, 0, bytes - i);
+  }
+  _mm_sfence();
+}
+
+__attribute__((target("avx2"))) void zero_avx2_nt(std::uint8_t* dst, std::size_t bytes) noexcept {
+  const auto addr = reinterpret_cast<std::uintptr_t>(dst);
+  const std::size_t head = (32U - (addr & static_cast<std::uintptr_t>(31U))) & 31U;
+  if (head >= bytes) {
+    std::memset(dst, 0, bytes);
+    return;
+  }
+  if (head > 0U) {
+    std::memset(dst, 0, head);
+    dst += head;
+    bytes -= head;
+  }
+  const __m256i z = _mm256_setzero_si256();
+  std::size_t i = 0U;
+  for (; i + 128U <= bytes; i += 128U) {
+    _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + i), z);
+    _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + i + 32U), z);
+    _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + i + 64U), z);
+    _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + i + 96U), z);
+  }
+  for (; i + 32U <= bytes; i += 32U) {
+    _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + i), z);
+  }
+  if (i < bytes) {
+    std::memset(dst + i, 0, bytes - i);
+  }
+  _mm_sfence();
+}
+
+void zero_nt_range(std::uint8_t* dst, std::size_t bytes) noexcept {
+  if (cpu_supports_avx512bw()) {
+    zero_avx512_nt(dst, bytes);
+    return;
+  }
+  if (cpu_supports_avx2_nt()) {
+    zero_avx2_nt(dst, bytes);
+    return;
+  }
+  std::memset(dst, 0, bytes);
+}
 #endif
 
 [[nodiscard]] mf_shared_status_v1 run_stripe_task(PeerCopyPool::StripeTask& task) noexcept {
@@ -327,6 +398,12 @@ __attribute__((target("avx2"))) void copy_avx2_nt(std::uint8_t* dst, const std::
       return MF_SHARED_INVALID_ARGUMENT;
     }
     if (task.byte_count > 0U) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+      if (task.use_nt_copy) {
+        zero_nt_range(task.bytes, static_cast<std::size_t>(task.byte_count));
+        return MF_SHARED_SUCCESS;
+      }
+#endif
       std::memset(task.bytes, 0, static_cast<std::size_t>(task.byte_count));
     }
     return MF_SHARED_SUCCESS;
@@ -545,23 +622,41 @@ void PeerCopyPool::zero_local(void* dst, std::size_t byte_count) noexcept {
   if (dst == nullptr || byte_count == 0U) {
     return;
   }
-  constexpr std::size_t kParallelLocalMinBytes = 2U * 1024U * 1024U;
+  constexpr std::size_t kNtZeroMinBytes = 2U * 1024U * 1024U;
+  constexpr std::size_t kParallelZeroMinBytes = 8U * 1024U * 1024U;
+  constexpr std::size_t kZeroStripes = 4U;
   constexpr std::size_t kStripeAlign = 4096U;
-  if (byte_count < kParallelLocalMinBytes) {
-    std::memset(dst, 0, byte_count);
+  auto* dst_u8 = static_cast<std::uint8_t*>(dst);
+  if (byte_count < kNtZeroMinBytes) {
+    std::memset(dst_u8, 0, byte_count);
     return;
   }
-  const std::size_t raw_stripe = byte_count / kTotalStripes;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+  const bool use_nt = cpu_supports_avx512bw() || cpu_supports_avx2_nt();
+#else
+  const bool use_nt = false;
+#endif
+  if (byte_count < kParallelZeroMinBytes) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    if (use_nt) {
+      zero_nt_range(dst_u8, byte_count);
+      return;
+    }
+#endif
+    std::memset(dst_u8, 0, byte_count);
+    return;
+  }
+  const std::size_t stripes = use_nt ? kZeroStripes : kTotalStripes;
+  const std::size_t raw_stripe = byte_count / stripes;
   const std::size_t aligned_stripe = (raw_stripe / kStripeAlign) * kStripeAlign;
   if (aligned_stripe == 0U) {
-    std::memset(dst, 0, byte_count);
+    std::memset(dst_u8, 0, byte_count);
     return;
   }
-  auto* dst_u8 = static_cast<std::uint8_t*>(dst);
   std::array<StripeTask, kTotalStripes> tasks{};
   std::size_t off = 0U;
-  for (std::size_t i = 0U; i < kTotalStripes; ++i) {
-    const std::size_t len = (i + 1U == kTotalStripes) ? (byte_count - off) : aligned_stripe;
+  for (std::size_t i = 0U; i < stripes; ++i) {
+    const std::size_t len = (i + 1U == stripes) ? (byte_count - off) : aligned_stripe;
     tasks[i] = StripeTask{
         .fd = -1,
         .peer_pid = 0,
@@ -573,11 +668,12 @@ void PeerCopyPool::zero_local(void* dst, std::size_t byte_count) noexcept {
         .use_process_vm = false,
         .is_local_copy = false,
         .is_local_zero = true,
+        .use_nt_copy = use_nt,
         .status = MF_SHARED_SUCCESS,
     };
     off += len;
   }
-  (void)execute(tasks);
+  (void)execute(std::span<StripeTask>(tasks.data(), stripes));
 }
 
 bool PeerCopyPool::is_all_zero(const void* src, std::size_t byte_count) noexcept {
