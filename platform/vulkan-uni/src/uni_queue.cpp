@@ -210,6 +210,8 @@ void UniQueue::abort_capture_locked() noexcept {
   capture_scope_ids_.clear();
   capture_open_scope_idx_ = -1;
   capture_last_pipeline_ = VK_NULL_HANDLE;
+  capture_last_ssbo_layout_ = VK_NULL_HANDLE;
+  capture_last_ssbo_valid_mask_ = 0U;
   capture_dispatch_count_ = 0U;
   capture_hazard_.reset();
   capturing_ = false;
@@ -657,6 +659,8 @@ mf_backend_status_v1 UniQueue::prepare_active_slot_locked(std::uint64_t timeline
   slot.pending_timeline = timeline_value;
   slot.dispatch_count = 0U;
   slot.last_pipeline = VK_NULL_HANDLE;
+  slot.last_ssbo_layout = VK_NULL_HANDLE;
+  slot.last_ssbo_valid_mask = 0U;
   slot.hazard.reset();
   slot.recording = true;
   return MF_BACKEND_SUCCESS;
@@ -994,12 +998,11 @@ mf_backend_status_v1 UniQueue::record_dispatch(const UniPipeline& pipeline,
 
   alignas(8) std::array<std::uint8_t, kMaxPushConstantBytes> push_buf;
   std::size_t push_cursor = 0U;
-  std::array<VkDescriptorBufferInfo, kMaxSsboBindings> ssbo_infos{};
-  std::array<VkWriteDescriptorSet, kMaxSsboBindings> ssbo_writes{};
+  std::array<VkDescriptorBufferInfo, kMaxSsboBindings> ssbo_infos;
   std::uint32_t ssbo_count = 0U;
 
-  std::array<HazardRange, kMaxSsboBindings> op_reads{};
-  std::array<HazardRange, kMaxSsboBindings> op_writes{};
+  std::array<HazardRange, kMaxSsboBindings> op_reads;
+  std::array<HazardRange, kMaxSsboBindings> op_writes;
   std::uint32_t op_read_count = 0U;
   std::uint32_t op_write_count = 0U;
   bool op_hazard_overflow = false;
@@ -1093,13 +1096,6 @@ mf_backend_status_v1 UniQueue::record_dispatch(const UniPipeline& pipeline,
         }
         ssbo_infos[ssbo_count] = VkDescriptorBufferInfo{alloc.buffer, alloc.offset + arg_offset,
                                                         alloc.requested_size - arg_offset};
-        VkWriteDescriptorSet w{};
-        w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        w.dstBinding = ssbo_count;
-        w.descriptorCount = 1U;
-        w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        w.pBufferInfo = &ssbo_infos[ssbo_count];
-        ssbo_writes[ssbo_count] = w;
         ++ssbo_count;
       }
     } else {
@@ -1137,6 +1133,52 @@ mf_backend_status_v1 UniQueue::record_dispatch(const UniPipeline& pipeline,
     return need_barrier;
   };
 
+  auto push_ssbo_descriptors_cached =
+      [&](VkCommandBuffer cmd, VkCommandBuffer pingpong_cmd, VkPipelineLayout layout,
+          VkPipelineLayout& cached_layout, std::uint32_t& cached_mask,
+          std::array<VkDescriptorBufferInfo, kMaxSsboBindings>& cached_infos) noexcept {
+        if (cached_layout != layout) {
+          cached_layout = layout;
+          cached_mask = 0U;
+        }
+        std::array<VkWriteDescriptorSet, kMaxSsboBindings> changed_writes;
+        std::uint32_t changed_count = 0U;
+        for (std::uint32_t j = 0U; j < ssbo_count; ++j) {
+          const VkDescriptorBufferInfo& info = ssbo_infos[j];
+          const std::uint32_t bit = UINT32_C(1) << j;
+          if ((cached_mask & bit) != 0U) {
+            const VkDescriptorBufferInfo& prev = cached_infos[j];
+            if (prev.buffer == info.buffer && prev.offset == info.offset &&
+                prev.range == info.range) {
+              continue;
+            }
+          }
+          cached_infos[j] = info;
+          cached_mask |= bit;
+          changed_writes[changed_count++] = VkWriteDescriptorSet{
+              VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, j, 0U, 1U,
+              VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &ssbo_infos[j], nullptr};
+        }
+        if (changed_count > 0U) {
+          d.cmd_push_descriptor_set_khr(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0U,
+                                        changed_count, changed_writes.data());
+          if (pingpong_cmd != VK_NULL_HANDLE) {
+            d.cmd_push_descriptor_set_khr(pingpong_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0U,
+                                          changed_count, changed_writes.data());
+          }
+        }
+      };
+
+  auto fill_fallback_writes =
+      [&](std::array<VkWriteDescriptorSet, kMaxSsboBindings>& writes,
+          VkDescriptorSet dst_set) noexcept {
+        for (std::uint32_t j = 0U; j < ssbo_count; ++j) {
+          writes[j] = VkWriteDescriptorSet{
+              VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dst_set, j, 0U, 1U,
+              VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &ssbo_infos[j], nullptr};
+        }
+      };
+
   if (capturing_) {
     const bool did_cap_bar =
         check_and_update_hazard(capture_cmd_, capture_hazard_, capture_dispatch_count_);
@@ -1149,15 +1191,16 @@ mf_backend_status_v1 UniQueue::record_dispatch(const UniPipeline& pipeline,
         d.cmd_bind_pipeline(capture_pingpong_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.handle());
       }
       capture_last_pipeline_ = pipeline.handle();
+      if (is_bda) {
+        capture_last_ssbo_layout_ = VK_NULL_HANDLE;
+        capture_last_ssbo_valid_mask_ = 0U;
+      }
     }
     if (!is_bda && ssbo_count > 0U) {
       if (device_.uses_push_descriptor()) {
-        d.cmd_push_descriptor_set_khr(capture_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
-                                      pipeline.layout(), 0U, ssbo_count, ssbo_writes.data());
-        if (capture_pingpong_cmd_ != VK_NULL_HANDLE) {
-          d.cmd_push_descriptor_set_khr(capture_pingpong_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
-                                        pipeline.layout(), 0U, ssbo_count, ssbo_writes.data());
-        }
+        push_ssbo_descriptors_cached(capture_cmd_, capture_pingpong_cmd_, pipeline.layout(),
+                                     capture_last_ssbo_layout_, capture_last_ssbo_valid_mask_,
+                                     capture_last_ssbo_infos_);
       } else {
         VkDescriptorSet set = VK_NULL_HANDLE;
         const VkDescriptorSetLayout dsl = device_.ssbo_descriptor_layout();
@@ -1169,9 +1212,8 @@ mf_backend_status_v1 UniQueue::record_dispatch(const UniPipeline& pipeline,
         if (d.allocate_descriptor_sets(device_.handle(), &ds_alloc, &set) != VK_SUCCESS) {
           return MF_BACKEND_OUT_OF_MEMORY;
         }
-        for (std::uint32_t j = 0U; j < ssbo_count; ++j) {
-          ssbo_writes[j].dstSet = set;
-        }
+        std::array<VkWriteDescriptorSet, kMaxSsboBindings> ssbo_writes;
+        fill_fallback_writes(ssbo_writes, set);
         d.update_descriptor_sets(device_.handle(), ssbo_count, ssbo_writes.data(), 0U, nullptr);
         d.cmd_bind_descriptor_sets(capture_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.layout(),
                                    0U, 1U, &set, 0U, nullptr);
@@ -1179,6 +1221,8 @@ mf_backend_status_v1 UniQueue::record_dispatch(const UniPipeline& pipeline,
           d.cmd_bind_descriptor_sets(capture_pingpong_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
                                      pipeline.layout(), 0U, 1U, &set, 0U, nullptr);
         }
+        capture_last_ssbo_layout_ = VK_NULL_HANDLE;
+        capture_last_ssbo_valid_mask_ = 0U;
       }
     }
     const std::uint32_t push_bytes = static_cast<std::uint32_t>(align_up_sz(push_cursor, 4U));
@@ -1225,12 +1269,17 @@ mf_backend_status_v1 UniQueue::record_dispatch(const UniPipeline& pipeline,
   if (slot.last_pipeline != pipeline.handle()) {
     d.cmd_bind_pipeline(slot.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.handle());
     slot.last_pipeline = pipeline.handle();
+    if (is_bda) {
+      slot.last_ssbo_layout = VK_NULL_HANDLE;
+      slot.last_ssbo_valid_mask = 0U;
+    }
   }
 
   if (!is_bda && ssbo_count > 0U) {
     if (device_.uses_push_descriptor()) {
-      d.cmd_push_descriptor_set_khr(slot.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.layout(), 0U,
-                                    ssbo_count, ssbo_writes.data());
+      push_ssbo_descriptors_cached(slot.cmd, VK_NULL_HANDLE, pipeline.layout(),
+                                   slot.last_ssbo_layout, slot.last_ssbo_valid_mask,
+                                   slot.last_ssbo_infos);
     } else {
       VkDescriptorSet set = VK_NULL_HANDLE;
       const VkDescriptorSetLayout dsl = device_.ssbo_descriptor_layout();
@@ -1262,12 +1311,13 @@ mf_backend_status_v1 UniQueue::record_dispatch(const UniPipeline& pipeline,
         }
       }
       auto& cur_slot = slots_[active_slot_];
-      for (std::uint32_t j = 0U; j < ssbo_count; ++j) {
-        ssbo_writes[j].dstSet = set;
-      }
+      std::array<VkWriteDescriptorSet, kMaxSsboBindings> ssbo_writes;
+      fill_fallback_writes(ssbo_writes, set);
       d.update_descriptor_sets(device_.handle(), ssbo_count, ssbo_writes.data(), 0U, nullptr);
       d.cmd_bind_descriptor_sets(cur_slot.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.layout(),
                                  0U, 1U, &set, 0U, nullptr);
+      cur_slot.last_ssbo_layout = VK_NULL_HANDLE;
+      cur_slot.last_ssbo_valid_mask = 0U;
     }
   }
 
@@ -1345,6 +1395,8 @@ mf_backend_status_v1 UniQueue::record_raw_bda_dispatch(const UniPipeline& pipeli
         d.cmd_bind_pipeline(capture_pingpong_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.handle());
       }
       capture_last_pipeline_ = pipeline.handle();
+      capture_last_ssbo_layout_ = VK_NULL_HANDLE;
+      capture_last_ssbo_valid_mask_ = 0U;
     }
     if (send_bytes > 0U) {
       d.cmd_push_constants(capture_cmd_, pipeline.layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0U,
@@ -1383,6 +1435,8 @@ mf_backend_status_v1 UniQueue::record_raw_bda_dispatch(const UniPipeline& pipeli
   if (slot.last_pipeline != pipeline.handle()) {
     d.cmd_bind_pipeline(slot.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.handle());
     slot.last_pipeline = pipeline.handle();
+    slot.last_ssbo_layout = VK_NULL_HANDLE;
+    slot.last_ssbo_valid_mask = 0U;
   }
   if (send_bytes > 0U) {
     d.cmd_push_constants(slot.cmd, pipeline.layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0U, send_bytes,
@@ -1556,6 +1610,8 @@ mf_backend_status_v1 UniQueue::begin_capture() noexcept {
   capture_scope_ids_.clear();
   capture_open_scope_idx_ = -1;
   capture_last_pipeline_ = VK_NULL_HANDLE;
+  capture_last_ssbo_layout_ = VK_NULL_HANDLE;
+  capture_last_ssbo_valid_mask_ = 0U;
   capture_dispatch_count_ = 0U;
   capture_hazard_.reset();
   capturing_ = true;
@@ -1617,6 +1673,8 @@ mf_backend_status_v1 UniQueue::end_capture(std::unique_ptr<UniGraph>& out_graph)
   capture_open_scope_idx_ = -1;
   capture_fallback_pool_ = VK_NULL_HANDLE;
   capture_last_pipeline_ = VK_NULL_HANDLE;
+  capture_last_ssbo_layout_ = VK_NULL_HANDLE;
+  capture_last_ssbo_valid_mask_ = 0U;
   capture_dispatch_count_ = 0U;
   capture_hazard_.reset();
   capturing_ = false;

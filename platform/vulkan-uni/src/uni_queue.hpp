@@ -138,6 +138,9 @@ private:
     std::uint64_t pending_timeline = 0U;
     std::uint32_t dispatch_count = 0U;
     VkPipeline last_pipeline = VK_NULL_HANDLE;
+    VkPipelineLayout last_ssbo_layout = VK_NULL_HANDLE;
+    std::uint32_t last_ssbo_valid_mask = 0U;
+    std::array<VkDescriptorBufferInfo, kMaxSsboBindings> last_ssbo_infos{};
     HazardTracker hazard{};
     bool recording = false;
   };
@@ -200,6 +203,9 @@ private:
   std::int32_t capture_open_scope_idx_ = -1;
   VkDescriptorPool capture_fallback_pool_ = VK_NULL_HANDLE;
   VkPipeline capture_last_pipeline_ = VK_NULL_HANDLE;
+  VkPipelineLayout capture_last_ssbo_layout_ = VK_NULL_HANDLE;
+  std::uint32_t capture_last_ssbo_valid_mask_ = 0U;
+  std::array<VkDescriptorBufferInfo, kMaxSsboBindings> capture_last_ssbo_infos_{};
   std::uint32_t capture_dispatch_count_ = 0U;
   HazardTracker capture_hazard_{};
 

@@ -60,7 +60,7 @@ struct HazardTracker {
 
   static void add_range(std::array<HazardRange, kMaxTrackedHazardHandles>& arr,
                         std::uint32_t& count, bool& overflow_flag,
-                        const HazardRange& r) noexcept {
+                        const HazardRange& r, bool coalesce_same_handle) noexcept {
     if (r.handle == 0U) {
       overflow_flag = true;
       return;
@@ -90,6 +90,18 @@ struct HazardTracker {
         e = r;
         return;
       }
+      if (coalesce_same_handle) {
+        const std::uint64_t u_off = (e.offset < r.offset) ? e.offset : r.offset;
+        const std::uint64_t u_end = (e_end > r_end) ? e_end : r_end;
+        if (u_end == UINT64_MAX) {
+          e.offset = 0U;
+          e.size = 0U;
+        } else {
+          e.offset = u_off;
+          e.size = u_end - u_off;
+        }
+        return;
+      }
     }
     if (count < kMaxTrackedHazardHandles) {
       arr[count++] = r;
@@ -99,11 +111,11 @@ struct HazardTracker {
   }
 
   void add_write(const HazardRange& r) noexcept {
-    add_range(dirty_writes, write_count, overflow, r);
+    add_range(dirty_writes, write_count, overflow, r, false);
   }
 
   void add_read(const HazardRange& r) noexcept {
-    add_range(dirty_reads, read_count, overflow, r);
+    add_range(dirty_reads, read_count, overflow, r, true);
   }
 
   [[nodiscard]] bool evaluate_dispatch(std::uint32_t prior_dispatches, bool force_barrier,
