@@ -1478,7 +1478,8 @@ private:
 #if METAFLUX_DAEMON_CDEV_BACKEND
   [[nodiscard]] mf_shared_status_v1 pump_cdev_once() noexcept;
 #endif
-  static constexpr std::size_t kMaxInFlightGpuLaunches = 32U;
+  static constexpr std::size_t kMaxInFlightGpuLaunches = 512U;
+  static constexpr std::uint32_t kMaxUnflushedBdaLaunches = 32U;
   static constexpr std::uint32_t kL2FlushBatchLimit = 3U;
   [[nodiscard]] bool is_pure_ro_l2_streaming(bool launch_writes_host = false) const noexcept;
   [[nodiscard]] std::uint32_t l2_flush_launch_limit(bool pure_ro_128m = false) const noexcept;
@@ -1770,6 +1771,7 @@ private:
   bool last_launch_writes_host_memory_ = false;
   std::uint64_t unflushed_l2_pinned_bytes_ = 0U;
   std::uint32_t unflushed_l2_launches_ = 0U;
+  std::uint32_t unflushed_bda_launches_ = 0U;
   bool daemon_async_launch_ = true;
   NvmeTierSupervisor* nvme_supervisor_ = nullptr;
   NvmeTierPolicy nvme_policy_{};

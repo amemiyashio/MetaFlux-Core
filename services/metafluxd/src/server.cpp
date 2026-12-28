@@ -783,6 +783,12 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
     gpu_batch_dirty_ = true;
     ++tier_stats_.async_launches;
     pin_guard.active = false;
+    if (!launch_bda_patches_.empty()) {
+      ++unflushed_bda_launches_;
+      if (unflushed_bda_launches_ >= kMaxUnflushedBdaLaunches) {
+        pending_l2_flush_ = true;
+      }
+    }
     if (uses_l2_tier) {
       ++unflushed_l2_launches_;
       unflushed_l2_pinned_bytes_ += launch_l2_pinned_bytes;

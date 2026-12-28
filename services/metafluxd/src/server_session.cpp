@@ -1909,6 +1909,7 @@ void Session::flush_gpu_batch_if_dirty() noexcept {
   pending_l2_flush_ = false;
   unflushed_l2_pinned_bytes_ = 0U;
   unflushed_l2_launches_ = 0U;
+  unflushed_bda_launches_ = 0U;
 }
 
 void Session::flush_gpu_before_nvme_wait(void* ctx) noexcept {
