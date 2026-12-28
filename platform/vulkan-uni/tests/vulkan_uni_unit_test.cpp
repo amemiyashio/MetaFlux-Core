@@ -1451,6 +1451,39 @@ void test_barrier_all_hazard() {
   assert(!t.overflow);
 }
 
+void test_hazard_bloom_bounds() {
+  using metaflux::platform::vulkan_uni::HazardRange;
+  using metaflux::platform::vulkan_uni::HazardTracker;
+  using metaflux::platform::vulkan_uni::kMaxTrackedHazardHandles;
+
+  HazardTracker t{};
+  // Exercise transition across kBloomThreshold (4 -> 5) and full capacity (128 -> overflow).
+  for (std::uint64_t h = 1U; h <= kMaxTrackedHazardHandles; ++h) {
+    const HazardRange r{h + 1000U, 0U, 0U};
+    const HazardRange w{h, 0U, 0U};
+    assert(!t.evaluate_dispatch(static_cast<std::uint32_t>(h - 1U), false, false, false, &r, 1U,
+                                &w, 1U, false));
+    assert(!t.overflow);
+    assert(t.write_count == static_cast<std::uint32_t>(h));
+    assert(t.read_count == static_cast<std::uint32_t>(h));
+  }
+  // Dependent read of handle 5 (after bloom is active) must trigger a barrier and reset cleanly.
+  const HazardRange dep_r{5U, 0U, 0U};
+  const HazardRange dep_w{9999U, 0U, 0U};
+  assert(t.evaluate_dispatch(kMaxTrackedHazardHandles, false, false, false, &dep_r, 1U, &dep_w,
+                             1U, false));
+  assert(!t.overflow && t.write_count == 1U && t.read_count == 1U);
+  // 129th distinct handle overflows conservatively and forces barrier on next op.
+  for (std::uint64_t h = 10U; h < 10U + kMaxTrackedHazardHandles; ++h) {
+    const HazardRange r{h + 2000U, 0U, 0U};
+    const HazardRange w{h, 0U, 0U};
+    (void)t.evaluate_dispatch(1U, false, false, false, &r, 1U, &w, 1U, false);
+  }
+  assert(t.overflow);
+  assert(t.evaluate_dispatch(1U, false, false, false, &dep_r, 1U, &dep_w, 1U, false));
+  assert(!t.overflow);
+}
+
 void test_push_constant_cache() {
   using metaflux::platform::vulkan_uni::kMaxCachedPushBytes;
   using metaflux::platform::vulkan_uni::PushConstantCache;
@@ -1509,6 +1542,7 @@ void test_push_constant_cache() {
 int main() {
   test_wait_profile_keys();
   test_barrier_all_hazard();
+  test_hazard_bloom_bounds();
   test_push_constant_cache();
 
   const mf_backend_api_v1* api = mf_platform_vulkan_uni_get_api_v1();

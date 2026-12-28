@@ -165,6 +165,9 @@ UniQueue::UniQueue(UniDevice& device) : device_(device) {
                  std::memory_order_relaxed);
   force_barrier_ = read_env_u32("METAFLUX_VULKAN_UNI_FORCE_BARRIER", 0U, 0U, 1U) != 0U;
   adaptive_wait_ = read_env_u32("METAFLUX_VULKAN_UNI_ADAPTIVE_WAIT", 1U, 0U, 1U) != 0U;
+  ssbo_offset_align_ = std::max<VkDeviceSize>(1U, device_.info().min_storage_buffer_offset_alignment);
+  ssbo_offset_align_pow2_ = (ssbo_offset_align_ & (ssbo_offset_align_ - 1U)) == 0U;
+  ssbo_offset_align_mask_ = ssbo_offset_align_ - 1U;
 }
 
 void UniQueue::apply_power_runtime_hints(std::uint32_t wait_policy, std::uint32_t spin_us,
@@ -226,6 +229,7 @@ std::mutex& UniQueue::submit_mutex() noexcept {
 void UniQueue::destroy_handles() noexcept {
   std::lock_guard lock(mutex_);
   abort_capture_locked();
+  flush_committed_to_device_locked();
   const VkDevice dev = device_.handle();
   const auto& d = device_.ddisp();
   if (dev != VK_NULL_HANDLE) {
@@ -453,6 +457,13 @@ bool UniQueue::has_pending_work() const noexcept {
 bool UniQueue::is_capturing() const noexcept {
   std::lock_guard lock(mutex_);
   return capturing_;
+}
+
+void UniQueue::flush_committed_to_device_locked() noexcept {
+  if (pending_committed_ != 0U) {
+    device_.committed_work_items.fetch_add(pending_committed_, std::memory_order_relaxed);
+    pending_committed_ = 0U;
+  }
 }
 
 void UniQueue::update_completed_from_host_fence_locked() noexcept {
@@ -851,9 +862,8 @@ mf_backend_status_v1 UniQueue::flush_pending_graphs_locked(bool need_host_visibi
   }
 
   submitted_timeline_ = seq;
-  if (dispatches > 0U) {
-    device_.committed_work_items.fetch_add(dispatches, std::memory_order_relaxed);
-  }
+  pending_committed_ += dispatches;
+  flush_committed_to_device_locked();
   active_slot_ = (active_slot_ + 1U) % kCommandRingSlots;
   return MF_BACKEND_SUCCESS;
 }
@@ -862,6 +872,7 @@ mf_backend_status_v1 UniQueue::flush_locked(bool need_host_visibility) noexcept 
   if (pending_graph_count_ > 0U) {
     return flush_pending_graphs_locked(need_host_visibility);
   }
+  flush_committed_to_device_locked();
   auto& slot = slots_[active_slot_];
   if (!slot.recording) {
     return MF_BACKEND_SUCCESS;
@@ -1036,32 +1047,36 @@ mf_backend_status_v1 UniQueue::record_dispatch(const UniPipeline& pipeline,
       std::uint64_t arg_range = 0U;
       std::memcpy(&arg_offset, rec + kPackedArgByteOffsetOffset, sizeof(arg_offset));
       std::memcpy(&arg_range, rec + kPackedArgByteRangeOffset, sizeof(arg_range));
-      if (arg_offset != 0U) {
-        if (arg_offset >= alloc.requested_size) {
-          std::fprintf(stderr,
-                       "vulkan-uni: record_dispatch arg_offset OOB arg=%zu handle=%llu off=%llu req=%llu\n",
-                       i, static_cast<unsigned long long>(val),
-                       static_cast<unsigned long long>(arg_offset),
-                       static_cast<unsigned long long>(alloc.requested_size));
-          return MF_BACKEND_INVALID_ARGUMENT;
-        }
-        if (!is_bda) {
-          const VkDeviceSize align = device_.info().min_storage_buffer_offset_alignment;
-          if (((alloc.offset + arg_offset) % align) != 0U) {
+      std::uint64_t hazard_size = 0U;
+      if (arg_offset != 0U || arg_range != 0U) {
+        if (arg_offset != 0U) {
+          if (arg_offset >= alloc.requested_size) {
             std::fprintf(stderr,
-                         "vulkan-uni: record_dispatch unaligned ssbo arg=%zu handle=%llu off=%llu align=%llu\n",
+                         "vulkan-uni: record_dispatch arg_offset OOB arg=%zu handle=%llu off=%llu req=%llu\n",
                          i, static_cast<unsigned long long>(val),
-                         static_cast<unsigned long long>(alloc.offset + arg_offset),
-                         static_cast<unsigned long long>(align));
+                         static_cast<unsigned long long>(arg_offset),
+                         static_cast<unsigned long long>(alloc.requested_size));
             return MF_BACKEND_INVALID_ARGUMENT;
           }
+          if (!is_bda) {
+            const VkDeviceSize eff_off = alloc.offset + arg_offset;
+            const bool aligned_ok = ssbo_offset_align_pow2_
+                                        ? ((eff_off & ssbo_offset_align_mask_) == 0U)
+                                        : ((eff_off % ssbo_offset_align_) == 0U);
+            if (!aligned_ok) {
+              std::fprintf(stderr,
+                           "vulkan-uni: record_dispatch unaligned ssbo arg=%zu handle=%llu off=%llu align=%llu\n",
+                           i, static_cast<unsigned long long>(val),
+                           static_cast<unsigned long long>(eff_off),
+                           static_cast<unsigned long long>(ssbo_offset_align_));
+              return MF_BACKEND_INVALID_ARGUMENT;
+            }
+          }
         }
+        const std::uint64_t remaining = static_cast<std::uint64_t>(alloc.requested_size - arg_offset);
+        hazard_size = (arg_range > 0U) ? std::min<std::uint64_t>(arg_range, remaining)
+                                       : ((arg_offset == 0U) ? 0U : remaining);
       }
-
-      const std::uint64_t remaining = static_cast<std::uint64_t>(alloc.requested_size - arg_offset);
-      const std::uint64_t hazard_size =
-          (arg_range > 0U) ? std::min<std::uint64_t>(arg_range, remaining)
-                           : ((arg_offset == 0U) ? 0U : remaining);
       const HazardRange hrange{val, arg_offset, hazard_size};
 
       const bool is_ro = (subkind == MF_BACKEND_ARG_BUFFER_ACCESS_RO);
@@ -1354,7 +1369,7 @@ mf_backend_status_v1 UniQueue::record_dispatch(const UniPipeline& pipeline,
   if (out_timeline != nullptr) {
     *out_timeline = cur_slot.pending_timeline;
   }
-  device_.committed_work_items.fetch_add(1U, std::memory_order_relaxed);
+  ++pending_committed_;
 
   if (cur_slot.dispatch_count >= batch_limit_.load(std::memory_order_relaxed)) {
     return flush_locked(false);
@@ -1467,7 +1482,7 @@ mf_backend_status_v1 UniQueue::record_raw_bda_dispatch(const UniPipeline& pipeli
   ++slot.dispatch_count;
   wait_tracker_.record_dispatch(reinterpret_cast<std::uintptr_t>(pipeline.handle()), gx, gy, gz);
   last_recorded_timeline_ = slot.pending_timeline;
-  device_.committed_work_items.fetch_add(1U, std::memory_order_relaxed);
+  ++pending_committed_;
 
   if (flush_now) {
     return flush_locked(true);

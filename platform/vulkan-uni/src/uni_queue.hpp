@@ -163,6 +163,7 @@ private:
                                                            std::uint64_t timeout_ns) noexcept;
   [[nodiscard]] std::mutex& submit_mutex() noexcept;
   void update_completed_from_host_fence_locked() noexcept;
+  void flush_committed_to_device_locked() noexcept;
   void emit_intra_batch_barrier_locked(VkCommandBuffer cmd) noexcept;
   void emit_batch_epilogue_locked(VkCommandBuffer cmd, std::uint64_t timeline_value,
                                   bool need_host_visibility) noexcept;
@@ -225,6 +226,10 @@ private:
   bool host_visible_dirty_ = false;
   bool adaptive_wait_ = true;
   WaitProfileTracker wait_tracker_{};
+  VkDeviceSize ssbo_offset_align_ = 256U;
+  VkDeviceSize ssbo_offset_align_mask_ = 255U;
+  bool ssbo_offset_align_pow2_ = true;
+  std::uint64_t pending_committed_ = 0U;
   std::uint64_t next_timeline_ = 1U;
   std::uint64_t last_recorded_timeline_ = 0U;
   std::uint64_t submitted_timeline_ = 0U;

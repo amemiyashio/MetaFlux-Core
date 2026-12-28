@@ -114,8 +114,38 @@ struct PowerControllerDeleter {
   }
 };
 
+struct SharedStripedMutex {
+  static constexpr std::size_t kStripes = 8U;
+  struct alignas(64) Stripe {
+    std::shared_mutex mutex;
+  };
+  std::array<Stripe, kStripes> stripes{};
+
+  static std::size_t current_stripe() noexcept {
+    static std::atomic<std::size_t> next_stripe{0U};
+    thread_local const std::size_t stripe =
+        next_stripe.fetch_add(1U, std::memory_order_relaxed) & (kStripes - 1U);
+    return stripe;
+  }
+
+  void lock_shared_at(std::size_t s) noexcept { stripes[s].mutex.lock_shared(); }
+  void unlock_shared_at(std::size_t s) noexcept { stripes[s].mutex.unlock_shared(); }
+  void lock_shared() noexcept { lock_shared_at(current_stripe()); }
+  void unlock_shared() noexcept { unlock_shared_at(current_stripe()); }
+  void lock() noexcept {
+    for (std::size_t i = 0U; i < kStripes; ++i) {
+      stripes[i].mutex.lock();
+    }
+  }
+  void unlock() noexcept {
+    for (std::size_t i = kStripes; i-- > 0U;) {
+      stripes[i].mutex.unlock();
+    }
+  }
+};
+
 struct VulkanUniInstance {
-  std::shared_mutex table_mutex;
+  SharedStripedMutex table_mutex;
   std::shared_ptr<vu::UniInstance> uni;
   std::vector<std::unique_ptr<mf_amd_power_controller_t, PowerControllerDeleter>> power_controllers;
   vu::SlotTable<std::unique_ptr<ContextRecord>> contexts;
@@ -169,7 +199,7 @@ bool resolve_memory_slot(const void* ctx, mf_backend_memory_v1 handle,
 }
 
 struct InstanceRegistry {
-  std::shared_mutex mutex;
+  SharedStripedMutex mutex;
   vu::SlotTable<std::shared_ptr<VulkanUniInstance>> instances;
 };
 
@@ -180,6 +210,36 @@ InstanceRegistry& instance_registry() {
   static auto* reg = new InstanceRegistry();
   return *reg;
 }
+
+struct StripedSharedLockGuard {
+  SharedStripedMutex& mutex;
+  std::size_t stripe;
+
+  StripedSharedLockGuard(SharedStripedMutex& m, std::size_t s) noexcept : mutex(m), stripe(s) {
+    mutex.lock_shared_at(stripe);
+  }
+  ~StripedSharedLockGuard() noexcept { mutex.unlock_shared_at(stripe); }
+  StripedSharedLockGuard(const StripedSharedLockGuard&) = delete;
+  StripedSharedLockGuard& operator=(const StripedSharedLockGuard&) = delete;
+};
+
+struct InstanceReadGuard {
+  std::size_t stripe = SharedStripedMutex::current_stripe();
+  VulkanUniInstance* ptr = nullptr;
+
+  explicit InstanceReadGuard(mf_backend_instance_v1 id) noexcept {
+    auto& reg = instance_registry();
+    reg.mutex.lock_shared_at(stripe);
+    const auto* found = reg.instances.find(id);
+    ptr = (found != nullptr) ? found->get() : nullptr;
+  }
+  ~InstanceReadGuard() noexcept { instance_registry().mutex.unlock_shared_at(stripe); }
+  InstanceReadGuard(const InstanceReadGuard&) = delete;
+  InstanceReadGuard& operator=(const InstanceReadGuard&) = delete;
+  explicit operator bool() const noexcept { return ptr != nullptr; }
+  VulkanUniInstance* operator->() const noexcept { return ptr; }
+  VulkanUniInstance& operator*() const noexcept { return *ptr; }
+};
 
 std::shared_ptr<VulkanUniInstance> lookup_instance(mf_backend_instance_v1 id) {
   auto& reg = instance_registry();
@@ -1058,8 +1118,7 @@ mf_backend_status_v1 vuni_copy(mf_backend_instance_v1 instance, mf_backend_queue
 mf_backend_status_v1 vuni_submit(mf_backend_instance_v1 instance, mf_backend_queue_v1 queue,
                                  const mf_backend_launch_v1* launch,
                                  mf_backend_event_v1 completion_event) {
-  auto inst = lookup_instance(instance);
-  if (!inst || launch == nullptr || launch->struct_size < sizeof(mf_backend_launch_v1) ||
+  if (launch == nullptr || launch->struct_size < sizeof(mf_backend_launch_v1) ||
       launch->module == 0U || launch->grid[0] == 0U || launch->grid[1] == 0U ||
       launch->grid[2] == 0U) {
     return MF_BACKEND_INVALID_ARGUMENT;
@@ -1068,9 +1127,13 @@ mf_backend_status_v1 vuni_submit(mf_backend_instance_v1 instance, mf_backend_que
       (launch->argument_bytes == nullptr || (launch->argument_size % kPackedArgRecordSize) != 0U)) {
     return MF_BACKEND_INVALID_ARGUMENT;
   }
+  InstanceReadGuard inst(instance);
+  if (!inst) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
 
-  // Concurrent multi-queue submission: reader lock only!
-  std::shared_lock lock(inst->table_mutex);
+  // Concurrent multi-queue submission: reader lock only! (reuse TLS stripe!)
+  StripedSharedLockGuard lock(inst->table_mutex, inst.stripe);
   auto* qrec_ptr = inst->queues.find(queue);
   auto* mrec_ptr = inst->modules.find(launch->module);
   if (qrec_ptr == nullptr || !(*qrec_ptr) || mrec_ptr == nullptr || !(*mrec_ptr) ||
@@ -1150,11 +1213,14 @@ mf_backend_status_v1 vuni_end_capture(mf_backend_instance_v1 instance, mf_backen
 mf_backend_status_v1 vuni_replay_graph(mf_backend_instance_v1 instance, mf_backend_queue_v1 queue,
                                        mf_backend_graph_v1 graph,
                                        mf_backend_event_v1 completion_event) {
-  auto inst = lookup_instance(instance);
-  if (!inst || graph == 0U) {
+  if (graph == 0U) {
     return MF_BACKEND_INVALID_ARGUMENT;
   }
-  std::shared_lock lock(inst->table_mutex);
+  InstanceReadGuard inst(instance);
+  if (!inst) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  StripedSharedLockGuard lock(inst->table_mutex, inst.stripe);
   auto* qrec_ptr = inst->queues.find(queue);
   auto* grec_ptr = inst->graphs.find(graph);
   if (qrec_ptr == nullptr || !(*qrec_ptr) || grec_ptr == nullptr || !(*grec_ptr) ||
@@ -1197,7 +1263,7 @@ void vuni_destroy_graph(mf_backend_instance_v1 instance, mf_backend_graph_v1 gra
 }
 
 mf_backend_status_v1 vuni_flush_queue(mf_backend_instance_v1 instance, mf_backend_queue_v1 queue) {
-  auto inst = lookup_instance(instance);
+  InstanceReadGuard inst(instance);
   if (!inst) {
     return MF_BACKEND_INVALID_ARGUMENT;
   }
@@ -1534,11 +1600,14 @@ mf_backend_status_v1 vuni_submit_raw_bda(mf_backend_instance_v1 instance, mf_bac
                                          std::uint32_t push_size, std::uint32_t grid_x,
                                          std::uint32_t grid_y, std::uint32_t grid_z,
                                          std::uint32_t flags) {
-  auto inst = lookup_instance(instance);
-  if (!inst || module == 0U || grid_x == 0U || grid_y == 0U || grid_z == 0U) {
+  if (module == 0U || grid_x == 0U || grid_y == 0U || grid_z == 0U) {
     return MF_BACKEND_INVALID_ARGUMENT;
   }
-  std::shared_lock lock(inst->table_mutex);
+  InstanceReadGuard inst(instance);
+  if (!inst) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  StripedSharedLockGuard lock(inst->table_mutex, inst.stripe);
   auto* qrec_ptr = inst->queues.find(queue);
   auto* mrec_ptr = inst->modules.find(module);
   if (qrec_ptr == nullptr || !(*qrec_ptr) || mrec_ptr == nullptr || !(*mrec_ptr) ||
@@ -1576,8 +1645,11 @@ void vuni_destroy_event(mf_backend_instance_v1 instance, mf_backend_event_v1 eve
 
 mf_backend_status_v1 vuni_query_event(mf_backend_instance_v1 instance, mf_backend_event_v1 event,
                                       std::uint32_t* out_complete) {
-  auto inst = lookup_instance(instance);
-  if (!inst || out_complete == nullptr) {
+  if (out_complete == nullptr) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  InstanceReadGuard inst(instance);
+  if (!inst) {
     return MF_BACKEND_INVALID_ARGUMENT;
   }
   std::shared_lock lock(inst->table_mutex);
@@ -1601,7 +1673,7 @@ mf_backend_status_v1 vuni_query_event(mf_backend_instance_v1 instance, mf_backen
 
 mf_backend_status_v1 vuni_wait_event(mf_backend_instance_v1 instance, mf_backend_event_v1 event,
                                      std::uint64_t timeout_ns) {
-  auto inst = lookup_instance(instance);
+  InstanceReadGuard inst(instance);
   if (!inst) {
     return MF_BACKEND_INVALID_ARGUMENT;
   }
@@ -1624,7 +1696,7 @@ mf_backend_status_v1 vuni_wait_event(mf_backend_instance_v1 instance, mf_backend
 
 mf_backend_status_v1 vuni_synchronize_queue(mf_backend_instance_v1 instance,
                                             mf_backend_queue_v1 queue, std::uint64_t timeout_ns) {
-  auto inst = lookup_instance(instance);
+  InstanceReadGuard inst(instance);
   if (!inst) {
     return MF_BACKEND_INVALID_ARGUMENT;
   }
