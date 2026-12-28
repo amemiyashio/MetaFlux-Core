@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <thread>
 #if defined(__linux__)
 #include <time.h>
@@ -56,6 +57,43 @@ inline void cpu_relax() noexcept {
 
 std::size_t align_up_sz(std::size_t v, std::size_t a) noexcept {
   return (v + (a - 1U)) & ~(a - 1U);
+}
+
+[[gnu::always_inline]] inline void push_ssbo_descriptors_cached_impl(
+    const VkDeviceDispatch& d, VkCommandBuffer cmd, VkCommandBuffer pingpong_cmd,
+    VkPipelineLayout layout, std::uint32_t ssbo_count,
+    const std::array<VkDescriptorBufferInfo, kMaxSsboBindings>& ssbo_infos,
+    VkPipelineLayout& cached_layout, std::uint32_t& cached_mask,
+    std::array<VkDescriptorBufferInfo, kMaxSsboBindings>& cached_infos) noexcept {
+  if (cached_layout != layout) {
+    cached_layout = layout;
+    cached_mask = 0U;
+  }
+  std::array<VkWriteDescriptorSet, kMaxSsboBindings> changed_writes;
+  std::uint32_t changed_count = 0U;
+  for (std::uint32_t j = 0U; j < ssbo_count; ++j) {
+    const VkDescriptorBufferInfo& info = ssbo_infos[j];
+    const std::uint32_t bit = UINT32_C(1) << j;
+    if ((cached_mask & bit) != 0U) {
+      const VkDescriptorBufferInfo& prev = cached_infos[j];
+      if (prev.buffer == info.buffer && prev.offset == info.offset && prev.range == info.range) {
+        continue;
+      }
+    }
+    cached_infos[j] = info;
+    cached_mask |= bit;
+    changed_writes[changed_count++] = VkWriteDescriptorSet{
+        VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, j, 0U, 1U,
+        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &ssbo_infos[j], nullptr};
+  }
+  if (changed_count > 0U) {
+    d.cmd_push_descriptor_set_khr(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0U, changed_count,
+                                  changed_writes.data());
+    if (pingpong_cmd != VK_NULL_HANDLE) {
+      d.cmd_push_descriptor_set_khr(pingpong_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0U,
+                                    changed_count, changed_writes.data());
+    }
+  }
 }
 
 } // namespace
@@ -1015,8 +1053,11 @@ mf_backend_status_v1 UniQueue::record_dispatch(const UniPipeline& pipeline,
   std::array<VkDescriptorBufferInfo, kMaxSsboBindings> ssbo_infos;
   std::uint32_t ssbo_count = 0U;
 
-  std::array<HazardRange, kMaxSsboBindings> op_reads;
-  std::array<HazardRange, kMaxSsboBindings> op_writes;
+  // Raw storage avoids zero-initializing 768 B (2 * 16 * 24 B) on every dispatch.
+  alignas(HazardRange) std::byte op_reads_raw[kMaxSsboBindings * sizeof(HazardRange)];
+  alignas(HazardRange) std::byte op_writes_raw[kMaxSsboBindings * sizeof(HazardRange)];
+  auto* op_reads = reinterpret_cast<HazardRange*>(op_reads_raw);
+  auto* op_writes = reinterpret_cast<HazardRange*>(op_writes_raw);
   std::uint32_t op_read_count = 0U;
   std::uint32_t op_write_count = 0U;
   bool op_hazard_overflow = false;
@@ -1036,13 +1077,14 @@ mf_backend_status_v1 UniQueue::record_dispatch(const UniPipeline& pipeline,
     std::memcpy(&val, rec + kPackedArgValueOffset, sizeof(val));
 
     if (kind == kPackedArgKindBuffer) {
-      UniAllocation alloc{};
-      if (!resolve_fn(resolve_ctx, val, alloc)) {
+      const UniAllocation* alloc_ptr = resolve_fn(resolve_ctx, val);
+      if (alloc_ptr == nullptr) {
         std::fprintf(stderr,
                      "vulkan-uni: record_dispatch resolve_fn failed arg=%zu handle=%llu\n", i,
                      static_cast<unsigned long long>(val));
         return MF_BACKEND_INVALID_ARGUMENT;
       }
+      const UniAllocation& alloc = *alloc_ptr;
       std::uint64_t arg_offset = 0U;
       std::uint64_t arg_range = 0U;
       std::memcpy(&arg_offset, rec + kPackedArgByteOffsetOffset, sizeof(arg_offset));
@@ -1077,20 +1119,19 @@ mf_backend_status_v1 UniQueue::record_dispatch(const UniPipeline& pipeline,
         hazard_size = (arg_range > 0U) ? std::min<std::uint64_t>(arg_range, remaining)
                                        : ((arg_offset == 0U) ? 0U : remaining);
       }
-      const HazardRange hrange{val, arg_offset, hazard_size};
 
       const bool is_ro = (subkind == MF_BACKEND_ARG_BUFFER_ACCESS_RO);
       const bool is_wo = (subkind == MF_BACKEND_ARG_BUFFER_ACCESS_WO);
       if (!is_wo) {
         if (op_read_count < kMaxSsboBindings) {
-          op_reads[op_read_count++] = hrange;
+          std::construct_at(op_reads + op_read_count++, val, arg_offset, hazard_size);
         } else {
           op_hazard_overflow = true;
         }
       }
       if (!is_ro) {
         if (op_write_count < kMaxSsboBindings) {
-          op_writes[op_write_count++] = hrange;
+          std::construct_at(op_writes + op_write_count++, val, arg_offset, hazard_size);
         } else {
           op_hazard_overflow = true;
         }
@@ -1102,7 +1143,12 @@ mf_backend_status_v1 UniQueue::record_dispatch(const UniPipeline& pipeline,
           return MF_BACKEND_INVALID_ARGUMENT;
         }
         if (aligned > push_cursor) {
-          std::memset(push_buf.data() + push_cursor, 0, aligned - push_cursor);
+          if (aligned - push_cursor == 4U) {
+            const std::uint32_t zero = 0U;
+            std::memcpy(push_buf.data() + push_cursor, &zero, 4U);
+          } else {
+            std::memset(push_buf.data() + push_cursor, 0, aligned - push_cursor);
+          }
         }
         push_cursor = aligned;
         const std::uint64_t effective_bda = alloc.bda + arg_offset;
@@ -1123,7 +1169,12 @@ mf_backend_status_v1 UniQueue::record_dispatch(const UniPipeline& pipeline,
         return MF_BACKEND_INVALID_ARGUMENT;
       }
       if (aligned > push_cursor) {
-        std::memset(push_buf.data() + push_cursor, 0, aligned - push_cursor);
+        if (aligned - push_cursor == 4U) {
+          const std::uint32_t zero = 0U;
+          std::memcpy(push_buf.data() + push_cursor, &zero, 4U);
+        } else {
+          std::memset(push_buf.data() + push_cursor, 0, aligned - push_cursor);
+        }
       }
       push_cursor = aligned;
       if (sz == 8U) {
@@ -1143,8 +1194,8 @@ mf_backend_status_v1 UniQueue::record_dispatch(const UniPipeline& pipeline,
   auto check_and_update_hazard = [&](VkCommandBuffer cmd, HazardTracker& tracker,
                                      std::uint32_t prior_dispatches) noexcept -> bool {
     const bool need_barrier = tracker.evaluate_dispatch(
-        prior_dispatches, force_barrier_, barrier_all, no_barrier, op_reads.data(), op_read_count,
-        op_writes.data(), op_write_count, op_hazard_overflow);
+        prior_dispatches, force_barrier_, barrier_all, no_barrier, op_reads, op_read_count,
+        op_writes, op_write_count, op_hazard_overflow);
     if (need_barrier) {
       emit_intra_batch_barrier_locked(cmd);
     }
@@ -1155,36 +1206,8 @@ mf_backend_status_v1 UniQueue::record_dispatch(const UniPipeline& pipeline,
       [&](VkCommandBuffer cmd, VkCommandBuffer pingpong_cmd, VkPipelineLayout layout,
           VkPipelineLayout& cached_layout, std::uint32_t& cached_mask,
           std::array<VkDescriptorBufferInfo, kMaxSsboBindings>& cached_infos) noexcept {
-        if (cached_layout != layout) {
-          cached_layout = layout;
-          cached_mask = 0U;
-        }
-        std::array<VkWriteDescriptorSet, kMaxSsboBindings> changed_writes;
-        std::uint32_t changed_count = 0U;
-        for (std::uint32_t j = 0U; j < ssbo_count; ++j) {
-          const VkDescriptorBufferInfo& info = ssbo_infos[j];
-          const std::uint32_t bit = UINT32_C(1) << j;
-          if ((cached_mask & bit) != 0U) {
-            const VkDescriptorBufferInfo& prev = cached_infos[j];
-            if (prev.buffer == info.buffer && prev.offset == info.offset &&
-                prev.range == info.range) {
-              continue;
-            }
-          }
-          cached_infos[j] = info;
-          cached_mask |= bit;
-          changed_writes[changed_count++] = VkWriteDescriptorSet{
-              VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, j, 0U, 1U,
-              VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &ssbo_infos[j], nullptr};
-        }
-        if (changed_count > 0U) {
-          d.cmd_push_descriptor_set_khr(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0U,
-                                        changed_count, changed_writes.data());
-          if (pingpong_cmd != VK_NULL_HANDLE) {
-            d.cmd_push_descriptor_set_khr(pingpong_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0U,
-                                          changed_count, changed_writes.data());
-          }
-        }
+        push_ssbo_descriptors_cached_impl(d, cmd, pingpong_cmd, layout, ssbo_count, ssbo_infos,
+                                          cached_layout, cached_mask, cached_infos);
       };
 
   auto fill_fallback_writes =
@@ -2035,9 +2058,14 @@ mf_backend_status_v1 UniQueue::wait_timeline_locked(std::uint64_t target_timelin
   const auto& d = device_.ddisp();
   const std::uint64_t eff_timeout = timeout_ns > 0U ? timeout_ns : kDefaultTimeoutNs;
   const std::uint32_t cur_spin_us = spin_us_.load(std::memory_order_relaxed);
-  const auto wait_t0 = std::chrono::steady_clock::now();
   const bool use_adaptive = adaptive_wait_ && can_use_host_fence && cur_spin_us > 0U &&
                             cur_spin_us < 1500U && eff_timeout >= 1000000ULL && batch_key != 0ULL;
+  std::chrono::steady_clock::time_point wait_t0{};
+  if (use_adaptive || cur_spin_us > 0U) {
+    // CLOCK_MONOTONIC falls back to ~1.4 us HPET on hosts with cross-core TSC skew,
+    // so read it once and reuse as spin_start whenever presleep is skipped.
+    wait_t0 = std::chrono::steady_clock::now();
+  }
 
   // Per-batch-shape EWMA lookup (e.g. Layer 0 ~0.35ms, Layers 1..27 ~1.6ms, lm_head ~6.3ms,
   // fused_adamw ~6ms vs step_add ~0.3ms, logits D2H ~0.1ms, UniGraph ~50ms) so heterogenous
@@ -2097,22 +2125,24 @@ mf_backend_status_v1 UniQueue::wait_timeline_locked(std::uint64_t target_timelin
       }
     }
     if (!skip_spin) {
-      const auto spin_start = std::chrono::steady_clock::now();
+      const auto spin_start = did_presleep ? std::chrono::steady_clock::now() : wait_t0;
       const auto spin_deadline = spin_start + std::chrono::nanoseconds(spin_ns);
       std::uint32_t iter = 0U;
       for (;;) {
         update_completed_from_host_fence_locked();
         if (completed_timeline_ >= target_timeline) {
-          const auto done_t = std::chrono::steady_clock::now();
-          const std::uint64_t dt_ns = static_cast<std::uint64_t>(
-              std::chrono::duration_cast<std::chrono::nanoseconds>(done_t - wait_t0).count());
-          update_wait_ema(dt_ns, did_presleep && iter == 0U, false);
+          if (prof != nullptr) {
+            const auto done_t = std::chrono::steady_clock::now();
+            const std::uint64_t dt_ns = static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(done_t - wait_t0).count());
+            update_wait_ema(dt_ns, did_presleep && iter == 0U, false);
+          }
           device_.completed_work_items.store(
               device_.committed_work_items.load(std::memory_order_relaxed),
               std::memory_order_relaxed);
           return MF_BACKEND_SUCCESS;
         }
-        if ((++iter & 31U) == 0U && std::chrono::steady_clock::now() >= spin_deadline) {
+        if ((++iter & 255U) == 0U && std::chrono::steady_clock::now() >= spin_deadline) {
           break;
         }
         cpu_relax();
@@ -2121,8 +2151,8 @@ mf_backend_status_v1 UniQueue::wait_timeline_locked(std::uint64_t target_timelin
   } else if (cur_spin_us > 0U && fence_mapped_ == nullptr) {
     const std::uint64_t spin_ns =
         std::min<std::uint64_t>(static_cast<std::uint64_t>(cur_spin_us) * 1000ULL, eff_timeout);
-    const auto start = std::chrono::steady_clock::now();
-    const auto spin_deadline = start + std::chrono::nanoseconds(spin_ns);
+    const auto spin_deadline = wait_t0 + std::chrono::nanoseconds(spin_ns);
+    std::uint32_t iter = 0U;
     for (;;) {
       std::uint64_t observed = 0U;
       const VkResult res = d.get_semaphore_counter_value(dev, timeline_sem_, &observed);
@@ -2142,7 +2172,7 @@ mf_backend_status_v1 UniQueue::wait_timeline_locked(std::uint64_t target_timelin
             std::memory_order_relaxed);
         return MF_BACKEND_SUCCESS;
       }
-      if (std::chrono::steady_clock::now() >= spin_deadline) {
+      if ((++iter & 31U) == 0U && std::chrono::steady_clock::now() >= spin_deadline) {
         break;
       }
       cpu_relax();
@@ -2157,10 +2187,12 @@ mf_backend_status_v1 UniQueue::wait_timeline_locked(std::uint64_t target_timelin
 
   const VkResult res = d.wait_semaphores(dev, &wait_info, eff_timeout);
   if (res == VK_SUCCESS) {
-    const auto done_t = std::chrono::steady_clock::now();
-    const std::uint64_t dt_ns = static_cast<std::uint64_t>(
-        std::chrono::duration_cast<std::chrono::nanoseconds>(done_t - wait_t0).count());
-    update_wait_ema(dt_ns, false, did_presleep);
+    if (prof != nullptr) {
+      const auto done_t = std::chrono::steady_clock::now();
+      const std::uint64_t dt_ns = static_cast<std::uint64_t>(
+          std::chrono::duration_cast<std::chrono::nanoseconds>(done_t - wait_t0).count());
+      update_wait_ema(dt_ns, false, did_presleep);
+    }
     if (target_timeline > completed_timeline_) {
       completed_timeline_ = target_timeline;
     }
@@ -2182,6 +2214,12 @@ mf_backend_status_v1 UniQueue::wait_timeline(std::uint64_t target_timeline,
                                              std::uint64_t timeout_ns) noexcept {
   std::lock_guard lock(mutex_);
   return wait_timeline_locked(target_timeline, timeout_ns);
+}
+
+mf_backend_status_v1 UniQueue::ensure_retired(std::uint64_t target_timeline,
+                                              std::uint64_t timeout_ns) noexcept {
+  std::lock_guard lock(mutex_);
+  return ensure_retired_locked(target_timeline, timeout_ns);
 }
 
 mf_backend_status_v1 UniQueue::synchronize(std::uint64_t timeout_ns) noexcept {

@@ -20,8 +20,8 @@ constexpr std::uint32_t kCommandRingSlots = 16U;
 constexpr std::uint32_t kMaxCoalescedGraphs = 64U;
 constexpr std::uint32_t kMaxPendingQueueWaits = 16U;
 
-using MemoryLookupFn = bool (*)(const void* ctx, mf_backend_memory_v1 handle,
-                                UniAllocation& out_alloc) noexcept;
+using MemoryLookupFn = const UniAllocation* (*)(const void* ctx,
+                                                mf_backend_memory_v1 handle) noexcept;
 
 struct UniGraph final {
   UniDevice* device = nullptr;
@@ -66,11 +66,10 @@ public:
   [[nodiscard]] mf_backend_status_v1 initialize(QueueKind kind = QueueKind::Compute) noexcept;
   [[nodiscard]] bool is_transfer_only() const noexcept { return is_transfer_only_; }
 
-  [[nodiscard]] mf_backend_status_v1 record_dispatch(const UniPipeline& pipeline,
-                                                     const mf_backend_launch_v1& launch,
-                                                     MemoryLookupFn resolve_fn,
-                                                     const void* resolve_ctx,
-                                                     std::uint64_t* out_timeline) noexcept;
+  [[nodiscard]] [[gnu::visibility("hidden")]] mf_backend_status_v1
+  record_dispatch(const UniPipeline& pipeline, const mf_backend_launch_v1& launch,
+                  MemoryLookupFn resolve_fn, const void* resolve_ctx,
+                  std::uint64_t* out_timeline) noexcept;
 
   [[nodiscard]] mf_backend_status_v1 record_raw_bda_dispatch(const UniPipeline& pipeline,
                                                              const void* push_bytes,
@@ -113,6 +112,8 @@ public:
                                                    std::uint32_t* out_complete) noexcept;
   [[nodiscard]] mf_backend_status_v1 wait_timeline(std::uint64_t target_timeline,
                                                    std::uint64_t timeout_ns) noexcept;
+  [[nodiscard]] mf_backend_status_v1 ensure_retired(std::uint64_t target_timeline,
+                                                    std::uint64_t timeout_ns) noexcept;
   [[nodiscard]] mf_backend_status_v1 synchronize(std::uint64_t timeout_ns) noexcept;
   [[nodiscard]] mf_backend_status_v1 wait_idle_for_destroy(std::uint64_t timeout_ns) noexcept;
 

@@ -20,8 +20,13 @@
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
+#include <thread>
 #include <utility>
 #include <vector>
+
+#if defined(__x86_64__) || defined(__i386__)
+#include <immintrin.h>
+#endif
 
 namespace {
 
@@ -42,6 +47,7 @@ constexpr VkDeviceSize kCachedReadbackThreshold = 256ULL * 1024ULL;
 struct StagingSlotTicket {
   mf_backend_queue_v1 queue_id = 0U;
   std::uint64_t timeline = 0U;
+  bool cpu_done = false;
 };
 
 struct ContextRecord {
@@ -114,33 +120,81 @@ struct PowerControllerDeleter {
   }
 };
 
+inline void rw_cpu_relax() noexcept {
+#if defined(__x86_64__) || defined(__i386__)
+  _mm_pause();
+#elif defined(__aarch64__)
+  __asm__ volatile("yield" ::: "memory");
+#endif
+}
+
 struct SharedStripedMutex {
   static constexpr std::size_t kStripes = 8U;
+  static constexpr std::uint32_t kWriterBit = UINT32_C(0x80000000);
+  static constexpr std::uint32_t kReaderMask = ~kWriterBit;
+
   struct alignas(64) Stripe {
-    std::shared_mutex mutex;
+    std::atomic<std::uint32_t> state{0U};
   };
   std::array<Stripe, kStripes> stripes{};
+  std::mutex writer_mutex;
 
-  static std::size_t current_stripe() noexcept {
-    static std::atomic<std::size_t> next_stripe{0U};
-    thread_local const std::size_t stripe =
-        next_stripe.fetch_add(1U, std::memory_order_relaxed) & (kStripes - 1U);
-    return stripe;
+  [[gnu::always_inline]] static std::size_t current_stripe() noexcept {
+    // Derive stripe from thread stack address (spaced >= 2 MiB apart) to avoid
+    // shared-library __tls_get_addr PLT calls on every submission.
+    char stack_tag = 0;
+    const auto addr = reinterpret_cast<std::uintptr_t>(&stack_tag);
+    return ((addr >> 16U) ^ (addr >> 22U)) & (kStripes - 1U);
   }
 
-  void lock_shared_at(std::size_t s) noexcept { stripes[s].mutex.lock_shared(); }
-  void unlock_shared_at(std::size_t s) noexcept { stripes[s].mutex.unlock_shared(); }
+  [[gnu::always_inline]] void lock_shared_at(std::size_t s) noexcept {
+    auto& st = stripes[s].state;
+    std::uint32_t cur = st.load(std::memory_order_relaxed);
+    if (__builtin_expect((cur & kWriterBit) == 0U &&
+                             st.compare_exchange_weak(cur, cur + 1U, std::memory_order_acquire,
+                                                      std::memory_order_relaxed),
+                         1)) {
+      return;
+    }
+    for (std::uint32_t spins = 0U;; ++spins) {
+      cur = st.load(std::memory_order_relaxed);
+      if ((cur & kWriterBit) == 0U &&
+          st.compare_exchange_weak(cur, cur + 1U, std::memory_order_acquire,
+                                   std::memory_order_relaxed)) {
+        return;
+      }
+      if (spins < 64U) {
+        rw_cpu_relax();
+      } else {
+        std::this_thread::yield();
+      }
+    }
+  }
+  [[gnu::always_inline]] void unlock_shared_at(std::size_t s) noexcept {
+    stripes[s].state.fetch_sub(1U, std::memory_order_release);
+  }
   void lock_shared() noexcept { lock_shared_at(current_stripe()); }
   void unlock_shared() noexcept { unlock_shared_at(current_stripe()); }
   void lock() noexcept {
+    writer_mutex.lock();
     for (std::size_t i = 0U; i < kStripes; ++i) {
-      stripes[i].mutex.lock();
+      auto& st = stripes[i].state;
+      st.fetch_or(kWriterBit, std::memory_order_acq_rel);
+      for (std::uint32_t spins = 0U; (st.load(std::memory_order_acquire) & kReaderMask) != 0U;
+           ++spins) {
+        if (spins < 64U) {
+          rw_cpu_relax();
+        } else {
+          std::this_thread::yield();
+        }
+      }
     }
   }
   void unlock() noexcept {
     for (std::size_t i = kStripes; i-- > 0U;) {
-      stripes[i].mutex.unlock();
+      stripes[i].state.fetch_and(~kWriterBit, std::memory_order_release);
     }
+    writer_mutex.unlock();
   }
 };
 
@@ -187,15 +241,14 @@ struct MemoryResolveContext {
   mf_backend_context_v1 context_id = 0U;
 };
 
-bool resolve_memory_slot(const void* ctx, mf_backend_memory_v1 handle,
-                         vu::UniAllocation& out_alloc) noexcept {
+const vu::UniAllocation* resolve_memory_slot(const void* ctx,
+                                             mf_backend_memory_v1 handle) noexcept {
   const auto* rctx = static_cast<const MemoryResolveContext*>(ctx);
   const MemoryRecord* rec = rctx->memories->find(handle);
-  if (rec == nullptr || rec->context_id != rctx->context_id) {
-    return false;
+  if (__builtin_expect(rec == nullptr || rec->context_id != rctx->context_id, 0)) {
+    return nullptr;
   }
-  out_alloc = rec->alloc;
-  return true;
+  return &rec->alloc;
 }
 
 struct InstanceRegistry {
@@ -215,10 +268,11 @@ struct StripedSharedLockGuard {
   SharedStripedMutex& mutex;
   std::size_t stripe;
 
-  StripedSharedLockGuard(SharedStripedMutex& m, std::size_t s) noexcept : mutex(m), stripe(s) {
+  [[gnu::always_inline]] StripedSharedLockGuard(SharedStripedMutex& m, std::size_t s) noexcept
+      : mutex(m), stripe(s) {
     mutex.lock_shared_at(stripe);
   }
-  ~StripedSharedLockGuard() noexcept { mutex.unlock_shared_at(stripe); }
+  [[gnu::always_inline]] ~StripedSharedLockGuard() noexcept { mutex.unlock_shared_at(stripe); }
   StripedSharedLockGuard(const StripedSharedLockGuard&) = delete;
   StripedSharedLockGuard& operator=(const StripedSharedLockGuard&) = delete;
 };
@@ -227,13 +281,15 @@ struct InstanceReadGuard {
   std::size_t stripe = SharedStripedMutex::current_stripe();
   VulkanUniInstance* ptr = nullptr;
 
-  explicit InstanceReadGuard(mf_backend_instance_v1 id) noexcept {
+  [[gnu::always_inline]] explicit InstanceReadGuard(mf_backend_instance_v1 id) noexcept {
     auto& reg = instance_registry();
     reg.mutex.lock_shared_at(stripe);
     const auto* found = reg.instances.find(id);
     ptr = (found != nullptr) ? found->get() : nullptr;
   }
-  ~InstanceReadGuard() noexcept { instance_registry().mutex.unlock_shared_at(stripe); }
+  [[gnu::always_inline]] ~InstanceReadGuard() noexcept {
+    instance_registry().mutex.unlock_shared_at(stripe);
+  }
   InstanceReadGuard(const InstanceReadGuard&) = delete;
   InstanceReadGuard& operator=(const InstanceReadGuard&) = delete;
   explicit operator bool() const noexcept { return ptr != nullptr; }
@@ -276,15 +332,25 @@ VkDeviceSize align_up_dev_size(VkDeviceSize val, VkDeviceSize align) noexcept {
 }
 
 mf_backend_status_v1 wait_staging_slot_locked(VulkanUniInstance& inst, ContextRecord& crec,
-                                              std::uint32_t slot_index) noexcept {
+                                              std::uint32_t slot_index,
+                                              mf_backend_queue_v1 consumer_queue_id) noexcept {
   auto& ticket = crec.staging_slots[slot_index];
   if (ticket.timeline == 0U || ticket.queue_id == 0U) {
     ticket = {};
     return MF_BACKEND_SUCCESS;
   }
+  const bool cross_queue = (ticket.queue_id != consumer_queue_id);
+  if (!cross_queue && ticket.cpu_done) {
+    return MF_BACKEND_SUCCESS;
+  }
   auto* q_ptr = inst.queues.find(ticket.queue_id);
   if (q_ptr != nullptr && *q_ptr && (*q_ptr)->queue) {
-    const auto wait_st = (*q_ptr)->queue->wait_timeline(ticket.timeline, kDefaultTimeoutNs);
+    // Cross-queue reuse of the shared staging ring requires a real Vulkan timeline
+    // semaphore host retirement (not just user-space fence_mapped_ polling) for
+    // strict spec compliance and syncval happens-before tracking.
+    const auto wait_st =
+        cross_queue ? (*q_ptr)->queue->ensure_retired(ticket.timeline, kDefaultTimeoutNs)
+                    : (*q_ptr)->queue->wait_timeline(ticket.timeline, kDefaultTimeoutNs);
     if (wait_st != MF_BACKEND_SUCCESS) {
       return wait_st;
     }
@@ -298,7 +364,7 @@ mf_backend_status_v1 ensure_staging_ring_locked(VulkanUniInstance& inst, Context
                                                 vu::StagingRing& out_ring) noexcept {
   if (want_slot > crec.staging_slot_capacity) {
     for (std::uint32_t s = 0U; s < vu::kStagingRingSlots; ++s) {
-      const auto wst = wait_staging_slot_locked(inst, crec, s);
+      const auto wst = wait_staging_slot_locked(inst, crec, s, 0U);
       if (wst != MF_BACKEND_SUCCESS) {
         return wst;
       }
@@ -332,7 +398,7 @@ mf_backend_status_v1 copy_via_staging_h2d(VulkanUniInstance& inst, mf_backend_qu
   while (copied < total_bytes) {
     const std::uint32_t s = crec.next_staging_slot % vu::kStagingRingSlots;
     crec.next_staging_slot = (s + 1U) % vu::kStagingRingSlots;
-    const auto wst = wait_staging_slot_locked(inst, crec, s);
+    const auto wst = wait_staging_slot_locked(inst, crec, s, queue_id);
     if (wst != MF_BACKEND_SUCCESS) {
       return wst;
     }
@@ -354,7 +420,7 @@ mf_backend_status_v1 copy_via_staging_h2d(VulkanUniInstance& inst, mf_backend_qu
       return fl_st;
     }
 
-    crec.staging_slots[s] = StagingSlotTicket{queue_id, tl};
+    crec.staging_slots[s] = StagingSlotTicket{queue_id, tl, false};
     last_tl = tl;
     copied += chunk;
   }
@@ -366,7 +432,7 @@ mf_backend_status_v1 copy_via_staging_h2d(VulkanUniInstance& inst, mf_backend_qu
     }
     for (auto& ticket : crec.staging_slots) {
       if (ticket.queue_id == queue_id && ticket.timeline <= last_tl) {
-        ticket = {};
+        ticket.cpu_done = true;
       }
     }
   }
@@ -406,7 +472,7 @@ mf_backend_status_v1 copy_via_staging_d2h(VulkanUniInstance& inst, mf_backend_qu
     while (issued < total_bytes && inflight < vu::kStagingRingSlots) {
       const std::uint32_t s = crec.next_staging_slot % vu::kStagingRingSlots;
       crec.next_staging_slot = (s + 1U) % vu::kStagingRingSlots;
-      const auto wst = wait_staging_slot_locked(inst, crec, s);
+      const auto wst = wait_staging_slot_locked(inst, crec, s, queue_id);
       if (wst != MF_BACKEND_SUCCESS) {
         return wst;
       }
@@ -424,7 +490,7 @@ mf_backend_status_v1 copy_via_staging_d2h(VulkanUniInstance& inst, mf_backend_qu
       if (fl_st != MF_BACKEND_SUCCESS) {
         return fl_st;
       }
-      crec.staging_slots[s] = StagingSlotTicket{queue_id, tl};
+      crec.staging_slots[s] = StagingSlotTicket{queue_id, tl, false};
       pending[tail] = PendingSlot{s, issued, chunk, tl};
       tail = (tail + 1U) % vu::kStagingRingSlots;
       ++inflight;
@@ -441,7 +507,7 @@ mf_backend_status_v1 copy_via_staging_d2h(VulkanUniInstance& inst, mf_backend_qu
     }
     if (crec.staging_slots[item.slot].queue_id == queue_id &&
         crec.staging_slots[item.slot].timeline == item.timeline) {
-      crec.staging_slots[item.slot] = {};
+      crec.staging_slots[item.slot].cpu_done = true;
     }
     flush_non_coherent_staging(*crec.device, ring, ring.slot_offset(item.slot), item.bytes, true);
     std::memcpy(host_dst + item.host_off, ring.slot_mapped(item.slot),
@@ -467,7 +533,7 @@ mf_backend_status_v1 copy_coalesced_small_h2d(VulkanUniInstance& inst, mf_backen
   while (idx < end_idx) {
     const std::uint32_t s = crec.next_staging_slot % vu::kStagingRingSlots;
     crec.next_staging_slot = (s + 1U) % vu::kStagingRingSlots;
-    const auto wst = wait_staging_slot_locked(inst, crec, s);
+    const auto wst = wait_staging_slot_locked(inst, crec, s, queue_id);
     if (wst != MF_BACKEND_SUCCESS) {
       return wst;
     }
@@ -520,7 +586,7 @@ mf_backend_status_v1 copy_coalesced_small_h2d(VulkanUniInstance& inst, mf_backen
     if (fl_st != MF_BACKEND_SUCCESS) {
       return fl_st;
     }
-    crec.staging_slots[s] = StagingSlotTicket{queue_id, batch_tl};
+    crec.staging_slots[s] = StagingSlotTicket{queue_id, batch_tl, false};
     last_tl = batch_tl;
     idx = packed_end;
   }
@@ -828,7 +894,16 @@ void vuni_destroy_queue(mf_backend_instance_v1 instance, mf_backend_queue_v1 que
     return;
   }
   // Drain sibling queues in case another queue holds a cross-queue wait on this semaphore.
-  drain_context_queues_locked(*inst, (*qrec)->context_id);
+  const mf_backend_context_v1 ctx_id = (*qrec)->context_id;
+  drain_context_queues_locked(*inst, ctx_id);
+  if (auto* crec = inst->contexts.find(ctx_id); crec != nullptr && *crec) {
+    std::lock_guard staging_lock((*crec)->staging_copy_mutex);
+    for (auto& ticket : (*crec)->staging_slots) {
+      if (ticket.queue_id == queue) {
+        ticket = {};
+      }
+    }
+  }
   inst->queues.erase(queue);
 }
 

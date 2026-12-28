@@ -178,11 +178,10 @@ struct HazardTracker {
     add_range(dirty_reads, read_count, read_bloom, overflow, r, true);
   }
 
-  [[nodiscard]] bool evaluate_dispatch(std::uint32_t prior_dispatches, bool force_barrier,
-                                       bool barrier_all, bool no_barrier,
-                                       const HazardRange* reads, std::uint32_t op_read_count,
-                                       const HazardRange* writes, std::uint32_t op_write_count,
-                                       bool op_overflow) noexcept {
+  [[nodiscard]] [[gnu::visibility("hidden")]] bool evaluate_dispatch(
+      std::uint32_t prior_dispatches, bool force_barrier, bool barrier_all, bool no_barrier,
+      const HazardRange* reads, std::uint32_t op_read_count, const HazardRange* writes,
+      std::uint32_t op_write_count, bool op_overflow) noexcept {
     const bool skip_barrier = !force_barrier && !barrier_all && no_barrier;
     bool need_barrier = false;
     if (prior_dispatches > 0U && !skip_barrier) {
