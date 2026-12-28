@@ -212,6 +212,7 @@ void UniQueue::abort_capture_locked() noexcept {
   capture_last_pipeline_ = VK_NULL_HANDLE;
   capture_last_ssbo_layout_ = VK_NULL_HANDLE;
   capture_last_ssbo_valid_mask_ = 0U;
+  capture_push_cache_.reset();
   capture_dispatch_count_ = 0U;
   capture_hazard_.reset();
   capturing_ = false;
@@ -661,6 +662,7 @@ mf_backend_status_v1 UniQueue::prepare_active_slot_locked(std::uint64_t timeline
   slot.last_pipeline = VK_NULL_HANDLE;
   slot.last_ssbo_layout = VK_NULL_HANDLE;
   slot.last_ssbo_valid_mask = 0U;
+  slot.push_cache.reset();
   slot.hazard.reset();
   slot.recording = true;
   return MF_BACKEND_SUCCESS;
@@ -744,8 +746,9 @@ void UniQueue::emit_batch_epilogue_locked(VkCommandBuffer cmd, std::uint64_t tim
     fence_bar.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
     fence_bar.srcStageMask = VK_PIPELINE_STAGE_2_CLEAR_BIT;
     fence_bar.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-    fence_bar.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
-    fence_bar.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+    // Order subsequent vkCmdFillBuffer writes on fence_buffer_ across submissions to avoid WAW.
+    fence_bar.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT;
+    fence_bar.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
     fence_bar.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     fence_bar.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     fence_bar.buffer = fence_buffer_;
@@ -1191,6 +1194,9 @@ mf_backend_status_v1 UniQueue::record_dispatch(const UniPipeline& pipeline,
         d.cmd_bind_pipeline(capture_pingpong_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.handle());
       }
       capture_last_pipeline_ = pipeline.handle();
+      if (capture_push_cache_.layout != pipeline.layout()) {
+        capture_push_cache_.reset();
+      }
       if (is_bda) {
         capture_last_ssbo_layout_ = VK_NULL_HANDLE;
         capture_last_ssbo_valid_mask_ = 0U;
@@ -1232,11 +1238,13 @@ mf_backend_status_v1 UniQueue::record_dispatch(const UniPipeline& pipeline,
       if (send_bytes > push_cursor) {
         std::memset(push_buf.data() + push_cursor, 0, send_bytes - push_cursor);
       }
-      d.cmd_push_constants(capture_cmd_, pipeline.layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0U,
-                           send_bytes, push_buf.data());
-      if (capture_pingpong_cmd_ != VK_NULL_HANDLE) {
-        d.cmd_push_constants(capture_pingpong_cmd_, pipeline.layout(), VK_SHADER_STAGE_COMPUTE_BIT,
-                             0U, send_bytes, push_buf.data());
+      if (capture_push_cache_.needs_push(pipeline.layout(), push_buf.data(), send_bytes)) {
+        d.cmd_push_constants(capture_cmd_, pipeline.layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0U,
+                             send_bytes, push_buf.data());
+        if (capture_pingpong_cmd_ != VK_NULL_HANDLE) {
+          d.cmd_push_constants(capture_pingpong_cmd_, pipeline.layout(),
+                               VK_SHADER_STAGE_COMPUTE_BIT, 0U, send_bytes, push_buf.data());
+        }
       }
     }
     d.cmd_dispatch(capture_cmd_, launch.grid[0], launch.grid[1], launch.grid[2]);
@@ -1269,6 +1277,9 @@ mf_backend_status_v1 UniQueue::record_dispatch(const UniPipeline& pipeline,
   if (slot.last_pipeline != pipeline.handle()) {
     d.cmd_bind_pipeline(slot.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.handle());
     slot.last_pipeline = pipeline.handle();
+    if (slot.push_cache.layout != pipeline.layout()) {
+      slot.push_cache.reset();
+    }
     if (is_bda) {
       slot.last_ssbo_layout = VK_NULL_HANDLE;
       slot.last_ssbo_valid_mask = 0U;
@@ -1329,8 +1340,10 @@ mf_backend_status_v1 UniQueue::record_dispatch(const UniPipeline& pipeline,
     if (send_bytes > push_cursor) {
       std::memset(push_buf.data() + push_cursor, 0, send_bytes - push_cursor);
     }
-    d.cmd_push_constants(cur_slot.cmd, pipeline.layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0U,
-                         send_bytes, push_buf.data());
+    if (cur_slot.push_cache.needs_push(pipeline.layout(), push_buf.data(), send_bytes)) {
+      d.cmd_push_constants(cur_slot.cmd, pipeline.layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0U,
+                           send_bytes, push_buf.data());
+    }
   }
 
   d.cmd_dispatch(cur_slot.cmd, launch.grid[0], launch.grid[1], launch.grid[2]);
@@ -1397,8 +1410,12 @@ mf_backend_status_v1 UniQueue::record_raw_bda_dispatch(const UniPipeline& pipeli
       capture_last_pipeline_ = pipeline.handle();
       capture_last_ssbo_layout_ = VK_NULL_HANDLE;
       capture_last_ssbo_valid_mask_ = 0U;
+      if (capture_push_cache_.layout != pipeline.layout()) {
+        capture_push_cache_.reset();
+      }
     }
-    if (send_bytes > 0U) {
+    if (send_bytes > 0U &&
+        capture_push_cache_.needs_push(pipeline.layout(), push_buf.data(), send_bytes)) {
       d.cmd_push_constants(capture_cmd_, pipeline.layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0U,
                            send_bytes, push_buf.data());
       if (capture_pingpong_cmd_ != VK_NULL_HANDLE) {
@@ -1437,8 +1454,12 @@ mf_backend_status_v1 UniQueue::record_raw_bda_dispatch(const UniPipeline& pipeli
     slot.last_pipeline = pipeline.handle();
     slot.last_ssbo_layout = VK_NULL_HANDLE;
     slot.last_ssbo_valid_mask = 0U;
+    if (slot.push_cache.layout != pipeline.layout()) {
+      slot.push_cache.reset();
+    }
   }
-  if (send_bytes > 0U) {
+  if (send_bytes > 0U &&
+      slot.push_cache.needs_push(pipeline.layout(), push_buf.data(), send_bytes)) {
     d.cmd_push_constants(slot.cmd, pipeline.layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0U, send_bytes,
                          push_buf.data());
   }
@@ -1612,6 +1633,7 @@ mf_backend_status_v1 UniQueue::begin_capture() noexcept {
   capture_last_pipeline_ = VK_NULL_HANDLE;
   capture_last_ssbo_layout_ = VK_NULL_HANDLE;
   capture_last_ssbo_valid_mask_ = 0U;
+  capture_push_cache_.reset();
   capture_dispatch_count_ = 0U;
   capture_hazard_.reset();
   capturing_ = true;
@@ -1675,6 +1697,7 @@ mf_backend_status_v1 UniQueue::end_capture(std::unique_ptr<UniGraph>& out_graph)
   capture_last_pipeline_ = VK_NULL_HANDLE;
   capture_last_ssbo_layout_ = VK_NULL_HANDLE;
   capture_last_ssbo_valid_mask_ = 0U;
+  capture_push_cache_.reset();
   capture_dispatch_count_ = 0U;
   capture_hazard_.reset();
   capturing_ = false;

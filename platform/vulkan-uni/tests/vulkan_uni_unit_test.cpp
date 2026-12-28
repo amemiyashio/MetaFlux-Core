@@ -7,6 +7,7 @@
 #include "metaflux/compute/vulkan_uni/spirv_kernels_blob.hpp"
 #include "metaflux/platform/vulkan_uni.h"
 #include "uni_hazard.hpp"
+#include "uni_push_cache.hpp"
 #include "uni_wait_profile.hpp"
 
 #include <unistd.h>
@@ -1131,6 +1132,75 @@ void run_tier_roundtrip(const mf_backend_api_v1* api, const mf_backend_vulkan_un
     api->free_memory(inst, d_stage1);
   }
 
+  // 10h. Push-constant delta cache live GPU test: A -> A -> B -> B -> A -> reset -> A
+  //      (both regular slot and UniGraph capture), verifying exact updated element counts.
+  {
+    mf_backend_memory_v1 d_pc_out = 0U, d_pc_lhs = 0U, d_pc_rhs = 0U;
+    assert(api->allocate_memory(inst, ctx, kBytes, 256U, &d_pc_out) == MF_BACKEND_SUCCESS);
+    assert(api->allocate_memory(inst, ctx, kBytes, 256U, &d_pc_lhs) == MF_BACKEND_SUCCESS);
+    assert(api->allocate_memory(inst, ctx, kBytes, 256U, &d_pc_rhs) == MF_BACKEND_SUCCESS);
+    std::vector<std::uint32_t> h_zero(kN, 0U), h_one(kN, 1U);
+    cpy.flags = MF_BACKEND_COPY_FLAG_HOST_SOURCE;
+    cpy.byte_count = kBytes;
+    cpy.destination = d_pc_out;
+    cpy.source = reinterpret_cast<std::uintptr_t>(h_zero.data());
+    assert(api->copy(inst, q, &cpy, 0U) == MF_BACKEND_SUCCESS);
+    cpy.destination = d_pc_lhs;
+    cpy.source = reinterpret_cast<std::uintptr_t>(h_zero.data());
+    assert(api->copy(inst, q, &cpy, 0U) == MF_BACKEND_SUCCESS);
+    cpy.destination = d_pc_rhs;
+    cpy.source = reinterpret_cast<std::uintptr_t>(h_one.data());
+    assert(api->copy(inst, q, &cpy, 0U) == MF_BACKEND_SUCCESS);
+
+    constexpr std::uint32_t kNA = 128U;
+    constexpr std::uint32_t kNB = 384U;
+    std::array<std::uint8_t, 4U * 48U> pc_a{}, pc_b{};
+    pack_add_args(pc_a, d_pc_out, d_pc_out, d_pc_rhs, kNA);
+    pack_add_args(pc_b, d_pc_out, d_pc_out, d_pc_rhs, kNB);
+    mf_backend_launch_v1 la = launch, lb = launch;
+    la.argument_bytes = pc_a.data();
+    lb.argument_bytes = pc_b.data();
+
+    // Regular slot: A -> A -> B -> B -> A -> synchronize(reset) -> A
+    assert(api->submit(inst, q, &la, 0U) == MF_BACKEND_SUCCESS);
+    assert(api->submit(inst, q, &la, 0U) == MF_BACKEND_SUCCESS);
+    assert(api->submit(inst, q, &lb, 0U) == MF_BACKEND_SUCCESS);
+    assert(api->submit(inst, q, &lb, 0U) == MF_BACKEND_SUCCESS);
+    assert(api->submit(inst, q, &la, 0U) == MF_BACKEND_SUCCESS);
+    assert(api->synchronize_queue(inst, q, UINT64_C(5000000000)) == MF_BACKEND_SUCCESS);
+    assert(api->submit(inst, q, &la, 0U) == MF_BACKEND_SUCCESS);
+    assert(api->synchronize_queue(inst, q, UINT64_C(5000000000)) == MF_BACKEND_SUCCESS);
+
+    // UniGraph capture: A -> A -> B -> B -> A (plus replay)
+    assert(ext->begin_capture(inst, q) == MF_BACKEND_SUCCESS);
+    assert(api->submit(inst, q, &la, 0U) == MF_BACKEND_SUCCESS);
+    assert(api->submit(inst, q, &la, 0U) == MF_BACKEND_SUCCESS);
+    assert(api->submit(inst, q, &lb, 0U) == MF_BACKEND_SUCCESS);
+    assert(api->submit(inst, q, &lb, 0U) == MF_BACKEND_SUCCESS);
+    assert(api->submit(inst, q, &la, 0U) == MF_BACKEND_SUCCESS);
+    mf_backend_graph_v1 g_pc = 0U;
+    assert(ext->end_capture(inst, q, &g_pc) == MF_BACKEND_SUCCESS && g_pc != 0U);
+    assert(ext->replay_graph(inst, q, g_pc, 0U) == MF_BACKEND_SUCCESS);
+    assert(api->synchronize_queue(inst, q, UINT64_C(5000000000)) == MF_BACKEND_SUCCESS);
+    ext->destroy_graph(inst, g_pc);
+
+    std::vector<std::uint32_t> h_pc_out(kN, 0U);
+    cpy.flags = MF_BACKEND_COPY_FLAG_HOST_DESTINATION;
+    cpy.source = d_pc_out;
+    cpy.destination = reinterpret_cast<std::uintptr_t>(h_pc_out.data());
+    assert(api->copy(inst, q, &cpy, 0U) == MF_BACKEND_SUCCESS);
+    for (std::uint32_t i = 0U; i < kN; ++i) {
+      // [0..128): 6 (regular: 4*A + 2*B) + 5 (graph: 3*A + 2*B) = 11.
+      // [128..384): 2*B + 2*B = 4. [384..1024): 0.
+      const std::uint32_t expected = (i < kNA) ? 11U : ((i < kNB) ? 4U : 0U);
+      assert(h_pc_out[i] == expected);
+    }
+
+    api->free_memory(inst, d_pc_rhs);
+    api->free_memory(inst, d_pc_lhs);
+    api->free_memory(inst, d_pc_out);
+  }
+
   mf_backend_metrics_v1 metrics{};
   metrics.struct_size = sizeof(metrics);
   assert(api->read_metrics(inst, 0U, &metrics) == MF_BACKEND_SUCCESS);
@@ -1381,9 +1451,65 @@ void test_barrier_all_hazard() {
   assert(!t.overflow);
 }
 
+void test_push_constant_cache() {
+  using metaflux::platform::vulkan_uni::kMaxCachedPushBytes;
+  using metaflux::platform::vulkan_uni::PushConstantCache;
+
+  const auto layout_a = reinterpret_cast<VkPipelineLayout>(static_cast<std::uintptr_t>(0x1111U));
+  const auto layout_b = reinterpret_cast<VkPipelineLayout>(static_cast<std::uintptr_t>(0x2222U));
+
+  std::array<std::uint8_t, 32> buf_a{};
+  std::array<std::uint8_t, 32> buf_b{};
+  for (std::size_t i = 0U; i < buf_a.size(); ++i) {
+    buf_a[i] = static_cast<std::uint8_t>(0x10U + i);
+    buf_b[i] = static_cast<std::uint8_t>(0xA0U + i);
+  }
+
+  PushConstantCache cache{};
+  // Exact requested transition sequence: A -> A -> B -> B -> A -> reset -> A
+  assert(cache.needs_push(layout_a, buf_a.data(), 28U));
+  assert(!cache.needs_push(layout_a, buf_a.data(), 28U));
+  assert(cache.needs_push(layout_b, buf_b.data(), 28U));
+  assert(!cache.needs_push(layout_b, buf_b.data(), 28U));
+  assert(cache.needs_push(layout_a, buf_a.data(), 28U));
+  cache.reset();
+  assert(cache.needs_push(layout_a, buf_a.data(), 28U));
+  assert(!cache.needs_push(layout_a, buf_a.data(), 28U));
+
+  // Same layout & prefix with different size must miss.
+  assert(cache.needs_push(layout_a, buf_a.data(), 32U));
+  assert(!cache.needs_push(layout_a, buf_a.data(), 32U));
+  assert(cache.needs_push(layout_a, buf_a.data(), 16U));
+  assert(!cache.needs_push(layout_a, buf_a.data(), 16U));
+
+  // Same bytes with different layout must miss.
+  assert(cache.needs_push(layout_b, buf_a.data(), 16U));
+  assert(!cache.needs_push(layout_b, buf_a.data(), 16U));
+
+  // Exact 128-byte boundary is cached; >128 bytes invalidates and never caches.
+  std::array<std::uint8_t, kMaxCachedPushBytes + 16U> big{};
+  for (std::size_t i = 0U; i < big.size(); ++i) {
+    big[i] = static_cast<std::uint8_t>(i & 0xFFU);
+  }
+  assert(cache.needs_push(layout_a, big.data(), kMaxCachedPushBytes));
+  assert(!cache.needs_push(layout_a, big.data(), kMaxCachedPushBytes));
+  assert(cache.needs_push(layout_a, big.data(), kMaxCachedPushBytes + 4U));
+  assert(cache.needs_push(layout_a, big.data(), kMaxCachedPushBytes + 4U));
+  // Following an oversized push, returning to an earlier <=128 B payload must miss.
+  assert(cache.needs_push(layout_a, big.data(), kMaxCachedPushBytes));
+  assert(!cache.needs_push(layout_a, big.data(), kMaxCachedPushBytes));
+
+  // Degenerate zero-size / null inputs never emit and leave cache intact.
+  assert(!cache.needs_push(layout_a, big.data(), 0U));
+  assert(!cache.needs_push(layout_a, nullptr, 16U));
+  assert(!cache.needs_push(VK_NULL_HANDLE, big.data(), 16U));
+  assert(!cache.needs_push(layout_a, big.data(), kMaxCachedPushBytes));
+}
+
 int main() {
   test_wait_profile_keys();
   test_barrier_all_hazard();
+  test_push_constant_cache();
 
   const mf_backend_api_v1* api = mf_platform_vulkan_uni_get_api_v1();
   assert(api != nullptr);

@@ -4,6 +4,7 @@
 #include "uni_hazard.hpp"
 #include "uni_memory.hpp"
 #include "uni_pipeline.hpp"
+#include "uni_push_cache.hpp"
 #include "uni_wait_profile.hpp"
 
 #include <array>
@@ -141,6 +142,7 @@ private:
     VkPipelineLayout last_ssbo_layout = VK_NULL_HANDLE;
     std::uint32_t last_ssbo_valid_mask = 0U;
     std::array<VkDescriptorBufferInfo, kMaxSsboBindings> last_ssbo_infos{};
+    PushConstantCache push_cache{};
     HazardTracker hazard{};
     bool recording = false;
   };
@@ -206,6 +208,7 @@ private:
   VkPipelineLayout capture_last_ssbo_layout_ = VK_NULL_HANDLE;
   std::uint32_t capture_last_ssbo_valid_mask_ = 0U;
   std::array<VkDescriptorBufferInfo, kMaxSsboBindings> capture_last_ssbo_infos_{};
+  PushConstantCache capture_push_cache_{};
   std::uint32_t capture_dispatch_count_ = 0U;
   HazardTracker capture_hazard_{};
 
