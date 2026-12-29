@@ -9,13 +9,78 @@
 #include "uni_wait_profile.hpp"
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <deque>
 #include <memory>
 #include <mutex>
 #include <vector>
+#if defined(__linux__)
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
 namespace metaflux::platform::vulkan_uni {
+
+// Zero-PLT 3-state Linux futex mutex (Drepper algorithm 3) for hot dispatch paths.
+class FastFutexMutex final {
+public:
+  FastFutexMutex() = default;
+  FastFutexMutex(const FastFutexMutex&) = delete;
+  FastFutexMutex& operator=(const FastFutexMutex&) = delete;
+
+#if defined(__linux__)
+  [[gnu::always_inline]] void lock() noexcept {
+    std::uint32_t expected = 0U;
+    if (__builtin_expect(
+            state_.compare_exchange_strong(expected, 1U, std::memory_order_acquire,
+                                           std::memory_order_relaxed),
+            1)) {
+      return;
+    }
+    lock_slow();
+  }
+
+  [[gnu::always_inline]] void unlock() noexcept {
+    if (__builtin_expect(state_.exchange(0U, std::memory_order_release) == 1U, 1)) {
+      return;
+    }
+    unlock_slow();
+  }
+
+private:
+  [[gnu::noinline]] void lock_slow() noexcept {
+    for (;;) {
+      std::uint32_t expected = 0U;
+      if (state_.compare_exchange_strong(expected, 2U, std::memory_order_acquire,
+                                         std::memory_order_relaxed)) {
+        return;
+      }
+      if (expected == 1U) {
+        (void)state_.compare_exchange_strong(expected, 2U, std::memory_order_relaxed,
+                                             std::memory_order_relaxed);
+      }
+      (void)::syscall(SYS_futex, reinterpret_cast<std::uint32_t*>(&state_), FUTEX_WAIT_PRIVATE, 2U,
+                      nullptr, nullptr, 0);
+    }
+  }
+
+  [[gnu::noinline]] void unlock_slow() noexcept {
+    (void)::syscall(SYS_futex, reinterpret_cast<std::uint32_t*>(&state_), FUTEX_WAKE_PRIVATE, 1,
+                    nullptr, nullptr, 0);
+  }
+
+  static_assert(sizeof(std::atomic<std::uint32_t>) == sizeof(std::uint32_t));
+  static_assert(std::atomic<std::uint32_t>::is_always_lock_free);
+  std::atomic<std::uint32_t> state_{0U};
+#else
+  void lock() { mu_.lock(); }
+  void unlock() { mu_.unlock(); }
+private:
+  std::mutex mu_;
+#endif
+};
 
 constexpr std::uint32_t kCommandRingSlots = 16U;
 constexpr std::uint32_t kMaxCoalescedGraphs = 64U;
@@ -68,6 +133,11 @@ public:
   record_dispatch(const UniPipeline& pipeline, const mf_backend_launch_v1& launch,
                   const SlotTable<UniMemoryRecord>::Entry* mem_entries, std::size_t mem_count,
                   mf_backend_context_v1 context_id, std::uint64_t* out_timeline) noexcept;
+
+  [[nodiscard]] [[gnu::visibility("hidden")]] mf_backend_status_v1
+  record_dispatch_fast(const UniPipeline& pipeline,
+                       const mf_vulkan_uni_fast_dispatch_v1& dispatch,
+                       std::uint64_t* out_timeline) noexcept;
 
   [[nodiscard]] mf_backend_status_v1 record_raw_bda_dispatch(const UniPipeline& pipeline,
                                                              const void* push_bytes,
@@ -128,22 +198,23 @@ public:
 
 private:
   struct CommandSlot {
+    // Hot dispatch-recording control fields packed in the leading 64B cache line.
     VkCommandBuffer cmd = VK_NULL_HANDLE;
+    std::uint64_t pending_timeline = 0U;
+    VkPipeline last_pipeline = VK_NULL_HANDLE;
+    VkPipelineLayout last_ssbo_layout = VK_NULL_HANDLE;
+    std::uint32_t dispatch_count = 0U;
+    std::uint32_t last_ssbo_valid_mask = 0U;
+    bool recording = false;
+    bool timestamps_harvested = true;
+    std::int32_t open_scope_idx = -1;
+    std::array<VkDescriptorBufferInfo, kMaxSsboBindings> last_ssbo_infos{};
+    PushConstantCache push_cache{};
+    HazardTracker hazard{};
     VkDescriptorPool fallback_pool = VK_NULL_HANDLE;
     VkQueryPool query_pool = VK_NULL_HANDLE;
     std::uint32_t query_capacity = 0U;
     std::vector<std::uint32_t> scope_ids{};
-    std::int32_t open_scope_idx = -1;
-    bool timestamps_harvested = true;
-    std::uint64_t pending_timeline = 0U;
-    std::uint32_t dispatch_count = 0U;
-    VkPipeline last_pipeline = VK_NULL_HANDLE;
-    VkPipelineLayout last_ssbo_layout = VK_NULL_HANDLE;
-    std::uint32_t last_ssbo_valid_mask = 0U;
-    std::array<VkDescriptorBufferInfo, kMaxSsboBindings> last_ssbo_infos{};
-    PushConstantCache push_cache{};
-    HazardTracker hazard{};
-    bool recording = false;
   };
 
   struct PendingWait {
@@ -174,6 +245,12 @@ private:
       const std::array<VkDescriptorBufferInfo, kMaxSsboBindings>& ssbo_infos,
       std::uint32_t ssbo_count, const std::uint8_t* push_data, std::size_t push_cursor,
       std::uint32_t pc_limit, std::uint64_t* out_timeline) noexcept;
+  [[gnu::noinline]] [[nodiscard]] mf_backend_status_v1 record_dispatch_fast_capturing_locked(
+      const UniPipeline& pipeline, const mf_vulkan_uni_fast_dispatch_v1& dispatch, bool is_bda,
+      bool barrier_all, bool no_barrier, std::uint64_t* out_timeline) noexcept;
+  [[gnu::noinline]] [[nodiscard]] mf_backend_status_v1 bind_ssbo_fast_fallback_locked(
+      const UniPipeline& pipeline, const mf_vulkan_uni_ssbo_binding_v1* ssbo_bindings,
+      std::uint32_t ssbo_count) noexcept;
   [[gnu::noinline]] [[nodiscard]] mf_backend_status_v1 bind_ssbo_fallback_locked(
       const UniPipeline& pipeline,
       const std::array<VkDescriptorBufferInfo, kMaxSsboBindings>& ssbo_infos,
@@ -183,10 +260,24 @@ private:
   void destroy_handles() noexcept;
 
   UniDevice& device_;
+  // Hot dispatch state packed before the 110 KiB command-slot ring.
+  mutable FastFutexMutex mutex_;
+  const VkDeviceDispatch* ddisp_ = nullptr;
+  std::uint32_t active_slot_ = 0U;
+  std::atomic<std::uint32_t> batch_limit_{512U};
+  std::uint32_t push_constant_limit_ = 128U;
+  std::uint32_t pending_graph_count_ = 0U;
+  bool is_transfer_only_ = false;
+  bool uses_push_descriptor_ = false;
+  bool capturing_ = false;
+  bool force_barrier_ = false;
+  std::uint64_t last_recorded_timeline_ = 0U;
+  std::uint64_t pending_committed_ = 0U;
+  WaitProfileTracker wait_tracker_{};
+
   VkQueue queue_ = VK_NULL_HANDLE;
   std::uint32_t queue_index_ = 0U;
   std::uint32_t queue_family_index_ = UINT32_MAX;
-  bool is_transfer_only_ = false;
   VkCommandPool command_pool_ = VK_NULL_HANDLE;
   VkSemaphore timeline_sem_ = VK_NULL_HANDLE;
   std::array<CommandSlot, kCommandRingSlots> slots_{};
@@ -198,7 +289,6 @@ private:
 
   // Coalesced pending graph replays (up to 64 graphs submitted in ONE vkQueueSubmit2!).
   std::array<VkCommandBuffer, kMaxCoalescedGraphs> pending_graphs_{};
-  std::uint32_t pending_graph_count_ = 0U;
   std::uint32_t pending_graph_dispatches_ = 0U;
   std::uint64_t pending_graph_timeline_ = 0U;
 
@@ -207,7 +297,6 @@ private:
   std::uint32_t pending_wait_count_ = 0U;
 
   // Active command-graph capture state.
-  bool capturing_ = false;
   VkCommandPool capture_pool_ = VK_NULL_HANDLE;
   VkCommandBuffer capture_cmd_ = VK_NULL_HANDLE;
   VkCommandBuffer capture_pingpong_cmd_ = VK_NULL_HANDLE;
@@ -229,26 +318,18 @@ private:
   std::uint32_t timestamp_max_scopes_ = 64U;
   std::deque<mf_backend_timestamp_record_v1> completed_timestamps_{};
 
-  std::uint32_t active_slot_ = 0U;
-  std::atomic<std::uint32_t> batch_limit_{512U};
   std::atomic<std::uint32_t> spin_us_{200U};
   std::atomic<std::uint32_t> inter_batch_pace_us_{0U};
-  bool force_barrier_ = false;
   bool adaptive_wait_ = true;
-  WaitProfileTracker wait_tracker_{};
   VkDeviceSize ssbo_offset_align_ = 256U;
   VkDeviceSize ssbo_offset_align_mask_ = 255U;
   bool ssbo_offset_align_pow2_ = true;
-  std::uint64_t pending_committed_ = 0U;
   std::uint64_t next_timeline_ = 1U;
-  std::uint64_t last_recorded_timeline_ = 0U;
   std::uint64_t submitted_timeline_ = 0U;
   std::uint64_t completed_timeline_ = 0U;
   std::uint64_t retired_timeline_ = 0U;
   std::uint64_t dirty_host_timeline_ = 0U;
   std::uint64_t fence_submitted_timeline_ = 0U;
-
-  mutable std::mutex mutex_;
 };
 
 } // namespace metaflux::platform::vulkan_uni

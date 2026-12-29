@@ -2626,3 +2626,98 @@ extern "C" std::uint64_t mf_platform_vulkan_uni_min_ssbo_offset_alignment_v1(
   return static_cast<std::uint64_t>(
       inst->uni->devices()[device_index].min_storage_buffer_offset_alignment);
 }
+
+extern "C" void* mf_platform_vulkan_uni_resolve_queue_v1(mf_backend_instance_v1 instance,
+                                                         mf_backend_queue_v1 queue) {
+  InstanceReadGuard inst(instance);
+  if (!inst) {
+    return nullptr;
+  }
+  StripedSharedLockGuard lock(inst->table_mutex, inst.stripe);
+  auto* qrec = inst->queues.find(queue);
+  return (qrec != nullptr && *qrec) ? (*qrec)->queue.get() : nullptr;
+}
+
+extern "C" const void* mf_platform_vulkan_uni_resolve_pipeline_v1(mf_backend_instance_v1 instance,
+                                                                  mf_backend_module_v1 module) {
+  InstanceReadGuard inst(instance);
+  if (!inst) {
+    return nullptr;
+  }
+  StripedSharedLockGuard lock(inst->table_mutex, inst.stripe);
+  auto* mrec = inst->modules.find(module);
+  return (mrec != nullptr && *mrec) ? (*mrec)->pipeline.get() : nullptr;
+}
+
+extern "C" mf_backend_status_v1 mf_platform_vulkan_uni_query_mem_desc_v1(
+    mf_backend_instance_v1 instance, mf_backend_memory_v1 memory,
+    mf_vulkan_uni_mem_desc_v1* out_desc) {
+  if (out_desc == nullptr || memory == 0U) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  InstanceReadGuard inst(instance);
+  if (!inst) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  StripedSharedLockGuard lock(inst->table_mutex, inst.stripe);
+  const auto* mrec = inst->memories.find(memory);
+  if (mrec == nullptr) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  static_assert(sizeof(VkBuffer) == sizeof(std::uint64_t));
+  std::uint64_t buf_bits = 0U;
+  std::memcpy(&buf_bits, &mrec->alloc.buffer, sizeof(buf_bits));
+  out_desc->vk_buffer = buf_bits;
+  out_desc->base_offset = static_cast<std::uint64_t>(mrec->alloc.offset);
+  out_desc->requested_size = static_cast<std::uint64_t>(mrec->alloc.requested_size);
+  out_desc->bda = mrec->alloc.bda;
+  return MF_BACKEND_SUCCESS;
+}
+
+extern "C" mf_backend_status_v1 mf_platform_vulkan_uni_submit_fast_v1(
+    void* resolved_queue, const void* resolved_pipeline,
+    const mf_vulkan_uni_fast_dispatch_v1* dispatch, std::uint64_t* out_timeline) {
+  if (__builtin_expect(resolved_queue == nullptr || resolved_pipeline == nullptr ||
+                           dispatch == nullptr || dispatch->grid[0] == 0U ||
+                           dispatch->grid[1] == 0U || dispatch->grid[2] == 0U,
+                       0)) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  return static_cast<vu::UniQueue*>(resolved_queue)
+      ->record_dispatch_fast(*static_cast<const vu::UniPipeline*>(resolved_pipeline), *dispatch,
+                             out_timeline);
+}
+
+extern "C" mf_backend_status_v1 mf_platform_vulkan_uni_poll_timeline_v1(void* resolved_queue,
+                                                                        std::uint64_t timeline,
+                                                                        std::uint32_t* out_complete) {
+  if (resolved_queue == nullptr || out_complete == nullptr) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  return static_cast<vu::UniQueue*>(resolved_queue)->poll_timeline(timeline, out_complete);
+}
+
+extern "C" mf_backend_status_v1 mf_platform_vulkan_uni_wait_timeline_v1(void* resolved_queue,
+                                                                        std::uint64_t timeline,
+                                                                        std::uint64_t timeout_ns) {
+  if (resolved_queue == nullptr) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  return static_cast<vu::UniQueue*>(resolved_queue)->wait_timeline(timeline, timeout_ns);
+}
+
+extern "C" mf_backend_status_v1 mf_platform_vulkan_uni_flush_resolved_queue_v1(
+    void* resolved_queue) {
+  if (resolved_queue == nullptr) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  return static_cast<vu::UniQueue*>(resolved_queue)->flush();
+}
+
+extern "C" mf_backend_status_v1 mf_platform_vulkan_uni_sync_resolved_queue_v1(
+    void* resolved_queue, std::uint64_t timeout_ns) {
+  if (resolved_queue == nullptr) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  return static_cast<vu::UniQueue*>(resolved_queue)->synchronize(timeout_ns);
+}

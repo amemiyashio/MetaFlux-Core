@@ -106,6 +106,71 @@ std::size_t align_up_sz(std::size_t v, std::size_t a) noexcept {
   }
 }
 
+[[gnu::noinline]] void push_ssbo_descriptors_cached_fast_slow(
+    const VkDeviceDispatch& d, VkCommandBuffer cmd, VkPipelineLayout layout,
+    std::uint32_t ssbo_count, const mf_vulkan_uni_ssbo_binding_v1* ssbo_bindings,
+    VkPipelineLayout& cached_layout, std::uint32_t& cached_mask,
+    std::array<VkDescriptorBufferInfo, kMaxSsboBindings>& cached_infos) noexcept {
+  if (cached_layout != layout) {
+    cached_layout = layout;
+    cached_mask = 0U;
+  }
+  std::array<VkWriteDescriptorSet, kMaxSsboBindings> changed_writes;
+  std::uint32_t changed_count = 0U;
+  for (std::uint32_t j = 0U; j < ssbo_count; ++j) {
+    VkBuffer buf_h = VK_NULL_HANDLE;
+    std::memcpy(&buf_h, &ssbo_bindings[j].vk_buffer, sizeof(buf_h));
+    const VkDescriptorBufferInfo info{buf_h, ssbo_bindings[j].offset, ssbo_bindings[j].range};
+    const std::uint32_t bit = UINT32_C(1) << j;
+    if ((cached_mask & bit) != 0U) {
+      const VkDescriptorBufferInfo& prev = cached_infos[j];
+      if (prev.buffer == info.buffer && prev.offset == info.offset && prev.range == info.range) {
+        continue;
+      }
+    }
+    cached_infos[j] = info;
+    cached_mask |= bit;
+    changed_writes[changed_count++] = VkWriteDescriptorSet{
+        VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, j, 0U, 1U,
+        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &cached_infos[j], nullptr};
+  }
+  if (changed_count > 0U) {
+    d.cmd_push_descriptor_set_khr(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0U, changed_count,
+                                  changed_writes.data());
+  }
+}
+
+[[gnu::always_inline]] inline void push_ssbo_descriptors_cached_fast_impl(
+    const VkDeviceDispatch& d, VkCommandBuffer cmd, VkPipelineLayout layout,
+    std::uint32_t ssbo_count, const mf_vulkan_uni_ssbo_binding_v1* ssbo_bindings,
+    VkPipelineLayout& cached_layout, std::uint32_t& cached_mask,
+    std::array<VkDescriptorBufferInfo, kMaxSsboBindings>& cached_infos) noexcept {
+  static_assert(sizeof(VkDescriptorBufferInfo) == sizeof(mf_vulkan_uni_ssbo_binding_v1));
+  static_assert(sizeof(VkBuffer) == sizeof(std::uint64_t));
+  static_assert(offsetof(VkDescriptorBufferInfo, buffer) ==
+                offsetof(mf_vulkan_uni_ssbo_binding_v1, vk_buffer));
+  static_assert(offsetof(VkDescriptorBufferInfo, offset) ==
+                offsetof(mf_vulkan_uni_ssbo_binding_v1, offset));
+  static_assert(offsetof(VkDescriptorBufferInfo, range) ==
+                offsetof(mf_vulkan_uni_ssbo_binding_v1, range));
+  const std::uint32_t want_mask = (UINT32_C(1) << ssbo_count) - 1U;
+  if (__builtin_expect(cached_layout == layout && (cached_mask & want_mask) == want_mask, 1)) {
+    std::uint64_t diff = 0U;
+    for (std::uint32_t j = 0U; j < ssbo_count; ++j) {
+      std::uint64_t prev_buf = 0U;
+      std::memcpy(&prev_buf, &cached_infos[j].buffer, sizeof(prev_buf));
+      diff |= (prev_buf ^ ssbo_bindings[j].vk_buffer) |
+              (cached_infos[j].offset ^ ssbo_bindings[j].offset) |
+              (cached_infos[j].range ^ ssbo_bindings[j].range);
+    }
+    if (__builtin_expect(diff == 0U, 1)) {
+      return;
+    }
+  }
+  push_ssbo_descriptors_cached_fast_slow(d, cmd, layout, ssbo_count, ssbo_bindings, cached_layout,
+                                         cached_mask, cached_infos);
+}
+
 } // namespace
 
 UniGraph::~UniGraph() noexcept {
@@ -428,6 +493,9 @@ mf_backend_status_v1 UniQueue::initialize(QueueKind kind) noexcept {
     return MF_BACKEND_INVALID_ARGUMENT;
   }
 
+  ddisp_ = &device_.ddisp();
+  uses_push_descriptor_ = device_.uses_push_descriptor();
+  push_constant_limit_ = device_.push_constant_limit();
   if (kind == QueueKind::Transfer && device_.has_dedicated_transfer_queue()) {
     queue_ = device_.transfer_queue();
     queue_index_ = 0U;
@@ -736,26 +804,28 @@ mf_backend_status_v1 UniQueue::ensure_recording_locked() noexcept {
 }
 
 void UniQueue::emit_intra_batch_barrier_locked(VkCommandBuffer cmd) noexcept {
-  VkMemoryBarrier2 barrier{};
-  barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
-  if (is_transfer_only_) {
-    barrier.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
-    barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-    barrier.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
-    barrier.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
-  } else {
-    barrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT;
-    barrier.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
-    barrier.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT;
-    barrier.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT |
-                            VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
-  }
-
-  VkDependencyInfo dep{};
-  dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-  dep.memoryBarrierCount = 1U;
-  dep.pMemoryBarriers = &barrier;
-  device_.ddisp().cmd_pipeline_barrier2(cmd, &dep);
+  static constexpr VkMemoryBarrier2 kTransferBarrier{
+      VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      nullptr,
+      VK_PIPELINE_STAGE_2_COPY_BIT,
+      VK_ACCESS_2_TRANSFER_WRITE_BIT,
+      VK_PIPELINE_STAGE_2_COPY_BIT,
+      VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT};
+  static constexpr VkMemoryBarrier2 kComputeBarrier{
+      VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      nullptr,
+      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT,
+      VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
+      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT,
+      VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT |
+          VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT};
+  static constexpr VkDependencyInfo kTransferDep{
+      VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0U, 1U, &kTransferBarrier, 0U, nullptr, 0U,
+      nullptr};
+  static constexpr VkDependencyInfo kComputeDep{
+      VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0U, 1U, &kComputeBarrier, 0U, nullptr, 0U,
+      nullptr};
+  ddisp_->cmd_pipeline_barrier2(cmd, is_transfer_only_ ? &kTransferDep : &kComputeDep);
 }
 
 bool UniQueue::emit_batch_epilogue_locked(VkCommandBuffer cmd, std::uint64_t timeline_value,
@@ -1386,7 +1456,7 @@ mf_backend_status_v1 UniQueue::record_dispatch(
     return rec_st;
   }
 
-  const auto& d = device_.ddisp();
+  const auto& d = *ddisp_;
   auto& slot = slots_[active_slot_];
   if (__builtin_expect(barrier_all, 0)) {
     if (slot.dispatch_count > 0U) {
@@ -1413,7 +1483,7 @@ mf_backend_status_v1 UniQueue::record_dispatch(
   }
 
   if (!is_bda && ssbo_count > 0U) {
-    if (__builtin_expect(device_.uses_push_descriptor(), 1)) {
+    if (__builtin_expect(uses_push_descriptor_, 1)) {
       push_ssbo_descriptors_cached_impl(d, slot.cmd, VK_NULL_HANDLE, pipeline.layout(), ssbo_count,
                                         ssbo_infos, slot.last_ssbo_layout,
                                         slot.last_ssbo_valid_mask, slot.last_ssbo_infos);
@@ -1443,6 +1513,167 @@ mf_backend_status_v1 UniQueue::record_dispatch(
   ++cur_slot.dispatch_count;
   wait_tracker_.record_dispatch(reinterpret_cast<std::uintptr_t>(pipeline.handle()),
                                 launch.grid[0], launch.grid[1], launch.grid[2]);
+  last_recorded_timeline_ = cur_slot.pending_timeline;
+  if (out_timeline != nullptr) {
+    *out_timeline = cur_slot.pending_timeline;
+  }
+  ++pending_committed_;
+
+  if (__builtin_expect(cur_slot.dispatch_count >= batch_limit_.load(std::memory_order_relaxed),
+                       0)) {
+    return flush_locked(false);
+  }
+  return MF_BACKEND_SUCCESS;
+}
+
+mf_backend_status_v1 UniQueue::record_dispatch_fast_capturing_locked(
+    const UniPipeline& pipeline, const mf_vulkan_uni_fast_dispatch_v1& dispatch, bool is_bda,
+    bool barrier_all, bool no_barrier, std::uint64_t* out_timeline) noexcept {
+  const std::uint32_t ssbo_count = dispatch.ssbo_count;
+  const std::uint32_t push_size = dispatch.push_size;
+  std::array<VkDescriptorBufferInfo, kMaxSsboBindings> ssbo_infos{};
+  for (std::uint32_t i = 0U; i < ssbo_count; ++i) {
+    VkBuffer buf_h = VK_NULL_HANDLE;
+    std::memcpy(&buf_h, &dispatch.ssbo_bindings[i].vk_buffer, sizeof(buf_h));
+    ssbo_infos[i] = VkDescriptorBufferInfo{buf_h, dispatch.ssbo_bindings[i].offset,
+                                           dispatch.ssbo_bindings[i].range};
+  }
+  std::array<HazardRange, kMaxSsboBindings> op_reads{};
+  std::array<HazardRange, kMaxSsboBindings> op_writes{};
+  const std::uint32_t rc = std::min<std::uint32_t>(dispatch.read_hazard_count, kMaxSsboBindings);
+  const std::uint32_t wc = std::min<std::uint32_t>(dispatch.write_hazard_count, kMaxSsboBindings);
+  const bool ovf = (dispatch.read_hazard_count > kMaxSsboBindings ||
+                    dispatch.write_hazard_count > kMaxSsboBindings);
+  for (std::uint32_t i = 0U; i < rc; ++i) {
+    op_reads[i] = HazardRange{dispatch.read_hazards[i].handle, dispatch.read_hazards[i].offset,
+                              dispatch.read_hazards[i].size};
+  }
+  for (std::uint32_t i = 0U; i < wc; ++i) {
+    op_writes[i] = HazardRange{dispatch.write_hazards[i].handle, dispatch.write_hazards[i].offset,
+                               dispatch.write_hazards[i].size};
+  }
+  mf_backend_launch_v1 launch{};
+  launch.grid[0] = dispatch.grid[0];
+  launch.grid[1] = dispatch.grid[1];
+  launch.grid[2] = dispatch.grid[2];
+  launch.flags = dispatch.flags;
+  return record_dispatch_capturing_locked(
+      pipeline, launch, is_bda, barrier_all, no_barrier, op_reads.data(), rc, op_writes.data(), wc,
+      ovf, ssbo_infos, ssbo_count, static_cast<const std::uint8_t*>(dispatch.push_bytes), push_size,
+      push_constant_limit_, out_timeline);
+}
+
+mf_backend_status_v1 UniQueue::bind_ssbo_fast_fallback_locked(
+    const UniPipeline& pipeline, const mf_vulkan_uni_ssbo_binding_v1* ssbo_bindings,
+    std::uint32_t ssbo_count) noexcept {
+  std::array<VkDescriptorBufferInfo, kMaxSsboBindings> ssbo_infos{};
+  for (std::uint32_t i = 0U; i < ssbo_count; ++i) {
+    VkBuffer buf_h = VK_NULL_HANDLE;
+    std::memcpy(&buf_h, &ssbo_bindings[i].vk_buffer, sizeof(buf_h));
+    ssbo_infos[i] =
+        VkDescriptorBufferInfo{buf_h, ssbo_bindings[i].offset, ssbo_bindings[i].range};
+  }
+  return bind_ssbo_fallback_locked(pipeline, ssbo_infos, ssbo_count);
+}
+
+mf_backend_status_v1 UniQueue::record_dispatch_fast(
+    const UniPipeline& pipeline, const mf_vulkan_uni_fast_dispatch_v1& dispatch,
+    std::uint64_t* out_timeline) noexcept {
+  if (__builtin_expect(is_transfer_only_, 0)) {
+    return MF_BACKEND_UNSUPPORTED;
+  }
+  const std::uint32_t ssbo_count = dispatch.ssbo_count;
+  const std::uint32_t push_size = dispatch.push_size;
+  if (__builtin_expect(ssbo_count > kMaxSsboBindings || push_size > push_constant_limit_, 0)) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  const bool is_bda = (pipeline.mode() == MF_VULKAN_UNI_MODE_BDA_PUSH_CONST);
+  const bool barrier_all = (dispatch.flags & MF_BACKEND_LAUNCH_BARRIER_ALL) != 0U;
+  const bool no_barrier = (dispatch.flags & MF_BACKEND_LAUNCH_NO_BARRIER) != 0U;
+
+  std::lock_guard lock(mutex_);
+  if (__builtin_expect(capturing_, 0)) {
+    return record_dispatch_fast_capturing_locked(pipeline, dispatch, is_bda, barrier_all,
+                                                 no_barrier, out_timeline);
+  }
+
+  if (__builtin_expect(pending_graph_count_ > 0U, 0)) {
+    const auto fl_st = flush_pending_graphs_locked(false);
+    if (fl_st != MF_BACKEND_SUCCESS) {
+      return fl_st;
+    }
+  }
+
+  const auto rec_st = ensure_recording_locked();
+  if (__builtin_expect(rec_st != MF_BACKEND_SUCCESS, 0)) {
+    return rec_st;
+  }
+
+  const auto& d = *ddisp_;
+  auto& slot = slots_[active_slot_];
+  if (__builtin_expect(barrier_all, 0)) {
+    if (slot.dispatch_count > 0U) {
+      emit_intra_batch_barrier_locked(slot.cmd);
+      slot.hazard.reset();
+    }
+    slot.hazard.overflow = true;
+  } else if (slot.hazard.evaluate_dispatch(slot.dispatch_count, force_barrier_, false, no_barrier,
+                                           dispatch.read_hazards, dispatch.read_hazard_count,
+                                           dispatch.write_hazards, dispatch.write_hazard_count,
+                                           false)) {
+    emit_intra_batch_barrier_locked(slot.cmd);
+  }
+
+  if (__builtin_expect(slot.last_pipeline != pipeline.handle(), 0)) {
+    d.cmd_bind_pipeline(slot.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.handle());
+    slot.last_pipeline = pipeline.handle();
+    if (slot.push_cache.layout != pipeline.layout()) {
+      slot.push_cache.reset();
+    }
+    if (is_bda) {
+      slot.last_ssbo_layout = VK_NULL_HANDLE;
+      slot.last_ssbo_valid_mask = 0U;
+    }
+  }
+
+  if (!is_bda && ssbo_count > 0U) {
+    if (__builtin_expect(uses_push_descriptor_, 1)) {
+      push_ssbo_descriptors_cached_fast_impl(d, slot.cmd, pipeline.layout(), ssbo_count,
+                                             dispatch.ssbo_bindings, slot.last_ssbo_layout,
+                                             slot.last_ssbo_valid_mask, slot.last_ssbo_infos);
+    } else {
+      const auto fb_st = bind_ssbo_fast_fallback_locked(pipeline, dispatch.ssbo_bindings, ssbo_count);
+      if (fb_st != MF_BACKEND_SUCCESS) {
+        return fb_st;
+      }
+    }
+  }
+
+  auto& cur_slot = slots_[active_slot_];
+  if (push_size > 0U && (is_bda || pipeline.push_constant_bytes() > 0U)) {
+    const std::uint32_t aligned_push = static_cast<std::uint32_t>(align_up_sz(push_size, 4U));
+    const std::uint32_t send_bytes =
+        std::min(std::max(aligned_push, pipeline.push_constant_bytes()), push_constant_limit_);
+    if (__builtin_expect(send_bytes == push_size, 1)) {
+      if (cur_slot.push_cache.needs_push(pipeline.layout(), dispatch.push_bytes, send_bytes)) {
+        d.cmd_push_constants(cur_slot.cmd, pipeline.layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0U,
+                             send_bytes, dispatch.push_bytes);
+      }
+    } else {
+      alignas(8) std::array<std::uint8_t, kMaxPushConstantBytes> send_buf;
+      std::memcpy(send_buf.data(), dispatch.push_bytes, push_size);
+      std::memset(send_buf.data() + push_size, 0, send_bytes - push_size);
+      if (cur_slot.push_cache.needs_push(pipeline.layout(), send_buf.data(), send_bytes)) {
+        d.cmd_push_constants(cur_slot.cmd, pipeline.layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0U,
+                             send_bytes, send_buf.data());
+      }
+    }
+  }
+
+  d.cmd_dispatch(cur_slot.cmd, dispatch.grid[0], dispatch.grid[1], dispatch.grid[2]);
+  ++cur_slot.dispatch_count;
+  wait_tracker_.record_dispatch(reinterpret_cast<std::uintptr_t>(pipeline.handle()),
+                                dispatch.grid[0], dispatch.grid[1], dispatch.grid[2]);
   last_recorded_timeline_ = cur_slot.pending_timeline;
   if (out_timeline != nullptr) {
     *out_timeline = cur_slot.pending_timeline;

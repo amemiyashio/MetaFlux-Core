@@ -55,8 +55,9 @@ struct HazardTracker {
     return h * UINT64_C(0x9e3779b97f4a7c15);
   }
 
+  template <typename RangeT>
   [[nodiscard]] static constexpr bool span_overlaps(const HazardSpan& a,
-                                                    const HazardRange& b) noexcept {
+                                                    const RangeT& b) noexcept {
     if (a.size == 0U || b.size == 0U) {
       return true;
     }
@@ -104,7 +105,8 @@ struct HazardTracker {
     read_has_subrange = false;
   }
 
-  [[nodiscard]] bool overlaps_write(const HazardRange& r) const noexcept {
+  template <typename RangeT>
+  [[nodiscard]] bool overlaps_write(const RangeT& r) const noexcept {
     const std::uint32_t n = write_count;
     if (n == 0U) {
       return false;
@@ -129,7 +131,8 @@ struct HazardTracker {
     return false;
   }
 
-  [[nodiscard]] bool overlaps_read(const HazardRange& r) const noexcept {
+  template <typename RangeT>
+  [[nodiscard]] bool overlaps_read(const RangeT& r) const noexcept {
     const std::uint32_t n = read_count;
     if (n == 0U) {
       return false;
@@ -154,14 +157,14 @@ struct HazardTracker {
     return false;
   }
 
-  static void add_range(std::array<std::uint64_t, kMaxTrackedHazardHandles>& handles,
-                        std::array<HazardSpan, kMaxTrackedHazardHandles>& spans,
-                        std::uint32_t& count, bool& has_subrange,
-                        std::array<std::uint64_t, kBloomWords>& bloom,
-                        bool& overflow_flag, const HazardRange& r,
-                        bool coalesce_same_handle) noexcept {
+  template <typename RangeT>
+  [[gnu::noinline]] static void add_range_slow(
+      std::array<std::uint64_t, kMaxTrackedHazardHandles>& handles,
+      std::array<HazardSpan, kMaxTrackedHazardHandles>& spans, std::uint32_t& count,
+      bool& has_subrange, std::array<std::uint64_t, kBloomWords>& bloom, bool& overflow_flag,
+      const RangeT& r, bool coalesce_same_handle) noexcept {
     const std::uint64_t h = r.handle;
-    if (h == 0U) {
+    if (__builtin_expect(h == 0U, 0)) {
       overflow_flag = true;
       return;
     }
@@ -180,7 +183,7 @@ struct HazardTracker {
             continue;
           }
           auto& e = spans[i];
-          if (e.size == 0U) {
+          if (e.size == 0U || (e.offset == r.offset && e.size == r.size)) {
             return;
           }
           if (r.size == 0U) {
@@ -239,19 +242,72 @@ struct HazardTracker {
     }
   }
 
-  void add_write(const HazardRange& r) noexcept {
+  template <typename RangeT>
+  [[gnu::always_inline]] static void add_range(
+      std::array<std::uint64_t, kMaxTrackedHazardHandles>& handles,
+      std::array<HazardSpan, kMaxTrackedHazardHandles>& spans, std::uint32_t& count,
+      bool& has_subrange, std::array<std::uint64_t, kBloomWords>& bloom, bool& overflow_flag,
+      const RangeT& r, bool coalesce_same_handle) noexcept {
+    const std::uint64_t h = r.handle;
+    const std::uint32_t n = count;
+    if (__builtin_expect(h != 0U && n < kBloomThreshold, 1)) {
+      if (!has_subrange) {
+        for (std::uint32_t i = 0U; i < n; ++i) {
+          if (handles[i] == h) {
+            return;
+          }
+        }
+        if (__builtin_expect(r.size == 0U, 1)) {
+          handles[n] = h;
+          count = n + 1U;
+          return;
+        }
+      } else {
+        for (std::uint32_t i = 0U; i < n; ++i) {
+          if (handles[i] == h) {
+            const auto& e = spans[i];
+            if (e.size == 0U || (e.offset == r.offset && e.size == r.size)) {
+              return;
+            }
+            if (!coalesce_same_handle && r.size != 0U) {
+              const bool disjoint = (e.offset <= r.offset)
+                                        ? (r.offset - e.offset >= e.size)
+                                        : (e.offset - r.offset >= r.size);
+              if (disjoint) {
+                continue;
+              }
+            }
+            add_range_slow(handles, spans, count, has_subrange, bloom, overflow_flag, r,
+                           coalesce_same_handle);
+            return;
+          }
+        }
+        handles[n] = h;
+        spans[n] = HazardSpan{r.offset, r.size};
+        count = n + 1U;
+        return;
+      }
+    }
+    add_range_slow(handles, spans, count, has_subrange, bloom, overflow_flag, r,
+                   coalesce_same_handle);
+  }
+
+  template <typename RangeT>
+  [[gnu::always_inline]] void add_write(const RangeT& r) noexcept {
     add_range(write_handles, write_spans, write_count, write_has_subrange, write_bloom, overflow, r,
               false);
   }
 
-  void add_read(const HazardRange& r) noexcept {
+  template <typename RangeT>
+  [[gnu::always_inline]] void add_read(const RangeT& r) noexcept {
     add_range(read_handles, read_spans, read_count, read_has_subrange, read_bloom, overflow, r,
               true);
   }
 
-  [[nodiscard]] [[gnu::visibility("hidden")]] bool evaluate_dispatch(
+  template <typename RangeT>
+  [[gnu::always_inline]] [[nodiscard]] bool evaluate_dispatch(
       std::uint32_t prior_dispatches, bool force_barrier, bool barrier_all, bool no_barrier,
-      const HazardRange* reads, std::uint32_t op_read_count, const HazardRange* writes,
+      const RangeT* reads, std::uint32_t op_read_count, const RangeT* writes,
       std::uint32_t op_write_count, bool op_overflow) noexcept {
     const bool skip_barrier = !force_barrier && !barrier_all && no_barrier;
     bool need_barrier = false;
