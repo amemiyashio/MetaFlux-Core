@@ -2734,6 +2734,10 @@ enum class GeneralStructuredKind {
   maxpool2d_3x3s2_bwd,
   avgpool2d_3x3s2_fwd,
   avgpool2d_3x3s2_bwd,
+  maxpool2d_5x5s1_fwd,
+  maxpool2d_5x5s1_bwd,
+  avgpool2d_3x3s1_fwd,
+  avgpool2d_3x3s1_bwd,
   maxpool2d_2x2s2_fwd,
   maxpool2d_2x2s2_bwd,
   avgpool2d_2x2s2_fwd,
@@ -3464,6 +3468,40 @@ GeneralStructuredKind classify_general_structured_kernel(const compiler::Kernel&
     return kernel.name == "metaflux_general_avgpool2d_3x3s2_fwd"
                ? GeneralStructuredKind::avgpool2d_3x3s2_fwd
                : GeneralStructuredKind::avgpool2d_3x3s2_bwd;
+  }
+  if ((kernel.name == "metaflux_general_maxpool2d_5x5s1_fwd" ||
+       kernel.name == "metaflux_general_maxpool2d_5x5s1_bwd") &&
+      kernel.parameters.size() == 7U) {
+    for (std::size_t i = 0U; i < 3U; ++i) {
+      if (kernel.parameters[i].kind != ParameterKind::BufferU32) {
+        return GeneralStructuredKind::none;
+      }
+    }
+    for (std::size_t i = 3U; i < 7U; ++i) {
+      if (kernel.parameters[i].kind != ParameterKind::ScalarU32) {
+        return GeneralStructuredKind::none;
+      }
+    }
+    return kernel.name == "metaflux_general_maxpool2d_5x5s1_fwd"
+               ? GeneralStructuredKind::maxpool2d_5x5s1_fwd
+               : GeneralStructuredKind::maxpool2d_5x5s1_bwd;
+  }
+  if ((kernel.name == "metaflux_general_avgpool2d_3x3s1_fwd" ||
+       kernel.name == "metaflux_general_avgpool2d_3x3s1_bwd") &&
+      kernel.parameters.size() == 7U) {
+    for (std::size_t i = 0U; i < 2U; ++i) {
+      if (kernel.parameters[i].kind != ParameterKind::BufferU32) {
+        return GeneralStructuredKind::none;
+      }
+    }
+    for (std::size_t i = 2U; i < 7U; ++i) {
+      if (kernel.parameters[i].kind != ParameterKind::ScalarU32) {
+        return GeneralStructuredKind::none;
+      }
+    }
+    return kernel.name == "metaflux_general_avgpool2d_3x3s1_fwd"
+               ? GeneralStructuredKind::avgpool2d_3x3s1_fwd
+               : GeneralStructuredKind::avgpool2d_3x3s1_bwd;
   }
   if ((kernel.name == "metaflux_general_maxpool2d_2x2s2_fwd" ||
        kernel.name == "metaflux_general_maxpool2d_2x2s2_bwd") &&
@@ -48259,6 +48297,8 @@ std::string build_general_dwconv2d_7x7s1_bwdwt_spirv_mlir(const compiler::Kernel
       << "}\n";
   return out.str();
 }
+
+#include "b203_specializations.hpp"
 
 std::string build_general_maxpool2d_3x3s2_spirv_mlir(const compiler::Kernel& kernel, bool is_bwd) {
   // Compact 7-param MaxPool2d 3x3 s=2 p=1 d=1 fwd/bwd (0 B LDS, 0 atomics, no loops):
@@ -103065,16 +103105,20 @@ std::string build_general_broadcast_add_spirv_mlir(
       << "    %c1 = spirv.Constant 1 : i32\n"
       << "    %c2 = spirv.Constant 2 : i32\n"
       << "    %c3 = spirv.Constant 3 : i32\n"
+      << "    %c4 = spirv.Constant 4 : i32\n"
       << "    %c7 = spirv.Constant 7 : i32\n"
       << "    %c16 = spirv.Constant 16 : i32\n"
+      << "    %c256 = spirv.Constant 256 : i32\n"
       << "    %c_7fff = spirv.Constant 32767 : i32\n"
       << "    %c_hi16 = spirv.Constant -65536 : i32\n"
       << "    %c_64k = spirv.Constant 65536 : i32\n"
       << "    %c_4k = spirv.Constant 4096 : i32\n"
       << "    %c_1m = spirv.Constant 1048576 : i32\n"
+      << "    %c_16m = spirv.Constant 16777216 : i32\n"
       << "    %c_mul_tag = spirv.Constant 2143346349 : i32\n"
       << "    %c_neg_tag = spirv.Constant 2143338223 : i32\n"
       << "    %c_neg_mask = spirv.Constant " << negXorConst << "\n"
+      << (is_16b ? "    %c_neg16 = spirv.Constant -32768 : i16\n" : "")
       << "    %c_wgx = spirv.Constant " << workgroup_size[0] << " : i32\n"
       << "    %lid_ptr = spirv.mlir.addressof @__builtin_var_LocalInvocationId__ : !spirv.ptr<vector<3xi32>, Input>\n"
       << "    %wid_ptr = spirv.mlir.addressof @__builtin_var_WorkgroupId__ : !spirv.ptr<vector<3xi32>, Input>\n"
@@ -103226,8 +103270,114 @@ std::string build_general_broadcast_add_spirv_mlir(
       << "        spirv.mlir.merge\n"
       << "      }\n"
       << "      spirv.Branch ^all_done\n"
-      // Path 2: 16B vectorized binary add/mul OR scalar fallback
+      // Path 1B: Zero-empty-WG strided-2 unary neg fast path (a_st[0] == 2, e.g. neg x[:,:,::2])
+      // Matches host grid_x=ceil(count/128) ABI with 100% active WGs, 0 divmod on 1D-collapsed,
+      // 1 fast pow2 divmod on 2D-collapsed, direct sign-bit XOR (0 b-load, 0 f16/bf16<->f32, 0 OOB).
       << "    ^not_neg_v4:\n"
+      << "      %a0_e2 = spirv.IEqual %a8, %c2 : i32\n"
+      << "      %use_neg_st2 = spirv.LogicalAnd %is_neg, %a0_e2 : i1\n"
+      << "      spirv.mlir.selection {\n"
+      << "        spirv.BranchConditional %use_neg_st2, ^neg_st2, ^not_neg_st2\n"
+      << "      ^neg_st2:\n";
+  auto emit_st2_scalar_neg_one = [&](const std::string& pfx, const std::string& src_i,
+                                     const std::string& dst_i) {
+    if (!is_16b) {
+      out << "          %lp_" << pfx << " = spirv.AccessChain %b1[%c0, " << src_i << "] : "
+          << sbElem << ", i32, i32 -> !spirv.ptr<f32, StorageBuffer>\n"
+          << "          %lv_" << pfx << " = spirv.Load \"StorageBuffer\" %lp_" << pfx << " : f32\n"
+          << "          %nv_" << pfx << " = spirv.FNegate %lv_" << pfx << " : f32\n"
+          << "          %dp_" << pfx << " = spirv.AccessChain %b0[%c0, " << dst_i << "] : "
+          << sbElem << ", i32, i32 -> !spirv.ptr<f32, StorageBuffer>\n"
+          << "          spirv.Store \"StorageBuffer\" %dp_" << pfx << ", %nv_" << pfx << " : f32\n";
+    } else {
+      out << "          %lp_" << pfx << " = spirv.AccessChain %b1[%c0, " << src_i << "] : "
+          << sbElem << ", i32, i32 -> !spirv.ptr<i16, StorageBuffer>\n"
+          << "          %lv_" << pfx << " = spirv.Load \"StorageBuffer\" %lp_" << pfx << " : i16\n"
+          << "          %nv_" << pfx << " = spirv.BitwiseXor %lv_" << pfx << ", %c_neg16 : i16\n"
+          << "          %dp_" << pfx << " = spirv.AccessChain %b0[%c0, " << dst_i << "] : "
+          << sbElem << ", i32, i32 -> !spirv.ptr<i16, StorageBuffer>\n"
+          << "          spirv.Store \"StorageBuffer\" %dp_" << pfx << ", %nv_" << pfx << " : i16\n";
+    }
+  };
+  out << "        %n2_ok = spirv.ULessThan %gidx, %a3 : i32\n"
+      << "        spirv.mlir.selection {\n"
+      << "          spirv.BranchConditional %n2_ok, ^n2_go, ^n2_done\n"
+      << "        ^n2_go:\n"
+      << "          %n2_s0_2x = spirv.ShiftLeftLogical %s0_s, %c1 : i32, i32\n"
+      << "          %n2_1dp = spirv.ULessThanEqual %a3, %s0_s : i32\n"
+      << "          %n2_s1_lt = spirv.ULessThan %s1_s, %c_64k : i32\n"
+      << "          %n2_a9_lt = spirv.ULessThan %a9, %c_64k : i32\n"
+      << "          %n2_ok1 = spirv.LogicalAnd %n2_s1_lt, %n2_a9_lt : i1\n"
+      << "          %n2_p2 = spirv.IMul %s1_s, %a9 : i32\n"
+      << "          %n2_e2 = spirv.IEqual %n2_p2, %a10 : i32\n"
+      << "          %n2_c2 = spirv.LogicalAnd %n2_ok1, %n2_e2 : i1\n"
+      << "          %n2_s2_lt = spirv.ULessThan %s2_s, %c256 : i32\n"
+      << "          %n2_a10_lt = spirv.ULessThan %a10, %c_16m : i32\n"
+      << "          %n2_ok2 = spirv.LogicalAnd %n2_s2_lt, %n2_a10_lt : i1\n"
+      << "          %n2_p3 = spirv.IMul %s2_s, %a10 : i32\n"
+      << "          %n2_e3 = spirv.IEqual %n2_p3, %a11 : i32\n"
+      << "          %n2_c3a = spirv.LogicalAnd %n2_ok2, %n2_e3 : i1\n"
+      << "          %n2_s0_lt = spirv.ULessThan %s0_s, %c_64k : i32\n"
+      << "          %n2_s01 = spirv.IMul %s0_s, %s1_s : i32\n"
+      << "          %n2_s01_lt = spirv.ULessThan %n2_s01, %c_16m : i32\n"
+      << "          %n2_s012 = spirv.IMul %n2_s01, %s2_s : i32\n"
+      << "          %n2_s3a = spirv.LogicalAnd %n2_s0_lt, %n2_s1_lt : i1\n"
+      << "          %n2_s3b = spirv.LogicalAnd %n2_s01_lt, %n2_s2_lt : i1\n"
+      << "          %n2_s3c = spirv.ULessThanEqual %a3, %n2_s012 : i32\n"
+      << "          %n2_s3d = spirv.LogicalAnd %n2_s3a, %n2_s3b : i1\n"
+      << "          %n2_s3e1 = spirv.LogicalAnd %n2_s3d, %n2_s3c : i1\n"
+      << "          %n2_c3ok = spirv.LogicalOr %n2_c3a, %n2_s3e1 : i1\n"
+      << "          %n2_s2e1 = spirv.IEqual %s2_s, %c1 : i32\n"
+      << "          %n2_a11z = spirv.IEqual %a11, %c0 : i32\n"
+      << "          %n2_2dz = spirv.LogicalAnd %n2_s2e1, %n2_a11z : i1\n"
+      << "          %n2_c3 = spirv.LogicalOr %n2_c3ok, %n2_2dz : i1\n"
+      << "          %n2_col = spirv.LogicalAnd %n2_c2, %n2_c3 : i1\n"
+      << "          %n2_st2eq = spirv.IEqual %a9, %n2_s0_2x : i32\n"
+      << "          %n2_1dc = spirv.LogicalAnd %n2_col, %n2_st2eq : i1\n"
+      << "          %n2_1d = spirv.LogicalOr %n2_1dp, %n2_1dc : i1\n"
+      << "          spirv.mlir.selection {\n"
+      << "            spirv.BranchConditional %n2_1d, ^n2_1d_p, ^n2_nd_p\n"
+      << "          ^n2_1d_p:\n"
+      << "            %n2_s1d = spirv.ShiftLeftLogical %gidx, %c1 : i32, i32\n";
+  emit_st2_scalar_neg_one("n21", "%n2_s1d", "%gidx");
+  out << "            spirv.Branch ^n2_mrg\n"
+      << "          ^n2_nd_p:\n";
+  emit_divmod_fast("n2s0", "%gidx", "%s0_s", "%n2s_q0", "%n2s_x0");
+  out << "            %n2s_x02 = spirv.ShiftLeftLogical %n2s_x0, %c1 : i32, i32\n"
+      << "            spirv.mlir.selection {\n"
+      << "              spirv.BranchConditional %n2_col, ^n2_s2d, ^n2_s4d\n"
+      << "            ^n2_s2d:\n"
+      << "              %n2s_m1 = spirv.IMul %n2s_q0, %a9 : i32\n"
+      << "              %n2s_i2 = spirv.IAdd %n2s_x02, %n2s_m1 : i32\n"
+      << "              spirv.Store \"Function\" %v_q, %n2s_i2 : i32\n"
+      << "              spirv.Branch ^n2_scd\n"
+      << "            ^n2_s4d:\n";
+  emit_divmod_fast("n2s1", "%n2s_q0", "%s1_s", "%n2s_q1", "%n2s_x1");
+  emit_divmod_fast("n2s2", "%n2s_q1", "%s2_s", "%n2s_x3", "%n2s_x2");
+  out << "              %n2s_a1 = spirv.IMul %n2s_x1, %a9 : i32\n"
+      << "              %n2s_a2 = spirv.IMul %n2s_x2, %a10 : i32\n"
+      << "              %n2s_a3 = spirv.IMul %n2s_x3, %a11 : i32\n"
+      << "              %n2s_aa = spirv.IAdd %n2s_x02, %n2s_a1 : i32\n"
+      << "              %n2s_ab = spirv.IAdd %n2s_a2, %n2s_a3 : i32\n"
+      << "              %n2s_i4 = spirv.IAdd %n2s_aa, %n2s_ab : i32\n"
+      << "              spirv.Store \"Function\" %v_q, %n2s_i4 : i32\n"
+      << "              spirv.Branch ^n2_scd\n"
+      << "            ^n2_scd:\n"
+      << "              spirv.mlir.merge\n"
+      << "            }\n"
+      << "            %n2s_ai = spirv.Load \"Function\" %v_q : i32\n";
+  emit_st2_scalar_neg_one("n2s", "%n2s_ai", "%gidx");
+  out << "            spirv.Branch ^n2_mrg\n"
+      << "          ^n2_mrg:\n"
+      << "            spirv.mlir.merge\n"
+      << "          }\n"
+      << "          spirv.Branch ^n2_done\n"
+      << "        ^n2_done:\n"
+      << "          spirv.mlir.merge\n"
+      << "        }\n"
+      << "        spirv.Branch ^ns2_done\n"
+      // Path 2: 16B vectorized binary add/mul OR scalar fallback
+      << "      ^not_neg_st2:\n"
       << "      %b_o0 = spirv.BitwiseOr %a13, %a14 : i32\n"
       << "      %b_o1 = spirv.BitwiseOr %b_o0, %a15 : i32\n"
       << "      %b_al = spirv.BitwiseAnd %b_o1, " << vecMaskC << " : i32\n"
@@ -103471,16 +103621,15 @@ std::string build_general_broadcast_add_spirv_mlir(
       << "          %sa3 = spirv.IMul %sc_x3, %a11 : i32\n"
       << "          %saa = spirv.IAdd %sa0, %sa1 : i32\n"
       << "          %sab = spirv.IAdd %sa2, %sa3 : i32\n"
-      << "          %sai = spirv.IAdd %saa, %sab : i32\n";
-  emit_load_sc("sca", "%b1", "%sai", "%sc_av");
-  out << "          spirv.mlir.selection {\n"
+      << "          %sai = spirv.IAdd %saa, %sab : i32\n"
+      << "          spirv.mlir.selection {\n"
       << "            spirv.BranchConditional %is_neg, ^sc_neg, ^sc_bin\n"
-      << "          ^sc_neg:\n"
-      << "            %sc_nv = spirv.FNegate %sc_av : f32\n"
-      << "            spirv.Store \"Function\" %v_f, %sc_nv : f32\n"
-      << "            spirv.Branch ^sc_od\n"
-      << "          ^sc_bin:\n"
-      << "            %sb0 = spirv.IMul %sc_x0, %a12 : i32\n"
+      << "          ^sc_neg:\n";
+  emit_st2_scalar_neg_one("scn", "%sai", "%gidx");
+  out << "            spirv.Branch ^sc_od\n"
+      << "          ^sc_bin:\n";
+  emit_load_sc("sca", "%b1", "%sai", "%sc_av");
+  out << "            %sb0 = spirv.IMul %sc_x0, %a12 : i32\n"
       << "            %sb1 = spirv.IMul %sc_x1, %a13 : i32\n"
       << "            %sb2 = spirv.IMul %sc_x2, %a14 : i32\n"
       << "            %sb3 = spirv.IMul %sc_x3, %a15 : i32\n"
@@ -103489,14 +103638,12 @@ std::string build_general_broadcast_add_spirv_mlir(
       << "            %sbi = spirv.IAdd %sba, %sbb : i32\n";
   emit_load_sc("scb", "%b2", "%sbi", "%sc_bv");
   emit_bin_op_f32("sc", "%sc_av", "%sc_bv", "%sc_res");
-  out << "            spirv.Store \"Function\" %v_f, %sc_res : f32\n"
-      << "            spirv.Branch ^sc_od\n"
+  emit_store_sc("sco", "%gidx", "%sc_res");
+  out << "            spirv.Branch ^sc_od\n"
       << "          ^sc_od:\n"
       << "            spirv.mlir.merge\n"
       << "          }\n"
-      << "          %sc_out = spirv.Load \"Function\" %v_f : f32\n";
-  emit_store_sc("sco", "%gidx", "%sc_out");
-  out << "          spirv.Branch ^sc_d\n"
+      << "          spirv.Branch ^sc_d\n"
       << "        ^sc_d:\n"
       << "          spirv.mlir.merge\n"
       << "        }\n"
@@ -103504,7 +103651,11 @@ std::string build_general_broadcast_add_spirv_mlir(
       << "      ^nb_d:\n"
       << "        spirv.mlir.merge\n"
       << "      }\n"
-      << "      spirv.Branch ^all_done\n"
+      << "      spirv.Branch ^ns2_done\n"
+      << "    ^ns2_done:\n"
+      << "      spirv.mlir.merge\n"
+      << "    }\n"
+      << "    spirv.Branch ^all_done\n"
       << "    ^all_done:\n"
       << "      spirv.mlir.merge\n"
       << "    }\n"
@@ -114150,6 +114301,18 @@ LoweringResult emit_general_structured_spirv(const compiler::Kernel& kernel,
   const bool direct_avgpool2d_3x3s2_bwd =
       kind == GeneralStructuredKind::avgpool2d_3x3s2_bwd &&
       workgroup_size[0] == 128U && workgroup_size[1] == 1U && workgroup_size[2] == 1U;
+  const bool direct_maxpool2d_5x5s1_fwd =
+      kind == GeneralStructuredKind::maxpool2d_5x5s1_fwd &&
+      workgroup_size[0] == 128U && workgroup_size[1] == 1U && workgroup_size[2] == 1U;
+  const bool direct_maxpool2d_5x5s1_bwd =
+      kind == GeneralStructuredKind::maxpool2d_5x5s1_bwd &&
+      workgroup_size[0] == 128U && workgroup_size[1] == 1U && workgroup_size[2] == 1U;
+  const bool direct_avgpool2d_3x3s1_fwd =
+      kind == GeneralStructuredKind::avgpool2d_3x3s1_fwd &&
+      workgroup_size[0] == 128U && workgroup_size[1] == 1U && workgroup_size[2] == 1U;
+  const bool direct_avgpool2d_3x3s1_bwd =
+      kind == GeneralStructuredKind::avgpool2d_3x3s1_bwd &&
+      workgroup_size[0] == 128U && workgroup_size[1] == 1U && workgroup_size[2] == 1U;
   const bool direct_maxpool2d_2x2s2_fwd =
       kind == GeneralStructuredKind::maxpool2d_2x2s2_fwd &&
       workgroup_size[0] == 128U && workgroup_size[1] == 1U && workgroup_size[2] == 1U;
@@ -114368,6 +114531,8 @@ LoweringResult emit_general_structured_spirv(const compiler::Kernel& kernel,
       direct_dwconv2d_7x7s1_fwd_bwdin || direct_dwconv2d_7x7s1_bwdwt ||
       direct_maxpool2d_3x3s2_fwd || direct_maxpool2d_3x3s2_bwd ||
       direct_avgpool2d_3x3s2_fwd || direct_avgpool2d_3x3s2_bwd ||
+      direct_maxpool2d_5x5s1_fwd || direct_maxpool2d_5x5s1_bwd ||
+      direct_avgpool2d_3x3s1_fwd || direct_avgpool2d_3x3s1_bwd ||
       direct_maxpool2d_2x2s2_fwd || direct_maxpool2d_2x2s2_bwd ||
       direct_avgpool2d_2x2s2_fwd || direct_avgpool2d_2x2s2_bwd ||
       direct_adap_avgpool2d_fwd || direct_adap_avgpool2d_bwd ||
@@ -114392,7 +114557,15 @@ LoweringResult emit_general_structured_spirv(const compiler::Kernel& kernel,
       direct_cusolver_dense_f32 ||
       direct_cufft_f32) {
     const auto source =
-        direct_cufft_f32
+        direct_maxpool2d_5x5s1_fwd
+            ? build_general_maxpool2d_5x5s1_spirv_mlir(kernel, false)
+            : direct_maxpool2d_5x5s1_bwd
+                  ? build_general_maxpool2d_5x5s1_spirv_mlir(kernel, true)
+                  : direct_avgpool2d_3x3s1_fwd
+                        ? build_general_avgpool2d_3x3s1_spirv_mlir(kernel, false)
+                        : direct_avgpool2d_3x3s1_bwd
+                              ? build_general_avgpool2d_3x3s1_spirv_mlir(kernel, true)
+                              : (direct_cufft_f32
             ? build_cufft_f32_spirv_mlir(kernel)
             : (direct_cusolver_dense_f32
             ? build_cusolver_dense_f32_spirv_mlir(kernel)
@@ -114611,7 +114784,7 @@ LoweringResult emit_general_structured_spirv(const compiler::Kernel& kernel,
                                                                                                                                   kind == GeneralStructuredKind::gemm_bf16 ||
                                                                                                                                       kind == GeneralStructuredKind::gemm_bias_bf16,
                                                                                                                                       kind == GeneralStructuredKind::gemm_bias_f32 ||
-                                                                                                                                      kind == GeneralStructuredKind::gemm_bias_bf16))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))));
+                                                                                                                                      kind == GeneralStructuredKind::gemm_bias_bf16)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))));
       mlir::DialectRegistry registry;
       registry.insert<mlir::spirv::SPIRVDialect>();
       mlir::MLIRContext context(registry);
@@ -114644,7 +114817,8 @@ LoweringResult emit_general_structured_spirv(const compiler::Kernel& kernel,
       }
       apply_general_binding_roles(kernel, *module);
       if (direct_fmha_fwd || direct_fmha_fwd_coopmat || direct_fmha_fwd_coopmat_d64 ||
-          direct_pool2d || direct_maxpool2d_3x3s2_fwd || direct_maxpool2d_2x2s2_fwd ||
+          direct_pool2d || direct_maxpool2d_3x3s2_fwd || direct_maxpool2d_5x5s1_fwd ||
+          direct_maxpool2d_2x2s2_fwd ||
           direct_rng || direct_topk ||
           direct_nll_loss || direct_norm_bwd ||
           direct_amp_gradscaler_f32 || direct_add_inplace_cast_16b || direct_add_cast_16b) {
@@ -114780,6 +114954,7 @@ LoweringResult emit_general_structured_spirv(const compiler::Kernel& kernel,
       };
       add_cap(mlir::spirv::Capability::GroupNonUniform);
       add_cap(mlir::spirv::Capability::GroupNonUniformBallot);
+      add_cap(mlir::spirv::Capability::GroupNonUniformShuffle);
       llvm::SmallVector<mlir::spirv::Extension, 4> exts;
       for (auto e : vce_triple.getExtensions()) {
         exts.push_back(e);
@@ -114788,15 +114963,21 @@ LoweringResult emit_general_structured_spirv(const compiler::Kernel& kernel,
           mlir::spirv::Version::V_1_3, caps, exts, &context);
       std::string sym_b0, sym_b1, sym_b4, sym_b5, sym_b6, sym_lid, sym_wid;
       mlir::spirv::GlobalVariableOp gv_b0, gv_b1, gv_b4, gv_b5, gv_b6, gv_lid, gv_wid;
+      std::array<std::string, 15> sym_sc{};
+      std::array<mlir::spirv::GlobalVariableOp, 15> gv_sc{};
       mlir::spirv::EntryPointOp ep_op;
       for (auto gv : spirv_module.getOps<mlir::spirv::GlobalVariableOp>()) {
         if (auto ds = gv.getDescriptorSet(); ds && *ds == 0U) {
           if (auto b = gv.getBinding()) {
             if (*b == 0U) { sym_b0 = gv.getSymName().str(); gv_b0 = gv; }
             else if (*b == 1U) { sym_b1 = gv.getSymName().str(); gv_b1 = gv; }
-            else if (*b == 4U) { sym_b4 = gv.getSymName().str(); gv_b4 = gv; }
-            else if (*b == 5U) { sym_b5 = gv.getSymName().str(); gv_b5 = gv; }
-            else if (*b == 6U) { sym_b6 = gv.getSymName().str(); gv_b6 = gv; }
+            else if (*b >= 4U && *b <= 14U) {
+              sym_sc[*b] = gv.getSymName().str();
+              gv_sc[*b] = gv;
+              if (*b == 4U) { sym_b4 = sym_sc[4]; gv_b4 = gv; }
+              else if (*b == 5U) { sym_b5 = sym_sc[5]; gv_b5 = gv; }
+              else if (*b == 6U) { sym_b6 = sym_sc[6]; gv_b6 = gv; }
+            }
           }
         } else if (auto bi = gv.getBuiltIn()) {
           if (*bi == "LocalInvocationId") { sym_lid = gv.getSymName().str(); gv_lid = gv; }
@@ -115365,12 +115546,50 @@ LoweringResult emit_general_structured_spirv(const compiler::Kernel& kernel,
       auto cloned_sg = llvm::cast<mlir::spirv::GlobalVariableOp>(mb.clone(*helper_sg.getOperation()));
       mb.setInsertionPointToEnd(&spirv_module.getBodyRegion().front());
       mb.clone(*helper_fn.getOperation());
+      // Also inject workgroup-parallel mode 11 (sub=0 flat indices, sub=1 count, sub=2 ND unravel)
+      bool have_m11_fast = (bdim_u <= 256U);
+      std::array<std::string, 15> t_sc{};
+      for (std::size_t b = 4U; b <= 14U; ++b) {
+        if (!gv_sc[b]) {
+          have_m11_fast = false;
+        } else {
+          t_sc[b] = type_str(gv_sc[b].getType());
+        }
+      }
+      if (have_m11_fast) {
+        const std::string m11_src = build_mask_cond_mode11_fast_helper_mlir(
+            bdim_u, sym_b0, t_b0, sym_b1, t_b1, sym_sc, t_sc);
+        auto m11_mod = mlir::parseSourceString<mlir::spirv::ModuleOp>(
+            m11_src, parser_config, "metaflux-mask-cond-m11");
+        if (!m11_mod) {
+          context.getDiagEngine().eraseHandler(handler);
+          return {.status = LoweringStatus::invalid_kernel,
+                  .diagnostic = "mask_cond_u8 mode 11 helper MLIR parse failed: " + diagnostics};
+        }
+        auto m11_a0i = m11_mod->lookupSymbol<mlir::spirv::GlobalVariableOp>("__mf_m11_arg0_i32");
+        auto m11_a0v = m11_mod->lookupSymbol<mlir::spirv::GlobalVariableOp>("__mf_m11_arg0_v2i");
+        auto m11_a1v = m11_mod->lookupSymbol<mlir::spirv::GlobalVariableOp>("__mf_m11_arg1_v2i");
+        auto m11_lw = m11_mod->lookupSymbol<mlir::spirv::GlobalVariableOp>("__mf_m11_lds_ws");
+        auto m11_fn = m11_mod->lookupSymbol<mlir::spirv::FuncOp>("__mf_mask_cond_mode11_fast");
+        if (!m11_a0i || !m11_a0v || !m11_a1v || !m11_lw || !m11_fn) {
+          context.getDiagEngine().eraseHandler(handler);
+          return {.status = LoweringStatus::invalid_kernel,
+                  .diagnostic = "mask_cond_u8 mode 11 helper symbols missing"};
+        }
+        mb.setInsertionPointToStart(&spirv_module.getBodyRegion().front());
+        mb.clone(*m11_a0i.getOperation());
+        mb.clone(*m11_a0v.getOperation());
+        mb.clone(*m11_a1v.getOperation());
+        mb.clone(*m11_lw.getOperation());
+        mb.setInsertionPointToEnd(&spirv_module.getBodyRegion().front());
+        mb.clone(*m11_fn.getOperation());
+      }
       // Append SubgroupSize built-in to EntryPoint interface.
       llvm::SmallVector<mlir::Attribute, 8> new_iface(
           ep_op.getInterface().begin(), ep_op.getInterface().end());
       new_iface.push_back(mlir::SymbolRefAttr::get(&context, cloned_sg.getSymName()));
       ep_op.setInterfaceAttr(mlir::ArrayAttr::get(&context, new_iface));
-      // Insert uniform mode==3 early dispatch at the very top of the entry function.
+      // Insert uniform mode==3 and mode==11 (sub<=2) early dispatch at the very top of entry_fn.
       auto entry_fn = spirv_module.lookupSymbol<mlir::spirv::FuncOp>(ep_op.getFn());
       if (!entry_fn) {
         context.getDiagEngine().eraseHandler(handler);
@@ -115386,7 +115605,10 @@ LoweringResult emit_general_structured_spirv(const compiler::Kernel& kernel,
       auto ptr_i32_sb =
           mlir::spirv::PointerType::get(i32_ty, mlir::spirv::StorageClass::StorageBuffer);
       auto c0 = mlir::spirv::ConstantOp::create(fb, loc, i32_ty, fb.getI32IntegerAttr(0));
+      auto c2 = mlir::spirv::ConstantOp::create(fb, loc, i32_ty, fb.getI32IntegerAttr(2));
       auto c3 = mlir::spirv::ConstantOp::create(fb, loc, i32_ty, fb.getI32IntegerAttr(3));
+      auto c8 = mlir::spirv::ConstantOp::create(fb, loc, i32_ty, fb.getI32IntegerAttr(8));
+      auto c11 = mlir::spirv::ConstantOp::create(fb, loc, i32_ty, fb.getI32IntegerAttr(11));
       auto c15 = mlir::spirv::ConstantOp::create(fb, loc, i32_ty, fb.getI32IntegerAttr(15));
       auto p5_g = mlir::spirv::AddressOfOp::create(fb, loc, gv_b5.getType(), sym_b5);
       auto p5_0 = mlir::spirv::AccessChainOp::create(
@@ -115421,6 +115643,40 @@ LoweringResult emit_general_structured_spirv(const compiler::Kernel& kernel,
       fb.setInsertionPointToStart(sel_merge);
       mlir::spirv::MergeOp::create(fb, loc);
       fb.setInsertionPointToEnd(new_entry);
+      if (have_m11_fast) {
+        auto is_m11 = mlir::spirv::IEqualOp::create(fb, loc, mode_v, c11);
+        auto sub_s = mlir::spirv::ShiftRightLogicalOp::create(fb, loc, flags_v, c8);
+        auto sub_v = mlir::spirv::BitwiseAndOp::create(fb, loc, sub_s, c15);
+        auto sub_le2 = mlir::spirv::ULessThanEqualOp::create(fb, loc, sub_v, c2);
+        auto take_m11 = mlir::spirv::LogicalAndOp::create(fb, loc, is_m11, sub_le2);
+        auto sel11 = mlir::spirv::SelectionOp::create(
+            fb, loc, mlir::spirv::SelectionControl::None);
+        mlir::Block* s11_hdr = new mlir::Block();
+        mlir::Block* s11_then = new mlir::Block();
+        mlir::Block* s11_merge = new mlir::Block();
+        sel11.getRegion().push_back(s11_hdr);
+        sel11.getRegion().push_back(s11_then);
+        sel11.getRegion().push_back(s11_merge);
+        fb.setInsertionPointToStart(s11_hdr);
+        mlir::spirv::BranchConditionalOp::create(
+            fb, loc, take_m11, s11_then, mlir::ValueRange{}, s11_merge, mlir::ValueRange{});
+        fb.setInsertionPointToStart(s11_then);
+        auto lid11_g = mlir::spirv::AddressOfOp::create(fb, loc, gv_lid.getType(), sym_lid);
+        auto wid11_g = mlir::spirv::AddressOfOp::create(fb, loc, gv_wid.getType(), sym_wid);
+        auto lid11_v = mlir::spirv::LoadOp::create(fb, loc, lid11_g);
+        auto wid11_v = mlir::spirv::LoadOp::create(fb, loc, wid11_g);
+        auto tid11_v = mlir::spirv::CompositeExtractOp::create(
+            fb, loc, lid11_v, llvm::ArrayRef<std::int32_t>{0});
+        auto bid11_v = mlir::spirv::CompositeExtractOp::create(
+            fb, loc, wid11_v, llvm::ArrayRef<std::int32_t>{0});
+        mlir::spirv::FunctionCallOp::create(
+            fb, loc, mlir::TypeRange{}, "__mf_mask_cond_mode11_fast",
+            mlir::ValueRange{tid11_v, bid11_v}, mlir::ArrayAttr{}, mlir::ArrayAttr{});
+        mlir::spirv::ReturnOp::create(fb, loc);
+        fb.setInsertionPointToStart(s11_merge);
+        mlir::spirv::MergeOp::create(fb, loc);
+        fb.setInsertionPointToEnd(new_entry);
+      }
       mlir::spirv::BranchOp::create(fb, loc, &orig_entry);
     }
     spirv_module.setVceTripleAttr(vce_triple);
@@ -115699,6 +115955,10 @@ LoweringResult lower_kernel(const compiler::Kernel& kernel,
       structured_kind == GeneralStructuredKind::dwconv2d_3x3s1_bwdwt ||
       structured_kind == GeneralStructuredKind::dwconv2d_5x5s1_bwdwt ||
       structured_kind == GeneralStructuredKind::dwconv2d_7x7s1_bwdwt ||
+      structured_kind == GeneralStructuredKind::maxpool2d_5x5s1_fwd ||
+      structured_kind == GeneralStructuredKind::maxpool2d_5x5s1_bwd ||
+      structured_kind == GeneralStructuredKind::avgpool2d_3x3s1_fwd ||
+      structured_kind == GeneralStructuredKind::avgpool2d_3x3s1_bwd ||
       structured_kind == GeneralStructuredKind::grid_sample_3d_bwd ||
       structured_kind == GeneralStructuredKind::lpnorm_f32 ||
       structured_kind == GeneralStructuredKind::reduce_fused ||
