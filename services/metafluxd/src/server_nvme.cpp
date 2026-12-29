@@ -131,15 +131,18 @@ struct NvmeTierSupervisor::CodecModeStats {
 // Zero threads and zero extra CompSlabs are created for <= 32 MiB tensors.
 struct NvmeTierSupervisor::MultiChunkCodecPool {
   static constexpr std::size_t kWorkerCount = 4U;
+  static constexpr std::uint32_t kMaxWriteFanout = 3U;
 
   struct Job final {
-    enum class Kind : std::uint8_t { kCompress = 0U, kDecompress = 1U };
+    enum class Kind : std::uint8_t { kCompress = 0U, kDecompress = 1U, kCallback = 2U };
     Kind kind = Kind::kCompress;
     const void* src = nullptr;
     std::uint64_t src_bytes = 0U;
     void* dst = nullptr;
     std::uint64_t dst_bytes = 0U;
     nvme_codec::CompSlab* dst_slab = nullptr;
+    void (*callback)(void*) noexcept = nullptr;
+    void* callback_ctx = nullptr;
     bool timing = false;
     nvme_codec::CompressResult comp_result{};
     bool decomp_ok = false;
@@ -149,6 +152,21 @@ struct NvmeTierSupervisor::MultiChunkCodecPool {
   };
 
   ~MultiChunkCodecPool() { stop(); }
+
+  bool try_acquire_write_fanout() noexcept {
+    std::uint32_t cur = active_write_fanout_.load(std::memory_order_relaxed);
+    while (cur < kMaxWriteFanout) {
+      if (active_write_fanout_.compare_exchange_weak(cur, cur + 1U, std::memory_order_acq_rel,
+                                                     std::memory_order_relaxed)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void release_write_fanout() noexcept {
+    active_write_fanout_.fetch_sub(1U, std::memory_order_release);
+  }
 
   void stop() noexcept {
     bool any_joinable = false;
@@ -265,23 +283,31 @@ struct NvmeTierSupervisor::MultiChunkCodecPool {
         job = queue_.front();
         queue_.pop_front();
       }
-      const std::uint64_t t0 = job->timing ? codec_now_ns() : 0U;
-      if (job->kind == Job::Kind::kCompress) {
-        job->comp_result = nvme_codec::CompressResult{};
-        if (job->dst_slab != nullptr &&
-            job->dst_slab->ensure(static_cast<std::size_t>(job->src_bytes))) {
-          job->comp_result = nvme_codec::compress(job->src, job->src_bytes, job->dst_slab->data(),
-                                                  job->dst_slab->capacity(), /*prefer_fast=*/true);
+      if (job->kind == Job::Kind::kCallback) {
+        if (job->callback != nullptr) {
+          job->callback(job->callback_ctx);
         }
+        job->elapsed_ns = 0U;
       } else {
-        job->decomp_ok = nvme_codec::decompress(job->src, job->src_bytes, job->dst, job->dst_bytes);
+        const std::uint64_t t0 = job->timing ? codec_now_ns() : 0U;
+        if (job->kind == Job::Kind::kCompress) {
+          job->comp_result = nvme_codec::CompressResult{};
+          if (job->dst_slab != nullptr &&
+              job->dst_slab->ensure(static_cast<std::size_t>(job->src_bytes))) {
+            job->comp_result = nvme_codec::compress(job->src, job->src_bytes, job->dst_slab->data(),
+                                                    job->dst_slab->capacity(), /*prefer_fast=*/true);
+          }
+        } else {
+          job->decomp_ok = nvme_codec::decompress(job->src, job->src_bytes, job->dst, job->dst_bytes);
+        }
+        job->elapsed_ns = job->timing ? (codec_now_ns() - t0) : 0U;
       }
-      job->elapsed_ns = job->timing ? (codec_now_ns() - t0) : 0U;
       finish_job(job);
     }
   }
 
   std::atomic<bool> started_{false};
+  std::atomic<std::uint32_t> active_write_fanout_{0U};
   std::mutex mu_;
   std::condition_variable cv_;
   bool stop_ = false;
@@ -372,11 +398,9 @@ bool NvmeTierSupervisor::start_from_environment() {
                          (env_is_one("METAFLUX_NVME_COMPRESS") ||
                           policy_.l2_budget_bytes >= kAutoCompressMinL2Bytes));
   }
-  if (compress_enabled_) {
-    codec_pool_ = std::make_unique<MultiChunkCodecPool>();
-  } else {
-    codec_pool_.reset();
-  }
+  // Lazy pool: spawns 0 threads and allocates 0 CompSlabs for <= 32 MiB tensors;
+  // enables 2-lane multi-chunk NVMe write fan-out for BOTH raw and compressed > 32 MiB puts.
+  codec_pool_ = std::make_unique<MultiChunkCodecPool>();
   std::cerr << "metafluxd: " << engine_->summary_line() << '\n';
 
   if (has_http) {
@@ -573,6 +597,321 @@ bool NvmeTierSupervisor::put_tensor_ordered(std::uint64_t incarnation, std::uint
   }
   const auto* bytes = static_cast<const std::uint8_t*>(data);
   const bool single_chunk = (byte_count <= kNvmeTensorChunkBytes);
+
+  // Parallel 2-lane multi-chunk NVMe write fan-out (> 32 MiB, raw AND compressed):
+  //   - Lane 0 (caller) owns even chunks (0, 2, 4, ...) using caller Slab 0 (holds precomp_data).
+  //   - Lane 1 (pool worker) owns odd chunks (1, 3, 5, ...) using caller Slab 1 (zero extra
+  //     CompSlab RAM; never allocated at all when compress_enabled_ is false!).
+  //   - Both CPU compression AND kvstore NVMe write DMA overlap across 2 independent write lanes.
+  //   - When on_reserved != nullptr in ephemeral mode, a lightweight Phase-1 reservation token
+  //     preserves sequential LBA order across chunks 0..N-1 (~2 us handoff before Phase-2 DMA)
+  //     and forwards caller's on_reserved on chunk N-1; partial failure cleanly rolls back all
+  //     committed chunks after joining Lane 1.
+  if (!single_chunk && codec_pool_ != nullptr && codec_pool_->try_acquire_write_fanout()) {
+    const std::uint32_t chunk_count = static_cast<std::uint32_t>(
+        (byte_count + kNvmeTensorChunkBytes - 1U) / kNvmeTensorChunkBytes);
+    const bool is_ephemeral = (mf_kvstore_is_ephemeral(store) != 0);
+    // Always preserve sequential chunk 0..N-1 LBA reservation order in ephemeral mode so
+    // multi-chunk tensors land on contiguous LBAs for peak sequential NVMe read-ahead (~2 us handoff).
+    const bool ordered_reserve = is_ephemeral;
+
+    std::array<std::uint8_t, 64U> stack_committed{};
+    std::vector<std::uint8_t> heap_committed;
+    std::uint8_t* committed_flags = stack_committed.data();
+    if (chunk_count > stack_committed.size()) {
+      heap_committed.assign(chunk_count, 0U);
+      committed_flags = heap_committed.data();
+    }
+
+    struct LaneTelemetry final {
+      std::uint64_t raw_in = 0U;
+      std::uint64_t stored_out = 0U;
+      std::uint64_t comp_puts = 0U;
+      std::uint64_t raw_puts = 0U;
+      std::uint64_t zero_chunks = 0U;
+      std::uint64_t enc_ns = 0U;
+      std::array<std::uint64_t, kCodecModeCount> mode_puts{};
+      std::array<std::uint64_t, kCodecModeCount> mode_raw{};
+      std::array<std::uint64_t, kCodecModeCount> mode_stored{};
+      std::array<std::uint64_t, kCodecModeCount> mode_enc_ns{};
+    };
+
+    struct FanoutCtx final {
+      NvmeTierSupervisor* sup = nullptr;
+      mf_kvstore_t* store = nullptr;
+      const std::uint8_t* bytes = nullptr;
+      std::uint64_t byte_count = 0U;
+      std::uint64_t incarnation = 0U;
+      std::uint64_t session_id = 0U;
+      std::uint64_t object_id = 0U;
+      std::uint32_t generation = 0U;
+      std::uint32_t chunk_count = 0U;
+      bool ordered_reserve = false;
+      bool compress_enabled = false;
+      bool timing = false;
+      bool mode_stats = false;
+      const void* precomp_data = nullptr;
+      std::uint32_t precomp_bytes = 0U;
+      bool precomp_attempted = false;
+      mf_kvstore_reserved_fn caller_on_reserved = nullptr;
+      void* caller_on_reserved_ctx = nullptr;
+      nvme_codec::CompSlab* lane_slabs[2]{nullptr, nullptr};
+      std::uint8_t* committed = nullptr;
+      std::mutex seq_mu;
+      std::condition_variable seq_cv;
+      std::uint32_t next_reserve_chunk = 0U;
+      std::atomic<bool> aborted{false};
+      bool aborted_locked = false;
+      bool lane1_ok = true;
+      LaneTelemetry stats[2]{};
+    };
+
+    FanoutCtx fctx{};
+    fctx.sup = this;
+    fctx.store = store;
+    fctx.bytes = bytes;
+    fctx.byte_count = byte_count;
+    fctx.incarnation = incarnation;
+    fctx.session_id = session_id;
+    fctx.object_id = object_id;
+    fctx.generation = generation;
+    fctx.chunk_count = chunk_count;
+    fctx.ordered_reserve = ordered_reserve;
+    fctx.compress_enabled = compress_enabled_;
+    fctx.timing = __builtin_expect(codec_timing_enabled_, 0);
+    fctx.mode_stats = __builtin_expect(mode_stats_enabled_ && codec_mode_stats_ != nullptr, 0);
+    fctx.precomp_data = precomp_data;
+    fctx.precomp_bytes = precomp_bytes;
+    fctx.precomp_attempted = precomp_attempted;
+    fctx.caller_on_reserved = on_reserved;
+    fctx.caller_on_reserved_ctx = on_reserved_ctx;
+    fctx.committed = committed_flags;
+    if (compress_enabled_) {
+      fctx.lane_slabs[0] = &thread_local_comp_slab();
+      fctx.lane_slabs[1] = &thread_local_comp_slab_alt();
+    }
+
+    struct ChunkReserveCbCtx final {
+      FanoutCtx* f = nullptr;
+      std::uint32_t c = 0U;
+      bool is_last = false;
+      bool fired = false;
+    };
+
+    auto chunk_reserve_cb = [](void* raw) noexcept {
+      auto* rc = static_cast<ChunkReserveCbCtx*>(raw);
+      if (rc == nullptr || rc->fired) {
+        return;
+      }
+      rc->fired = true;
+      {
+        std::lock_guard<std::mutex> lk(rc->f->seq_mu);
+        if (rc->f->next_reserve_chunk == rc->c) {
+          rc->f->next_reserve_chunk = rc->c + 1U;
+        }
+      }
+      rc->f->seq_cv.notify_all();
+      if (rc->is_last && rc->f->caller_on_reserved != nullptr) {
+        rc->f->caller_on_reserved(rc->f->caller_on_reserved_ctx);
+      }
+    };
+
+    auto run_lane = [chunk_reserve_cb](FanoutCtx& f, std::uint32_t lane_id) noexcept -> bool {
+      auto& st = f.stats[lane_id];
+      for (std::uint32_t c = lane_id; c < f.chunk_count; c += 2U) {
+        if (__builtin_expect(f.aborted.load(std::memory_order_acquire), 0)) {
+          return false;
+        }
+        const std::uint64_t off = static_cast<std::uint64_t>(c) * kNvmeTensorChunkBytes;
+        const auto chunk_len = static_cast<std::uint32_t>(
+            std::min<std::uint64_t>(f.byte_count - off, kNvmeTensorChunkBytes));
+        const bool is_last = (c + 1U == f.chunk_count);
+        const void* write_ptr = f.bytes + off;
+        std::uint32_t write_len = chunk_len;
+        bool chunk_compressed = false;
+        std::uint8_t chunk_mode = static_cast<std::uint8_t>(nvme_codec::Mode::kRaw);
+
+        // Compress BEFORE waiting on Phase-1 reservation turn so both lanes overlap CPU codec
+        // with each other and with sibling NVMe write DMA!
+        if (f.compress_enabled) {
+          if (c == 0U && f.precomp_data != nullptr && f.precomp_bytes > 0U &&
+              f.precomp_bytes < chunk_len) {
+            write_ptr = f.precomp_data;
+            write_len = f.precomp_bytes;
+            chunk_compressed = true;
+            if (__builtin_expect(f.mode_stats, 0)) {
+              LastPrecompInfo& last = thread_local_last_precomp();
+              if (last.ptr == f.precomp_data && last.stored_bytes == f.precomp_bytes) {
+                chunk_mode = last.mode;
+                last.ptr = nullptr;
+              }
+            }
+          } else if (!(c == 0U && f.precomp_attempted) &&
+                     chunk_len >= nvme_codec::kMinCompressBytes) {
+            nvme_codec::CompSlab* slab = f.lane_slabs[lane_id];
+            if (slab != nullptr && slab->ensure(static_cast<std::size_t>(chunk_len))) {
+              const std::uint64_t t0 = f.timing ? codec_now_ns() : 0U;
+              const nvme_codec::CompressResult cr = nvme_codec::compress(
+                  f.bytes + off, chunk_len, slab->data(), slab->capacity(), /*prefer_fast=*/true);
+              if (f.timing) {
+                const std::uint64_t dt = codec_now_ns() - t0;
+                st.enc_ns += dt;
+                if (f.mode_stats) {
+                  const std::size_t midx =
+                      (static_cast<std::size_t>(cr.mode) < kCodecModeCount)
+                          ? static_cast<std::size_t>(cr.mode)
+                          : static_cast<std::size_t>(nvme_codec::Mode::kRaw);
+                  st.mode_enc_ns[midx] += dt;
+                }
+              }
+              if (cr.compressed && cr.stored_bytes > 0U && cr.stored_bytes < chunk_len &&
+                  cr.stored_bytes <= std::numeric_limits<std::uint32_t>::max()) {
+                if (cr.zero_chunks > 0U) {
+                  st.zero_chunks += cr.zero_chunks;
+                }
+                write_ptr = slab->data();
+                write_len = static_cast<std::uint32_t>(cr.stored_bytes);
+                chunk_compressed = true;
+                chunk_mode = static_cast<std::uint8_t>(cr.mode);
+              }
+            }
+          }
+        }
+
+        if (f.ordered_reserve) {
+          std::unique_lock<std::mutex> lk(f.seq_mu);
+          f.seq_cv.wait(lk, [&f, c]() { return f.aborted_locked || f.next_reserve_chunk == c; });
+          if (f.aborted_locked) {
+            return false;
+          }
+        }
+
+        const mf_kv_key_v1 key =
+            make_tensor_chunk_key(f.incarnation, f.session_id, f.object_id, f.generation, c);
+        ChunkReserveCbCtx rctx{&f, c, is_last, false};
+        const int put_rc = mf_kvstore_put_aligned_ex(
+            f.store, &key, write_ptr, write_len,
+            f.ordered_reserve ? static_cast<mf_kvstore_reserved_fn>(chunk_reserve_cb) : nullptr,
+            f.ordered_reserve ? &rctx : nullptr);
+        if (__builtin_expect(put_rc != MF_KV_OK, 0)) {
+          f.aborted.store(true, std::memory_order_release);
+          if (f.ordered_reserve) {
+            {
+              std::lock_guard<std::mutex> lk(f.seq_mu);
+              f.aborted_locked = true;
+            }
+            f.seq_cv.notify_all();
+          }
+          return false;
+        }
+        if (f.ordered_reserve && !rctx.fired) {
+          // Unaligned buffer redirected to mf_kvstore_put: still advance sequence to prevent wait.
+          {
+            std::lock_guard<std::mutex> lk(f.seq_mu);
+            if (f.next_reserve_chunk == c) {
+              f.next_reserve_chunk = c + 1U;
+            }
+          }
+          f.seq_cv.notify_all();
+        }
+        f.committed[c] = 1U;
+        st.raw_in += chunk_len;
+        st.stored_out += write_len;
+        if (chunk_compressed) {
+          st.comp_puts += 1U;
+        } else {
+          st.raw_puts += 1U;
+        }
+        if (__builtin_expect(f.mode_stats, 0)) {
+          const std::size_t midx =
+              (static_cast<std::size_t>(chunk_mode) < kCodecModeCount)
+                  ? static_cast<std::size_t>(chunk_mode)
+                  : static_cast<std::size_t>(nvme_codec::Mode::kRaw);
+          st.mode_puts[midx] += 1U;
+          st.mode_raw[midx] += chunk_len;
+          st.mode_stored[midx] += write_len;
+        }
+      }
+      return true;
+    };
+
+    struct Lane1Run final {
+      FanoutCtx* f = nullptr;
+      decltype(run_lane)* fn = nullptr;
+      static void exec(void* raw) noexcept {
+        auto* self = static_cast<Lane1Run*>(raw);
+        self->f->lane1_ok = (*self->fn)(*self->f, 1U);
+      }
+    };
+
+    Lane1Run lane1_run{&fctx, &run_lane};
+    MultiChunkCodecPool::Job lane1_job{};
+    lane1_job.kind = MultiChunkCodecPool::Job::Kind::kCallback;
+    lane1_job.callback = &Lane1Run::exec;
+    lane1_job.callback_ctx = &lane1_run;
+
+    struct FanoutGuard final {
+      MultiChunkCodecPool* pool = nullptr;
+      MultiChunkCodecPool::Job* job = nullptr;
+      bool submitted = false;
+      ~FanoutGuard() {
+        if (pool != nullptr) {
+          if (submitted && job != nullptr) {
+            pool->wait(*job);
+          }
+          pool->release_write_fanout();
+        }
+      }
+    };
+    FanoutGuard fanout_guard{codec_pool_.get(), &lane1_job, false};
+
+    if (codec_pool_->submit(&lane1_job)) {
+      fanout_guard.submitted = true;
+      const bool lane0_ok = run_lane(fctx, 0U);
+      codec_pool_->wait(lane1_job);
+      fanout_guard.submitted = false;
+      if (!lane0_ok || !fctx.lane1_ok) {
+        for (std::uint32_t c = 0U; c < chunk_count; ++c) {
+          if (committed_flags[c] != 0U) {
+            const mf_kv_key_v1 prev_key =
+                make_tensor_chunk_key(incarnation, session_id, object_id, generation, c);
+            (void)mf_kvstore_erase(store, &prev_key);
+          }
+        }
+        return false;
+      }
+      const std::uint64_t raw_in = fctx.stats[0].raw_in + fctx.stats[1].raw_in;
+      const std::uint64_t stored_out = fctx.stats[0].stored_out + fctx.stats[1].stored_out;
+      const std::uint64_t comp_puts = fctx.stats[0].comp_puts + fctx.stats[1].comp_puts;
+      const std::uint64_t raw_puts = fctx.stats[0].raw_puts + fctx.stats[1].raw_puts;
+      const std::uint64_t zero_chunks = fctx.stats[0].zero_chunks + fctx.stats[1].zero_chunks;
+      const std::uint64_t enc_ns = fctx.stats[0].enc_ns + fctx.stats[1].enc_ns;
+      codec_raw_in_bytes_.fetch_add(raw_in, std::memory_order_relaxed);
+      codec_stored_out_bytes_.fetch_add(stored_out, std::memory_order_relaxed);
+      if (comp_puts > 0U) codec_comp_puts_.fetch_add(comp_puts, std::memory_order_relaxed);
+      if (raw_puts > 0U) codec_raw_puts_.fetch_add(raw_puts, std::memory_order_relaxed);
+      if (zero_chunks > 0U) codec_zero_chunks_.fetch_add(zero_chunks, std::memory_order_relaxed);
+      if (enc_ns > 0U) codec_enc_ns_.fetch_add(enc_ns, std::memory_order_relaxed);
+      if (__builtin_expect(fctx.mode_stats, 0)) {
+        for (std::size_t m = 0U; m < kCodecModeCount; ++m) {
+          const std::uint64_t mp = fctx.stats[0].mode_puts[m] + fctx.stats[1].mode_puts[m];
+          const std::uint64_t mr = fctx.stats[0].mode_raw[m] + fctx.stats[1].mode_raw[m];
+          const std::uint64_t ms = fctx.stats[0].mode_stored[m] + fctx.stats[1].mode_stored[m];
+          const std::uint64_t me = fctx.stats[0].mode_enc_ns[m] + fctx.stats[1].mode_enc_ns[m];
+          if ((mp | mr | ms | me) != 0U) {
+            auto& entry = codec_mode_stats_->entries[m];
+            if (mp > 0U) entry.puts.fetch_add(mp, std::memory_order_relaxed);
+            if (mr > 0U) entry.raw_bytes.fetch_add(mr, std::memory_order_relaxed);
+            if (ms > 0U) entry.stored_bytes.fetch_add(ms, std::memory_order_relaxed);
+            if (me > 0U) entry.enc_ns.fetch_add(me, std::memory_order_relaxed);
+          }
+        }
+      }
+      return true;
+    }
+    // Pool submission failed (stopping): FanoutGuard releases fanout slot; fall through cleanly.
+  }
+
   const bool use_pipelined_comp =
       (!single_chunk && compress_enabled_ && codec_pool_ != nullptr);
   std::uint64_t offset = 0U;
