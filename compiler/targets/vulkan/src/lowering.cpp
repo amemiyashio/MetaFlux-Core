@@ -29,6 +29,7 @@
 #include <cstring>
 #include <exception>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <map>
 #include <sstream>
@@ -2730,6 +2731,12 @@ enum class GeneralStructuredKind {
   dwconv2d_5x5s1_bwdwt,
   dwconv2d_7x7s1_fwd_bwdin,
   dwconv2d_7x7s1_bwdwt,
+  dwconv2d_3x3s2_fwd_bwdin,
+  dwconv2d_3x3s2_bwdwt,
+  dwconv2d_5x5s2_fwd_bwdin,
+  dwconv2d_5x5s2_bwdwt,
+  dwconv2d_7x7s2_fwd_bwdin,
+  dwconv2d_7x7s2_bwdwt,
   maxpool2d_3x3s2_fwd,
   maxpool2d_3x3s2_bwd,
   avgpool2d_3x3s2_fwd,
@@ -3434,6 +3441,90 @@ GeneralStructuredKind classify_general_structured_kernel(const compiler::Kernel&
       }
     }
     return GeneralStructuredKind::dwconv2d_7x7s1_bwdwt;
+  }
+  if (kernel.name == "metaflux_general_dwconv2d_3x3s2_fwd_bwdin" &&
+      kernel.parameters.size() == 8U) {
+    for (std::size_t i = 0U; i < 4U; ++i) {
+      if (kernel.parameters[i].kind != ParameterKind::BufferU32) {
+        return GeneralStructuredKind::none;
+      }
+    }
+    for (std::size_t i = 4U; i < 8U; ++i) {
+      if (kernel.parameters[i].kind != ParameterKind::ScalarU32) {
+        return GeneralStructuredKind::none;
+      }
+    }
+    return GeneralStructuredKind::dwconv2d_3x3s2_fwd_bwdin;
+  }
+  if (kernel.name == "metaflux_general_dwconv2d_3x3s2_bwdwt" &&
+      kernel.parameters.size() == 7U) {
+    for (std::size_t i = 0U; i < 3U; ++i) {
+      if (kernel.parameters[i].kind != ParameterKind::BufferU32) {
+        return GeneralStructuredKind::none;
+      }
+    }
+    for (std::size_t i = 3U; i < 7U; ++i) {
+      if (kernel.parameters[i].kind != ParameterKind::ScalarU32) {
+        return GeneralStructuredKind::none;
+      }
+    }
+    return GeneralStructuredKind::dwconv2d_3x3s2_bwdwt;
+  }
+  if (kernel.name == "metaflux_general_dwconv2d_5x5s2_fwd_bwdin" &&
+      kernel.parameters.size() == 8U) {
+    for (std::size_t i = 0U; i < 4U; ++i) {
+      if (kernel.parameters[i].kind != ParameterKind::BufferU32) {
+        return GeneralStructuredKind::none;
+      }
+    }
+    for (std::size_t i = 4U; i < 8U; ++i) {
+      if (kernel.parameters[i].kind != ParameterKind::ScalarU32) {
+        return GeneralStructuredKind::none;
+      }
+    }
+    return GeneralStructuredKind::dwconv2d_5x5s2_fwd_bwdin;
+  }
+  if (kernel.name == "metaflux_general_dwconv2d_5x5s2_bwdwt" &&
+      kernel.parameters.size() == 7U) {
+    for (std::size_t i = 0U; i < 3U; ++i) {
+      if (kernel.parameters[i].kind != ParameterKind::BufferU32) {
+        return GeneralStructuredKind::none;
+      }
+    }
+    for (std::size_t i = 3U; i < 7U; ++i) {
+      if (kernel.parameters[i].kind != ParameterKind::ScalarU32) {
+        return GeneralStructuredKind::none;
+      }
+    }
+    return GeneralStructuredKind::dwconv2d_5x5s2_bwdwt;
+  }
+  if (kernel.name == "metaflux_general_dwconv2d_7x7s2_fwd_bwdin" &&
+      kernel.parameters.size() == 8U) {
+    for (std::size_t i = 0U; i < 4U; ++i) {
+      if (kernel.parameters[i].kind != ParameterKind::BufferU32) {
+        return GeneralStructuredKind::none;
+      }
+    }
+    for (std::size_t i = 4U; i < 8U; ++i) {
+      if (kernel.parameters[i].kind != ParameterKind::ScalarU32) {
+        return GeneralStructuredKind::none;
+      }
+    }
+    return GeneralStructuredKind::dwconv2d_7x7s2_fwd_bwdin;
+  }
+  if (kernel.name == "metaflux_general_dwconv2d_7x7s2_bwdwt" &&
+      kernel.parameters.size() == 7U) {
+    for (std::size_t i = 0U; i < 3U; ++i) {
+      if (kernel.parameters[i].kind != ParameterKind::BufferU32) {
+        return GeneralStructuredKind::none;
+      }
+    }
+    for (std::size_t i = 3U; i < 7U; ++i) {
+      if (kernel.parameters[i].kind != ParameterKind::ScalarU32) {
+        return GeneralStructuredKind::none;
+      }
+    }
+    return GeneralStructuredKind::dwconv2d_7x7s2_bwdwt;
   }
   if ((kernel.name == "metaflux_general_maxpool2d_3x3s2_fwd" ||
        kernel.name == "metaflux_general_maxpool2d_3x3s2_bwd") &&
@@ -46375,6 +46466,7 @@ void emit_compact_dw7_halo3_right(std::ostringstream& out, const std::string& ta
 
 #include "b203_specializations.hpp"
 #include "b204_specializations.hpp"
+#include "b205_specializations.hpp"
 
 std::string build_general_maxpool2d_3x3s2_spirv_mlir(const compiler::Kernel& kernel, bool is_bwd) {
   // Compact 7-param MaxPool2d 3x3 s=2 p=1 d=1 fwd/bwd (0 B LDS, 0 atomics, no loops):
@@ -111240,6 +111332,24 @@ LoweringResult emit_general_structured_spirv(const compiler::Kernel& kernel,
   const bool direct_dwconv2d_7x7s1_bwdwt =
       kind == GeneralStructuredKind::dwconv2d_7x7s1_bwdwt &&
       workgroup_size[0] == 128U && workgroup_size[1] == 1U && workgroup_size[2] == 1U;
+  const bool direct_dwconv2d_3x3s2_fwd_bwdin =
+      kind == GeneralStructuredKind::dwconv2d_3x3s2_fwd_bwdin &&
+      workgroup_size[0] == 128U && workgroup_size[1] == 1U && workgroup_size[2] == 1U;
+  const bool direct_dwconv2d_3x3s2_bwdwt =
+      kind == GeneralStructuredKind::dwconv2d_3x3s2_bwdwt &&
+      workgroup_size[0] == 128U && workgroup_size[1] == 1U && workgroup_size[2] == 1U;
+  const bool direct_dwconv2d_5x5s2_fwd_bwdin =
+      kind == GeneralStructuredKind::dwconv2d_5x5s2_fwd_bwdin &&
+      workgroup_size[0] == 128U && workgroup_size[1] == 1U && workgroup_size[2] == 1U;
+  const bool direct_dwconv2d_5x5s2_bwdwt =
+      kind == GeneralStructuredKind::dwconv2d_5x5s2_bwdwt &&
+      workgroup_size[0] == 128U && workgroup_size[1] == 1U && workgroup_size[2] == 1U;
+  const bool direct_dwconv2d_7x7s2_fwd_bwdin =
+      kind == GeneralStructuredKind::dwconv2d_7x7s2_fwd_bwdin &&
+      workgroup_size[0] == 128U && workgroup_size[1] == 1U && workgroup_size[2] == 1U;
+  const bool direct_dwconv2d_7x7s2_bwdwt =
+      kind == GeneralStructuredKind::dwconv2d_7x7s2_bwdwt &&
+      workgroup_size[0] == 128U && workgroup_size[1] == 1U && workgroup_size[2] == 1U;
   const bool direct_maxpool2d_3x3s2_fwd =
       kind == GeneralStructuredKind::maxpool2d_3x3s2_fwd &&
       workgroup_size[0] == 128U && workgroup_size[1] == 1U && workgroup_size[2] == 1U;
@@ -111480,6 +111590,9 @@ LoweringResult emit_general_structured_spirv(const compiler::Kernel& kernel,
       direct_dwconv2d_3x3s1_fwd_bwdin || direct_dwconv2d_3x3s1_bwdwt ||
       direct_dwconv2d_5x5s1_fwd_bwdin || direct_dwconv2d_5x5s1_bwdwt ||
       direct_dwconv2d_7x7s1_fwd_bwdin || direct_dwconv2d_7x7s1_bwdwt ||
+      direct_dwconv2d_3x3s2_fwd_bwdin || direct_dwconv2d_3x3s2_bwdwt ||
+      direct_dwconv2d_5x5s2_fwd_bwdin || direct_dwconv2d_5x5s2_bwdwt ||
+      direct_dwconv2d_7x7s2_fwd_bwdin || direct_dwconv2d_7x7s2_bwdwt ||
       direct_maxpool2d_3x3s2_fwd || direct_maxpool2d_3x3s2_bwd ||
       direct_avgpool2d_3x3s2_fwd || direct_avgpool2d_3x3s2_bwd ||
       direct_maxpool2d_5x5s1_fwd || direct_maxpool2d_5x5s1_bwd ||
@@ -111508,7 +111621,19 @@ LoweringResult emit_general_structured_spirv(const compiler::Kernel& kernel,
       direct_cusolver_dense_f32 ||
       direct_cufft_f32) {
     const auto source =
-        direct_maxpool2d_5x5s1_fwd
+        direct_dwconv2d_3x3s2_fwd_bwdin
+            ? build_b205_dwconv2d_s2_fwd_bwdin_spirv_mlir(kernel, 3)
+            : direct_dwconv2d_3x3s2_bwdwt
+                  ? build_b205_dwconv2d_s2_bwdwt_spirv_mlir(kernel, 3)
+                  : direct_dwconv2d_5x5s2_fwd_bwdin
+                        ? build_b205_dwconv2d_s2_fwd_bwdin_spirv_mlir(kernel, 5)
+                        : direct_dwconv2d_5x5s2_bwdwt
+                              ? build_b205_dwconv2d_s2_bwdwt_spirv_mlir(kernel, 5)
+                              : direct_dwconv2d_7x7s2_fwd_bwdin
+                                    ? build_b205_dwconv2d_s2_fwd_bwdin_spirv_mlir(kernel, 7)
+                                    : direct_dwconv2d_7x7s2_bwdwt
+                                          ? build_b205_dwconv2d_s2_bwdwt_spirv_mlir(kernel, 7)
+                                          : direct_maxpool2d_5x5s1_fwd
             ? build_general_maxpool2d_5x5s1_spirv_mlir(kernel, false)
             : direct_maxpool2d_5x5s1_bwd
                   ? build_general_maxpool2d_5x5s1_spirv_mlir(kernel, true)
@@ -112907,6 +113032,9 @@ LoweringResult lower_kernel(const compiler::Kernel& kernel,
       structured_kind == GeneralStructuredKind::dwconv2d_3x3s1_bwdwt ||
       structured_kind == GeneralStructuredKind::dwconv2d_5x5s1_bwdwt ||
       structured_kind == GeneralStructuredKind::dwconv2d_7x7s1_bwdwt ||
+      structured_kind == GeneralStructuredKind::dwconv2d_3x3s2_bwdwt ||
+      structured_kind == GeneralStructuredKind::dwconv2d_5x5s2_bwdwt ||
+      structured_kind == GeneralStructuredKind::dwconv2d_7x7s2_bwdwt ||
       structured_kind == GeneralStructuredKind::maxpool2d_5x5s1_fwd ||
       structured_kind == GeneralStructuredKind::maxpool2d_5x5s1_bwd ||
       structured_kind == GeneralStructuredKind::avgpool2d_3x3s1_fwd ||
