@@ -6874,6 +6874,7 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
   std::uint32_t idle_wait_rounds = 0U;
   std::uint32_t gpu_coalesce_rounds = 0U;
   std::uint32_t ctrl_poll_skip = 0U;
+  bool ctrl_recheck_pending = false;
   std::uint64_t last_async_flushes = tier_stats_.async_flushes;
 #ifdef PR_SET_TIMERSLACK
   // Tighten session-thread futex timer slack so 20-100 us ring waits do not overshoot by ~50 us.
@@ -6975,8 +6976,10 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
       int ctrl_ready = 0;
       pollfd ctrl_poll{.fd = peer_.get(), .events = POLLIN, .revents = 0};
       const bool check_ctrl_now =
-          (gpu_coalesce_rounds == 0U && !did_work) || ((ctrl_poll_skip++ & 15U) == 0U);
+          ctrl_recheck_pending || (gpu_coalesce_rounds == 0U && !did_work) ||
+          ((ctrl_poll_skip++ & 15U) == 0U);
       if (check_ctrl_now) {
+        ctrl_recheck_pending = false;
         do {
           ctrl_ready = poll(&ctrl_poll, 1U, 0);
         } while (ctrl_ready < 0 && errno == EINTR && shutdown_requested == 0);
@@ -6985,7 +6988,8 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
           return;
         }
       }
-      if (ctrl_ready > 0 && (ctrl_poll.revents & POLLIN) != 0 && gpu_coalesce_rounds < 8U) {
+      const bool ctrl_pollin = (ctrl_ready > 0 && (ctrl_poll.revents & POLLIN) != 0);
+      if (ctrl_pollin && gpu_coalesce_rounds < 8U) {
         ReceivedPacket packet;
         const PacketStatus packet_status = receive_packet(peer_.get(), 1U, packet);
         if (packet_status != PacketStatus::kOk || !handle_control_packet(std::move(packet))) {
@@ -6995,12 +6999,15 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
         if (!gpu_batch_dirty_) {
           last_async_flushes = tier_stats_.async_flushes;
           gpu_coalesce_rounds = 0U;
+          ctrl_recheck_pending = false;
           continue;
         }
         pollfd more_ctrl{.fd = peer_.get(), .events = POLLIN, .revents = 0};
         const int more_ready = poll(&more_ctrl, 1U, 0);
-        if (can_ring_wait && !(more_ready > 0 && (more_ctrl.revents & POLLIN) != 0)) {
-          (void)wait_ring_or_ctrl(UINT64_C(40000));
+        if (more_ready > 0 && (more_ctrl.revents & POLLIN) != 0) {
+          ctrl_recheck_pending = true;
+        } else if (can_ring_wait && !wait_ring_or_ctrl(UINT64_C(40000))) {
+          ctrl_recheck_pending = true;
         }
         ++gpu_coalesce_rounds;
         continue;
@@ -7010,6 +7017,7 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
           !pending_l2_flush_ && (unflushed_l2_launches_ < l2_flush_launch_limit(false)) &&
           (unflushed_l2_pinned_bytes_ < (nvme_policy_.l2_budget_bytes / UINT64_C(2)));
       const bool allow_l1_coalesce_wait =
+          !ctrl_pollin &&
           ((unflushed_l2_launches_ == 0U && gpu_coalesce_rounds < 64U) ||
            (allow_light_l2_coalesce && gpu_coalesce_rounds < 4U));
       if (can_ring_wait && allow_l1_coalesce_wait) {
@@ -7027,7 +7035,8 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
           flush_gpu_batch_if_dirty();
           return;
         }
-        if (recheck_ready > 0 && (recheck.revents & POLLIN) != 0) {
+        if (recheck_ready > 0 && (recheck.revents & POLLIN) != 0 && gpu_coalesce_rounds < 8U) {
+          ctrl_recheck_pending = true;
           ++gpu_coalesce_rounds;
           continue;
         }
@@ -7040,8 +7049,10 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
       flush_gpu_batch_if_dirty();
       last_async_flushes = tier_stats_.async_flushes;
       gpu_coalesce_rounds = 0U;
+      ctrl_recheck_pending = false;
     } else if (gpu_coalesce_rounds != 0U) {
       gpu_coalesce_rounds = 0U;
+      ctrl_recheck_pending = false;
     }
     if (!in_flight_launches_.empty()) {
       pump_retire_skip_ = 0U;
