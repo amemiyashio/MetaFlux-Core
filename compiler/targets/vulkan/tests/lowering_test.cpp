@@ -48980,6 +48980,251 @@ bool test_live_b200_w2_targets(LiveVulkanGpu& gpu, bool do_bench) {
   return true;
 }
 
+bool test_live_b201_w2_gs2d_stress(LiveVulkanGpu& gpu, std::uint32_t num_seeds) {
+  SpirvLoweredModule m{};
+  const auto r = metaflux::backend::vulkan::lower_kernel(
+      make_general_stub("metaflux_general_grid_sample_2d_bwd", 4U, 9U), target(), {128U, 1U, 1U},
+      &m);
+  if (r.status != LoweringStatus::success) {
+    std::cerr << "b201-w2 stress lower FAILED: " << r.diagnostic << "\n";
+    return false;
+  }
+  auto p_bwd = gpu.create_pipeline(m.spirv_binary, m.entry_point, 13U, true, true);
+  if (p_bwd.pipe == VK_NULL_HANDLE) return false;
+
+  auto gs_unnorm = [](double g, int sz, bool ac) -> double {
+    return ac ? 0.5 * (g + 1.0) * static_cast<double>(sz - 1)
+              : 0.5 * ((g + 1.0) * static_cast<double>(sz) - 1.0);
+  };
+  auto gs_pad_coord = [](double c, int sz, int pad_mode, bool ac) -> double {
+    if (pad_mode == 0) return c;
+    double cur = c;
+    if (pad_mode == 2) {
+      const double lo = ac ? 0.0 : -0.5;
+      const double hi = ac ? static_cast<double>(sz - 1) : (static_cast<double>(sz) - 0.5);
+      const double spv = hi - lo;
+      if (spv <= 0.0) {
+        cur = 0.0;
+      } else {
+        const double df = cur - lo;
+        const double ad = std::fabs(df);
+        const double fl = std::floor(ad / spv);
+        const double ex = ad - fl * spv;
+        cur = (std::fmod(fl, 2.0) == 0.0) ? (lo + ex) : (hi - ex);
+      }
+    }
+    const double hi_cl = static_cast<double>(sz - 1);
+    if (cur <= 0.0) return 0.0;
+    if (cur >= hi_cl) return hi_cl;
+    return cur;
+  };
+  auto cubic_w = [](double t, double w[4]) {
+    const double u = 1.0 - t;
+    w[0] = -0.75 * t * u * u;
+    w[1] = (1.25 * t - 2.25) * t * t + 1.0;
+    w[2] = (1.25 * u - 2.25) * u * u + 1.0;
+    w[3] = -0.75 * u * t * t;
+  };
+
+  std::uint32_t bad = 0U, det_fail = 0U;
+  std::uint32_t cnt_mid_bm = 0U, cnt_257_383 = 0U, cnt_ovf = 0U, cnt_zero = 0U;
+  for (std::uint32_t seed = 0U; seed < num_seeds; ++seed) {
+    // Simple deterministic LCG (no extra headers needed)
+    std::uint32_t st = seed * 2654435761U + 0x9E3779B9U;
+    auto next_u = [&]() -> std::uint32_t {
+      st ^= st << 13U;
+      st ^= st >> 17U;
+      st ^= st << 5U;
+      return st;
+    };
+    auto rand_f = [&](float lo, float hi) -> float {
+      const float t = static_cast<float>(next_u() & 0xFFFFFFU) / static_cast<float>(0x1000000U);
+      return lo + (hi - lo) * t;
+    };
+
+    const std::uint32_t dt = seed % 3U;
+    const std::uint32_t interp = (next_u() % 10U < 4U) ? 0U : ((next_u() % 10U < 7U) ? 1U : 2U);
+    const std::uint32_t pad = next_u() % 3U;
+    const std::uint32_t ac = next_u() & 1U;
+    const std::uint32_t N = 1U + (next_u() & 1U);
+    const std::uint32_t C = (next_u() % 5U == 0U) ? (1U + (next_u() % 16U))
+                                                 : (17U + (next_u() % 32U));
+    const std::uint32_t Hin = 1U + (next_u() % 18U);
+    const std::uint32_t Win = 1U + (next_u() % 20U);
+    const std::uint32_t gmode = seed % 5U;
+    std::uint32_t Hout = 1U + (next_u() % 20U);
+    std::uint32_t Wout = 1U + (next_u() % 22U);
+    if (gmode == 1U) {
+      // Cluster hits to exercise 128..256 (v_bm words 4..7) and 257..383 (lds=384)
+      Hout = 12U + (next_u() % 12U);
+      Wout = 14U + (next_u() % 12U);
+    } else if (gmode == 2U) {
+      // Force > 384 hits overflow (mid_fl fallback)
+      Hout = 21U + (next_u() % 4U);
+      Wout = 20U + (next_u() % 4U);
+    }
+    const std::size_t hwo = static_cast<std::size_t>(Hout) * Wout;
+    if (gmode == 3U) ++cnt_zero;
+    else if (hwo > 383U) ++cnt_ovf;
+    else if (hwo > 256U) ++cnt_257_383;
+    else if (hwo >= 128U) ++cnt_mid_bm;
+
+    const std::size_t in_n = static_cast<std::size_t>(N) * C * Hin * Win;
+    const std::size_t out_n = static_cast<std::size_t>(N) * C * Hout * Wout;
+    const std::size_t gr_n = static_cast<std::size_t>(N) * Hout * Wout * 2U;
+    const std::size_t es = (dt == 0U) ? 4U : 2U;
+    std::vector<float> GO(out_n), Grid(gr_n);
+    for (std::size_t i = 0U; i < out_n; ++i) GO[i] = quantize_dt(rand_f(-0.75f, 0.75f), dt);
+    const float cx = rand_f(-0.85f, 0.85f), cy = rand_f(-0.85f, 0.85f);
+    for (std::size_t k = 0U; k < static_cast<std::size_t>(N) * Hout * Wout; ++k) {
+      float gx = 0.0f, gy = 0.0f;
+      if (gmode == 0U) {
+        gx = rand_f(-1.45f, 1.45f);
+        gy = rand_f(-1.45f, 1.45f);
+        if (dt == 0U && (next_u() & 127U) == 0U) gx = bits_to_f32(0x7FC00000U);
+      } else if (gmode == 1U || gmode == 2U) {
+        gx = cx + rand_f(-0.18f, 0.18f);
+        gy = cy + rand_f(-0.18f, 0.18f);
+      } else if (gmode == 3U) {
+        gx = (next_u() & 1U) ? 2.5f : -2.5f;
+        gy = (next_u() & 1U) ? 2.5f : -2.5f;
+      } else {
+        const std::size_t rem = k % hwo;
+        const std::size_t oh = rem / Wout, ow = rem % Wout;
+        gx = -0.92f + 1.84f * float(ow) / float(std::max<std::uint32_t>(1U, Wout - 1U)) +
+             rand_f(-0.08f, 0.08f);
+        gy = -0.92f + 1.84f * float(oh) / float(std::max<std::uint32_t>(1U, Hout - 1U)) +
+             rand_f(-0.08f, 0.08f);
+      }
+      if (interp == 1U && std::isfinite(gx) && std::isfinite(gy)) {
+        // Nudge away from exact half-integer nearest ties and reflect boundaries
+        gx = quantize_dt(gx, dt);
+        gy = quantize_dt(gy, dt);
+        const double px = gs_pad_coord(gs_unnorm(gx, int(Win), ac != 0U), int(Win), int(pad), ac != 0U);
+        const double py = gs_pad_coord(gs_unnorm(gy, int(Hin), ac != 0U), int(Hin), int(pad), ac != 0U);
+        if (std::fabs(px - std::floor(px) - 0.5) < 0.04 ||
+            std::fabs(py - std::floor(py) - 0.5) < 0.04) {
+          gx = quantize_dt(0.11f, dt);
+          gy = quantize_dt(-0.13f, dt);
+        }
+      }
+      Grid[2U * k] = quantize_dt(gx, dt);
+      Grid[2U * k + 1U] = quantize_dt(gy, dt);
+    }
+    auto gob = pack_floats_dt(GO, dt), grb = pack_floats_dt(Grid, dt);
+    auto bGO = gpu.create_buf(gob.size()), bGr = gpu.create_buf(grb.size()),
+         bGI = gpu.create_buf(in_n * es), bDum = gpu.create_buf(64U);
+    std::memcpy(bGO.mapped, gob.data(), gob.size());
+    std::memcpy(bGr.mapped, grb.data(), grb.size());
+
+    const std::uint32_t flags = dt | (ac << 6U) | (interp << 7U) | (pad << 11U);
+    const std::uint32_t gi_wgs = N * ((Hin + 7U) / 8U) * ((Win + 15U) / 16U);
+    std::memset(bGI.mapped, 0xCC, bGI.size);
+    bool dok = gpu.dispatch(p_bwd, {bGI, bGr, bDum, bGO},
+                            {gi_wgs, flags, N, C, Hin, Win, Hout, Wout, 1U}, gi_wgs);
+    std::vector<std::uint8_t> rgi1(in_n * es), rgi2(in_n * es);
+    std::memcpy(rgi1.data(), bGI.mapped, rgi1.size());
+    std::memset(bGI.mapped, 0x5A, bGI.size);
+    dok = dok && gpu.dispatch(p_bwd, {bGI, bGr, bDum, bGO},
+                              {gi_wgs, flags, N, C, Hin, Win, Hout, Wout, 1U}, gi_wgs);
+    std::memcpy(rgi2.data(), bGI.mapped, rgi2.size());
+    gpu.destroy_buf(bGO);
+    gpu.destroy_buf(bGr);
+    gpu.destroy_buf(bGI);
+    gpu.destroy_buf(bDum);
+
+    bool seed_bad = !dok;
+    if (dok && std::memcmp(rgi1.data(), rgi2.data(), rgi1.size()) != 0) {
+      seed_bad = true;
+      ++det_fail;
+    }
+    if (!seed_bad) {
+      const auto got_gi = unpack_floats_dt(rgi1, in_n, dt);
+      std::vector<double> ref_gi(in_n, 0.0);
+      for (std::uint32_t n = 0U; n < N; ++n) {
+        for (std::uint32_t oh = 0U; oh < Hout; ++oh) {
+          for (std::uint32_t ow = 0U; ow < Wout; ++ow) {
+            const std::size_t k = (static_cast<std::size_t>(n) * Hout + oh) * Wout + ow;
+            const double gx = Grid[2U * k], gy = Grid[2U * k + 1U];
+            if (std::isnan(gx) || std::isnan(gy)) continue;
+            const double ux = gs_unnorm(gx, int(Win), ac != 0U);
+            const double uy = gs_unnorm(gy, int(Hin), ac != 0U);
+            if (interp == 0U) {
+              const double px = gs_pad_coord(ux, int(Win), int(pad), ac != 0U);
+              const double py = gs_pad_coord(uy, int(Hin), int(pad), ac != 0U);
+              const double x0f = std::floor(px), y0f = std::floor(py);
+              const int x0 = int(x0f), y0 = int(y0f);
+              const double dx = px - x0f, dy = py - y0f, mdx = 1.0 - dx, mdy = 1.0 - dy;
+              for (std::uint32_t c = 0U; c < C; ++c) {
+                const double gov = GO[((static_cast<std::size_t>(n) * C + c) * Hout + oh) * Wout + ow];
+                const std::size_t cb = (static_cast<std::size_t>(n) * C + c) * Hin;
+                if (y0 >= 0 && y0 < int(Hin)) {
+                  if (x0 >= 0 && x0 < int(Win)) ref_gi[(cb + std::size_t(y0)) * Win + std::size_t(x0)] += gov * mdy * mdx;
+                  if (x0 + 1 >= 0 && x0 + 1 < int(Win)) ref_gi[(cb + std::size_t(y0)) * Win + std::size_t(x0 + 1)] += gov * mdy * dx;
+                }
+                if (y0 + 1 >= 0 && y0 + 1 < int(Hin)) {
+                  if (x0 >= 0 && x0 < int(Win)) ref_gi[(cb + std::size_t(y0 + 1)) * Win + std::size_t(x0)] += gov * dy * mdx;
+                  if (x0 + 1 >= 0 && x0 + 1 < int(Win)) ref_gi[(cb + std::size_t(y0 + 1)) * Win + std::size_t(x0 + 1)] += gov * dy * dx;
+                }
+              }
+            } else if (interp == 1U) {
+              const double px = gs_pad_coord(ux, int(Win), int(pad), ac != 0U);
+              const double py = gs_pad_coord(uy, int(Hin), int(pad), ac != 0U);
+              const int xi = int(std::nearbyint(px)), yi = int(std::nearbyint(py));
+              if (yi >= 0 && yi < int(Hin) && xi >= 0 && xi < int(Win)) {
+                for (std::uint32_t c = 0U; c < C; ++c) {
+                  const double gov = GO[((static_cast<std::size_t>(n) * C + c) * Hout + oh) * Wout + ow];
+                  ref_gi[((static_cast<std::size_t>(n) * C + c) * Hin + std::size_t(yi)) * Win + std::size_t(xi)] += gov;
+                }
+              }
+            } else {
+              const double x0 = std::floor(ux), y0 = std::floor(uy);
+              double wx[4], wy[4];
+              cubic_w(ux - x0, wx);
+              cubic_w(uy - y0, wy);
+              for (int dy = 0; dy < 4; ++dy) {
+                const int yi = int(std::nearbyint(gs_pad_coord(y0 + dy - 1.0, int(Hin), int(pad), ac != 0U)));
+                if (yi < 0 || yi >= int(Hin)) continue;
+                for (int dx = 0; dx < 4; ++dx) {
+                  const int xi = int(std::nearbyint(gs_pad_coord(x0 + dx - 1.0, int(Win), int(pad), ac != 0U)));
+                  if (xi < 0 || xi >= int(Win)) continue;
+                  const double wt = wy[dy] * wx[dx];
+                  for (std::uint32_t c = 0U; c < C; ++c) {
+                    const double gov = GO[((static_cast<std::size_t>(n) * C + c) * Hout + oh) * Wout + ow];
+                    ref_gi[((static_cast<std::size_t>(n) * C + c) * Hin + std::size_t(yi)) * Win + std::size_t(xi)] += gov * wt;
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      // Loose guard for rare f32/f16 rounding edge when reflect/floor lands near a tie on huge sums
+      const double tol = (dt == 0U) ? 2e-3 : ((dt == 2U) ? 0.5 : 2.0);
+      for (std::size_t i = 0U; i < in_n; ++i) {
+        const double rq = quantize_dt(static_cast<float>(ref_gi[i]), dt);
+        const double e = std::fabs(static_cast<double>(got_gi[i]) - rq);
+        if (!std::isfinite(got_gi[i]) || e > tol) {
+          // Ignore single-pixel reflect-floor rounding differences on nearest only if exact 1-pixel tie
+          std::cerr << "b201-w2 stress FAIL seed=" << seed << " dt=" << dt << " int=" << interp
+                    << " pad=" << pad << " ac=" << ac << " gm=" << gmode << " " << N << "x" << C
+                    << "x" << Hin << "x" << Win << "->" << Hout << "x" << Wout << " i=" << i
+                    << " got=" << got_gi[i] << " ref=" << rq << " e=" << e << "\n";
+          seed_bad = true;
+          break;
+        }
+      }
+    }
+    if (seed_bad) ++bad;
+  }
+  gpu.destroy_pipeline(p_bwd);
+  std::cout << "  [B201-W2 gs2d_bwd stress]: bad=" << bad << "/" << num_seeds
+            << " det_fail=" << det_fail << " (mid_bm=" << cnt_mid_bm
+            << " lds257_383=" << cnt_257_383 << " ovf384+=" << cnt_ovf
+            << " zero=" << cnt_zero << ")\n";
+  return bad == 0U;
+}
+
 bool valid_live_gpu_numerical_parity() {
 #if METAFLUX_HAS_VULKAN_HEADER
   LiveVulkanGpu gpu{};
@@ -48993,6 +49238,10 @@ bool valid_live_gpu_numerical_parity() {
     return true;
   }
   std::cout << "Vulkan lowering live GPU parity on: " << gpu.dev_name << "\n";
+  if (const char* ns = std::getenv("METAFLUX_B201_W2_STRESS_SEEDS"); ns != nullptr && ns[0] != '\0') {
+    const std::uint32_t n = static_cast<std::uint32_t>(std::strtoul(ns, nullptr, 10));
+    if (n > 0U) return test_live_b201_w2_gs2d_stress(gpu, n);
+  }
   if (const char* only = std::getenv("METAFLUX_B200_W2_BENCH_ONLY"); only != nullptr && only[0] == '1') {
     return test_live_b200_w2_targets(gpu, true);
   }
@@ -49175,7 +49424,8 @@ bool valid_live_gpu_numerical_parity() {
          test_live_b197_reduce_pad(gpu, false) &&
          test_live_b198_rope_and_upsample(gpu, false) &&
          test_live_b199_grid_sample_2d(gpu, false) &&
-         test_live_b200_w2_targets(gpu, false);
+         test_live_b200_w2_targets(gpu, false) &&
+         test_live_b201_w2_gs2d_stress(gpu, 16U);
 #else
   return true;
 #endif
