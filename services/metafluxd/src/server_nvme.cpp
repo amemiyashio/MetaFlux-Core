@@ -4,9 +4,11 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <iostream>
 #include <limits>
 #include <string>
@@ -74,6 +76,11 @@ static nvme_codec::CompSlab& thread_local_comp_slab() noexcept {
   return slab;
 }
 
+static nvme_codec::CompSlab& thread_local_comp_slab_alt() noexcept {
+  thread_local nvme_codec::CompSlab slab;
+  return slab;
+}
+
 struct LastPrecompInfo {
   const void* ptr = nullptr;
   std::uint32_t stored_bytes = 0U;
@@ -117,6 +124,171 @@ struct NvmeTierSupervisor::CodecModeStats {
             : static_cast<std::size_t>(nvme_codec::Mode::kRaw);
     return entries[idx];
   }
+};
+
+// Lazily-started lightweight CPU-only codec worker pool for pipelining multi-chunk
+// (> 32 MiB) compression with NVMe write DMA and in-place decompression with NVMe read DMA.
+// Zero threads and zero extra CompSlabs are created for <= 32 MiB tensors.
+struct NvmeTierSupervisor::MultiChunkCodecPool {
+  static constexpr std::size_t kWorkerCount = 4U;
+
+  struct Job final {
+    enum class Kind : std::uint8_t { kCompress = 0U, kDecompress = 1U };
+    Kind kind = Kind::kCompress;
+    const void* src = nullptr;
+    std::uint64_t src_bytes = 0U;
+    void* dst = nullptr;
+    std::uint64_t dst_bytes = 0U;
+    nvme_codec::CompSlab* dst_slab = nullptr;
+    bool timing = false;
+    nvme_codec::CompressResult comp_result{};
+    bool decomp_ok = false;
+    std::uint64_t elapsed_ns = 0U;
+    // 0 = running, 1 = waiter_asleep, 2 = done_no_waiter, 3 = done_signaled
+    std::atomic<std::uint32_t> state{0U};
+  };
+
+  ~MultiChunkCodecPool() { stop(); }
+
+  void stop() noexcept {
+    bool any_joinable = false;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      stop_ = true;
+      for (const auto& t : workers_) {
+        if (t.joinable()) {
+          any_joinable = true;
+          break;
+        }
+      }
+    }
+    if (any_joinable) {
+      cv_.notify_all();
+      for (auto& t : workers_) {
+        if (t.joinable()) {
+          t.join();
+        }
+      }
+    }
+    started_.store(false, std::memory_order_release);
+  }
+
+  bool submit(Job* job) noexcept {
+    if (job == nullptr) {
+      return false;
+    }
+    if (__builtin_expect(!started_.load(std::memory_order_acquire), 0)) {
+      if (!ensure_started()) {
+        return false;
+      }
+    }
+    job->state.store(0U, std::memory_order_relaxed);
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      if (stop_) {
+        return false;
+      }
+      try {
+        queue_.push_back(job);
+      } catch (...) {
+        return false;
+      }
+    }
+    cv_.notify_one();
+    return true;
+  }
+
+  void wait(Job& job) noexcept {
+    if (__builtin_expect(job.state.load(std::memory_order_acquire) >= 2U, 1)) {
+      return;
+    }
+    std::unique_lock<std::mutex> lock(done_mu_);
+    std::uint32_t expected = 0U;
+    if (job.state.compare_exchange_strong(expected, 1U, std::memory_order_acq_rel,
+                                          std::memory_order_acquire)) {
+      done_cv_.wait(lock, [&job]() { return job.state.load(std::memory_order_acquire) == 3U; });
+    }
+  }
+
+ private:
+  bool ensure_started() noexcept {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (stop_) {
+      return false;
+    }
+    if (started_.load(std::memory_order_relaxed)) {
+      return true;
+    }
+    try {
+      for (std::size_t i = 0U; i < kWorkerCount; ++i) {
+        workers_[i] = std::thread([this]() { worker_loop(); });
+      }
+      started_.store(true, std::memory_order_release);
+      return true;
+    } catch (...) {
+      stop_ = true;
+      cv_.notify_all();
+      for (auto& t : workers_) {
+        if (t.joinable()) {
+          t.join();
+        }
+      }
+      return false;
+    }
+  }
+
+  void finish_job(Job* job) noexcept {
+    std::uint32_t expected = 0U;
+    if (job->state.compare_exchange_strong(expected, 2U, std::memory_order_acq_rel,
+                                           std::memory_order_acquire)) {
+      return;
+    }
+    {
+      std::lock_guard<std::mutex> lock(done_mu_);
+      job->state.store(3U, std::memory_order_release);
+    }
+    done_cv_.notify_all();
+  }
+
+  void worker_loop() noexcept {
+    for (;;) {
+      Job* job = nullptr;
+      {
+        std::unique_lock<std::mutex> lock(mu_);
+        cv_.wait(lock, [this]() { return stop_ || !queue_.empty(); });
+        if (queue_.empty()) {
+          if (stop_) {
+            return;
+          }
+          continue;
+        }
+        job = queue_.front();
+        queue_.pop_front();
+      }
+      const std::uint64_t t0 = job->timing ? codec_now_ns() : 0U;
+      if (job->kind == Job::Kind::kCompress) {
+        job->comp_result = nvme_codec::CompressResult{};
+        if (job->dst_slab != nullptr &&
+            job->dst_slab->ensure(static_cast<std::size_t>(job->src_bytes))) {
+          job->comp_result = nvme_codec::compress(job->src, job->src_bytes, job->dst_slab->data(),
+                                                  job->dst_slab->capacity(), /*prefer_fast=*/true);
+        }
+      } else {
+        job->decomp_ok = nvme_codec::decompress(job->src, job->src_bytes, job->dst, job->dst_bytes);
+      }
+      job->elapsed_ns = job->timing ? (codec_now_ns() - t0) : 0U;
+      finish_job(job);
+    }
+  }
+
+  std::atomic<bool> started_{false};
+  std::mutex mu_;
+  std::condition_variable cv_;
+  bool stop_ = false;
+  std::deque<Job*> queue_;
+  std::array<std::thread, kWorkerCount> workers_{};
+  std::mutex done_mu_;
+  std::condition_variable done_cv_;
 };
 
 NvmeTierSupervisor::NvmeTierSupervisor() = default;
@@ -200,6 +372,11 @@ bool NvmeTierSupervisor::start_from_environment() {
                          (env_is_one("METAFLUX_NVME_COMPRESS") ||
                           policy_.l2_budget_bytes >= kAutoCompressMinL2Bytes));
   }
+  if (compress_enabled_) {
+    codec_pool_ = std::make_unique<MultiChunkCodecPool>();
+  } else {
+    codec_pool_.reset();
+  }
   std::cerr << "metafluxd: " << engine_->summary_line() << '\n';
 
   if (has_http) {
@@ -248,6 +425,10 @@ void NvmeTierSupervisor::stop_locked() {
   http_server_.reset();
   http_port_ = 0;
 
+  if (codec_pool_) {
+    codec_pool_->stop();
+    codec_pool_.reset();
+  }
   if (engine_) {
     const mf_kvstore_stats_t st = engine_->stats();
     std::cerr << "metafluxd: nvme-kvstore entries=" << st.entry_count
@@ -392,9 +573,65 @@ bool NvmeTierSupervisor::put_tensor_ordered(std::uint64_t incarnation, std::uint
   }
   const auto* bytes = static_cast<const std::uint8_t*>(data);
   const bool single_chunk = (byte_count <= kNvmeTensorChunkBytes);
+  const bool use_pipelined_comp =
+      (!single_chunk && compress_enabled_ && codec_pool_ != nullptr);
   std::uint64_t offset = 0U;
   std::uint32_t chunk_idx = 0U;
   std::uint32_t recorded_stored_bytes = 0U;
+
+  // Double-buffered pipelined multi-chunk compression (> 32 MiB):
+  //   - Slab 0 = thread_local_comp_slab() (also holds caller precomp_data for chunk 0)
+  //   - Slab 1 = thread_local_comp_slab_alt() (never allocated for <= 32 MiB tensors)
+  //   - Direct put_tensor(64M/128M): overlaps chunk 1 compression with chunk 0 compression!
+  //   - Pre-compressed chunk 0 / chunk k>=1: overlaps chunk k+1 compression with chunk k DMA!
+  nvme_codec::CompSlab* pipe_slabs[2]{nullptr, nullptr};
+  MultiChunkCodecPool::Job next_comp_job{};
+  bool next_comp_active = false;
+  std::uint32_t next_comp_chunk_idx = 0U;
+  struct PendingJobWaitGuard final {
+    MultiChunkCodecPool* pool = nullptr;
+    MultiChunkCodecPool::Job* job = nullptr;
+    bool* active = nullptr;
+    ~PendingJobWaitGuard() {
+      if (pool != nullptr && job != nullptr && active != nullptr && *active) {
+        pool->wait(*job);
+        *active = false;
+      }
+    }
+  };
+  PendingJobWaitGuard comp_wait_guard{codec_pool_.get(), &next_comp_job, &next_comp_active};
+
+  auto dispatch_next_compress = [&](std::uint32_t target_idx, int slab_idx) noexcept {
+    const std::uint64_t next_off = static_cast<std::uint64_t>(target_idx) * kNvmeTensorChunkBytes;
+    if (next_off >= byte_count) {
+      return;
+    }
+    const auto next_len = static_cast<std::uint32_t>(
+        std::min<std::uint64_t>(byte_count - next_off, kNvmeTensorChunkBytes));
+    if (next_len < nvme_codec::kMinCompressBytes) {
+      return;
+    }
+    next_comp_job.kind = MultiChunkCodecPool::Job::Kind::kCompress;
+    next_comp_job.src = bytes + next_off;
+    next_comp_job.src_bytes = next_len;
+    next_comp_job.dst = nullptr;
+    next_comp_job.dst_bytes = 0U;
+    next_comp_job.dst_slab = pipe_slabs[slab_idx];
+    next_comp_job.timing = __builtin_expect(codec_timing_enabled_, 0);
+    if (codec_pool_->submit(&next_comp_job)) {
+      next_comp_active = true;
+      next_comp_chunk_idx = target_idx;
+    }
+  };
+
+  if (use_pipelined_comp) {
+    pipe_slabs[0] = &thread_local_comp_slab();
+    pipe_slabs[1] = &thread_local_comp_slab_alt();
+    // Kick off chunk 1 compression immediately into slab 1 so it overlaps with either
+    // chunk 0 compression (direct put_tensor) or chunk 0 DMA (precomp chunk 0).
+    dispatch_next_compress(1U, 1);
+  }
+
   while (offset < byte_count) {
     const auto chunk_len = static_cast<std::uint32_t>(
         std::min<std::uint64_t>(byte_count - offset, kNvmeTensorChunkBytes));
@@ -418,6 +655,27 @@ bool NvmeTierSupervisor::put_tensor_ordered(std::uint64_t incarnation, std::uint
             last.ptr = nullptr;
           }
         }
+      } else if (use_pipelined_comp && next_comp_active && next_comp_chunk_idx == chunk_idx) {
+        codec_pool_->wait(next_comp_job);
+        next_comp_active = false;
+        const nvme_codec::CompressResult& cr = next_comp_job.comp_result;
+        if (next_comp_job.timing) {
+          codec_enc_ns_.fetch_add(next_comp_job.elapsed_ns, std::memory_order_relaxed);
+          if (__builtin_expect(mode_stats_enabled_ && codec_mode_stats_ != nullptr, 0)) {
+            codec_mode_stats_->at(static_cast<std::uint8_t>(cr.mode))
+                .enc_ns.fetch_add(next_comp_job.elapsed_ns, std::memory_order_relaxed);
+          }
+        }
+        if (cr.compressed && cr.stored_bytes > 0U && cr.stored_bytes < chunk_len &&
+            cr.stored_bytes <= std::numeric_limits<std::uint32_t>::max()) {
+          if (cr.zero_chunks > 0U) {
+            codec_zero_chunks_.fetch_add(cr.zero_chunks, std::memory_order_relaxed);
+          }
+          write_ptr = next_comp_job.dst_slab->data();
+          write_len = static_cast<std::uint32_t>(cr.stored_bytes);
+          chunk_compressed = true;
+          chunk_mode = static_cast<std::uint8_t>(cr.mode);
+        }
       } else if (!(chunk_idx == 0U && precomp_attempted) &&
                  chunk_len >= nvme_codec::kMinCompressBytes) {
         std::uint32_t comp_len = 0U;
@@ -434,6 +692,11 @@ bool NvmeTierSupervisor::put_tensor_ordered(std::uint64_t incarnation, std::uint
             }
           }
         }
+      }
+      // Overlap chunk_idx + 1 compression into the alternate slab while chunk_idx runs NVMe DMA.
+      // (Chunk 1 was already dispatched before chunk 0.)
+      if (use_pipelined_comp && chunk_idx >= 1U && !is_last_chunk && !next_comp_active) {
+        dispatch_next_compress(chunk_idx + 1U, static_cast<int>((chunk_idx + 1U) & 1U));
       }
     }
     if (mf_kvstore_put_aligned_ex(store, &key, write_ptr, write_len,
@@ -510,8 +773,57 @@ bool NvmeTierSupervisor::get_tensor(std::uint64_t incarnation, std::uint64_t ses
   const std::uint64_t total_cap =
       (out_buffer_cap >= byte_count) ? out_buffer_cap : byte_count;
   const bool single_chunk = (byte_count <= kNvmeTensorChunkBytes);
+  const bool use_pipelined_decomp =
+      (!single_chunk && compress_enabled_ && codec_pool_ != nullptr);
   std::uint64_t offset = 0U;
   std::uint32_t chunk_idx = 0U;
+
+  // Pipelined zero-CompSlab multi-chunk decompression (> 32 MiB):
+  // Overlap chunk k's in-place decompression inside [offset_k, offset_k + 32 MiB)
+  // with chunk k+1's NVMe DMA read into disjoint [offset_{k+1}, offset_{k+1} + chunk_len).
+  MultiChunkCodecPool::Job prev_decomp_job{};
+  bool prev_decomp_active = false;
+  std::uint32_t prev_decomp_chunk_len = 0U;
+  std::uint32_t prev_decomp_got_len = 0U;
+  std::uint8_t prev_decomp_mode = static_cast<std::uint8_t>(nvme_codec::Mode::kRaw);
+  struct PendingDecompWaitGuard final {
+    MultiChunkCodecPool* pool = nullptr;
+    MultiChunkCodecPool::Job* job = nullptr;
+    bool* active = nullptr;
+    ~PendingDecompWaitGuard() {
+      if (pool != nullptr && job != nullptr && active != nullptr && *active) {
+        pool->wait(*job);
+        *active = false;
+      }
+    }
+  };
+  PendingDecompWaitGuard decomp_wait_guard{codec_pool_.get(), &prev_decomp_job, &prev_decomp_active};
+
+  auto retire_prev_decomp = [&]() noexcept -> bool {
+    if (!prev_decomp_active) {
+      return true;
+    }
+    codec_pool_->wait(prev_decomp_job);
+    prev_decomp_active = false;
+    if (prev_decomp_job.timing) {
+      codec_dec_ns_.fetch_add(prev_decomp_job.elapsed_ns, std::memory_order_relaxed);
+    }
+    if (!prev_decomp_job.decomp_ok) {
+      return false;
+    }
+    codec_comp_gets_.fetch_add(1U, std::memory_order_relaxed);
+    if (__builtin_expect(mode_stats_enabled_ && codec_mode_stats_ != nullptr, 0)) {
+      auto& entry = codec_mode_stats_->at(prev_decomp_mode);
+      entry.gets.fetch_add(1U, std::memory_order_relaxed);
+      entry.raw_bytes.fetch_add(prev_decomp_chunk_len, std::memory_order_relaxed);
+      entry.stored_bytes.fetch_add(prev_decomp_got_len, std::memory_order_relaxed);
+      if (prev_decomp_job.timing) {
+        entry.dec_ns.fetch_add(prev_decomp_job.elapsed_ns, std::memory_order_relaxed);
+      }
+    }
+    return true;
+  };
+
   while (offset < byte_count) {
     const auto chunk_len = static_cast<std::uint32_t>(
         std::min<std::uint64_t>(byte_count - offset, kNvmeTensorChunkBytes));
@@ -561,6 +873,29 @@ bool NvmeTierSupervisor::get_tensor(std::uint64_t incarnation, std::uint64_t ses
                                  got_len >= sizeof(nvme_codec::Header),
                              0)) {
           hdr_mode = (bytes + offset + shift)[offsetof(nvme_codec::Header, mode)];
+        }
+        if (use_pipelined_decomp && !is_last_chunk) {
+          // Retire chunk k-1's decompression (almost certainly finished during chunk k DMA),
+          // then dispatch chunk k's in-place decompression to overlap with chunk k+1 DMA!
+          if (!retire_prev_decomp()) {
+            return false;
+          }
+          prev_decomp_job.kind = MultiChunkCodecPool::Job::Kind::kDecompress;
+          prev_decomp_job.src = bytes + offset + shift;
+          prev_decomp_job.src_bytes = got_len;
+          prev_decomp_job.dst = bytes + offset;
+          prev_decomp_job.dst_bytes = chunk_len;
+          prev_decomp_job.dst_slab = nullptr;
+          prev_decomp_job.timing = __builtin_expect(codec_timing_enabled_, 0);
+          prev_decomp_chunk_len = chunk_len;
+          prev_decomp_got_len = got_len;
+          prev_decomp_mode = hdr_mode;
+          if (codec_pool_->submit(&prev_decomp_job)) {
+            prev_decomp_active = true;
+            offset += chunk_len;
+            ++chunk_idx;
+            continue;
+          }
         }
         const bool timing = __builtin_expect(codec_timing_enabled_, 0);
         const std::uint64_t t0 = timing ? codec_now_ns() : 0U;
@@ -680,7 +1015,7 @@ bool NvmeTierSupervisor::get_tensor(std::uint64_t incarnation, std::uint64_t ses
     offset += chunk_len;
     ++chunk_idx;
   }
-  return true;
+  return retire_prev_decomp();
 }
 
 void NvmeTierSupervisor::erase_tensor(std::uint64_t incarnation, std::uint64_t session_id,

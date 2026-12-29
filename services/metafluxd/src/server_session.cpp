@@ -1008,6 +1008,10 @@ void NvmeSpiller::clear_remaining_slots() noexcept {
   writing_count_ = 0U;
   pending_bytes_ = 0U;
   high_water_slot_ = 0U;
+  slot_hash_.fill(kHashEmpty);
+  empty_bitmap_.fill(~UINT64_C(0));
+  queued_bitmap_.fill(0U);
+  done_bitmap_.fill(0U);
   running_ = false;
   stop_ = false;
 }
@@ -1028,20 +1032,10 @@ bool NvmeSpiller::enqueue(std::uint64_t object_id, std::uint32_t generation,
         active_bytes_.load(std::memory_order_relaxed) + logical_bytes > max_queued_spill_bytes_) {
       return false;
     }
-    std::size_t free_idx = kMaxSlots;
-    for (std::size_t i = 0U; i < high_water_slot_; ++i) {
-      const SpillSlot& s = slots_[i];
-      if (s.state == SpillState::kEmpty) {
-        if (free_idx == kMaxSlots) {
-          free_idx = i;
-        }
-      } else if (s.object_id == object_id && s.object_generation == generation) {
-        return false;
-      }
+    if (slot_hash_find_locked(object_id, generation) < max_slots_) {
+      return false;
     }
-    if (free_idx == kMaxSlots && high_water_slot_ < max_slots_) {
-      free_idx = high_water_slot_;
-    }
+    const std::size_t free_idx = find_empty_slot_locked();
     if (free_idx >= max_slots_) {
       return false;
     }
@@ -1054,6 +1048,9 @@ bool NvmeSpiller::enqueue(std::uint64_t object_id, std::uint32_t generation,
     slot.borrowed = false;
     slot.raw_src_ptr = entry.slab.data();
     slot.entry = std::move(entry);
+    clear_bitmap_bit(empty_bitmap_, free_idx);
+    set_bitmap_bit(queued_bitmap_, free_idx);
+    slot_hash_insert_locked(free_idx);
     ++queued_count_;
     pending_bytes_ += logical_bytes;
     if (free_idx + 1U > high_water_slot_) {
@@ -1088,20 +1085,10 @@ bool NvmeSpiller::enqueue_writeback(std::uint64_t object_id, std::uint32_t gener
         active_bytes_.load(std::memory_order_relaxed) + logical_bytes > max_queued_spill_bytes_) {
       return false;
     }
-    std::size_t free_idx = kMaxSlots;
-    for (std::size_t i = 0U; i < high_water_slot_; ++i) {
-      const SpillSlot& s = slots_[i];
-      if (s.state == SpillState::kEmpty) {
-        if (free_idx == kMaxSlots) {
-          free_idx = i;
-        }
-      } else if (s.object_id == object_id && s.object_generation == generation) {
-        return false;
-      }
+    if (slot_hash_find_locked(object_id, generation) < max_slots_) {
+      return false;
     }
-    if (free_idx == kMaxSlots && high_water_slot_ < max_slots_) {
-      free_idx = high_water_slot_;
-    }
+    const std::size_t free_idx = find_empty_slot_locked();
     if (free_idx >= max_slots_) {
       return false;
     }
@@ -1114,6 +1101,9 @@ bool NvmeSpiller::enqueue_writeback(std::uint64_t object_id, std::uint32_t gener
     slot.borrowed = true;
     slot.raw_src_ptr = raw_src_ptr;
     slot.entry.reset();
+    clear_bitmap_bit(empty_bitmap_, free_idx);
+    set_bitmap_bit(queued_bitmap_, free_idx);
+    slot_hash_insert_locked(free_idx);
     ++queued_count_;
     pending_bytes_ += logical_bytes;
     if (free_idx + 1U > high_water_slot_) {
@@ -1144,47 +1134,40 @@ bool NvmeSpiller::promote_borrowed_to_evict(std::uint64_t object_id, std::uint32
     return false;
   }
   std::lock_guard<std::mutex> lock(mu_);
-  for (std::size_t i = 0U; i < high_water_slot_; ++i) {
-    SpillSlot& s = slots_[i];
-    if (s.state == SpillState::kEmpty || !s.borrowed || s.object_id != object_id ||
-        s.object_generation != generation) {
-      continue;
+  const std::size_t idx = slot_hash_find_locked(object_id, generation);
+  if (idx >= max_slots_) {
+    return false;
+  }
+  SpillSlot& s = slots_[idx];
+  if (!s.borrowed) {
+    return false;
+  }
+  if (s.state == SpillState::kQueued || s.state == SpillState::kWriting) {
+    if (entry.slab.data() != s.raw_src_ptr) {
+      return false;
     }
-    if (s.state == SpillState::kQueued || s.state == SpillState::kWriting) {
-      if (entry.slab.data() != s.raw_src_ptr) {
-        return false;
-      }
-      // Transfer slab ownership into the active spill slot without unmapping or changing
-      // the virtual address that the worker thread reads via O_DIRECT: 0 wait, 0 extra write.
-      s.entry = std::move(entry);
-      s.borrowed = false;
-      out_already_done = false;
-      out_wrote_ok = false;
-      return true;
-    }
-    // Already kDone or kFailed: reap slot atomically; caller retains entry to recycle or restore.
-    out_already_done = true;
-    out_wrote_ok = (s.state == SpillState::kDone);
-    if (out_stored_bytes != nullptr && out_wrote_ok) {
-      *out_stored_bytes = s.stored_bytes;
-    }
-    const std::uint64_t freed_bytes = s.logical_bytes;
-    s.entry.reset();
-    s.state = SpillState::kEmpty;
-    s.object_id = 0U;
-    s.object_generation = 0U;
-    s.stored_bytes = 0U;
-    s.logical_bytes = 0U;
-    s.enqueue_seq = 0U;
+    // Transfer slab ownership into the active spill slot without unmapping or changing
+    // the virtual address that the worker thread reads via O_DIRECT: 0 wait, 0 extra write.
+    s.entry = std::move(entry);
     s.borrowed = false;
-    s.raw_src_ptr = nullptr;
-    shrink_high_water_locked();
-    release_active_bytes_locked(freed_bytes);
-    completed_slots_.fetch_sub(1U, std::memory_order_release);
-    active_slots_.fetch_sub(1U, std::memory_order_release);
+    out_already_done = false;
+    out_wrote_ok = false;
     return true;
   }
-  return false;
+  // Already kDone or kFailed: reap slot atomically; caller retains entry to recycle or restore.
+  out_already_done = true;
+  out_wrote_ok = (s.state == SpillState::kDone);
+  if (out_stored_bytes != nullptr && out_wrote_ok) {
+    *out_stored_bytes = s.stored_bytes;
+  }
+  const std::uint64_t freed_bytes = s.logical_bytes;
+  s.entry.reset();
+  release_slot_to_empty_locked(idx);
+  shrink_high_water_locked();
+  release_active_bytes_locked(freed_bytes);
+  completed_slots_.fetch_sub(1U, std::memory_order_release);
+  active_slots_.fetch_sub(1U, std::memory_order_release);
+  return true;
 }
 
 void NvmeSpiller::reap_completed(std::array<CompletedSpill, kMaxSlots>& out_completed,
@@ -1194,9 +1177,12 @@ void NvmeSpiller::reap_completed(std::array<CompletedSpill, kMaxSlots>& out_comp
     return;
   }
   std::lock_guard<std::mutex> lock(mu_);
-  for (std::size_t i = 0U; i < high_water_slot_; ++i) {
-    SpillSlot& s = slots_[i];
-    if (s.state == SpillState::kDone || s.state == SpillState::kFailed) {
+  for (std::size_t w = 0U; w < kBitmapWords; ++w) {
+    std::uint64_t bits = done_bitmap_[w];
+    while (bits != 0U) {
+      const std::size_t idx = (w << 6U) + static_cast<std::size_t>(__builtin_ctzll(bits));
+      bits &= (bits - 1U);
+      SpillSlot& s = slots_[idx];
       const std::uint64_t freed_bytes = s.logical_bytes;
       if (out_count < kMaxSlots) {
         CompletedSpill& dst = out_completed[out_count++];
@@ -1210,14 +1196,7 @@ void NvmeSpiller::reap_completed(std::array<CompletedSpill, kMaxSlots>& out_comp
       } else {
         s.entry.reset();
       }
-      s.state = SpillState::kEmpty;
-      s.object_id = 0U;
-      s.object_generation = 0U;
-      s.stored_bytes = 0U;
-      s.logical_bytes = 0U;
-      s.enqueue_seq = 0U;
-      s.borrowed = false;
-      s.raw_src_ptr = nullptr;
+      release_slot_to_empty_locked(idx);
       release_active_bytes_locked(freed_bytes);
       completed_slots_.fetch_sub(1U, std::memory_order_release);
       active_slots_.fetch_sub(1U, std::memory_order_release);
@@ -1239,12 +1218,15 @@ bool NvmeSpiller::wait_one_completed(CompletedSpill& out_completed,
     }
     std::size_t best = kMaxSlots;
     std::uint64_t best_seq = std::numeric_limits<std::uint64_t>::max();
-    for (std::size_t i = 0U; i < high_water_slot_; ++i) {
-      const SpillSlot& s = slots_[i];
-      if ((s.state == SpillState::kDone || s.state == SpillState::kFailed) &&
-          s.enqueue_seq < best_seq) {
-        best_seq = s.enqueue_seq;
-        best = i;
+    for (std::size_t w = 0U; w < kBitmapWords; ++w) {
+      std::uint64_t bits = done_bitmap_[w];
+      while (bits != 0U) {
+        const std::size_t idx = (w << 6U) + static_cast<std::size_t>(__builtin_ctzll(bits));
+        bits &= (bits - 1U);
+        if (slots_[idx].enqueue_seq < best_seq) {
+          best_seq = slots_[idx].enqueue_seq;
+          best = idx;
+        }
       }
     }
     return best;
@@ -1288,14 +1270,7 @@ bool NvmeSpiller::wait_one_completed(CompletedSpill& out_completed,
   out_completed.succeeded = (s.state == SpillState::kDone);
   out_completed.was_borrowed = s.borrowed;
   out_completed.entry = std::move(s.entry);
-  s.state = SpillState::kEmpty;
-  s.object_id = 0U;
-  s.object_generation = 0U;
-  s.stored_bytes = 0U;
-  s.logical_bytes = 0U;
-  s.enqueue_seq = 0U;
-  s.borrowed = false;
-  s.raw_src_ptr = nullptr;
+  release_slot_to_empty_locked(idx);
   shrink_high_water_locked();
   release_active_bytes_locked(freed_bytes);
   completed_slots_.fetch_sub(1U, std::memory_order_release);
@@ -1318,88 +1293,71 @@ bool NvmeSpiller::reclaim_object(std::uint64_t object_id, std::uint32_t generati
     return false;
   }
   std::unique_lock<std::mutex> lock(mu_);
-  for (std::size_t i = 0U; i < high_water_slot_; ++i) {
-    SpillSlot& s = slots_[i];
-    if (s.state == SpillState::kEmpty || s.object_id != object_id ||
-        s.object_generation != generation) {
-      continue;
-    }
-    if (s.state == SpillState::kQueued) {
-      // Cancel strictly BEFORE worker picks it up: 0-byte NVMe write + 0-byte NVMe read!
-      const std::uint64_t freed_bytes = s.logical_bytes;
-      out_entry = std::move(s.entry);
-      out_wrote_ok = false;
-      out_borrowed = false;
-      s.state = SpillState::kEmpty;
-      s.object_id = 0U;
-      s.object_generation = 0U;
-      s.stored_bytes = 0U;
-      s.logical_bytes = 0U;
-      s.enqueue_seq = 0U;
-      s.borrowed = false;
-      s.raw_src_ptr = nullptr;
-      if (queued_count_ > 0U) {
-        --queued_count_;
-      }
-      release_pending_bytes_locked(freed_bytes);
-      shrink_high_water_locked();
-      release_active_bytes_locked(freed_bytes);
-      active_slots_.fetch_sub(1U, std::memory_order_release);
-      return true;
-    }
-    if (s.state == SpillState::kWriting) {
-      if (allow_borrow && !s.borrowed) {
-        // Zero-wait read-only borrow: worker only reads immutable slab bytes via O_DIRECT;
-        // Session keeps object.nvme_spill_in_flight == true so slab is never mutated, evicted,
-        // promoted, or freed until this slot finishes and is reaped or waited.
-        s.borrowed = true;
-        out_entry = std::move(s.entry);
-        out_wrote_ok = false;
-        out_borrowed = true;
-        return true;
-      }
-      if (before_wait != nullptr) {
-        lock.unlock();
-        before_wait(before_wait_ctx);
-        lock.lock();
-      }
-      if (s.state == SpillState::kWriting) {
-        const std::uint64_t wait_t0 = monotonic_time_ns();
-        {
-          SpillWaiterGuard waiter_guard(&spill_waiter_active_, &cv_worker_, &reserve_mu_,
-                                        &reserve_cv_);
-          ++session_waiters_;
-          cv_session_.wait(lock, [&]() { return s.state != SpillState::kWriting; });
-          --session_waiters_;
-        }
-        wait_ns_.fetch_add(monotonic_time_ns() - wait_t0, std::memory_order_relaxed);
-      }
-    }
-    // Now guaranteed kDone or kFailed; intact RAM slab is returned with 0-byte NVMe read!
+  const std::size_t idx = slot_hash_find_locked(object_id, generation);
+  if (idx >= max_slots_) {
+    return false;
+  }
+  SpillSlot& s = slots_[idx];
+  if (s.state == SpillState::kQueued) {
+    // Cancel strictly BEFORE worker picks it up: 0-byte NVMe write + 0-byte NVMe read!
     const std::uint64_t freed_bytes = s.logical_bytes;
-    out_wrote_ok = (s.state == SpillState::kDone);
-    if (out_stored_bytes != nullptr && out_wrote_ok) {
-      *out_stored_bytes = s.stored_bytes;
-    }
-    if (!s.borrowed) {
-      out_entry = std::move(s.entry);
-    }
+    out_entry = std::move(s.entry);
+    out_wrote_ok = false;
     out_borrowed = false;
-    s.state = SpillState::kEmpty;
-    s.object_id = 0U;
-    s.object_generation = 0U;
-    s.stored_bytes = 0U;
-    s.logical_bytes = 0U;
-    s.enqueue_seq = 0U;
-    s.borrowed = false;
-    s.raw_src_ptr = nullptr;
+    release_slot_to_empty_locked(idx);
+    if (queued_count_ > 0U) {
+      --queued_count_;
+    }
+    release_pending_bytes_locked(freed_bytes);
     shrink_high_water_locked();
     release_active_bytes_locked(freed_bytes);
-    completed_slots_.fetch_sub(1U, std::memory_order_release);
     active_slots_.fetch_sub(1U, std::memory_order_release);
     return true;
   }
-  return false;
+  if (s.state == SpillState::kWriting) {
+    if (allow_borrow && !s.borrowed) {
+      // Zero-wait read-only borrow: worker only reads immutable slab bytes via O_DIRECT;
+      // Session keeps object.nvme_spill_in_flight == true so slab is never mutated, evicted,
+      // promoted, or freed until this slot finishes and is reaped or waited.
+      s.borrowed = true;
+      out_entry = std::move(s.entry);
+      out_wrote_ok = false;
+      out_borrowed = true;
+      return true;
+    }
+    if (before_wait != nullptr) {
+      lock.unlock();
+      before_wait(before_wait_ctx);
+      lock.lock();
+    }
+    if (s.state == SpillState::kWriting) {
+      const std::uint64_t wait_t0 = monotonic_time_ns();
+      {
+        SpillWaiterGuard waiter_guard(&spill_waiter_active_, &cv_worker_, &reserve_mu_,
+                                      &reserve_cv_);
+        ++session_waiters_;
+        cv_session_.wait(lock, [&]() { return s.state != SpillState::kWriting; });
+        --session_waiters_;
+      }
+      wait_ns_.fetch_add(monotonic_time_ns() - wait_t0, std::memory_order_relaxed);
+    }
+  }
+  // Now guaranteed kDone or kFailed; intact RAM slab is returned with 0-byte NVMe read!
+  const std::uint64_t freed_bytes = s.logical_bytes;
+  out_wrote_ok = (s.state == SpillState::kDone);
+  if (out_stored_bytes != nullptr && out_wrote_ok) {
+    *out_stored_bytes = s.stored_bytes;
+  }
+  if (!s.borrowed) {
+    out_entry = std::move(s.entry);
+  }
+  out_borrowed = false;
+  release_slot_to_empty_locked(idx);
+  shrink_high_water_locked();
+  release_active_bytes_locked(freed_bytes);
+  completed_slots_.fetch_sub(1U, std::memory_order_release);
+  active_slots_.fetch_sub(1U, std::memory_order_release);
+  return true;
 }
 
 bool NvmeSpiller::wait_borrowed_complete(std::uint64_t object_id, std::uint32_t generation,
@@ -1415,74 +1373,57 @@ bool NvmeSpiller::wait_borrowed_complete(std::uint64_t object_id, std::uint32_t 
     return false;
   }
   std::unique_lock<std::mutex> lock(mu_);
-  for (std::size_t i = 0U; i < high_water_slot_; ++i) {
-    SpillSlot& s = slots_[i];
-    if (s.state == SpillState::kEmpty || s.object_id != object_id ||
-        s.object_generation != generation) {
-      continue;
-    }
-    if (s.state == SpillState::kQueued) {
-      // Cancel proactive writeback strictly BEFORE worker starts reading: O(1), 0 wait!
-      // Decrement active_slots_ ONLY (completed_slots_ was never incremented for kQueued).
-      const std::uint64_t freed_bytes = s.logical_bytes;
-      out_wrote_ok = false;
-      s.entry.reset();
-      s.state = SpillState::kEmpty;
-      s.object_id = 0U;
-      s.object_generation = 0U;
-      s.stored_bytes = 0U;
-      s.logical_bytes = 0U;
-      s.enqueue_seq = 0U;
-      s.borrowed = false;
-      s.raw_src_ptr = nullptr;
-      if (queued_count_ > 0U) {
-        --queued_count_;
-      }
-      release_pending_bytes_locked(freed_bytes);
-      shrink_high_water_locked();
-      release_active_bytes_locked(freed_bytes);
-      active_slots_.fetch_sub(1U, std::memory_order_release);
-      return true;
-    }
-    if (s.state == SpillState::kWriting) {
-      if (before_wait != nullptr) {
-        lock.unlock();
-        before_wait(before_wait_ctx);
-        lock.lock();
-      }
-      if (s.state == SpillState::kWriting) {
-        const std::uint64_t wait_t0 = monotonic_time_ns();
-        {
-          SpillWaiterGuard waiter_guard(&spill_waiter_active_, &cv_worker_, &reserve_mu_,
-                                        &reserve_cv_);
-          ++session_waiters_;
-          cv_session_.wait(lock, [&]() { return s.state != SpillState::kWriting; });
-          --session_waiters_;
-        }
-        wait_ns_.fetch_add(monotonic_time_ns() - wait_t0, std::memory_order_relaxed);
-      }
-    }
+  const std::size_t idx = slot_hash_find_locked(object_id, generation);
+  if (idx >= max_slots_) {
+    return false;
+  }
+  SpillSlot& s = slots_[idx];
+  if (s.state == SpillState::kQueued) {
+    // Cancel proactive writeback strictly BEFORE worker starts reading: O(1), 0 wait!
+    // Decrement active_slots_ ONLY (completed_slots_ was never incremented for kQueued).
     const std::uint64_t freed_bytes = s.logical_bytes;
-    out_wrote_ok = (s.state == SpillState::kDone);
-    if (out_stored_bytes != nullptr && out_wrote_ok) {
-      *out_stored_bytes = s.stored_bytes;
-    }
+    out_wrote_ok = false;
     s.entry.reset();
-    s.state = SpillState::kEmpty;
-    s.object_id = 0U;
-    s.object_generation = 0U;
-    s.stored_bytes = 0U;
-    s.logical_bytes = 0U;
-    s.enqueue_seq = 0U;
-    s.borrowed = false;
-    s.raw_src_ptr = nullptr;
+    release_slot_to_empty_locked(idx);
+    if (queued_count_ > 0U) {
+      --queued_count_;
+    }
+    release_pending_bytes_locked(freed_bytes);
     shrink_high_water_locked();
     release_active_bytes_locked(freed_bytes);
-    completed_slots_.fetch_sub(1U, std::memory_order_release);
     active_slots_.fetch_sub(1U, std::memory_order_release);
     return true;
   }
-  return false;
+  if (s.state == SpillState::kWriting) {
+    if (before_wait != nullptr) {
+      lock.unlock();
+      before_wait(before_wait_ctx);
+      lock.lock();
+    }
+    if (s.state == SpillState::kWriting) {
+      const std::uint64_t wait_t0 = monotonic_time_ns();
+      {
+        SpillWaiterGuard waiter_guard(&spill_waiter_active_, &cv_worker_, &reserve_mu_,
+                                      &reserve_cv_);
+        ++session_waiters_;
+        cv_session_.wait(lock, [&]() { return s.state != SpillState::kWriting; });
+        --session_waiters_;
+      }
+      wait_ns_.fetch_add(monotonic_time_ns() - wait_t0, std::memory_order_relaxed);
+    }
+  }
+  const std::uint64_t freed_bytes = s.logical_bytes;
+  out_wrote_ok = (s.state == SpillState::kDone);
+  if (out_stored_bytes != nullptr && out_wrote_ok) {
+    *out_stored_bytes = s.stored_bytes;
+  }
+  s.entry.reset();
+  release_slot_to_empty_locked(idx);
+  shrink_high_water_locked();
+  release_active_bytes_locked(freed_bytes);
+  completed_slots_.fetch_sub(1U, std::memory_order_release);
+  active_slots_.fetch_sub(1U, std::memory_order_release);
+  return true;
 }
 
 void NvmeSpiller::worker_loop() noexcept {
@@ -1576,10 +1517,15 @@ void NvmeSpiller::worker_loop() noexcept {
         return;
       }
       std::uint64_t best_seq = std::numeric_limits<std::uint64_t>::max();
-      for (std::size_t i = 0U; i < high_water_slot_; ++i) {
-        if (slots_[i].state == SpillState::kQueued && slots_[i].enqueue_seq < best_seq) {
-          best_seq = slots_[i].enqueue_seq;
-          chosen = i;
+      for (std::size_t w = 0U; w < kBitmapWords; ++w) {
+        std::uint64_t bits = queued_bitmap_[w];
+        while (bits != 0U) {
+          const std::size_t idx = (w << 6U) + static_cast<std::size_t>(__builtin_ctzll(bits));
+          bits &= (bits - 1U);
+          if (slots_[idx].enqueue_seq < best_seq) {
+            best_seq = slots_[idx].enqueue_seq;
+            chosen = idx;
+          }
         }
       }
       if (chosen >= max_slots_) {
@@ -1587,6 +1533,7 @@ void NvmeSpiller::worker_loop() noexcept {
       }
       SpillSlot& slot = slots_[chosen];
       slot.state = SpillState::kWriting;
+      clear_bitmap_bit(queued_bitmap_, chosen);
       if (queued_count_ > 0U) {
         --queued_count_;
       }
@@ -1692,6 +1639,7 @@ void NvmeSpiller::worker_loop() noexcept {
       std::lock_guard<std::mutex> lock(mu_);
       slots_[chosen].stored_bytes = ok ? stored_bytes : 0U;
       slots_[chosen].state = ok ? SpillState::kDone : SpillState::kFailed;
+      set_bitmap_bit(done_bitmap_, chosen);
       if (writing_count_ > 0U) {
         --writing_count_;
       }

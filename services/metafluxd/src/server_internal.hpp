@@ -864,11 +864,18 @@ struct CompletedSpill final {
 class NvmeSpiller final {
 public:
   static constexpr std::size_t kMaxSlots = 256U;
+  static constexpr std::size_t kSlotHashCap = 512U;
+  static constexpr std::size_t kBitmapWords = (kMaxSlots + 63U) / 64U;
+  static constexpr std::int16_t kHashEmpty = -1;
+  static_assert((kSlotHashCap & (kSlotHashCap - 1U)) == 0U && kSlotHashCap >= kMaxSlots * 2U);
   static constexpr std::uint64_t kMaxQueuedSpillBytes =
       UINT64_C(2048) * UINT64_C(1024) * UINT64_C(1024);
   static constexpr std::size_t kWorkerCount = 6U;
 
-  NvmeSpiller() = default;
+  NvmeSpiller() noexcept {
+    slot_hash_.fill(kHashEmpty);
+    empty_bitmap_.fill(~UINT64_C(0));
+  }
   ~NvmeSpiller() { shutdown(); }
   NvmeSpiller(const NvmeSpiller&) = delete;
   NvmeSpiller& operator=(const NvmeSpiller&) = delete;
@@ -1014,8 +1021,127 @@ private:
   std::atomic<std::size_t> allowed_dma_writers_{kWorkerCount};
   bool stop_ = false;
   std::array<SpillSlot, kMaxSlots> slots_{};
+  std::array<std::int16_t, kSlotHashCap> slot_hash_{};
+  std::array<std::uint64_t, kBitmapWords> empty_bitmap_{};
+  std::array<std::uint64_t, kBitmapWords> queued_bitmap_{};
+  std::array<std::uint64_t, kBitmapWords> done_bitmap_{};
   std::array<std::thread, kWorkerCount> workers_{};
 
+  [[nodiscard]] static constexpr std::size_t hash_slot_key(std::uint64_t object_id,
+                                                           std::uint32_t generation) noexcept {
+    std::uint64_t h =
+        object_id ^ (static_cast<std::uint64_t>(generation) * UINT64_C(0x9E3779B97F4A7C15));
+    h ^= h >> 30U;
+    h *= UINT64_C(0xBF58476D1CE4E5B9);
+    h ^= h >> 27U;
+    return static_cast<std::size_t>(h) & (kSlotHashCap - 1U);
+  }
+  static void set_bitmap_bit(std::array<std::uint64_t, kBitmapWords>& bm,
+                             std::size_t idx) noexcept {
+    bm[idx >> 6U] |= (UINT64_C(1) << (idx & 63U));
+  }
+  static void clear_bitmap_bit(std::array<std::uint64_t, kBitmapWords>& bm,
+                               std::size_t idx) noexcept {
+    bm[idx >> 6U] &= ~(UINT64_C(1) << (idx & 63U));
+  }
+  [[nodiscard]] std::size_t find_empty_slot_locked() const noexcept {
+    for (std::size_t w = 0U; w < kBitmapWords; ++w) {
+      const std::uint64_t bits = empty_bitmap_[w];
+      if (bits != 0U) {
+        const std::size_t idx =
+            (w << 6U) + static_cast<std::size_t>(__builtin_ctzll(bits));
+        return (idx < max_slots_) ? idx : kMaxSlots;
+      }
+    }
+    return kMaxSlots;
+  }
+  [[nodiscard]] std::size_t slot_hash_find_locked(std::uint64_t object_id,
+                                                  std::uint32_t generation) const noexcept {
+    constexpr std::size_t mask = kSlotHashCap - 1U;
+    std::size_t b = hash_slot_key(object_id, generation);
+    for (std::size_t probe = 0U; probe < kSlotHashCap; ++probe) {
+      const std::int16_t slot = slot_hash_[b];
+      if (slot < 0) {
+        return kMaxSlots;
+      }
+      const auto idx = static_cast<std::size_t>(slot);
+      const SpillSlot& s = slots_[idx];
+      if (s.state != SpillState::kEmpty && s.object_id == object_id &&
+          s.object_generation == generation) {
+        return idx;
+      }
+      b = (b + 1U) & mask;
+    }
+    return kMaxSlots;
+  }
+  void slot_hash_insert_locked(std::size_t slot_idx) noexcept {
+    constexpr std::size_t mask = kSlotHashCap - 1U;
+    const SpillSlot& s = slots_[slot_idx];
+    std::size_t b = hash_slot_key(s.object_id, s.object_generation);
+    for (std::size_t probe = 0U; probe < kSlotHashCap; ++probe) {
+      const std::int16_t cur = slot_hash_[b];
+      if (cur < 0) {
+        slot_hash_[b] = static_cast<std::int16_t>(slot_idx);
+        return;
+      }
+      if (static_cast<std::size_t>(cur) == slot_idx) {
+        return;
+      }
+      b = (b + 1U) & mask;
+    }
+  }
+  void slot_hash_remove_locked(std::size_t slot_idx) noexcept {
+    constexpr std::size_t mask = kSlotHashCap - 1U;
+    const SpillSlot& s = slots_[slot_idx];
+    std::size_t b = hash_slot_key(s.object_id, s.object_generation);
+    std::size_t pos = kSlotHashCap;
+    for (std::size_t probe = 0U; probe < kSlotHashCap; ++probe) {
+      const std::int16_t cur = slot_hash_[b];
+      if (cur < 0) {
+        return;
+      }
+      if (static_cast<std::size_t>(cur) == slot_idx) {
+        pos = b;
+        break;
+      }
+      b = (b + 1U) & mask;
+    }
+    if (pos >= kSlotHashCap) {
+      return;
+    }
+    // Backward-shift deletion: zero tombstones, O(1) expected probe length preserved.
+    std::size_t hole = pos;
+    std::size_t cur = (hole + 1U) & mask;
+    for (;;) {
+      const std::int16_t cur_slot = slot_hash_[cur];
+      if (cur_slot < 0) {
+        slot_hash_[hole] = kHashEmpty;
+        return;
+      }
+      const SpillSlot& cs = slots_[static_cast<std::size_t>(cur_slot)];
+      const std::size_t home = hash_slot_key(cs.object_id, cs.object_generation);
+      if (((hole - home) & mask) < ((cur - home) & mask)) {
+        slot_hash_[hole] = cur_slot;
+        hole = cur;
+      }
+      cur = (cur + 1U) & mask;
+    }
+  }
+  void release_slot_to_empty_locked(std::size_t idx) noexcept {
+    slot_hash_remove_locked(idx);
+    clear_bitmap_bit(queued_bitmap_, idx);
+    clear_bitmap_bit(done_bitmap_, idx);
+    set_bitmap_bit(empty_bitmap_, idx);
+    SpillSlot& s = slots_[idx];
+    s.state = SpillState::kEmpty;
+    s.object_id = 0U;
+    s.object_generation = 0U;
+    s.stored_bytes = 0U;
+    s.logical_bytes = 0U;
+    s.enqueue_seq = 0U;
+    s.borrowed = false;
+    s.raw_src_ptr = nullptr;
+  }
   void shrink_high_water_locked() noexcept {
     while (high_water_slot_ > 0U && slots_[high_water_slot_ - 1U].state == SpillState::kEmpty) {
       --high_water_slot_;

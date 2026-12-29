@@ -71,6 +71,7 @@ class NvmeTierSupervisor {
 
  private:
   struct CodecModeStats;
+  struct MultiChunkCodecPool;
   void stop_locked();
 
   mutable std::mutex lifecycle_mutex_;
@@ -84,6 +85,7 @@ class NvmeTierSupervisor {
   bool mode_stats_enabled_ = false;
   bool codec_timing_enabled_ = false;
   std::unique_ptr<CodecModeStats> codec_mode_stats_;
+  std::unique_ptr<MultiChunkCodecPool> codec_pool_;
   std::atomic<std::uint64_t> codec_raw_in_bytes_{0U};
   std::atomic<std::uint64_t> codec_stored_out_bytes_{0U};
   std::atomic<std::uint64_t> codec_comp_puts_{0U};
