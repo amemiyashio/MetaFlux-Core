@@ -57,6 +57,14 @@ struct VulkanAsyncTicket {
   std::uint64_t timeline = 0U;
 };
 
+// One dispatch entry for VulkanExecutionRoute::submit_async_batch.
+struct VulkanBatchDispatch {
+  VulkanKernelModule* module = nullptr;
+  std::span<const VulkanLaunchBuffer> buffers{};
+  std::uint32_t element_count = 0U;
+  std::uint32_t launch_flags = 0U;
+};
+
 // Owns prepared device work and borrows host views until completion. Runtime
 // submits and waits through the neutral backend ABI before requesting copy-back.
 class VulkanLaunch final {
@@ -118,6 +126,17 @@ public:
                                   std::span<const VulkanLaunchBuffer> buffers,
                                   std::uint32_t element_count, std::uint32_t launch_flags,
                                   VulkanAsyncTicket& out_ticket, std::string& diagnostic);
+  // Lock-amortized multi-dispatch batch submit: acquires launch_mutex and UniQueue
+  // mutex once across consecutive ready dispatches.
+  [[nodiscard]] bool submit_async_batch(std::span<const VulkanBatchDispatch> dispatches,
+                                        std::span<VulkanAsyncTicket> out_tickets,
+                                        std::string& diagnostic);
+  // Scoped thread-owned lock-amortized batching for back-to-back submit_async calls
+  // from the same thread (strictly ended before flush/poll/wait/synchronize).
+  void begin_submit_batch() noexcept;
+  void end_submit_batch() noexcept;
+  [[nodiscard]] static void* begin_active_thread_batch() noexcept;
+  static void end_active_thread_batch(void* token) noexcept;
   [[nodiscard]] bool submit_async_with_bda_table(VulkanKernelModule& module,
                                                  std::span<const VulkanLaunchBuffer> buffers,
                                                  std::uint32_t element_count,
