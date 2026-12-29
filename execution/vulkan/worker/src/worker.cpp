@@ -14,6 +14,58 @@ extern "C" __attribute__((weak)) std::uint64_t
 mf_platform_vulkan_uni_min_ssbo_offset_alignment_v1(mf_backend_instance_v1 instance,
                                                     std::uint32_t device_index);
 
+// Optional zero-lookup fast-submit ABI exported by platform/vulkan-uni.
+// Bound weakly so alternative Vulkan backends fall back cleanly to api->submit.
+struct mf_vulkan_uni_mem_desc_v1 {
+  std::uint64_t vk_buffer;
+  std::uint64_t base_offset;
+  std::uint64_t requested_size;
+  std::uint64_t bda;
+};
+struct mf_vulkan_uni_ssbo_binding_v1 {
+  std::uint64_t vk_buffer;
+  std::uint64_t offset;
+  std::uint64_t range;
+};
+struct mf_vulkan_uni_hazard_range_v1 {
+  std::uint64_t handle;
+  std::uint64_t offset;
+  std::uint64_t size;
+};
+struct mf_vulkan_uni_fast_dispatch_v1 {
+  const mf_vulkan_uni_ssbo_binding_v1* ssbo_bindings;
+  std::uint32_t ssbo_count;
+  const void* push_bytes;
+  std::uint32_t push_size;
+  const mf_vulkan_uni_hazard_range_v1* read_hazards;
+  std::uint32_t read_hazard_count;
+  const mf_vulkan_uni_hazard_range_v1* write_hazards;
+  std::uint32_t write_hazard_count;
+  std::uint32_t grid[3];
+  std::uint32_t flags;
+};
+
+extern "C" {
+__attribute__((weak)) void* mf_platform_vulkan_uni_resolve_queue_v1(
+    mf_backend_instance_v1 instance, mf_backend_queue_v1 queue);
+__attribute__((weak)) const void* mf_platform_vulkan_uni_resolve_pipeline_v1(
+    mf_backend_instance_v1 instance, mf_backend_module_v1 module);
+__attribute__((weak)) mf_backend_status_v1 mf_platform_vulkan_uni_query_mem_desc_v1(
+    mf_backend_instance_v1 instance, mf_backend_memory_v1 memory,
+    mf_vulkan_uni_mem_desc_v1* out_desc);
+__attribute__((weak)) mf_backend_status_v1 mf_platform_vulkan_uni_submit_fast_v1(
+    void* resolved_queue, const void* resolved_pipeline,
+    const mf_vulkan_uni_fast_dispatch_v1* dispatch, std::uint64_t* out_timeline);
+__attribute__((weak)) mf_backend_status_v1 mf_platform_vulkan_uni_poll_timeline_v1(
+    void* resolved_queue, std::uint64_t timeline, std::uint32_t* out_complete);
+__attribute__((weak)) mf_backend_status_v1 mf_platform_vulkan_uni_wait_timeline_v1(
+    void* resolved_queue, std::uint64_t timeline, std::uint64_t timeout_ns);
+__attribute__((weak)) mf_backend_status_v1 mf_platform_vulkan_uni_flush_resolved_queue_v1(
+    void* resolved_queue);
+__attribute__((weak)) mf_backend_status_v1 mf_platform_vulkan_uni_sync_resolved_queue_v1(
+    void* resolved_queue, std::uint64_t timeout_ns);
+}
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -24,12 +76,76 @@ mf_platform_vulkan_uni_min_ssbo_offset_alignment_v1(mf_backend_instance_v1 insta
 #include <memory>
 #include <string>
 #include <unordered_map>
+#if defined(__linux__)
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
 namespace metaflux::backend::vulkan {
 namespace {
 
+class FastFutexMutex final {
+public:
+  FastFutexMutex() = default;
+  FastFutexMutex(const FastFutexMutex&) = delete;
+  FastFutexMutex& operator=(const FastFutexMutex&) = delete;
+
+#if defined(__linux__)
+  [[gnu::always_inline]] void lock() noexcept {
+    std::uint32_t expected = 0U;
+    if (__builtin_expect(
+            state_.compare_exchange_strong(expected, 1U, std::memory_order_acquire,
+                                           std::memory_order_relaxed),
+            1)) {
+      return;
+    }
+    lock_slow();
+  }
+
+  [[gnu::always_inline]] void unlock() noexcept {
+    if (__builtin_expect(state_.exchange(0U, std::memory_order_release) == 1U, 1)) {
+      return;
+    }
+    unlock_slow();
+  }
+
+private:
+  [[gnu::noinline]] void lock_slow() noexcept {
+    for (;;) {
+      std::uint32_t expected = 0U;
+      if (state_.compare_exchange_strong(expected, 2U, std::memory_order_acquire,
+                                         std::memory_order_relaxed)) {
+        return;
+      }
+      if (expected == 1U) {
+        (void)state_.compare_exchange_strong(expected, 2U, std::memory_order_relaxed,
+                                             std::memory_order_relaxed);
+      }
+      (void)::syscall(SYS_futex, reinterpret_cast<std::uint32_t*>(&state_), FUTEX_WAIT_PRIVATE, 2U,
+                      nullptr, nullptr, 0);
+    }
+  }
+
+  [[gnu::noinline]] void unlock_slow() noexcept {
+    (void)::syscall(SYS_futex, reinterpret_cast<std::uint32_t*>(&state_), FUTEX_WAKE_PRIVATE, 1,
+                    nullptr, nullptr, 0);
+  }
+
+  static_assert(sizeof(std::atomic<std::uint32_t>) == sizeof(std::uint32_t));
+  static_assert(std::atomic<std::uint32_t>::is_always_lock_free);
+  std::atomic<std::uint32_t> state_{0U};
+#else
+  void lock() { mu_.lock(); }
+  void unlock() { mu_.unlock(); }
+private:
+  std::mutex mu_;
+#endif
+};
+
 constexpr std::uint32_t kWorkgroupSizeX = 128U;
 constexpr std::size_t kPackedArgRecordSize = 48U;
+constexpr std::uint64_t kFastTicketTag = UINT64_C(0x8000000000000000);
 constexpr char kSpv1Magic[8] = {'M', 'F', 'S', 'P', 'V', '\0', '\0', '\0'};
 constexpr char kSpv2Magic[8] = {'M', 'F', 'S', 'P', 'V', '2', '\0', '\0'};
 constexpr std::uint32_t kSpv2ModeSsboPushDesc = 1U;
@@ -85,27 +201,29 @@ static_assert(kMaxBindingArguments <= 32U);
   std::memcpy(rec, &out, sizeof(out));
 }
 
-[[gnu::always_inline]] inline bool binding_is_aliased_with_read(
-    std::uintptr_t w_start, std::size_t w_bytes, std::uint32_t read_ssbo_mask,
-    const std::array<std::uint8_t, kMaxBindingArguments>& sources,
-    const VulkanLaunchBuffer* buf_ptr, std::size_t buf_count) noexcept {
-  if (read_ssbo_mask == 0U) {
-    return false;
-  }
-  const std::uintptr_t w_end = w_start + w_bytes;
-  for (std::uint32_t m = read_ssbo_mask; m != 0U; m &= (m - 1U)) {
-    const std::uint32_t other = static_cast<std::uint32_t>(__builtin_ctz(m));
-    const std::uint8_t other_src = sources[other];
-    if (other_src >= buf_count || !buf_ptr[other_src].bytes || !buf_ptr[other_src].size_bytes) {
-      continue;
+[[gnu::always_inline]] inline void append_coalesced_read_hazard(
+    mf_vulkan_uni_hazard_range_v1* hazards, std::uint32_t& count, std::uint64_t handle,
+    std::uint64_t offset, std::uint64_t size) noexcept {
+  if (count > 0U && hazards[count - 1U].handle == handle) {
+    auto& prev = hazards[count - 1U];
+    if (__builtin_expect(prev.size == 0U, 0)) {
+      return;
     }
-    const std::uintptr_t r_start = reinterpret_cast<std::uintptr_t>(buf_ptr[other_src].bytes);
-    const std::uintptr_t r_end = r_start + buf_ptr[other_src].size_bytes;
-    if (w_start < r_end && r_start < w_end) {
-      return true;
+    if (__builtin_expect(size == 0U, 0)) {
+      prev.offset = 0U;
+      prev.size = 0U;
+      return;
     }
+    // Caller guarantees offset + size <= req_sz < UINT64_MAX for mapped/arena ranges.
+    const std::uint64_t p_end = prev.offset + prev.size;
+    const std::uint64_t n_end = offset + size;
+    const std::uint64_t u_off = (prev.offset < offset) ? prev.offset : offset;
+    const std::uint64_t u_end = (p_end > n_end) ? p_end : n_end;
+    prev.offset = u_off;
+    prev.size = u_end - u_off;
+    return;
   }
-  return false;
+  hazards[count++] = mf_vulkan_uni_hazard_range_v1{handle, offset, size};
 }
 
 bool bytes_all_zero(const std::uint8_t* p, std::size_t n) noexcept {
@@ -132,15 +250,18 @@ struct SharedBackendOwner final {
   mf_backend_instance_v1 instance = 0U;
   mf_backend_context_v1 context = 0U;
   mf_backend_queue_v1 queue = 0U;
+  void* fast_queue = nullptr;
   std::array<mf_backend_event_v1, kEventRingSlots> event_ring{};
   mf_backend_memory_v1 scalar_arena = 0U;
   std::uint8_t* scalar_arena_mapped = nullptr;
   std::uint64_t scalar_slot_stride = 256U;
   std::uint64_t scalar_ring_base_offset = 0U;
   std::uint64_t scalar_arena_bytes = 0U;
+  mf_vulkan_uni_mem_desc_v1 scalar_arena_desc{};
   mf_backend_memory_v1 bda_arena = 0U;
   std::uint8_t* bda_arena_mapped = nullptr;
   std::uint64_t bda_arena_bytes = 0U;
+  mf_vulkan_uni_mem_desc_v1 bda_arena_desc{};
 
   [[nodiscard]] bool is_ready() const noexcept {
     return api != nullptr && instance != 0U && context != 0U && queue != 0U &&
@@ -207,11 +328,15 @@ std::uint64_t hash_inline_scalar(std::uint64_t lo, std::uint64_t hi,
 } // namespace
 
 struct VulkanExecutionRoute::State final {
-  struct MappedBuffer final {
+  struct alignas(64) MappedBuffer final {
     mf_backend_memory_v1 handle = 0U;
     std::uintptr_t base_addr = 0U;
     std::uint64_t byte_count = 0U;
+    std::uint64_t vk_buffer = 0U;
+    std::uint64_t vk_base_offset = 0U;
+    std::uint64_t vk_requested_size = 0U;
   };
+  static_assert(sizeof(MappedBuffer) == 64U);
 
   std::shared_ptr<SharedBackendOwner> backend = std::make_shared<SharedBackendOwner>();
   mf_vulkan_capability_profile_v1 profile{};
@@ -219,19 +344,23 @@ struct VulkanExecutionRoute::State final {
   std::uint64_t ssbo_offset_align = 256U;
   std::uint64_t ssbo_offset_align_mask = 255U;
   bool ssbo_offset_align_pow2 = true;
-  std::mutex launch_mutex;
+  FastFutexMutex launch_mutex;
   std::mutex buffer_map_mutex;
   std::vector<MappedBuffer> sorted_buffers;
   std::unordered_map<std::uint64_t, MappedBuffer> addr_by_handle;
   std::uintptr_t min_mapped_addr = std::numeric_limits<std::uintptr_t>::max();
   std::uintptr_t max_mapped_end = 0U;
+  std::uintptr_t mapped_span = 0U;
   bool has_overlapping_ranges = false;
   mutable std::array<MappedBuffer, 2> direct_mru{};
-  static constexpr std::size_t kDirectCacheSlots = 512U;
+  static constexpr std::size_t kDirectCacheSlots = 128U;
   mutable std::array<MappedBuffer, kDirectCacheSlots> direct_cache{};
   std::atomic<std::uint64_t> timeline_value{1U};
   std::atomic<std::uint64_t> submitted_timeline{0U};
   std::atomic<std::uint64_t> completed_timeline{0U};
+  std::atomic<std::uint64_t> submitted_gpu_timeline{0U};
+  std::atomic<std::uint64_t> completed_gpu_timeline{0U};
+  std::uint64_t last_submitted_gpu_tl = 0U;
   struct EventSlot final {
     mf_backend_event_v1 handle = 0U;
     std::atomic<std::uint64_t> timeline{0U};
@@ -241,6 +370,7 @@ struct VulkanExecutionRoute::State final {
     std::uint64_t lo = 0U;
     std::uint64_t hi = 0U;
     std::uint64_t last_timeline = 0U;
+    std::uint64_t last_gpu_timeline = 0U;
     std::uint32_t byte_len = 0U;
     std::uint32_t last_use = 0U;
     std::uint32_t last_epoch = 0U;
@@ -250,10 +380,13 @@ struct VulkanExecutionRoute::State final {
   struct BdaRingEntry final {
     std::uint64_t offset = 0U;
     std::uint64_t timeline = 0U;
+    std::uint64_t gpu_timeline = 0U;
     mf_backend_event_v1 event = 0U;
   };
 
   std::array<EventSlot, SharedBackendOwner::kEventRingSlots> event_slots{};
+  std::array<std::uint64_t, SharedBackendOwner::kScalarRingFrames> scalar_frame_gpu_tl{};
+  std::uint32_t next_scalar_frame = 0U;
   std::unordered_map<mf_backend_event_v1, std::uint32_t> event_slot_by_handle;
   mf_backend_event_v1 event_handle_base = 0U;
   bool event_handles_contiguous = false;
@@ -317,6 +450,7 @@ struct VulkanExecutionRoute::State final {
     if (sorted_buffers.empty()) {
       min_mapped_addr = std::numeric_limits<std::uintptr_t>::max();
       max_mapped_end = 0U;
+      mapped_span = 0U;
       has_overlapping_ranges = false;
       return;
     }
@@ -337,6 +471,7 @@ struct VulkanExecutionRoute::State final {
       }
     }
     max_mapped_end = max_end;
+    mapped_span = (max_end > min_mapped_addr) ? (max_end - min_mapped_addr) : 0U;
     has_overlapping_ranges = overlap;
   }
 
@@ -380,6 +515,38 @@ struct VulkanExecutionRoute::State final {
            !completed_timeline.compare_exchange_weak(cur, tl, std::memory_order_acq_rel,
                                                      std::memory_order_acquire)) {
     }
+  }
+
+  void mark_gpu_timeline_completed(std::uint64_t gpu_tl) noexcept {
+    std::uint64_t cur = completed_gpu_timeline.load(std::memory_order_acquire);
+    while (gpu_tl > cur &&
+           !completed_gpu_timeline.compare_exchange_weak(cur, gpu_tl, std::memory_order_acq_rel,
+                                                         std::memory_order_acquire)) {
+    }
+  }
+
+  [[nodiscard]] bool acquire_scalar_frame_fast_locked(std::uint32_t& out_frame,
+                                                      std::string& diagnostic) noexcept {
+    const std::uint32_t slot = next_scalar_frame;
+    const std::uint64_t prev_gpu_tl = scalar_frame_gpu_tl[slot];
+    if (prev_gpu_tl != 0U && prev_gpu_tl > completed_gpu_timeline.load(std::memory_order_acquire)) {
+      std::uint32_t done = 0U;
+      if (mf_platform_vulkan_uni_poll_timeline_v1(backend->fast_queue, prev_gpu_tl, &done) !=
+          MF_BACKEND_SUCCESS) {
+        diagnostic = "vulkan scalar ring: poll_timeline failed";
+        return false;
+      }
+      if (done == 0U) {
+        if (mf_platform_vulkan_uni_wait_timeline_v1(backend->fast_queue, prev_gpu_tl,
+                                                    UINT64_C(10000000000)) != MF_BACKEND_SUCCESS) {
+          diagnostic = "vulkan scalar ring: wait_timeline failed";
+          return false;
+        }
+      }
+      mark_gpu_timeline_completed(prev_gpu_tl);
+    }
+    out_frame = slot;
+    return true;
   }
 
   [[nodiscard]] bool acquire_event_slot_locked(std::uint32_t& out_slot,
@@ -465,6 +632,7 @@ struct VulkanExecutionRoute::State final {
         static_cast<std::uint32_t>(h & (SharedBackendOwner::kScalarCacheSets - 1U)) *
         SharedBackendOwner::kScalarCacheWays;
     const std::uint64_t done_tl = completed_timeline.load(std::memory_order_acquire);
+    const std::uint64_t done_gpu_tl = completed_gpu_timeline.load(std::memory_order_acquire);
 
     std::uint32_t victim = SharedBackendOwner::kScalarCacheSlots;
     std::uint32_t victim_age = std::numeric_limits<std::uint32_t>::max();
@@ -485,7 +653,8 @@ struct VulkanExecutionRoute::State final {
       if (!s.valid) {
         victim = idx;
         victim_age = 0U;
-      } else if (s.last_timeline <= done_tl && s.last_use < victim_age) {
+      } else if (s.last_timeline <= done_tl && s.last_gpu_timeline <= done_gpu_tl &&
+                 s.last_use < victim_age) {
         victim = idx;
         victim_age = s.last_use;
       }
@@ -507,6 +676,7 @@ struct VulkanExecutionRoute::State final {
     dst.hi = hi;
     dst.byte_len = len;
     dst.last_timeline = 0U;
+    dst.last_gpu_timeline = 0U;
     dst.last_use = ++scalar_cache_clock;
     dst.last_epoch = epoch;
     dst.valid = true;
@@ -520,13 +690,18 @@ struct VulkanExecutionRoute::State final {
 
   void commit_scalar_cache_slots_locked(
       const std::array<std::int16_t, kMaxBindingArguments>& touched_slots,
-      std::uint32_t touched_count, std::uint64_t tl) noexcept {
+      std::uint32_t touched_count, std::uint64_t tl, std::uint64_t gpu_tl = 0U) noexcept {
     const std::uint32_t use_stamp = ++scalar_cache_clock;
     for (std::uint32_t i = 0U; i < touched_count; ++i) {
       const std::int16_t idx = touched_slots[i];
       if (idx >= 0 && static_cast<std::uint32_t>(idx) < SharedBackendOwner::kScalarCacheSlots) {
         auto& s = scalar_cache[static_cast<std::size_t>(idx)];
-        s.last_timeline = tl;
+        if (tl > 0U) {
+          s.last_timeline = tl;
+        }
+        if (gpu_tl > 0U) {
+          s.last_gpu_timeline = gpu_tl;
+        }
         s.last_use = use_stamp;
       }
     }
@@ -540,7 +715,26 @@ struct VulkanExecutionRoute::State final {
   [[nodiscard]] bool wait_and_pop_bda_head_locked(std::string& diagnostic) noexcept {
     auto& b = *backend;
     const auto head = bda_entries[bda_head];
-    if (head.timeline != 0U && head.timeline > completed_timeline.load(std::memory_order_acquire)) {
+    if (head.gpu_timeline != 0U && b.fast_queue != nullptr) {
+      if (head.gpu_timeline > completed_gpu_timeline.load(std::memory_order_acquire)) {
+        std::uint32_t done = 0U;
+        if (mf_platform_vulkan_uni_poll_timeline_v1(b.fast_queue, head.gpu_timeline, &done) !=
+            MF_BACKEND_SUCCESS) {
+          diagnostic = "vulkan bda ring: poll_timeline failed";
+          return false;
+        }
+        if (done == 0U) {
+          if (mf_platform_vulkan_uni_wait_timeline_v1(b.fast_queue, head.gpu_timeline,
+                                                      UINT64_C(10000000000)) !=
+              MF_BACKEND_SUCCESS) {
+            diagnostic = "vulkan bda ring: wait_timeline on recycled slice failed";
+            return false;
+          }
+        }
+        mark_gpu_timeline_completed(head.gpu_timeline);
+      }
+    } else if (head.timeline != 0U &&
+               head.timeline > completed_timeline.load(std::memory_order_acquire)) {
       std::uint32_t done = 0U;
       if (b.api->query_event != nullptr) {
         const auto qst = b.api->query_event(b.instance, head.event, &done);
@@ -572,7 +766,11 @@ struct VulkanExecutionRoute::State final {
     }
     for (;;) {
       const std::uint64_t done_tl = completed_timeline.load(std::memory_order_acquire);
-      while (bda_live_count > 0U && bda_entries[bda_head].timeline <= done_tl) {
+      const std::uint64_t done_gpu_tl = completed_gpu_timeline.load(std::memory_order_acquire);
+      while (bda_live_count > 0U &&
+             ((bda_entries[bda_head].gpu_timeline != 0U)
+                  ? (bda_entries[bda_head].gpu_timeline <= done_gpu_tl)
+                  : (bda_entries[bda_head].timeline <= done_tl))) {
         pop_bda_head_locked();
       }
       if (bda_live_count == 0U) {
@@ -605,8 +803,9 @@ struct VulkanExecutionRoute::State final {
   }
 
   void push_bda_slice_locked(std::uint64_t offset, std::uint64_t aligned_bytes,
-                             mf_backend_event_v1 ev, std::uint64_t tl) noexcept {
-    bda_entries[bda_tail] = BdaRingEntry{offset, tl, ev};
+                             mf_backend_event_v1 ev, std::uint64_t tl,
+                             std::uint64_t gpu_tl = 0U) noexcept {
+    bda_entries[bda_tail] = BdaRingEntry{offset, tl, gpu_tl, ev};
     bda_tail = (bda_tail + 1U) & (SharedBackendOwner::kBdaRingEntries - 1U);
     ++bda_live_count;
     bda_write_cursor = offset + aligned_bytes;
@@ -660,10 +859,15 @@ struct VulkanExecutionRoute::State final {
       if (sub_tl > 0U) {
         mark_timeline_completed(sub_tl);
       }
+      const std::uint64_t sub_gpu_tl = submitted_gpu_timeline.load(std::memory_order_acquire);
+      if (sub_gpu_tl > 0U) {
+        mark_gpu_timeline_completed(sub_gpu_tl);
+      }
       b.api->free_memory(b.instance, b.bda_arena);
       b.bda_arena = 0U;
       b.bda_arena_mapped = nullptr;
       b.bda_arena_bytes = 0U;
+      b.bda_arena_desc = {};
       bda_head = 0U;
       bda_tail = 0U;
       bda_live_count = 0U;
@@ -688,6 +892,10 @@ struct VulkanExecutionRoute::State final {
     b.bda_arena = mem;
     b.bda_arena_mapped = static_cast<std::uint8_t*>(mapped);
     b.bda_arena_bytes = new_total;
+    b.bda_arena_desc = {};
+    if (mf_platform_vulkan_uni_query_mem_desc_v1 != nullptr) {
+      (void)mf_platform_vulkan_uni_query_mem_desc_v1(b.instance, mem, &b.bda_arena_desc);
+    }
     bda_head = 0U;
     bda_tail = 0U;
     bda_live_count = 0U;
@@ -700,9 +908,8 @@ struct VulkanExecutionRoute::State final {
     return ((addr >> 12U) ^ (addr >> 21U) ^ (addr >> 30U)) & (kDirectCacheSlots - 1U);
   }
 
-  [[gnu::noinline]] [[nodiscard]] bool find_direct_buffer_slow_locked(
-      std::uintptr_t addr, std::size_t bytes, mf_backend_memory_v1& out_handle,
-      std::uint64_t& out_offset) const noexcept {
+  [[gnu::noinline]] [[nodiscard]] const MappedBuffer* find_direct_buffer_slow_ptr_locked(
+      std::uintptr_t addr, std::size_t bytes, std::uint64_t& out_offset) const noexcept {
     const std::size_t slot = direct_cache_slot(addr);
     if (!has_overlapping_ranges) {
       for (std::size_t m = 0U; m < direct_mru.size(); ++m) {
@@ -711,12 +918,11 @@ struct VulkanExecutionRoute::State final {
           const std::uint64_t off = static_cast<std::uint64_t>(addr - reg.base_addr);
           if (off < reg.byte_count && bytes <= reg.byte_count - off) {
             if (!is_offset_aligned(off)) {
-              return false;
+              return nullptr;
             }
             direct_cache[slot] = reg;
-            out_handle = reg.handle;
             out_offset = off;
-            return true;
+            return &direct_cache[slot];
           }
         }
       }
@@ -725,19 +931,19 @@ struct VulkanExecutionRoute::State final {
         sorted_buffers.begin(), sorted_buffers.end(), addr,
         [](std::uintptr_t target, const MappedBuffer& entry) { return target < entry.base_addr; });
     if (it == sorted_buffers.begin()) {
-      return false;
+      return nullptr;
     }
     --it;
     const auto& reg = *it;
     if (addr < reg.base_addr) {
-      return false;
+      return nullptr;
     }
     const std::uint64_t off = static_cast<std::uint64_t>(addr - reg.base_addr);
     if (off >= reg.byte_count || bytes > reg.byte_count - off) {
-      return false;
+      return nullptr;
     }
     if (!is_offset_aligned(off)) {
-      return false;
+      return nullptr;
     }
     if (!has_overlapping_ranges) {
       direct_cache[slot] = reg;
@@ -745,35 +951,135 @@ struct VulkanExecutionRoute::State final {
         direct_mru[1] = direct_mru[0];
         direct_mru[0] = reg;
       }
+      out_offset = off;
+      return &direct_cache[slot];
     }
-    out_handle = reg.handle;
     out_offset = off;
+    return &reg;
+  }
+
+  [[gnu::always_inline]] [[nodiscard]] inline const MappedBuffer* find_direct_buffer_hoisted_locked(
+      std::uintptr_t addr, std::size_t bytes, std::uintptr_t min_addr, std::uintptr_t span,
+      bool no_overlap, bool align_pow2, std::uint64_t align_mask, std::uint64_t align_val,
+      const MappedBuffer* cache_ptr, const MappedBuffer*& last_buf,
+      std::uint64_t& out_offset) const noexcept {
+    const std::uintptr_t rel = addr - min_addr;
+    if (__builtin_expect(rel >= span || bytes > span - rel, 0)) {
+      return nullptr;
+    }
+    if (__builtin_expect(no_overlap, 1)) {
+      if (last_buf != nullptr) {
+        const std::uint64_t off = static_cast<std::uint64_t>(addr - last_buf->base_addr);
+        if (off < last_buf->byte_count && bytes <= last_buf->byte_count - off) {
+          const bool ok = align_pow2 ? ((off & align_mask) == 0U) : ((off % align_val) == 0U);
+          if (__builtin_expect(!ok, 0)) {
+            return nullptr;
+          }
+          out_offset = off;
+          return last_buf;
+        }
+      }
+      const auto& reg = cache_ptr[direct_cache_slot(addr)];
+      const std::uint64_t off = static_cast<std::uint64_t>(addr - reg.base_addr);
+      if (__builtin_expect(reg.handle != 0U && off < reg.byte_count && bytes <= reg.byte_count - off,
+                           1)) {
+        const bool ok = align_pow2 ? ((off & align_mask) == 0U) : ((off % align_val) == 0U);
+        if (__builtin_expect(!ok, 0)) {
+          return nullptr;
+        }
+        last_buf = &reg;
+        out_offset = off;
+        return &reg;
+      }
+    }
+    const MappedBuffer* slow = find_direct_buffer_slow_ptr_locked(addr, bytes, out_offset);
+    if (slow != nullptr && no_overlap) {
+      last_buf = slow;
+    }
+    return slow;
+  }
+
+  [[gnu::always_inline]] [[nodiscard]] inline const MappedBuffer* find_direct_buffer_fast_locked(
+      std::uintptr_t addr, std::size_t bytes, const MappedBuffer*& last_buf,
+      std::uint64_t& out_offset) const noexcept {
+    if (__builtin_expect(bytes == 0U, 0)) {
+      return nullptr;
+    }
+    return find_direct_buffer_hoisted_locked(addr, bytes, min_mapped_addr, mapped_span,
+                                             !has_overlapping_ranges, ssbo_offset_align_pow2,
+                                             ssbo_offset_align_mask, ssbo_offset_align,
+                                             direct_cache.data(), last_buf, out_offset);
+  }
+
+  [[gnu::noinline]] bool stage_unregistered_scalar_fast_locked(
+      const VulkanLaunchBuffer& view, std::uint32_t binding, bool barrier_all,
+      mf_vulkan_uni_ssbo_binding_v1* ssbo_bindings, std::uint32_t& ssbo_count,
+      mf_vulkan_uni_hazard_range_v1* read_hazards, std::uint32_t& read_hazard_count,
+      std::uint32_t& scalar_epoch, std::uint32_t& scalar_frame, bool& used_scalar_frame,
+      std::array<std::int16_t, kMaxBindingArguments>& touched_scalar_slots,
+      std::uint32_t& touched_scalar_count, std::uint64_t& staged_inc,
+      std::string& diagnostic) noexcept {
+    auto& b = *backend;
+    const std::size_t bytes = view.size_bytes;
+    if (bytes > b.scalar_slot_stride || b.scalar_arena == 0U || b.scalar_arena_mapped == nullptr ||
+        b.scalar_arena_desc.vk_buffer == 0U) {
+      diagnostic = "vulkan async submit: unregistered host buffer requires synchronous launch";
+      return false;
+    }
+    if (scalar_epoch == 0U) {
+      scalar_epoch = next_scalar_cache_epoch_locked();
+    }
+    bool copied = false;
+    std::uint64_t slot_offset = stage_scalar_cached_locked(
+        view.bytes, bytes, scalar_epoch, touched_scalar_slots, touched_scalar_count, copied);
+    if (slot_offset == std::numeric_limits<std::uint64_t>::max()) {
+      if (!used_scalar_frame) {
+        if (!acquire_scalar_frame_fast_locked(scalar_frame, diagnostic)) {
+          return false;
+        }
+        used_scalar_frame = true;
+      }
+      slot_offset = b.scalar_ring_base_offset +
+                    (static_cast<std::uint64_t>(scalar_frame) * kMaxBindingArguments + binding) *
+                        b.scalar_slot_stride;
+      std::memcpy(b.scalar_arena_mapped + slot_offset, view.bytes, bytes);
+      copied = true;
+    }
+    ssbo_bindings[ssbo_count++] = mf_vulkan_uni_ssbo_binding_v1{
+        b.scalar_arena_desc.vk_buffer, b.scalar_arena_desc.base_offset + slot_offset,
+        b.scalar_arena_desc.requested_size - slot_offset};
+    if (!barrier_all) {
+      append_coalesced_read_hazard(read_hazards, read_hazard_count, b.scalar_arena, slot_offset,
+                                   static_cast<std::uint64_t>(bytes));
+    }
+    if (copied) {
+      ++staged_inc;
+    }
     return true;
   }
 
   [[gnu::always_inline]] [[nodiscard]] inline bool find_direct_buffer_locked(
       std::uintptr_t addr, std::size_t bytes, mf_backend_memory_v1& out_handle,
       std::uint64_t& out_offset) const noexcept {
-    if (bytes == 0U || addr < min_mapped_addr || addr >= max_mapped_end ||
-        bytes > max_mapped_end - addr) {
+    const MappedBuffer* last = nullptr;
+    const MappedBuffer* hit = find_direct_buffer_fast_locked(addr, bytes, last, out_offset);
+    if (hit == nullptr) {
       return false;
     }
-    if (__builtin_expect(!has_overlapping_ranges, 1)) {
-      const auto& reg = direct_cache[direct_cache_slot(addr)];
-      if (__builtin_expect(reg.handle != 0U && addr >= reg.base_addr, 1)) {
-        const std::uint64_t off = static_cast<std::uint64_t>(addr - reg.base_addr);
-        if (__builtin_expect(off < reg.byte_count && bytes <= reg.byte_count - off, 1)) {
-          if (__builtin_expect(!is_offset_aligned(off), 0)) {
-            return false;
-          }
-          out_handle = reg.handle;
-          out_offset = off;
-          return true;
-        }
-      }
-    }
-    return find_direct_buffer_slow_locked(addr, bytes, out_handle, out_offset);
+    out_handle = hit->handle;
+    return true;
   }
+
+  [[gnu::noinline]] bool submit_async_legacy_locked(
+      VulkanKernelModule::State& state, const VulkanLaunchBuffer* buf_ptr, std::size_t buf_count,
+      std::uint32_t element_count, std::uint32_t launch_flags, VulkanAsyncTicket& out_ticket,
+      std::string& diagnostic);
+
+  template <bool HasPush>
+  [[gnu::always_inline]] inline bool submit_async_fast_locked(
+      VulkanKernelModule::State& state, const VulkanLaunchBuffer* buf_ptr, std::size_t buf_count,
+      std::uint32_t element_count, std::uint32_t launch_flags, VulkanAsyncTicket& out_ticket,
+      std::string& diagnostic);
 };
 
 struct VulkanKernelModule::State final {
@@ -781,9 +1087,16 @@ struct VulkanKernelModule::State final {
   std::uint64_t generation = 0U;
   VulkanProgram lowered{};
   mf_backend_module_v1 module_handle = 0U;
+  const void* fast_pipeline = nullptr;
   std::uint32_t argument_count = 0U;
+  std::uint32_t max_source_index = 0U;
+  std::uint32_t write_mask = 0U;
   std::uint32_t push_mask = 0U;
-  std::uint32_t read_ssbo_mask = 0U;
+  std::uint32_t push_packed_bytes = 0U;
+  bool push_has_padding = false;
+  bool identity_sources = false;
+  std::array<std::uint8_t, kMaxBindingArguments> push_offsets{};
+  std::array<std::uint8_t, kMaxBindingArguments> push_sizes{};
   std::vector<mf_backend_memory_v1> device_buffers;
   std::vector<std::uint64_t> buffer_capacities;
 
@@ -808,7 +1121,7 @@ struct VulkanKernelModule::State final {
 struct VulkanLaunch::State final {
   std::shared_ptr<VulkanExecutionRoute::State> owner;
   std::shared_ptr<VulkanKernelModule::State> module;
-  std::unique_lock<std::mutex> lock;
+  std::unique_lock<FastFutexMutex> lock;
   std::array<VulkanLaunchBuffer, kMaxBindingArguments> inline_buffers;
   std::size_t inline_buffer_count = 0U;
   std::vector<VulkanLaunchBuffer> overflow_buffers;
@@ -1136,15 +1449,49 @@ std::unique_ptr<VulkanKernelModule> VulkanExecutionRoute::prepare(const VulkanPr
   state.backend = state_->backend;
   state.generation = state_->generation;
   state.module_handle = mod_handle;
+  state.fast_pipeline =
+      (b.fast_queue != nullptr && mf_platform_vulkan_uni_resolve_pipeline_v1 != nullptr)
+          ? mf_platform_vulkan_uni_resolve_pipeline_v1(b.instance, mod_handle)
+          : nullptr;
   state.push_mask = refl.push_constant_bytes > 0U ? refl.push_constant_mask : 0U;
-  std::uint32_t read_mask = 0U;
+  state.push_packed_bytes = 0U;
+  state.push_has_padding = false;
+  state.max_source_index = 0U;
+  state.write_mask = 0U;
+  state.identity_sources = true;
+  state.push_sizes = {};
   for (std::uint32_t b_idx = 0U; b_idx < state.argument_count; ++b_idx) {
-    if (refl.argument_roles[b_idx] != kBindingRoleWrite &&
-        (state.push_mask & (1U << b_idx)) == 0U) {
-      read_mask |= (1U << b_idx);
+    const std::uint32_t src = refl.argument_sources[b_idx];
+    if (src > state.max_source_index) {
+      state.max_source_index = src;
+    }
+    if (src != b_idx) {
+      state.identity_sources = false;
+    }
+    if (refl.argument_roles[b_idx] == kBindingRoleWrite) {
+      state.write_mask |= (1U << b_idx);
     }
   }
-  state.read_ssbo_mask = read_mask;
+  if (state.push_mask != 0U) {
+    std::uint32_t cursor = 0U;
+    for (std::uint32_t b_idx = 0U; b_idx < state.argument_count; ++b_idx) {
+      if ((state.push_mask & (1U << b_idx)) != 0U) {
+        const std::uint32_t raw_sz = refl.push_constant_sizes[b_idx];
+        const std::uint32_t sz = (raw_sz == 8U) ? 8U : 4U;
+        const std::uint32_t aligned = (cursor + (sz - 1U)) & ~(sz - 1U);
+        if (aligned > cursor) {
+          state.push_has_padding = true;
+        }
+        state.push_offsets[b_idx] = static_cast<std::uint8_t>(aligned);
+        state.push_sizes[b_idx] =
+            (refl.argument_roles[b_idx] == kBindingRoleScalar && (raw_sz == 4U || raw_sz == 8U))
+                ? static_cast<std::uint8_t>(raw_sz)
+                : static_cast<std::uint8_t>(0U);
+        cursor = aligned + sz;
+      }
+    }
+    state.push_packed_bytes = cursor;
+  }
   state.device_buffers.assign(state.argument_count, 0U);
   state.buffer_capacities.assign(state.argument_count, 0U);
   return module;
@@ -1178,12 +1525,16 @@ bool VulkanExecutionRoute::allocate_device_buffer(std::uint64_t byte_count, std:
     return false;
   }
   std::memset(mapped, 0, static_cast<std::size_t>(byte_count));
+  mf_vulkan_uni_mem_desc_v1 mdesc{};
+  if (b.fast_queue != nullptr && mf_platform_vulkan_uni_query_mem_desc_v1 != nullptr) {
+    (void)mf_platform_vulkan_uni_query_mem_desc_v1(b.instance, mem, &mdesc);
+  }
   const auto base_addr = reinterpret_cast<std::uintptr_t>(mapped);
   {
-    std::lock_guard<std::mutex> launch_lock(state_->launch_mutex);
+    std::lock_guard<FastFutexMutex> launch_lock(state_->launch_mutex);
     std::lock_guard<std::mutex> map_lock(state_->buffer_map_mutex);
-    state_->upsert_buffer_locked(
-        VulkanExecutionRoute::State::MappedBuffer{mem, base_addr, byte_count});
+    state_->upsert_buffer_locked(VulkanExecutionRoute::State::MappedBuffer{
+        mem, base_addr, byte_count, mdesc.vk_buffer, mdesc.base_offset, mdesc.requested_size});
   }
   out_handle = mem;
   out_mapped_ptr = mapped;
@@ -1195,7 +1546,7 @@ void VulkanExecutionRoute::free_device_buffer(std::uint64_t handle) noexcept {
   if (handle == 0U || !state_ || !state_->is_ready()) {
     return;
   }
-  std::lock_guard<std::mutex> launch_lock(state_->launch_mutex);
+  std::lock_guard<FastFutexMutex> launch_lock(state_->launch_mutex);
   {
     std::lock_guard<std::mutex> map_lock(state_->buffer_map_mutex);
     state_->erase_buffer_locked(handle);
@@ -1231,12 +1582,16 @@ bool VulkanExecutionRoute::register_host_buffer(void* host_ptr, std::uint64_t by
   } else if (b.uni_ext != nullptr && b.uni_ext->get_memory_info != nullptr) {
     (void)b.uni_ext->get_memory_info(b.instance, mem, &mapped, &bda);
   }
+  mf_vulkan_uni_mem_desc_v1 mdesc{};
+  if (b.fast_queue != nullptr && mf_platform_vulkan_uni_query_mem_desc_v1 != nullptr) {
+    (void)mf_platform_vulkan_uni_query_mem_desc_v1(b.instance, mem, &mdesc);
+  }
   const auto base_addr = reinterpret_cast<std::uintptr_t>(host_ptr);
   {
-    std::lock_guard<std::mutex> launch_lock(state_->launch_mutex);
+    std::lock_guard<FastFutexMutex> launch_lock(state_->launch_mutex);
     std::lock_guard<std::mutex> map_lock(state_->buffer_map_mutex);
-    state_->upsert_buffer_locked(
-        VulkanExecutionRoute::State::MappedBuffer{mem, base_addr, byte_count});
+    state_->upsert_buffer_locked(VulkanExecutionRoute::State::MappedBuffer{
+        mem, base_addr, byte_count, mdesc.vk_buffer, mdesc.base_offset, mdesc.requested_size});
   }
   out_handle = mem;
   out_device_address = bda;
@@ -1272,37 +1627,24 @@ std::uint64_t VulkanExecutionRoute::staged_copy_count() const noexcept {
   return state_ ? state_->staged_copies.load(std::memory_order_relaxed) : 0U;
 }
 
-bool VulkanExecutionRoute::submit_async(VulkanKernelModule& module,
-                                        std::span<const VulkanLaunchBuffer> buffers,
-                                        std::uint32_t element_count, std::uint32_t launch_flags,
-                                        VulkanAsyncTicket& out_ticket, std::string& diagnostic) {
-  out_ticket = {};
-  if (!state_ || !state_->is_ready()) {
-    diagnostic = "vulkan async submit: execution route is not ready";
-    return false;
-  }
-  VulkanKernelModule::State& state = *module.state();
-  if (state.module_handle == 0U || buffers.size() < state.argument_count) {
-    diagnostic = "vulkan async submit: module is not dispatchable";
-    return false;
-  }
-  if (state.generation != state_->generation || state.backend != state_->backend) {
-    diagnostic = "vulkan async submit: module belongs to another execution owner";
-    return false;
-  }
-
-  std::lock_guard<std::mutex> launch_lock(state_->launch_mutex);
-  auto& b = *state_->backend;
-  std::uint32_t ev_slot = 0U;
-  mf_backend_event_v1 ev = 0U;
-  if (!state_->acquire_event_slot_locked(ev_slot, ev, diagnostic)) {
-    return false;
-  }
-
+bool VulkanExecutionRoute::State::submit_async_legacy_locked(
+    VulkanKernelModule::State& state, const VulkanLaunchBuffer* buf_ptr, std::size_t buf_count,
+    std::uint32_t element_count, std::uint32_t launch_flags, VulkanAsyncTicket& out_ticket,
+    std::string& diagnostic) {
+  auto& route_state = *this;
+  auto& b = *route_state.backend;
   const auto& refl = state.lowered.reflection;
   const auto& sources = refl.argument_sources;
   const auto& roles = refl.argument_roles;
   const std::uint32_t push_mask = state.push_mask;
+  const std::uint32_t arg_count = state.argument_count;
+
+  std::uint32_t ev_slot = 0U;
+  mf_backend_event_v1 ev = 0U;
+  if (!route_state.acquire_event_slot_locked(ev_slot, ev, diagnostic)) {
+    return false;
+  }
+
   alignas(16) std::array<std::uint8_t, kMaxBindingArguments * kPackedArgRecordSize> packed_args;
   std::array<std::int16_t, kMaxBindingArguments> touched_scalar_slots;
   std::uint32_t touched_scalar_count = 0U;
@@ -1311,12 +1653,6 @@ bool VulkanExecutionRoute::submit_async(VulkanKernelModule& module,
   std::uint64_t direct_inc = 0U;
   std::uint64_t staged_inc = 0U;
 
-  const VulkanLaunchBuffer* buf_ptr = buffers.data();
-  const std::size_t buf_count = buffers.size();
-  const std::uint32_t arg_count = state.argument_count;
-
-  // launch_mutex is held here and by all buffer-map mutators (allocate/register/free),
-  // so no nested buffer_map_mutex lock is needed on the launch hot path.
   for (std::uint32_t binding = 0U; binding < arg_count; ++binding) {
     const std::uint8_t source = sources[binding];
     if (source >= buf_count) {
@@ -1340,12 +1676,9 @@ bool VulkanExecutionRoute::submit_async(VulkanKernelModule& module,
       std::uint64_t val = 0U;
       std::memcpy(&val, view.bytes, expected_sz);
       pack_scalar_arg(packed_args.data() + binding * kPackedArgRecordSize, expected_sz, val);
-      // Zero scalar_arena/cache touch and zero descriptor write; preserve
-      // registered-vs-unregistered counter accounting for existing tests
-      // (compute_semantics.cpp:425, vulkan_worker_nvme_ooc.cpp:282).
       mf_backend_memory_v1 direct_handle = 0U;
       std::uint64_t direct_offset = 0U;
-      if (state_->find_direct_buffer_locked(view_addr, bytes, direct_handle, direct_offset)) {
+      if (route_state.find_direct_buffer_locked(view_addr, bytes, direct_handle, direct_offset)) {
         ++direct_inc;
       } else {
         ++staged_inc;
@@ -1354,14 +1687,10 @@ bool VulkanExecutionRoute::submit_async(VulkanKernelModule& module,
     }
     mf_backend_memory_v1 direct_handle = 0U;
     std::uint64_t direct_offset = 0U;
-    if (state_->find_direct_buffer_locked(view_addr, bytes, direct_handle, direct_offset)) {
-      const std::uint32_t access =
-          (roles[binding] == kBindingRoleWrite)
-              ? (binding_is_aliased_with_read(view_addr, bytes, state.read_ssbo_mask, sources,
-                                              buf_ptr, buf_count)
-                     ? MF_BACKEND_ARG_BUFFER_ACCESS_RW
-                     : MF_BACKEND_ARG_BUFFER_ACCESS_WO)
-              : MF_BACKEND_ARG_BUFFER_ACCESS_RO;
+    if (route_state.find_direct_buffer_locked(view_addr, bytes, direct_handle, direct_offset)) {
+      const std::uint32_t access = (roles[binding] == kBindingRoleWrite)
+                                       ? MF_BACKEND_ARG_BUFFER_ACCESS_WO
+                                       : MF_BACKEND_ARG_BUFFER_ACCESS_RO;
       pack_buffer_arg(packed_args.data() + binding * kPackedArgRecordSize, access, direct_handle,
                       direct_offset, static_cast<std::uint64_t>(bytes));
       ++direct_inc;
@@ -1370,10 +1699,10 @@ bool VulkanExecutionRoute::submit_async(VulkanKernelModule& module,
     if (roles[binding] != kBindingRoleWrite && bytes <= b.scalar_slot_stride &&
         b.scalar_arena != 0U && b.scalar_arena_mapped != nullptr) {
       if (scalar_epoch == 0U) {
-        scalar_epoch = state_->next_scalar_cache_epoch_locked();
+        scalar_epoch = route_state.next_scalar_cache_epoch_locked();
       }
       bool copied = false;
-      std::uint64_t slot_offset = state_->stage_scalar_cached_locked(
+      std::uint64_t slot_offset = route_state.stage_scalar_cached_locked(
           view.bytes, bytes, scalar_epoch, touched_scalar_slots, touched_scalar_count, copied);
       if (slot_offset == std::numeric_limits<std::uint64_t>::max()) {
         slot_offset =
@@ -1415,26 +1744,232 @@ bool VulkanExecutionRoute::submit_async(VulkanKernelModule& module,
     return false;
   }
 
-  const std::uint64_t tl = state_->timeline_value.load(std::memory_order_relaxed);
-  state_->timeline_value.store(tl + 1U, std::memory_order_relaxed);
-  state_->event_slots[ev_slot].timeline.store(tl, std::memory_order_release);
+  const std::uint64_t tl = route_state.timeline_value.load(std::memory_order_relaxed);
+  route_state.timeline_value.store(tl + 1U, std::memory_order_relaxed);
+  route_state.event_slots[ev_slot].timeline.store(tl, std::memory_order_release);
   if (touched_scalar_count > 0U) {
-    state_->commit_scalar_cache_slots_locked(touched_scalar_slots, touched_scalar_count, tl);
+    route_state.commit_scalar_cache_slots_locked(touched_scalar_slots, touched_scalar_count, tl);
   }
-  state_->next_event_slot = (ev_slot + 1U) & (SharedBackendOwner::kEventRingSlots - 1U);
-  state_->submitted_timeline.store(tl, std::memory_order_release);
+  route_state.next_event_slot = (ev_slot + 1U) & (SharedBackendOwner::kEventRingSlots - 1U);
+  route_state.submitted_timeline.store(tl, std::memory_order_release);
   if (direct_inc > 0U) {
-    state_->direct_bindings.store(
-        state_->direct_bindings.load(std::memory_order_relaxed) + direct_inc,
+    route_state.direct_bindings.store(
+        route_state.direct_bindings.load(std::memory_order_relaxed) + direct_inc,
         std::memory_order_relaxed);
   }
   if (staged_inc > 0U) {
-    state_->staged_copies.store(
-        state_->staged_copies.load(std::memory_order_relaxed) + staged_inc,
+    route_state.staged_copies.store(
+        route_state.staged_copies.load(std::memory_order_relaxed) + staged_inc,
         std::memory_order_relaxed);
   }
   out_ticket = VulkanAsyncTicket{ev, tl};
   return true;
+}
+
+template <bool HasPush>
+[[gnu::always_inline]] inline bool VulkanExecutionRoute::State::submit_async_fast_locked(
+    VulkanKernelModule::State& state, const VulkanLaunchBuffer* buf_ptr, std::size_t buf_count,
+    std::uint32_t element_count, std::uint32_t launch_flags, VulkanAsyncTicket& out_ticket,
+    std::string& diagnostic) {
+  auto& rs = *this;
+  const std::uint32_t arg_count = state.argument_count;
+  if (__builtin_expect(state.max_source_index >= buf_count, 0)) {
+    diagnostic = "vulkan async submit: binding source exceeds the launch arguments";
+    return false;
+  }
+  auto& b = *rs.backend;
+  const auto* sources = state.lowered.reflection.argument_sources.data();
+  const bool identity_sources = state.identity_sources;
+  const std::uint32_t write_mask = state.write_mask;
+  const std::uint32_t push_mask = HasPush ? state.push_mask : 0U;
+
+  std::array<mf_vulkan_uni_ssbo_binding_v1, kMaxBindingArguments> ssbo_bindings;
+  std::array<mf_vulkan_uni_hazard_range_v1, kMaxBindingArguments> read_hazards;
+  std::array<mf_vulkan_uni_hazard_range_v1, kMaxBindingArguments> write_hazards;
+  alignas(8) std::array<std::uint8_t, 128U> push_buf;
+  if constexpr (HasPush) {
+    if (__builtin_expect(state.push_has_padding, 0)) {
+      std::memset(push_buf.data(), 0, state.push_packed_bytes);
+    }
+  }
+  std::uint32_t ssbo_count = 0U;
+  std::uint32_t read_hazard_count = 0U;
+  std::uint32_t write_hazard_count = 0U;
+  std::array<std::int16_t, kMaxBindingArguments> touched_scalar_slots;
+  std::uint32_t touched_scalar_count = 0U;
+  std::uint32_t scalar_epoch = 0U;
+  std::uint32_t scalar_frame = 0U;
+  bool used_scalar_frame = false;
+  std::uint64_t direct_inc = 0U;
+  std::uint64_t staged_inc = 0U;
+
+  const std::uintptr_t min_addr = rs.min_mapped_addr;
+  const std::uintptr_t span_val = rs.mapped_span;
+  const bool no_overlap = !rs.has_overlapping_ranges;
+  const bool align_pow2 = rs.ssbo_offset_align_pow2;
+  const std::uint64_t align_mask = rs.ssbo_offset_align_mask;
+  const std::uint64_t align_val = rs.ssbo_offset_align;
+  const auto* const cache_ptr = rs.direct_cache.data();
+  const MappedBuffer* last_buf = nullptr;
+  const bool barrier_all = (launch_flags & MF_BACKEND_LAUNCH_BARRIER_ALL) != 0U;
+
+  for (std::uint32_t binding = 0U; binding < arg_count; ++binding) {
+    const std::uint32_t src_idx = identity_sources ? binding : sources[binding];
+    const VulkanLaunchBuffer& view = buf_ptr[src_idx];
+    const std::size_t bytes = view.size_bytes;
+    const std::uint32_t bind_bit = UINT32_C(1) << binding;
+    const bool is_write = (write_mask & bind_bit) != 0U;
+    if (__builtin_expect(!bytes || !view.bytes || (is_write && !view.writable), 0)) {
+      diagnostic = "vulkan async submit: invalid buffer view";
+      return false;
+    }
+    const auto view_addr = reinterpret_cast<std::uintptr_t>(view.bytes);
+    if constexpr (HasPush) {
+      if ((push_mask & bind_bit) != 0U) {
+        const std::uint32_t expected_sz = state.push_sizes[binding];
+        if (__builtin_expect(bytes != expected_sz, 0)) {
+          diagnostic = "vulkan async submit: push-constant scalar size mismatch";
+          return false;
+        }
+        std::uint8_t* dst = push_buf.data() + state.push_offsets[binding];
+        if (expected_sz == 4U) {
+          std::uint32_t v32;
+          std::memcpy(&v32, view.bytes, 4U);
+          std::memcpy(dst, &v32, 4U);
+        } else {
+          std::uint64_t v64;
+          std::memcpy(&v64, view.bytes, 8U);
+          std::memcpy(dst, &v64, 8U);
+        }
+        std::uint64_t direct_offset = 0U;
+        if (rs.find_direct_buffer_hoisted_locked(view_addr, bytes, min_addr, span_val,
+                                                 no_overlap, align_pow2, align_mask, align_val,
+                                                 cache_ptr, last_buf, direct_offset) != nullptr) {
+          ++direct_inc;
+        } else {
+          ++staged_inc;
+        }
+        continue;
+      }
+    }
+    std::uint64_t direct_offset = 0U;
+    const auto* hit = rs.find_direct_buffer_hoisted_locked(
+        view_addr, bytes, min_addr, span_val, no_overlap, align_pow2, align_mask, align_val,
+        cache_ptr, last_buf, direct_offset);
+    if (__builtin_expect(hit != nullptr && hit->vk_buffer != 0U, 1)) {
+      const std::uint64_t req_sz = hit->vk_requested_size;
+      const std::uint64_t rem = req_sz - direct_offset;
+      ssbo_bindings[ssbo_count++] =
+          mf_vulkan_uni_ssbo_binding_v1{hit->vk_buffer, hit->vk_base_offset + direct_offset, rem};
+      if (__builtin_expect(!barrier_all, 1)) {
+        const std::uint64_t hsz =
+            (direct_offset == 0U && static_cast<std::uint64_t>(bytes) >= req_sz)
+                ? 0U
+                : (static_cast<std::uint64_t>(bytes) < rem ? static_cast<std::uint64_t>(bytes)
+                                                           : rem);
+        if (is_write) {
+          write_hazards[write_hazard_count++] =
+              mf_vulkan_uni_hazard_range_v1{hit->handle, direct_offset, hsz};
+        } else {
+          append_coalesced_read_hazard(read_hazards.data(), read_hazard_count, hit->handle,
+                                       direct_offset, hsz);
+        }
+      }
+      ++direct_inc;
+      continue;
+    }
+    if (is_write ||
+        !rs.stage_unregistered_scalar_fast_locked(
+            view, binding, barrier_all, ssbo_bindings.data(), ssbo_count, read_hazards.data(),
+            read_hazard_count, scalar_epoch, scalar_frame, used_scalar_frame, touched_scalar_slots,
+            touched_scalar_count, staged_inc, diagnostic)) {
+      if (is_write) {
+        diagnostic = "vulkan async submit: unregistered host buffer requires synchronous launch";
+      }
+      return false;
+    }
+  }
+
+  const std::uint32_t groups = (element_count + (kWorkgroupSizeX - 1U)) / kWorkgroupSizeX;
+  mf_vulkan_uni_fast_dispatch_v1 fast_disp{};
+  fast_disp.ssbo_bindings = ssbo_bindings.data();
+  fast_disp.ssbo_count = ssbo_count;
+  fast_disp.push_bytes = HasPush ? push_buf.data() : nullptr;
+  fast_disp.push_size = HasPush ? state.push_packed_bytes : 0U;
+  fast_disp.read_hazards = read_hazards.data();
+  fast_disp.read_hazard_count = read_hazard_count;
+  fast_disp.write_hazards = write_hazards.data();
+  fast_disp.write_hazard_count = write_hazard_count;
+  fast_disp.grid[0] = groups == 0U ? 1U : groups;
+  fast_disp.grid[1] = 1U;
+  fast_disp.grid[2] = 1U;
+  fast_disp.flags = launch_flags;
+
+  std::uint64_t gpu_tl = 0U;
+  if (__builtin_expect(
+          mf_platform_vulkan_uni_submit_fast_v1(b.fast_queue, state.fast_pipeline, &fast_disp,
+                                                &gpu_tl) != MF_BACKEND_SUCCESS,
+          0)) {
+    diagnostic = "vulkan async submit: backend submit failed";
+    return false;
+  }
+  if (__builtin_expect(touched_scalar_count > 0U, 0)) {
+    rs.commit_scalar_cache_slots_locked(touched_scalar_slots, touched_scalar_count, 0U, gpu_tl);
+  }
+  if (__builtin_expect(used_scalar_frame, 0)) {
+    rs.scalar_frame_gpu_tl[scalar_frame] = gpu_tl;
+    rs.next_scalar_frame = (scalar_frame + 1U) & (SharedBackendOwner::kScalarRingFrames - 1U);
+  }
+  if (__builtin_expect(gpu_tl != rs.last_submitted_gpu_tl, 0)) {
+    rs.last_submitted_gpu_tl = gpu_tl;
+    rs.submitted_gpu_timeline.store(gpu_tl, std::memory_order_release);
+  }
+  if (direct_inc > 0U) {
+    rs.direct_bindings.store(rs.direct_bindings.load(std::memory_order_relaxed) + direct_inc,
+                             std::memory_order_relaxed);
+  }
+  if (staged_inc > 0U) {
+    rs.staged_copies.store(rs.staged_copies.load(std::memory_order_relaxed) + staged_inc,
+                           std::memory_order_relaxed);
+  }
+  out_ticket = VulkanAsyncTicket{kFastTicketTag | gpu_tl, gpu_tl};
+  return true;
+}
+
+bool VulkanExecutionRoute::submit_async(VulkanKernelModule& module,
+                                        std::span<const VulkanLaunchBuffer> buffers,
+                                        std::uint32_t element_count, std::uint32_t launch_flags,
+                                        VulkanAsyncTicket& out_ticket, std::string& diagnostic) {
+  out_ticket = {};
+  if (__builtin_expect(!state_ || !state_->is_ready(), 0)) {
+    diagnostic = "vulkan async submit: execution route is not ready";
+    return false;
+  }
+  VulkanKernelModule::State& state = *module.state();
+  if (__builtin_expect(state.module_handle == 0U || buffers.size() < state.argument_count, 0)) {
+    diagnostic = "vulkan async submit: module is not dispatchable";
+    return false;
+  }
+  if (__builtin_expect(state.generation != state_->generation || state.backend != state_->backend,
+                       0)) {
+    diagnostic = "vulkan async submit: module belongs to another execution owner";
+    return false;
+  }
+
+  std::lock_guard<FastFutexMutex> launch_lock(state_->launch_mutex);
+  auto& b = *state_->backend;
+  if (__builtin_expect(b.fast_queue != nullptr && state.fast_pipeline != nullptr, 1)) {
+    if (state.push_mask == 0U) {
+      return state_->submit_async_fast_locked<false>(state, buffers.data(), buffers.size(),
+                                                     element_count, launch_flags, out_ticket,
+                                                     diagnostic);
+    }
+    return state_->submit_async_fast_locked<true>(state, buffers.data(), buffers.size(),
+                                                  element_count, launch_flags, out_ticket,
+                                                  diagnostic);
+  }
+  return state_->submit_async_legacy_locked(state, buffers.data(), buffers.size(), element_count,
+                                            launch_flags, out_ticket, diagnostic);
 }
 
 bool VulkanExecutionRoute::submit_async_with_bda_table(
@@ -1485,7 +2020,7 @@ bool VulkanExecutionRoute::submit_async_with_bda_table(
     patch_mask |= (1U << patch.binding_index);
   }
 
-  std::lock_guard<std::mutex> launch_lock(state_->launch_mutex);
+  std::lock_guard<FastFutexMutex> launch_lock(state_->launch_mutex);
   auto& b = *state_->backend;
   std::uint32_t ev_slot = 0U;
   mf_backend_event_v1 ev = 0U;
@@ -1600,13 +2135,9 @@ bool VulkanExecutionRoute::submit_async_with_bda_table(
     mf_backend_memory_v1 direct_handle = 0U;
     std::uint64_t direct_offset = 0U;
     if (state_->find_direct_buffer_locked(view_addr, bytes, direct_handle, direct_offset)) {
-      const std::uint32_t access =
-          (roles[binding] == kBindingRoleWrite)
-              ? (binding_is_aliased_with_read(view_addr, bytes, state.read_ssbo_mask, sources,
-                                              buf_ptr, buf_count)
-                     ? MF_BACKEND_ARG_BUFFER_ACCESS_RW
-                     : MF_BACKEND_ARG_BUFFER_ACCESS_WO)
-              : MF_BACKEND_ARG_BUFFER_ACCESS_RO;
+      const std::uint32_t access = (roles[binding] == kBindingRoleWrite)
+                                       ? MF_BACKEND_ARG_BUFFER_ACCESS_WO
+                                       : MF_BACKEND_ARG_BUFFER_ACCESS_RO;
       pack_buffer_arg(packed_args.data() + binding * kPackedArgRecordSize, access, direct_handle,
                       direct_offset, static_cast<std::uint64_t>(bytes));
       ++direct_inc;
@@ -1697,8 +2228,15 @@ bool VulkanExecutionRoute::flush_async(std::string& diagnostic) {
     diagnostic = "vulkan async flush: execution route is not ready";
     return false;
   }
-  std::lock_guard<std::mutex> launch_lock(state_->launch_mutex);
+  std::lock_guard<FastFutexMutex> launch_lock(state_->launch_mutex);
   auto& b = *state_->backend;
+  if (b.fast_queue != nullptr && mf_platform_vulkan_uni_flush_resolved_queue_v1 != nullptr) {
+    if (mf_platform_vulkan_uni_flush_resolved_queue_v1(b.fast_queue) != MF_BACKEND_SUCCESS) {
+      diagnostic = "vulkan async flush: queue flush failed";
+      return false;
+    }
+    return true;
+  }
   auto flush_fn = (b.fp != nullptr && b.fp->flush_queue != nullptr)
                       ? b.fp->flush_queue
                       : (b.uni_ext != nullptr ? b.uni_ext->flush_queue : nullptr);
@@ -1721,6 +2259,24 @@ bool VulkanExecutionRoute::poll_ticket(const VulkanAsyncTicket& ticket,
     out_complete = true;
     return true;
   }
+  auto& b = *state_->backend;
+  if ((ticket.event_handle & kFastTicketTag) != 0U && b.fast_queue != nullptr) {
+    const std::uint64_t gpu_tl = ticket.event_handle & ~kFastTicketTag;
+    if (gpu_tl == 0U || gpu_tl <= state_->completed_gpu_timeline.load(std::memory_order_acquire)) {
+      out_complete = true;
+      return true;
+    }
+    std::uint32_t done = 0U;
+    if (mf_platform_vulkan_uni_poll_timeline_v1(b.fast_queue, gpu_tl, &done) !=
+        MF_BACKEND_SUCCESS) {
+      return false;
+    }
+    out_complete = (done != 0U);
+    if (out_complete) {
+      state_->mark_gpu_timeline_completed(gpu_tl);
+    }
+    return true;
+  }
   const std::uint64_t effective_tl =
       (ticket.timeline != 0U)
           ? ticket.timeline
@@ -1731,7 +2287,6 @@ bool VulkanExecutionRoute::poll_ticket(const VulkanAsyncTicket& ticket,
     out_complete = true;
     return true;
   }
-  auto& b = *state_->backend;
   if (b.api->query_event == nullptr) {
     return false;
   }
@@ -1755,6 +2310,19 @@ bool VulkanExecutionRoute::wait_ticket(const VulkanAsyncTicket& ticket,
   if (ticket.event_handle == 0U) {
     return true;
   }
+  auto& b = *state_->backend;
+  if ((ticket.event_handle & kFastTicketTag) != 0U && b.fast_queue != nullptr) {
+    const std::uint64_t gpu_tl = ticket.event_handle & ~kFastTicketTag;
+    if (gpu_tl == 0U || gpu_tl <= state_->completed_gpu_timeline.load(std::memory_order_acquire)) {
+      return true;
+    }
+    if (mf_platform_vulkan_uni_wait_timeline_v1(b.fast_queue, gpu_tl, timeout_ns) !=
+        MF_BACKEND_SUCCESS) {
+      return false;
+    }
+    state_->mark_gpu_timeline_completed(gpu_tl);
+    return true;
+  }
   const std::uint64_t effective_tl =
       (ticket.timeline != 0U)
           ? ticket.timeline
@@ -1764,7 +2332,6 @@ bool VulkanExecutionRoute::wait_ticket(const VulkanAsyncTicket& ticket,
       effective_tl <= state_->completed_timeline.load(std::memory_order_acquire)) {
     return true;
   }
-  auto& b = *state_->backend;
   if (b.api->wait_event(b.instance, static_cast<mf_backend_event_v1>(ticket.event_handle),
                         timeout_ns) != MF_BACKEND_SUCCESS) {
     return false;
@@ -1780,15 +2347,27 @@ bool VulkanExecutionRoute::synchronize(std::uint64_t timeout_ns) noexcept {
     return false;
   }
   const std::uint64_t target_tl = state_->submitted_timeline.load(std::memory_order_acquire);
+  const std::uint64_t target_gpu_tl =
+      state_->submitted_gpu_timeline.load(std::memory_order_acquire);
   auto& b = *state_->backend;
-  if (b.api->synchronize_queue == nullptr) {
-    return false;
-  }
-  if (b.api->synchronize_queue(b.instance, b.queue, timeout_ns) != MF_BACKEND_SUCCESS) {
-    return false;
+  if (b.fast_queue != nullptr && mf_platform_vulkan_uni_sync_resolved_queue_v1 != nullptr) {
+    if (mf_platform_vulkan_uni_sync_resolved_queue_v1(b.fast_queue, timeout_ns) !=
+        MF_BACKEND_SUCCESS) {
+      return false;
+    }
+  } else {
+    if (b.api->synchronize_queue == nullptr) {
+      return false;
+    }
+    if (b.api->synchronize_queue(b.instance, b.queue, timeout_ns) != MF_BACKEND_SUCCESS) {
+      return false;
+    }
   }
   if (target_tl > 0U) {
     state_->mark_timeline_completed(target_tl);
+  }
+  if (target_gpu_tl > 0U) {
+    state_->mark_gpu_timeline_completed(target_gpu_tl);
   }
   return true;
 }
@@ -1866,13 +2445,9 @@ std::unique_ptr<VulkanLaunch> VulkanExecutionRoute::prepare_launch(
       frame->direct_binding[binding] = 1U;
       frame->skip_writeback[binding] = 1U;
       ++direct_inc;
-      const std::uint32_t access =
-          (roles[binding] == kBindingRoleWrite)
-              ? (binding_is_aliased_with_read(view_addr, bytes, state.read_ssbo_mask, sources,
-                                              buf_ptr, buf_count)
-                     ? MF_BACKEND_ARG_BUFFER_ACCESS_RW
-                     : MF_BACKEND_ARG_BUFFER_ACCESS_WO)
-              : MF_BACKEND_ARG_BUFFER_ACCESS_RO;
+      const std::uint32_t access = (roles[binding] == kBindingRoleWrite)
+                                       ? MF_BACKEND_ARG_BUFFER_ACCESS_WO
+                                       : MF_BACKEND_ARG_BUFFER_ACCESS_RO;
       pack_buffer_arg(frame->packed_args.data() + binding * kPackedArgRecordSize, access,
                       direct_handle, direct_offset, static_cast<std::uint64_t>(bytes));
       continue;
@@ -2044,6 +2619,14 @@ std::shared_ptr<VulkanExecutionRoute> create_vulkan_execution_route() {
   if (api->create_queue(b.instance, b.context, &b.queue) != MF_BACKEND_SUCCESS || b.queue == 0U) {
     return nullptr;
   }
+  if (mf_platform_vulkan_uni_resolve_queue_v1 != nullptr &&
+      mf_platform_vulkan_uni_resolve_pipeline_v1 != nullptr &&
+      mf_platform_vulkan_uni_query_mem_desc_v1 != nullptr &&
+      mf_platform_vulkan_uni_submit_fast_v1 != nullptr &&
+      mf_platform_vulkan_uni_poll_timeline_v1 != nullptr &&
+      mf_platform_vulkan_uni_wait_timeline_v1 != nullptr) {
+    b.fast_queue = mf_platform_vulkan_uni_resolve_queue_v1(b.instance, b.queue);
+  }
   for (std::uint32_t i = 0U; i < SharedBackendOwner::kEventRingSlots; ++i) {
     if (api->create_event(b.instance, b.context, &b.event_ring[i]) != MF_BACKEND_SUCCESS ||
         b.event_ring[i] == 0U) {
@@ -2091,6 +2674,9 @@ std::shared_ptr<VulkanExecutionRoute> create_vulkan_execution_route() {
         std::memset(smapped, 0, static_cast<std::size_t>(b.scalar_arena_bytes));
         b.scalar_arena = smem;
         b.scalar_arena_mapped = static_cast<std::uint8_t*>(smapped);
+        if (b.fast_queue != nullptr && mf_platform_vulkan_uni_query_mem_desc_v1 != nullptr) {
+          (void)mf_platform_vulkan_uni_query_mem_desc_v1(b.instance, smem, &b.scalar_arena_desc);
+        }
       } else {
         api->free_memory(b.instance, smem);
       }
