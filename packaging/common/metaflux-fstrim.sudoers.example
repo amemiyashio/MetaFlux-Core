@@ -1,0 +1,8 @@
+# Narrow optional passwordless sudoers template for MetaFlux post-GC NVMe TRIM.
+# Install to: /etc/sudoers.d/metaflux-fstrim (mode 0440, validated via `visudo -cf`)
+# Or run: sudo bash tools/nix-gc.sh install-fstrim --yes --allow-post-gc-trim
+#
+# Permits ONLY triggering systemd's built-in root-owned idle-priority fstrim.service
+# asynchronously after heavy Nix GC / workspace cleanup (>= 10 GiB reclaimed).
+# Zero shell execution; zero arbitrary arguments.
+%wheel ALL=(root) NOPASSWD: /usr/bin/systemctl start --no-block fstrim.service
