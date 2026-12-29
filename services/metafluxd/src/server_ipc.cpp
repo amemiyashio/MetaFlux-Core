@@ -299,8 +299,56 @@ __attribute__((target("avx2"))) bool is_range_all_zero_avx2(
 }
 
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx512f"))) void copy_avx512_nt(std::uint8_t* dst,
+                                                       const std::uint8_t* src,
+                                                       std::size_t bytes) noexcept {
+  const auto addr = reinterpret_cast<std::uintptr_t>(dst);
+  const std::size_t head = (64U - (addr & static_cast<std::uintptr_t>(63U))) & 63U;
+  if (head >= bytes) {
+    std::memcpy(dst, src, bytes);
+    return;
+  }
+  if (head > 0U) {
+    std::memcpy(dst, src, head);
+    dst += head;
+    src += head;
+    bytes -= head;
+  }
+  std::size_t i = 0U;
+  for (; i + 256U <= bytes; i += 256U) {
+    const __m512i v0 = _mm512_loadu_si512(reinterpret_cast<const void*>(src + i));
+    const __m512i v1 = _mm512_loadu_si512(reinterpret_cast<const void*>(src + i + 64U));
+    const __m512i v2 = _mm512_loadu_si512(reinterpret_cast<const void*>(src + i + 128U));
+    const __m512i v3 = _mm512_loadu_si512(reinterpret_cast<const void*>(src + i + 192U));
+    _mm512_stream_si512(reinterpret_cast<__m512i*>(dst + i), v0);
+    _mm512_stream_si512(reinterpret_cast<__m512i*>(dst + i + 64U), v1);
+    _mm512_stream_si512(reinterpret_cast<__m512i*>(dst + i + 128U), v2);
+    _mm512_stream_si512(reinterpret_cast<__m512i*>(dst + i + 192U), v3);
+  }
+  for (; i + 64U <= bytes; i += 64U) {
+    const __m512i v0 = _mm512_loadu_si512(reinterpret_cast<const void*>(src + i));
+    _mm512_stream_si512(reinterpret_cast<__m512i*>(dst + i), v0);
+  }
+  if (i < bytes) {
+    std::memcpy(dst + i, src + i, bytes - i);
+  }
+  _mm_sfence();
+}
+
 __attribute__((target("avx2"))) void copy_avx2_nt(std::uint8_t* dst, const std::uint8_t* src,
                                                    std::size_t bytes) noexcept {
+  const auto addr = reinterpret_cast<std::uintptr_t>(dst);
+  const std::size_t head = (32U - (addr & static_cast<std::uintptr_t>(31U))) & 31U;
+  if (head >= bytes) {
+    std::memcpy(dst, src, bytes);
+    return;
+  }
+  if (head > 0U) {
+    std::memcpy(dst, src, head);
+    dst += head;
+    src += head;
+    bytes -= head;
+  }
   std::size_t i = 0U;
   for (; i + 128U <= bytes; i += 128U) {
     const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i));
@@ -320,6 +368,18 @@ __attribute__((target("avx2"))) void copy_avx2_nt(std::uint8_t* dst, const std::
     std::memcpy(dst + i, src + i, bytes - i);
   }
   _mm_sfence();
+}
+
+void copy_nt_range(std::uint8_t* dst, const std::uint8_t* src, std::size_t bytes) noexcept {
+  if (cpu_supports_avx512bw()) {
+    copy_avx512_nt(dst, src, bytes);
+    return;
+  }
+  if (cpu_supports_avx2_nt()) {
+    copy_avx2_nt(dst, src, bytes);
+    return;
+  }
+  std::memcpy(dst, src, bytes);
 }
 
 __attribute__((target("avx512f"))) void zero_avx512_nt(std::uint8_t* dst,
@@ -427,7 +487,7 @@ void zero_nt_range(std::uint8_t* dst, std::size_t bytes) noexcept {
     if (task.byte_count > 0U) {
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
       if (task.use_nt_copy) {
-        copy_avx2_nt(task.bytes, task.local_src, static_cast<std::size_t>(task.byte_count));
+        copy_nt_range(task.bytes, task.local_src, static_cast<std::size_t>(task.byte_count));
         return MF_SHARED_SUCCESS;
       }
 #endif
@@ -599,12 +659,12 @@ void PeerCopyPool::copy_local(void* dst, const void* src, std::size_t byte_count
   constexpr std::size_t kNtCopyMinBytes = 16U * 1024U * 1024U;
   bool use_nt_copy = false;
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-  if (byte_count >= kNtCopyMinBytes && cpu_supports_avx2_nt()) {
+  if (byte_count >= kNtCopyMinBytes && (cpu_supports_avx512bw() || cpu_supports_avx2_nt())) {
     const auto dst_addr = reinterpret_cast<std::uintptr_t>(dst_u8);
     const auto src_addr = reinterpret_cast<std::uintptr_t>(src_u8);
     const bool disjoint = (dst_addr >= src_addr) ? ((dst_addr - src_addr) >= byte_count)
                                                  : ((src_addr - dst_addr) >= byte_count);
-    use_nt_copy = disjoint && ((dst_addr & static_cast<std::uintptr_t>(31U)) == 0U);
+    use_nt_copy = disjoint;
   }
 #endif
   std::array<StripeTask, kTotalStripes> tasks{};

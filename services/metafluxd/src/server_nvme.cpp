@@ -406,7 +406,7 @@ bool NvmeTierSupervisor::put_tensor_ordered(std::uint64_t incarnation, std::uint
     bool chunk_compressed = false;
     std::uint8_t chunk_mode = static_cast<std::uint8_t>(nvme_codec::Mode::kRaw);
     if (compress_enabled_) {
-      if (single_chunk && precomp_data != nullptr && precomp_bytes > 0U &&
+      if (chunk_idx == 0U && precomp_data != nullptr && precomp_bytes > 0U &&
           precomp_bytes < chunk_len) {
         write_ptr = precomp_data;
         write_len = precomp_bytes;
@@ -418,7 +418,7 @@ bool NvmeTierSupervisor::put_tensor_ordered(std::uint64_t incarnation, std::uint
             last.ptr = nullptr;
           }
         }
-      } else if (precomp_data == nullptr && !(single_chunk && precomp_attempted) &&
+      } else if (!(chunk_idx == 0U && precomp_attempted) &&
                  chunk_len >= nvme_codec::kMinCompressBytes) {
         std::uint32_t comp_len = 0U;
         if (const void* cptr = try_compress_chunk(bytes + offset, chunk_len, comp_len);
@@ -523,11 +523,19 @@ bool NvmeTierSupervisor::get_tensor(std::uint64_t incarnation, std::uint64_t ses
     }
     const mf_kv_key_v1 key =
         make_tensor_chunk_key(incarnation, session_id, object_id, generation, chunk_idx);
+    const bool is_last_chunk = (offset + chunk_len >= byte_count);
     std::uint32_t got_len = 0U;
-    if (single_chunk && compress_enabled_ && hint_stored_bytes > 0U &&
-        hint_stored_bytes < chunk_len) {
+    std::uint32_t effective_hint = single_chunk ? hint_stored_bytes : 0U;
+    if (!single_chunk && compress_enabled_) {
+      std::uint32_t chunk_stored = 0U;
+      if (mf_kvstore_contains(store, &key, &chunk_stored) != 0 && chunk_stored > 0U &&
+          chunk_stored < chunk_len) {
+        effective_hint = chunk_stored;
+      }
+    }
+    if (compress_enabled_ && effective_hint > 0U && effective_hint < chunk_len) {
       const std::uint64_t aligned_hint =
-          nvme_codec::detail::align_up_u64(hint_stored_bytes, nvme_codec::kAlign4K);
+          nvme_codec::detail::align_up_u64(effective_hint, nvme_codec::kAlign4K);
       const bool can_inplace =
           ((reinterpret_cast<std::uintptr_t>(bytes + offset) &
             (nvme_codec::kAlign4K - 1U)) == 0U) &&
@@ -536,16 +544,18 @@ bool NvmeTierSupervisor::get_tensor(std::uint64_t incarnation, std::uint64_t ses
           ((chunk_len - aligned_hint) >= nvme_codec::kChunkBytes * 2U);
       if (can_inplace) {
         // Zero-CompSlab in-place compressed read: DMA stored_bytes into the tail of the
-        // caller's 4 KiB-aligned L2 slab, release DMA-active accounting immediately, then
-        // decompress forward in-place (stage_if_overlap handles the final <= 128 KiB tail).
+        // caller's 4 KiB-aligned L2 slab, release DMA-active accounting on the final chunk,
+        // then decompress forward in-place (stage_if_overlap handles the final <= 128 KiB tail).
         const std::uint64_t shift = chunk_len - aligned_hint;
         if (mf_kvstore_get_aligned(store, &key, bytes + offset + shift,
                                    static_cast<std::uint32_t>(aligned_hint),
                                    &got_len) != MF_KV_OK ||
-            got_len != hint_stored_bytes) {
+            got_len != effective_hint) {
           return false;
         }
-        dma_guard.fire();
+        if (is_last_chunk) {
+          dma_guard.fire();
+        }
         std::uint8_t hdr_mode = static_cast<std::uint8_t>(nvme_codec::Mode::kRaw);
         if (__builtin_expect(mode_stats_enabled_ && codec_mode_stats_ != nullptr &&
                                  got_len >= sizeof(nvme_codec::Header),
@@ -579,16 +589,18 @@ bool NvmeTierSupervisor::get_tensor(std::uint64_t incarnation, std::uint64_t ses
       }
       // Fallback for tiny savings (< 128 KiB) or unaligned destination.
       nvme_codec::CompSlab& slab = thread_local_comp_slab();
-      if (!slab.ensure(hint_stored_bytes)) {
+      if (!slab.ensure(effective_hint)) {
         return false;
       }
       if (mf_kvstore_get_aligned(store, &key, slab.data(),
                                  static_cast<std::uint32_t>(slab.capacity()),
                                  &got_len) != MF_KV_OK ||
-          got_len != hint_stored_bytes) {
+          got_len != effective_hint) {
         return false;
       }
-      dma_guard.fire();
+      if (is_last_chunk) {
+        dma_guard.fire();
+      }
       std::uint8_t hdr_mode = static_cast<std::uint8_t>(nvme_codec::Mode::kRaw);
       if (__builtin_expect(mode_stats_enabled_ && codec_mode_stats_ != nullptr &&
                                got_len >= sizeof(nvme_codec::Header),

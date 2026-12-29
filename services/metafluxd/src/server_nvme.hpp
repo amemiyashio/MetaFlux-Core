@@ -24,6 +24,8 @@ struct NvmeTierPolicy {
  * or METAFLUX_NVME_HTTP_PORT is configured; zero cost when disabled. */
 class NvmeTierSupervisor {
  public:
+  static constexpr std::uint64_t kTensorChunkBytes = UINT64_C(32) * UINT64_C(1024) * UINT64_C(1024);
+
   NvmeTierSupervisor();
   ~NvmeTierSupervisor();
 

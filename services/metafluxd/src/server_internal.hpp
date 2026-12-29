@@ -1002,6 +1002,10 @@ private:
   std::condition_variable cv_worker_;
   std::condition_variable cv_session_;
   std::size_t session_waiters_ = 0U;
+  std::size_t queued_count_ = 0U;
+  std::size_t writing_count_ = 0U;
+  std::uint64_t pending_bytes_ = 0U;
+  std::size_t high_water_slot_ = 0U;
   std::mutex reserve_mu_;
   std::condition_variable reserve_cv_;
   std::uint64_t next_dispatch_seq_ = 0U;
@@ -1011,6 +1015,15 @@ private:
   bool stop_ = false;
   std::array<SpillSlot, kMaxSlots> slots_{};
   std::array<std::thread, kWorkerCount> workers_{};
+
+  void shrink_high_water_locked() noexcept {
+    while (high_water_slot_ > 0U && slots_[high_water_slot_ - 1U].state == SpillState::kEmpty) {
+      --high_water_slot_;
+    }
+  }
+  void release_pending_bytes_locked(std::uint64_t bytes) noexcept {
+    pending_bytes_ = (pending_bytes_ >= bytes) ? (pending_bytes_ - bytes) : 0U;
+  }
 };
 
 // Split 2nd-order + 1st-order context-tagged launch-group Markov predictor

@@ -144,7 +144,7 @@ bool L2SlabPool::acquire(std::uint64_t aligned_bytes, Entry& out) noexcept {
   }
   out = std::move(it->second.back());
   it->second.pop_back();
-  if (it->second.empty()) {
+  if (it->second.empty() && buckets_.size() > 64U) {
     buckets_.erase(it);
   }
   cached_bytes_ = (cached_bytes_ >= aligned_bytes) ? (cached_bytes_ - aligned_bytes) : 0U;
@@ -183,18 +183,16 @@ void L2SlabPool::clear() noexcept {
 void L2SlabPool::trim_to_budget(std::uint64_t incoming_bytes) noexcept {
   while ((cached_bytes_ + incoming_bytes > max_bytes_ ||
           (incoming_bytes > 0U && cached_entries_ >= max_entries_)) &&
-         !buckets_.empty()) {
+         cached_entries_ > 0U) {
     auto best_bucket = buckets_.end();
-    std::size_t best_idx = 0U;
     std::uint64_t best_seq = std::numeric_limits<std::uint64_t>::max();
+    // recycle() pushes monotonically increasing lru_seq to the back and acquire()
+    // pops from the back, so vec.front() is always the oldest entry in each bucket.
     for (auto it = buckets_.begin(); it != buckets_.end(); ++it) {
       const auto& vec = it->second;
-      for (std::size_t i = 0U; i < vec.size(); ++i) {
-        if (vec[i].lru_seq < best_seq) {
-          best_seq = vec[i].lru_seq;
-          best_bucket = it;
-          best_idx = i;
-        }
+      if (!vec.empty() && vec.front().lru_seq < best_seq) {
+        best_seq = vec.front().lru_seq;
+        best_bucket = it;
       }
     }
     if (best_bucket == buckets_.end()) {
@@ -202,8 +200,8 @@ void L2SlabPool::trim_to_budget(std::uint64_t incoming_bytes) noexcept {
     }
     const std::uint64_t victim_bytes = best_bucket->first;
     auto& vec = best_bucket->second;
-    vec.erase(vec.begin() + static_cast<std::ptrdiff_t>(best_idx));
-    if (vec.empty()) {
+    vec.erase(vec.begin());
+    if (vec.empty() && buckets_.size() > 64U) {
       buckets_.erase(best_bucket);
     }
     cached_bytes_ = (cached_bytes_ >= victim_bytes) ? (cached_bytes_ - victim_bytes) : 0U;
@@ -1006,6 +1004,10 @@ void NvmeSpiller::clear_remaining_slots() noexcept {
   active_slots_.store(0U, std::memory_order_release);
   completed_slots_.store(0U, std::memory_order_release);
   active_bytes_.store(0U, std::memory_order_release);
+  queued_count_ = 0U;
+  writing_count_ = 0U;
+  pending_bytes_ = 0U;
+  high_water_slot_ = 0U;
   running_ = false;
   stop_ = false;
 }
@@ -1027,7 +1029,7 @@ bool NvmeSpiller::enqueue(std::uint64_t object_id, std::uint32_t generation,
       return false;
     }
     std::size_t free_idx = kMaxSlots;
-    for (std::size_t i = 0U; i < max_slots_; ++i) {
+    for (std::size_t i = 0U; i < high_water_slot_; ++i) {
       const SpillSlot& s = slots_[i];
       if (s.state == SpillState::kEmpty) {
         if (free_idx == kMaxSlots) {
@@ -1036,6 +1038,9 @@ bool NvmeSpiller::enqueue(std::uint64_t object_id, std::uint32_t generation,
       } else if (s.object_id == object_id && s.object_generation == generation) {
         return false;
       }
+    }
+    if (free_idx == kMaxSlots && high_water_slot_ < max_slots_) {
+      free_idx = high_water_slot_;
     }
     if (free_idx >= max_slots_) {
       return false;
@@ -1049,6 +1054,11 @@ bool NvmeSpiller::enqueue(std::uint64_t object_id, std::uint32_t generation,
     slot.borrowed = false;
     slot.raw_src_ptr = entry.slab.data();
     slot.entry = std::move(entry);
+    ++queued_count_;
+    pending_bytes_ += logical_bytes;
+    if (free_idx + 1U > high_water_slot_) {
+      high_water_slot_ = free_idx + 1U;
+    }
     active_bytes_.store(active_bytes_.load(std::memory_order_relaxed) + logical_bytes,
                         std::memory_order_release);
     new_active = active_slots_.fetch_add(1U, std::memory_order_release) + 1U;
@@ -1079,7 +1089,7 @@ bool NvmeSpiller::enqueue_writeback(std::uint64_t object_id, std::uint32_t gener
       return false;
     }
     std::size_t free_idx = kMaxSlots;
-    for (std::size_t i = 0U; i < max_slots_; ++i) {
+    for (std::size_t i = 0U; i < high_water_slot_; ++i) {
       const SpillSlot& s = slots_[i];
       if (s.state == SpillState::kEmpty) {
         if (free_idx == kMaxSlots) {
@@ -1088,6 +1098,9 @@ bool NvmeSpiller::enqueue_writeback(std::uint64_t object_id, std::uint32_t gener
       } else if (s.object_id == object_id && s.object_generation == generation) {
         return false;
       }
+    }
+    if (free_idx == kMaxSlots && high_water_slot_ < max_slots_) {
+      free_idx = high_water_slot_;
     }
     if (free_idx >= max_slots_) {
       return false;
@@ -1101,6 +1114,11 @@ bool NvmeSpiller::enqueue_writeback(std::uint64_t object_id, std::uint32_t gener
     slot.borrowed = true;
     slot.raw_src_ptr = raw_src_ptr;
     slot.entry.reset();
+    ++queued_count_;
+    pending_bytes_ += logical_bytes;
+    if (free_idx + 1U > high_water_slot_) {
+      high_water_slot_ = free_idx + 1U;
+    }
     active_bytes_.store(active_bytes_.load(std::memory_order_relaxed) + logical_bytes,
                         std::memory_order_release);
     new_active = active_slots_.fetch_add(1U, std::memory_order_release) + 1U;
@@ -1126,7 +1144,7 @@ bool NvmeSpiller::promote_borrowed_to_evict(std::uint64_t object_id, std::uint32
     return false;
   }
   std::lock_guard<std::mutex> lock(mu_);
-  for (std::size_t i = 0U; i < max_slots_; ++i) {
+  for (std::size_t i = 0U; i < high_water_slot_; ++i) {
     SpillSlot& s = slots_[i];
     if (s.state == SpillState::kEmpty || !s.borrowed || s.object_id != object_id ||
         s.object_generation != generation) {
@@ -1160,6 +1178,7 @@ bool NvmeSpiller::promote_borrowed_to_evict(std::uint64_t object_id, std::uint32
     s.enqueue_seq = 0U;
     s.borrowed = false;
     s.raw_src_ptr = nullptr;
+    shrink_high_water_locked();
     release_active_bytes_locked(freed_bytes);
     completed_slots_.fetch_sub(1U, std::memory_order_release);
     active_slots_.fetch_sub(1U, std::memory_order_release);
@@ -1175,7 +1194,7 @@ void NvmeSpiller::reap_completed(std::array<CompletedSpill, kMaxSlots>& out_comp
     return;
   }
   std::lock_guard<std::mutex> lock(mu_);
-  for (std::size_t i = 0U; i < max_slots_; ++i) {
+  for (std::size_t i = 0U; i < high_water_slot_; ++i) {
     SpillSlot& s = slots_[i];
     if (s.state == SpillState::kDone || s.state == SpillState::kFailed) {
       const std::uint64_t freed_bytes = s.logical_bytes;
@@ -1204,6 +1223,7 @@ void NvmeSpiller::reap_completed(std::array<CompletedSpill, kMaxSlots>& out_comp
       active_slots_.fetch_sub(1U, std::memory_order_release);
     }
   }
+  shrink_high_water_locked();
 }
 
 bool NvmeSpiller::wait_one_completed(CompletedSpill& out_completed,
@@ -1214,9 +1234,12 @@ bool NvmeSpiller::wait_one_completed(CompletedSpill& out_completed,
   }
   std::unique_lock<std::mutex> lock(mu_);
   auto find_completed = [this]() -> std::size_t {
+    if (completed_slots_.load(std::memory_order_relaxed) == 0U) {
+      return kMaxSlots;
+    }
     std::size_t best = kMaxSlots;
     std::uint64_t best_seq = std::numeric_limits<std::uint64_t>::max();
-    for (std::size_t i = 0U; i < max_slots_; ++i) {
+    for (std::size_t i = 0U; i < high_water_slot_; ++i) {
       const SpillSlot& s = slots_[i];
       if ((s.state == SpillState::kDone || s.state == SpillState::kFailed) &&
           s.enqueue_seq < best_seq) {
@@ -1227,13 +1250,7 @@ bool NvmeSpiller::wait_one_completed(CompletedSpill& out_completed,
     return best;
   };
   auto has_pending_work = [this]() -> bool {
-    for (std::size_t i = 0U; i < max_slots_; ++i) {
-      if (slots_[i].state == SpillState::kWriting ||
-          (!stop_ && slots_[i].state == SpillState::kQueued)) {
-        return true;
-      }
-    }
-    return false;
+    return writing_count_ > 0U || (!stop_ && queued_count_ > 0U);
   };
 
   std::size_t idx = find_completed();
@@ -1250,7 +1267,9 @@ bool NvmeSpiller::wait_one_completed(CompletedSpill& out_completed,
     {
       SpillWaiterGuard waiter_guard(&spill_waiter_active_, &cv_worker_, &reserve_mu_, &reserve_cv_);
       ++session_waiters_;
-      cv_session_.wait(lock, [&]() { return find_completed() < max_slots_ || !has_pending_work(); });
+      cv_session_.wait(lock, [&]() {
+        return completed_slots_.load(std::memory_order_relaxed) > 0U || !has_pending_work();
+      });
       --session_waiters_;
     }
     wait_ns_.fetch_add(monotonic_time_ns() - wait_t0, std::memory_order_relaxed);
@@ -1277,6 +1296,7 @@ bool NvmeSpiller::wait_one_completed(CompletedSpill& out_completed,
   s.enqueue_seq = 0U;
   s.borrowed = false;
   s.raw_src_ptr = nullptr;
+  shrink_high_water_locked();
   release_active_bytes_locked(freed_bytes);
   completed_slots_.fetch_sub(1U, std::memory_order_release);
   active_slots_.fetch_sub(1U, std::memory_order_release);
@@ -1298,7 +1318,7 @@ bool NvmeSpiller::reclaim_object(std::uint64_t object_id, std::uint32_t generati
     return false;
   }
   std::unique_lock<std::mutex> lock(mu_);
-  for (std::size_t i = 0U; i < max_slots_; ++i) {
+  for (std::size_t i = 0U; i < high_water_slot_; ++i) {
     SpillSlot& s = slots_[i];
     if (s.state == SpillState::kEmpty || s.object_id != object_id ||
         s.object_generation != generation) {
@@ -1318,6 +1338,11 @@ bool NvmeSpiller::reclaim_object(std::uint64_t object_id, std::uint32_t generati
       s.enqueue_seq = 0U;
       s.borrowed = false;
       s.raw_src_ptr = nullptr;
+      if (queued_count_ > 0U) {
+        --queued_count_;
+      }
+      release_pending_bytes_locked(freed_bytes);
+      shrink_high_water_locked();
       release_active_bytes_locked(freed_bytes);
       active_slots_.fetch_sub(1U, std::memory_order_release);
       return true;
@@ -1368,6 +1393,7 @@ bool NvmeSpiller::reclaim_object(std::uint64_t object_id, std::uint32_t generati
     s.enqueue_seq = 0U;
     s.borrowed = false;
     s.raw_src_ptr = nullptr;
+    shrink_high_water_locked();
     release_active_bytes_locked(freed_bytes);
     completed_slots_.fetch_sub(1U, std::memory_order_release);
     active_slots_.fetch_sub(1U, std::memory_order_release);
@@ -1389,7 +1415,7 @@ bool NvmeSpiller::wait_borrowed_complete(std::uint64_t object_id, std::uint32_t 
     return false;
   }
   std::unique_lock<std::mutex> lock(mu_);
-  for (std::size_t i = 0U; i < max_slots_; ++i) {
+  for (std::size_t i = 0U; i < high_water_slot_; ++i) {
     SpillSlot& s = slots_[i];
     if (s.state == SpillState::kEmpty || s.object_id != object_id ||
         s.object_generation != generation) {
@@ -1409,6 +1435,11 @@ bool NvmeSpiller::wait_borrowed_complete(std::uint64_t object_id, std::uint32_t 
       s.enqueue_seq = 0U;
       s.borrowed = false;
       s.raw_src_ptr = nullptr;
+      if (queued_count_ > 0U) {
+        --queued_count_;
+      }
+      release_pending_bytes_locked(freed_bytes);
+      shrink_high_water_locked();
       release_active_bytes_locked(freed_bytes);
       active_slots_.fetch_sub(1U, std::memory_order_release);
       return true;
@@ -1445,6 +1476,7 @@ bool NvmeSpiller::wait_borrowed_complete(std::uint64_t object_id, std::uint32_t 
     s.enqueue_seq = 0U;
     s.borrowed = false;
     s.raw_src_ptr = nullptr;
+    shrink_high_water_locked();
     release_active_bytes_locked(freed_bytes);
     completed_slots_.fetch_sub(1U, std::memory_order_release);
     active_slots_.fetch_sub(1U, std::memory_order_release);
@@ -1467,21 +1499,12 @@ void NvmeSpiller::worker_loop() noexcept {
         if (stop_) {
           return true;
         }
-        std::size_t queued = 0U;
-        std::size_t writing = 0U;
-        std::uint64_t pending_bytes = 0U;
-        for (std::size_t i = 0U; i < max_slots_; ++i) {
-          if (slots_[i].state == SpillState::kQueued) {
-            ++queued;
-            pending_bytes += slots_[i].logical_bytes;
-          } else if (slots_[i].state == SpillState::kWriting) {
-            ++writing;
-            pending_bytes += slots_[i].logical_bytes;
-          }
-        }
+        const std::size_t queued = queued_count_;
         if (queued == 0U) {
           return false;
         }
+        const std::size_t writing = writing_count_;
+        const std::uint64_t pending_bytes = pending_bytes_;
         // Dynamic Kyber write pacing: unleash full max_active_writers_ (default 6U) on pure
         // cold-load; step up from 2 -> 3 writers while prefetch_reading is active only once
         // pending_bytes >= 256 MiB (avoiding read starvation on small 8-15 tensor backlogs
@@ -1553,7 +1576,7 @@ void NvmeSpiller::worker_loop() noexcept {
         return;
       }
       std::uint64_t best_seq = std::numeric_limits<std::uint64_t>::max();
-      for (std::size_t i = 0U; i < max_slots_; ++i) {
+      for (std::size_t i = 0U; i < high_water_slot_; ++i) {
         if (slots_[i].state == SpillState::kQueued && slots_[i].enqueue_seq < best_seq) {
           best_seq = slots_[i].enqueue_seq;
           chosen = i;
@@ -1564,19 +1587,25 @@ void NvmeSpiller::worker_loop() noexcept {
       }
       SpillSlot& slot = slots_[chosen];
       slot.state = SpillState::kWriting;
+      if (queued_count_ > 0U) {
+        --queued_count_;
+      }
+      ++writing_count_;
       obj_id = slot.object_id;
       obj_gen = slot.object_generation;
       src_ptr = slot.raw_src_ptr;
       logical_bytes = slot.logical_bytes;
       my_seq = next_dispatch_seq_++;
     }
-    // Compress in FULL PARALLEL across all 6 writer threads BEFORE waiting on reserve_mu_!
+    // Compress chunk 0 in FULL PARALLEL across all 6 writer threads BEFORE waiting on reserve_mu_!
     std::uint32_t precomp_bytes = 0U;
     const void* precomp_ptr = nullptr;
     bool precomp_attempted = false;
     if (supervisor_ != nullptr && src_ptr != nullptr && logical_bytes > 0U &&
         supervisor_->compress_enabled()) {
-      precomp_ptr = supervisor_->try_compress_chunk(src_ptr, logical_bytes, precomp_bytes);
+      const std::uint64_t precomp_len =
+          std::min<std::uint64_t>(logical_bytes, NvmeTierSupervisor::kTensorChunkBytes);
+      precomp_ptr = supervisor_->try_compress_chunk(src_ptr, precomp_len, precomp_bytes);
       precomp_attempted = true;
     }
     // Serialize Phase 1 LBA reservation strictly by my_seq with ZERO locks held across
@@ -1663,12 +1692,12 @@ void NvmeSpiller::worker_loop() noexcept {
       std::lock_guard<std::mutex> lock(mu_);
       slots_[chosen].stored_bytes = ok ? stored_bytes : 0U;
       slots_[chosen].state = ok ? SpillState::kDone : SpillState::kFailed;
-      completed_slots_.fetch_add(1U, std::memory_order_release);
-      for (std::size_t i = 0U; i < max_slots_; ++i) {
-        if (slots_[i].state == SpillState::kQueued) {
-          ++remaining_queued;
-        }
+      if (writing_count_ > 0U) {
+        --writing_count_;
       }
+      release_pending_bytes_locked(logical_bytes);
+      completed_slots_.fetch_add(1U, std::memory_order_release);
+      remaining_queued = queued_count_;
       notify_session = (session_waiters_ > 0U);
     }
     if (remaining_queued >= 2U) {
@@ -1941,6 +1970,57 @@ mf_shared_status_v1 Session::retire_completed_gpu_launches(bool wait_all) noexce
   }
   if (wait_all) {
     flush_gpu_batch_if_dirty();
+    // Single newest-ticket wait fast path: waiting once on the newest FIFO GPU ticket
+    // retires all N in-flight launches in 1 Vulkan fence wait and <= 2 HPET clock reads
+    // instead of N fence waits + 2N HPET stalls. On timeout/error, fall through to the
+    // front-to-back loop for exact per-launch error attribution and partial retirement.
+    std::size_t newest_gpu_idx = in_flight_launches_.size();
+    for (std::size_t i = in_flight_launches_.size(); i > 0U; --i) {
+      if (in_flight_launches_[i - 1U].async_ticket != 0U) {
+        newest_gpu_idx = i - 1U;
+        break;
+      }
+    }
+    if (newest_gpu_idx < in_flight_launches_.size()) {
+      const std::uint64_t newest_ticket = in_flight_launches_[newest_gpu_idx].async_ticket;
+      const std::uint64_t rt0 = nvme_tier_enabled_ ? monotonic_time_ns() : UINT64_C(0);
+      const mf_shared_status_v1 wst =
+          runtime_session_.wait_launch(newest_ticket, kGpuLaunchWaitTimeoutNs);
+      if (nvme_tier_enabled_) {
+        tier_stats_.retire_wait_ns += monotonic_time_ns() - rt0;
+      }
+      if (wst == MF_SHARED_SUCCESS) {
+        for (std::size_t i = 0U; i <= newest_gpu_idx; ++i) {
+          in_flight_launches_[i].async_ticket = 0U;
+        }
+      }
+    }
+  } else {
+    // Non-blocking batch poll fast path: when >= 4 flushed GPU launches are pending,
+    // probe the newest flushed ticket once so an already-finished batch retires in 1 query.
+    std::size_t flushed_gpu_count = 0U;
+    std::size_t last_flushed_gpu_idx = in_flight_launches_.size();
+    for (std::size_t i = 0U; i < in_flight_launches_.size(); ++i) {
+      const auto& entry = in_flight_launches_[i];
+      if (entry.async_ticket == 0U) {
+        continue;
+      }
+      if (!entry.flushed) {
+        break;
+      }
+      ++flushed_gpu_count;
+      last_flushed_gpu_idx = i;
+    }
+    if (flushed_gpu_count >= 4U && last_flushed_gpu_idx < in_flight_launches_.size()) {
+      bool all_done = false;
+      const mf_shared_status_v1 pst = runtime_session_.poll_launch(
+          in_flight_launches_[last_flushed_gpu_idx].async_ticket, all_done);
+      if (pst == MF_SHARED_SUCCESS && all_done) {
+        for (std::size_t i = 0U; i <= last_flushed_gpu_idx; ++i) {
+          in_flight_launches_[i].async_ticket = 0U;
+        }
+      }
+    }
   }
   std::uint64_t retired_count = 0U;
   std::uint64_t min_start_ns = UINT64_MAX;
@@ -2128,6 +2208,22 @@ void Session::synchronize_in_flight_launches() noexcept {
     return;
   }
   flush_gpu_batch_if_dirty();
+  std::size_t newest_gpu_idx = in_flight_launches_.size();
+  for (std::size_t i = in_flight_launches_.size(); i > 0U; --i) {
+    if (in_flight_launches_[i - 1U].async_ticket != 0U) {
+      newest_gpu_idx = i - 1U;
+      break;
+    }
+  }
+  if (newest_gpu_idx < in_flight_launches_.size()) {
+    const std::uint64_t newest_ticket = in_flight_launches_[newest_gpu_idx].async_ticket;
+    if (runtime_session_.wait_launch(newest_ticket, kGpuLaunchWaitTimeoutNs) ==
+        MF_SHARED_SUCCESS) {
+      for (std::size_t i = 0U; i <= newest_gpu_idx; ++i) {
+        in_flight_launches_[i].async_ticket = 0U;
+      }
+    }
+  }
   for (auto& entry : in_flight_launches_) {
     if (entry.async_ticket != 0U) {
       const mf_shared_status_v1 wst =
