@@ -1511,6 +1511,7 @@ bool VulkanExecutionRoute::submit_async_with_bda_table(
   }
 
   // launch_mutex is held here and by all buffer-map mutators (allocate/register/free).
+  State::MappedBuffer last_direct{};
   {
     for (std::uint32_t binding = 0U; binding < arg_count; ++binding) {
       const std::uint8_t source = sources[binding];
@@ -1552,7 +1553,8 @@ bool VulkanExecutionRoute::submit_async_with_bda_table(
         pack_scalar_arg(packed_args.data() + binding * kPackedArgRecordSize, expected_sz, val);
         mf_backend_memory_v1 direct_handle = 0U;
         std::uint64_t direct_offset = 0U;
-        if (state_->find_direct_buffer_locked(view_addr, bytes, direct_handle, direct_offset)) {
+        if (state_->find_direct_buffer_locked(view_addr, bytes, direct_handle, direct_offset,
+                                              &last_direct)) {
           ++direct_inc;
         } else {
           ++staged_inc;
@@ -1561,7 +1563,8 @@ bool VulkanExecutionRoute::submit_async_with_bda_table(
       }
       mf_backend_memory_v1 direct_handle = 0U;
       std::uint64_t direct_offset = 0U;
-      if (state_->find_direct_buffer_locked(view_addr, bytes, direct_handle, direct_offset)) {
+      if (state_->find_direct_buffer_locked(view_addr, bytes, direct_handle, direct_offset,
+                                            &last_direct)) {
         const std::uint32_t access =
             (roles[binding] == kBindingRoleWrite)
                 ? (binding_is_aliased_with_read(binding, arg_count, roles, sources, push_mask,
