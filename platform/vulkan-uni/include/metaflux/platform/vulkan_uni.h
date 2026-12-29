@@ -83,6 +83,11 @@ typedef struct mf_vulkan_uni_fast_dispatch_v1 {
   uint32_t flags;
 } mf_vulkan_uni_fast_dispatch_v1;
 
+typedef struct mf_vulkan_uni_fast_batch_item_v1 {
+  const void* resolved_pipeline;
+  mf_vulkan_uni_fast_dispatch_v1 dispatch;
+} mf_vulkan_uni_fast_batch_item_v1;
+
 /* Resolve internal pointers owned by live Vulkan-Uni handles. Returned pointers
  * stay valid until the corresponding queue/module is destroyed. */
 void* mf_platform_vulkan_uni_resolve_queue_v1(mf_backend_instance_v1 instance,
@@ -97,6 +102,21 @@ mf_backend_status_v1 mf_platform_vulkan_uni_query_mem_desc_v1(
 mf_backend_status_v1 mf_platform_vulkan_uni_submit_fast_v1(
     void* resolved_queue, const void* resolved_pipeline,
     const mf_vulkan_uni_fast_dispatch_v1* dispatch, uint64_t* out_timeline);
+/* Lock-amortized batched multi-dispatch fast submit: acquires the queue lock once
+ * for all item_count dispatches and writes each item's GPU timeline into out_timelines
+ * (when non-NULL). */
+mf_backend_status_v1 mf_platform_vulkan_uni_submit_batch_fast_v1(
+    void* resolved_queue, const mf_vulkan_uni_fast_batch_item_v1* items, uint32_t item_count,
+    uint64_t* out_timelines);
+/* Scoped lock-amortized fast-submit pair: caller acquires the queue lock once via
+ * begin_batch_fast_v1, submits 1..N dispatches via submit_fast_locked_v1 on the SAME
+ * thread (with no intervening wait/flush/sync on this queue), and releases via
+ * end_batch_fast_v1. */
+void mf_platform_vulkan_uni_begin_batch_fast_v1(void* resolved_queue);
+mf_backend_status_v1 mf_platform_vulkan_uni_submit_fast_locked_v1(
+    void* resolved_queue, const void* resolved_pipeline,
+    const mf_vulkan_uni_fast_dispatch_v1* dispatch, uint64_t* out_timeline);
+void mf_platform_vulkan_uni_end_batch_fast_v1(void* resolved_queue);
 mf_backend_status_v1 mf_platform_vulkan_uni_poll_timeline_v1(void* resolved_queue,
                                                              uint64_t timeline,
                                                              uint32_t* out_complete);

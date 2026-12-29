@@ -1266,6 +1266,93 @@ void run_tier_roundtrip(const mf_backend_api_v1* api, const mf_backend_vulkan_un
     api->free_memory(inst, d_af_acc);
   }
 
+  // 10k. Batched multi-dispatch fast submit (submit_batch_fast_v1) + scoped begin/end batch
+  // (begin_batch_fast_v1 / submit_fast_locked_v1 / end_batch_fast_v1) across dependent WAW/RAW
+  // dispatches and batch_limit_ rollover under VK_LAYER_VALIDATE_SYNC=1.
+  {
+    void* fast_q = mf_platform_vulkan_uni_resolve_queue_v1(inst, q);
+    const void* fast_pl = mf_platform_vulkan_uni_resolve_pipeline_v1(inst, mod);
+    assert(fast_q != nullptr && fast_pl != nullptr);
+
+    std::vector<std::uint32_t> h_init(kN, 7U), h_delta(kN, 2U), h_chk(kN, 0U);
+    mf_backend_memory_v1 d_b_acc = 0U, d_b_inc = 0U;
+    assert(api->allocate_memory(inst, ctx, kBytes, 256U, &d_b_acc) == MF_BACKEND_SUCCESS);
+    assert(api->allocate_memory(inst, ctx, kBytes, 256U, &d_b_inc) == MF_BACKEND_SUCCESS);
+    cpy.flags = MF_BACKEND_COPY_FLAG_HOST_SOURCE;
+    cpy.byte_count = kBytes;
+    cpy.destination = d_b_acc;
+    cpy.source = reinterpret_cast<std::uintptr_t>(h_init.data());
+    assert(api->copy(inst, q, &cpy, 0U) == MF_BACKEND_SUCCESS);
+    cpy.destination = d_b_inc;
+    cpy.source = reinterpret_cast<std::uintptr_t>(h_delta.data());
+    assert(api->copy(inst, q, &cpy, 0U) == MF_BACKEND_SUCCESS);
+
+    mf_vulkan_uni_mem_desc_v1 desc_acc{}, desc_inc{};
+    assert(mf_platform_vulkan_uni_query_mem_desc_v1(inst, d_b_acc, &desc_acc) == MF_BACKEND_SUCCESS);
+    assert(mf_platform_vulkan_uni_query_mem_desc_v1(inst, d_b_inc, &desc_inc) == MF_BACKEND_SUCCESS);
+
+    // Packed push constants: [dst_bda, a_bda, b_bda, count] = 28 bytes (matching BDA add kernel).
+    alignas(8) std::array<std::uint8_t, 32U> pc_bytes{};
+    std::memcpy(pc_bytes.data() + 0U, &desc_acc.bda, 8U);
+    std::memcpy(pc_bytes.data() + 8U, &desc_acc.bda, 8U);
+    std::memcpy(pc_bytes.data() + 16U, &desc_inc.bda, 8U);
+    const std::uint32_t count_val = kN;
+    std::memcpy(pc_bytes.data() + 24U, &count_val, 4U);
+
+    const std::array<mf_vulkan_uni_hazard_range_v1, 2U> rh{{
+        {d_b_acc, 0U, 0U},
+        {d_b_inc, 0U, 0U},
+    }};
+    const mf_vulkan_uni_hazard_range_v1 wh{d_b_acc, 0U, 0U};
+
+    // (a) submit_batch_fast_v1 with 600 items (crosses default 512 batch_limit_ mid-batch!).
+    constexpr std::uint32_t kBatchItems = 600U;
+    std::vector<mf_vulkan_uni_fast_batch_item_v1> items(kBatchItems);
+    std::vector<std::uint64_t> tls(kBatchItems, 0U);
+    for (std::uint32_t i = 0U; i < kBatchItems; ++i) {
+      items[i].resolved_pipeline = fast_pl;
+      items[i].dispatch.ssbo_bindings = nullptr;
+      items[i].dispatch.ssbo_count = 0U;
+      items[i].dispatch.push_bytes = pc_bytes.data();
+      items[i].dispatch.push_size = 28U;
+      items[i].dispatch.read_hazards = rh.data();
+      items[i].dispatch.read_hazard_count = 2U;
+      items[i].dispatch.write_hazards = &wh;
+      items[i].dispatch.write_hazard_count = 1U;
+      items[i].dispatch.grid[0] = (kN + 63U) / 64U;
+      items[i].dispatch.grid[1] = 1U;
+      items[i].dispatch.grid[2] = 1U;
+      items[i].dispatch.flags = 0U;
+    }
+    assert(mf_platform_vulkan_uni_submit_batch_fast_v1(fast_q, items.data(), kBatchItems,
+                                                       tls.data()) == MF_BACKEND_SUCCESS);
+    assert(tls.front() > 0U && tls.back() >= tls.front());
+
+    // (b) Scoped begin_batch_fast_v1 / submit_fast_locked_v1 / end_batch_fast_v1 (64 items).
+    constexpr std::uint32_t kScopedItems = 64U;
+    std::uint64_t last_tl = 0U;
+    mf_platform_vulkan_uni_begin_batch_fast_v1(fast_q);
+    for (std::uint32_t i = 0U; i < kScopedItems; ++i) {
+      assert(mf_platform_vulkan_uni_submit_fast_locked_v1(fast_q, fast_pl, &items[0].dispatch,
+                                                          &last_tl) == MF_BACKEND_SUCCESS);
+    }
+    mf_platform_vulkan_uni_end_batch_fast_v1(fast_q);
+    assert(last_tl >= tls.back());
+    assert(mf_platform_vulkan_uni_sync_resolved_queue_v1(fast_q, UINT64_C(5000000000)) ==
+           MF_BACKEND_SUCCESS);
+
+    cpy.flags = MF_BACKEND_COPY_FLAG_HOST_DESTINATION;
+    cpy.source = d_b_acc;
+    cpy.destination = reinterpret_cast<std::uintptr_t>(h_chk.data());
+    assert(api->copy(inst, q, &cpy, 0U) == MF_BACKEND_SUCCESS);
+    const std::uint32_t expected = 7U + (kBatchItems + kScopedItems) * 2U;
+    for (std::uint32_t i = 0U; i < kN; ++i) {
+      assert(h_chk[i] == expected);
+    }
+    api->free_memory(inst, d_b_inc);
+    api->free_memory(inst, d_b_acc);
+  }
+
   mf_backend_metrics_v1 metrics{};
   metrics.struct_size = sizeof(metrics);
   assert(api->read_metrics(inst, 0U, &metrics) == MF_BACKEND_SUCCESS);

@@ -948,7 +948,12 @@ void vuni_free_memory(mf_backend_instance_v1 instance, mf_backend_memory_v1 memo
     return;
   }
   const mf_backend_context_v1 ctx_id = mrec->context_id;
-  drain_context_queues_locked(*inst, ctx_id);
+  const VkBuffer freed_buf = mrec->alloc.buffer;
+  inst->queues.for_each([ctx_id, freed_buf](std::uint64_t, std::unique_ptr<QueueRecord>& qrec) {
+    if (qrec && qrec->context_id == ctx_id && qrec->queue) {
+      (void)qrec->queue->wait_buffer_idle_for_free(freed_buf, kDefaultTimeoutNs);
+    }
+  });
   auto* crec = inst->contexts.find(ctx_id);
   if (crec != nullptr && *crec && (*crec)->memory_pool) {
     (*crec)->memory_pool->free(mrec->alloc);
@@ -2686,6 +2691,45 @@ extern "C" mf_backend_status_v1 mf_platform_vulkan_uni_submit_fast_v1(
   return static_cast<vu::UniQueue*>(resolved_queue)
       ->record_dispatch_fast(*static_cast<const vu::UniPipeline*>(resolved_pipeline), *dispatch,
                              out_timeline);
+}
+
+extern "C" mf_backend_status_v1 mf_platform_vulkan_uni_submit_batch_fast_v1(
+    void* resolved_queue, const mf_vulkan_uni_fast_batch_item_v1* items, std::uint32_t item_count,
+    std::uint64_t* out_timelines) {
+  if (__builtin_expect(resolved_queue == nullptr || (item_count > 0U && items == nullptr), 0)) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  if (__builtin_expect(item_count == 0U, 0)) {
+    return MF_BACKEND_SUCCESS;
+  }
+  return static_cast<vu::UniQueue*>(resolved_queue)
+      ->record_dispatch_batch_fast(items, item_count, out_timelines);
+}
+
+extern "C" void mf_platform_vulkan_uni_begin_batch_fast_v1(void* resolved_queue) {
+  if (__builtin_expect(resolved_queue != nullptr, 1)) {
+    static_cast<vu::UniQueue*>(resolved_queue)->begin_batch_fast();
+  }
+}
+
+extern "C" mf_backend_status_v1 mf_platform_vulkan_uni_submit_fast_locked_v1(
+    void* resolved_queue, const void* resolved_pipeline,
+    const mf_vulkan_uni_fast_dispatch_v1* dispatch, std::uint64_t* out_timeline) {
+  if (__builtin_expect(resolved_queue == nullptr || resolved_pipeline == nullptr ||
+                           dispatch == nullptr || dispatch->grid[0] == 0U ||
+                           dispatch->grid[1] == 0U || dispatch->grid[2] == 0U,
+                       0)) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  return static_cast<vu::UniQueue*>(resolved_queue)
+      ->record_dispatch_fast_locked(*static_cast<const vu::UniPipeline*>(resolved_pipeline),
+                                    *dispatch, out_timeline);
+}
+
+extern "C" void mf_platform_vulkan_uni_end_batch_fast_v1(void* resolved_queue) {
+  if (__builtin_expect(resolved_queue != nullptr, 1)) {
+    static_cast<vu::UniQueue*>(resolved_queue)->end_batch_fast();
+  }
 }
 
 extern "C" mf_backend_status_v1 mf_platform_vulkan_uni_poll_timeline_v1(void* resolved_queue,

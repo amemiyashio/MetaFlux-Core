@@ -139,6 +139,17 @@ public:
                        const mf_vulkan_uni_fast_dispatch_v1& dispatch,
                        std::uint64_t* out_timeline) noexcept;
 
+  [[nodiscard]] [[gnu::visibility("hidden")]] mf_backend_status_v1
+  record_dispatch_batch_fast(const mf_vulkan_uni_fast_batch_item_v1* items,
+                             std::uint32_t item_count, std::uint64_t* out_timelines) noexcept;
+
+  [[gnu::visibility("hidden")]] void begin_batch_fast() noexcept;
+  [[nodiscard]] [[gnu::visibility("hidden")]] mf_backend_status_v1
+  record_dispatch_fast_locked(const UniPipeline& pipeline,
+                              const mf_vulkan_uni_fast_dispatch_v1& dispatch,
+                              std::uint64_t* out_timeline) noexcept;
+  [[gnu::visibility("hidden")]] void end_batch_fast() noexcept;
+
   [[nodiscard]] mf_backend_status_v1 record_raw_bda_dispatch(const UniPipeline& pipeline,
                                                              const void* push_bytes,
                                                              std::uint32_t push_size,
@@ -184,6 +195,8 @@ public:
                                                     std::uint64_t timeout_ns) noexcept;
   [[nodiscard]] mf_backend_status_v1 synchronize(std::uint64_t timeout_ns) noexcept;
   [[nodiscard]] mf_backend_status_v1 wait_idle_for_destroy(std::uint64_t timeout_ns) noexcept;
+  [[nodiscard]] mf_backend_status_v1 wait_buffer_idle_for_free(VkBuffer buffer,
+                                                               std::uint64_t timeout_ns) noexcept;
 
   // Hot-update wait/spin/batching hints from MF_BACKEND_EXT_POWER_V1 without recreating queue.
   void apply_power_runtime_hints(std::uint32_t wait_policy, std::uint32_t spin_us,
@@ -215,6 +228,43 @@ private:
     VkQueryPool query_pool = VK_NULL_HANDLE;
     std::uint32_t query_capacity = 0U;
     std::vector<std::uint32_t> scope_ids{};
+    // 256-bit zero-false-negative bloom filter of VkBuffers referenced in this command buffer
+    // so vuni_free_memory only drains when a pending/recording slot actually uses that buffer.
+    std::array<std::uint64_t, 4> used_buf_bloom{};
+    bool all_buffers_used = false;
+
+    void clear_used_buffers() noexcept {
+      used_buf_bloom.fill(0U);
+      all_buffers_used = false;
+    }
+    void mark_buffer_used_u64(std::uint64_t buf_u64) noexcept {
+      std::uint64_t h = buf_u64 ^ (buf_u64 >> 30U);
+      h *= UINT64_C(0xBF58476D1CE4E5B9);
+      h ^= h >> 27U;
+      const std::uint32_t b1 = static_cast<std::uint32_t>(h & 255U);
+      const std::uint32_t b2 = static_cast<std::uint32_t>((h >> 8U) & 255U);
+      used_buf_bloom[b1 >> 6U] |= (UINT64_C(1) << (b1 & 63U));
+      used_buf_bloom[b2 >> 6U] |= (UINT64_C(1) << (b2 & 63U));
+    }
+    void mark_buffer_used(VkBuffer buf) noexcept {
+      std::uint64_t u = 0U;
+      std::memcpy(&u, &buf, sizeof(u));
+      mark_buffer_used_u64(u);
+    }
+    [[nodiscard]] bool may_use_buffer(VkBuffer buf) const noexcept {
+      if (all_buffers_used) {
+        return true;
+      }
+      std::uint64_t u = 0U;
+      std::memcpy(&u, &buf, sizeof(u));
+      std::uint64_t h = u ^ (u >> 30U);
+      h *= UINT64_C(0xBF58476D1CE4E5B9);
+      h ^= h >> 27U;
+      const std::uint32_t b1 = static_cast<std::uint32_t>(h & 255U);
+      const std::uint32_t b2 = static_cast<std::uint32_t>((h >> 8U) & 255U);
+      return ((used_buf_bloom[b1 >> 6U] & (UINT64_C(1) << (b1 & 63U))) != 0U) &&
+             ((used_buf_bloom[b2 >> 6U] & (UINT64_C(1) << (b2 & 63U))) != 0U);
+    }
   };
 
   struct PendingWait {
@@ -330,6 +380,7 @@ private:
   std::uint64_t retired_timeline_ = 0U;
   std::uint64_t dirty_host_timeline_ = 0U;
   std::uint64_t fence_submitted_timeline_ = 0U;
+  std::uint64_t untracked_use_timeline_ = 0U;
 };
 
 } // namespace metaflux::platform::vulkan_uni
