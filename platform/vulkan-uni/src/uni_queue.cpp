@@ -65,6 +65,16 @@ std::size_t align_up_sz(std::size_t v, std::size_t a) noexcept {
     const std::array<VkDescriptorBufferInfo, kMaxSsboBindings>& ssbo_infos,
     VkPipelineLayout& cached_layout, std::uint32_t& cached_mask,
     std::array<VkDescriptorBufferInfo, kMaxSsboBindings>& cached_infos) noexcept {
+  static_assert(sizeof(VkDescriptorBufferInfo) == 24U);
+  const std::uint32_t want_mask = (UINT32_C(1) << ssbo_count) - 1U;
+  if (__builtin_expect(cached_layout == layout && (cached_mask & want_mask) == want_mask, 1)) {
+    if (__builtin_expect(
+            std::memcmp(cached_infos.data(), ssbo_infos.data(),
+                        static_cast<std::size_t>(ssbo_count) * sizeof(VkDescriptorBufferInfo)) == 0,
+            1)) {
+      return;
+    }
+  }
   if (cached_layout != layout) {
     cached_layout = layout;
     cached_mask = 0U;
@@ -517,6 +527,18 @@ void UniQueue::update_completed_from_host_fence_locked() noexcept {
   }
 }
 
+void UniQueue::note_retired_timeline_locked(std::uint64_t observed) noexcept {
+  if (observed > retired_timeline_) {
+    retired_timeline_ = observed;
+  }
+  if (observed > completed_timeline_) {
+    completed_timeline_ = observed;
+  }
+  if (dirty_host_timeline_ != 0U && retired_timeline_ >= dirty_host_timeline_) {
+    dirty_host_timeline_ = 0U;
+  }
+}
+
 mf_backend_status_v1 UniQueue::ensure_retired_locked(std::uint64_t target_timeline,
                                                      std::uint64_t timeout_ns) noexcept {
   if (target_timeline == 0U || target_timeline <= retired_timeline_) {
@@ -538,14 +560,8 @@ mf_backend_status_v1 UniQueue::ensure_retired_locked(std::uint64_t target_timeli
                  static_cast<unsigned long long>(submitted_timeline_));
     return qres == VK_ERROR_DEVICE_LOST ? MF_BACKEND_DEVICE_LOST : MF_BACKEND_INTERNAL_ERROR;
   }
-  if (observed > retired_timeline_) {
-    retired_timeline_ = observed;
-  }
-  if (observed > completed_timeline_) {
-    completed_timeline_ = observed;
-  }
+  note_retired_timeline_locked(observed);
   if (retired_timeline_ >= target_timeline) {
-    host_visible_dirty_ = false;
     return MF_BACKEND_SUCCESS;
   }
 
@@ -557,13 +573,7 @@ mf_backend_status_v1 UniQueue::ensure_retired_locked(std::uint64_t target_timeli
   const std::uint64_t eff_timeout = timeout_ns > 0U ? timeout_ns : kDefaultTimeoutNs;
   const VkResult wres = d.wait_semaphores(dev, &wait_info, eff_timeout);
   if (wres == VK_SUCCESS) {
-    if (target_timeline > retired_timeline_) {
-      retired_timeline_ = target_timeline;
-    }
-    if (target_timeline > completed_timeline_) {
-      completed_timeline_ = target_timeline;
-    }
-    host_visible_dirty_ = false;
+    note_retired_timeline_locked(target_timeline);
     device_.completed_work_items.store(
         device_.committed_work_items.load(std::memory_order_relaxed), std::memory_order_relaxed);
     return MF_BACKEND_SUCCESS;
@@ -748,7 +758,7 @@ void UniQueue::emit_intra_batch_barrier_locked(VkCommandBuffer cmd) noexcept {
   device_.ddisp().cmd_pipeline_barrier2(cmd, &dep);
 }
 
-void UniQueue::emit_batch_epilogue_locked(VkCommandBuffer cmd, std::uint64_t timeline_value,
+bool UniQueue::emit_batch_epilogue_locked(VkCommandBuffer cmd, std::uint64_t timeline_value,
                                           bool need_host_visibility) noexcept {
   const auto& d = device_.ddisp();
   const bool flush_to_host = need_host_visibility;
@@ -773,9 +783,6 @@ void UniQueue::emit_batch_epilogue_locked(VkCommandBuffer cmd, std::uint64_t tim
   if (flush_to_host) {
     barrier.dstStageMask |= VK_PIPELINE_STAGE_2_HOST_BIT;
     barrier.dstAccessMask |= VK_ACCESS_2_HOST_READ_BIT;
-    host_visible_dirty_ = false;
-  } else {
-    host_visible_dirty_ = true;
   }
   if (has_fill_fence) {
     barrier.dstStageMask |= VK_PIPELINE_STAGE_2_CLEAR_BIT;
@@ -810,6 +817,7 @@ void UniQueue::emit_batch_epilogue_locked(VkCommandBuffer cmd, std::uint64_t tim
     fence_dep.pBufferMemoryBarriers = &fence_bar;
     d.cmd_pipeline_barrier2(cmd, &fence_dep);
   }
+  return has_fill_fence;
 }
 
 mf_backend_status_v1 UniQueue::flush_pending_graphs_locked(bool need_host_visibility) noexcept {
@@ -836,7 +844,7 @@ mf_backend_status_v1 UniQueue::flush_pending_graphs_locked(bool need_host_visibi
 
   auto& slot = slots_[active_slot_];
   const auto& d = device_.ddisp();
-  emit_batch_epilogue_locked(slot.cmd, seq, need_host_visibility);
+  const bool wrote_host_fence = emit_batch_epilogue_locked(slot.cmd, seq, need_host_visibility);
   const VkResult end_res = d.end_command_buffer(slot.cmd);
   if (end_res != VK_SUCCESS) {
     std::fprintf(stderr,
@@ -900,6 +908,14 @@ mf_backend_status_v1 UniQueue::flush_pending_graphs_locked(bool need_host_visibi
   }
 
   submitted_timeline_ = seq;
+  if (need_host_visibility) {
+    dirty_host_timeline_ = 0U;
+    if (wrote_host_fence) {
+      fence_submitted_timeline_ = seq;
+    }
+  } else {
+    dirty_host_timeline_ = seq;
+  }
   pending_committed_ += dispatches;
   flush_committed_to_device_locked();
   active_slot_ = (active_slot_ + 1U) % kCommandRingSlots;
@@ -921,7 +937,8 @@ mf_backend_status_v1 UniQueue::flush_locked(bool need_host_visibility) noexcept 
     slot.open_scope_idx = -1;
   }
   const auto& d = device_.ddisp();
-  emit_batch_epilogue_locked(slot.cmd, slot.pending_timeline, need_host_visibility);
+  const bool wrote_host_fence =
+      emit_batch_epilogue_locked(slot.cmd, slot.pending_timeline, need_host_visibility);
   const VkResult end_res = d.end_command_buffer(slot.cmd);
   if (end_res != VK_SUCCESS) {
     std::fprintf(stderr,
@@ -981,6 +998,14 @@ mf_backend_status_v1 UniQueue::flush_locked(bool need_host_visibility) noexcept 
   }
 
   submitted_timeline_ = slot.pending_timeline;
+  if (need_host_visibility) {
+    dirty_host_timeline_ = 0U;
+    if (wrote_host_fence) {
+      fence_submitted_timeline_ = slot.pending_timeline;
+    }
+  } else {
+    dirty_host_timeline_ = slot.pending_timeline;
+  }
   active_slot_ = (active_slot_ + 1U) % kCommandRingSlots;
   return MF_BACKEND_SUCCESS;
 }
@@ -1034,14 +1059,153 @@ mf_backend_status_v1 UniQueue::ensure_submitted_for_cross_queue(
   return MF_BACKEND_SUCCESS;
 }
 
-mf_backend_status_v1 UniQueue::record_dispatch(const UniPipeline& pipeline,
-                                               const mf_backend_launch_v1& launch,
-                                               MemoryLookupFn resolve_fn, const void* resolve_ctx,
-                                               std::uint64_t* out_timeline) noexcept {
-  if (resolve_fn == nullptr) {
-    return MF_BACKEND_INVALID_ARGUMENT;
+mf_backend_status_v1 UniQueue::record_dispatch_capturing_locked(
+    const UniPipeline& pipeline, const mf_backend_launch_v1& launch, bool is_bda, bool barrier_all,
+    bool no_barrier, const HazardRange* op_reads, std::uint32_t op_read_count,
+    const HazardRange* op_writes, std::uint32_t op_write_count, bool op_hazard_overflow,
+    const std::array<VkDescriptorBufferInfo, kMaxSsboBindings>& ssbo_infos,
+    std::uint32_t ssbo_count, const std::uint8_t* push_data, std::size_t push_cursor,
+    std::uint32_t pc_limit, std::uint64_t* out_timeline) noexcept {
+  const auto& d = device_.ddisp();
+  const bool did_cap_bar = capture_hazard_.evaluate_dispatch(
+      capture_dispatch_count_, force_barrier_, barrier_all, no_barrier, op_reads, op_read_count,
+      op_writes, op_write_count, op_hazard_overflow);
+  if (did_cap_bar) {
+    emit_intra_batch_barrier_locked(capture_cmd_);
+    if (capture_pingpong_cmd_ != VK_NULL_HANDLE) {
+      emit_intra_batch_barrier_locked(capture_pingpong_cmd_);
+    }
   }
-  if (is_transfer_only_) {
+  if (capture_last_pipeline_ != pipeline.handle()) {
+    d.cmd_bind_pipeline(capture_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.handle());
+    if (capture_pingpong_cmd_ != VK_NULL_HANDLE) {
+      d.cmd_bind_pipeline(capture_pingpong_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.handle());
+    }
+    capture_last_pipeline_ = pipeline.handle();
+    if (capture_push_cache_.layout != pipeline.layout()) {
+      capture_push_cache_.reset();
+    }
+    if (is_bda) {
+      capture_last_ssbo_layout_ = VK_NULL_HANDLE;
+      capture_last_ssbo_valid_mask_ = 0U;
+    }
+  }
+  if (!is_bda && ssbo_count > 0U) {
+    if (device_.uses_push_descriptor()) {
+      push_ssbo_descriptors_cached_impl(d, capture_cmd_, capture_pingpong_cmd_, pipeline.layout(),
+                                        ssbo_count, ssbo_infos, capture_last_ssbo_layout_,
+                                        capture_last_ssbo_valid_mask_, capture_last_ssbo_infos_);
+    } else {
+      VkDescriptorSet set = VK_NULL_HANDLE;
+      const VkDescriptorSetLayout dsl = device_.ssbo_descriptor_layout();
+      VkDescriptorSetAllocateInfo ds_alloc{};
+      ds_alloc.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+      ds_alloc.descriptorPool = capture_fallback_pool_;
+      ds_alloc.descriptorSetCount = 1U;
+      ds_alloc.pSetLayouts = &dsl;
+      if (d.allocate_descriptor_sets(device_.handle(), &ds_alloc, &set) != VK_SUCCESS) {
+        return MF_BACKEND_OUT_OF_MEMORY;
+      }
+      std::array<VkWriteDescriptorSet, kMaxSsboBindings> ssbo_writes;
+      for (std::uint32_t j = 0U; j < ssbo_count; ++j) {
+        ssbo_writes[j] = VkWriteDescriptorSet{
+            VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, j, 0U, 1U,
+            VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &ssbo_infos[j], nullptr};
+      }
+      d.update_descriptor_sets(device_.handle(), ssbo_count, ssbo_writes.data(), 0U, nullptr);
+      d.cmd_bind_descriptor_sets(capture_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.layout(),
+                                 0U, 1U, &set, 0U, nullptr);
+      if (capture_pingpong_cmd_ != VK_NULL_HANDLE) {
+        d.cmd_bind_descriptor_sets(capture_pingpong_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                   pipeline.layout(), 0U, 1U, &set, 0U, nullptr);
+      }
+      capture_last_ssbo_layout_ = VK_NULL_HANDLE;
+      capture_last_ssbo_valid_mask_ = 0U;
+    }
+  }
+  const std::uint32_t push_bytes = static_cast<std::uint32_t>(align_up_sz(push_cursor, 4U));
+  if (push_bytes > 0U && (is_bda || pipeline.push_constant_bytes() > 0U)) {
+    alignas(8) std::array<std::uint8_t, kMaxPushConstantBytes> send_buf;
+    const std::uint32_t send_bytes =
+        std::min(std::max(push_bytes, pipeline.push_constant_bytes()), pc_limit);
+    std::memcpy(send_buf.data(), push_data, push_cursor);
+    if (send_bytes > push_cursor) {
+      std::memset(send_buf.data() + push_cursor, 0, send_bytes - push_cursor);
+    }
+    if (capture_push_cache_.needs_push(pipeline.layout(), send_buf.data(), send_bytes)) {
+      d.cmd_push_constants(capture_cmd_, pipeline.layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0U,
+                           send_bytes, send_buf.data());
+      if (capture_pingpong_cmd_ != VK_NULL_HANDLE) {
+        d.cmd_push_constants(capture_pingpong_cmd_, pipeline.layout(), VK_SHADER_STAGE_COMPUTE_BIT,
+                             0U, send_bytes, send_buf.data());
+      }
+    }
+  }
+  d.cmd_dispatch(capture_cmd_, launch.grid[0], launch.grid[1], launch.grid[2]);
+  if (capture_pingpong_cmd_ != VK_NULL_HANDLE) {
+    d.cmd_dispatch(capture_pingpong_cmd_, launch.grid[0], launch.grid[1], launch.grid[2]);
+  }
+  ++capture_dispatch_count_;
+  if (out_timeline != nullptr) {
+    *out_timeline = 0U;
+  }
+  return MF_BACKEND_SUCCESS;
+}
+
+mf_backend_status_v1 UniQueue::bind_ssbo_fallback_locked(
+    const UniPipeline& pipeline,
+    const std::array<VkDescriptorBufferInfo, kMaxSsboBindings>& ssbo_infos,
+    std::uint32_t ssbo_count) noexcept {
+  const auto& d = device_.ddisp();
+  VkDescriptorSet set = VK_NULL_HANDLE;
+  const VkDescriptorSetLayout dsl = device_.ssbo_descriptor_layout();
+  VkDescriptorSetAllocateInfo ds_alloc{};
+  ds_alloc.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+  ds_alloc.descriptorPool = slots_[active_slot_].fallback_pool;
+  ds_alloc.descriptorSetCount = 1U;
+  ds_alloc.pSetLayouts = &dsl;
+  const VkResult ds_res = d.allocate_descriptor_sets(device_.handle(), &ds_alloc, &set);
+  if (ds_res != VK_SUCCESS) {
+    const auto fl_st = flush_locked(false);
+    if (fl_st != MF_BACKEND_SUCCESS) {
+      return fl_st;
+    }
+    const auto re_st = ensure_recording_locked();
+    if (re_st != MF_BACKEND_SUCCESS) {
+      return re_st;
+    }
+    auto& next_slot = slots_[active_slot_];
+    d.cmd_bind_pipeline(next_slot.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.handle());
+    next_slot.last_pipeline = pipeline.handle();
+    ds_alloc.descriptorPool = next_slot.fallback_pool;
+    const VkResult ds_res2 = d.allocate_descriptor_sets(device_.handle(), &ds_alloc, &set);
+    if (ds_res2 != VK_SUCCESS) {
+      std::fprintf(stderr,
+                   "vulkan-uni: record_dispatch allocate_descriptor_sets failed vk=%d vk2=%d slot=%u\n",
+                   static_cast<int>(ds_res), static_cast<int>(ds_res2), active_slot_);
+      return MF_BACKEND_INTERNAL_ERROR;
+    }
+  }
+  auto& cur_slot = slots_[active_slot_];
+  std::array<VkWriteDescriptorSet, kMaxSsboBindings> ssbo_writes;
+  for (std::uint32_t j = 0U; j < ssbo_count; ++j) {
+    ssbo_writes[j] = VkWriteDescriptorSet{
+        VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, j, 0U, 1U,
+        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &ssbo_infos[j], nullptr};
+  }
+  d.update_descriptor_sets(device_.handle(), ssbo_count, ssbo_writes.data(), 0U, nullptr);
+  d.cmd_bind_descriptor_sets(cur_slot.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.layout(), 0U,
+                             1U, &set, 0U, nullptr);
+  cur_slot.last_ssbo_layout = VK_NULL_HANDLE;
+  cur_slot.last_ssbo_valid_mask = 0U;
+  return MF_BACKEND_SUCCESS;
+}
+
+mf_backend_status_v1 UniQueue::record_dispatch(
+    const UniPipeline& pipeline, const mf_backend_launch_v1& launch,
+    const SlotTable<UniMemoryRecord>::Entry* mem_entries, std::size_t mem_count,
+    mf_backend_context_v1 context_id, std::uint64_t* out_timeline) noexcept {
+  if (__builtin_expect(is_transfer_only_, 0)) {
     return MF_BACKEND_UNSUPPORTED;
   }
   std::lock_guard lock(mutex_);
@@ -1052,6 +1216,9 @@ mf_backend_status_v1 UniQueue::record_dispatch(const UniPipeline& pipeline,
   std::size_t push_cursor = 0U;
   std::array<VkDescriptorBufferInfo, kMaxSsboBindings> ssbo_infos;
   std::uint32_t ssbo_count = 0U;
+
+  const bool barrier_all = (launch.flags & MF_BACKEND_LAUNCH_BARRIER_ALL) != 0U;
+  const bool no_barrier = (launch.flags & MF_BACKEND_LAUNCH_NO_BARRIER) != 0U;
 
   // Raw storage avoids zero-initializing 768 B (2 * 16 * 24 B) on every dispatch.
   alignas(HazardRange) std::byte op_reads_raw[kMaxSsboBindings * sizeof(HazardRange)];
@@ -1068,78 +1235,88 @@ mf_backend_status_v1 UniQueue::record_dispatch(const UniPipeline& pipeline,
   for (std::size_t i = 0U; i < arg_count; ++i) {
     const std::uint8_t* rec = launch.argument_bytes + i * kPackedArgRecordSize;
     std::uint32_t kind = 0U;
-    std::uint32_t subkind = 0U;
-    std::uint32_t size_bytes = 0U;
     std::uint64_t val = 0U;
     std::memcpy(&kind, rec, sizeof(kind));
-    std::memcpy(&subkind, rec + kPackedArgSubkindOffset, sizeof(subkind));
-    std::memcpy(&size_bytes, rec + kPackedArgSizeOffset, sizeof(size_bytes));
     std::memcpy(&val, rec + kPackedArgValueOffset, sizeof(val));
 
     if (kind == kPackedArgKindBuffer) {
-      const UniAllocation* alloc_ptr = resolve_fn(resolve_ctx, val);
-      if (alloc_ptr == nullptr) {
+      const std::uint32_t idx_plus_1 = static_cast<std::uint32_t>(val);
+      const std::uint32_t gen = static_cast<std::uint32_t>(val >> 32U);
+      if (__builtin_expect(mem_entries == nullptr || idx_plus_1 == 0U || idx_plus_1 > mem_count,
+                           0)) {
         std::fprintf(stderr,
-                     "vulkan-uni: record_dispatch resolve_fn failed arg=%zu handle=%llu\n", i,
+                     "vulkan-uni: record_dispatch invalid buffer handle arg=%zu handle=%llu\n", i,
                      static_cast<unsigned long long>(val));
         return MF_BACKEND_INVALID_ARGUMENT;
       }
-      const UniAllocation& alloc = *alloc_ptr;
+      const auto& entry = mem_entries[idx_plus_1 - 1U];
+      if (__builtin_expect(!entry.occupied || entry.generation != gen ||
+                               entry.value.context_id != context_id,
+                           0)) {
+        std::fprintf(stderr,
+                     "vulkan-uni: record_dispatch stale/context mismatch arg=%zu handle=%llu\n", i,
+                     static_cast<unsigned long long>(val));
+        return MF_BACKEND_INVALID_ARGUMENT;
+      }
+      const UniAllocation& alloc = entry.value.alloc;
       std::uint64_t arg_offset = 0U;
       std::uint64_t arg_range = 0U;
       std::memcpy(&arg_offset, rec + kPackedArgByteOffsetOffset, sizeof(arg_offset));
       std::memcpy(&arg_range, rec + kPackedArgByteRangeOffset, sizeof(arg_range));
       std::uint64_t hazard_size = 0U;
-      if (arg_offset != 0U || arg_range != 0U) {
-        if (arg_offset != 0U) {
-          if (arg_offset >= alloc.requested_size) {
+      if (__builtin_expect(arg_offset != 0U, 0)) {
+        if (arg_offset >= alloc.requested_size) {
+          std::fprintf(stderr,
+                       "vulkan-uni: record_dispatch arg_offset OOB arg=%zu handle=%llu off=%llu req=%llu\n",
+                       i, static_cast<unsigned long long>(val),
+                       static_cast<unsigned long long>(arg_offset),
+                       static_cast<unsigned long long>(alloc.requested_size));
+          return MF_BACKEND_INVALID_ARGUMENT;
+        }
+        if (!is_bda) {
+          const VkDeviceSize eff_off = alloc.offset + arg_offset;
+          const bool aligned_ok = ssbo_offset_align_pow2_
+                                      ? ((eff_off & ssbo_offset_align_mask_) == 0U)
+                                      : ((eff_off % ssbo_offset_align_) == 0U);
+          if (!aligned_ok) {
             std::fprintf(stderr,
-                         "vulkan-uni: record_dispatch arg_offset OOB arg=%zu handle=%llu off=%llu req=%llu\n",
+                         "vulkan-uni: record_dispatch unaligned ssbo arg=%zu handle=%llu off=%llu align=%llu\n",
                          i, static_cast<unsigned long long>(val),
-                         static_cast<unsigned long long>(arg_offset),
-                         static_cast<unsigned long long>(alloc.requested_size));
+                         static_cast<unsigned long long>(eff_off),
+                         static_cast<unsigned long long>(ssbo_offset_align_));
             return MF_BACKEND_INVALID_ARGUMENT;
-          }
-          if (!is_bda) {
-            const VkDeviceSize eff_off = alloc.offset + arg_offset;
-            const bool aligned_ok = ssbo_offset_align_pow2_
-                                        ? ((eff_off & ssbo_offset_align_mask_) == 0U)
-                                        : ((eff_off % ssbo_offset_align_) == 0U);
-            if (!aligned_ok) {
-              std::fprintf(stderr,
-                           "vulkan-uni: record_dispatch unaligned ssbo arg=%zu handle=%llu off=%llu align=%llu\n",
-                           i, static_cast<unsigned long long>(val),
-                           static_cast<unsigned long long>(eff_off),
-                           static_cast<unsigned long long>(ssbo_offset_align_));
-              return MF_BACKEND_INVALID_ARGUMENT;
-            }
           }
         }
         const std::uint64_t remaining = static_cast<std::uint64_t>(alloc.requested_size - arg_offset);
-        hazard_size = (arg_range > 0U) ? std::min<std::uint64_t>(arg_range, remaining)
-                                       : ((arg_offset == 0U) ? 0U : remaining);
+        hazard_size = (arg_range > 0U) ? std::min<std::uint64_t>(arg_range, remaining) : remaining;
+      } else if (arg_range > 0U && arg_range < alloc.requested_size) {
+        hazard_size = arg_range;
       }
 
-      const bool is_ro = (subkind == MF_BACKEND_ARG_BUFFER_ACCESS_RO);
-      const bool is_wo = (subkind == MF_BACKEND_ARG_BUFFER_ACCESS_WO);
-      if (!is_wo) {
-        if (op_read_count < kMaxSsboBindings) {
-          std::construct_at(op_reads + op_read_count++, val, arg_offset, hazard_size);
-        } else {
-          op_hazard_overflow = true;
+      if (!barrier_all) {
+        std::uint32_t subkind = 0U;
+        std::memcpy(&subkind, rec + kPackedArgSubkindOffset, sizeof(subkind));
+        const bool is_ro = (subkind == MF_BACKEND_ARG_BUFFER_ACCESS_RO);
+        const bool is_wo = (subkind == MF_BACKEND_ARG_BUFFER_ACCESS_WO);
+        if (!is_wo) {
+          if (op_read_count < kMaxSsboBindings) {
+            std::construct_at(op_reads + op_read_count++, val, arg_offset, hazard_size);
+          } else {
+            op_hazard_overflow = true;
+          }
         }
-      }
-      if (!is_ro) {
-        if (op_write_count < kMaxSsboBindings) {
-          std::construct_at(op_writes + op_write_count++, val, arg_offset, hazard_size);
-        } else {
-          op_hazard_overflow = true;
+        if (!is_ro) {
+          if (op_write_count < kMaxSsboBindings) {
+            std::construct_at(op_writes + op_write_count++, val, arg_offset, hazard_size);
+          } else {
+            op_hazard_overflow = true;
+          }
         }
       }
 
       if (is_bda) {
         const std::size_t aligned = align_up_sz(push_cursor, 8U);
-        if (aligned + sizeof(std::uint64_t) > pc_limit) {
+        if (__builtin_expect(aligned + sizeof(std::uint64_t) > pc_limit, 0)) {
           return MF_BACKEND_INVALID_ARGUMENT;
         }
         if (aligned > push_cursor) {
@@ -1155,7 +1332,7 @@ mf_backend_status_v1 UniQueue::record_dispatch(const UniPipeline& pipeline,
         std::memcpy(push_buf.data() + push_cursor, &effective_bda, sizeof(effective_bda));
         push_cursor += sizeof(effective_bda);
       } else {
-        if (ssbo_count >= kMaxSsboBindings) {
+        if (__builtin_expect(ssbo_count >= kMaxSsboBindings, 0)) {
           return MF_BACKEND_INVALID_ARGUMENT;
         }
         ssbo_infos[ssbo_count] = VkDescriptorBufferInfo{alloc.buffer, alloc.offset + arg_offset,
@@ -1163,9 +1340,11 @@ mf_backend_status_v1 UniQueue::record_dispatch(const UniPipeline& pipeline,
         ++ssbo_count;
       }
     } else {
+      std::uint32_t size_bytes = 0U;
+      std::memcpy(&size_bytes, rec + kPackedArgSizeOffset, sizeof(size_bytes));
       const std::size_t sz = (size_bytes == 8U) ? 8U : 4U;
       const std::size_t aligned = align_up_sz(push_cursor, sz);
-      if (aligned + sz > pc_limit) {
+      if (__builtin_expect(aligned + sz > pc_limit, 0)) {
         return MF_BACKEND_INVALID_ARGUMENT;
       }
       if (aligned > push_cursor) {
@@ -1187,117 +1366,15 @@ mf_backend_status_v1 UniQueue::record_dispatch(const UniPipeline& pipeline,
     }
   }
 
-  const auto& d = device_.ddisp();
-  const bool barrier_all = (launch.flags & MF_BACKEND_LAUNCH_BARRIER_ALL) != 0U;
-  const bool no_barrier = (launch.flags & MF_BACKEND_LAUNCH_NO_BARRIER) != 0U;
-
-  auto check_and_update_hazard = [&](VkCommandBuffer cmd, HazardTracker& tracker,
-                                     std::uint32_t prior_dispatches) noexcept -> bool {
-    const bool need_barrier = tracker.evaluate_dispatch(
-        prior_dispatches, force_barrier_, barrier_all, no_barrier, op_reads, op_read_count,
-        op_writes, op_write_count, op_hazard_overflow);
-    if (need_barrier) {
-      emit_intra_batch_barrier_locked(cmd);
-    }
-    return need_barrier;
-  };
-
-  auto push_ssbo_descriptors_cached =
-      [&](VkCommandBuffer cmd, VkCommandBuffer pingpong_cmd, VkPipelineLayout layout,
-          VkPipelineLayout& cached_layout, std::uint32_t& cached_mask,
-          std::array<VkDescriptorBufferInfo, kMaxSsboBindings>& cached_infos) noexcept {
-        push_ssbo_descriptors_cached_impl(d, cmd, pingpong_cmd, layout, ssbo_count, ssbo_infos,
-                                          cached_layout, cached_mask, cached_infos);
-      };
-
-  auto fill_fallback_writes =
-      [&](std::array<VkWriteDescriptorSet, kMaxSsboBindings>& writes,
-          VkDescriptorSet dst_set) noexcept {
-        for (std::uint32_t j = 0U; j < ssbo_count; ++j) {
-          writes[j] = VkWriteDescriptorSet{
-              VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dst_set, j, 0U, 1U,
-              VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &ssbo_infos[j], nullptr};
-        }
-      };
-
-  if (capturing_) {
-    const bool did_cap_bar =
-        check_and_update_hazard(capture_cmd_, capture_hazard_, capture_dispatch_count_);
-    if (capture_pingpong_cmd_ != VK_NULL_HANDLE && did_cap_bar) {
-      emit_intra_batch_barrier_locked(capture_pingpong_cmd_);
-    }
-    if (capture_last_pipeline_ != pipeline.handle()) {
-      d.cmd_bind_pipeline(capture_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.handle());
-      if (capture_pingpong_cmd_ != VK_NULL_HANDLE) {
-        d.cmd_bind_pipeline(capture_pingpong_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.handle());
-      }
-      capture_last_pipeline_ = pipeline.handle();
-      if (capture_push_cache_.layout != pipeline.layout()) {
-        capture_push_cache_.reset();
-      }
-      if (is_bda) {
-        capture_last_ssbo_layout_ = VK_NULL_HANDLE;
-        capture_last_ssbo_valid_mask_ = 0U;
-      }
-    }
-    if (!is_bda && ssbo_count > 0U) {
-      if (device_.uses_push_descriptor()) {
-        push_ssbo_descriptors_cached(capture_cmd_, capture_pingpong_cmd_, pipeline.layout(),
-                                     capture_last_ssbo_layout_, capture_last_ssbo_valid_mask_,
-                                     capture_last_ssbo_infos_);
-      } else {
-        VkDescriptorSet set = VK_NULL_HANDLE;
-        const VkDescriptorSetLayout dsl = device_.ssbo_descriptor_layout();
-        VkDescriptorSetAllocateInfo ds_alloc{};
-        ds_alloc.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-        ds_alloc.descriptorPool = capture_fallback_pool_;
-        ds_alloc.descriptorSetCount = 1U;
-        ds_alloc.pSetLayouts = &dsl;
-        if (d.allocate_descriptor_sets(device_.handle(), &ds_alloc, &set) != VK_SUCCESS) {
-          return MF_BACKEND_OUT_OF_MEMORY;
-        }
-        std::array<VkWriteDescriptorSet, kMaxSsboBindings> ssbo_writes;
-        fill_fallback_writes(ssbo_writes, set);
-        d.update_descriptor_sets(device_.handle(), ssbo_count, ssbo_writes.data(), 0U, nullptr);
-        d.cmd_bind_descriptor_sets(capture_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.layout(),
-                                   0U, 1U, &set, 0U, nullptr);
-        if (capture_pingpong_cmd_ != VK_NULL_HANDLE) {
-          d.cmd_bind_descriptor_sets(capture_pingpong_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
-                                     pipeline.layout(), 0U, 1U, &set, 0U, nullptr);
-        }
-        capture_last_ssbo_layout_ = VK_NULL_HANDLE;
-        capture_last_ssbo_valid_mask_ = 0U;
-      }
-    }
-    const std::uint32_t push_bytes = static_cast<std::uint32_t>(align_up_sz(push_cursor, 4U));
-    if (push_bytes > 0U && (is_bda || pipeline.push_constant_bytes() > 0U)) {
-      const std::uint32_t send_bytes =
-          std::min(std::max(push_bytes, pipeline.push_constant_bytes()), pc_limit);
-      if (send_bytes > push_cursor) {
-        std::memset(push_buf.data() + push_cursor, 0, send_bytes - push_cursor);
-      }
-      if (capture_push_cache_.needs_push(pipeline.layout(), push_buf.data(), send_bytes)) {
-        d.cmd_push_constants(capture_cmd_, pipeline.layout(), VK_SHADER_STAGE_COMPUTE_BIT, 0U,
-                             send_bytes, push_buf.data());
-        if (capture_pingpong_cmd_ != VK_NULL_HANDLE) {
-          d.cmd_push_constants(capture_pingpong_cmd_, pipeline.layout(),
-                               VK_SHADER_STAGE_COMPUTE_BIT, 0U, send_bytes, push_buf.data());
-        }
-      }
-    }
-    d.cmd_dispatch(capture_cmd_, launch.grid[0], launch.grid[1], launch.grid[2]);
-    if (capture_pingpong_cmd_ != VK_NULL_HANDLE) {
-      d.cmd_dispatch(capture_pingpong_cmd_, launch.grid[0], launch.grid[1], launch.grid[2]);
-    }
-    ++capture_dispatch_count_;
-    if (out_timeline != nullptr) {
-      *out_timeline = 0U;
-    }
-    return MF_BACKEND_SUCCESS;
+  if (__builtin_expect(capturing_, 0)) {
+    return record_dispatch_capturing_locked(
+        pipeline, launch, is_bda, barrier_all, no_barrier, op_reads, op_read_count, op_writes,
+        op_write_count, op_hazard_overflow, ssbo_infos, ssbo_count, push_buf.data(), push_cursor,
+        pc_limit, out_timeline);
   }
 
   // Preserve strict FIFO ordering if graphs were queued before this regular dispatch.
-  if (pending_graph_count_ > 0U) {
+  if (__builtin_expect(pending_graph_count_ > 0U, 0)) {
     const auto fl_st = flush_pending_graphs_locked(false);
     if (fl_st != MF_BACKEND_SUCCESS) {
       return fl_st;
@@ -1305,14 +1382,25 @@ mf_backend_status_v1 UniQueue::record_dispatch(const UniPipeline& pipeline,
   }
 
   const auto rec_st = ensure_recording_locked();
-  if (rec_st != MF_BACKEND_SUCCESS) {
+  if (__builtin_expect(rec_st != MF_BACKEND_SUCCESS, 0)) {
     return rec_st;
   }
 
+  const auto& d = device_.ddisp();
   auto& slot = slots_[active_slot_];
-  check_and_update_hazard(slot.cmd, slot.hazard, slot.dispatch_count);
+  if (__builtin_expect(barrier_all, 0)) {
+    if (slot.dispatch_count > 0U) {
+      emit_intra_batch_barrier_locked(slot.cmd);
+      slot.hazard.reset();
+    }
+    slot.hazard.overflow = true;
+  } else if (slot.hazard.evaluate_dispatch(slot.dispatch_count, force_barrier_, false, no_barrier,
+                                           op_reads, op_read_count, op_writes, op_write_count,
+                                           op_hazard_overflow)) {
+    emit_intra_batch_barrier_locked(slot.cmd);
+  }
 
-  if (slot.last_pipeline != pipeline.handle()) {
+  if (__builtin_expect(slot.last_pipeline != pipeline.handle(), 0)) {
     d.cmd_bind_pipeline(slot.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.handle());
     slot.last_pipeline = pipeline.handle();
     if (slot.push_cache.layout != pipeline.layout()) {
@@ -1325,48 +1413,15 @@ mf_backend_status_v1 UniQueue::record_dispatch(const UniPipeline& pipeline,
   }
 
   if (!is_bda && ssbo_count > 0U) {
-    if (device_.uses_push_descriptor()) {
-      push_ssbo_descriptors_cached(slot.cmd, VK_NULL_HANDLE, pipeline.layout(),
-                                   slot.last_ssbo_layout, slot.last_ssbo_valid_mask,
-                                   slot.last_ssbo_infos);
+    if (__builtin_expect(device_.uses_push_descriptor(), 1)) {
+      push_ssbo_descriptors_cached_impl(d, slot.cmd, VK_NULL_HANDLE, pipeline.layout(), ssbo_count,
+                                        ssbo_infos, slot.last_ssbo_layout,
+                                        slot.last_ssbo_valid_mask, slot.last_ssbo_infos);
     } else {
-      VkDescriptorSet set = VK_NULL_HANDLE;
-      const VkDescriptorSetLayout dsl = device_.ssbo_descriptor_layout();
-      VkDescriptorSetAllocateInfo ds_alloc{};
-      ds_alloc.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-      ds_alloc.descriptorPool = slot.fallback_pool;
-      ds_alloc.descriptorSetCount = 1U;
-      ds_alloc.pSetLayouts = &dsl;
-      const VkResult ds_res = d.allocate_descriptor_sets(device_.handle(), &ds_alloc, &set);
-      if (ds_res != VK_SUCCESS) {
-        const auto fl_st = flush_locked(false);
-        if (fl_st != MF_BACKEND_SUCCESS) {
-          return fl_st;
-        }
-        const auto re_st = ensure_recording_locked();
-        if (re_st != MF_BACKEND_SUCCESS) {
-          return re_st;
-        }
-        auto& next_slot = slots_[active_slot_];
-        d.cmd_bind_pipeline(next_slot.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.handle());
-        next_slot.last_pipeline = pipeline.handle();
-        ds_alloc.descriptorPool = next_slot.fallback_pool;
-        const VkResult ds_res2 = d.allocate_descriptor_sets(device_.handle(), &ds_alloc, &set);
-        if (ds_res2 != VK_SUCCESS) {
-          std::fprintf(stderr,
-                       "vulkan-uni: record_dispatch allocate_descriptor_sets failed vk=%d vk2=%d slot=%u\n",
-                       static_cast<int>(ds_res), static_cast<int>(ds_res2), active_slot_);
-          return MF_BACKEND_INTERNAL_ERROR;
-        }
+      const auto fb_st = bind_ssbo_fallback_locked(pipeline, ssbo_infos, ssbo_count);
+      if (fb_st != MF_BACKEND_SUCCESS) {
+        return fb_st;
       }
-      auto& cur_slot = slots_[active_slot_];
-      std::array<VkWriteDescriptorSet, kMaxSsboBindings> ssbo_writes;
-      fill_fallback_writes(ssbo_writes, set);
-      d.update_descriptor_sets(device_.handle(), ssbo_count, ssbo_writes.data(), 0U, nullptr);
-      d.cmd_bind_descriptor_sets(cur_slot.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.layout(),
-                                 0U, 1U, &set, 0U, nullptr);
-      cur_slot.last_ssbo_layout = VK_NULL_HANDLE;
-      cur_slot.last_ssbo_valid_mask = 0U;
     }
   }
 
@@ -1394,7 +1449,8 @@ mf_backend_status_v1 UniQueue::record_dispatch(const UniPipeline& pipeline,
   }
   ++pending_committed_;
 
-  if (cur_slot.dispatch_count >= batch_limit_.load(std::memory_order_relaxed)) {
+  if (__builtin_expect(cur_slot.dispatch_count >= batch_limit_.load(std::memory_order_relaxed),
+                       0)) {
     return flush_locked(false);
   }
   return MF_BACKEND_SUCCESS;
@@ -1932,12 +1988,7 @@ mf_backend_status_v1 UniQueue::read_timestamps(mf_backend_timestamp_record_v1* o
     std::uint64_t val = 0U;
     if (device_.ddisp().get_semaphore_counter_value(device_.handle(), timeline_sem_, &val) ==
         VK_SUCCESS) {
-      if (val > completed_timeline_) {
-        completed_timeline_ = val;
-      }
-      if (val > retired_timeline_) {
-        retired_timeline_ = val;
-      }
+      note_retired_timeline_locked(val);
     }
   }
   for (auto& slot : slots_) {
@@ -1997,7 +2048,7 @@ mf_backend_status_v1 UniQueue::poll_timeline(std::uint64_t target_timeline,
     }
   }
 
-  if (fence_mapped_ != nullptr && !host_visible_dirty_) {
+  if (fence_mapped_ != nullptr && target_timeline <= fence_submitted_timeline_) {
     update_completed_from_host_fence_locked();
     if (completed_timeline_ >= target_timeline) {
       maybe_reset_wait_tracker();
@@ -2014,12 +2065,7 @@ mf_backend_status_v1 UniQueue::poll_timeline(std::uint64_t target_timeline,
   if (res != VK_SUCCESS) {
     return res == VK_ERROR_DEVICE_LOST ? MF_BACKEND_DEVICE_LOST : MF_BACKEND_INTERNAL_ERROR;
   }
-  if (observed > completed_timeline_) {
-    completed_timeline_ = observed;
-  }
-  if (observed > retired_timeline_) {
-    retired_timeline_ = observed;
-  }
+  note_retired_timeline_locked(observed);
   const bool done = (completed_timeline_ >= target_timeline);
   if (done) {
     maybe_reset_wait_tracker();
@@ -2046,11 +2092,12 @@ mf_backend_status_v1 UniQueue::wait_timeline_locked(std::uint64_t target_timelin
 
   const std::uint64_t batch_key = wait_tracker_.consume_batch_key();
 
-  const bool can_use_host_fence = (fence_mapped_ != nullptr && !host_visible_dirty_);
+  const bool can_use_host_fence =
+      (fence_mapped_ != nullptr && target_timeline <= fence_submitted_timeline_);
   if (can_use_host_fence) {
     update_completed_from_host_fence_locked();
   }
-  if (target_timeline <= completed_timeline_ && !host_visible_dirty_) {
+  if (target_timeline <= completed_timeline_) {
     return MF_BACKEND_SUCCESS;
   }
 
@@ -2159,14 +2206,8 @@ mf_backend_status_v1 UniQueue::wait_timeline_locked(std::uint64_t target_timelin
       if (res != VK_SUCCESS) {
         return res == VK_ERROR_DEVICE_LOST ? MF_BACKEND_DEVICE_LOST : MF_BACKEND_INTERNAL_ERROR;
       }
-      if (observed > completed_timeline_) {
-        completed_timeline_ = observed;
-      }
-      if (observed > retired_timeline_) {
-        retired_timeline_ = observed;
-      }
+      note_retired_timeline_locked(observed);
       if (completed_timeline_ >= target_timeline) {
-        host_visible_dirty_ = false;
         device_.completed_work_items.store(
             device_.committed_work_items.load(std::memory_order_relaxed),
             std::memory_order_relaxed);
@@ -2193,13 +2234,7 @@ mf_backend_status_v1 UniQueue::wait_timeline_locked(std::uint64_t target_timelin
           std::chrono::duration_cast<std::chrono::nanoseconds>(done_t - wait_t0).count());
       update_wait_ema(dt_ns, false, did_presleep);
     }
-    if (target_timeline > completed_timeline_) {
-      completed_timeline_ = target_timeline;
-    }
-    if (target_timeline > retired_timeline_) {
-      retired_timeline_ = target_timeline;
-    }
-    host_visible_dirty_ = false;
+    note_retired_timeline_locked(target_timeline);
     device_.completed_work_items.store(
         device_.committed_work_items.load(std::memory_order_relaxed), std::memory_order_relaxed);
     return MF_BACKEND_SUCCESS;
@@ -2231,7 +2266,7 @@ mf_backend_status_v1 UniQueue::synchronize(std::uint64_t timeout_ns) noexcept {
   if (fl_st != MF_BACKEND_SUCCESS) {
     return fl_st;
   }
-  if (submitted_timeline_ <= completed_timeline_ && !host_visible_dirty_) {
+  if (submitted_timeline_ <= completed_timeline_) {
     return MF_BACKEND_SUCCESS;
   }
   const auto st = wait_timeline_locked(submitted_timeline_, timeout_ns);

@@ -19,17 +19,26 @@ enum class MemoryTier : std::uint32_t {
 };
 
 struct UniAllocation {
-  std::uint32_t slab_index = UINT32_MAX;
+  // Hot dispatch-resolution fields packed into the leading 32 bytes so
+  // SlotTable<UniMemoryRecord>::Entry metadata + context_id + these fields
+  // fit in a single 64-byte cache line on every vuni_submit buffer arg.
   VkBuffer buffer = VK_NULL_HANDLE;
   VkDeviceSize offset = 0U;
   VkDeviceSize requested_size = 0U;
-  VkDeviceSize aligned_size = 0U;
   std::uint64_t bda = 0U;
   std::uint8_t* mapped = nullptr;
+  VkDeviceSize aligned_size = 0U;
+  std::uint32_t slab_index = UINT32_MAX;
   MemoryTier tier = MemoryTier::RebarUnified;
   bool is_coherent = true;
   bool is_host_cached = false;
   bool dedicated_slab = false;
+};
+
+struct UniMemoryRecord {
+  mf_backend_context_v1 context_id = 0U;
+  UniAllocation alloc{};
+  std::uint64_t byte_count = 0U;
 };
 
 struct StagingRing {

@@ -1219,6 +1219,53 @@ void run_tier_roundtrip(const mf_backend_api_v1* api, const mf_backend_vulkan_un
                 static_cast<unsigned long long>(fp_caps.min_buffer_alignment));
   }
 
+  // 10j. Auto-flush (flush_locked(false)) followed by poll_timeline retirement + synchronize_queue
+  // must preserve exact host visibility under VK_LAYER_VALIDATE_SYNC=1.
+  {
+    std::vector<std::uint32_t> h_init(kN, 5U), h_delta(kN, 1U), h_chk(kN, 0U);
+    mf_backend_memory_v1 d_af_acc = 0U, d_af_inc = 0U;
+    assert(api->allocate_memory(inst, ctx, kBytes, 256U, &d_af_acc) == MF_BACKEND_SUCCESS);
+    assert(api->allocate_memory(inst, ctx, kBytes, 256U, &d_af_inc) == MF_BACKEND_SUCCESS);
+    cpy.flags = MF_BACKEND_COPY_FLAG_HOST_SOURCE;
+    cpy.byte_count = kBytes;
+    cpy.destination = d_af_acc;
+    cpy.source = reinterpret_cast<std::uintptr_t>(h_init.data());
+    assert(api->copy(inst, q, &cpy, 0U) == MF_BACKEND_SUCCESS);
+    cpy.destination = d_af_inc;
+    cpy.source = reinterpret_cast<std::uintptr_t>(h_delta.data());
+    assert(api->copy(inst, q, &cpy, 0U) == MF_BACKEND_SUCCESS);
+
+    std::array<std::uint8_t, 4U * 48U> af_args{};
+    pack_add_args(af_args, d_af_acc, d_af_acc, d_af_inc, kN);
+    mf_backend_launch_v1 af_launch = launch;
+    af_launch.flags = 0U;
+    af_launch.argument_bytes = af_args.data();
+    mf_backend_event_v1 af_ev = 0U;
+    assert(api->create_event(inst, ctx, &af_ev) == MF_BACKEND_SUCCESS);
+    // 512 dispatches triggers default batch_limit_ auto-flush (flush_locked(false)).
+    constexpr std::uint32_t kAutoFlushSteps = 512U;
+    for (std::uint32_t s = 0U; s < kAutoFlushSteps; ++s) {
+      assert(api->submit(inst, q, &af_launch, (s + 1U == kAutoFlushSteps) ? af_ev : 0U) ==
+             MF_BACKEND_SUCCESS);
+    }
+    std::uint32_t af_done = 0U;
+    while (af_done == 0U) {
+      assert(api->query_event(inst, af_ev, &af_done) == MF_BACKEND_SUCCESS);
+    }
+    assert(api->synchronize_queue(inst, q, UINT64_C(5000000000)) == MF_BACKEND_SUCCESS);
+
+    cpy.flags = MF_BACKEND_COPY_FLAG_HOST_DESTINATION;
+    cpy.source = d_af_acc;
+    cpy.destination = reinterpret_cast<std::uintptr_t>(h_chk.data());
+    assert(api->copy(inst, q, &cpy, 0U) == MF_BACKEND_SUCCESS);
+    for (std::uint32_t i = 0U; i < kN; ++i) {
+      assert(h_chk[i] == 5U + kAutoFlushSteps);
+    }
+    api->destroy_event(inst, af_ev);
+    api->free_memory(inst, d_af_inc);
+    api->free_memory(inst, d_af_acc);
+  }
+
   mf_backend_metrics_v1 metrics{};
   metrics.struct_size = sizeof(metrics);
   assert(api->read_metrics(inst, 0U, &metrics) == MF_BACKEND_SUCCESS);
@@ -1500,6 +1547,25 @@ void test_hazard_bloom_bounds() {
   assert(t.overflow);
   assert(t.evaluate_dispatch(1U, false, false, false, &dep_r, 1U, &dep_w, 1U, false));
   assert(!t.overflow);
+
+  // SoA lazy subrange tracking: disjoint subranges on one handle never trigger a barrier;
+  // overlapping subranges or full-buffer (size == 0) upgrades always trigger a barrier.
+  t.reset();
+  const HazardRange full_r{100U, 0U, 0U};
+  const HazardRange sub_w0{200U, 0U, 256U};
+  const HazardRange sub_w1{200U, 512U, 256U};
+  const HazardRange sub_r_overlap{200U, 128U, 256U};
+  const HazardRange sub_r_disjoint{200U, 256U, 256U};
+  assert(!t.evaluate_dispatch(0U, false, false, false, &full_r, 1U, &sub_w0, 1U, false));
+  assert(!t.read_has_subrange && t.write_has_subrange);
+  assert(!t.evaluate_dispatch(1U, false, false, false, &sub_r_disjoint, 1U, &sub_w1, 1U, false));
+  assert(t.read_has_subrange && t.write_count == 2U);
+  assert(t.evaluate_dispatch(2U, false, false, false, &sub_r_overlap, 1U, &sub_w1, 1U, false));
+  assert(t.write_count == 1U && t.read_count == 1U);
+  // Full-buffer write on same handle must conflict with tracked subrange read.
+  const HazardRange full_w{200U, 0U, 0U};
+  assert(t.evaluate_dispatch(3U, false, false, false, &full_r, 1U, &full_w, 1U, false));
+  assert(!t.write_has_subrange && !t.read_has_subrange);
 }
 
 void test_push_constant_cache() {

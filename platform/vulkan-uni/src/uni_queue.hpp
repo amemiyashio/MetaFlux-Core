@@ -1,5 +1,6 @@
 #pragma once
 
+#include "slot_table.hpp"
 #include "uni_device.hpp"
 #include "uni_hazard.hpp"
 #include "uni_memory.hpp"
@@ -19,9 +20,6 @@ namespace metaflux::platform::vulkan_uni {
 constexpr std::uint32_t kCommandRingSlots = 16U;
 constexpr std::uint32_t kMaxCoalescedGraphs = 64U;
 constexpr std::uint32_t kMaxPendingQueueWaits = 16U;
-
-using MemoryLookupFn = const UniAllocation* (*)(const void* ctx,
-                                                mf_backend_memory_v1 handle) noexcept;
 
 struct UniGraph final {
   UniDevice* device = nullptr;
@@ -68,8 +66,8 @@ public:
 
   [[nodiscard]] [[gnu::visibility("hidden")]] mf_backend_status_v1
   record_dispatch(const UniPipeline& pipeline, const mf_backend_launch_v1& launch,
-                  MemoryLookupFn resolve_fn, const void* resolve_ctx,
-                  std::uint64_t* out_timeline) noexcept;
+                  const SlotTable<UniMemoryRecord>::Entry* mem_entries, std::size_t mem_count,
+                  mf_backend_context_v1 context_id, std::uint64_t* out_timeline) noexcept;
 
   [[nodiscard]] mf_backend_status_v1 record_raw_bda_dispatch(const UniPipeline& pipeline,
                                                              const void* push_bytes,
@@ -164,10 +162,22 @@ private:
                                                            std::uint64_t timeout_ns) noexcept;
   [[nodiscard]] std::mutex& submit_mutex() noexcept;
   void update_completed_from_host_fence_locked() noexcept;
+  void note_retired_timeline_locked(std::uint64_t observed) noexcept;
   void flush_committed_to_device_locked() noexcept;
   void emit_intra_batch_barrier_locked(VkCommandBuffer cmd) noexcept;
-  void emit_batch_epilogue_locked(VkCommandBuffer cmd, std::uint64_t timeline_value,
-                                  bool need_host_visibility) noexcept;
+  [[nodiscard]] bool emit_batch_epilogue_locked(VkCommandBuffer cmd, std::uint64_t timeline_value,
+                                                bool need_host_visibility) noexcept;
+  [[gnu::noinline]] [[nodiscard]] mf_backend_status_v1 record_dispatch_capturing_locked(
+      const UniPipeline& pipeline, const mf_backend_launch_v1& launch, bool is_bda,
+      bool barrier_all, bool no_barrier, const HazardRange* op_reads, std::uint32_t op_read_count,
+      const HazardRange* op_writes, std::uint32_t op_write_count, bool op_hazard_overflow,
+      const std::array<VkDescriptorBufferInfo, kMaxSsboBindings>& ssbo_infos,
+      std::uint32_t ssbo_count, const std::uint8_t* push_data, std::size_t push_cursor,
+      std::uint32_t pc_limit, std::uint64_t* out_timeline) noexcept;
+  [[gnu::noinline]] [[nodiscard]] mf_backend_status_v1 bind_ssbo_fallback_locked(
+      const UniPipeline& pipeline,
+      const std::array<VkDescriptorBufferInfo, kMaxSsboBindings>& ssbo_infos,
+      std::uint32_t ssbo_count) noexcept;
   void harvest_slot_timestamps_locked(CommandSlot& slot) noexcept;
   void abort_capture_locked() noexcept;
   void destroy_handles() noexcept;
@@ -224,7 +234,6 @@ private:
   std::atomic<std::uint32_t> spin_us_{200U};
   std::atomic<std::uint32_t> inter_batch_pace_us_{0U};
   bool force_barrier_ = false;
-  bool host_visible_dirty_ = false;
   bool adaptive_wait_ = true;
   WaitProfileTracker wait_tracker_{};
   VkDeviceSize ssbo_offset_align_ = 256U;
@@ -236,6 +245,8 @@ private:
   std::uint64_t submitted_timeline_ = 0U;
   std::uint64_t completed_timeline_ = 0U;
   std::uint64_t retired_timeline_ = 0U;
+  std::uint64_t dirty_host_timeline_ = 0U;
+  std::uint64_t fence_submitted_timeline_ = 0U;
 
   mutable std::mutex mutex_;
 };

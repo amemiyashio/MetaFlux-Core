@@ -27,22 +27,44 @@ struct HazardRange {
   }
 };
 
-struct HazardTracker {
-  static constexpr std::uint32_t kBloomThreshold = 4U;
-  static constexpr std::size_t kBloomWords = 8U; // 512-bit monotonic bloom (lazy when count > 4)
+struct HazardSpan {
+  std::uint64_t offset = 0U;
+  std::uint64_t size = 0U; // 0 == full buffer
+};
 
-  // Hot control fields live first on cache line 0; bloom arrays sit cold at the tail
-  // so dep/small-batch workloads (count <= 4) never touch them.
+struct HazardTracker {
+  static constexpr std::uint32_t kBloomThreshold = 16U;
+  static constexpr std::size_t kBloomWords = 8U; // 512-bit monotonic bloom (lazy when count > 16)
+
+  // Hot control fields and compact SoA handle arrays (8 handles/cache line) sit first.
+  // Subrange spans and bloom words sit cold at the tail so full-buffer dispatches with
+  // <= 16 tracked handles never touch spans or bloom cache lines.
   std::uint32_t write_count = 0U;
   std::uint32_t read_count = 0U;
   bool overflow = false;
-  std::array<HazardRange, kMaxTrackedHazardHandles> dirty_writes{};
-  std::array<HazardRange, kMaxTrackedHazardHandles> dirty_reads{};
+  bool write_has_subrange = false;
+  bool read_has_subrange = false;
+  std::array<std::uint64_t, kMaxTrackedHazardHandles> write_handles{};
+  std::array<std::uint64_t, kMaxTrackedHazardHandles> read_handles{};
+  std::array<HazardSpan, kMaxTrackedHazardHandles> write_spans{};
+  std::array<HazardSpan, kMaxTrackedHazardHandles> read_spans{};
   std::array<std::uint64_t, kBloomWords> write_bloom{};
   std::array<std::uint64_t, kBloomWords> read_bloom{};
 
   [[nodiscard]] static constexpr std::uint64_t mix_handle(std::uint64_t h) noexcept {
     return h * UINT64_C(0x9e3779b97f4a7c15);
+  }
+
+  [[nodiscard]] static constexpr bool span_overlaps(const HazardSpan& a,
+                                                    const HazardRange& b) noexcept {
+    if (a.size == 0U || b.size == 0U) {
+      return true;
+    }
+    const std::uint64_t a_end =
+        (UINT64_MAX - a.offset < a.size) ? UINT64_MAX : (a.offset + a.size);
+    const std::uint64_t b_end =
+        (UINT64_MAX - b.offset < b.size) ? UINT64_MAX : (b.offset + b.size);
+    return a.offset < b_end && b.offset < a_end;
   }
 
   static constexpr void bloom_insert(std::array<std::uint64_t, kBloomWords>& bloom,
@@ -55,11 +77,11 @@ struct HazardTracker {
   }
 
   static void bloom_init_from(std::array<std::uint64_t, kBloomWords>& bloom,
-                              const std::array<HazardRange, kMaxTrackedHazardHandles>& arr,
+                              const std::array<std::uint64_t, kMaxTrackedHazardHandles>& handles,
                               std::uint64_t extra_handle) noexcept {
     bloom = {};
     for (std::uint32_t i = 0U; i < kBloomThreshold; ++i) {
-      bloom_insert(bloom, arr[i].handle);
+      bloom_insert(bloom, handles[i]);
     }
     bloom_insert(bloom, extra_handle);
   }
@@ -78,17 +100,29 @@ struct HazardTracker {
     write_count = 0U;
     read_count = 0U;
     overflow = false;
+    write_has_subrange = false;
+    read_has_subrange = false;
   }
 
   [[nodiscard]] bool overlaps_write(const HazardRange& r) const noexcept {
-    if (write_count == 0U) {
+    const std::uint32_t n = write_count;
+    if (n == 0U) {
       return false;
     }
-    if (write_count > kBloomThreshold && !bloom_may_contain(write_bloom, r.handle)) {
+    const std::uint64_t h = r.handle;
+    if (n > kBloomThreshold && !bloom_may_contain(write_bloom, h)) {
       return false;
     }
-    for (std::uint32_t i = 0U; i < write_count; ++i) {
-      if (dirty_writes[i].overlaps(r)) {
+    if (!write_has_subrange || r.size == 0U) {
+      for (std::uint32_t i = 0U; i < n; ++i) {
+        if (write_handles[i] == h) {
+          return true;
+        }
+      }
+      return false;
+    }
+    for (std::uint32_t i = 0U; i < n; ++i) {
+      if (write_handles[i] == h && span_overlaps(write_spans[i], r)) {
         return true;
       }
     }
@@ -96,86 +130,123 @@ struct HazardTracker {
   }
 
   [[nodiscard]] bool overlaps_read(const HazardRange& r) const noexcept {
-    if (read_count == 0U) {
+    const std::uint32_t n = read_count;
+    if (n == 0U) {
       return false;
     }
-    if (read_count > kBloomThreshold && !bloom_may_contain(read_bloom, r.handle)) {
+    const std::uint64_t h = r.handle;
+    if (n > kBloomThreshold && !bloom_may_contain(read_bloom, h)) {
       return false;
     }
-    for (std::uint32_t i = 0U; i < read_count; ++i) {
-      if (dirty_reads[i].overlaps(r)) {
+    if (!read_has_subrange || r.size == 0U) {
+      for (std::uint32_t i = 0U; i < n; ++i) {
+        if (read_handles[i] == h) {
+          return true;
+        }
+      }
+      return false;
+    }
+    for (std::uint32_t i = 0U; i < n; ++i) {
+      if (read_handles[i] == h && span_overlaps(read_spans[i], r)) {
         return true;
       }
     }
     return false;
   }
 
-  static void add_range(std::array<HazardRange, kMaxTrackedHazardHandles>& arr,
-                        std::uint32_t& count, std::array<std::uint64_t, kBloomWords>& bloom,
+  static void add_range(std::array<std::uint64_t, kMaxTrackedHazardHandles>& handles,
+                        std::array<HazardSpan, kMaxTrackedHazardHandles>& spans,
+                        std::uint32_t& count, bool& has_subrange,
+                        std::array<std::uint64_t, kBloomWords>& bloom,
                         bool& overflow_flag, const HazardRange& r,
                         bool coalesce_same_handle) noexcept {
-    if (r.handle == 0U) {
+    const std::uint64_t h = r.handle;
+    if (h == 0U) {
       overflow_flag = true;
       return;
     }
-    const bool use_bloom = (count > kBloomThreshold);
-    if (!use_bloom || bloom_may_contain(bloom, r.handle)) {
-      for (std::uint32_t i = 0U; i < count; ++i) {
-        auto& e = arr[i];
-        if (e.handle != r.handle) {
-          continue;
+    const std::uint32_t n = count;
+    const bool use_bloom = (n > kBloomThreshold);
+    if (!use_bloom || bloom_may_contain(bloom, h)) {
+      if (!has_subrange) {
+        for (std::uint32_t i = 0U; i < n; ++i) {
+          if (handles[i] == h) {
+            return;
+          }
         }
-        if (e.size == 0U) {
-          return;
-        }
-        if (r.size == 0U) {
-          e.offset = 0U;
-          e.size = 0U;
-          return;
-        }
-        const std::uint64_t r_end =
-            (UINT64_MAX - r.offset < r.size) ? UINT64_MAX : (r.offset + r.size);
-        const std::uint64_t e_end =
-            (UINT64_MAX - e.offset < e.size) ? UINT64_MAX : (e.offset + e.size);
-        if (e.offset <= r.offset && e_end >= r_end) {
-          return;
-        }
-        if (r.offset <= e.offset && r_end >= e_end) {
-          e = r;
-          return;
-        }
-        if (coalesce_same_handle) {
-          const std::uint64_t u_off = (e.offset < r.offset) ? e.offset : r.offset;
-          const std::uint64_t u_end = (e_end > r_end) ? e_end : r_end;
-          if (u_end == UINT64_MAX) {
+      } else {
+        for (std::uint32_t i = 0U; i < n; ++i) {
+          if (handles[i] != h) {
+            continue;
+          }
+          auto& e = spans[i];
+          if (e.size == 0U) {
+            return;
+          }
+          if (r.size == 0U) {
             e.offset = 0U;
             e.size = 0U;
-          } else {
-            e.offset = u_off;
-            e.size = u_end - u_off;
+            return;
           }
-          return;
+          const std::uint64_t r_end =
+              (UINT64_MAX - r.offset < r.size) ? UINT64_MAX : (r.offset + r.size);
+          const std::uint64_t e_end =
+              (UINT64_MAX - e.offset < e.size) ? UINT64_MAX : (e.offset + e.size);
+          if (e.offset <= r.offset && e_end >= r_end) {
+            return;
+          }
+          if (r.offset <= e.offset && r_end >= e_end) {
+            e.offset = r.offset;
+            e.size = r.size;
+            return;
+          }
+          if (coalesce_same_handle) {
+            const std::uint64_t u_off = (e.offset < r.offset) ? e.offset : r.offset;
+            const std::uint64_t u_end = (e_end > r_end) ? e_end : r_end;
+            if (u_end == UINT64_MAX) {
+              e.offset = 0U;
+              e.size = 0U;
+            } else {
+              e.offset = u_off;
+              e.size = u_end - u_off;
+            }
+            return;
+          }
         }
       }
     }
-    if (count < kMaxTrackedHazardHandles) {
-      if (count == kBloomThreshold) {
-        bloom_init_from(bloom, arr, r.handle);
+    if (n < kMaxTrackedHazardHandles) {
+      if (n == kBloomThreshold) {
+        bloom_init_from(bloom, handles, h);
       } else if (use_bloom) {
-        bloom_insert(bloom, r.handle);
+        bloom_insert(bloom, h);
       }
-      arr[count++] = r;
+      handles[n] = h;
+      if (r.size != 0U) {
+        if (!has_subrange) {
+          for (std::uint32_t i = 0U; i < n; ++i) {
+            spans[i] = HazardSpan{0U, 0U};
+          }
+          has_subrange = true;
+        }
+        spans[n] = HazardSpan{r.offset, r.size};
+      } else if (has_subrange) {
+        spans[n] = HazardSpan{0U, 0U};
+      }
+      count = n + 1U;
     } else {
       overflow_flag = true;
     }
   }
 
   void add_write(const HazardRange& r) noexcept {
-    add_range(dirty_writes, write_count, write_bloom, overflow, r, false);
+    add_range(write_handles, write_spans, write_count, write_has_subrange, write_bloom, overflow, r,
+              false);
   }
 
   void add_read(const HazardRange& r) noexcept {
-    add_range(dirty_reads, read_count, read_bloom, overflow, r, true);
+    add_range(read_handles, read_spans, read_count, read_has_subrange, read_bloom, overflow, r,
+              true);
   }
 
   [[nodiscard]] [[gnu::visibility("hidden")]] bool evaluate_dispatch(
@@ -188,16 +259,18 @@ struct HazardTracker {
       if (force_barrier || barrier_all || overflow || op_overflow) {
         need_barrier = true;
       } else if (write_count != 0U || read_count != 0U) {
-        if (write_count != 0U) {
-          for (std::uint32_t r = 0U; !need_barrier && r < op_read_count; ++r) {
-            if (overlaps_write(reads[r])) {
-              need_barrier = true;
-            }
-          }
-        }
+        // Check writes first (typically 1 output vs 4..10 inputs) for fast WAW/WAR hit.
         for (std::uint32_t w = 0U; !need_barrier && w < op_write_count; ++w) {
           if (overlaps_write(writes[w]) || overlaps_read(writes[w])) {
             need_barrier = true;
+          }
+        }
+        if (!need_barrier && write_count != 0U) {
+          for (std::uint32_t r = 0U; r < op_read_count; ++r) {
+            if (overlaps_write(reads[r])) {
+              need_barrier = true;
+              break;
+            }
           }
         }
       }

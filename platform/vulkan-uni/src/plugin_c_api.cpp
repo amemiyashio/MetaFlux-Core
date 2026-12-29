@@ -76,11 +76,7 @@ struct QueueRecord {
   std::atomic<std::uint64_t> watchdog_timeout_ns{0U};
 };
 
-struct MemoryRecord {
-  mf_backend_context_v1 context_id = 0U;
-  vu::UniAllocation alloc{};
-  std::uint64_t byte_count = 0U;
-};
+using MemoryRecord = vu::UniMemoryRecord;
 
 struct CommOpRecord {
   mf_backend_context_v1 context_id = 0U;
@@ -149,15 +145,13 @@ struct SharedStripedMutex {
 
   [[gnu::always_inline]] void lock_shared_at(std::size_t s) noexcept {
     auto& st = stripes[s].state;
-    std::uint32_t cur = st.load(std::memory_order_relaxed);
-    if (__builtin_expect((cur & kWriterBit) == 0U &&
-                             st.compare_exchange_weak(cur, cur + 1U, std::memory_order_acquire,
-                                                      std::memory_order_relaxed),
-                         1)) {
+    const std::uint32_t prev = st.fetch_add(1U, std::memory_order_acquire);
+    if (__builtin_expect((prev & kWriterBit) == 0U, 1)) {
       return;
     }
+    st.fetch_sub(1U, std::memory_order_release);
     for (std::uint32_t spins = 0U;; ++spins) {
-      cur = st.load(std::memory_order_relaxed);
+      std::uint32_t cur = st.load(std::memory_order_relaxed);
       if ((cur & kWriterBit) == 0U &&
           st.compare_exchange_weak(cur, cur + 1U, std::memory_order_acquire,
                                    std::memory_order_relaxed)) {
@@ -235,21 +229,6 @@ struct VulkanUniInstance {
     uni.reset();
   }
 };
-
-struct MemoryResolveContext {
-  const vu::SlotTable<MemoryRecord>* memories = nullptr;
-  mf_backend_context_v1 context_id = 0U;
-};
-
-const vu::UniAllocation* resolve_memory_slot(const void* ctx,
-                                             mf_backend_memory_v1 handle) noexcept {
-  const auto* rctx = static_cast<const MemoryResolveContext*>(ctx);
-  const MemoryRecord* rec = rctx->memories->find(handle);
-  if (__builtin_expect(rec == nullptr || rec->context_id != rctx->context_id, 0)) {
-    return nullptr;
-  }
-  return &rec->alloc;
-}
 
 struct InstanceRegistry {
   SharedStripedMutex mutex;
@@ -1224,11 +1203,10 @@ mf_backend_status_v1 vuni_submit(mf_backend_instance_v1 instance, mf_backend_que
     ev = e_ptr->get();
   }
 
-  const MemoryResolveContext resolve_ctx{&inst->memories, (*qrec_ptr)->context_id};
   std::uint64_t timeline = 0U;
-  const auto st = (*qrec_ptr)->queue->record_dispatch(*(*mrec_ptr)->pipeline, *launch,
-                                                      &resolve_memory_slot, &resolve_ctx,
-                                                      &timeline);
+  const auto st = (*qrec_ptr)->queue->record_dispatch(
+      *(*mrec_ptr)->pipeline, *launch, inst->memories.raw_entries(), inst->memories.raw_size(),
+      (*qrec_ptr)->context_id, &timeline);
   if (st != MF_BACKEND_SUCCESS) {
     std::fprintf(stderr,
                  "vulkan-uni: vuni_submit record_dispatch failed status=%d q=%llu mod=%llu ev=%llu grid=[%u,%u,%u] arg_bytes=%llu\n",
@@ -1342,7 +1320,7 @@ mf_backend_status_v1 vuni_flush_queue(mf_backend_instance_v1 instance, mf_backen
   if (!inst) {
     return MF_BACKEND_INVALID_ARGUMENT;
   }
-  std::shared_lock lock(inst->table_mutex);
+  StripedSharedLockGuard lock(inst->table_mutex, inst.stripe);
   auto* qrec_ptr = inst->queues.find(queue);
   if (qrec_ptr == nullptr || !(*qrec_ptr)) {
     return MF_BACKEND_INVALID_ARGUMENT;
@@ -1727,7 +1705,7 @@ mf_backend_status_v1 vuni_query_event(mf_backend_instance_v1 instance, mf_backen
   if (!inst) {
     return MF_BACKEND_INVALID_ARGUMENT;
   }
-  std::shared_lock lock(inst->table_mutex);
+  StripedSharedLockGuard lock(inst->table_mutex, inst.stripe);
   auto* e_ptr = inst->events.find(event);
   if (e_ptr == nullptr || !(*e_ptr)) {
     return MF_BACKEND_INVALID_ARGUMENT;
@@ -1752,7 +1730,7 @@ mf_backend_status_v1 vuni_wait_event(mf_backend_instance_v1 instance, mf_backend
   if (!inst) {
     return MF_BACKEND_INVALID_ARGUMENT;
   }
-  std::shared_lock lock(inst->table_mutex);
+  StripedSharedLockGuard lock(inst->table_mutex, inst.stripe);
   auto* e_ptr = inst->events.find(event);
   if (e_ptr == nullptr || !(*e_ptr)) {
     return MF_BACKEND_INVALID_ARGUMENT;
@@ -1775,7 +1753,7 @@ mf_backend_status_v1 vuni_synchronize_queue(mf_backend_instance_v1 instance,
   if (!inst) {
     return MF_BACKEND_INVALID_ARGUMENT;
   }
-  std::shared_lock lock(inst->table_mutex);
+  StripedSharedLockGuard lock(inst->table_mutex, inst.stripe);
   auto* q_ptr = inst->queues.find(queue);
   if (q_ptr == nullptr || !(*q_ptr)) {
     return MF_BACKEND_INVALID_ARGUMENT;
