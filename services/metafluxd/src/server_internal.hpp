@@ -565,11 +565,6 @@ public:
     if (p == MAP_FAILED) {
       return false;
     }
-#ifdef MADV_HUGEPAGE
-    if (aligned >= (UINT64_C(2) * UINT64_C(1024) * UINT64_C(1024))) {
-      (void)madvise(p, static_cast<std::size_t>(aligned), MADV_HUGEPAGE);
-    }
-#endif
     ptr_ = p;
     mapped_size_ = static_cast<std::size_t>(aligned);
     return true;
@@ -633,22 +628,41 @@ public:
   L2SlabPool(const L2SlabPool&) = delete;
   L2SlabPool& operator=(const L2SlabPool&) = delete;
 
-  void configure(std::uint64_t max_bytes, std::size_t max_entries = 64U) noexcept;
+  void configure(std::uint64_t max_bytes, std::size_t max_entries = 64U,
+                 std::uint64_t max_registered_bytes = 0U,
+                 std::size_t max_registered_entries = 0U) noexcept;
   [[nodiscard]] bool acquire(std::uint64_t aligned_bytes, Entry& out) noexcept;
   [[nodiscard]] bool recycle(Entry&& entry) noexcept;
   void clear() noexcept;
 
-  [[nodiscard]] std::uint64_t cached_bytes() const noexcept { return cached_bytes_; }
-  [[nodiscard]] std::size_t cached_entries() const noexcept { return cached_entries_; }
+  [[nodiscard]] std::uint64_t cached_bytes() const noexcept {
+    return cached_bytes_ + unreg_cached_bytes_;
+  }
+  [[nodiscard]] std::uint64_t registered_bytes() const noexcept { return cached_bytes_; }
+  [[nodiscard]] std::size_t cached_entries() const noexcept {
+    return cached_entries_ + unreg_cached_entries_;
+  }
 
 private:
-  void trim_to_budget(std::uint64_t incoming_bytes) noexcept;
+  struct UnregEntry final {
+    AnonymousHostSlab slab;
+    std::uint64_t lru_seq = 0U;
+  };
+
+  void trim_registered_to_budget(std::uint64_t incoming_bytes) noexcept;
+  void trim_unregistered_to_budget(std::uint64_t incoming_bytes) noexcept;
+  [[nodiscard]] bool recycle_unregistered(AnonymousHostSlab&& slab) noexcept;
 
   std::unordered_map<std::uint64_t, std::vector<Entry>> buckets_;
+  std::unordered_map<std::uint64_t, std::vector<UnregEntry>> unreg_buckets_;
   std::uint64_t max_bytes_ = UINT64_C(256) * UINT64_C(1024) * UINT64_C(1024);
   std::size_t max_entries_ = 64U;
+  std::uint64_t reg_max_bytes_ = UINT64_C(256) * UINT64_C(1024) * UINT64_C(1024);
+  std::size_t reg_max_entries_ = 64U;
   std::uint64_t cached_bytes_ = 0U;
   std::size_t cached_entries_ = 0U;
+  std::uint64_t unreg_cached_bytes_ = 0U;
+  std::size_t unreg_cached_entries_ = 0U;
   std::uint64_t seq_ = 0U;
 };
 
@@ -841,6 +855,7 @@ struct SpillSlot final {
   std::uint32_t object_generation = 0U;
   std::uint32_t stored_bytes = 0U;
   std::uint64_t logical_bytes = 0U;
+  std::uint64_t registered_bytes = 0U;
   std::uint64_t enqueue_seq = 0U;
   bool borrowed = false;
   const void* raw_src_ptr = nullptr;
@@ -919,6 +934,9 @@ public:
   [[nodiscard]] std::uint64_t active_bytes() const noexcept {
     return active_bytes_.load(std::memory_order_acquire);
   }
+  [[nodiscard]] std::uint64_t registered_bytes() const noexcept {
+    return registered_bytes_.load(std::memory_order_acquire);
+  }
   [[nodiscard]] std::uint64_t max_queued_spill_bytes() const noexcept {
     return max_queued_spill_bytes_;
   }
@@ -947,14 +965,16 @@ public:
   }
 
   [[nodiscard]] bool enqueue(std::uint64_t object_id, std::uint32_t generation,
-                             std::uint64_t logical_bytes, L2SlabPool::Entry& entry) noexcept;
+                             std::uint64_t logical_bytes, L2SlabPool::Entry& entry,
+                             bool keep_device_buffer = false) noexcept;
   [[nodiscard]] bool enqueue_writeback(std::uint64_t object_id, std::uint32_t generation,
                                        std::uint64_t logical_bytes,
                                        const void* raw_src_ptr) noexcept;
   [[nodiscard]] bool promote_borrowed_to_evict(std::uint64_t object_id, std::uint32_t generation,
                                                L2SlabPool::Entry& entry, bool& out_already_done,
                                                bool& out_wrote_ok,
-                                               std::uint32_t* out_stored_bytes = nullptr) noexcept;
+                                               std::uint32_t* out_stored_bytes = nullptr,
+                                               bool keep_device_buffer = false) noexcept;
   void reap_completed(std::array<CompletedSpill, kMaxSlots>& out_completed,
                       std::size_t& out_count) noexcept;
   [[nodiscard]] bool wait_one_completed(CompletedSpill& out_completed,
@@ -986,6 +1006,13 @@ private:
     const std::uint64_t cur = active_bytes_.load(std::memory_order_relaxed);
     active_bytes_.store((cur >= bytes) ? (cur - bytes) : 0U, std::memory_order_release);
   }
+  void release_registered_bytes_locked(std::uint64_t bytes) noexcept {
+    if (bytes == 0U) {
+      return;
+    }
+    const std::uint64_t cur = registered_bytes_.load(std::memory_order_relaxed);
+    registered_bytes_.store((cur >= bytes) ? (cur - bytes) : 0U, std::memory_order_release);
+  }
 
   NvmeTierSupervisor* supervisor_ = nullptr;
   std::uint64_t incarnation_ = 0U;
@@ -998,6 +1025,7 @@ private:
   std::atomic<std::size_t> active_slots_{0U};
   std::atomic<std::size_t> completed_slots_{0U};
   std::atomic<std::uint64_t> active_bytes_{0U};
+  std::atomic<std::uint64_t> registered_bytes_{0U};
   std::atomic<std::uint64_t> wait_ns_{0U};
   std::atomic<std::uint64_t> write_ns_{0U};
   std::atomic<std::size_t> spill_waiter_active_{0U};
@@ -1138,6 +1166,8 @@ private:
     s.object_generation = 0U;
     s.stored_bytes = 0U;
     s.logical_bytes = 0U;
+    release_registered_bytes_locked(s.registered_bytes);
+    s.registered_bytes = 0U;
     s.enqueue_seq = 0U;
     s.borrowed = false;
     s.raw_src_ptr = nullptr;
@@ -1416,6 +1446,58 @@ private:
   std::uint32_t clock_ = 0U;
 };
 
+struct Object;
+
+struct CachedLaunchPlan final {
+  static constexpr std::size_t kMaxPins = 16U;
+  std::uint64_t mutation_epoch = 0U;
+  std::uint64_t module_generation = 0U;
+  Object* module = nullptr;
+  backend::cpu::LaunchDimensions dimensions{};
+  std::vector<backend::cpu::Argument> arguments;
+  std::array<Object*, kMaxPins> pin_objects{};
+  std::array<std::uint64_t, kMaxPins> pin_ids{};
+  std::array<Object*, kMaxPins> l1_objects{};
+  std::uint16_t l1_write_mask = 0U;
+  std::uint8_t pin_count = 0U;
+  std::uint8_t l1_count = 0U;
+  bool writes_host_memory = false;
+  bool all_untiered = false;
+  bool l1_fast_eligible = false;
+};
+
+struct SmallPinIds final {
+  static constexpr std::size_t kInlineCap = 8U;
+  std::array<std::uint64_t, kInlineCap> inline_ids{};
+  std::uint8_t inline_count = 0U;
+  std::vector<std::uint64_t> overflow;
+
+  [[nodiscard]] bool empty() const noexcept { return inline_count == 0U && overflow.empty(); }
+  [[nodiscard]] std::size_t size() const noexcept {
+    return static_cast<std::size_t>(inline_count) + overflow.size();
+  }
+  void clear() noexcept {
+    inline_count = 0U;
+    overflow.clear();
+  }
+  void push_back(std::uint64_t id) {
+    if (__builtin_expect(inline_count < kInlineCap && overflow.empty(), 1)) {
+      inline_ids[inline_count++] = id;
+      return;
+    }
+    overflow.push_back(id);
+  }
+  template <typename Fn>
+  void for_each(Fn&& fn) const noexcept {
+    for (std::uint8_t i = 0U; i < inline_count; ++i) {
+      fn(inline_ids[i]);
+    }
+    for (std::uint64_t id : overflow) {
+      fn(id);
+    }
+  }
+};
+
 struct Object final {
   std::uint64_t id = 0;
   std::uint64_t generation = 0;
@@ -1451,6 +1533,7 @@ struct Object final {
   bool arg_block_validated = false;
   bool arg_block_has_bda = false;
   std::uint64_t arg_block_bda_offset = 0U;
+  std::unique_ptr<CachedLaunchPlan> cached_launch;
   std::uint64_t pin_dedup_epoch = 0U;
   std::shared_ptr<PreparedModule> prepared_module;
   std::unique_ptr<runtime::Kernel> runtime_kernel;
@@ -1639,7 +1722,7 @@ private:
     bool memory_active = false;
     bool flushed = false;
     bool writes_host_memory = false;
-    std::vector<std::uint64_t> pinned_ids;
+    SmallPinIds pinned_ids;
   };
   struct TierStats final {
     std::uint64_t l1_hits = 0U;
@@ -1732,19 +1815,25 @@ private:
   static constexpr std::size_t kKeepIdsCapacity =
       NvmePrefetcher::kMaxSlots + kStrideStreamCount + LaunchGroupMarkov::kMaxTargets;
 
-  void unpin_launch_objects(const std::vector<std::uint64_t>& ids) noexcept;
-  void recycle_pinned_ids(std::vector<std::uint64_t>& ids) noexcept {
-    ids.clear();
-    if (ids.capacity() == 0U) {
+  void unpin_launch_objects(const SmallPinIds& ids) noexcept;
+  void recycle_pinned_ids(SmallPinIds& ids) noexcept {
+    ids.inline_count = 0U;
+    if (ids.overflow.capacity() == 0U) {
       return;
     }
-    if (scratch_pinned_ids_.capacity() == 0U) {
-      scratch_pinned_ids_ = std::move(ids);
+    ids.overflow.clear();
+    if (scratch_pinned_ids_.overflow.capacity() == 0U) {
+      scratch_pinned_ids_.overflow = std::move(ids.overflow);
     } else if (pinned_ids_pool_.size() < kMaxInFlightGpuLaunches) {
       try {
-        pinned_ids_pool_.push_back(std::move(ids));
+        pinned_ids_pool_.push_back(std::move(ids.overflow));
       } catch (...) {
       }
+    }
+  }
+  void bump_objects_mutation_epoch() noexcept {
+    if (++objects_mutation_epoch_ == 0U) {
+      objects_mutation_epoch_ = 1U;
     }
   }
   [[nodiscard]] mf_shared_status_v1 retire_completed_gpu_launches(bool wait_all) noexcept;
@@ -1756,6 +1845,14 @@ private:
   [[nodiscard]] bool acquire_l2_entry(std::uint64_t logical_bytes,
                                       L2SlabPool::Entry& out) noexcept;
   void recycle_l2_entry(L2SlabPool::Entry&& entry) noexcept;
+  [[nodiscard]] bool can_keep_spill_registered() const noexcept {
+    const std::uint64_t cap = std::max<std::uint64_t>(
+        nvme_policy_.l2_budget_bytes + UINT64_C(128) * UINT64_C(1024) * UINT64_C(1024),
+        UINT64_C(384) * UINT64_C(1024) * UINT64_C(1024));
+    const std::uint64_t cur = l2_used_bytes_ + nvme_prefetcher_.reserved_bytes() +
+                              l2_slab_pool_.registered_bytes() + nvme_spiller_.registered_bytes();
+    return cur <= cap;
+  }
   void update_l3_stride_detector(Object& cur_obj, std::uint32_t cur_slot_idx, bool for_write,
                                  std::uint8_t arg_slot, bool multi_tensor_launch,
                                  std::int64_t& out_stride, std::uint32_t& out_streak) noexcept;
@@ -1810,17 +1907,18 @@ private:
   void account_tier_release(const Object& object) noexcept;
 
   [[nodiscard]] mf_shared_status_v1 pump_once() noexcept;
+  [[nodiscard]] std::uint32_t pump_launch_burst(bool& fatal_error) noexcept;
   [[nodiscard]] mf_shared_status_v1 process_command(const mf_ring_descriptor_v1& command,
                                                     std::uint64_t& result_id,
                                                     std::uint64_t& result_generation,
                                                     std::uint64_t& timeline, std::uint64_t& detail,
                                                     bool& memory_active,
                                                     std::uint64_t& async_ticket,
-                                                    std::vector<std::uint64_t>& pinned_ids);
+                                                    SmallPinIds& pinned_ids);
   [[nodiscard]] mf_shared_status_v1 process_launch(const mf_ring_descriptor_v1& command,
                                                    bool& memory_active,
                                                    std::uint64_t& out_async_ticket,
-                                                   std::vector<std::uint64_t>& out_pinned_ids);
+                                                   SmallPinIds& out_pinned_ids);
   [[nodiscard]] bool process_admitted() const noexcept {
     return process_registered_ && process_admission_ != nullptr &&
            process_admission_->admitted.load(std::memory_order_acquire);
@@ -1829,8 +1927,7 @@ private:
     return process_registered_ && process_admission_ != nullptr && !process_admitted();
   }
   [[nodiscard]] std::stop_token process_stop_token() const noexcept {
-    return process_admission_ == nullptr ? std::stop_token{}
-                                         : process_admission_->cancellation.get_token();
+    return cached_stop_token_;
   }
   [[nodiscard]] std::uint64_t tombstone_deadline_ns() const noexcept {
     return process_tombstoned()
@@ -1910,8 +2007,9 @@ private:
   std::vector<UniqueBufRef> launch_unique_refs_;
   std::vector<MarkovTargetCand> launch_markov_cands_;
   std::vector<Object*> launch_extra_pin_objects_;
-  std::vector<std::uint64_t> scratch_pinned_ids_;
+  SmallPinIds scratch_pinned_ids_;
   std::vector<std::vector<std::uint64_t>> pinned_ids_pool_;
+  std::uint64_t objects_mutation_epoch_ = 1U;
   std::optional<mf_ring_descriptor_v1> pending_completion_;
   std::optional<mf_ring_descriptor_v1> deferred_ring_command_;
   std::deque<PendingGpuLaunch> in_flight_launches_;
@@ -1921,6 +2019,8 @@ private:
   std::uint64_t unflushed_l2_pinned_bytes_ = 0U;
   std::uint32_t unflushed_l2_launches_ = 0U;
   std::uint32_t unflushed_bda_launches_ = 0U;
+  std::uint32_t unflushed_async_launches_ = 0U;
+  std::uint32_t burst_flushes_since_idle_ = 0U;
   bool daemon_async_launch_ = true;
   NvmeTierSupervisor* nvme_supervisor_ = nullptr;
   NvmeTierPolicy nvme_policy_{};
@@ -1966,6 +2066,7 @@ private:
   std::uint64_t event_timeline_ = 0;
   std::uint64_t process_session_id_ = 0;
   std::shared_ptr<ProcessAdmission> process_admission_;
+  std::stop_token cached_stop_token_;
 #if METAFLUX_DAEMON_CDEV_BACKEND
   // Persistent object entries outlive resolver calls; temporary imports are
   // reclaimed when their last operation reference is released.

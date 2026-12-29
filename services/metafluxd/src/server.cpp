@@ -51,7 +51,15 @@ Session::Session(UniqueFd peer, ucred credentials, std::shared_ptr<CpuExecutionE
     const std::size_t pool_entries =
         (pool_cap > UINT64_C(1024) * UINT64_C(1024) * UINT64_C(1024)) ? std::size_t{512U}
                                                                       : std::size_t{256U};
-    l2_slab_pool_.configure(pool_cap, pool_entries);
+    // Cap live VK_EXT_external_memory_host (AMDGPU_GEM_USERPTR) BOs pooled in L2SlabPool so
+    // amdgpu_cs_parser_bos never walks GiB of idle userptr pages on every vkQueueSubmit2,
+    // while retaining up to pool_cap (2.5 GiB) of already-faulted unregistered slabs for
+    // NvmeSpiller with zero munmap/re-fault overhead.
+    const std::uint64_t reg_cap = std::clamp<std::uint64_t>(
+        nvme_policy_.l2_budget_bytes / UINT64_C(4),
+        UINT64_C(32) * UINT64_C(1024) * UINT64_C(1024),
+        UINT64_C(64) * UINT64_C(1024) * UINT64_C(1024));
+    l2_slab_pool_.configure(pool_cap, pool_entries, reg_cap, std::size_t{64U});
     l1_resident_objects_.reserve(64U);
     l2_resident_objects_.reserve(64U);
     pending_post_launch_prefetch_.deferred_refs.reserve(8U);
@@ -80,7 +88,7 @@ Session::Session(UniqueFd peer, ucred credentials, std::shared_ptr<CpuExecutionE
 mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command,
                                             bool& memory_active,
                                             std::uint64_t& out_async_ticket,
-                                            std::vector<std::uint64_t>& out_pinned_ids) {
+                                            SmallPinIds& out_pinned_ids) {
   out_async_ticket = 0U;
   out_pinned_ids.clear();
   last_launch_writes_host_memory_ = false;
@@ -104,6 +112,56 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
   const mf_bda_table_entry_v1* bda_entries = nullptr;
   if (command.arguments[1] != MF_KERNEL_PRIMARY_ENTRY_ID) {
     return MF_SHARED_INVALID_ARGUMENT;
+  }
+  if (__builtin_expect(daemon_async_launch_ && !trace_execution_ &&
+                           argument_block->cached_launch != nullptr,
+                       1)) {
+    const CachedLaunchPlan& plan = *argument_block->cached_launch;
+    if (__builtin_expect(plan.mutation_epoch == objects_mutation_epoch_ &&
+                             plan.module == module &&
+                             plan.module_generation == command.arguments[0] &&
+                             (!nvme_tier_enabled_ || plan.all_untiered || plan.l1_fast_eligible) &&
+                             module->runtime_kernel != nullptr,
+                         1)) {
+      if (nvme_tier_enabled_ && plan.l1_count > 0U) {
+        for (std::uint8_t i = 0U; i < plan.l1_count; ++i) {
+          Object* obj = plan.l1_objects[i];
+          const bool writable = (plan.l1_write_mask & (UINT16_C(1) << i)) != 0U;
+          ++tier_clock_;
+          obj->tier_lru_tick = writable ? (tier_clock_ + UINT64_C(8)) : tier_clock_;
+          obj->tier_last_touch_tick = tier_clock_;
+          if (writable) {
+            obj->nvme_dirty = true;
+          }
+          ++tier_stats_.l1_hits;
+          if (obj->tier_touch_count < std::numeric_limits<std::uint32_t>::max()) {
+            ++obj->tier_touch_count;
+          }
+        }
+      }
+      last_launch_writes_host_memory_ = plan.writes_host_memory;
+      for (std::uint8_t i = 0U; i < plan.pin_count; ++i) {
+        ++plan.pin_objects[i]->tier_pin_count;
+        out_pinned_ids.push_back(plan.pin_ids[i]);
+      }
+      const auto result = runtime_session_.launch_async(
+          *module->runtime_kernel, plan.arguments, plan.dimensions, process_stop_token(),
+          backend::LaunchMode::Async);
+      memory_active = result.memory_active;
+      if (__builtin_expect(result.ok() && result.async_ticket != 0U, 1)) {
+        out_async_ticket = result.async_ticket;
+        gpu_batch_dirty_ = true;
+        ++tier_stats_.async_launches;
+        ++unflushed_async_launches_;
+        return MF_SHARED_SUCCESS;
+      }
+      unpin_launch_objects(out_pinned_ids);
+      out_pinned_ids.clear();
+      if (!result.ok() && !result.diagnostic.empty()) {
+        std::cerr << "metafluxd: runtime launch failed diagnostic=" << result.diagnostic << '\n';
+      }
+      return result.status;
+    }
   }
   if (argument_block->arg_block_validated) {
     if (argument_block->arg_block_has_bda) {
@@ -132,7 +190,7 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
   // early return or synchronous launch; disarmed only when transferred to async queue.
   struct PinGuard final {
     Session* self;
-    std::vector<std::uint64_t>* ids;
+    SmallPinIds* ids;
     bool active = true;
     ~PinGuard() {
       if (active && self != nullptr && ids != nullptr && !ids->empty()) {
@@ -530,6 +588,7 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
   extra_pin_objects.clear();
   extra_pin_objects.reserve(header->entry_count + 1U);
   std::uint32_t launch_count = 1U;
+  bool all_untiered_buffers = true;
   for (std::uint32_t index = 0; index < header->entry_count; ++index) {
     const mf_argument_entry_v1& entry = entries[index];
     if (entry.kind == MF_ARGUMENT_KIND_U32 || entry.kind == MF_ARGUMENT_KIND_F32 ||
@@ -568,6 +627,9 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
     }
     if (entry.value > memory->byte_size()) {
       return MF_SHARED_INVALID_ARGUMENT;
+    }
+    if (memory->kind == ObjectKind::kDeviceMemory && memory->memory_tier != MemoryTier::kNone) {
+      all_untiered_buffers = false;
     }
     if (!nvme_tier_enabled_ || nvme_fast_l1_only || memory->kind != ObjectKind::kDeviceMemory) {
       extra_pin_objects.push_back(memory);
@@ -690,6 +752,7 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
             target->l2_host_slab.data(), target->l2_host_slab.mapped_size());
         if (zc.valid() && zc.device_address() != 0U) {
           target->device_buffer = std::move(zc);
+          bump_objects_mutation_epoch();
           ++tier_stats_.l2_zc_imports;
         }
       }
@@ -767,6 +830,10 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
       };
     }
   }
+  std::array<Object*, CachedLaunchPlan::kMaxPins> cache_pin_objects{};
+  std::array<std::uint64_t, CachedLaunchPlan::kMaxPins> cache_pin_ids{};
+  std::uint8_t cache_pin_count = 0U;
+  bool cache_pin_overflow = false;
   if (try_async) {
     if (++pin_dedup_clock_ == 0U) {
       pin_dedup_clock_ = 1U;
@@ -778,11 +845,11 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
     }
     const std::uint64_t epoch = pin_dedup_clock_;
     if (nvme_tier_enabled_ && !nvme_fast_l1_only) {
-      for (const std::uint64_t already_id : out_pinned_ids) {
+      out_pinned_ids.for_each([&](std::uint64_t already_id) {
         if (Object* existing = find(already_id); existing != nullptr) {
           existing->pin_dedup_epoch = epoch;
         }
-      }
+      });
     }
     extra_pin_objects.push_back(module);
     for (Object* pin_obj : extra_pin_objects) {
@@ -790,6 +857,13 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
         pin_obj->pin_dedup_epoch = epoch;
         ++pin_obj->tier_pin_count;
         out_pinned_ids.push_back(pin_obj->id);
+        if (cache_pin_count < CachedLaunchPlan::kMaxPins) {
+          cache_pin_objects[cache_pin_count] = pin_obj;
+          cache_pin_ids[cache_pin_count] = pin_obj->id;
+          ++cache_pin_count;
+        } else {
+          cache_pin_overflow = true;
+        }
       }
     }
   }
@@ -889,7 +963,67 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
     out_async_ticket = result.async_ticket;
     gpu_batch_dirty_ = true;
     ++tier_stats_.async_launches;
+    ++unflushed_async_launches_;
     pin_guard.active = false;
+    if (try_async && bda_header == nullptr && argument_block->arg_block_validated &&
+        !cache_pin_overflow &&
+        (!nvme_tier_enabled_ || all_untiered_buffers || nvme_fast_l1_only)) {
+      std::array<Object*, CachedLaunchPlan::kMaxPins> l1_objs{};
+      std::uint16_t l1_wmask = 0U;
+      std::uint8_t l1_cnt = 0U;
+      bool l1_overflow = false;
+      if (nvme_tier_enabled_ && !all_untiered_buffers && nvme_fast_l1_only) {
+        for (std::uint32_t index = 0U; index < header->entry_count; ++index) {
+          Object* mem = fast_resolved_objects[index];
+          if (mem == nullptr || mem->kind != ObjectKind::kDeviceMemory ||
+              mem->memory_tier == MemoryTier::kNone) {
+            continue;
+          }
+          const bool writable = (entries[index].flags & MF_ARGUMENT_BUFFER_WRITE) != 0U;
+          std::uint8_t existing = l1_cnt;
+          for (std::uint8_t j = 0U; j < l1_cnt; ++j) {
+            if (l1_objs[j] == mem) {
+              existing = j;
+              break;
+            }
+          }
+          if (existing < l1_cnt) {
+            if (writable) {
+              l1_wmask |= static_cast<std::uint16_t>(UINT16_C(1) << existing);
+            }
+          } else if (l1_cnt < CachedLaunchPlan::kMaxPins) {
+            l1_objs[l1_cnt] = mem;
+            if (writable) {
+              l1_wmask |= static_cast<std::uint16_t>(UINT16_C(1) << l1_cnt);
+            }
+            ++l1_cnt;
+          } else {
+            l1_overflow = true;
+            break;
+          }
+        }
+      }
+      if (!l1_overflow) {
+        if (argument_block->cached_launch == nullptr) {
+          argument_block->cached_launch = std::make_unique<CachedLaunchPlan>();
+        }
+        CachedLaunchPlan& plan = *argument_block->cached_launch;
+        plan.mutation_epoch = objects_mutation_epoch_;
+        plan.module_generation = command.arguments[0];
+        plan.module = module;
+        plan.dimensions = dimensions;
+        plan.arguments = arguments;
+        plan.pin_objects = cache_pin_objects;
+        plan.pin_ids = cache_pin_ids;
+        plan.pin_count = cache_pin_count;
+        plan.l1_objects = l1_objs;
+        plan.l1_write_mask = l1_wmask;
+        plan.l1_count = l1_cnt;
+        plan.writes_host_memory = last_launch_writes_host_memory_;
+        plan.all_untiered = all_untiered_buffers;
+        plan.l1_fast_eligible = (!nvme_tier_enabled_ || all_untiered_buffers || nvme_fast_l1_only);
+      }
+    }
     if (!launch_bda_patches_.empty()) {
       ++unflushed_bda_launches_;
       if (unflushed_bda_launches_ >= kMaxUnflushedBdaLaunches) {

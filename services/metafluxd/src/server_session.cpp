@@ -2,6 +2,11 @@
 
 #include <sys/prctl.h>
 
+extern "C" {
+__attribute__((weak)) void* mf_vulkan_worker_begin_active_route_batch_v1(void);
+__attribute__((weak)) void mf_vulkan_worker_end_active_route_batch_v1(void* token);
+}
+
 namespace metaflux::service::detail {
 
 void Session::notify_spiller_demand_zero(void* ctx) noexcept {
@@ -11,6 +16,40 @@ void Session::notify_spiller_demand_zero(void* ctx) noexcept {
 }
 
 namespace {
+
+inline constexpr std::uint32_t kFirstBurstFlushLaunches = 16U;
+inline constexpr std::uint32_t kSecondBurstFlushLaunches = 32U;
+inline constexpr std::uint32_t kSteadyBurstFlushLaunches = 64U;
+
+[[nodiscard]] inline std::uint32_t burst_flush_target(std::uint32_t flushes_since_idle) noexcept {
+  if (flushes_since_idle == 0U) {
+    return kFirstBurstFlushLaunches;
+  }
+  if (flushes_since_idle == 1U) {
+    return kSecondBurstFlushLaunches;
+  }
+  return kSteadyBurstFlushLaunches;
+}
+
+struct ActiveVulkanBatchScope final {
+  void* token = nullptr;
+  explicit ActiveVulkanBatchScope(bool enable) noexcept {
+    if (enable && mf_vulkan_worker_begin_active_route_batch_v1 != nullptr &&
+        mf_vulkan_worker_end_active_route_batch_v1 != nullptr) {
+      token = mf_vulkan_worker_begin_active_route_batch_v1();
+    }
+  }
+  ActiveVulkanBatchScope(const ActiveVulkanBatchScope&) = delete;
+  ActiveVulkanBatchScope& operator=(const ActiveVulkanBatchScope&) = delete;
+  void release() noexcept {
+    if (token != nullptr) {
+      void* t = token;
+      token = nullptr;
+      mf_vulkan_worker_end_active_route_batch_v1(t);
+    }
+  }
+  ~ActiveVulkanBatchScope() { release(); }
+};
 
 inline constexpr std::uint64_t kZeroElisionMinBytes = UINT64_C(1024) * UINT64_C(1024);
 inline constexpr std::uint64_t kLargeL2BudgetThresholdBytes =
@@ -131,27 +170,73 @@ struct SpillWaiterGuard final {
 
 } // namespace
 
-void L2SlabPool::configure(std::uint64_t max_bytes, std::size_t max_entries) noexcept {
+void L2SlabPool::configure(std::uint64_t max_bytes, std::size_t max_entries,
+                           std::uint64_t max_registered_bytes,
+                           std::size_t max_registered_entries) noexcept {
   max_bytes_ = max_bytes;
   max_entries_ = max_entries;
-  trim_to_budget(0U);
+  reg_max_bytes_ =
+      (max_registered_bytes > 0U) ? std::min<std::uint64_t>(max_registered_bytes, max_bytes)
+                                  : max_bytes;
+  reg_max_entries_ =
+      (max_registered_entries > 0U) ? std::min<std::size_t>(max_registered_entries, max_entries)
+                                    : max_entries;
+  trim_registered_to_budget(0U);
+  trim_unregistered_to_budget(0U);
 }
 
 bool L2SlabPool::acquire(std::uint64_t aligned_bytes, Entry& out) noexcept {
-  auto it = buckets_.find(aligned_bytes);
-  if (it == buckets_.end() || it->second.empty()) {
+  if (auto it = buckets_.find(aligned_bytes); it != buckets_.end() && !it->second.empty()) {
+    out = std::move(it->second.back());
+    it->second.pop_back();
+    if (it->second.empty() && buckets_.size() > 64U) {
+      buckets_.erase(it);
+    }
+    cached_bytes_ = (cached_bytes_ >= aligned_bytes) ? (cached_bytes_ - aligned_bytes) : 0U;
+    if (cached_entries_ > 0U) {
+      --cached_entries_;
+    }
+    return true;
+  }
+  if (auto uit = unreg_buckets_.find(aligned_bytes);
+      uit != unreg_buckets_.end() && !uit->second.empty()) {
+    out.reset();
+    out.slab = std::move(uit->second.back().slab);
+    uit->second.pop_back();
+    if (uit->second.empty() && unreg_buckets_.size() > 64U) {
+      unreg_buckets_.erase(uit);
+    }
+    unreg_cached_bytes_ =
+        (unreg_cached_bytes_ >= aligned_bytes) ? (unreg_cached_bytes_ - aligned_bytes) : 0U;
+    if (unreg_cached_entries_ > 0U) {
+      --unreg_cached_entries_;
+    }
+    return true;
+  }
+  return false;
+}
+
+bool L2SlabPool::recycle_unregistered(AnonymousHostSlab&& slab) noexcept {
+  if (!slab.valid()) {
     return false;
   }
-  out = std::move(it->second.back());
-  it->second.pop_back();
-  if (it->second.empty() && buckets_.size() > 64U) {
-    buckets_.erase(it);
+  const std::uint64_t sz = slab.mapped_size();
+  if (sz == 0U || max_bytes_ == 0U || max_entries_ == 0U || sz > max_bytes_) {
+    return false;
   }
-  cached_bytes_ = (cached_bytes_ >= aligned_bytes) ? (cached_bytes_ - aligned_bytes) : 0U;
-  if (cached_entries_ > 0U) {
-    --cached_entries_;
+  trim_unregistered_to_budget(sz);
+  if (cached_bytes_ + unreg_cached_bytes_ + sz > max_bytes_ ||
+      cached_entries_ + unreg_cached_entries_ >= max_entries_) {
+    return false;
   }
-  return true;
+  try {
+    unreg_buckets_[sz].push_back(UnregEntry{std::move(slab), ++seq_});
+    unreg_cached_bytes_ += sz;
+    ++unreg_cached_entries_;
+    return true;
+  } catch (...) {
+    return false;
+  }
 }
 
 bool L2SlabPool::recycle(Entry&& entry) noexcept {
@@ -162,7 +247,13 @@ bool L2SlabPool::recycle(Entry&& entry) noexcept {
   if (sz == 0U || max_bytes_ == 0U || max_entries_ == 0U || sz > max_bytes_) {
     return false;
   }
-  trim_to_budget(sz);
+  if (!entry.device_buffer.valid() || reg_max_bytes_ == 0U || reg_max_entries_ == 0U ||
+      sz > reg_max_bytes_) {
+    entry.device_buffer.reset();
+    return recycle_unregistered(std::move(entry.slab));
+  }
+  trim_registered_to_budget(sz);
+  trim_unregistered_to_budget(sz);
   try {
     entry.lru_seq = ++seq_;
     buckets_[sz].push_back(std::move(entry));
@@ -175,14 +266,18 @@ bool L2SlabPool::recycle(Entry&& entry) noexcept {
 }
 
 void L2SlabPool::clear() noexcept {
+  // Destroy all registered DeviceBuffers strictly before releasing unregistered slabs.
   buckets_.clear();
+  unreg_buckets_.clear();
   cached_bytes_ = 0U;
   cached_entries_ = 0U;
+  unreg_cached_bytes_ = 0U;
+  unreg_cached_entries_ = 0U;
 }
 
-void L2SlabPool::trim_to_budget(std::uint64_t incoming_bytes) noexcept {
-  while ((cached_bytes_ + incoming_bytes > max_bytes_ ||
-          (incoming_bytes > 0U && cached_entries_ >= max_entries_)) &&
+void L2SlabPool::trim_registered_to_budget(std::uint64_t incoming_bytes) noexcept {
+  while ((cached_bytes_ + incoming_bytes > reg_max_bytes_ ||
+          (incoming_bytes > 0U && cached_entries_ >= reg_max_entries_)) &&
          cached_entries_ > 0U) {
     auto best_bucket = buckets_.end();
     std::uint64_t best_seq = std::numeric_limits<std::uint64_t>::max();
@@ -200,6 +295,7 @@ void L2SlabPool::trim_to_budget(std::uint64_t incoming_bytes) noexcept {
     }
     const std::uint64_t victim_bytes = best_bucket->first;
     auto& vec = best_bucket->second;
+    Entry demoted = std::move(vec.front());
     vec.erase(vec.begin());
     if (vec.empty() && buckets_.size() > 64U) {
       buckets_.erase(best_bucket);
@@ -207,6 +303,39 @@ void L2SlabPool::trim_to_budget(std::uint64_t incoming_bytes) noexcept {
     cached_bytes_ = (cached_bytes_ >= victim_bytes) ? (cached_bytes_ - victim_bytes) : 0U;
     if (cached_entries_ > 0U) {
       --cached_entries_;
+    }
+    // Demote userptr BO into the warm faulted unregistered pool (no munmap/re-fault!).
+    demoted.device_buffer.reset();
+    (void)recycle_unregistered(std::move(demoted.slab));
+  }
+}
+
+void L2SlabPool::trim_unregistered_to_budget(std::uint64_t incoming_bytes) noexcept {
+  while ((cached_bytes_ + unreg_cached_bytes_ + incoming_bytes > max_bytes_ ||
+          (incoming_bytes > 0U && cached_entries_ + unreg_cached_entries_ >= max_entries_)) &&
+         unreg_cached_entries_ > 0U) {
+    auto best_bucket = unreg_buckets_.end();
+    std::uint64_t best_seq = std::numeric_limits<std::uint64_t>::max();
+    for (auto it = unreg_buckets_.begin(); it != unreg_buckets_.end(); ++it) {
+      const auto& vec = it->second;
+      if (!vec.empty() && vec.front().lru_seq < best_seq) {
+        best_seq = vec.front().lru_seq;
+        best_bucket = it;
+      }
+    }
+    if (best_bucket == unreg_buckets_.end()) {
+      break;
+    }
+    const std::uint64_t victim_bytes = best_bucket->first;
+    auto& vec = best_bucket->second;
+    vec.erase(vec.begin());
+    if (vec.empty() && unreg_buckets_.size() > 64U) {
+      unreg_buckets_.erase(best_bucket);
+    }
+    unreg_cached_bytes_ =
+        (unreg_cached_bytes_ >= victim_bytes) ? (unreg_cached_bytes_ - victim_bytes) : 0U;
+    if (unreg_cached_entries_ > 0U) {
+      --unreg_cached_entries_;
     }
   }
 }
@@ -997,6 +1126,7 @@ void NvmeSpiller::clear_remaining_slots() noexcept {
     slot.object_id = 0U;
     slot.object_generation = 0U;
     slot.logical_bytes = 0U;
+    slot.registered_bytes = 0U;
     slot.enqueue_seq = 0U;
     slot.borrowed = false;
     slot.raw_src_ptr = nullptr;
@@ -1004,6 +1134,7 @@ void NvmeSpiller::clear_remaining_slots() noexcept {
   active_slots_.store(0U, std::memory_order_release);
   completed_slots_.store(0U, std::memory_order_release);
   active_bytes_.store(0U, std::memory_order_release);
+  registered_bytes_.store(0U, std::memory_order_release);
   queued_count_ = 0U;
   writing_count_ = 0U;
   pending_bytes_ = 0U;
@@ -1017,7 +1148,8 @@ void NvmeSpiller::clear_remaining_slots() noexcept {
 }
 
 bool NvmeSpiller::enqueue(std::uint64_t object_id, std::uint32_t generation,
-                          std::uint64_t logical_bytes, L2SlabPool::Entry& entry) noexcept {
+                          std::uint64_t logical_bytes, L2SlabPool::Entry& entry,
+                          bool keep_device_buffer) noexcept {
   if (!running_ || max_slots_ == 0U || !entry.slab.valid() || logical_bytes == 0U) {
     return false;
   }
@@ -1047,7 +1179,20 @@ bool NvmeSpiller::enqueue(std::uint64_t object_id, std::uint32_t generation,
     slot.enqueue_seq = ++next_seq_;
     slot.borrowed = false;
     slot.raw_src_ptr = entry.slab.data();
-    slot.entry = std::move(entry);
+    if (keep_device_buffer && entry.device_buffer.valid()) {
+      slot.registered_bytes = entry.slab.mapped_size();
+      slot.entry = std::move(entry);
+      registered_bytes_.store(
+          registered_bytes_.load(std::memory_order_relaxed) + slot.registered_bytes,
+          std::memory_order_release);
+    } else {
+      // Transfer ONLY the host slab into NvmeSpiller (worker never touches DeviceBuffer);
+      // caller's entry.device_buffer is unregistered immediately on the session thread so
+      // detached spill slabs never accumulate AMDGPU_GEM_USERPTR BOs in vkQueueSubmit2.
+      slot.registered_bytes = 0U;
+      slot.entry.reset();
+      slot.entry.slab = std::move(entry.slab);
+    }
     clear_bitmap_bit(empty_bitmap_, free_idx);
     set_bitmap_bit(queued_bitmap_, free_idx);
     slot_hash_insert_locked(free_idx);
@@ -1124,7 +1269,8 @@ bool NvmeSpiller::enqueue_writeback(std::uint64_t object_id, std::uint32_t gener
 bool NvmeSpiller::promote_borrowed_to_evict(std::uint64_t object_id, std::uint32_t generation,
                                             L2SlabPool::Entry& entry, bool& out_already_done,
                                             bool& out_wrote_ok,
-                                            std::uint32_t* out_stored_bytes) noexcept {
+                                            std::uint32_t* out_stored_bytes,
+                                            bool keep_device_buffer) noexcept {
   out_already_done = false;
   out_wrote_ok = false;
   if (out_stored_bytes != nullptr) {
@@ -1146,9 +1292,20 @@ bool NvmeSpiller::promote_borrowed_to_evict(std::uint64_t object_id, std::uint32
     if (entry.slab.data() != s.raw_src_ptr) {
       return false;
     }
-    // Transfer slab ownership into the active spill slot without unmapping or changing
-    // the virtual address that the worker thread reads via O_DIRECT: 0 wait, 0 extra write.
-    s.entry = std::move(entry);
+    if (keep_device_buffer && entry.device_buffer.valid()) {
+      s.registered_bytes = entry.slab.mapped_size();
+      s.entry = std::move(entry);
+      registered_bytes_.store(
+          registered_bytes_.load(std::memory_order_relaxed) + s.registered_bytes,
+          std::memory_order_release);
+    } else {
+      // Transfer ONLY slab ownership into the active spill slot without unmapping or changing
+      // the virtual address that the worker thread reads via O_DIRECT: 0 wait, 0 extra write.
+      // Caller's entry.device_buffer is unregistered immediately on the session thread.
+      s.registered_bytes = 0U;
+      s.entry.reset();
+      s.entry.slab = std::move(entry.slab);
+    }
     s.borrowed = false;
     out_already_done = false;
     out_wrote_ok = false;
@@ -1320,6 +1477,8 @@ bool NvmeSpiller::reclaim_object(std::uint64_t object_id, std::uint32_t generati
       // Session keeps object.nvme_spill_in_flight == true so slab is never mutated, evicted,
       // promoted, or freed until this slot finishes and is reaped or waited.
       s.borrowed = true;
+      release_registered_bytes_locked(s.registered_bytes);
+      s.registered_bytes = 0U;
       out_entry = std::move(s.entry);
       out_wrote_ok = false;
       out_borrowed = true;
@@ -1666,6 +1825,7 @@ Session::~Session() {
   if (process_registered_) {
     process_authority_->unregister_session(process_session_id_);
     process_registered_ = false;
+    cached_stop_token_ = std::stop_token{};
     process_admission_.reset();
   }
 #if METAFLUX_DAEMON_CDEV_BACKEND
@@ -1865,13 +2025,13 @@ mf_shared_status_v1 validate_argument_block_v1(
   return MF_SHARED_SUCCESS;
 }
 
-void Session::unpin_launch_objects(const std::vector<std::uint64_t>& ids) noexcept {
-  for (std::uint64_t id : ids) {
+void Session::unpin_launch_objects(const SmallPinIds& ids) noexcept {
+  ids.for_each([this](std::uint64_t id) noexcept {
     Object* obj = find(id);
     if (obj != nullptr && obj->tier_pin_count > 0U) {
       --obj->tier_pin_count;
     }
-  }
+  });
 }
 
 void Session::flush_gpu_batch_if_dirty() noexcept {
@@ -1883,11 +2043,13 @@ void Session::flush_gpu_batch_if_dirty() noexcept {
       launch.flushed = true;
     }
     ++tier_stats_.async_flushes;
+    ++burst_flushes_since_idle_;
   }
   pending_l2_flush_ = false;
   unflushed_l2_pinned_bytes_ = 0U;
   unflushed_l2_launches_ = 0U;
   unflushed_bda_launches_ = 0U;
+  unflushed_async_launches_ = 0U;
 }
 
 void Session::flush_gpu_before_nvme_wait(void* ctx) noexcept {
@@ -2062,6 +2224,9 @@ mf_shared_status_v1 Session::retire_completed_gpu_launches(bool wait_all) noexce
     }
   }
   flush_work_batch();
+  if (in_flight_launches_.empty() && !gpu_batch_dirty_) {
+    burst_flushes_since_idle_ = 0U;
+  }
   return MF_SHARED_SUCCESS;
 }
 
@@ -2118,8 +2283,14 @@ bool Session::retire_oldest_in_flight_launch() noexcept {
         return true;
       }
       if (had_gpu_work) {
+        if (in_flight_launches_.empty() && !gpu_batch_dirty_) {
+          burst_flushes_since_idle_ = 0U;
+        }
         return true;
       }
+    }
+    if (in_flight_launches_.empty() && !gpu_batch_dirty_) {
+      burst_flushes_since_idle_ = 0U;
     }
     return retired_any;
   }
@@ -2227,6 +2398,7 @@ void Session::account_tier_release(const Object& object) noexcept {
 }
 
 void Session::track_l1_enter(Object* obj) noexcept {
+  bump_objects_mutation_epoch();
   if (obj == nullptr) {
     return;
   }
@@ -2242,6 +2414,7 @@ void Session::track_l1_enter(Object* obj) noexcept {
 }
 
 void Session::track_l1_exit(Object* obj) noexcept {
+  bump_objects_mutation_epoch();
   for (std::size_t i = 0U; i < l1_resident_objects_.size(); ++i) {
     if (l1_resident_objects_[i] == obj) {
       l1_resident_objects_[i] = l1_resident_objects_.back();
@@ -2252,6 +2425,7 @@ void Session::track_l1_exit(Object* obj) noexcept {
 }
 
 void Session::track_l2_enter(Object* obj) noexcept {
+  bump_objects_mutation_epoch();
   if (obj == nullptr) {
     return;
   }
@@ -2267,6 +2441,7 @@ void Session::track_l2_enter(Object* obj) noexcept {
 }
 
 void Session::track_l2_exit(Object* obj) noexcept {
+  bump_objects_mutation_epoch();
   for (std::size_t i = 0U; i < l2_resident_objects_.size(); ++i) {
     if (l2_resident_objects_[i] == obj) {
       l2_resident_objects_[i] = l2_resident_objects_.back();
@@ -3134,7 +3309,7 @@ void Session::enqueue_prefetch_candidates(
         std::uint32_t stored_bytes = 0U;
         if (nvme_spiller_.promote_borrowed_to_evict(
                 sized_borrowed->id, static_cast<std::uint32_t>(sized_borrowed->generation),
-                spill_entry, already_done, wrote_ok, &stored_bytes)) {
+                spill_entry, already_done, wrote_ok, &stored_bytes, can_keep_spill_registered())) {
           if (!already_done) {
             record_first_spill_markov(*sized_borrowed);
             sized_borrowed->memory_tier = MemoryTier::kL3Nvme;
@@ -3393,7 +3568,7 @@ void Session::enqueue_prefetch_candidates(
           std::uint32_t stored_bytes = 0U;
           if (nvme_spiller_.promote_borrowed_to_evict(
                   victim->id, static_cast<std::uint32_t>(victim->generation), spill_entry,
-                  already_done, wrote_ok, &stored_bytes)) {
+                  already_done, wrote_ok, &stored_bytes, can_keep_spill_registered())) {
             if (!already_done) {
               record_first_spill_markov(*victim);
               victim->memory_tier = MemoryTier::kL3Nvme;
@@ -3469,7 +3644,7 @@ void Session::enqueue_prefetch_candidates(
         spill_entry.slab = std::move(victim->l2_host_slab);
         spill_entry.device_buffer = std::move(victim->device_buffer);
         if (nvme_spiller_.enqueue(victim->id, static_cast<std::uint32_t>(victim->generation), vsz,
-                                  spill_entry)) {
+                                  spill_entry, can_keep_spill_registered())) {
           record_first_spill_markov(*victim);
           victim->memory_tier = MemoryTier::kL3Nvme;
           victim->nvme_spill_in_flight = true;
@@ -3930,8 +4105,13 @@ void Session::run_post_launch_prefetch(bool just_launched_async) noexcept {
       const bool next_is_multi_write =
           (next_write_mask != 0U && (next_write_mask & (next_write_mask - 1U)) != 0U);
       const bool next_is_heavy_write = next_is_multi_write || (entry->target_count >= 3U);
+      const std::size_t heavy_hops =
+          (nvme_policy_.l2_budget_bytes >= UINT64_C(256) * UINT64_C(1024) * UINT64_C(1024) &&
+           cur_group_bytes <= (nvme_policy_.l2_budget_bytes / UINT64_C(4)))
+              ? std::size_t{2U}
+              : std::size_t{1U};
       const std::size_t hop_limit =
-          (next_is_heavy_write && cand_count > 0U) ? std::size_t{1U} : effective_max_slots;
+          (next_is_heavy_write && cand_count > 0U) ? heavy_hops : effective_max_slots;
       if (hop + 1U >= hop_limit) {
         break;
       }
@@ -4221,10 +4401,18 @@ void Session::apply_completed_spill(CompletedSpill& cs, bool* out_any_failed) no
         l3_used_bytes_ = (l3_used_bytes_ >= sz) ? (l3_used_bytes_ - sz) : 0U;
         l2_used_bytes_ += sz;
       }
+      if (!cs.entry.device_buffer.valid() && cs.entry.slab.valid()) {
+        cs.entry.device_buffer = runtime_session_.register_host_buffer(
+            cs.entry.slab.data(), cs.entry.slab.mapped_size());
+        if (cs.entry.device_buffer.valid()) {
+          ++tier_stats_.l2_zc_imports;
+        }
+      }
       obj->l2_host_slab = std::move(cs.entry.slab);
       obj->device_buffer = std::move(cs.entry.device_buffer);
       obj->memory_tier = MemoryTier::kL2ZeroCopy;
       obj->nvme_dirty = true;
+      bump_objects_mutation_epoch();
       track_l2_enter(obj);
     }
   } else if (!cs.was_borrowed) {
@@ -4500,7 +4688,7 @@ void Session::evict_l2_to_l3(std::uint64_t needed_bytes, std::uint64_t exclude_i
       std::uint32_t stored_bytes = 0U;
       if (nvme_spiller_.promote_borrowed_to_evict(
               victim->id, static_cast<std::uint32_t>(victim->generation), spill_entry,
-              already_done, wrote_ok, &stored_bytes)) {
+              already_done, wrote_ok, &stored_bytes, can_keep_spill_registered())) {
         if (!already_done) {
           record_first_spill_markov(*victim);
           victim->memory_tier = MemoryTier::kL3Nvme;
@@ -4589,7 +4777,7 @@ void Session::evict_l2_to_l3(std::uint64_t needed_bytes, std::uint64_t exclude_i
         spill_entry.slab = std::move(victim->l2_host_slab);
         spill_entry.device_buffer = std::move(victim->device_buffer);
         if (nvme_spiller_.enqueue(victim->id, static_cast<std::uint32_t>(victim->generation), sz,
-                                  spill_entry)) {
+                                  spill_entry, can_keep_spill_registered())) {
           record_first_spill_markov(*victim);
           victim->memory_tier = MemoryTier::kL3Nvme;
           victim->nvme_spill_in_flight = true;
@@ -5079,6 +5267,12 @@ mf_shared_status_v1 Session::ensure_object_resident(
         if (!acquire_l2_entry(sz, entry)) {
           return MF_SHARED_RESOURCE_EXHAUSTED;
         }
+      } else if (!entry.device_buffer.valid() && entry.slab.valid()) {
+        entry.device_buffer =
+            runtime_session_.register_host_buffer(entry.slab.data(), entry.slab.mapped_size());
+        if (entry.device_buffer.valid()) {
+          ++tier_stats_.l2_zc_imports;
+        }
       }
       object.l2_host_slab = std::move(entry.slab);
       object.device_buffer = std::move(entry.device_buffer);
@@ -5173,6 +5367,13 @@ mf_shared_status_v1 Session::ensure_object_resident(
                                        /*allow_borrow=*/!for_write, borrowed,
                                        &Session::flush_gpu_before_nvme_wait, this,
                                        &stored_bytes)) {
+        if (!reclaimed_entry.device_buffer.valid() && reclaimed_entry.slab.valid()) {
+          reclaimed_entry.device_buffer = runtime_session_.register_host_buffer(
+              reclaimed_entry.slab.data(), reclaimed_entry.slab.mapped_size());
+          if (reclaimed_entry.device_buffer.valid()) {
+            ++tier_stats_.l2_zc_imports;
+          }
+        }
         object.l2_host_slab = std::move(reclaimed_entry.slab);
         object.device_buffer = std::move(reclaimed_entry.device_buffer);
         object.memory_tier = MemoryTier::kL2ZeroCopy;
@@ -5544,6 +5745,7 @@ mf_shared_status_v1 Session::add_owned_object(ObjectKind kind, std::uint64_t byt
         }
       }
     }
+    bump_objects_mutation_epoch();
     out_id = stored->id;
     out_generation = stored->generation;
     return MF_SHARED_SUCCESS;
@@ -5603,6 +5805,7 @@ mf_shared_status_v1 Session::add_mapped_object(ObjectKind kind, std::uint32_t ac
     stored->generation =
         static_cast<std::uint64_t>(metaflux::backend::SlotTable<std::unique_ptr<Object>>::decode_generation(handle));
     mapped_memory_bytes_ += mapping_size;
+    bump_objects_mutation_epoch();
     out_id = stored->id;
     out_generation = stored->generation;
     return MF_SHARED_SUCCESS;
@@ -5653,6 +5856,7 @@ mf_shared_status_v1 Session::add_module(std::unique_ptr<PreparedModule> module,
     stored->id = handle;
     stored->generation =
         static_cast<std::uint64_t>(metaflux::backend::SlotTable<std::unique_ptr<Object>>::decode_generation(handle));
+    bump_objects_mutation_epoch();
     out_id = stored->id;
     out_generation = stored->generation;
     return MF_SHARED_SUCCESS;
@@ -5756,6 +5960,7 @@ mf_shared_status_v1 Session::release_object(std::uint64_t id, std::uint64_t gene
   retire_cdev_module(*object);
 #endif
   (void)objects_.erase(id);
+  bump_objects_mutation_epoch();
   return MF_SHARED_SUCCESS;
 }
 
@@ -6157,7 +6362,7 @@ mf_shared_status_v1 Session::process_command(const mf_ring_descriptor_v1& comman
                                              std::uint64_t& timeline, std::uint64_t& detail,
                                              bool& memory_active,
                                              std::uint64_t& async_ticket,
-                                             std::vector<std::uint64_t>& pinned_ids) {
+                                             SmallPinIds& pinned_ids) {
   result_id = command.target_id;
   result_generation = 0U;
   timeline = 0U;
@@ -6760,8 +6965,8 @@ mf_shared_status_v1 Session::pump_once() noexcept {
   std::uint64_t timeline = 0U;
   std::uint64_t detail = 0U;
   std::uint64_t async_ticket = 0U;
-  if (scratch_pinned_ids_.capacity() == 0U && !pinned_ids_pool_.empty()) {
-    scratch_pinned_ids_ = std::move(pinned_ids_pool_.back());
+  if (scratch_pinned_ids_.overflow.capacity() == 0U && !pinned_ids_pool_.empty()) {
+    scratch_pinned_ids_.overflow = std::move(pinned_ids_pool_.back());
     pinned_ids_pool_.pop_back();
   }
   scratch_pinned_ids_.clear();
@@ -6803,8 +7008,7 @@ mf_shared_status_v1 Session::pump_once() noexcept {
           .memory_active = memory_active,
           .flushed = false,
           .writes_host_memory = last_launch_writes_host_memory_,
-          .pinned_ids =
-              pinned_ids.empty() ? std::vector<std::uint64_t>{} : std::move(pinned_ids),
+          .pinned_ids = pinned_ids.empty() ? SmallPinIds{} : std::move(pinned_ids),
       });
       if (pending_l2_flush_ || in_flight_launches_.size() >= kMaxInFlightGpuLaunches) {
         pending_l2_flush_ = false;
@@ -6875,6 +7079,226 @@ mf_shared_status_v1 Session::pump_once() noexcept {
   return submit_status;
 }
 
+std::uint32_t Session::pump_launch_burst(bool& fatal_error) noexcept {
+  fatal_error = false;
+  if (observer_ || pending_completion_.has_value() || deferred_ring_command_.has_value() ||
+      !daemon_async_launch_ || trace_execution_ || process_tombstoned() ||
+      in_flight_launches_.size() >= kMaxInFlightGpuLaunches) {
+    return 0U;
+  }
+#if METAFLUX_DAEMON_CDEV_BACKEND
+  if (cdev_worker_ != nullptr) {
+    return 0U;
+  }
+#endif
+  auto peek_ready_slot = [&]() noexcept -> const mf_ring_descriptor_v1* {
+    const std::uint64_t pos =
+        __atomic_load_n(&submission_.header->consumer.position, __ATOMIC_RELAXED);
+    const std::uint32_t mask = submission_.capacity - UINT32_C(1);
+    const mf_ring_descriptor_v1* slot =
+        &submission_.descriptors[pos & static_cast<std::uint64_t>(mask)];
+    if (__atomic_load_n(&slot->sequence, __ATOMIC_ACQUIRE) != pos + UINT64_C(1)) {
+      return nullptr;
+    }
+    return slot;
+  };
+  auto slot_is_batch_safe = [&](const mf_ring_descriptor_v1* s) noexcept -> bool {
+    if (s == nullptr || s->opcode != MF_RING_OPCODE_LAUNCH || s->request_id == 0U ||
+        s->target_id == 0U || s->arguments[1] != MF_KERNEL_PRIMARY_ENTRY_ID) {
+      return false;
+    }
+    Object* ab = find(s->arguments[2]);
+    if (ab == nullptr || !ab->alive || ab->kind != ObjectKind::kArgumentBlock ||
+        ab->generation != s->arguments[3] || !ab->arg_block_validated || ab->arg_block_has_bda) {
+      return false;
+    }
+    if (!nvme_tier_enabled_) {
+      Object* mod = find(s->target_id);
+      return mod != nullptr && mod->alive && mod->kind == ObjectKind::kModule &&
+             mod->generation == s->arguments[0] && mod->runtime_kernel != nullptr &&
+             mod->runtime_kernel->preferred_backend() == runtime::BackendKind::Vulkan;
+    }
+    // Under NVMe auto-tier, ONLY hold VulkanBatchScope for verified untiered or L1-fast
+    // CachedLaunchPlan hits (guaranteed zero alloc/free/register/NVMe/wait inside).
+    if (ab->cached_launch == nullptr) {
+      return false;
+    }
+    const CachedLaunchPlan& plan = *ab->cached_launch;
+    return (plan.all_untiered || plan.l1_fast_eligible) &&
+           plan.mutation_epoch == objects_mutation_epoch_ &&
+           plan.module != nullptr && plan.module->id == s->target_id &&
+           plan.module_generation == s->arguments[0] &&
+           plan.module->runtime_kernel != nullptr &&
+           plan.module->runtime_kernel->preferred_backend() == runtime::BackendKind::Vulkan;
+  };
+
+  const mf_ring_descriptor_v1* first = peek_ready_slot();
+  if (!slot_is_batch_safe(first)) {
+    return 0U;
+  }
+
+  const std::uint32_t batch_target = burst_flush_target(burst_flushes_since_idle_);
+  if (gpu_batch_dirty_ && unflushed_async_launches_ >= batch_target) {
+    flush_gpu_batch_if_dirty();
+  }
+  if (!in_flight_launches_.empty() && in_flight_launches_.front().flushed) {
+    const mf_shared_status_v1 retire_st = retire_completed_gpu_launches(false);
+    if (retire_st != MF_SHARED_SUCCESS && retire_st != MF_SHARED_WOULD_BLOCK &&
+        retire_st != MF_SHARED_RETRY) {
+      fatal_error = true;
+      return 0U;
+    }
+    if (pending_completion_.has_value() ||
+        in_flight_launches_.size() >= kMaxInFlightGpuLaunches) {
+      return 0U;
+    }
+  }
+
+  const std::uint32_t eff_target = burst_flush_target(burst_flushes_since_idle_);
+  const std::size_t avail_inflight = kMaxInFlightGpuLaunches - in_flight_launches_.size();
+  const std::size_t target_rem =
+      (unflushed_async_launches_ < eff_target)
+          ? static_cast<std::size_t>(eff_target - unflushed_async_launches_)
+          : std::size_t{1U};
+  const std::size_t max_burst = std::min<std::size_t>(avail_inflight, target_rem);
+  if (max_burst == 0U) {
+    return 0U;
+  }
+
+  const std::uint64_t burst_start_ns = monotonic_time_ns_coarse();
+  std::uint32_t launched = 0U;
+  {
+    ActiveVulkanBatchScope batch_scope(true);
+    while (launched < max_burst) {
+      if (__builtin_expect(!process_admitted(), 0)) {
+        break;
+      }
+      const mf_ring_descriptor_v1* slot = peek_ready_slot();
+      if (slot == nullptr) {
+        break;
+      }
+      if (!slot_is_batch_safe(slot)) {
+        break;
+      }
+      mf_ring_descriptor_v1 command{};
+      if (mf_client_ring_try_consume_v1(&submission_, &command) != MF_SHARED_SUCCESS) {
+        break;
+      }
+      if (scratch_pinned_ids_.overflow.capacity() == 0U && !pinned_ids_pool_.empty()) {
+        scratch_pinned_ids_.overflow = std::move(pinned_ids_pool_.back());
+        pinned_ids_pool_.pop_back();
+      }
+      scratch_pinned_ids_.clear();
+      bool memory_active = false;
+      std::uint64_t async_ticket = 0U;
+      mf_shared_status_v1 cmd_status = MF_SHARED_SYSTEM_ERROR;
+      try {
+        cmd_status = process_launch(command, memory_active, async_ticket, scratch_pinned_ids_);
+      } catch (const std::bad_alloc&) {
+        cmd_status = MF_SHARED_RESOURCE_EXHAUSTED;
+        pending_post_launch_prefetch_.valid = false;
+      } catch (...) {
+        cmd_status = MF_SHARED_SYSTEM_ERROR;
+        pending_post_launch_prefetch_.valid = false;
+      }
+      if (__builtin_expect(cmd_status == MF_SHARED_SUCCESS && async_ticket != 0U, 1)) {
+        mf_ring_descriptor_v1 completion{};
+        completion.opcode = MF_RING_OPCODE_COMPLETION;
+        completion.flags = command.flags;
+        completion.request_id = command.request_id;
+        completion.target_id = command.target_id;
+        completion.arguments[0] = static_cast<std::uint32_t>(MF_SHARED_SUCCESS);
+        completion.arguments[1] = command.arguments[0];
+        completion.arguments[2] = 0U;
+        completion.arguments[3] = 0U;
+        in_flight_launches_.push_back(PendingGpuLaunch{
+            .completion = completion,
+            .async_ticket = async_ticket,
+            .work_start_ns = burst_start_ns,
+            .memory_active = memory_active,
+            .flushed = false,
+            .writes_host_memory = last_launch_writes_host_memory_,
+            .pinned_ids =
+                scratch_pinned_ids_.empty() ? SmallPinIds{} : std::move(scratch_pinned_ids_),
+        });
+        ++launched;
+        if (__builtin_expect(pending_post_launch_prefetch_.valid, 0)) {
+          batch_scope.release();
+          run_post_launch_prefetch(/*just_launched_async=*/true);
+          break;
+        }
+        if (pending_l2_flush_ || in_flight_launches_.size() >= kMaxInFlightGpuLaunches ||
+            unflushed_async_launches_ >= eff_target) {
+          break;
+        }
+        continue;
+      }
+      // Rare synchronous fallback or error: release VulkanBatchScope before draining/completing.
+      batch_scope.release();
+      if (cmd_status == MF_SHARED_SUCCESS && pending_post_launch_prefetch_.valid) {
+        run_post_launch_prefetch(/*just_launched_async=*/false);
+      } else {
+        pending_post_launch_prefetch_.valid = false;
+      }
+      if (!in_flight_launches_.empty()) {
+        const mf_shared_status_v1 drain_st = retire_completed_gpu_launches(true);
+        if (drain_st != MF_SHARED_SUCCESS && drain_st != MF_SHARED_WOULD_BLOCK &&
+            drain_st != MF_SHARED_RETRY) {
+          fatal_error = true;
+          return launched;
+        }
+      }
+      if (!process_admitted()) {
+        cmd_status = MF_SHARED_STALE_HANDLE;
+        terminate_after_response_ = true;
+      }
+      mf_ring_descriptor_v1 completion{};
+      completion.opcode = MF_RING_OPCODE_COMPLETION;
+      completion.flags = command.flags;
+      completion.request_id = command.request_id;
+      completion.target_id = command.target_id;
+      completion.arguments[0] = static_cast<std::uint32_t>(cmd_status);
+      completion.arguments[1] = command.arguments[0];
+      completion.arguments[2] = 0U;
+      completion.arguments[3] = 0U;
+      if (pending_completion_.has_value() || !in_flight_launches_.empty()) {
+        in_flight_launches_.push_back(PendingGpuLaunch{
+            .completion = completion,
+            .async_ticket = 0U,
+            .work_start_ns = burst_start_ns,
+            .memory_active = memory_active,
+            .flushed = true,
+            .pinned_ids = {},
+        });
+      } else {
+        const std::uint64_t work_end_ns = monotonic_time_ns_coarse();
+        (void)registry_authority_->record_work(
+            burst_start_ns, work_end_ns >= burst_start_ns ? work_end_ns : burst_start_ns,
+            memory_active);
+        const mf_shared_status_v1 sub_st = mf_client_ring_try_submit_v1(&completion_, &completion);
+        if (sub_st == MF_SHARED_WOULD_BLOCK) {
+          pending_completion_ = completion;
+        } else if (sub_st != MF_SHARED_SUCCESS || terminate_after_response_) {
+          fatal_error = true;
+        }
+      }
+      return launched + 1U;
+    }
+  }
+
+  if (launched > 0U &&
+      (pending_l2_flush_ || in_flight_launches_.size() >= kMaxInFlightGpuLaunches ||
+       unflushed_async_launches_ >= eff_target)) {
+    flush_gpu_batch_if_dirty();
+    const mf_shared_status_v1 retire_st = retire_completed_gpu_launches(false);
+    if (retire_st != MF_SHARED_SUCCESS && retire_st != MF_SHARED_WOULD_BLOCK &&
+        retire_st != MF_SHARED_RETRY) {
+      fatal_error = true;
+    }
+  }
+  return launched;
+}
+
 mf_shared_status_v1 EmbeddedCpuWorker::pump_once() noexcept { return session_.pump_once(); }
 
 void Session::serve(const mf_client_negotiation_request_v1& request,
@@ -6900,6 +7324,9 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
       return;
     }
     process_registered_ = true;
+    cached_stop_token_ =
+        process_admission_ != nullptr ? process_admission_->cancellation.get_token()
+                                      : std::stop_token{};
   }
   const std::array<int, 3> descriptors{
       registry_authority_->borrow_fd(),
@@ -6978,6 +7405,15 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
     }
     bool did_work = false;
     for (std::uint32_t count = 0; count < kRingCapacity; ++count) {
+      bool burst_fatal = false;
+      const std::uint32_t burst_count = pump_launch_burst(burst_fatal);
+      if (burst_fatal) {
+        return;
+      }
+      if (burst_count > 0U) {
+        did_work = true;
+        continue;
+      }
       bool round_work = false;
       const mf_shared_status_v1 unix_status = embedded_worker.pump_once();
       if (unix_status == MF_SHARED_SUCCESS) {
@@ -7060,11 +7496,25 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
           nvme_tier_enabled_ && (nvme_policy_.l2_budget_bytes >= kLargeL2BudgetThresholdBytes) &&
           !pending_l2_flush_ && (unflushed_l2_launches_ < l2_flush_launch_limit(false)) &&
           (unflushed_l2_pinned_bytes_ < (nvme_policy_.l2_budget_bytes / UINT64_C(2)));
+      const std::uint32_t l1_flush_target = burst_flush_target(burst_flushes_since_idle_);
       const bool allow_l1_coalesce_wait =
-          !ctrl_pollin &&
-          ((unflushed_l2_launches_ == 0U && gpu_coalesce_rounds < 64U) ||
+          !ctrl_pollin && in_flight_launches_.size() < kMaxInFlightGpuLaunches &&
+          ((unflushed_l2_launches_ == 0U && unflushed_async_launches_ < l1_flush_target &&
+            gpu_coalesce_rounds < l1_flush_target) ||
            (allow_light_l2_coalesce && gpu_coalesce_rounds < 4U));
       if (can_ring_wait && allow_l1_coalesce_wait) {
+        if (in_flight_launches_.size() >= std::size_t{256U} &&
+            in_flight_launches_.front().flushed) {
+          const mf_shared_status_v1 retire_st = retire_completed_gpu_launches(false);
+          if (retire_st != MF_SHARED_SUCCESS && retire_st != MF_SHARED_WOULD_BLOCK &&
+              retire_st != MF_SHARED_RETRY) {
+            flush_gpu_batch_if_dirty();
+            return;
+          }
+          if (pending_completion_.has_value()) {
+            continue;
+          }
+        }
         const std::uint64_t coalesce_wait_ns = UINT64_C(40000);
         if (wait_ring_or_ctrl(coalesce_wait_ns)) {
           ++gpu_coalesce_rounds;
