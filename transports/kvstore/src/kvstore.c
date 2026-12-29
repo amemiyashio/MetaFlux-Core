@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -479,6 +480,7 @@ struct mf_kvstore {
   uint64_t miss_count;
   uint64_t put_count;
   uint64_t eviction_count;
+  _Atomic uint64_t lru_seq;
 
   uint64_t hotpool_used_bytes;
   uint32_t hotpool_resident_count;
@@ -1056,6 +1058,10 @@ static uint64_t now_monotonic_ns(void) {
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
   return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static uint64_t next_lru_seq(mf_kvstore_t* s) {
+  return atomic_fetch_add_explicit(&s->lru_seq, 1ULL, memory_order_relaxed) + 1ULL;
 }
 
 static uint64_t current_day_epoch(void) {
@@ -1663,6 +1669,7 @@ static int load_index_locked(mf_kvstore_t* s) {
   s->live_bytes = 0;
   s->hotpool_used_bytes = 0;
   s->hotpool_resident_count = 0;
+  uint64_t max_lru = 0ULL;
   for (uint32_t i = 0; i < hdr.entry_count; ++i) {
     if (!tmp[i].occupied || tmp[i].no_header != 0U) continue;
     if (tmp[i].offset + tmp[i].aligned_len > s->segment_cap_bytes) continue;
@@ -1672,6 +1679,9 @@ static int load_index_locked(mf_kvstore_t* s) {
     s->entries[dst_idx].hot_resident = 0;
     s->entries[dst_idx].hot_slot_id = 0;
     s->entries[dst_idx].hot_byte_len = 0;
+    if (tmp[i].last_access_ns > max_lru && tmp[i].last_access_ns < UINT64_MAX) {
+      max_lru = tmp[i].last_access_ns;
+    }
     s->live_bytes += tmp[i].aligned_len;
     s->entry_count++;
     kv_hash_insert_locked(s, dst_idx);
@@ -1680,6 +1690,7 @@ static int load_index_locked(mf_kvstore_t* s) {
       s->max_extent_end = extent_end;
     }
   }
+  atomic_store_explicit(&s->lru_seq, max_lru, memory_order_relaxed);
   s->high_water_idx = s->entry_count;
   s->free_slot_hint = s->entry_count;
   free(tmp);
@@ -1826,6 +1837,7 @@ int mf_kvstore_open(const mf_kvstore_opts_t* opts, mf_kvstore_t** out_store) {
 
   mf_kvstore_t* s = (mf_kvstore_t*)calloc(1, sizeof(*s));
   if (s == NULL) return MF_KV_ERR_NOMEM;
+  atomic_init(&s->lru_seq, 0ULL);
   for (uint32_t i = 0U; i < MF_KVSTORE_WRITE_LANES; ++i) {
     pthread_mutex_init(&s->write_io_mu[i], NULL);
     s->write_active_slot[i] = -1;
@@ -2182,7 +2194,7 @@ int mf_kvstore_put(mf_kvstore_t* store, const mf_kv_key_v1* key,
     }
   }
 
-  uint64_t now_ns = now_monotonic_ns();
+  uint64_t now_ns = no_header ? 0ULL : now_monotonic_ns();
   uint32_t payload_crc = 0U;
   if (no_header) {
     if (len > 0U) {
@@ -2334,7 +2346,7 @@ int mf_kvstore_put(mf_kvstore_t* store, const mf_kv_key_v1* key,
   memset(e, 0, sizeof(*e));
   e->key = *key;
   e->offset = write_off;
-  e->last_access_ns = now_ns;
+  e->last_access_ns = next_lru_seq(store);
   e->payload_len = len;
   e->aligned_len = (uint32_t)aligned_len;
   e->payload_crc32 = payload_crc;
@@ -2423,7 +2435,7 @@ int mf_kvstore_get(mf_kvstore_t* store, const mf_kv_key_v1* key, void* out_buf,
     }
     pthread_mutex_lock(&store->mu);
     if (store->entries[idx].occupied && kv_key_equal(&store->entries[idx].key, key)) {
-      store->entries[idx].last_access_ns = now_monotonic_ns();
+      store->entries[idx].last_access_ns = next_lru_seq(store);
     }
     store->hit_count++;
     store->bytes_read_total += e_snap.aligned_len;
@@ -2476,7 +2488,7 @@ int mf_kvstore_get(mf_kvstore_t* store, const mf_kv_key_v1* key, void* out_buf,
   free(aligned_buf);
   pthread_mutex_lock(&store->mu);
   if (store->entries[idx].occupied && kv_key_equal(&store->entries[idx].key, key)) {
-    store->entries[idx].last_access_ns = now_monotonic_ns();
+    store->entries[idx].last_access_ns = next_lru_seq(store);
   }
   store->hit_count++;
   store->bytes_read_total += e_snap.aligned_len;
@@ -2580,7 +2592,7 @@ int mf_kvstore_put_from_fd(mf_kvstore_t* store, const mf_kv_key_v1* key,
     return MF_KV_ERR_QUOTA;
   }
 
-  uint64_t now_ns = now_monotonic_ns();
+  uint64_t now_ns = no_header ? 0ULL : now_monotonic_ns();
   uint64_t write_off = 0ULL;
   int reused_free_extent = 0;
   for (;;) {
@@ -2755,7 +2767,7 @@ int mf_kvstore_put_from_fd(mf_kvstore_t* store, const mf_kv_key_v1* key,
   memset(e, 0, sizeof(*e));
   e->key = *key;
   e->offset = write_off;
-  e->last_access_ns = now_ns;
+  e->last_access_ns = next_lru_seq(store);
   e->payload_len = len;
   e->aligned_len = (uint32_t)aligned_len;
   e->payload_crc32 = payload_crc;
@@ -2840,7 +2852,7 @@ int mf_kvstore_get_to_mapped_fd(mf_kvstore_t* store, const mf_kv_key_v1* key,
     if (expected_len == 0U) {
       pthread_mutex_lock(&store->mu);
       if (store->entries[idx].occupied && kv_key_equal(&store->entries[idx].key, key)) {
-        store->entries[idx].last_access_ns = now_monotonic_ns();
+        store->entries[idx].last_access_ns = next_lru_seq(store);
       }
       store->hit_count++;
       store->bytes_read_total += aligned_len;
@@ -2903,7 +2915,7 @@ int mf_kvstore_get_to_mapped_fd(mf_kvstore_t* store, const mf_kv_key_v1* key,
       (void)lseek(dst_fd, 0, SEEK_SET);
       pthread_mutex_lock(&store->mu);
       if (store->entries[idx].occupied && kv_key_equal(&store->entries[idx].key, key)) {
-        store->entries[idx].last_access_ns = now_monotonic_ns();
+        store->entries[idx].last_access_ns = next_lru_seq(store);
       }
       store->hit_count++;
       store->bytes_read_total += aligned_len;
@@ -2935,7 +2947,7 @@ int mf_kvstore_get_to_mapped_fd(mf_kvstore_t* store, const mf_kv_key_v1* key,
     (void)lseek(dst_fd, 0, SEEK_SET);
     pthread_mutex_lock(&store->mu);
     if (store->entries[idx].occupied && kv_key_equal(&store->entries[idx].key, key)) {
-      store->entries[idx].last_access_ns = now_monotonic_ns();
+      store->entries[idx].last_access_ns = next_lru_seq(store);
     }
     store->hit_count++;
     store->bytes_read_total += aligned_len;
@@ -3032,7 +3044,7 @@ int mf_kvstore_get_to_mapped_fd(mf_kvstore_t* store, const mf_kv_key_v1* key,
         (void)lseek(dst_fd, 0, SEEK_SET);
         pthread_mutex_lock(&store->mu);
         if (store->entries[idx].occupied && kv_key_equal(&store->entries[idx].key, key)) {
-          store->entries[idx].last_access_ns = now_monotonic_ns();
+          store->entries[idx].last_access_ns = next_lru_seq(store);
         }
         store->hit_count++;
         store->bytes_read_total += aligned_len;
@@ -3066,7 +3078,7 @@ int mf_kvstore_get_to_mapped_fd(mf_kvstore_t* store, const mf_kv_key_v1* key,
   if (hdr.version == 2U && hdr.payload_len == 0U) {
     pthread_mutex_lock(&store->mu);
     if (store->entries[idx].occupied && kv_key_equal(&store->entries[idx].key, key)) {
-      store->entries[idx].last_access_ns = now_monotonic_ns();
+      store->entries[idx].last_access_ns = next_lru_seq(store);
     }
     store->hit_count++;
     store->bytes_read_total += aligned_len;
@@ -3120,7 +3132,7 @@ int mf_kvstore_get_to_mapped_fd(mf_kvstore_t* store, const mf_kv_key_v1* key,
   (void)lseek(dst_fd, 0, SEEK_SET);
   pthread_mutex_lock(&store->mu);
   if (store->entries[idx].occupied && kv_key_equal(&store->entries[idx].key, key)) {
-    store->entries[idx].last_access_ns = now_monotonic_ns();
+    store->entries[idx].last_access_ns = next_lru_seq(store);
   }
   store->hit_count++;
   store->bytes_read_total += aligned_len;
@@ -3180,7 +3192,7 @@ int mf_kvstore_put_aligned_ex(mf_kvstore_t* store, const mf_kv_key_v1* key,
     return MF_KV_ERR_QUOTA;
   }
 
-  uint64_t now_ns = now_monotonic_ns();
+  uint64_t now_ns = no_header ? 0ULL : now_monotonic_ns();
   int existing = -1;
   int reuse_mode = 0; /* 0=alloc, 1=exact in-place, 2=ephemeral shrink-in-place, 3=ephemeral grow-in-place */
   int grow_kind = 0;
@@ -3733,7 +3745,7 @@ int mf_kvstore_put_aligned_ex(mf_kvstore_t* store, const mf_kv_key_v1* key,
   memset(e, 0, sizeof(*e));
   e->key = *key;
   e->offset = write_off;
-  e->last_access_ns = now_ns;
+  e->last_access_ns = next_lru_seq(store);
   e->payload_len = len;
   e->aligned_len = (uint32_t)aligned_len;
   e->payload_crc32 = payload_crc;
@@ -3933,12 +3945,11 @@ int mf_kvstore_get_aligned(mf_kvstore_t* store, const mf_kv_key_v1* key,
       kv_release_read_lane(store, rlane);
       return MF_KV_ERR_IO;
     }
-    const uint64_t access_ns = now_monotonic_ns();
     pthread_mutex_lock(&store->mu);
     kv_end_read_dma_locked(store, rlane);
     if (store->entries[idx].occupied &&
         kv_key_equal(&store->entries[idx].key, key)) {
-      store->entries[idx].last_access_ns = access_ns;
+      store->entries[idx].last_access_ns = next_lru_seq(store);
     }
     store->hit_count++;
     store->bytes_read_total += e_snap.aligned_len;
@@ -4001,7 +4012,7 @@ int mf_kvstore_get_aligned(mf_kvstore_t* store, const mf_kv_key_v1* key,
         pthread_mutex_lock(&store->mu);
         if (store->entries[idx].occupied &&
             kv_key_equal(&store->entries[idx].key, key)) {
-          store->entries[idx].last_access_ns = now_monotonic_ns();
+          store->entries[idx].last_access_ns = next_lru_seq(store);
         }
         store->hit_count++;
         store->bytes_read_total += e_snap.aligned_len;
@@ -4058,7 +4069,7 @@ int mf_kvstore_get_aligned(mf_kvstore_t* store, const mf_kv_key_v1* key,
         pthread_mutex_lock(&store->mu);
         if (store->entries[idx].occupied &&
             kv_key_equal(&store->entries[idx].key, key)) {
-          store->entries[idx].last_access_ns = now_monotonic_ns();
+          store->entries[idx].last_access_ns = next_lru_seq(store);
         }
         store->hit_count++;
         store->bytes_read_total += e_snap.aligned_len;
@@ -4092,7 +4103,7 @@ int mf_kvstore_get_aligned(mf_kvstore_t* store, const mf_kv_key_v1* key,
     pthread_mutex_lock(&store->mu);
     if (store->entries[idx].occupied &&
         kv_key_equal(&store->entries[idx].key, key)) {
-      store->entries[idx].last_access_ns = now_monotonic_ns();
+      store->entries[idx].last_access_ns = next_lru_seq(store);
     }
     store->hit_count++;
     store->bytes_read_total += e_snap.aligned_len;
@@ -4138,7 +4149,7 @@ int mf_kvstore_get_aligned(mf_kvstore_t* store, const mf_kv_key_v1* key,
   pthread_mutex_lock(&store->mu);
   if (store->entries[idx].occupied &&
       kv_key_equal(&store->entries[idx].key, key)) {
-    store->entries[idx].last_access_ns = now_monotonic_ns();
+    store->entries[idx].last_access_ns = next_lru_seq(store);
   }
   store->hit_count++;
   store->bytes_read_total += e_snap.aligned_len;
@@ -4403,7 +4414,7 @@ int mf_kvstore_hotpool_pin(mf_kvstore_t* store, const mf_kv_key_v1* key,
   } else {
     e->hot_slot_id = slot_id;
   }
-  e->last_access_ns = now_monotonic_ns();
+  e->last_access_ns = next_lru_seq(store);
   pthread_mutex_unlock(&store->mu);
   return MF_KV_OK;
 }
