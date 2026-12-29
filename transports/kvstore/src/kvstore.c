@@ -41,7 +41,8 @@ static int bio_transfer_parallel_ex(mf_blockio_t* bio, mf_kv_io_op_t op,
                                     int use_exec_sync) {
   if (total_len <= stripe_bytes) {
     return mf_blockio_rw_sync(bio, op, file_offset, aligned_buf,
-                              (uint32_t)total_len, MF_KVSTORE_IO_TIMEOUT_NS);
+                              (uint32_t)total_len,
+                              use_exec_sync ? 0ULL : MF_KVSTORE_IO_TIMEOUT_NS);
   }
   uint8_t* base = (uint8_t*)aligned_buf;
   uint64_t done = 0ULL;
@@ -61,7 +62,6 @@ static int bio_transfer_parallel_ex(mf_blockio_t* bio, mf_kv_io_op_t op,
       done += chunk;
       n++;
     }
-    memset(statuses, 0, (size_t)n * sizeof(statuses[0]));
     mf_kv_batch_v1 batch;
     batch.items = reqs;
     batch.count_ptr = &n;
@@ -507,6 +507,8 @@ struct mf_kvstore {
   int32_t write_active_slot[MF_KVSTORE_WRITE_LANES]; /* -1 when none */
   uint32_t read_waiters;
   uint32_t write_waiters;
+  uint32_t active_read_count;
+  uint32_t active_write_count;
   uint8_t read_active[MF_KVSTORE_READ_LANES];
   uint8_t write_active[MF_KVSTORE_WRITE_LANES];
 
@@ -588,20 +590,15 @@ static void kv_release_write_lane(mf_kvstore_t* s, uint32_t wlane) {
 }
 
 static int kv_any_write_active_locked(const mf_kvstore_t* s) {
-  for (uint32_t w = 0U; w < MF_KVSTORE_WRITE_LANES; ++w) {
-    if (s->write_active[w]) return 1;
-  }
-  return 0;
+  return s->active_write_count > 0U ? 1 : 0;
 }
 
 static int kv_any_read_active_locked(const mf_kvstore_t* s) {
-  for (uint32_t r = 0U; r < MF_KVSTORE_READ_LANES; ++r) {
-    if (s->read_active[r]) return 1;
-  }
-  return 0;
+  return s->active_read_count > 0U ? 1 : 0;
 }
 
 static int kv_is_slot_write_active_locked(const mf_kvstore_t* s, int slot) {
+  if (s->active_write_count == 0U) return 0;
   for (uint32_t w = 0U; w < MF_KVSTORE_WRITE_LANES; ++w) {
     if (s->write_active[w] && s->write_active_slot[w] == slot) return 1;
   }
@@ -609,6 +606,7 @@ static int kv_is_slot_write_active_locked(const mf_kvstore_t* s, int slot) {
 }
 
 static int kv_read_overlaps_locked(const mf_kvstore_t* s, uint64_t off, uint64_t len) {
+  if (s->active_read_count == 0U) return 0;
   for (uint32_t r = 0U; r < MF_KVSTORE_READ_LANES; ++r) {
     if (s->read_active[r] &&
         ranges_overlap(off, len, s->read_active_off[r], s->read_active_len[r])) {
@@ -619,6 +617,7 @@ static int kv_read_overlaps_locked(const mf_kvstore_t* s, uint64_t off, uint64_t
 }
 
 static int kv_write_overlaps_locked(const mf_kvstore_t* s, uint64_t off, uint64_t len) {
+  if (s->active_write_count == 0U) return 0;
   for (uint32_t w = 0U; w < MF_KVSTORE_WRITE_LANES; ++w) {
     if (s->write_active[w] &&
         ranges_overlap(off, len, s->write_active_off[w], s->write_active_len[w])) {
@@ -629,6 +628,7 @@ static int kv_write_overlaps_locked(const mf_kvstore_t* s, uint64_t off, uint64_
 }
 
 static int kv_write_conflicts_key_locked(const mf_kvstore_t* s, const mf_kv_key_v1* key) {
+  if (s->active_write_count == 0U) return 0;
   for (uint32_t w = 0U; w < MF_KVSTORE_WRITE_LANES; ++w) {
     if (s->write_active[w] && kv_key_equal(&s->write_active_key[w], key)) {
       return 1;
@@ -639,6 +639,7 @@ static int kv_write_conflicts_key_locked(const mf_kvstore_t* s, const mf_kv_key_
 
 static int kv_write_conflicts_entry_locked(const mf_kvstore_t* s, int idx,
                                            const mf_kv_key_v1* key) {
+  if (s->active_write_count == 0U) return 0;
   for (uint32_t w = 0U; w < MF_KVSTORE_WRITE_LANES; ++w) {
     if (!s->write_active[w]) continue;
     if (idx == s->write_active_slot[w] || kv_key_equal(&s->write_active_key[w], key) ||
@@ -966,7 +967,20 @@ static int kv_find_free_extent_locked(mf_kvstore_t* s,
   return 0;
 }
 
+static void kv_begin_read_dma_locked(mf_kvstore_t* s, uint32_t rlane,
+                                     uint64_t off, uint64_t len) {
+  if (!s->read_active[rlane]) {
+    s->active_read_count++;
+  }
+  s->read_active[rlane] = 1U;
+  s->read_active_off[rlane] = off;
+  s->read_active_len[rlane] = len;
+}
+
 static void kv_end_read_dma_locked(mf_kvstore_t* s, uint32_t rlane) {
+  if (s->read_active[rlane] && s->active_read_count > 0U) {
+    s->active_read_count--;
+  }
   s->read_active[rlane] = 0U;
   s->read_active_off[rlane] = 0ULL;
   s->read_active_len[rlane] = 0ULL;
@@ -994,6 +1008,9 @@ static void kv_begin_write_dma_locked(mf_kvstore_t* s, uint32_t wlane,
                                       const mf_kv_key_v1* key, uint64_t write_off,
                                       uint64_t aligned_len, uint64_t new_live_bytes,
                                       int slot) {
+  if (!s->write_active[wlane]) {
+    s->active_write_count++;
+  }
   s->write_active[wlane] = 1U;
   s->write_active_off[wlane] = write_off;
   s->write_active_len[wlane] = aligned_len;
@@ -1016,6 +1033,9 @@ static void kv_begin_write_dma_locked(mf_kvstore_t* s, uint32_t wlane,
 static void kv_end_write_dma_locked(mf_kvstore_t* s, uint32_t wlane) {
   const int done_slot = s->write_active_slot[wlane];
   if (s->write_active[wlane]) {
+    if (s->active_write_count > 0U) {
+      s->active_write_count--;
+    }
     const uint64_t wlen = s->write_active_len[wlane];
     const uint64_t nlive = s->write_active_new_live[wlane];
     s->inflight_write_bytes =
@@ -2281,7 +2301,7 @@ int mf_kvstore_put(mf_kvstore_t* store, const mf_kv_key_v1* key,
   if (existing >= 0) {
     evict_entry_locked(store, (uint32_t)existing);
   }
-  if (write_off < store->max_extent_end) {
+  if (!reused_free_extent && write_off < store->max_extent_end) {
     evict_overlapping_locked(store, write_off, aligned_len);
   }
 
@@ -2405,9 +2425,7 @@ int mf_kvstore_get(mf_kvstore_t* store, const mf_kv_key_v1* key, void* out_buf,
     kv_release_read_lane(store, rlane);
     return MF_KV_ERR_TOO_SMALL;
   }
-  store->read_active[rlane] = 1U;
-  store->read_active_off[rlane] = e_snap.offset;
-  store->read_active_len[rlane] = e_snap.aligned_len;
+  kv_begin_read_dma_locked(store, rlane, e_snap.offset, e_snap.aligned_len);
   pthread_mutex_unlock(&store->mu);
 
   if (e_snap.no_header) {
@@ -2657,7 +2675,7 @@ int mf_kvstore_put_from_fd(mf_kvstore_t* store, const mf_kv_key_v1* key,
 
   int existing = find_entry_locked(store, key);
   if (existing >= 0) evict_entry_locked(store, (uint32_t)existing);
-  if (write_off < store->max_extent_end) {
+  if (!reused_free_extent && write_off < store->max_extent_end) {
     evict_overlapping_locked(store, write_off, aligned_len);
   }
   while (store->live_bytes + store->inflight_new_live_bytes + aligned_len >
@@ -2840,9 +2858,7 @@ int mf_kvstore_get_to_mapped_fd(mf_kvstore_t* store, const mf_kv_key_v1* key,
   uint32_t expected_len = store->entries[idx].payload_len;
   uint32_t expected_crc = store->entries[idx].payload_crc32;
   uint8_t no_header = store->entries[idx].no_header;
-  store->read_active[rlane] = 1U;
-  store->read_active_off[rlane] = offset;
-  store->read_active_len[rlane] = aligned_len;
+  kv_begin_read_dma_locked(store, rlane, offset, aligned_len);
   pthread_mutex_unlock(&store->mu);
 
   uint64_t payload_aligned =
@@ -3313,8 +3329,8 @@ int mf_kvstore_put_aligned_ex(mf_kvstore_t* store, const mf_kv_key_v1* key,
     slot = existing;
     if (reuse_mode == 3) {
       const uint64_t old_end = write_off + old_len_snap;
+      kv_free_extents_invalidate_range_locked(store, old_end, grow_need);
       if (grow_kind == 2) {
-        kv_free_extents_invalidate_range_locked(store, old_end, grow_need);
         if (write_off <= store->write_head &&
             store->write_head < write_off + aligned_len) {
           store->write_head = write_off + aligned_len;
@@ -3336,7 +3352,7 @@ int mf_kvstore_put_aligned_ex(mf_kvstore_t* store, const mf_kv_key_v1* key,
       old_freed_len = store->entries[existing].aligned_len;
       evict_entry_locked(store, (uint32_t)existing);
     }
-    if (write_off < store->max_extent_end) {
+    if (!reused_free_extent && write_off < store->max_extent_end) {
       evict_overlapping_locked(store, write_off, aligned_len);
     }
     while (store->live_bytes + store->inflight_new_live_bytes + aligned_len >
@@ -3463,7 +3479,6 @@ int mf_kvstore_put_aligned_ex(mf_kvstore_t* store, const mf_kv_key_v1* key,
       }
 
       uint32_t pay_count = n_pay_sqes;
-      memset(statuses, 0, (size_t)n_pay_sqes * sizeof(*statuses));
       mf_kv_batch_v1 pay_batch;
       pay_batch.items = reqs;
       pay_batch.count_ptr = &pay_count;
@@ -3839,9 +3854,7 @@ int mf_kvstore_get_aligned(mf_kvstore_t* store, const mf_kv_key_v1* key,
     kv_release_read_lane(store, rlane);
     return MF_KV_ERR_TOO_SMALL;
   }
-  store->read_active[rlane] = 1U;
-  store->read_active_off[rlane] = e_snap.offset;
-  store->read_active_len[rlane] = e_snap.aligned_len;
+  kv_begin_read_dma_locked(store, rlane, e_snap.offset, e_snap.aligned_len);
   pthread_mutex_unlock(&store->mu);
 
   mf_blockio_t* rbio = store->read_bio[rlane];
@@ -3908,7 +3921,6 @@ int mf_kvstore_get_aligned(mf_kvstore_t* store, const mf_kv_key_v1* key,
       reqs[n_full].user_tag = n_full;
 
       uint32_t rcount = n_sqes;
-      memset(statuses, 0, (size_t)n_sqes * sizeof(*statuses));
       mf_kv_batch_v1 rbatch;
       rbatch.items = reqs;
       rbatch.count_ptr = &rcount;
