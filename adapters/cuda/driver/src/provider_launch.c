@@ -3387,6 +3387,10 @@ static CUresult mf_cuda_materialize_pytorch_baseline_locked(mf_cuda_object* modu
     materialized_variant = UINT32_C(87);
   } else if (strcmp(operation_name, "general-grid-sample-2d-bwd") == 0) {
     materialized_variant = UINT32_C(88);
+  } else if (strcmp(operation_name, "general-upsample-bicubic2d-fwd") == 0) {
+    materialized_variant = UINT32_C(89);
+  } else if (strcmp(operation_name, "general-upsample-bicubic2d-bwd") == 0) {
+    materialized_variant = UINT32_C(90);
   }
   if (module_record->remote_id != UINT64_C(0) && module_record->remote_generation != UINT64_C(0) &&
       mf_module_materialized_operation[module_index] == operation &&
@@ -34366,7 +34370,19 @@ static CUresult mf_cuda_launch_kernel_slow(CUfunction function, unsigned int gri
       normalized_entry_total = UINT32_C(16);
       block_x = UINT32_C(128);
       block_y = UINT32_C(1);
-      grid_x = (normalized_element_count + UINT32_C(127)) / UINT32_C(128);
+      const uint32_t bc_vsh = is_16b_bcast ? UINT32_C(3) : UINT32_C(2);
+      const uint32_t bc_vmask = is_16b_bcast ? UINT32_C(7) : UINT32_C(3);
+      const uint32_t bc_s0 = (sizes[0] == UINT32_C(0)) ? UINT32_C(1) : sizes[0];
+      const uint32_t bc_threads =
+          ((normalized_element_count & bc_vmask) == UINT32_C(0) &&
+           (bc_s0 & bc_vmask) == UINT32_C(0) &&
+           a_st[0] == UINT32_C(1) &&
+           ((a_st[1] | a_st[2] | a_st[3]) & bc_vmask) == UINT32_C(0) &&
+           (b_st[0] == UINT32_C(0) || b_st[0] == UINT32_C(1)) &&
+           ((b_st[1] | b_st[2] | b_st[3]) & bc_vmask) == UINT32_C(0))
+              ? (normalized_element_count >> bc_vsh)
+              : normalized_element_count;
+      grid_x = (bc_threads + UINT32_C(127)) / UINT32_C(128);
       grid_y = UINT32_C(1);
       shared_memory_bytes = UINT32_C(0);
       module_record = &mf_cuda_global.modules[function_record->aux];
@@ -51146,7 +51162,8 @@ static CUresult mf_cuda_launch_kernel_slow(CUfunction function, unsigned int gri
          strstr(kernel_name, "upsample_linear1d_backward_out_frame") != (char*)0) &&
         strstr(kernel_name, "nhwc") == (char*)0) {
       /* Stock PyTorch F.interpolate linear1d / nearest{1d,2d} (+ nearest-exact bit 12) /
-         bilinear2d / bicubic2d fwd & bwd across f32/bf16/f16 -> general-pool2d modes 9..12, 15, 16. */
+         bilinear2d / bicubic2d fwd & bwd across f32/bf16/f16 -> compact 2D kernels
+         (fallback to general-pool2d modes 9..12, 15, 16). */
       const int is_nn1_fwd = (strstr(kernel_name, "28upsample_nearest1d_out_frame") != (char*)0);
       const int is_nn1_bwd =
           (strstr(kernel_name, "37upsample_nearest1d_backward_out_frame") != (char*)0);
@@ -51445,8 +51462,10 @@ static CUresult mf_cuda_launch_kernel_slow(CUfunction function, unsigned int gri
             const uint64_t up_el_b = (up_dt == UINT32_C(0)) ? UINT64_C(4) : UINT64_C(2);
             const uint64_t up_dst_b = (uint64_t)dst_w * UINT64_C(2);
             const uint64_t up_src_b = (uint64_t)src_w * UINT64_C(2);
+            const int up_is_bc = (is_bc_fwd != 0 || is_bc_bwd != 0);
             const int up_is_compact2d =
-                (is_nn_fwd != 0 || is_nn_bwd != 0 || is_bl_fwd != 0 || is_bl_bwd != 0);
+                (is_nn_fwd != 0 || is_nn_bwd != 0 || is_bl_fwd != 0 || is_bl_bwd != 0 ||
+                 up_is_bc != 0);
             if (up_is_compact2d != 0 && up_dt <= UINT32_C(2) &&
                 h64 <= UINT64_C(65535) && w64 <= UINT64_C(65535) &&
                 oh64 <= UINT64_C(65535) && ow64 <= UINT64_C(65535) &&
@@ -51456,7 +51475,8 @@ static CUresult mf_cuda_launch_kernel_slow(CUfunction function, unsigned int gri
               const int up_is_bl = (is_bl_fwd != 0 || is_bl_bwd != 0);
               const int up_sc_2x =
                   ((up_is_bl != 0 && align_corners != UINT32_C(0)) ||
-                   ((sh_bits == UINT32_C(0) || sh_bits == UINT32_C(0x3f000000)) &&
+                   ((up_is_bc == 0 || align_corners == UINT32_C(0)) &&
+                    (sh_bits == UINT32_C(0) || sh_bits == UINT32_C(0x3f000000)) &&
                     (sw_bits == UINT32_C(0) || sw_bits == UINT32_C(0x3f000000))));
               const int up_is_2x =
                   (oh64 == h64 * UINT64_C(2) && ow64 == w64 * UINT64_C(2) && up_sc_2x != 0 &&
@@ -51465,23 +51485,25 @@ static CUresult mf_cuda_launch_kernel_slow(CUfunction function, unsigned int gri
                   is_bwd_up != 0 ? ((up_dt == UINT32_C(0)) ? UINT64_C(16) : UINT64_C(8))
                                  : UINT64_C(16);
               const uint64_t up_v2x_src_al =
-                  is_bwd_up != 0 ? UINT64_C(16)
+                  is_bwd_up != 0 ? (up_is_bc != 0
+                                        ? ((up_dt == UINT32_C(0)) ? UINT64_C(16) : UINT64_C(8))
+                                        : UINT64_C(16))
                                  : ((up_dt == UINT32_C(0)) ? UINT64_C(16) : UINT64_C(8));
               const int up_v2x_ok =
                   (up_is_2x != 0 &&
                    mf_split_buf_ok_locked(up_dst, up_dst_b, up_v2x_dst_al) != 0 &&
                    mf_split_buf_ok_locked(up_src, up_src_b, up_v2x_src_al) != 0);
               uint32_t up_flags =
-                  up_dt | (up_is_bl != 0 ? (align_corners << 6U)
-                                         : (is_nn_exact != UINT32_C(0) ? UINT32_C(0x1000)
-                                                                       : UINT32_C(0)));
+                  up_dt | ((up_is_bl != 0 || up_is_bc != 0)
+                               ? (align_corners << 6U)
+                               : (is_nn_exact != UINT32_C(0) ? UINT32_C(0x1000) : UINT32_C(0)));
               uint32_t up_total = total32;
-              if (up_is_bl == 0) {
+              if (up_is_bl == 0 && up_is_bc == 0) {
                 if (up_v2x_ok != 0) {
                   up_flags |= UINT32_C(0x80);
                   up_total = (uint32_t)(nc64 * h64 * (w64 >> 2U));
                 }
-              } else if (is_bl_fwd != 0) {
+              } else if (is_bl_fwd != 0 || is_bc_fwd != 0) {
                 if (up_v2x_ok != 0) {
                   up_flags |= UINT32_C(0x80);
                   up_total = (uint32_t)(nc64 * h64 * (w64 >> 2U));
@@ -51511,25 +51533,40 @@ static CUresult mf_cuda_launch_kernel_slow(CUfunction function, unsigned int gri
                   sp_sw,
               };
               const char* up_ptx =
-                  up_is_bl != 0 ? (is_bl_bwd != 0
-                                       ? mf_pytorch_baseline_general_upsample_bilinear2d_bwd_ptx
-                                       : mf_pytorch_baseline_general_upsample_bilinear2d_fwd_ptx)
-                                : (is_nn_bwd != 0
-                                       ? mf_pytorch_baseline_general_upsample_nearest2d_bwd_ptx
-                                       : mf_pytorch_baseline_general_upsample_nearest2d_fwd_ptx);
+                  up_is_bc != 0
+                      ? (is_bc_bwd != 0 ? mf_pytorch_baseline_general_upsample_bicubic2d_bwd_ptx
+                                        : mf_pytorch_baseline_general_upsample_bicubic2d_fwd_ptx)
+                      : (up_is_bl != 0
+                             ? (is_bl_bwd != 0
+                                    ? mf_pytorch_baseline_general_upsample_bilinear2d_bwd_ptx
+                                    : mf_pytorch_baseline_general_upsample_bilinear2d_fwd_ptx)
+                             : (is_nn_bwd != 0
+                                    ? mf_pytorch_baseline_general_upsample_nearest2d_bwd_ptx
+                                    : mf_pytorch_baseline_general_upsample_nearest2d_fwd_ptx));
               const size_t up_ptx_sz =
-                  up_is_bl != 0
-                      ? (is_bl_bwd != 0
-                             ? sizeof(mf_pytorch_baseline_general_upsample_bilinear2d_bwd_ptx) - 1U
-                             : sizeof(mf_pytorch_baseline_general_upsample_bilinear2d_fwd_ptx) - 1U)
-                      : (is_nn_bwd != 0
-                             ? sizeof(mf_pytorch_baseline_general_upsample_nearest2d_bwd_ptx) - 1U
-                             : sizeof(mf_pytorch_baseline_general_upsample_nearest2d_fwd_ptx) - 1U);
+                  up_is_bc != 0
+                      ? (is_bc_bwd != 0
+                             ? sizeof(mf_pytorch_baseline_general_upsample_bicubic2d_bwd_ptx) - 1U
+                             : sizeof(mf_pytorch_baseline_general_upsample_bicubic2d_fwd_ptx) - 1U)
+                      : (up_is_bl != 0
+                             ? (is_bl_bwd != 0
+                                    ? sizeof(mf_pytorch_baseline_general_upsample_bilinear2d_bwd_ptx) -
+                                          1U
+                                    : sizeof(mf_pytorch_baseline_general_upsample_bilinear2d_fwd_ptx) -
+                                          1U)
+                             : (is_nn_bwd != 0
+                                    ? sizeof(mf_pytorch_baseline_general_upsample_nearest2d_bwd_ptx) -
+                                          1U
+                                    : sizeof(mf_pytorch_baseline_general_upsample_nearest2d_fwd_ptx) -
+                                          1U));
               const char* up_op =
-                  up_is_bl != 0 ? (is_bl_bwd != 0 ? "general-upsample-bilinear2d-bwd"
-                                                  : "general-upsample-bilinear2d-fwd")
-                                : (is_nn_bwd != 0 ? "general-upsample-nearest2d-bwd"
-                                                  : "general-upsample-nearest2d-fwd");
+                  up_is_bc != 0 ? (is_bc_bwd != 0 ? "general-upsample-bicubic2d-bwd"
+                                                  : "general-upsample-bicubic2d-fwd")
+                                : (up_is_bl != 0
+                                       ? (is_bl_bwd != 0 ? "general-upsample-bilinear2d-bwd"
+                                                         : "general-upsample-bilinear2d-fwd")
+                                       : (is_nn_bwd != 0 ? "general-upsample-nearest2d-bwd"
+                                                         : "general-upsample-nearest2d-fwd"));
               mf_subphase_init_compact_pool(
                   &subphases[0], up_ptx, up_ptx_sz, up_op, UINT32_C(2), UINT32_C(6), UINT32_C(2),
                   up_total, UINT32_C(0x01), UINT32_C(0), UINT32_C(1), sp_ptrs, sp_words, sp_vals,
