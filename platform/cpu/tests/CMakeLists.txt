@@ -64,7 +64,7 @@ if(TARGET metaflux_compiler_ptx AND TARGET metaflux_compiler_core)
   target_compile_definitions(
     metaflux_cpu_ptx_corpus_differential_test
     PRIVATE
-      METAFLUX_PTX_CORPUS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../../../compat/cuda/compiler/ptx/corpus/fixtures"
+      METAFLUX_PTX_CORPUS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../../compiler/frontends/ptx/corpus/fixtures"
   )
   metaflux_configure_target(metaflux_cpu_ptx_corpus_differential_test CXX)
   add_test(
