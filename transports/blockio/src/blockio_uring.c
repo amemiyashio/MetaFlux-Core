@@ -7,10 +7,33 @@
 #include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #define MF_BLOCKIO_MAX_REG_BUFS 64U
 #define MF_BLOCKIO_MAX_WAVES 8U
+/* Coarse clock guard band: CLOCK_MONOTONIC_COARSE lags CLOCK_MONOTONIC by at most
+ * one kernel tick (1-4 ms). Outside 20 ms of deadline_ns, coarse check proves the
+ * deadline cannot have expired without incurring an HPET CLOCK_MONOTONIC stall. */
+#define MF_BLOCKIO_COARSE_GUARD_NS (20ULL * 1000ULL * 1000ULL)
+#define MF_BLOCKIO_COARSE_TIMEOUT_MIN_NS (100ULL * 1000ULL * 1000ULL)
+
+static inline uint64_t blockio_coarse_ns(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
+  return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static inline int blockio_deadline_expired(uint64_t deadline_ns) {
+  if (deadline_ns == 0ULL) {
+    return 0;
+  }
+  const uint64_t cnow = blockio_coarse_ns();
+  if (deadline_ns > cnow && (deadline_ns - cnow) > MF_BLOCKIO_COARSE_GUARD_NS) {
+    return 0;
+  }
+  return (mf_os_monotonic_ns() > deadline_ns) ? 1 : 0;
+}
 
 typedef struct {
   const mf_kv_batch_v1* batch;
@@ -42,12 +65,22 @@ struct mf_blockio_t {
   uint32_t ring_inflight_read;
   uint32_t ring_inflight_write;
   int sticky_fault;
+  int precise_latency;
+  uint32_t active_wave_count;
   mf_nvme_optimal_config_v1 cfg;
   mf_os_uring_t* read_ring;
   mf_os_uring_t* write_ring;
   mf_wave_state_t waves[MF_BLOCKIO_MAX_WAVES];
   mf_blockio_stats_v1 stats;
 };
+
+static inline uint64_t blockio_latency_now_ns(const mf_blockio_t* io) {
+  return io->precise_latency ? mf_os_monotonic_ns() : blockio_coarse_ns();
+}
+
+static inline uint32_t blockio_elapsed_us(uint64_t start_ns, uint64_t now_ns) {
+  return (now_ns > start_ns) ? (uint32_t)((now_ns - start_ns) / 1000ULL) : 0U;
+}
 
 static void mark_remaining_status(mf_kv_status_v1* results, uint32_t from, uint32_t to,
                                   mf_kv_io_code_t code, int32_t err) {
@@ -60,6 +93,9 @@ static void mark_remaining_status(mf_kv_status_v1* results, uint32_t from, uint3
 }
 
 static int find_active_wave(const mf_blockio_t* io, const mf_kv_batch_v1* batch) {
+  if (io->active_wave_count == 0U) {
+    return -1;
+  }
   for (uint32_t w = 0U; w < MF_BLOCKIO_MAX_WAVES; ++w) {
     if (io->waves[w].active && io->waves[w].batch == batch) {
       return (int)w;
@@ -88,6 +124,10 @@ int mf_blockio_open(const char* file_path, uint64_t initial_bytes,
   io->cfg = *optimal_cfg;
   io->read_qd = optimal_cfg->read_qd ? optimal_cfg->read_qd : 16U;
   io->write_qd = optimal_cfg->write_qd ? optimal_cfg->write_qd : 4U;
+  {
+    const char* precise_env = getenv("METAFLUX_BLOCKIO_PRECISE_LATENCY");
+    io->precise_latency = (precise_env != NULL && precise_env[0] == '1') ? 1 : 0;
+  }
 
   int create_rw = (optimal_cfg->health_state != MF_NVME_HEALTH_READ_ONLY_ONLY);
   int fd = -1, used_direct = 0;
@@ -260,7 +300,7 @@ static int submit_uring_wave(mf_blockio_t* io, uint32_t wslot) {
   uint32_t sqe_flags = (fixed_file ? MF_OS_URING_SQE_FIXED_FILE : 0U) |
                        ((is_write && io->cfg.write_ioprio_low) ? MF_OS_URING_SQE_LOW_IOPRIO : 0U);
   int fd_arg = fixed_file ? 0 : io->fd;
-  const uint64_t wave_start_ns = mf_os_monotonic_ns();
+  const uint64_t wave_start_ns = blockio_latency_now_ns(io);
 
   uint32_t enqueued = 0U;
   while (w->next_submit < w->total && (*ring_inf) < qd) {
@@ -339,8 +379,10 @@ int mf_blockio_submit(mf_blockio_t* io, const mf_kv_batch_v1* batch) {
   }
 
   uint32_t init_n = (count < batch->capacity) ? count : batch->capacity;
+  if (init_n > 0U) {
+    memset(batch->results, 0, sizeof(batch->results[0]) * (size_t)init_n);
+  }
   for (uint32_t i = 0U; i < init_n; ++i) {
-    memset(&batch->results[i], 0, sizeof(batch->results[i]));
     batch->results[i].code = MF_KV_IO_NOT_COMPLETED;
     batch->results[i].user_tag = batch->items[i].user_tag;
   }
@@ -381,6 +423,7 @@ int mf_blockio_submit(mf_blockio_t* io, const mf_kv_batch_v1* batch) {
   w->deadline_ns = batch->deadline_ns;
   w->overall_rc = 0;
   w->active = 1;
+  io->active_wave_count++;
 
   if (io->using_uring) {
     int rc = submit_uring_wave(io, (uint32_t)free_slot);
@@ -388,6 +431,7 @@ int mf_blockio_submit(mf_blockio_t* io, const mf_kv_batch_v1* batch) {
       mark_remaining_status(batch->results, 0U, count, MF_KV_IO_TRANSPORT_ERROR, -rc);
       w->active = 0;
       w->batch = NULL;
+      if (io->active_wave_count > 0U) io->active_wave_count--;
       return rc;
     }
   }
@@ -410,7 +454,7 @@ int mf_blockio_finish_cb(mf_blockio_t* io, const mf_kv_batch_v1* batch,
     /* Synchronous pread/pwrite fallback honoring deadline_ns & per-request status. */
     int overall_rc = w->overall_rc;
     for (uint32_t i = 0U; i < w->total; ++i) {
-      if (w->deadline_ns > 0ULL && mf_os_monotonic_ns() > w->deadline_ns) {
+      if (blockio_deadline_expired(w->deadline_ns)) {
         io->sticky_fault = 1;
         io->stats.sticky_fault = 1U;
         io->stats.fault_count++;
@@ -419,14 +463,14 @@ int mf_blockio_finish_cb(mf_blockio_t* io, const mf_kv_batch_v1* batch,
         break;
       }
       const mf_kv_chunk_req_v1* req = &batch->items[i];
-      uint64_t t0 = mf_os_monotonic_ns();
+      uint64_t t0 = blockio_latency_now_ns(io);
       ssize_t n = is_write ? pwrite(io->fd, req->buffer, req->byte_len, (off_t)req->file_offset)
                            : pread(io->fd, req->buffer, req->byte_len, (off_t)req->file_offset);
-      uint64_t dt_us = (mf_os_monotonic_ns() - t0) / 1000ULL;
+      uint32_t dt_us = blockio_elapsed_us(t0, blockio_latency_now_ns(io));
       if (n == (ssize_t)req->byte_len) {
         batch->results[i].code = MF_KV_IO_SUCCESS;
         batch->results[i].bytes_transferred = (uint32_t)n;
-        batch->results[i].latency_us = (uint32_t)dt_us;
+        batch->results[i].latency_us = dt_us;
         if (is_write) { io->stats.write_ops++; io->stats.write_bytes += (uint64_t)n; }
         else          { io->stats.read_ops++;  io->stats.read_bytes += (uint64_t)n; }
         if (on_complete != NULL) {
@@ -442,6 +486,7 @@ int mf_blockio_finish_cb(mf_blockio_t* io, const mf_kv_batch_v1* batch,
     }
     w->active = 0;
     w->batch = NULL;
+    if (io->active_wave_count > 0U) io->active_wave_count--;
     return overall_rc;
   }
 
@@ -466,7 +511,7 @@ int mf_blockio_finish_cb(mf_blockio_t* io, const mf_kv_batch_v1* batch,
   const uint32_t low_water = (ring_qd > 2U) ? (ring_qd >> 1U) : 1U;
 
   while (w->completed < w->total) {
-    if (w->deadline_ns > 0ULL && mf_os_monotonic_ns() > w->deadline_ns) {
+    if (blockio_deadline_expired(w->deadline_ns)) {
       io->sticky_fault = 1;
       io->stats.sticky_fault = 1U;
       io->stats.fault_count++;
@@ -512,7 +557,7 @@ int mf_blockio_finish_cb(mf_blockio_t* io, const mf_kv_batch_v1* batch,
       }
       got = mf_os_uring_drain_cq(ring, cqes, 64U);
     }
-    uint64_t now = mf_os_monotonic_ns();
+    uint64_t now = blockio_latency_now_ns(io);
     uint32_t ok_n = 0U;
     for (uint32_t i = 0U; i < got; ++i) {
       const uint32_t ws = (uint32_t)(cqes[i].user_data >> 32);
@@ -531,7 +576,7 @@ int mf_blockio_finish_cb(mf_blockio_t* io, const mf_kv_batch_v1* batch,
         cbatch->results[idx].code = MF_KV_IO_SUCCESS;
         cbatch->results[idx].os_errno = 0;
         cbatch->results[idx].bytes_transferred = (uint32_t)cqes[i].res;
-        cbatch->results[idx].latency_us = (uint32_t)((now - cw->start_ns[idx]) / 1000ULL);
+        cbatch->results[idx].latency_us = blockio_elapsed_us(cw->start_ns[idx], now);
         if (cw_is_write) { io->stats.write_ops++; io->stats.write_bytes += (uint64_t)cqes[i].res; }
         else             { io->stats.read_ops++;  io->stats.read_bytes += (uint64_t)cqes[i].res; }
         if (ws == (uint32_t)target && on_complete != NULL) {
@@ -561,11 +606,13 @@ int mf_blockio_finish_cb(mf_blockio_t* io, const mf_kv_batch_v1* batch,
         }
       }
       /* Keep overlapping waves on the same ring topped up so the NVMe device never drains to QD=0. */
-      for (uint32_t ow = 0U; ow < MF_BLOCKIO_MAX_WAVES && (*ring_inf) < ring_qd; ++ow) {
-        if (ow == (uint32_t)target || !io->waves[ow].active) continue;
-        if (wave_uses_write_ring(io, &io->waves[ow]) != use_wring) continue;
-        if (io->waves[ow].next_submit < io->waves[ow].total) {
-          (void)submit_uring_wave(io, ow);
+      if (io->active_wave_count > 1U) {
+        for (uint32_t ow = 0U; ow < MF_BLOCKIO_MAX_WAVES && (*ring_inf) < ring_qd; ++ow) {
+          if (ow == (uint32_t)target || !io->waves[ow].active) continue;
+          if (wave_uses_write_ring(io, &io->waves[ow]) != use_wring) continue;
+          if (io->waves[ow].next_submit < io->waves[ow].total) {
+            (void)submit_uring_wave(io, ow);
+          }
         }
       }
     }
@@ -579,6 +626,7 @@ int mf_blockio_finish_cb(mf_blockio_t* io, const mf_kv_batch_v1* batch,
   const int final_rc = w->overall_rc;
   w->active = 0;
   w->batch = NULL;
+  if (io->active_wave_count > 0U) io->active_wave_count--;
   return final_rc;
 }
 
@@ -616,8 +664,10 @@ int mf_blockio_exec_sync(mf_blockio_t* io, const mf_kv_batch_v1* batch) {
   }
 
   const uint32_t init_n = (count < batch->capacity) ? count : batch->capacity;
+  if (init_n > 0U) {
+    memset(batch->results, 0, sizeof(batch->results[0]) * (size_t)init_n);
+  }
   for (uint32_t i = 0U; i < init_n; ++i) {
-    memset(&batch->results[i], 0, sizeof(batch->results[i]));
     batch->results[i].code = MF_KV_IO_NOT_COMPLETED;
     batch->results[i].user_tag = batch->items[i].user_tag;
   }
@@ -632,7 +682,7 @@ int mf_blockio_exec_sync(mf_blockio_t* io, const mf_kv_batch_v1* batch) {
     mark_remaining_status(batch->results, 0U, count, MF_KV_IO_DEVICE_ERROR, EROFS);
     return -EROFS;
   }
-  if (batch->deadline_ns > 0ULL && mf_os_monotonic_ns() > batch->deadline_ns) {
+  if (blockio_deadline_expired(batch->deadline_ns)) {
     io->sticky_fault = 1;
     io->stats.sticky_fault = 1U;
     io->stats.fault_count++;
@@ -648,7 +698,7 @@ int mf_blockio_exec_sync(mf_blockio_t* io, const mf_kv_batch_v1* batch) {
       (fixed_file ? MF_OS_URING_SQE_FIXED_FILE : 0U) |
       ((is_write && io->cfg.write_ioprio_low) ? MF_OS_URING_SQE_LOW_IOPRIO : 0U);
   const int fd_arg = fixed_file ? 0 : io->fd;
-  const uint64_t start_ns = mf_os_monotonic_ns();
+  const uint64_t start_ns = blockio_latency_now_ns(io);
 
   int overall_rc = 0;
   uint32_t enqueued = 0U;
@@ -685,7 +735,7 @@ int mf_blockio_exec_sync(mf_blockio_t* io, const mf_kv_batch_v1* batch) {
   int first_enter = 1;
   mf_os_uring_cqe_t cqes[64];
   while (remaining > 0U) {
-    if (!first_enter && batch->deadline_ns > 0ULL && mf_os_monotonic_ns() > batch->deadline_ns) {
+    if (!first_enter && blockio_deadline_expired(batch->deadline_ns)) {
       io->sticky_fault = 1;
       io->stats.sticky_fault = 1U;
       io->stats.fault_count++;
@@ -706,7 +756,8 @@ int mf_blockio_exec_sync(mf_blockio_t* io, const mf_kv_batch_v1* batch) {
       if (got == 0U) {
         break;
       }
-      const uint64_t now = mf_os_monotonic_ns();
+      const uint64_t now = blockio_latency_now_ns(io);
+      const uint32_t lat_us = blockio_elapsed_us(start_ns, now);
       for (uint32_t i = 0U; i < got; ++i) {
         const uint32_t idx = (uint32_t)(cqes[i].user_data & 0xFFFFFFFFULL);
         if (idx >= count) {
@@ -721,7 +772,7 @@ int mf_blockio_exec_sync(mf_blockio_t* io, const mf_kv_batch_v1* batch) {
           batch->results[idx].code = MF_KV_IO_SUCCESS;
           batch->results[idx].os_errno = 0;
           batch->results[idx].bytes_transferred = (uint32_t)cqes[i].res;
-          batch->results[idx].latency_us = (uint32_t)((now - start_ns) / 1000ULL);
+          batch->results[idx].latency_us = lat_us;
           if (is_write) {
             io->stats.write_ops++;
             io->stats.write_bytes += (uint64_t)cqes[i].res;
@@ -740,6 +791,9 @@ int mf_blockio_exec_sync(mf_blockio_t* io, const mf_kv_batch_v1* batch) {
           remaining--;
         }
       }
+      if (remaining == 0U) {
+        break;
+      }
     }
   }
   return overall_rc;
@@ -750,14 +804,20 @@ int mf_blockio_rw_sync(mf_blockio_t* io, mf_kv_io_op_t op, uint64_t file_offset,
   uint32_t count = 1U;
   mf_kv_chunk_req_v1 req = {file_offset, aligned_buf, byte_len, 0U, 1ULL};
   mf_kv_status_v1 st;
-  memset(&st, 0, sizeof(st));
+  uint64_t deadline = 0ULL;
+  if (timeout_ns > 0ULL) {
+    deadline = ((timeout_ns >= MF_BLOCKIO_COARSE_TIMEOUT_MIN_NS)
+                    ? blockio_coarse_ns()
+                    : mf_os_monotonic_ns()) +
+               timeout_ns;
+  }
   mf_kv_batch_v1 b = {
       &req,
       &count,
       1U,
       (uint32_t)op,
       &st,
-      timeout_ns ? (mf_os_monotonic_ns() + timeout_ns) : 0ULL,
+      deadline,
   };
   int rc = mf_blockio_exec_sync(io, &b);
   if (rc != 0) return rc;
