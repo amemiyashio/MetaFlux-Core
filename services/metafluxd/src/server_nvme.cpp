@@ -164,6 +164,7 @@ bool NvmeTierSupervisor::start_from_environment() {
   codec_enc_ns_.store(0U, std::memory_order_relaxed);
   codec_dec_ns_.store(0U, std::memory_order_relaxed);
   mode_stats_enabled_ = env_is_one("METAFLUX_NVME_CODEC_MODE_STATS");
+  codec_timing_enabled_ = mode_stats_enabled_ || env_is_one("METAFLUX_NVME_CODEC_TIMING");
   if (mode_stats_enabled_) {
     codec_mode_stats_ = std::make_unique<CodecModeStats>();
   } else {
@@ -293,6 +294,7 @@ void NvmeTierSupervisor::stop_locked() {
   active_ = false;
   compress_enabled_ = false;
   mode_stats_enabled_ = false;
+  codec_timing_enabled_ = false;
   codec_mode_stats_.reset();
 }
 
@@ -339,14 +341,17 @@ const void* NvmeTierSupervisor::try_compress_chunk(const void* data, std::uint64
   if (!slab.ensure(static_cast<std::size_t>(byte_count))) {
     return nullptr;
   }
-  const std::uint64_t t0 = codec_now_ns();
+  const bool timing = __builtin_expect(codec_timing_enabled_, 0);
+  const std::uint64_t t0 = timing ? codec_now_ns() : 0U;
   const nvme_codec::CompressResult cr =
       nvme_codec::compress(data, byte_count, slab.data(), slab.capacity(), /*prefer_fast=*/true);
-  const std::uint64_t enc_elapsed = codec_now_ns() - t0;
-  codec_enc_ns_.fetch_add(enc_elapsed, std::memory_order_relaxed);
-  if (__builtin_expect(mode_stats_enabled_ && codec_mode_stats_ != nullptr, 0)) {
-    codec_mode_stats_->at(static_cast<std::uint8_t>(cr.mode))
-        .enc_ns.fetch_add(enc_elapsed, std::memory_order_relaxed);
+  if (timing) {
+    const std::uint64_t enc_elapsed = codec_now_ns() - t0;
+    codec_enc_ns_.fetch_add(enc_elapsed, std::memory_order_relaxed);
+    if (__builtin_expect(mode_stats_enabled_ && codec_mode_stats_ != nullptr, 0)) {
+      codec_mode_stats_->at(static_cast<std::uint8_t>(cr.mode))
+          .enc_ns.fetch_add(enc_elapsed, std::memory_order_relaxed);
+    }
   }
   if (!cr.compressed || cr.stored_bytes == 0U || cr.stored_bytes >= byte_count ||
       cr.stored_bytes > std::numeric_limits<std::uint32_t>::max()) {
@@ -547,11 +552,14 @@ bool NvmeTierSupervisor::get_tensor(std::uint64_t incarnation, std::uint64_t ses
                              0)) {
           hdr_mode = (bytes + offset + shift)[offsetof(nvme_codec::Header, mode)];
         }
-        const std::uint64_t t0 = codec_now_ns();
+        const bool timing = __builtin_expect(codec_timing_enabled_, 0);
+        const std::uint64_t t0 = timing ? codec_now_ns() : 0U;
         const bool ok = nvme_codec::decompress(bytes + offset + shift, got_len,
                                                bytes + offset, chunk_len);
-        const std::uint64_t dec_elapsed = codec_now_ns() - t0;
-        codec_dec_ns_.fetch_add(dec_elapsed, std::memory_order_relaxed);
+        const std::uint64_t dec_elapsed = timing ? (codec_now_ns() - t0) : 0U;
+        if (timing) {
+          codec_dec_ns_.fetch_add(dec_elapsed, std::memory_order_relaxed);
+        }
         if (!ok) {
           return false;
         }
@@ -561,7 +569,9 @@ bool NvmeTierSupervisor::get_tensor(std::uint64_t incarnation, std::uint64_t ses
           entry.gets.fetch_add(1U, std::memory_order_relaxed);
           entry.raw_bytes.fetch_add(chunk_len, std::memory_order_relaxed);
           entry.stored_bytes.fetch_add(got_len, std::memory_order_relaxed);
-          entry.dec_ns.fetch_add(dec_elapsed, std::memory_order_relaxed);
+          if (timing) {
+            entry.dec_ns.fetch_add(dec_elapsed, std::memory_order_relaxed);
+          }
         }
         offset += chunk_len;
         ++chunk_idx;
@@ -585,10 +595,13 @@ bool NvmeTierSupervisor::get_tensor(std::uint64_t incarnation, std::uint64_t ses
                            0)) {
         hdr_mode = slab.data()[offsetof(nvme_codec::Header, mode)];
       }
-      const std::uint64_t t0 = codec_now_ns();
+      const bool timing = __builtin_expect(codec_timing_enabled_, 0);
+      const std::uint64_t t0 = timing ? codec_now_ns() : 0U;
       const bool ok = nvme_codec::decompress(slab.data(), got_len, bytes + offset, chunk_len);
-      const std::uint64_t dec_elapsed = codec_now_ns() - t0;
-      codec_dec_ns_.fetch_add(dec_elapsed, std::memory_order_relaxed);
+      const std::uint64_t dec_elapsed = timing ? (codec_now_ns() - t0) : 0U;
+      if (timing) {
+        codec_dec_ns_.fetch_add(dec_elapsed, std::memory_order_relaxed);
+      }
       if (!ok) {
         return false;
       }
@@ -598,7 +611,9 @@ bool NvmeTierSupervisor::get_tensor(std::uint64_t incarnation, std::uint64_t ses
         entry.gets.fetch_add(1U, std::memory_order_relaxed);
         entry.raw_bytes.fetch_add(chunk_len, std::memory_order_relaxed);
         entry.stored_bytes.fetch_add(got_len, std::memory_order_relaxed);
-        entry.dec_ns.fetch_add(dec_elapsed, std::memory_order_relaxed);
+        if (timing) {
+          entry.dec_ns.fetch_add(dec_elapsed, std::memory_order_relaxed);
+        }
       }
       offset += chunk_len;
       ++chunk_idx;
@@ -620,10 +635,13 @@ bool NvmeTierSupervisor::get_tensor(std::uint64_t incarnation, std::uint64_t ses
         if (__builtin_expect(mode_stats_enabled_ && codec_mode_stats_ != nullptr, 0)) {
           hdr_mode = (bytes + offset)[offsetof(nvme_codec::Header, mode)];
         }
-        const std::uint64_t t0 = codec_now_ns();
+        const bool timing = __builtin_expect(codec_timing_enabled_, 0);
+        const std::uint64_t t0 = timing ? codec_now_ns() : 0U;
         const bool ok = nvme_codec::decompress(bytes + offset, got_len, slab.data(), chunk_len);
-        const std::uint64_t dec_elapsed = codec_now_ns() - t0;
-        codec_dec_ns_.fetch_add(dec_elapsed, std::memory_order_relaxed);
+        const std::uint64_t dec_elapsed = timing ? (codec_now_ns() - t0) : 0U;
+        if (timing) {
+          codec_dec_ns_.fetch_add(dec_elapsed, std::memory_order_relaxed);
+        }
         if (!ok) {
           return false;
         }
@@ -634,7 +652,9 @@ bool NvmeTierSupervisor::get_tensor(std::uint64_t incarnation, std::uint64_t ses
           entry.gets.fetch_add(1U, std::memory_order_relaxed);
           entry.raw_bytes.fetch_add(chunk_len, std::memory_order_relaxed);
           entry.stored_bytes.fetch_add(got_len, std::memory_order_relaxed);
-          entry.dec_ns.fetch_add(dec_elapsed, std::memory_order_relaxed);
+          if (timing) {
+            entry.dec_ns.fetch_add(dec_elapsed, std::memory_order_relaxed);
+          }
         }
       } else {
         return false;

@@ -80,6 +80,7 @@ class NvmeTierSupervisor {
   bool active_ = false;
   bool compress_enabled_ = false;
   bool mode_stats_enabled_ = false;
+  bool codec_timing_enabled_ = false;
   std::unique_ptr<CodecModeStats> codec_mode_stats_;
   std::atomic<std::uint64_t> codec_raw_in_bytes_{0U};
   std::atomic<std::uint64_t> codec_stored_out_bytes_{0U};
