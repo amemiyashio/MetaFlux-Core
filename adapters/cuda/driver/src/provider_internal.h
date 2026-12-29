@@ -368,6 +368,26 @@ typedef struct mf_cuda_launch_scratch {
   uint32_t ctc_nll_bits[128];
 } mf_cuda_launch_scratch;
 
+typedef struct mf_topk_sorted_hint {
+  uint32_t valid;
+  uint32_t context_index;
+  uint32_t context_generation;
+  uint32_t per_thread_default;
+  CUstream stream;
+  uint64_t next_request_after;
+  uint64_t keys_ptr;
+  uint64_t vals_ptr;
+  uint32_t keys_mem_gen;
+  uint32_t vals_mem_gen;
+  uint64_t rows;
+  uint64_t k_dim;
+  uint64_t inner_stride;
+  uint64_t dst_outer_stride;
+  uint32_t dt;
+  uint32_t is_i64;
+  uint32_t largest;
+} mf_topk_sorted_hint;
+
 typedef struct mf_cuda_state {
   atomic_flag lock;
   atomic_uint active_waiters;
@@ -452,6 +472,7 @@ typedef struct mf_cuda_state {
   uint32_t context_gate_bound;
   uint32_t locked_gate_bound;
   uint32_t context_gates[MF_CUDA_OBJECT_CAPACITY];
+  mf_topk_sorted_hint topk_sorted_hint;
 } mf_cuda_state;
 
 typedef struct mf_cuda_tls_default_stream {

@@ -1171,6 +1171,7 @@ CUresult mf_cuda_drain_reference_locked(mf_cuda_reference_kind kind, uint32_t in
 }
 
 CUresult mf_cuda_drain_through_locked(uint64_t request_id) {
+  mf_cuda_global.topk_sorted_hint.valid = UINT32_C(0);
   for (;;) {
     mf_client_completion_v1 completion;
     CUresult completion_result = CUDA_SUCCESS;
