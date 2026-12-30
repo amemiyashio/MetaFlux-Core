@@ -8943,7 +8943,10 @@ std::uint32_t Session::pump_launch_burst(bool& fatal_error) noexcept {
     }
     return slot;
   };
-  auto slot_is_batch_safe = [&](const mf_ring_descriptor_v1* s) noexcept -> bool {
+  auto slot_is_batch_safe = [&](const mf_ring_descriptor_v1* s, Object*& out_mod,
+                                Object*& out_ab) noexcept -> bool {
+    out_mod = nullptr;
+    out_ab = nullptr;
     if (s == nullptr || s->opcode != MF_RING_OPCODE_LAUNCH || s->request_id == 0U ||
         s->target_id == 0U || s->arguments[1] != MF_KERNEL_PRIMARY_ENTRY_ID) {
       return false;
@@ -8954,10 +8957,29 @@ std::uint32_t Session::pump_launch_burst(bool& fatal_error) noexcept {
       return false;
     }
     if (!nvme_tier_enabled_) {
+      if (ab->cached_launch != nullptr) {
+        const CachedLaunchPlan& plan = *ab->cached_launch;
+        if (__builtin_expect(plan.mutation_epoch == objects_mutation_epoch_ &&
+                                 plan.module != nullptr && plan.module->id == s->target_id &&
+                                 plan.module_generation == s->arguments[0] && plan.module->alive &&
+                                 plan.module->runtime_kernel != nullptr &&
+                                 plan.module->runtime_kernel->preferred_backend() ==
+                                     runtime::BackendKind::Vulkan,
+                             1)) {
+          out_mod = plan.module;
+          out_ab = ab;
+          return true;
+        }
+      }
       Object* mod = find(s->target_id);
-      return mod != nullptr && mod->alive && mod->kind == ObjectKind::kModule &&
-             mod->generation == s->arguments[0] && mod->runtime_kernel != nullptr &&
-             mod->runtime_kernel->preferred_backend() == runtime::BackendKind::Vulkan;
+      if (mod != nullptr && mod->alive && mod->kind == ObjectKind::kModule &&
+          mod->generation == s->arguments[0] && mod->runtime_kernel != nullptr &&
+          mod->runtime_kernel->preferred_backend() == runtime::BackendKind::Vulkan) {
+        out_mod = mod;
+        out_ab = ab;
+        return true;
+      }
+      return false;
     }
     // Under NVMe auto-tier, ONLY hold VulkanBatchScope for verified untiered or L1-fast
     // CachedLaunchPlan hits (guaranteed zero alloc/free/register/NVMe/wait inside).
@@ -8965,16 +8987,22 @@ std::uint32_t Session::pump_launch_burst(bool& fatal_error) noexcept {
       return false;
     }
     const CachedLaunchPlan& plan = *ab->cached_launch;
-    return (plan.all_untiered || plan.l1_fast_eligible) &&
-           plan.mutation_epoch == objects_mutation_epoch_ &&
-           plan.module != nullptr && plan.module->id == s->target_id &&
-           plan.module_generation == s->arguments[0] &&
-           plan.module->runtime_kernel != nullptr &&
-           plan.module->runtime_kernel->preferred_backend() == runtime::BackendKind::Vulkan;
+    if ((plan.all_untiered || plan.l1_fast_eligible) &&
+        plan.mutation_epoch == objects_mutation_epoch_ && plan.module != nullptr &&
+        plan.module->id == s->target_id && plan.module_generation == s->arguments[0] &&
+        plan.module->alive && plan.module->runtime_kernel != nullptr &&
+        plan.module->runtime_kernel->preferred_backend() == runtime::BackendKind::Vulkan) {
+      out_mod = plan.module;
+      out_ab = ab;
+      return true;
+    }
+    return false;
   };
 
+  Object* first_mod = nullptr;
+  Object* first_ab = nullptr;
   const mf_ring_descriptor_v1* first = peek_ready_slot();
-  if (!slot_is_batch_safe(first)) {
+  if (!slot_is_batch_safe(first, first_mod, first_ab)) {
     return 0U;
   }
 
@@ -9010,10 +9038,13 @@ std::uint32_t Session::pump_launch_burst(bool& fatal_error) noexcept {
   std::uint32_t launched = 0U;
   constexpr std::uint32_t kConsumeChunkMax = 64U;
   std::array<mf_ring_descriptor_v1, kConsumeChunkMax> cmd_batch;
+  std::array<Object*, kConsumeChunkMax> mod_batch;
+  std::array<Object*, kConsumeChunkMax> ab_batch;
   const std::uint32_t ring_mask = submission_.capacity - UINT32_C(1);
   const bool allow_in_burst_spin =
       (!nvme_tier_enabled_ || (unflushed_l2_launches_ == 0U)) &&
       !(sync_pingpong_streak_ >= 2U && in_flight_launches_.size() <= 1U);
+  bool have_prefetched_first = true;
   {
     ActiveVulkanBatchScope batch_scope(true);
     while (launched < max_burst) {
@@ -9025,12 +9056,18 @@ std::uint32_t Session::pump_launch_burst(bool& fatal_error) noexcept {
       const std::uint32_t rem = static_cast<std::uint32_t>(
           std::min<std::size_t>(max_burst - launched, kConsumeChunkMax));
       std::uint32_t ready_safe = 0U;
+      if (have_prefetched_first && rem > 0U) {
+        have_prefetched_first = false;
+        mod_batch[0] = first_mod;
+        ab_batch[0] = first_ab;
+        ready_safe = 1U;
+      }
       for (; ready_safe < rem; ++ready_safe) {
         const std::uint64_t cand = cur_pos + static_cast<std::uint64_t>(ready_safe);
         const mf_ring_descriptor_v1* s =
             &submission_.descriptors[cand & static_cast<std::uint64_t>(ring_mask)];
         if (__atomic_load_n(&s->sequence, __ATOMIC_ACQUIRE) != cand + UINT64_C(1) ||
-            !slot_is_batch_safe(s)) {
+            !slot_is_batch_safe(s, mod_batch[ready_safe], ab_batch[ready_safe])) {
           break;
         }
       }
@@ -9051,7 +9088,8 @@ std::uint32_t Session::pump_launch_burst(bool& fatal_error) noexcept {
               break;
             }
           }
-          if (next_slot != nullptr && slot_is_batch_safe(next_slot)) {
+          if (next_slot != nullptr && slot_is_batch_safe(next_slot, first_mod, first_ab)) {
+            have_prefetched_first = true;
             continue;
           }
         }
@@ -9077,7 +9115,8 @@ std::uint32_t Session::pump_launch_burst(bool& fatal_error) noexcept {
         std::uint64_t async_ticket = 0U;
         mf_shared_status_v1 cmd_status = MF_SHARED_SYSTEM_ERROR;
         try {
-          cmd_status = process_launch(command, memory_active, async_ticket, scratch_pinned_ids_);
+          cmd_status = process_launch(command, memory_active, async_ticket, scratch_pinned_ids_,
+                                      mod_batch[ci], ab_batch[ci]);
         } catch (const std::bad_alloc&) {
           cmd_status = MF_SHARED_RESOURCE_EXHAUSTED;
           pending_post_launch_prefetch_.valid = false;
@@ -9399,6 +9438,17 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
       }
       if (burst_count > 0U) {
         did_work = true;
+        if (burst_count == 1U && sync_pingpong_streak_ >= 2U && in_flight_launches_.size() == 1U &&
+            gpu_batch_dirty_ && unflushed_l2_launches_ == 0U) {
+          const std::uint64_t pos =
+              __atomic_load_n(&submission_.header->consumer.position, __ATOMIC_RELAXED);
+          const std::uint32_t mask = submission_.capacity - UINT32_C(1);
+          if (__atomic_load_n(
+                  &submission_.descriptors[pos & static_cast<std::uint64_t>(mask)].sequence,
+                  __ATOMIC_ACQUIRE) != pos + UINT64_C(1)) {
+            break;
+          }
+        }
         continue;
       }
       const std::uint32_t noop_count = pump_noop_burst(burst_fatal);
@@ -9458,9 +9508,14 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
               : UINT32_C(8);
       int ctrl_ready = 0;
       pollfd ctrl_poll{.fd = peer_.get(), .events = POLLIN, .revents = 0};
+      const bool pingpong_isolated_fast =
+          (sync_pingpong_streak_ >= 2U && unflushed_l2_launches_ == 0U &&
+           unflushed_async_launches_ == 1U && in_flight_launches_.size() == 1U &&
+           gpu_coalesce_rounds == 0U);
       const bool check_ctrl_now =
-          ctrl_recheck_pending || (gpu_coalesce_rounds == 0U && !did_work) ||
-          ((ctrl_poll_skip++ & 15U) == 0U);
+          !pingpong_isolated_fast &&
+          (ctrl_recheck_pending || (gpu_coalesce_rounds == 0U && !did_work) ||
+           ((ctrl_poll_skip++ & 15U) == 0U));
       if (check_ctrl_now) {
         ctrl_recheck_pending = false;
         do {
@@ -9585,18 +9640,31 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
     }
     if (!in_flight_launches_.empty()) {
       pump_retire_skip_ = 0U;
-      const mf_shared_status_v1 retire_st = retire_completed_gpu_launches(false);
-      if (retire_st == MF_SHARED_SUCCESS) {
-        did_work = true;
-      } else if (retire_st != MF_SHARED_WOULD_BLOCK && retire_st != MF_SHARED_RETRY) {
-        return;
+      const bool pingpong_dual_poll =
+          can_ring_wait && sync_pingpong_streak_ >= 2U && in_flight_launches_.size() == 1U &&
+          in_flight_launches_.front().async_ticket != 0U && in_flight_launches_.front().flushed;
+#if METAFLUX_DAEMON_VULKAN_EXECUTION
+      std::uint32_t fast_target_tl32 = 0U;
+      const bool use_lockfree_fence =
+          pingpong_dual_poll && vulkan_host_fence_ptr_ != nullptr &&
+          backend::vulkan::VulkanExecutionRoute::fast_ticket_timeline_u32(
+              in_flight_launches_.front().async_ticket, fast_target_tl32) &&
+          fast_target_tl32 != 0U && fast_target_tl32 < UINT32_C(0x70000000);
+#else
+      constexpr bool use_lockfree_fence = false;
+#endif
+      if (!use_lockfree_fence) {
+        const mf_shared_status_v1 retire_st = retire_completed_gpu_launches(false);
+        if (retire_st == MF_SHARED_SUCCESS) {
+          did_work = true;
+        } else if (retire_st != MF_SHARED_WOULD_BLOCK && retire_st != MF_SHARED_RETRY) {
+          return;
+        }
       }
       // Low-latency dual-poll for proven single-op sync pingpong: detect either GPU fence
-      // completion OR an incoming ring submission within ~0.5 us instead of spinning 10 us
-      // blind to GPU completion in wait_ring_or_ctrl().
-      if (can_ring_wait && !in_flight_launches_.empty() && sync_pingpong_streak_ >= 2U &&
-          in_flight_launches_.size() == 1U && in_flight_launches_.front().async_ticket != 0U &&
-          in_flight_launches_.front().flushed) {
+      // completion OR an incoming ring submission within ~15 ns instead of locking UniQueue
+      // every 32 pauses or spinning 10 us blind to GPU completion in wait_ring_or_ctrl().
+      if (pingpong_dual_poll && !in_flight_launches_.empty()) {
         const std::uint64_t pos =
             __atomic_load_n(&submission_.header->consumer.position, __ATOMIC_RELAXED);
         const std::uint32_t mask = submission_.capacity - UINT32_C(1);
@@ -9604,34 +9672,102 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
             &submission_.descriptors[pos & static_cast<std::uint64_t>(mask)].sequence;
         const std::uint64_t target_seq = pos + UINT64_C(1);
         bool ring_arrived = false;
-        for (std::uint32_t round = 0U; round < 384U; ++round) {
-          for (std::uint32_t spin = 0U; spin < 32U; ++spin) {
+#if METAFLUX_DAEMON_VULKAN_EXECUTION
+        if (use_lockfree_fence) {
+          const std::uint32_t* const fence_ptr = vulkan_host_fence_ptr_;
+          bool gpu_ready = false;
+          for (std::uint32_t spin = 0U; spin < 12288U; ++spin) {
+            std::uint32_t max_obs = 0U;
+            for (std::uint32_t s = 0U; s < 16U; ++s) {
+              const std::uint32_t v = __atomic_load_n(fence_ptr + s, __ATOMIC_ACQUIRE);
+              if (v > max_obs) {
+                max_obs = v;
+              }
+            }
+            if (__builtin_expect(max_obs >= fast_target_tl32, 0)) {
+              gpu_ready = true;
+              break;
+            }
+            if (__builtin_expect(__atomic_load_n(slot_seq, __ATOMIC_ACQUIRE) == target_seq, 0)) {
+              ring_arrived = true;
+              break;
+            }
 #if defined(__x86_64__) || defined(_M_X64)
             __builtin_ia32_pause();
 #elif defined(__aarch64__)
             __asm__ __volatile__("yield");
 #endif
-            if (__atomic_load_n(slot_seq, __ATOMIC_ACQUIRE) == target_seq) {
-              ring_arrived = true;
-              break;
-            }
           }
           if (ring_arrived) {
             sync_pingpong_streak_ = 0U;
-            break;
+            continue;
           }
-          const mf_shared_status_v1 poll_st = retire_completed_gpu_launches(false);
-          if (poll_st == MF_SHARED_SUCCESS && in_flight_launches_.empty()) {
-            did_work = true;
-            break;
+          if (gpu_ready) {
+            if (!pending_completion_.has_value() && !terminate_after_response_ &&
+                in_flight_launches_.size() == 1U && in_flight_launches_.front().pinned_ids.empty() &&
+                process_admitted()) {
+              const PendingGpuLaunch done_launch = std::move(in_flight_launches_.front());
+              in_flight_launches_.pop_front();
+              const std::uint64_t end_ns = monotonic_time_ns_coarse();
+              const std::uint64_t work_end =
+                  end_ns >= done_launch.work_start_ns ? end_ns : done_launch.work_start_ns;
+              (void)registry_authority_->record_work_batch(
+                  1U, done_launch.work_start_ns, work_end,
+                  done_launch.memory_active ? done_launch.work_start_ns : UINT64_MAX,
+                  done_launch.memory_active);
+              const mf_shared_status_v1 sub_st =
+                  mf_client_ring_try_submit_v1(&completion_, &done_launch.completion);
+              // Overlap UniQueue completed_timeline_ sync with the client's wake-up window.
+              bool synced_done = false;
+              (void)runtime_session_.poll_launch(done_launch.async_ticket, synced_done);
+              if (sub_st == MF_SHARED_SUCCESS) {
+                did_work = true;
+              } else if (sub_st == MF_SHARED_WOULD_BLOCK) {
+                pending_completion_ = done_launch.completion;
+              } else {
+                return;
+              }
+            } else {
+              const mf_shared_status_v1 poll_st = retire_completed_gpu_launches(false);
+              if (poll_st == MF_SHARED_SUCCESS) {
+                did_work = true;
+              } else if (poll_st != MF_SHARED_WOULD_BLOCK && poll_st != MF_SHARED_RETRY) {
+                return;
+              }
+            }
           }
-          if (poll_st != MF_SHARED_SUCCESS && poll_st != MF_SHARED_WOULD_BLOCK &&
-              poll_st != MF_SHARED_RETRY) {
-            return;
+        } else
+#endif
+        {
+          for (std::uint32_t round = 0U; round < 384U; ++round) {
+            for (std::uint32_t spin = 0U; spin < 32U; ++spin) {
+#if defined(__x86_64__) || defined(_M_X64)
+              __builtin_ia32_pause();
+#elif defined(__aarch64__)
+              __asm__ __volatile__("yield");
+#endif
+              if (__atomic_load_n(slot_seq, __ATOMIC_ACQUIRE) == target_seq) {
+                ring_arrived = true;
+                break;
+              }
+            }
+            if (ring_arrived) {
+              sync_pingpong_streak_ = 0U;
+              break;
+            }
+            const mf_shared_status_v1 poll_st = retire_completed_gpu_launches(false);
+            if (poll_st == MF_SHARED_SUCCESS && in_flight_launches_.empty()) {
+              did_work = true;
+              break;
+            }
+            if (poll_st != MF_SHARED_SUCCESS && poll_st != MF_SHARED_WOULD_BLOCK &&
+                poll_st != MF_SHARED_RETRY) {
+              return;
+            }
           }
-        }
-        if (ring_arrived) {
-          continue;
+          if (ring_arrived) {
+            continue;
+          }
         }
       }
     }
@@ -9654,9 +9790,10 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
     if (did_work || has_in_flight) {
       idle_wait_rounds = 0U;
     }
-    if (can_ring_wait && (did_work || has_in_flight) && hot_ring_streak < 32U) {
+    if (can_ring_wait && (did_work || has_in_flight) &&
+        (did_work || hot_ring_streak < 32U)) {
       int hot_ctrl_ready = 0;
-      if ((hot_ring_streak & 7U) == 0U) {
+      if ((hot_ring_streak & 15U) == 0U) {
         pollfd hot_ctrl{.fd = peer_.get(), .events = POLLIN, .revents = 0};
         do {
           hot_ctrl_ready = poll(&hot_ctrl, 1U, 0);

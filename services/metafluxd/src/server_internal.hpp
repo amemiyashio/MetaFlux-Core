@@ -64,6 +64,14 @@
 #define METAFLUX_DAEMON_CDEV_BACKEND 0
 #endif
 
+#ifndef METAFLUX_DAEMON_VULKAN_EXECUTION
+#define METAFLUX_DAEMON_VULKAN_EXECUTION 0
+#endif
+
+#if METAFLUX_DAEMON_VULKAN_EXECUTION
+#include "metaflux/backend/vulkan_worker.hpp"
+#endif
+
 namespace metaflux::service {
 class SharedVulkanRuntime;
 } // namespace metaflux::service
@@ -1627,6 +1635,7 @@ struct Object;
 
 struct CachedLaunchPlan final {
   static constexpr std::size_t kMaxPins = 16U;
+  static constexpr std::size_t kMaxDirectViews = 16U;
   std::uint64_t mutation_epoch = 0U;
   std::uint64_t module_generation = 0U;
   Object* module = nullptr;
@@ -1634,6 +1643,15 @@ struct CachedLaunchPlan final {
   std::uint32_t grid_z = 1U;
   std::uint32_t block_z = 1U;
   std::vector<backend::cpu::Argument> arguments;
+#if METAFLUX_DAEMON_VULKAN_EXECUTION
+  std::shared_ptr<backend::vulkan::VulkanExecutionRoute> vk_route;
+  std::shared_ptr<backend::vulkan::VulkanKernelModule> vk_module;
+  std::uint32_t vk_dispatch_threads = 0U;
+  std::array<std::uint64_t, kMaxDirectViews> vk_scalar_storage{};
+  std::array<backend::vulkan::VulkanLaunchBuffer, kMaxDirectViews> vk_views{};
+  std::uint8_t vk_view_count = 0U;
+  bool vk_direct_ready = false;
+#endif
   std::array<Object*, kMaxPins> pin_objects{};
   std::array<std::uint64_t, kMaxPins> pin_ids{};
   std::array<Object*, kMaxPins> l1_objects{};
@@ -2106,7 +2124,9 @@ private:
   [[nodiscard]] mf_shared_status_v1 process_launch(const mf_ring_descriptor_v1& command,
                                                    bool& memory_active,
                                                    std::uint64_t& out_async_ticket,
-                                                   SmallPinIds& out_pinned_ids);
+                                                   SmallPinIds& out_pinned_ids,
+                                                   Object* pre_module = nullptr,
+                                                   Object* pre_argument_block = nullptr);
   [[nodiscard]] bool process_admitted() const noexcept {
     return process_registered_ && process_admission_ != nullptr &&
            process_admission_->admitted.load(std::memory_order_acquire);
@@ -2211,6 +2231,9 @@ private:
   std::uint32_t unflushed_async_launches_ = 0U;
   std::uint32_t burst_flushes_since_idle_ = 0U;
   std::uint32_t sync_pingpong_streak_ = 0U;
+#if METAFLUX_DAEMON_VULKAN_EXECUTION
+  const std::uint32_t* vulkan_host_fence_ptr_ = nullptr;
+#endif
   bool daemon_async_launch_ = true;
   NvmeTierSupervisor* nvme_supervisor_ = nullptr;
   NvmeTierPolicy nvme_policy_{};

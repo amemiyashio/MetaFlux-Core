@@ -17,6 +17,7 @@
 #if METAFLUX_DAEMON_VULKAN_EXECUTION
 #include "metaflux/backend/vulkan_program.hpp"
 #include "metaflux/backend/vulkan_target.hpp"
+#include "metaflux/backend/vulkan_worker.hpp"
 #endif
 
 namespace metaflux::service {
@@ -37,6 +38,22 @@ struct ScopedVulkanLaunchDimZ final {
 class SharedVulkanRuntime;
 
 #if METAFLUX_DAEMON_VULKAN_EXECUTION
+
+struct LastVulkanAsyncLaunchInfo final {
+  std::shared_ptr<backend::vulkan::VulkanExecutionRoute> route;
+  std::shared_ptr<backend::vulkan::VulkanKernelModule> module;
+  std::uint32_t dispatch_threads = 0U;
+  bool captured = false;
+};
+
+struct ScopedVulkanAsyncLaunchCapture final {
+  LastVulkanAsyncLaunchInfo* prev = nullptr;
+  LastVulkanAsyncLaunchInfo info{};
+  ScopedVulkanAsyncLaunchCapture() noexcept;
+  ~ScopedVulkanAsyncLaunchCapture() noexcept;
+  ScopedVulkanAsyncLaunchCapture(const ScopedVulkanAsyncLaunchCapture&) = delete;
+  ScopedVulkanAsyncLaunchCapture& operator=(const ScopedVulkanAsyncLaunchCapture&) = delete;
+};
 
 struct SpirvDiskCacheOptions final {
   std::filesystem::path cache_dir{};

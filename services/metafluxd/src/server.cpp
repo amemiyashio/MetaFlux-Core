@@ -92,7 +92,9 @@ Session::Session(UniqueFd peer, ucred credentials, std::shared_ptr<CpuExecutionE
 mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command,
                                             bool& memory_active,
                                             std::uint64_t& out_async_ticket,
-                                            SmallPinIds& out_pinned_ids) {
+                                            SmallPinIds& out_pinned_ids,
+                                            Object* pre_module,
+                                            Object* pre_argument_block) {
   out_async_ticket = 0U;
   out_pinned_ids.clear();
   last_launch_writes_host_memory_ = false;
@@ -109,17 +111,23 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
     pending_post_launch_prefetch_.group_sig = 0U;
     pending_post_launch_prefetch_.deferred_refs.clear();
   }
-  Object* module = nullptr;
-  Object* argument_block = nullptr;
-  if (resolve(command.target_id, command.arguments[0], ObjectKind::kModule, module) !=
-          MF_SHARED_SUCCESS ||
-      resolve(command.arguments[2], command.arguments[3], ObjectKind::kArgumentBlock,
-              argument_block) != MF_SHARED_SUCCESS) {
-    return MF_SHARED_STALE_HANDLE;
+  Object* module = pre_module;
+  Object* argument_block = pre_argument_block;
+  if (__builtin_expect(module == nullptr, 0)) {
+    if (resolve(command.target_id, command.arguments[0], ObjectKind::kModule, module) !=
+        MF_SHARED_SUCCESS) {
+      return MF_SHARED_STALE_HANDLE;
+    }
+  }
+  if (__builtin_expect(argument_block == nullptr, 0)) {
+    if (resolve(command.arguments[2], command.arguments[3], ObjectKind::kArgumentBlock,
+                argument_block) != MF_SHARED_SUCCESS) {
+      return MF_SHARED_STALE_HANDLE;
+    }
   }
   const mf_bda_table_header_v1* bda_header = nullptr;
   const mf_bda_table_entry_v1* bda_entries = nullptr;
-  if (command.arguments[1] != MF_KERNEL_PRIMARY_ENTRY_ID) {
+  if (__builtin_expect(command.arguments[1] != MF_KERNEL_PRIMARY_ENTRY_ID, 0)) {
     return MF_SHARED_INVALID_ARGUMENT;
   }
   if (__builtin_expect(daemon_async_launch_ && argument_block->cached_launch != nullptr, 1)) {
@@ -154,6 +162,33 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
         ++plan.pin_objects[i]->tier_pin_count;
         out_pinned_ids.push_back(plan.pin_ids[i]);
       }
+#if METAFLUX_DAEMON_VULKAN_EXECUTION
+      if (__builtin_expect(plan.vk_direct_ready && plan.vk_route != nullptr &&
+                               plan.vk_module != nullptr,
+                           1)) {
+        backend::vulkan::VulkanAsyncTicket ticket{};
+        std::string vk_diag;
+        if (__builtin_expect(
+                plan.vk_route->submit_async(
+                    *plan.vk_module,
+                    std::span<const backend::vulkan::VulkanLaunchBuffer>(plan.vk_views.data(),
+                                                                         plan.vk_view_count),
+                    plan.vk_dispatch_threads, 0U, ticket, vk_diag, plan.dimensions.grid_y,
+                    plan.grid_z),
+                1)) {
+          memory_active = true;
+          out_async_ticket = ticket.event_handle;
+          gpu_batch_dirty_ = true;
+          ++tier_stats_.async_launches;
+          ++unflushed_async_launches_;
+          if (__builtin_expect(trace_execution_, 0)) {
+            emit_execution_trace(runtime::BackendKind::Vulkan, "vulkan-native", command,
+                                 module->kernel_operation);
+          }
+          return MF_SHARED_SUCCESS;
+        }
+      }
+#endif
       const ScopedVulkanLaunchDimZ dim_z_scope(plan.grid_z, plan.block_z);
       const auto result = runtime_session_.launch_async(
           *module->runtime_kernel, plan.arguments, plan.dimensions, std::stop_token{},
@@ -902,6 +937,9 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
     return MF_SHARED_STALE_HANDLE;
   }
   const ScopedVulkanLaunchDimZ dim_z_scope(grid_z, block_z);
+#if METAFLUX_DAEMON_VULKAN_EXECUTION
+  ScopedVulkanAsyncLaunchCapture vk_capture;
+#endif
   const auto result =
       try_async
           ? (launch_bda_patches_.empty()
@@ -912,6 +950,12 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
                        launch_bda_patches_, async_mode))
           : runtime_session_.launch(*module->runtime_kernel, arguments, dimensions,
                                     process_stop_token());
+#if METAFLUX_DAEMON_VULKAN_EXECUTION
+  if (vk_capture.info.captured && vk_capture.info.route != nullptr &&
+      vulkan_host_fence_ptr_ == nullptr) {
+    vulkan_host_fence_ptr_ = vk_capture.info.route->host_fence_ptr();
+  }
+#endif
   if ((grid_z > 1U || block_z > 1U) && result.ok() &&
       result.backend != runtime::BackendKind::Vulkan) {
     return MF_SHARED_NOT_SUPPORTED;
@@ -1059,6 +1103,63 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
         plan.writes_host_memory = last_launch_writes_host_memory_;
         plan.all_untiered = all_untiered_buffers;
         plan.l1_fast_eligible = (!nvme_tier_enabled_ || all_untiered_buffers || nvme_fast_l1_only);
+#if METAFLUX_DAEMON_VULKAN_EXECUTION
+        plan.vk_direct_ready = false;
+        plan.vk_route.reset();
+        plan.vk_module.reset();
+        plan.vk_dispatch_threads = 0U;
+        plan.vk_view_count = 0U;
+        if (vk_capture.info.captured && vk_capture.info.route != nullptr &&
+            vk_capture.info.module != nullptr &&
+            plan.arguments.size() <= CachedLaunchPlan::kMaxDirectViews) {
+          bool all_direct = true;
+          for (std::size_t vi = 0U; vi < plan.arguments.size(); ++vi) {
+            const auto& arg = plan.arguments[vi];
+            if (const auto* buf = std::get_if<backend::cpu::BufferArgument>(&arg)) {
+              plan.vk_views[vi] = backend::vulkan::VulkanLaunchBuffer{
+                  reinterpret_cast<std::byte*>(buf->words.data()),
+                  buf->words.size_bytes(),
+                  buf->writable,
+                  0,
+              };
+            } else if (const auto* u32v = std::get_if<std::uint32_t>(&arg)) {
+              plan.vk_scalar_storage[vi] = static_cast<std::uint64_t>(*u32v);
+              plan.vk_views[vi] = backend::vulkan::VulkanLaunchBuffer{
+                  reinterpret_cast<std::byte*>(&plan.vk_scalar_storage[vi]),
+                  sizeof(std::uint32_t),
+                  false,
+                  0,
+              };
+            } else if (const auto* f32v = std::get_if<backend::cpu::Float32Argument>(&arg)) {
+              plan.vk_scalar_storage[vi] = static_cast<std::uint64_t>(f32v->bits);
+              plan.vk_views[vi] = backend::vulkan::VulkanLaunchBuffer{
+                  reinterpret_cast<std::byte*>(&plan.vk_scalar_storage[vi]),
+                  sizeof(std::uint32_t),
+                  false,
+                  0,
+              };
+            } else if (const auto* f64v = std::get_if<backend::cpu::Float64Argument>(&arg)) {
+              plan.vk_scalar_storage[vi] = f64v->bits;
+              plan.vk_views[vi] = backend::vulkan::VulkanLaunchBuffer{
+                  reinterpret_cast<std::byte*>(&plan.vk_scalar_storage[vi]),
+                  sizeof(std::uint64_t),
+                  false,
+                  0,
+              };
+            } else {
+              all_direct = false;
+              break;
+            }
+          }
+          if (all_direct) {
+            plan.vk_route = vk_capture.info.route;
+            plan.vk_module = vk_capture.info.module;
+            plan.vk_dispatch_threads = vk_capture.info.dispatch_threads;
+            plan.vk_view_count = static_cast<std::uint8_t>(plan.arguments.size());
+            plan.vk_direct_ready = true;
+          }
+        }
+#endif
       }
     }
     if (!launch_bda_patches_.empty()) {

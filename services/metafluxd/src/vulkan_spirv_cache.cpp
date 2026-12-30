@@ -40,6 +40,7 @@ thread_local std::uint32_t g_tls_launch_grid_z = 1U;
 thread_local std::uint32_t g_tls_launch_block_z = 1U;
 
 #if METAFLUX_DAEMON_VULKAN_EXECUTION
+thread_local LastVulkanAsyncLaunchInfo* g_tls_async_launch_capture = nullptr;
 [[nodiscard]] inline std::uint32_t active_launch_grid_z() noexcept { return g_tls_launch_grid_z; }
 [[nodiscard]] inline std::uint32_t active_launch_block_z() noexcept { return g_tls_launch_block_z; }
 #endif
@@ -63,6 +64,17 @@ ScopedVulkanLaunchDimZ::~ScopedVulkanLaunchDimZ() noexcept {
     g_tls_launch_block_z = prev_block_z;
   }
 }
+
+#if METAFLUX_DAEMON_VULKAN_EXECUTION
+ScopedVulkanAsyncLaunchCapture::ScopedVulkanAsyncLaunchCapture() noexcept
+    : prev(g_tls_async_launch_capture) {
+  g_tls_async_launch_capture = &info;
+}
+
+ScopedVulkanAsyncLaunchCapture::~ScopedVulkanAsyncLaunchCapture() noexcept {
+  g_tls_async_launch_capture = prev;
+}
+#endif
 
 #if METAFLUX_DAEMON_VULKAN_EXECUTION
 struct SharedVulkanRuntime::Impl final {
@@ -725,6 +737,12 @@ public:
       backend::vulkan::VulkanAsyncTicket ticket{};
       if (route_->submit_async(*module_, launch_views, dispatch_threads, launch_flags, ticket,
                                result.diagnostic, grid_y, grid_z)) {
+        if (__builtin_expect(g_tls_async_launch_capture != nullptr && launch_flags == 0U, 0)) {
+          g_tls_async_launch_capture->route = route_;
+          g_tls_async_launch_capture->module = module_;
+          g_tls_async_launch_capture->dispatch_threads = dispatch_threads;
+          g_tls_async_launch_capture->captured = true;
+        }
         result.async_ticket = ticket.event_handle;
         result.status = MF_SHARED_SUCCESS;
         result.memory_active = true;
