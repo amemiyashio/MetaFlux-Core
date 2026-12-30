@@ -408,6 +408,7 @@ void UniQueue::destroy_handles() noexcept {
   }
   pending_wait_count_ = 0U;
   pending_graph_count_ = 0U;
+  fence_slot_submitted_.fill(0U);
   queue_ = VK_NULL_HANDLE;
 }
 
@@ -415,7 +416,7 @@ mf_backend_status_v1 UniQueue::init_host_fence_buffer_locked() noexcept {
   const VkDevice dev = device_.handle();
   const auto& d = device_.ddisp();
   const auto& info = device_.info();
-  if (d.cmd_fill_buffer == nullptr) {
+  if (d.cmd_fill_buffer == nullptr && !device_.uses_buffer_marker()) {
     return MF_BACKEND_SUCCESS;
   }
 
@@ -510,6 +511,7 @@ mf_backend_status_v1 UniQueue::initialize(QueueKind kind) noexcept {
 
   ddisp_ = &device_.ddisp();
   uses_push_descriptor_ = device_.uses_push_descriptor();
+  uses_buffer_marker_ = device_.uses_buffer_marker();
   push_constant_limit_ = device_.push_constant_limit();
   if (kind == QueueKind::Transfer && device_.has_dedicated_transfer_queue()) {
     queue_ = device_.transfer_queue();
@@ -599,6 +601,21 @@ void UniQueue::flush_committed_to_device_locked() noexcept {
 
 void UniQueue::update_completed_from_host_fence_locked() noexcept {
   if (fence_mapped_ == nullptr) {
+    return;
+  }
+  if (uses_buffer_marker_) {
+    std::uint64_t max_done = completed_timeline_;
+    for (std::uint32_t s = 0U; s < kCommandRingSlots; ++s) {
+      const std::uint64_t sub = fence_slot_submitted_[s];
+      if (sub > max_done) {
+        const std::uint32_t obs =
+            std::atomic_ref<std::uint32_t>(fence_mapped_[s]).load(std::memory_order_acquire);
+        if (obs == static_cast<std::uint32_t>(sub)) {
+          max_done = sub;
+        }
+      }
+    }
+    completed_timeline_ = max_done;
     return;
   }
   const std::uint32_t observed32 =
@@ -772,15 +789,8 @@ mf_backend_status_v1 UniQueue::prepare_active_slot_locked(std::uint64_t timeline
       return MF_BACKEND_INTERNAL_ERROR;
     }
   }
-  const VkResult rcb_res = d.reset_command_buffer(slot.cmd, 0U);
-  if (rcb_res != VK_SUCCESS) {
-    std::fprintf(stderr,
-                 "vulkan-uni: prepare_active_slot reset_command_buffer failed vk=%d slot=%u tl=%llu\n",
-                 static_cast<int>(rcb_res), active_slot_,
-                 static_cast<unsigned long long>(timeline_value));
-    return MF_BACKEND_INTERNAL_ERROR;
-  }
-
+  // command_pool_ is created with VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, so
+  // vkBeginCommandBuffer implicitly resets slot.cmd in a single driver call.
   VkCommandBufferBeginInfo begin{};
   begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
   begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -858,12 +868,19 @@ void UniQueue::emit_intra_batch_barrier_locked(VkCommandBuffer cmd,
 }
 
 bool UniQueue::emit_batch_epilogue_locked(VkCommandBuffer cmd, std::uint64_t timeline_value,
-                                          bool need_host_visibility) noexcept {
+                                          bool need_host_visibility, bool has_pending_transfer,
+                                          std::uint32_t fence_slot) noexcept {
   const auto& d = device_.ddisp();
   const bool flush_to_host = need_host_visibility;
+  const std::uint32_t marker_val = static_cast<std::uint32_t>(timeline_value);
+  const bool has_marker_fence =
+      flush_to_host && uses_buffer_marker_ && marker_val != 0U &&
+      (fence_buffer_ != VK_NULL_HANDLE && fence_mapped_ != nullptr &&
+       d.cmd_write_buffer_marker2_amd != nullptr);
   const bool has_fill_fence =
-      flush_to_host && (fence_buffer_ != VK_NULL_HANDLE && fence_mapped_ != nullptr &&
-                        d.cmd_fill_buffer != nullptr);
+      !has_marker_fence && !uses_buffer_marker_ && flush_to_host &&
+      (fence_buffer_ != VK_NULL_HANDLE && fence_mapped_ != nullptr &&
+       d.cmd_fill_buffer != nullptr);
 
   VkMemoryBarrier2 barrier{};
   barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
@@ -872,6 +889,12 @@ bool UniQueue::emit_batch_epilogue_locked(VkCommandBuffer cmd, std::uint64_t tim
     barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
     barrier.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
     barrier.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+  } else if (!has_pending_transfer) {
+    barrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    barrier.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
+    barrier.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT;
+    barrier.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT |
+                            VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
   } else {
     barrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT;
     barrier.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
@@ -893,6 +916,22 @@ bool UniQueue::emit_batch_epilogue_locked(VkCommandBuffer cmd, std::uint64_t tim
   dep.memoryBarrierCount = 1U;
   dep.pMemoryBarriers = &barrier;
   d.cmd_pipeline_barrier2(cmd, &dep);
+
+  if (has_marker_fence) {
+    // Hardware EOP RELEASE_MEM marker write on AMD RADV into a per-command-slot disjoint 4-byte
+    // offset (kCommandRingSlots * 4 = 64 B = 1 cache line). Slot reuse waits on timeline_sem_
+    // in prepare_active_slot_locked(), guaranteeing zero WAW hazards with zero extra barriers.
+    const VkPipelineStageFlags2 marker_stage =
+        is_transfer_only_
+            ? VK_PIPELINE_STAGE_2_COPY_BIT
+            : (has_pending_transfer ? (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                                       VK_PIPELINE_STAGE_2_COPY_BIT)
+                                    : VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+    const VkDeviceSize slot_offset =
+        static_cast<VkDeviceSize>(fence_slot % kCommandRingSlots) * sizeof(std::uint32_t);
+    d.cmd_write_buffer_marker2_amd(cmd, marker_stage, fence_buffer_, slot_offset, marker_val);
+    return true;
+  }
 
   if (has_fill_fence) {
     d.cmd_fill_buffer(cmd, fence_buffer_, 0U, 4U, static_cast<std::uint32_t>(timeline_value));
@@ -943,7 +982,8 @@ mf_backend_status_v1 UniQueue::flush_pending_graphs_locked(bool need_host_visibi
 
   auto& slot = slots_[active_slot_];
   const auto& d = device_.ddisp();
-  const bool wrote_host_fence = emit_batch_epilogue_locked(slot.cmd, seq, need_host_visibility);
+  const bool wrote_host_fence =
+      emit_batch_epilogue_locked(slot.cmd, seq, need_host_visibility, true, active_slot_);
   const VkResult end_res = d.end_command_buffer(slot.cmd);
   if (end_res != VK_SUCCESS) {
     std::fprintf(stderr,
@@ -1011,6 +1051,7 @@ mf_backend_status_v1 UniQueue::flush_pending_graphs_locked(bool need_host_visibi
     dirty_host_timeline_ = 0U;
     if (wrote_host_fence) {
       fence_submitted_timeline_ = seq;
+      fence_slot_submitted_[active_slot_] = seq;
     }
   } else {
     dirty_host_timeline_ = seq;
@@ -1036,8 +1077,9 @@ mf_backend_status_v1 UniQueue::flush_locked(bool need_host_visibility) noexcept 
     slot.open_scope_idx = -1;
   }
   const auto& d = device_.ddisp();
-  const bool wrote_host_fence =
-      emit_batch_epilogue_locked(slot.cmd, slot.pending_timeline, need_host_visibility);
+  const bool wrote_host_fence = emit_batch_epilogue_locked(
+      slot.cmd, slot.pending_timeline, need_host_visibility, slot.has_pending_transfer,
+      active_slot_);
   const VkResult end_res = d.end_command_buffer(slot.cmd);
   if (end_res != VK_SUCCESS) {
     std::fprintf(stderr,
@@ -1101,6 +1143,7 @@ mf_backend_status_v1 UniQueue::flush_locked(bool need_host_visibility) noexcept 
     dirty_host_timeline_ = 0U;
     if (wrote_host_fence) {
       fence_submitted_timeline_ = slot.pending_timeline;
+      fence_slot_submitted_[active_slot_] = slot.pending_timeline;
     }
   } else {
     dirty_host_timeline_ = slot.pending_timeline;

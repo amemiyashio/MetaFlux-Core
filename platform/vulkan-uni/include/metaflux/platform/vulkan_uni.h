@@ -137,6 +137,9 @@ mf_backend_status_v1 mf_platform_vulkan_uni_wait_timeline_v1(void* resolved_queu
 mf_backend_status_v1 mf_platform_vulkan_uni_flush_resolved_queue_v1(void* resolved_queue);
 mf_backend_status_v1 mf_platform_vulkan_uni_sync_resolved_queue_v1(void* resolved_queue,
                                                                    uint64_t timeout_ns);
+/* Returns pointer to the permanently mapped 32-bit host-coherent monotonic timeline
+ * completion counter written by the GPU at batch epilogue, or NULL if unavailable. */
+const uint32_t* mf_platform_vulkan_uni_host_fence_ptr_v1(void* resolved_queue);
 
 #ifdef __cplusplus
 }

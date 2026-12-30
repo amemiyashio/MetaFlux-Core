@@ -204,6 +204,7 @@ void UniInstance::enumerate_and_rank_devices() noexcept {
     const bool has_push_desc_ext = has_extension(exts, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
     const bool has_ext_host_mem = has_extension(exts, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
     const bool has_ext_mem_fd = has_extension(exts, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
+    const bool has_buffer_marker_ext = has_extension(exts, VK_AMD_BUFFER_MARKER_EXTENSION_NAME);
     const bool has_drm_ext = has_extension(exts, VK_EXT_PHYSICAL_DEVICE_DRM_EXTENSION_NAME);
     const bool has_pci_bus_ext = has_extension(exts, VK_EXT_PCI_BUS_INFO_EXTENSION_NAME);
 
@@ -402,6 +403,7 @@ void UniInstance::enumerate_and_rank_devices() noexcept {
     info.feat_push_descriptor = has_push_desc_ext;
     info.feat_ext_host_memory = has_ext_host_mem;
     info.feat_ext_memory_fd = has_ext_mem_fd;
+    info.feat_buffer_marker = has_buffer_marker_ext;
     if (has_drm_ext) {
       info.has_drm_props = true;
       if (drm_props.hasRender == VK_TRUE) {
@@ -665,6 +667,12 @@ mf_backend_status_v1 UniDevice::initialize() noexcept {
     if (info_.feat_ext_memory_fd) {
       enabled_exts.push_back(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
     }
+    const char* marker_env = std::getenv("METAFLUX_VULKAN_UNI_BUFFER_MARKER");
+    const bool allow_buffer_marker =
+        info_.feat_buffer_marker && (marker_env == nullptr || marker_env[0] != '0');
+    if (allow_buffer_marker) {
+      enabled_exts.push_back(VK_AMD_BUFFER_MARKER_EXTENSION_NAME);
+    }
 
     VkDeviceCreateInfo dev_info{};
     dev_info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -687,7 +695,8 @@ mf_backend_status_v1 UniDevice::initialize() noexcept {
     if (!instance_->loader().load_device_dispatch(instance_->idisp(), device_,
                                                   info_.feat_push_descriptor,
                                                   info_.feat_ext_host_memory,
-                                                  info_.feat_ext_memory_fd, ddisp_)) {
+                                                  info_.feat_ext_memory_fd, allow_buffer_marker,
+                                                  ddisp_)) {
       destroy_handles();
       return MF_BACKEND_INTERNAL_ERROR;
     }
@@ -697,6 +706,7 @@ mf_backend_status_v1 UniDevice::initialize() noexcept {
     uses_ext_host_memory_ =
         info_.feat_ext_host_memory && (ddisp_.get_memory_host_pointer_properties_ext != nullptr);
     uses_ext_memory_fd_ = info_.feat_ext_memory_fd && (ddisp_.get_memory_fd_khr != nullptr);
+    uses_buffer_marker_ = allow_buffer_marker && (ddisp_.cmd_write_buffer_marker2_amd != nullptr);
 
     for (std::uint32_t q = 0U; q < compute_queue_count_; ++q) {
       ddisp_.get_device_queue(device_, info_.compute_family_index, q, &compute_queues_[q]);

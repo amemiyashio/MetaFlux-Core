@@ -67,6 +67,7 @@ struct PhysicalDeviceInfo {
   bool feat_push_descriptor = false;
   bool feat_ext_host_memory = false;
   bool feat_ext_memory_fd = false;
+  bool feat_buffer_marker = false;
 
   // Optional Linux DRM / PCI bus identity for exact model-scoped power control
   bool has_drm_props = false;
@@ -136,6 +137,7 @@ public:
   [[nodiscard]] bool uses_push_descriptor() const noexcept { return uses_push_descriptor_; }
   [[nodiscard]] bool uses_ext_host_memory() const noexcept { return uses_ext_host_memory_; }
   [[nodiscard]] bool uses_ext_memory_fd() const noexcept { return uses_ext_memory_fd_; }
+  [[nodiscard]] bool uses_buffer_marker() const noexcept { return uses_buffer_marker_; }
 
   void mark_pipeline_cache_dirty() noexcept {
     pipeline_cache_dirty_.store(true, std::memory_order_relaxed);
@@ -177,6 +179,7 @@ private:
   bool uses_push_descriptor_ = false;
   bool uses_ext_host_memory_ = false;
   bool uses_ext_memory_fd_ = false;
+  bool uses_buffer_marker_ = false;
 };
 
 } // namespace metaflux::platform::vulkan_uni

@@ -2809,3 +2809,10 @@ extern "C" mf_backend_status_v1 mf_platform_vulkan_uni_sync_resolved_queue_v1(
   }
   return static_cast<vu::UniQueue*>(resolved_queue)->synchronize(timeout_ns);
 }
+
+extern "C" const std::uint32_t* mf_platform_vulkan_uni_host_fence_ptr_v1(void* resolved_queue) {
+  if (resolved_queue == nullptr) {
+    return nullptr;
+  }
+  return static_cast<vu::UniQueue*>(resolved_queue)->host_fence_ptr();
+}

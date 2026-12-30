@@ -97,6 +97,8 @@ struct VkDeviceDispatch {
   PFN_vkGetMemoryHostPointerPropertiesEXT get_memory_host_pointer_properties_ext = nullptr;
   // Optional VK_KHR_external_memory_fd
   PFN_vkGetMemoryFdKHR get_memory_fd_khr = nullptr;
+  // Optional VK_AMD_buffer_marker (Synchronization2 EOP hardware marker write)
+  PFN_vkCmdWriteBufferMarker2AMD cmd_write_buffer_marker2_amd = nullptr;
 };
 
 class VkLoader final {
@@ -120,7 +122,7 @@ public:
                                             VkInstanceDispatch& out) const noexcept;
   [[nodiscard]] bool load_device_dispatch(const VkInstanceDispatch& idisp, VkDevice device,
                                           bool has_push_descriptor, bool has_ext_host_memory,
-                                          bool has_ext_memory_fd,
+                                          bool has_ext_memory_fd, bool has_buffer_marker,
                                           VkDeviceDispatch& out) const noexcept;
 
 private:

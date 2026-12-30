@@ -128,6 +128,7 @@ public:
 
   [[nodiscard]] mf_backend_status_v1 initialize(QueueKind kind = QueueKind::Compute) noexcept;
   [[nodiscard]] bool is_transfer_only() const noexcept { return is_transfer_only_; }
+  [[nodiscard]] const std::uint32_t* host_fence_ptr() const noexcept { return fence_mapped_; }
 
   [[nodiscard]] [[gnu::visibility("hidden")]] mf_backend_status_v1
   record_dispatch(const UniPipeline& pipeline, const mf_backend_launch_v1& launch,
@@ -297,7 +298,9 @@ private:
   void flush_committed_to_device_locked() noexcept;
   void emit_intra_batch_barrier_locked(VkCommandBuffer cmd, bool include_transfer = true) noexcept;
   [[nodiscard]] bool emit_batch_epilogue_locked(VkCommandBuffer cmd, std::uint64_t timeline_value,
-                                                bool need_host_visibility) noexcept;
+                                                bool need_host_visibility,
+                                                bool has_pending_transfer = true,
+                                                std::uint32_t fence_slot = 0U) noexcept;
   [[gnu::noinline]] [[nodiscard]] mf_backend_status_v1 record_dispatch_capturing_locked(
       const UniPipeline& pipeline, const mf_backend_launch_v1& launch, bool is_bda,
       bool barrier_all, bool no_barrier, const HazardRange* op_reads, std::uint32_t op_read_count,
@@ -330,6 +333,7 @@ private:
   std::uint32_t pending_graph_count_ = 0U;
   bool is_transfer_only_ = false;
   bool uses_push_descriptor_ = false;
+  bool uses_buffer_marker_ = false;
   bool capturing_ = false;
   bool force_barrier_ = false;
   std::uint64_t last_recorded_timeline_ = 0U;
@@ -343,10 +347,12 @@ private:
   VkSemaphore timeline_sem_ = VK_NULL_HANDLE;
   std::array<CommandSlot, kCommandRingSlots> slots_{};
 
-  // Zero-syscall user-space completion counter written by GPU vkCmdFillBuffer.
+  // Zero-syscall user-space completion counters (16 disjoint 4-byte slots in 1 cache line for
+  // VK_AMD_buffer_marker so consecutive submissions have zero WAW barrier overhead).
   VkBuffer fence_buffer_ = VK_NULL_HANDLE;
   VkDeviceMemory fence_memory_ = VK_NULL_HANDLE;
   std::uint32_t* fence_mapped_ = nullptr;
+  std::array<std::uint64_t, kCommandRingSlots> fence_slot_submitted_{};
 
   // Coalesced pending graph replays (up to 64 graphs submitted in ONE vkQueueSubmit2!).
   std::array<VkCommandBuffer, kMaxCoalescedGraphs> pending_graphs_{};
