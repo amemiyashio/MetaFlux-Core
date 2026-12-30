@@ -48,6 +48,10 @@ const mf_backend_api_v1* mf_platform_vulkan_uni_get_api_v1(void);
 uint64_t mf_platform_vulkan_uni_min_ssbo_offset_alignment_v1(
     mf_backend_instance_v1 instance, uint32_t device_index);
 
+/* Queries VkPhysicalDeviceLimits::maxComputeWorkGroupCount[0..2] for device_index. */
+mf_backend_status_v1 mf_platform_vulkan_uni_max_workgroup_count_v1(
+    mf_backend_instance_v1 instance, uint32_t device_index, uint32_t out_counts[3]);
+
 /* Immutable device-buffer descriptor for zero-lookup direct compute dispatch. */
 typedef struct mf_vulkan_uni_mem_desc_v1 {
   uint64_t vk_buffer;

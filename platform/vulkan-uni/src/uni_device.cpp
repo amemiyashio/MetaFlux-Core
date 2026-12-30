@@ -319,6 +319,10 @@ void UniInstance::enumerate_and_rank_devices() noexcept {
     info.non_coherent_atom_size = std::max<VkDeviceSize>(p.limits.nonCoherentAtomSize, 1U);
     info.min_storage_buffer_offset_alignment =
         std::max<VkDeviceSize>(p.limits.minStorageBufferOffsetAlignment, 1U);
+    info.max_compute_workgroup_count = {
+        std::max<std::uint32_t>(p.limits.maxComputeWorkGroupCount[0], 1U),
+        std::max<std::uint32_t>(p.limits.maxComputeWorkGroupCount[1], 1U),
+        std::max<std::uint32_t>(p.limits.maxComputeWorkGroupCount[2], 1U)};
     if (has_ext_host_mem && ext_host_props.minImportedHostPointerAlignment > 0U) {
       info.min_imported_host_pointer_alignment = ext_host_props.minImportedHostPointerAlignment;
     }

@@ -294,6 +294,7 @@ UniQueue::UniQueue(UniDevice& device) : device_(device) {
   ssbo_offset_align_ = std::max<VkDeviceSize>(1U, device_.info().min_storage_buffer_offset_alignment);
   ssbo_offset_align_pow2_ = (ssbo_offset_align_ & (ssbo_offset_align_ - 1U)) == 0U;
   ssbo_offset_align_mask_ = ssbo_offset_align_ - 1U;
+  max_wg_count_ = device_.info().max_compute_workgroup_count;
 }
 
 void UniQueue::apply_power_runtime_hints(std::uint32_t wait_policy, std::uint32_t spin_us,
@@ -1307,6 +1308,12 @@ mf_backend_status_v1 UniQueue::record_dispatch(
   if (__builtin_expect(is_transfer_only_, 0)) {
     return MF_BACKEND_UNSUPPORTED;
   }
+  if (__builtin_expect(launch.grid[0] == 0U || launch.grid[1] == 0U || launch.grid[2] == 0U ||
+                           launch.grid[0] > max_wg_count_[0] || launch.grid[1] > max_wg_count_[1] ||
+                           launch.grid[2] > max_wg_count_[2],
+                       0)) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
   std::lock_guard lock(mutex_);
   const std::size_t arg_count =
       static_cast<std::size_t>(launch.argument_size / kPackedArgRecordSize);
@@ -1621,7 +1628,12 @@ mf_backend_status_v1 UniQueue::record_dispatch_fast_locked(
   }
   const std::uint32_t ssbo_count = dispatch.ssbo_count;
   const std::uint32_t push_size = dispatch.push_size;
-  if (__builtin_expect(ssbo_count > kMaxSsboBindings || push_size > push_constant_limit_, 0)) {
+  if (__builtin_expect(ssbo_count > kMaxSsboBindings || push_size > push_constant_limit_ ||
+                           dispatch.grid[0] == 0U || dispatch.grid[1] == 0U ||
+                           dispatch.grid[2] == 0U || dispatch.grid[0] > max_wg_count_[0] ||
+                           dispatch.grid[1] > max_wg_count_[1] ||
+                           dispatch.grid[2] > max_wg_count_[2],
+                       0)) {
     return MF_BACKEND_INVALID_ARGUMENT;
   }
   const bool is_bda = (pipeline.mode() == MF_VULKAN_UNI_MODE_BDA_PUSH_CONST);
@@ -1788,7 +1800,9 @@ mf_backend_status_v1 UniQueue::record_dispatch_batch_fast(
       const auto* pl = static_cast<const UniPipeline*>(items[i].resolved_pipeline);
       const auto& disp = items[i].dispatch;
       if (__builtin_expect(pl == nullptr || disp.grid[0] == 0U || disp.grid[1] == 0U ||
-                               disp.grid[2] == 0U || disp.ssbo_count > kMaxSsboBindings ||
+                               disp.grid[2] == 0U || disp.grid[0] > max_wg_count_[0] ||
+                               disp.grid[1] > max_wg_count_[1] || disp.grid[2] > max_wg_count_[2] ||
+                               disp.ssbo_count > kMaxSsboBindings ||
                                disp.push_size > push_constant_limit_,
                            0)) {
         return MF_BACKEND_INVALID_ARGUMENT;
@@ -1837,7 +1851,9 @@ mf_backend_status_v1 UniQueue::record_dispatch_batch_fast(
     const std::uint32_t ssbo_count = disp.ssbo_count;
     const std::uint32_t push_size = disp.push_size;
     if (__builtin_expect(pl == nullptr || disp.grid[0] == 0U || disp.grid[1] == 0U ||
-                             disp.grid[2] == 0U || ssbo_count > kMaxSsboBindings ||
+                             disp.grid[2] == 0U || disp.grid[0] > max_wg_count_[0] ||
+                             disp.grid[1] > max_wg_count_[1] || disp.grid[2] > max_wg_count_[2] ||
+                             ssbo_count > kMaxSsboBindings ||
                              push_size > pc_limit,
                          0)) {
       if (batch_committed > 0U) {
@@ -1973,7 +1989,8 @@ mf_backend_status_v1 UniQueue::record_raw_bda_dispatch(const UniPipeline& pipeli
   if (is_transfer_only_) {
     return MF_BACKEND_UNSUPPORTED;
   }
-  if (pipeline.mode() != MF_VULKAN_UNI_MODE_BDA_PUSH_CONST || gx == 0U || gy == 0U || gz == 0U) {
+  if (pipeline.mode() != MF_VULKAN_UNI_MODE_BDA_PUSH_CONST || gx == 0U || gy == 0U || gz == 0U ||
+      gx > max_wg_count_[0] || gy > max_wg_count_[1] || gz > max_wg_count_[2]) {
     return MF_BACKEND_INVALID_ARGUMENT;
   }
   const std::uint32_t pc_limit = device_.push_constant_limit();

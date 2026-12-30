@@ -326,6 +326,7 @@ private:
   std::uint32_t active_slot_ = 0U;
   std::atomic<std::uint32_t> batch_limit_{512U};
   std::uint32_t push_constant_limit_ = 128U;
+  std::array<std::uint32_t, 3> max_wg_count_{65535U, 65535U, 65535U};
   std::uint32_t pending_graph_count_ = 0U;
   bool is_transfer_only_ = false;
   bool uses_push_descriptor_ = false;

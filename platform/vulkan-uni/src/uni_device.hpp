@@ -35,6 +35,7 @@ struct PhysicalDeviceInfo {
   VkDeviceSize non_coherent_atom_size = 1U;
   VkDeviceSize min_storage_buffer_offset_alignment = 256U;
   VkDeviceSize min_imported_host_pointer_alignment = 4096U;
+  std::array<std::uint32_t, 3> max_compute_workgroup_count{65535U, 65535U, 65535U};
   VkPhysicalDeviceMemoryProperties memory_properties{};
 
   std::uint32_t rebar_mem_type = UINT32_MAX;

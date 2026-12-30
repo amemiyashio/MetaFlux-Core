@@ -52,7 +52,7 @@ struct StagingSlotTicket {
 
 struct ContextRecord {
   std::uint32_t device_index = 0U;
-  std::unique_ptr<vu::UniDevice> device;
+  std::shared_ptr<vu::UniDevice> device;
   std::unique_ptr<vu::UniMemoryPool> memory_pool;
   std::mutex staging_copy_mutex;
   std::array<StagingSlotTicket, vu::kStagingRingSlots> staging_slots{};
@@ -769,7 +769,7 @@ mf_backend_status_v1 vuni_create_context(mf_backend_instance_v1 instance, std::u
 
   auto crec = std::make_unique<ContextRecord>();
   crec->device_index = device_index;
-  crec->device = std::make_unique<vu::UniDevice>(inst->uni, device_index);
+  crec->device = std::make_shared<vu::UniDevice>(inst->uni, device_index);
   const auto st = crec->device->initialize();
   if (st != MF_BACKEND_SUCCESS) {
     return st;
@@ -976,37 +976,45 @@ mf_backend_status_v1 vuni_load_module(mf_backend_instance_v1 instance, std::uint
     return MF_BACKEND_COMPILATION_FAILED;
   }
 
-  std::unique_lock lock(inst->table_mutex);
-  if (!inst->uni || inst->uni->devices().empty()) {
-    return MF_BACKEND_UNSUPPORTED;
-  }
-  if (device_index >= inst->uni->devices().size()) {
-    return MF_BACKEND_INVALID_ARGUMENT;
-  }
-
   mf_backend_context_v1 ctx_id = 0U;
-  ContextRecord* crec = nullptr;
-  inst->contexts.for_each(
-      [&](std::uint64_t cid, std::unique_ptr<ContextRecord>& rec) {
-        if (crec == nullptr && rec && rec->device_index == device_index) {
-          ctx_id = cid;
-          crec = rec.get();
-        }
-      });
-  if (crec == nullptr) {
+  std::shared_ptr<vu::UniDevice> dev;
+  {
+    std::shared_lock lock(inst->table_mutex);
+    if (!inst->uni || inst->uni->devices().empty()) {
+      return MF_BACKEND_UNSUPPORTED;
+    }
+    if (device_index >= inst->uni->devices().size()) {
+      return MF_BACKEND_INVALID_ARGUMENT;
+    }
+    inst->contexts.for_each(
+        [&](std::uint64_t cid, std::unique_ptr<ContextRecord>& rec) {
+          if (!dev && rec && rec->device_index == device_index && rec->device) {
+            ctx_id = cid;
+            dev = rec->device;
+          }
+        });
+  }
+  if (!dev) {
     return MF_BACKEND_INVALID_ARGUMENT;
   }
 
   auto mrec = std::make_unique<ModuleRecord>();
   mrec->context_id = ctx_id;
   mrec->device_index = device_index;
-  mrec->pipeline = std::make_unique<vu::UniPipeline>(*crec->device);
+  mrec->pipeline = std::make_unique<vu::UniPipeline>(*dev);
   const auto st = mrec->pipeline->create(parsed);
   if (st != MF_BACKEND_SUCCESS) {
     return st;
   }
 
-  *out_module = inst->modules.emplace(std::move(mrec));
+  {
+    std::unique_lock lock(inst->table_mutex);
+    if (inst->contexts.find(ctx_id) == nullptr) {
+      mrec->pipeline->destroy();
+      return MF_BACKEND_INVALID_ARGUMENT;
+    }
+    *out_module = inst->modules.emplace(std::move(mrec));
+  }
   return MF_BACKEND_SUCCESS;
 }
 
@@ -2630,6 +2638,26 @@ extern "C" std::uint64_t mf_platform_vulkan_uni_min_ssbo_offset_alignment_v1(
   }
   return static_cast<std::uint64_t>(
       inst->uni->devices()[device_index].min_storage_buffer_offset_alignment);
+}
+
+extern "C" mf_backend_status_v1 mf_platform_vulkan_uni_max_workgroup_count_v1(
+    mf_backend_instance_v1 instance, std::uint32_t device_index, std::uint32_t out_counts[3]) {
+  if (out_counts == nullptr) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  auto inst = lookup_instance(instance);
+  if (!inst) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  std::shared_lock lock(inst->table_mutex);
+  if (!inst->uni || device_index >= inst->uni->devices().size()) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  const auto& counts = inst->uni->devices()[device_index].max_compute_workgroup_count;
+  out_counts[0] = counts[0];
+  out_counts[1] = counts[1];
+  out_counts[2] = counts[2];
+  return MF_BACKEND_SUCCESS;
 }
 
 extern "C" void* mf_platform_vulkan_uni_resolve_queue_v1(mf_backend_instance_v1 instance,

@@ -83,6 +83,14 @@ void run_tier_roundtrip(const mf_backend_api_v1* api, const mf_backend_vulkan_un
   assert((caps.capability_flags & MF_VULKAN_UNI_CAP_SHADER_BDA) != 0U);
   assert(caps.compute_queue_count >= 1U);
   assert(caps.max_push_constants_bytes >= 128U);
+  std::array<std::uint32_t, 3> max_wg{0U, 0U, 0U};
+  assert(mf_platform_vulkan_uni_max_workgroup_count_v1(inst, 0U, max_wg.data()) ==
+         MF_BACKEND_SUCCESS);
+  assert(max_wg[0] >= 65535U && max_wg[1] >= 65535U && max_wg[2] >= 65535U);
+  assert(mf_platform_vulkan_uni_max_workgroup_count_v1(inst, 0U, nullptr) ==
+         MF_BACKEND_INVALID_ARGUMENT);
+  assert(mf_platform_vulkan_uni_max_workgroup_count_v1(inst, count + 1U, max_wg.data()) ==
+         MF_BACKEND_INVALID_ARGUMENT);
   std::printf(
       "vulkan-uni (%s): dev0=%s api=%u.%u queues=%u sg=[%u..%u pref=%u] vram=%lluMiB rebar=%lluMiB "
       "coopmat=%ux%ux%u flags=0x%llx\n",
@@ -209,6 +217,26 @@ void run_tier_roundtrip(const mf_backend_api_v1* api, const mf_backend_vulkan_un
   launch.block[0] = 256U;
   launch.block[1] = 1U;
   launch.block[2] = 1U;
+
+  // Verify 3D grid bounds guards reject zero or oversized Y/Z cleanly.
+  {
+    mf_backend_launch_v1 bad = launch;
+    bad.grid[1] = 0U;
+    assert(api->submit(inst, q, &bad, 0U) == MF_BACKEND_INVALID_ARGUMENT);
+    bad = launch;
+    bad.grid[2] = 0U;
+    assert(api->submit(inst, q, &bad, 0U) == MF_BACKEND_INVALID_ARGUMENT);
+    if (max_wg[1] < UINT32_MAX) {
+      bad = launch;
+      bad.grid[1] = max_wg[1] + 1U;
+      assert(api->submit(inst, q, &bad, 0U) == MF_BACKEND_INVALID_ARGUMENT);
+    }
+    if (max_wg[2] < UINT32_MAX) {
+      bad = launch;
+      bad.grid[2] = max_wg[2] + 1U;
+      assert(api->submit(inst, q, &bad, 0U) == MF_BACKEND_INVALID_ARGUMENT);
+    }
+  }
 
   constexpr std::uint32_t kBatchIters = 32U;
   for (std::uint32_t step = 0U; step < kBatchIters; ++step) {
