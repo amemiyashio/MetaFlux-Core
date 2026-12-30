@@ -358,27 +358,6 @@ static uint32_t mf_client_registry_find_identity(const mf_client_registry_v1* re
   return registry->device_count;
 }
 
-static mf_shared_status_v1 mf_client_submit_command(mf_client_ring_v1* ring, uint32_t opcode,
-                                                    uint32_t flags, uint64_t request_id,
-                                                    uint64_t target_id, uint64_t argument0,
-                                                    uint64_t argument1, uint64_t argument2,
-                                                    uint64_t argument3) {
-  mf_ring_descriptor_v1 descriptor;
-  if (request_id == UINT64_C(0) || target_id == UINT64_C(0)) {
-    return MF_SHARED_INVALID_ARGUMENT;
-  }
-  (void)memset(&descriptor, 0, sizeof(descriptor));
-  descriptor.opcode = opcode;
-  descriptor.flags = flags;
-  descriptor.request_id = request_id;
-  descriptor.target_id = target_id;
-  descriptor.arguments[0] = argument0;
-  descriptor.arguments[1] = argument1;
-  descriptor.arguments[2] = argument2;
-  descriptor.arguments[3] = argument3;
-  return mf_client_ring_try_submit_v1(ring, &descriptor);
-}
-
 static mf_shared_status_v1
 mf_client_ring_validate_mapping(void* mapping, uint64_t mapping_size,
                                 mf_registry_view_id_v1 expected_view_id, uint64_t expected_queue_id,
@@ -425,23 +404,25 @@ static int mf_client_ring_is_readable(const mf_client_ring_v1* ring) {
   const uint64_t position = mf_atomic_load_u64_relaxed(&ring->header->consumer.position);
   const uint32_t mask = ring->capacity - UINT32_C(1);
   const mf_ring_descriptor_v1* slot = &ring->descriptors[position & (uint64_t)mask];
-  return mf_atomic_load_u64_acquire(&slot->sequence) == position + UINT64_C(1);
+  /* seq_cst load pairs with producer's seq_cst sequence store + wait_state load
+   * and waiter's seq_cst CAS on consumer_wait_state (strict C11 Dekker total order). */
+  return mf_atomic_load_u64_seq_cst(&slot->sequence) == position + UINT64_C(1);
 }
 
 static int mf_client_ring_is_writable(const mf_client_ring_v1* ring) {
   const uint64_t position = mf_atomic_load_u64_relaxed(&ring->header->producer.position);
   const uint32_t mask = ring->capacity - UINT32_C(1);
   const mf_ring_descriptor_v1* slot = &ring->descriptors[position & (uint64_t)mask];
-  return mf_atomic_load_u64_acquire(&slot->sequence) == position;
+  return mf_atomic_load_u64_seq_cst(&slot->sequence) == position;
 }
 
-static void mf_client_ring_wake(uint32_t* waiter_count, uint32_t* wake_sequence,
-                                uint64_t* doorbell_count) {
-  /* Full Store-Load barrier pairs with mf_client_ring_register_waiter()'s seq_cst CAS
-   * so the producer never observes waiter_count == 0 after a consumer entered futex wait
-   * (eliminates rare 100-500 us missed-wake timeouts on idle/cold ring transitions). */
-  mf_atomic_thread_fence_seq_cst();
-  if (mf_atomic_load_u32_acquire(waiter_count) != UINT32_C(0)) {
+static inline void mf_client_ring_wake_post_seq_cst(uint32_t* waiter_count,
+                                                    uint32_t* wake_sequence,
+                                                    uint64_t* doorbell_count) {
+  /* Caller has already published slot->sequence via seq_cst store (single-slot) or
+   * release store + seq_cst fence (batch), so seq_cst load of waiter_count forms a
+   * strict C11 Dekker pair with mf_client_ring_register_waiter()'s seq_cst CAS. */
+  if (__builtin_expect(mf_atomic_load_u32_seq_cst(waiter_count) != UINT32_C(0), 0)) {
     (void)mf_atomic_fetch_add_u32_acq_rel(wake_sequence, UINT32_C(1));
     (void)mf_atomic_fetch_add_u64_acq_rel(doorbell_count, UINT64_C(1));
     (void)syscall(SYS_futex, wake_sequence, FUTEX_WAKE, 1, (void*)0, (void*)0, 0);
@@ -1667,16 +1648,30 @@ int32_t mf_client_ring_borrow_fd_v1(const mf_client_ring_v1* ring) {
   return ring == (const mf_client_ring_v1*)0 ? -1 : ring->owned_fd;
 }
 
-static void mf_client_ring_store_descriptor(mf_ring_descriptor_v1* slot,
-                                            const mf_ring_descriptor_v1* descriptor) {
-  uint32_t argument = 0;
+static inline void mf_client_ring_store_descriptor(mf_ring_descriptor_v1* slot,
+                                                   const mf_ring_descriptor_v1* descriptor) {
   slot->opcode = descriptor->opcode;
   slot->flags = descriptor->flags;
   slot->request_id = descriptor->request_id;
   slot->target_id = descriptor->target_id;
-  for (argument = 0; argument < UINT32_C(4); ++argument) {
-    slot->arguments[argument] = descriptor->arguments[argument];
-  }
+  slot->arguments[0] = descriptor->arguments[0];
+  slot->arguments[1] = descriptor->arguments[1];
+  slot->arguments[2] = descriptor->arguments[2];
+  slot->arguments[3] = descriptor->arguments[3];
+}
+
+static inline void mf_client_ring_load_descriptor(mf_ring_descriptor_v1* out_descriptor,
+                                                  const mf_ring_descriptor_v1* slot,
+                                                  uint64_t position) {
+  out_descriptor->sequence = position;
+  out_descriptor->opcode = slot->opcode;
+  out_descriptor->flags = slot->flags;
+  out_descriptor->request_id = slot->request_id;
+  out_descriptor->target_id = slot->target_id;
+  out_descriptor->arguments[0] = slot->arguments[0];
+  out_descriptor->arguments[1] = slot->arguments[1];
+  out_descriptor->arguments[2] = slot->arguments[2];
+  out_descriptor->arguments[3] = slot->arguments[3];
 }
 
 mf_shared_status_v1 mf_client_ring_try_submit_v1(mf_client_ring_v1* ring,
@@ -1686,7 +1681,9 @@ mf_shared_status_v1 mf_client_ring_try_submit_v1(mf_client_ring_v1* ring,
   uint32_t mask = 0;
   mf_ring_descriptor_v1* slot = (mf_ring_descriptor_v1*)0;
 
-  if (!mf_client_ring_handle_valid(ring) || descriptor == (const mf_ring_descriptor_v1*)0) {
+  if (__builtin_expect(!mf_client_ring_handle_valid(ring) ||
+                           descriptor == (const mf_ring_descriptor_v1*)0,
+                       0)) {
     return MF_SHARED_INVALID_ARGUMENT;
   }
   mask = ring->capacity - UINT32_C(1);
@@ -1694,10 +1691,12 @@ mf_shared_status_v1 mf_client_ring_try_submit_v1(mf_client_ring_v1* ring,
   for (;;) {
     slot = &ring->descriptors[position & (uint64_t)mask];
     sequence = mf_atomic_load_u64_acquire(&slot->sequence);
-    if (sequence == position) {
+    if (__builtin_expect(sequence == position, 1)) {
       uint64_t expected = position;
-      if (mf_atomic_compare_exchange_u64_weak_relaxed(&ring->header->producer.position, &expected,
-                                                      position + UINT64_C(1))) {
+      if (__builtin_expect(mf_atomic_compare_exchange_u64_weak_relaxed(
+                               &ring->header->producer.position, &expected,
+                               position + UINT64_C(1)),
+                           1)) {
         break;
       }
       position = expected;
@@ -1710,10 +1709,62 @@ mf_shared_status_v1 mf_client_ring_try_submit_v1(mf_client_ring_v1* ring,
   }
 
   mf_client_ring_store_descriptor(slot, descriptor);
-  mf_atomic_store_u64_release(&slot->sequence, position + UINT64_C(1));
-  mf_client_ring_wake(&ring->header->wait.consumer_wait_state,
-                      &ring->header->wait.consumer_wake_sequence,
-                      &ring->header->wait.consumer_doorbell_count);
+  mf_atomic_store_u64_seq_cst(&slot->sequence, position + UINT64_C(1));
+  mf_client_ring_wake_post_seq_cst(&ring->header->wait.consumer_wait_state,
+                                   &ring->header->wait.consumer_wake_sequence,
+                                   &ring->header->wait.consumer_doorbell_count);
+  return MF_SHARED_SUCCESS;
+}
+
+static mf_shared_status_v1 mf_client_submit_command(mf_client_ring_v1* ring, uint32_t opcode,
+                                                    uint32_t flags, uint64_t request_id,
+                                                    uint64_t target_id, uint64_t argument0,
+                                                    uint64_t argument1, uint64_t argument2,
+                                                    uint64_t argument3) {
+  uint64_t position = 0;
+  uint64_t sequence = 0;
+  uint32_t mask = 0;
+  mf_ring_descriptor_v1* slot = (mf_ring_descriptor_v1*)0;
+
+  if (__builtin_expect(request_id == UINT64_C(0) || target_id == UINT64_C(0) ||
+                           !mf_client_ring_handle_valid(ring),
+                       0)) {
+    return MF_SHARED_INVALID_ARGUMENT;
+  }
+  mask = ring->capacity - UINT32_C(1);
+  position = mf_atomic_load_u64_relaxed(&ring->header->producer.position);
+  for (;;) {
+    slot = &ring->descriptors[position & (uint64_t)mask];
+    sequence = mf_atomic_load_u64_acquire(&slot->sequence);
+    if (__builtin_expect(sequence == position, 1)) {
+      uint64_t expected = position;
+      if (__builtin_expect(mf_atomic_compare_exchange_u64_weak_relaxed(
+                               &ring->header->producer.position, &expected,
+                               position + UINT64_C(1)),
+                           1)) {
+        break;
+      }
+      position = expected;
+      continue;
+    }
+    if (sequence - position > UINT64_MAX / UINT64_C(2)) {
+      return MF_SHARED_WOULD_BLOCK;
+    }
+    position = mf_atomic_load_u64_relaxed(&ring->header->producer.position);
+  }
+
+  slot->opcode = opcode;
+  slot->flags = flags;
+  slot->request_id = request_id;
+  slot->target_id = target_id;
+  slot->arguments[0] = argument0;
+  slot->arguments[1] = argument1;
+  slot->arguments[2] = argument2;
+  slot->arguments[3] = argument3;
+  mf_atomic_store_u64_seq_cst(&slot->sequence, position + UINT64_C(1));
+  mf_client_ring_wake_post_seq_cst(&ring->header->wait.consumer_wait_state,
+                                   &ring->header->wait.consumer_wake_sequence,
+                                   &ring->header->wait.consumer_doorbell_count);
   return MF_SHARED_SUCCESS;
 }
 
@@ -1723,11 +1774,16 @@ mf_shared_status_v1 mf_client_ring_try_submit_batch_v1(
   uint32_t mask = 0;
   uint32_t index = 0;
 
-  if (!mf_client_ring_handle_valid(ring) || descriptors == (const mf_ring_descriptor_v1*)0 ||
-      descriptor_count == UINT32_C(0)) {
+  if (__builtin_expect(!mf_client_ring_handle_valid(ring) ||
+                           descriptors == (const mf_ring_descriptor_v1*)0 ||
+                           descriptor_count == UINT32_C(0),
+                       0)) {
     return MF_SHARED_INVALID_ARGUMENT;
   }
-  if (descriptor_count > ring->capacity) {
+  if (descriptor_count == UINT32_C(1)) {
+    return mf_client_ring_try_submit_v1(ring, &descriptors[0]);
+  }
+  if (__builtin_expect(descriptor_count > ring->capacity, 0)) {
     return MF_SHARED_WOULD_BLOCK;
   }
   mask = ring->capacity - UINT32_C(1);
@@ -1738,7 +1794,7 @@ mf_shared_status_v1 mf_client_ring_try_submit_batch_v1(
       const uint64_t candidate = position + (uint64_t)index;
       const mf_ring_descriptor_v1* slot = &ring->descriptors[candidate & (uint64_t)mask];
       const uint64_t sequence = mf_atomic_load_u64_acquire(&slot->sequence);
-      if (sequence == candidate) {
+      if (__builtin_expect(sequence == candidate, 1)) {
         continue;
       }
       if (sequence - candidate > UINT64_MAX / UINT64_C(2)) {
@@ -1753,9 +1809,10 @@ mf_shared_status_v1 mf_client_ring_try_submit_batch_v1(
     }
     {
       uint64_t expected = position;
-      if (mf_atomic_compare_exchange_u64_weak_relaxed(
-              &ring->header->producer.position, &expected,
-              position + (uint64_t)descriptor_count)) {
+      if (__builtin_expect(mf_atomic_compare_exchange_u64_weak_relaxed(
+                               &ring->header->producer.position, &expected,
+                               position + (uint64_t)descriptor_count),
+                           1)) {
         break;
       }
       position = expected;
@@ -1768,9 +1825,10 @@ mf_shared_status_v1 mf_client_ring_try_submit_batch_v1(
     mf_client_ring_store_descriptor(slot, &descriptors[index]);
     mf_atomic_store_u64_release(&slot->sequence, published_position + UINT64_C(1));
   }
-  mf_client_ring_wake(&ring->header->wait.consumer_wait_state,
-                      &ring->header->wait.consumer_wake_sequence,
-                      &ring->header->wait.consumer_doorbell_count);
+  mf_atomic_thread_fence_seq_cst();
+  mf_client_ring_wake_post_seq_cst(&ring->header->wait.consumer_wait_state,
+                                   &ring->header->wait.consumer_wake_sequence,
+                                   &ring->header->wait.consumer_doorbell_count);
   return MF_SHARED_SUCCESS;
 }
 
@@ -1781,9 +1839,10 @@ mf_shared_status_v1 mf_client_ring_try_consume_v1(mf_client_ring_v1* ring,
   uint64_t published_sequence = 0;
   uint32_t mask = 0;
   mf_ring_descriptor_v1* slot = (mf_ring_descriptor_v1*)0;
-  uint32_t argument = 0;
 
-  if (!mf_client_ring_handle_valid(ring) || out_descriptor == (mf_ring_descriptor_v1*)0) {
+  if (__builtin_expect(!mf_client_ring_handle_valid(ring) ||
+                           out_descriptor == (mf_ring_descriptor_v1*)0,
+                       0)) {
     return MF_SHARED_INVALID_ARGUMENT;
   }
   mask = ring->capacity - UINT32_C(1);
@@ -1792,10 +1851,12 @@ mf_shared_status_v1 mf_client_ring_try_consume_v1(mf_client_ring_v1* ring,
     slot = &ring->descriptors[position & (uint64_t)mask];
     published_sequence = position + UINT64_C(1);
     sequence = mf_atomic_load_u64_acquire(&slot->sequence);
-    if (sequence == published_sequence) {
+    if (__builtin_expect(sequence == published_sequence, 1)) {
       uint64_t expected = position;
-      if (mf_atomic_compare_exchange_u64_weak_relaxed(&ring->header->consumer.position, &expected,
-                                                      position + UINT64_C(1))) {
+      if (__builtin_expect(mf_atomic_compare_exchange_u64_weak_relaxed(
+                               &ring->header->consumer.position, &expected,
+                               position + UINT64_C(1)),
+                           1)) {
         break;
       }
       position = expected;
@@ -1807,18 +1868,95 @@ mf_shared_status_v1 mf_client_ring_try_consume_v1(mf_client_ring_v1* ring,
     position = mf_atomic_load_u64_relaxed(&ring->header->consumer.position);
   }
 
-  out_descriptor->sequence = position;
-  out_descriptor->opcode = slot->opcode;
-  out_descriptor->flags = slot->flags;
-  out_descriptor->request_id = slot->request_id;
-  out_descriptor->target_id = slot->target_id;
-  for (argument = 0; argument < UINT32_C(4); ++argument) {
-    out_descriptor->arguments[argument] = slot->arguments[argument];
+  mf_client_ring_load_descriptor(out_descriptor, slot, position);
+  mf_atomic_store_u64_seq_cst(&slot->sequence, position + (uint64_t)ring->capacity);
+  mf_client_ring_wake_post_seq_cst(&ring->header->wait.producer_wait_state,
+                                   &ring->header->wait.producer_wake_sequence,
+                                   &ring->header->wait.producer_doorbell_count);
+  return MF_SHARED_SUCCESS;
+}
+
+mf_shared_status_v1 mf_client_ring_try_consume_batch_v1(mf_client_ring_v1* ring,
+                                                        mf_ring_descriptor_v1* out_descriptors,
+                                                        uint32_t max_count,
+                                                        uint32_t* out_consumed_count) {
+  uint64_t position = 0;
+  uint32_t mask = 0;
+  uint32_t limit = 0;
+  uint32_t count = 0;
+  uint32_t index = 0;
+
+  if (__builtin_expect(out_consumed_count != (uint32_t*)0, 1)) {
+    *out_consumed_count = UINT32_C(0);
   }
-  mf_atomic_store_u64_release(&slot->sequence, position + (uint64_t)ring->capacity);
-  mf_client_ring_wake(&ring->header->wait.producer_wait_state,
-                      &ring->header->wait.producer_wake_sequence,
-                      &ring->header->wait.producer_doorbell_count);
+  if (__builtin_expect(!mf_client_ring_handle_valid(ring) ||
+                           out_descriptors == (mf_ring_descriptor_v1*)0 ||
+                           max_count == UINT32_C(0) ||
+                           out_consumed_count == (uint32_t*)0,
+                       0)) {
+    return MF_SHARED_INVALID_ARGUMENT;
+  }
+  if (max_count == UINT32_C(1)) {
+    const mf_shared_status_v1 status = mf_client_ring_try_consume_v1(ring, &out_descriptors[0]);
+    if (status == MF_SHARED_SUCCESS) {
+      *out_consumed_count = UINT32_C(1);
+    }
+    return status;
+  }
+  mask = ring->capacity - UINT32_C(1);
+  limit = max_count > ring->capacity ? ring->capacity : max_count;
+  position = mf_atomic_load_u64_relaxed(&ring->header->consumer.position);
+  for (;;) {
+    count = UINT32_C(0);
+    for (index = 0; index < limit; ++index) {
+      const uint64_t candidate = position + (uint64_t)index;
+      const uint64_t published_sequence = candidate + UINT64_C(1);
+      const mf_ring_descriptor_v1* slot = &ring->descriptors[candidate & (uint64_t)mask];
+      const uint64_t sequence = mf_atomic_load_u64_acquire(&slot->sequence);
+      if (sequence == published_sequence) {
+        ++count;
+        continue;
+      }
+      if (count == UINT32_C(0)) {
+        if (sequence - published_sequence > UINT64_MAX / UINT64_C(2)) {
+          return MF_SHARED_WOULD_BLOCK;
+        }
+        position = mf_atomic_load_u64_relaxed(&ring->header->consumer.position);
+      }
+      break;
+    }
+    if (count == UINT32_C(0)) {
+      continue;
+    }
+    {
+      uint64_t expected = position;
+      if (__builtin_expect(mf_atomic_compare_exchange_u64_weak_relaxed(
+                               &ring->header->consumer.position, &expected,
+                               position + (uint64_t)count),
+                           1)) {
+        break;
+      }
+      position = expected;
+    }
+  }
+
+  if (count == UINT32_C(1)) {
+    mf_ring_descriptor_v1* slot = &ring->descriptors[position & (uint64_t)mask];
+    mf_client_ring_load_descriptor(&out_descriptors[0], slot, position);
+    mf_atomic_store_u64_seq_cst(&slot->sequence, position + (uint64_t)ring->capacity);
+  } else {
+    for (index = 0; index < count; ++index) {
+      const uint64_t consumed_position = position + (uint64_t)index;
+      mf_ring_descriptor_v1* slot = &ring->descriptors[consumed_position & (uint64_t)mask];
+      mf_client_ring_load_descriptor(&out_descriptors[index], slot, consumed_position);
+      mf_atomic_store_u64_release(&slot->sequence, consumed_position + (uint64_t)ring->capacity);
+    }
+    mf_atomic_thread_fence_seq_cst();
+  }
+  mf_client_ring_wake_post_seq_cst(&ring->header->wait.producer_wait_state,
+                                   &ring->header->wait.producer_wake_sequence,
+                                   &ring->header->wait.producer_doorbell_count);
+  *out_consumed_count = count;
   return MF_SHARED_SUCCESS;
 }
 
@@ -2002,24 +2140,69 @@ mf_shared_status_v1 mf_client_submit_queue_control_v1(mf_client_ring_v1* ring, u
 
 mf_shared_status_v1 mf_client_try_consume_completion_v1(mf_client_ring_v1* ring,
                                                         mf_client_completion_v1* out_completion) {
-  mf_ring_descriptor_v1 descriptor;
-  mf_shared_status_v1 status = MF_SHARED_SUCCESS;
-  if (out_completion == (mf_client_completion_v1*)0) {
+  uint64_t position = 0;
+  uint64_t sequence = 0;
+  uint64_t published_sequence = 0;
+  uint32_t mask = 0;
+  mf_ring_descriptor_v1* slot = (mf_ring_descriptor_v1*)0;
+  uint32_t opcode = 0;
+  uint32_t flags = 0;
+  uint64_t request_id = 0;
+  uint64_t target_id = 0;
+  uint64_t arg0 = 0;
+  uint64_t arg1 = 0;
+  uint64_t arg2 = 0;
+  uint64_t arg3 = 0;
+
+  if (__builtin_expect(!mf_client_ring_handle_valid(ring) ||
+                           out_completion == (mf_client_completion_v1*)0,
+                       0)) {
     return MF_SHARED_INVALID_ARGUMENT;
   }
-  status = mf_client_ring_try_consume_v1(ring, &descriptor);
-  if (status != MF_SHARED_SUCCESS) {
-    return status;
+  mask = ring->capacity - UINT32_C(1);
+  position = mf_atomic_load_u64_relaxed(&ring->header->consumer.position);
+  for (;;) {
+    slot = &ring->descriptors[position & (uint64_t)mask];
+    published_sequence = position + UINT64_C(1);
+    sequence = mf_atomic_load_u64_acquire(&slot->sequence);
+    if (__builtin_expect(sequence == published_sequence, 1)) {
+      uint64_t expected = position;
+      if (__builtin_expect(mf_atomic_compare_exchange_u64_weak_relaxed(
+                               &ring->header->consumer.position, &expected,
+                               position + UINT64_C(1)),
+                           1)) {
+        break;
+      }
+      position = expected;
+      continue;
+    }
+    if (sequence - published_sequence > UINT64_MAX / UINT64_C(2)) {
+      return MF_SHARED_WOULD_BLOCK;
+    }
+    position = mf_atomic_load_u64_relaxed(&ring->header->consumer.position);
   }
-  if (descriptor.opcode != MF_RING_OPCODE_COMPLETION || descriptor.request_id == UINT64_C(0)) {
+
+  opcode = slot->opcode;
+  flags = slot->flags;
+  request_id = slot->request_id;
+  target_id = slot->target_id;
+  arg0 = slot->arguments[0];
+  arg1 = slot->arguments[1];
+  arg2 = slot->arguments[2];
+  arg3 = slot->arguments[3];
+  mf_atomic_store_u64_seq_cst(&slot->sequence, position + (uint64_t)ring->capacity);
+  mf_client_ring_wake_post_seq_cst(&ring->header->wait.producer_wait_state,
+                                   &ring->header->wait.producer_wake_sequence,
+                                   &ring->header->wait.producer_doorbell_count);
+  if (__builtin_expect(opcode != MF_RING_OPCODE_COMPLETION || request_id == UINT64_C(0), 0)) {
     return MF_SHARED_MALFORMED;
   }
-  out_completion->request_id = descriptor.request_id;
-  out_completion->status = (int32_t)(uint32_t)descriptor.arguments[0];
-  out_completion->flags = descriptor.flags;
-  out_completion->result_id = descriptor.target_id;
-  out_completion->result_generation = descriptor.arguments[1];
-  out_completion->timeline_value = descriptor.arguments[2];
-  out_completion->detail = descriptor.arguments[3];
+  out_completion->request_id = request_id;
+  out_completion->status = (int32_t)(uint32_t)arg0;
+  out_completion->flags = flags;
+  out_completion->result_id = target_id;
+  out_completion->result_generation = arg1;
+  out_completion->timeline_value = arg2;
+  out_completion->detail = arg3;
   return MF_SHARED_SUCCESS;
 }

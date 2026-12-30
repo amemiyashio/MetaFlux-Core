@@ -255,6 +255,12 @@ mf_shared_status_v1 mf_client_ring_try_submit_batch_v1(
 mf_shared_status_v1 mf_client_ring_try_consume_v1(mf_client_ring_v1* ring,
                                                   mf_ring_descriptor_v1* out_descriptor);
 
+/* Atomically claim and consume up to max_count contiguous ready descriptors. */
+mf_shared_status_v1 mf_client_ring_try_consume_batch_v1(mf_client_ring_v1* ring,
+                                                        mf_ring_descriptor_v1* out_descriptors,
+                                                        uint32_t max_count,
+                                                        uint32_t* out_consumed_count);
+
 mf_shared_status_v1 mf_client_ring_wait_readable_v1(mf_client_ring_v1* ring, uint64_t timeout_ns);
 
 /* Wait for a later producer publication, even when an older descriptor is readable. */

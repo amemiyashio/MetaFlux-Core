@@ -575,6 +575,91 @@ static int run_consumer(int32_t fd, mf_registry_view_id_v1 view_id) {
   return 0;
 }
 
+static int run_batch_consume_test(void) {
+  const mf_registry_view_id_v1 view_id = {UINT64_C(0x91), UINT64_C(0x97)};
+  mf_client_ring_v1 ring;
+  mf_ring_descriptor_v1 submit_batch[6];
+  mf_ring_descriptor_v1 consume_batch[8];
+  uint32_t consumed = 0;
+  uint32_t index = 0;
+  if (mf_client_ring_create_v1(UINT32_C(4), view_id, UINT64_C(101), UINT64_C(103), &ring) !=
+      MF_SHARED_SUCCESS) {
+    return 1;
+  }
+  if (mf_client_ring_try_consume_batch_v1(&ring, consume_batch, UINT32_C(0), &consumed) !=
+          MF_SHARED_INVALID_ARGUMENT ||
+      mf_client_ring_try_consume_batch_v1(&ring, (mf_ring_descriptor_v1*)0, UINT32_C(2),
+                                          &consumed) != MF_SHARED_INVALID_ARGUMENT ||
+      mf_client_ring_try_consume_batch_v1(&ring, consume_batch, UINT32_C(2), (uint32_t*)0) !=
+          MF_SHARED_INVALID_ARGUMENT) {
+    mf_client_ring_close_v1(&ring);
+    return 2;
+  }
+  if (mf_client_ring_try_consume_batch_v1(&ring, consume_batch, UINT32_C(4), &consumed) !=
+          MF_SHARED_WOULD_BLOCK ||
+      consumed != UINT32_C(0)) {
+    mf_client_ring_close_v1(&ring);
+    return 3;
+  }
+  (void)memset(submit_batch, 0, sizeof(submit_batch));
+  for (index = 0; index < UINT32_C(6); ++index) {
+    submit_batch[index].opcode = MF_RING_OPCODE_NOOP;
+    submit_batch[index].request_id = (uint64_t)index + UINT64_C(1);
+    submit_batch[index].target_id = UINT64_C(9);
+    submit_batch[index].arguments[0] = (uint64_t)index * UINT64_C(17);
+  }
+  if (mf_client_ring_try_submit_batch_v1(&ring, submit_batch, UINT32_C(3)) != MF_SHARED_SUCCESS) {
+    mf_client_ring_close_v1(&ring);
+    return 4;
+  }
+  if (mf_client_ring_try_consume_batch_v1(&ring, consume_batch, UINT32_C(8), &consumed) !=
+          MF_SHARED_SUCCESS ||
+      consumed != UINT32_C(3)) {
+    mf_client_ring_close_v1(&ring);
+    return 5;
+  }
+  for (index = 0; index < UINT32_C(3); ++index) {
+    if (consume_batch[index].sequence != (uint64_t)index ||
+        consume_batch[index].request_id != (uint64_t)index + UINT64_C(1) ||
+        consume_batch[index].arguments[0] != (uint64_t)index * UINT64_C(17)) {
+      mf_client_ring_close_v1(&ring);
+      return 6;
+    }
+  }
+  /* Wrap across ring boundary (positions 3..6 on capacity 4). */
+  if (mf_client_ring_try_submit_batch_v1(&ring, submit_batch + 2, UINT32_C(4)) !=
+      MF_SHARED_SUCCESS) {
+    mf_client_ring_close_v1(&ring);
+    return 7;
+  }
+  if (mf_client_ring_try_consume_batch_v1(&ring, consume_batch, UINT32_C(2), &consumed) !=
+          MF_SHARED_SUCCESS ||
+      consumed != UINT32_C(2) || consume_batch[0].sequence != UINT64_C(3) ||
+      consume_batch[1].sequence != UINT64_C(4) ||
+      consume_batch[0].request_id != UINT64_C(3) ||
+      consume_batch[1].request_id != UINT64_C(4)) {
+    mf_client_ring_close_v1(&ring);
+    return 8;
+  }
+  if (mf_client_ring_try_consume_batch_v1(&ring, consume_batch, UINT32_C(4), &consumed) !=
+          MF_SHARED_SUCCESS ||
+      consumed != UINT32_C(2) || consume_batch[0].sequence != UINT64_C(5) ||
+      consume_batch[1].sequence != UINT64_C(6) ||
+      consume_batch[0].request_id != UINT64_C(5) ||
+      consume_batch[1].request_id != UINT64_C(6)) {
+    mf_client_ring_close_v1(&ring);
+    return 9;
+  }
+  if (mf_client_ring_try_consume_batch_v1(&ring, consume_batch, UINT32_C(1), &consumed) !=
+          MF_SHARED_WOULD_BLOCK ||
+      consumed != UINT32_C(0)) {
+    mf_client_ring_close_v1(&ring);
+    return 10;
+  }
+  mf_client_ring_close_v1(&ring);
+  return 0;
+}
+
 int main(void) {
   const mf_registry_view_id_v1 view_id = {UINT64_C(0x1234), UINT64_C(0x5678)};
   mf_client_ring_v1 ring;
@@ -586,7 +671,7 @@ int main(void) {
 
   if (run_argument_block_test() != 0 || run_copy_region_argument_test() != 0 ||
       run_copy_region_submission_test() != 0 || run_batch_submission_test() != 0 ||
-      run_wrap_test() != 0 ||
+      run_batch_consume_test() != 0 || run_wrap_test() != 0 ||
       run_metadata_snapshot_test() != 0 || run_capacity_test() != 0 || run_mpmc_test() != 0 ||
       mf_client_ring_create_v1(UINT32_C(1024), view_id, UINT64_C(17), UINT64_C(3), &ring) !=
           MF_SHARED_SUCCESS) {
