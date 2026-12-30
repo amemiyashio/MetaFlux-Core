@@ -1,0 +1,26 @@
+.version 9.0
+.target sm_70
+.address_size 64
+.visible .entry metaflux_general_masked_select_lds(
+  .param .u64 out,
+  .param .u64 num_selected,
+  .param .u64 src,
+  .param .u64 mask,
+  .param .u64 tile_offsets,
+  .param .u32 n_items,
+  .param .u32 flags,
+  .param .u32 src_numel
+)
+{
+  .reg .u32 %r0;
+  .reg .u64 %rd<5>;
+  ld.param.u64 %rd0, [out];
+  ld.param.u64 %rd1, [num_selected];
+  ld.param.u64 %rd2, [src];
+  ld.param.u64 %rd3, [mask];
+  ld.param.u64 %rd4, [tile_offsets];
+  ld.global.u32 %r0, [%rd2];
+  st.global.u32 [%rd0], %r0;
+  st.global.u32 [%rd1], %r0;
+  ret;
+}

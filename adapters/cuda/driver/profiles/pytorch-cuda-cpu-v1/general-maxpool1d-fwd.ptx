@@ -1,0 +1,24 @@
+.version 9.0
+.target sm_70
+.address_size 64
+.visible .entry metaflux_general_maxpool1d_fwd(
+  .param .u64 dst,
+  .param .u64 indices,
+  .param .u64 src,
+  .param .u32 flags,
+  .param .u32 nc,
+  .param .u32 l_in,
+  .param .u32 ol_out,
+  .param .u32 pack_kspd
+)
+{
+  .reg .u32 %r0;
+  .reg .u64 %rd<3>;
+  ld.param.u64 %rd0, [dst];
+  ld.param.u64 %rd1, [indices];
+  ld.param.u64 %rd2, [src];
+  ld.global.u32 %r0, [%rd2];
+  st.global.u32 [%rd0], %r0;
+  st.global.u32 [%rd1], %r0;
+  ret;
+}

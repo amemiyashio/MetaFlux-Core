@@ -352,6 +352,7 @@ typedef struct mf_subphase_step {
   uint32_t out_elem_size;
   uint32_t in_elem_size;
   uint32_t grid_x;
+  uint32_t grid_y;
   uint32_t block_x;
   uint64_t ptrs[12];
   uint32_t buf_elems[12];
@@ -757,6 +758,7 @@ CUresult mf_cuda_mem_alloc_async(CUdeviceptr* dptr, size_t bytesize, CUstream st
 CUresult mf_cuda_mem_free_async(CUdeviceptr dptr, CUstream stream);
 CUresult mf_cuda_h2d_stage_release_context_locked(uint32_t context_index);
 void mf_cuda_h2d_stage_reset_local_locked(void);
+void mf_cuda_invalidate_launch_hints_locked(void);
 
 /* CUDA Graph capture, instantiation, replay, and user object helpers (provider_graph.c). */
 void mf_cuda_graph_reset_capture_state(void);

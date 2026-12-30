@@ -880,6 +880,207 @@ __attribute__((target("avx2"))) static void mf_cuda_copy_avx2_nt(uint8_t* dst, c
   _mm_sfence();
 }
 
+static void mf_cuda_copy_range_fast(uint8_t* dst, const uint8_t* src, size_t bytes,
+                                    uint32_t use_nt) {
+  if (use_nt != UINT32_C(0) && mf_cuda_cpu_supports_avx2() != 0) {
+    mf_cuda_copy_avx2_nt(dst, src, bytes);
+    return;
+  }
+  (void)memcpy(dst, src, bytes);
+}
+#else
+static void mf_cuda_copy_range_fast(uint8_t* dst, const uint8_t* src, size_t bytes,
+                                    uint32_t use_nt) {
+  (void)use_nt;
+  (void)memcpy(dst, src, bytes);
+}
+#endif
+
+/* Persistent fork-safe multi-threaded stripe pool for >= 2 MiB non-pinned H2D staging.
+   Saturates DDR5 channels on the client side (matching daemon PeerCopyPool::copy_local)
+   with zero heap allocations and zero overhead on small copies or kernel launches.
+   L3-fitting 2..8 MiB multi-stripe copies use temporal memcpy so daemon reads hit L3;
+   >= 16 MiB (exceeding L3) and 1 MiB single-threaded copies use AVX2 streaming stores. */
+#define MF_CUDA_H2D_POOL_STRIPES UINT32_C(8)
+#define MF_CUDA_H2D_POOL_WORKERS (MF_CUDA_H2D_POOL_STRIPES - UINT32_C(1))
+#define MF_CUDA_H2D_POOL_MIN_BYTES (UINT64_C(2) * UINT64_C(1024) * UINT64_C(1024))
+#define MF_CUDA_H2D_NT_LARGE_BYTES (UINT64_C(16) * UINT64_C(1024) * UINT64_C(1024))
+
+typedef struct mf_cuda_h2d_copy_pool {
+  pthread_mutex_t mu;
+  pthread_cond_t cv_work;
+  pthread_cond_t cv_done;
+  pthread_t workers[MF_CUDA_H2D_POOL_WORKERS];
+  uint32_t worker_ids[MF_CUDA_H2D_POOL_WORKERS];
+  uint8_t* dst;
+  const uint8_t* src;
+  size_t total_bytes;
+  size_t stripe_bytes;
+  uint32_t active_workers;
+  uint32_t use_nt;
+  uint64_t generation;
+  _Atomic(uint32_t) remaining;
+  int started;
+  int stop;
+  pid_t owner_pid;
+} mf_cuda_h2d_copy_pool;
+
+static mf_cuda_h2d_copy_pool mf_cuda_h2d_pool = {
+    .mu = PTHREAD_MUTEX_INITIALIZER,
+    .cv_work = PTHREAD_COND_INITIALIZER,
+    .cv_done = PTHREAD_COND_INITIALIZER,
+};
+
+static void* mf_cuda_h2d_pool_worker(void* arg) {
+  const uint32_t widx = *(const uint32_t*)arg;
+  uint64_t seen_gen = UINT64_C(0);
+  for (;;) {
+    uint8_t* dst = (uint8_t*)0;
+    const uint8_t* src = (const uint8_t*)0;
+    size_t len = (size_t)0;
+    uint32_t use_nt = UINT32_C(0);
+    (void)pthread_mutex_lock(&mf_cuda_h2d_pool.mu);
+    while (mf_cuda_h2d_pool.stop == 0 &&
+           (mf_cuda_h2d_pool.generation == seen_gen ||
+            widx >= mf_cuda_h2d_pool.active_workers)) {
+      (void)pthread_cond_wait(&mf_cuda_h2d_pool.cv_work, &mf_cuda_h2d_pool.mu);
+    }
+    if (mf_cuda_h2d_pool.stop != 0) {
+      (void)pthread_mutex_unlock(&mf_cuda_h2d_pool.mu);
+      return (void*)0;
+    }
+    seen_gen = mf_cuda_h2d_pool.generation;
+    const size_t stripe_idx = (size_t)widx + (size_t)1U;
+    const size_t off = stripe_idx * mf_cuda_h2d_pool.stripe_bytes;
+    const size_t total = mf_cuda_h2d_pool.total_bytes;
+    const int is_last = (widx + UINT32_C(1) == mf_cuda_h2d_pool.active_workers) ? 1 : 0;
+    len = (is_last != 0) ? (total - off) : mf_cuda_h2d_pool.stripe_bytes;
+    dst = mf_cuda_h2d_pool.dst + off;
+    src = mf_cuda_h2d_pool.src + off;
+    use_nt = mf_cuda_h2d_pool.use_nt;
+    (void)pthread_mutex_unlock(&mf_cuda_h2d_pool.mu);
+    if (len > (size_t)0) {
+      mf_cuda_copy_range_fast(dst, src, len, use_nt);
+    }
+    if (atomic_fetch_sub_explicit(&mf_cuda_h2d_pool.remaining, UINT32_C(1),
+                                  memory_order_acq_rel) == UINT32_C(1)) {
+      (void)pthread_mutex_lock(&mf_cuda_h2d_pool.mu);
+      (void)pthread_cond_signal(&mf_cuda_h2d_pool.cv_done);
+      (void)pthread_mutex_unlock(&mf_cuda_h2d_pool.mu);
+    }
+  }
+}
+
+static int mf_cuda_h2d_pool_ensure_started(void) {
+  const pid_t self_pid = getpid();
+  if (mf_cuda_h2d_pool.started != 0 && mf_cuda_h2d_pool.owner_pid == self_pid) {
+    return 1;
+  }
+  if (mf_cuda_h2d_pool.started != 0 && mf_cuda_h2d_pool.owner_pid != self_pid) {
+    (void)pthread_mutex_init(&mf_cuda_h2d_pool.mu, (const pthread_mutexattr_t*)0);
+    (void)pthread_cond_init(&mf_cuda_h2d_pool.cv_work, (const pthread_condattr_t*)0);
+    (void)pthread_cond_init(&mf_cuda_h2d_pool.cv_done, (const pthread_condattr_t*)0);
+    mf_cuda_h2d_pool.started = 0;
+    mf_cuda_h2d_pool.stop = 0;
+    mf_cuda_h2d_pool.generation = UINT64_C(0);
+    mf_cuda_h2d_pool.active_workers = UINT32_C(0);
+    atomic_store_explicit(&mf_cuda_h2d_pool.remaining, UINT32_C(0), memory_order_release);
+  }
+  mf_cuda_h2d_pool.stop = 0;
+  mf_cuda_h2d_pool.owner_pid = self_pid;
+  uint32_t spawned = UINT32_C(0);
+  for (uint32_t w = UINT32_C(0); w < MF_CUDA_H2D_POOL_WORKERS; ++w) {
+    mf_cuda_h2d_pool.worker_ids[w] = w;
+    if (pthread_create(&mf_cuda_h2d_pool.workers[w], (const pthread_attr_t*)0,
+                       mf_cuda_h2d_pool_worker, &mf_cuda_h2d_pool.worker_ids[w]) != 0) {
+      break;
+    }
+    spawned += UINT32_C(1);
+  }
+  if (spawned < MF_CUDA_H2D_POOL_WORKERS) {
+    (void)pthread_mutex_lock(&mf_cuda_h2d_pool.mu);
+    mf_cuda_h2d_pool.stop = 1;
+    (void)pthread_cond_broadcast(&mf_cuda_h2d_pool.cv_work);
+    (void)pthread_mutex_unlock(&mf_cuda_h2d_pool.mu);
+    for (uint32_t w = UINT32_C(0); w < spawned; ++w) {
+      (void)pthread_join(mf_cuda_h2d_pool.workers[w], (void**)0);
+    }
+    mf_cuda_h2d_pool.stop = 0;
+    mf_cuda_h2d_pool.started = 0;
+    return 0;
+  }
+  mf_cuda_h2d_pool.started = 1;
+  return 1;
+}
+
+__attribute__((destructor)) static void mf_cuda_h2d_pool_shutdown(void) {
+  if (mf_cuda_h2d_pool.started == 0 || mf_cuda_h2d_pool.owner_pid != getpid()) {
+    return;
+  }
+  (void)pthread_mutex_lock(&mf_cuda_h2d_pool.mu);
+  mf_cuda_h2d_pool.stop = 1;
+  (void)pthread_cond_broadcast(&mf_cuda_h2d_pool.cv_work);
+  (void)pthread_mutex_unlock(&mf_cuda_h2d_pool.mu);
+  for (uint32_t w = UINT32_C(0); w < MF_CUDA_H2D_POOL_WORKERS; ++w) {
+    (void)pthread_join(mf_cuda_h2d_pool.workers[w], (void**)0);
+  }
+  mf_cuda_h2d_pool.started = 0;
+  mf_cuda_h2d_pool.stop = 0;
+}
+
+static void mf_cuda_h2d_stage_copy_locked(uint8_t* dst, const uint8_t* src, size_t bytes) {
+  const uintptr_t dst_addr = (uintptr_t)dst;
+  const uintptr_t src_addr = (uintptr_t)src;
+  const int disjoint =
+      (dst_addr >= src_addr) ? ((dst_addr - src_addr) >= bytes) : ((src_addr - dst_addr) >= bytes);
+  if (disjoint == 0) {
+    (void)memmove(dst, src, bytes);
+    return;
+  }
+  if ((uint64_t)bytes < MF_CUDA_H2D_POOL_MIN_BYTES || mf_cuda_h2d_pool_ensure_started() == 0) {
+    const uint32_t st_nt =
+        ((uint64_t)bytes >= MF_CUDA_H2D_STAGE_MIN_BYTES) ? UINT32_C(1) : UINT32_C(0);
+    mf_cuda_copy_range_fast(dst, src, bytes, st_nt);
+    return;
+  }
+  const uint32_t use_nt =
+      ((uint64_t)bytes >= MF_CUDA_H2D_NT_LARGE_BYTES) ? UINT32_C(1) : UINT32_C(0);
+  const uint32_t stripes =
+      ((uint64_t)bytes >= (UINT64_C(8) * UINT64_C(1024) * UINT64_C(1024)))
+          ? MF_CUDA_H2D_POOL_STRIPES
+          : UINT32_C(4);
+  const size_t stripe = ((bytes / (size_t)stripes) & ~(size_t)4095U);
+  if (stripe == (size_t)0) {
+    mf_cuda_copy_range_fast(dst, src, bytes, use_nt);
+    return;
+  }
+  const uint32_t nworkers = stripes - UINT32_C(1);
+  (void)pthread_mutex_lock(&mf_cuda_h2d_pool.mu);
+  mf_cuda_h2d_pool.dst = dst;
+  mf_cuda_h2d_pool.src = src;
+  mf_cuda_h2d_pool.total_bytes = bytes;
+  mf_cuda_h2d_pool.stripe_bytes = stripe;
+  mf_cuda_h2d_pool.active_workers = nworkers;
+  mf_cuda_h2d_pool.use_nt = use_nt;
+  atomic_store_explicit(&mf_cuda_h2d_pool.remaining, nworkers, memory_order_release);
+  mf_cuda_h2d_pool.generation += UINT64_C(1);
+  (void)pthread_cond_broadcast(&mf_cuda_h2d_pool.cv_work);
+  (void)pthread_mutex_unlock(&mf_cuda_h2d_pool.mu);
+
+  mf_cuda_copy_range_fast(dst, src, stripe, use_nt);
+
+  if (atomic_load_explicit(&mf_cuda_h2d_pool.remaining, memory_order_acquire) != UINT32_C(0)) {
+    (void)pthread_mutex_lock(&mf_cuda_h2d_pool.mu);
+    while (atomic_load_explicit(&mf_cuda_h2d_pool.remaining, memory_order_acquire) !=
+           UINT32_C(0)) {
+      (void)pthread_cond_wait(&mf_cuda_h2d_pool.cv_done, &mf_cuda_h2d_pool.mu);
+    }
+    (void)pthread_mutex_unlock(&mf_cuda_h2d_pool.mu);
+  }
+}
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+
 __attribute__((target("avx2"))) static void mf_cuda_fill_avx2_nt(uint8_t* dst,
                                                                  unsigned char fill_byte,
                                                                  size_t bytes) {
@@ -959,6 +1160,9 @@ static CUresult mf_cuda_copy_impl_core_locked(
   CUresult result = CUDA_SUCCESS;
   mf_cuda_payload_initialize_empty(&host_payload);
   mf_cuda_pending_initialize(&pending);
+  if (direction != MF_CUDA_COPY_D2H) {
+    mf_cuda_invalidate_launch_hints_locked();
+  }
   result = mf_cuda_stream_locked(stream, context_index, &stream_record);
   if (result == CUDA_SUCCESS) {
     result = mf_cuda_stream_scope_locked(context_index, context, stream_record, per_thread_default,
@@ -1255,19 +1459,7 @@ static CUresult mf_cuda_copy_impl_core_locked(
               (void)memset(stage_dst, (int)fill_byte, bytes);
             }
           } else {
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-            const uintptr_t dst_addr = (uintptr_t)stage_dst;
-            const uintptr_t src_addr = (uintptr_t)source_host;
-            const int disjoint = (dst_addr >= src_addr) ? ((dst_addr - src_addr) >= bytes)
-                                                        : ((src_addr - dst_addr) >= bytes);
-            if ((uint64_t)bytes >= MF_CUDA_H2D_STAGE_MIN_BYTES && disjoint != 0 &&
-                mf_cuda_cpu_supports_avx2() != 0) {
-              mf_cuda_copy_avx2_nt(stage_dst, (const uint8_t*)source_host, bytes);
-            } else
-#endif
-            {
-              (void)memcpy(stage_dst, source_host, bytes);
-            }
+            mf_cuda_h2d_stage_copy_locked(stage_dst, (const uint8_t*)source_host, bytes);
           }
           staged_ring = ring;
           staged_slot = slot;
@@ -1848,6 +2040,7 @@ static CUresult mf_cuda_memset_d2d8(CUdeviceptr dst_device, size_t dst_pitch, un
     span_bytes = (height - (size_t)1) * dst_pitch + width;
   }
   mf_cuda_lock();
+  mf_cuda_invalidate_launch_hints_locked();
   result = mf_cuda_require_locked();
   if (result == CUDA_SUCCESS) {
     result = mf_cuda_current_locked(&context_index, &context);
