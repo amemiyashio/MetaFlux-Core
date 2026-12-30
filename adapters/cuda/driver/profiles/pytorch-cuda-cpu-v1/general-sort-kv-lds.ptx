@@ -1,0 +1,27 @@
+.version 9.0
+.target sm_70
+.address_size 64
+.visible .entry metaflux_general_sort_kv_lds(
+  .param .u64 key_out,
+  .param .u64 val_out,
+  .param .u64 key_in,
+  .param .u64 val_in,
+  .param .u32 total_rows,
+  .param .u32 flags,
+  .param .u32 dim_n,
+  .param .u32 inner,
+  .param .u32 src_outer_stride,
+  .param .u32 dst_outer_stride
+)
+{
+  .reg .u32 %r0;
+  .reg .u64 %rd<4>;
+  ld.param.u64 %rd0, [key_out];
+  ld.param.u64 %rd1, [val_out];
+  ld.param.u64 %rd2, [key_in];
+  ld.param.u64 %rd3, [val_in];
+  ld.global.u32 %r0, [%rd2];
+  st.global.u32 [%rd0], %r0;
+  st.global.u32 [%rd1], %r0;
+  ret;
+}
