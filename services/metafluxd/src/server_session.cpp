@@ -11,7 +11,7 @@ namespace metaflux::service::detail {
 
 void Session::notify_spiller_demand_zero(void* ctx) noexcept {
   if (ctx != nullptr) {
-    static_cast<NvmeSpiller*>(ctx)->notify_demand_wait_released();
+    static_cast<NvmeSpiller*>(ctx)->wake_workers();
   }
 }
 
@@ -2192,6 +2192,9 @@ Session::~Session() {
       }
     }
   });
+  if (nvme_tier_enabled_ && nvme_supervisor_ != nullptr) {
+    nvme_supervisor_->trim_empty_segment();
+  }
 #if METAFLUX_DAEMON_CDEV_BACKEND
   objects_.for_each([this](std::uint64_t, std::unique_ptr<Object>& object) {
     if (object != nullptr && object->cdev_backend_memory != 0U) {
@@ -3047,7 +3050,7 @@ void Session::update_l3_stride_detector(Object& cur_obj, std::uint32_t cur_slot_
     }
     if (cur_abs_hint != 0) {
       const std::int64_t s_abs = (s.stride < 0) ? -s.stride : s.stride;
-      if (s_abs != cur_abs_hint) {
+      if (s_abs != cur_abs_hint && (s_abs != 1 || s.hint_only)) {
         continue;
       }
     }
@@ -3056,6 +3059,35 @@ void Session::update_l3_stride_detector(Object& cur_obj, std::uint32_t cur_slot_
     if (diff == s.stride && (exact_idx == kStrideStreamCount || s.lru > exact_lru)) {
       exact_idx = i;
       exact_lru = s.lru;
+    }
+  }
+  // Prevent a contiguous unit-stride (+1/-1) sweep from splitting into dual even/odd
+  // stride-+2/-2 streams after a single L2 hit skips one element: if a more recent stream
+  // on the same (for_write, arg_slot) sits 1 unit step behind cur_slot_idx in the same
+  // direction, drop the stale |stride| > 1 match so Pass 2 locks onto unit stride +1/-1.
+  if (exact_idx < kStrideStreamCount) {
+    const std::int64_t m_stride = stride_streams_[exact_idx].stride;
+    if (m_stride > 1 || m_stride < -1) {
+      const std::int64_t unit_dir = (m_stride > 0) ? 1 : -1;
+      for (std::size_t j = 0U; j < kStrideStreamCount; ++j) {
+        if (j == exact_idx) {
+          continue;
+        }
+        const StrideStream& recent = stride_streams_[j];
+        if (!recent.valid || recent.for_write != for_write || recent.lru <= exact_lru) {
+          continue;
+        }
+        if (multi_tensor_launch && recent.arg_slot != arg_slot) {
+          continue;
+        }
+        const std::int64_t rdiff =
+            static_cast<std::int64_t>(cur_slot_idx) - static_cast<std::int64_t>(recent.last_idx);
+        if (rdiff == unit_dir) {
+          stride_streams_[exact_idx].valid = false;
+          exact_idx = kStrideStreamCount;
+          break;
+        }
+      }
     }
   }
   if (exact_idx < kStrideStreamCount) {
@@ -3071,6 +3103,9 @@ void Session::update_l3_stride_detector(Object& cur_obj, std::uint32_t cur_slot_
       record_stride_hint(s.head_obj_id, s.stride);
     }
     record_stride_hint(s.prev_obj_id, s.stride);
+    if ((s.stride == 1 || s.stride == -1) && cur_abs_hint > 1) {
+      cur_obj.l3_confirmed_stride = static_cast<std::int16_t>(s.stride);
+    }
     s.prev_obj_id = cur_obj.id;
     out_stride = s.stride;
     out_streak = s.streak;
@@ -8079,16 +8114,14 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
   // Tighten session-thread futex timer slack so 20-100 us ring waits do not overshoot by ~50 us.
   (void)prctl(PR_SET_TIMERSLACK, 1000UL, 0UL, 0UL, 0UL);
 #endif
-  auto ring_readable_fast = [&]() noexcept -> bool {
+  auto wait_ring_or_ctrl = [&](std::uint64_t wait_ns) noexcept -> bool {
     const std::uint64_t pos =
         __atomic_load_n(&submission_.header->consumer.position, __ATOMIC_RELAXED);
     const std::uint32_t mask = submission_.capacity - UINT32_C(1);
-    const mf_ring_descriptor_v1* slot =
-        &submission_.descriptors[pos & static_cast<std::uint64_t>(mask)];
-    return __atomic_load_n(&slot->sequence, __ATOMIC_ACQUIRE) == pos + UINT64_C(1);
-  };
-  auto wait_ring_or_ctrl = [&](std::uint64_t wait_ns) noexcept -> bool {
-    if (ring_readable_fast()) {
+    const std::uint64_t* const slot_seq =
+        &submission_.descriptors[pos & static_cast<std::uint64_t>(mask)].sequence;
+    const std::uint64_t target_seq = pos + UINT64_C(1);
+    if (__atomic_load_n(slot_seq, __ATOMIC_ACQUIRE) == target_seq) {
       return true;
     }
     if (wait_ns == 0U) {
@@ -8109,7 +8142,7 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
 #elif defined(__aarch64__)
         __asm__ __volatile__("yield");
 #endif
-        if (ring_readable_fast()) {
+        if (__atomic_load_n(slot_seq, __ATOMIC_ACQUIRE) == target_seq) {
           return true;
         }
       }

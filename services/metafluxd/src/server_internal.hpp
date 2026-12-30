@@ -764,14 +764,13 @@ public:
       if (dma_active_ && pf_ != nullptr) {
         dma_active_ = false;
         pf_->in_flight_reads_.fetch_sub(1U, std::memory_order_acq_rel);
+        if (pf_->demand_wait_active_.fetch_sub(1U, std::memory_order_acq_rel) == 1U &&
+            pf_->on_demand_wait_zero_ != nullptr) {
+          pf_->on_demand_wait_zero_(pf_->on_demand_wait_zero_ctx_);
+        }
       }
     }
-    ~DemandReadGuard() {
-      release_dma();
-      if (pf_ != nullptr) {
-        pf_->demand_wait_active_.fetch_sub(1U, std::memory_order_release);
-      }
-    }
+    ~DemandReadGuard() { release_dma(); }
 
   private:
     NvmePrefetcher* pf_ = nullptr;

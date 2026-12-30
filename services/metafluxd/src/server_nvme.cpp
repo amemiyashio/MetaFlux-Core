@@ -387,6 +387,20 @@ bool NvmeTierSupervisor::start_from_environment() {
     if (env_u64("METAFLUX_NVME_TIER_MIN_KIB", val) && val > 0U) {
       policy_.min_tier_bytes = val * UINT64_C(1024);
     }
+    if (!has_http) {
+      if (mf_kvstore_t* store = engine_->raw_store(); store != nullptr) {
+        mf_kvstore_stats_t st{};
+        mf_kvstore_get_stats(store, &st);
+        constexpr std::uint64_t kGiB = UINT64_C(1024) * UINT64_C(1024) * UINT64_C(1024);
+        std::uint64_t floor_bytes = 0U;
+        if (env_u64("METAFLUX_NVME_REUSE_FLOOR_MIB", val)) {
+          floor_bytes = val * UINT64_C(1024) * UINT64_C(1024);
+        } else if (st.segment_cap_bytes >= UINT64_C(32) * kGiB) {
+          floor_bytes = std::min<std::uint64_t>(UINT64_C(16) * kGiB, st.segment_cap_bytes / 4U);
+        }
+        mf_kvstore_set_ephemeral_reuse_floor(store, floor_bytes);
+      }
+    }
   }
   /* Auto-enable lossless codec when L2 >= 64 MiB: under v5 (S22/Cas4/S24 + in-place decode),
    * even 2-slot L2=64 MiB beats raw DMA across load (+6.5%) and read passes (+4% to +44%).
@@ -1419,6 +1433,15 @@ void NvmeTierSupervisor::erase_tensor(std::uint64_t incarnation, std::uint64_t s
     const mf_kv_key_v1 key =
         make_tensor_chunk_key(incarnation, session_id, object_id, generation, chunk_idx);
     (void)mf_kvstore_erase(store, &key);
+  }
+}
+
+void NvmeTierSupervisor::trim_empty_segment() noexcept {
+  if (!active_ || !engine_) {
+    return;
+  }
+  if (mf_kvstore_t* store = engine_->raw_store(); store != nullptr) {
+    mf_kvstore_trim_empty(store);
   }
 }
 

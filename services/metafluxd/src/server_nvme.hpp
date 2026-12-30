@@ -72,6 +72,7 @@ class NvmeTierSupervisor {
                   void* on_dma_done_ctx = nullptr);
   void erase_tensor(std::uint64_t incarnation, std::uint64_t session_id, std::uint64_t object_id,
                     std::uint32_t generation, std::uint64_t byte_count);
+  void trim_empty_segment() noexcept;
 
  private:
   struct CodecModeStats;
