@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <elf.h>
@@ -26,13 +27,183 @@
 #include <system_error>
 #include <type_traits>
 #include <unistd.h>
+#include <unordered_set>
 #include <vector>
 #include <zlib.h>
 #endif
 
 namespace metaflux::service {
 
+namespace {
+
+thread_local std::uint32_t g_tls_launch_grid_z = 1U;
+thread_local std::uint32_t g_tls_launch_block_z = 1U;
+
 #if METAFLUX_DAEMON_VULKAN_EXECUTION
+[[nodiscard]] inline std::uint32_t active_launch_grid_z() noexcept { return g_tls_launch_grid_z; }
+[[nodiscard]] inline std::uint32_t active_launch_block_z() noexcept { return g_tls_launch_block_z; }
+#endif
+
+} // namespace
+
+ScopedVulkanLaunchDimZ::ScopedVulkanLaunchDimZ(std::uint32_t grid_z,
+                                               std::uint32_t block_z) noexcept {
+  if (__builtin_expect(grid_z != 1U || block_z != 1U, 0)) {
+    prev_grid_z = g_tls_launch_grid_z;
+    prev_block_z = g_tls_launch_block_z;
+    g_tls_launch_grid_z = grid_z;
+    g_tls_launch_block_z = block_z;
+    active = true;
+  }
+}
+
+ScopedVulkanLaunchDimZ::~ScopedVulkanLaunchDimZ() noexcept {
+  if (__builtin_expect(active, 0)) {
+    g_tls_launch_grid_z = prev_grid_z;
+    g_tls_launch_block_z = prev_block_z;
+  }
+}
+
+#if METAFLUX_DAEMON_VULKAN_EXECUTION
+struct SharedVulkanRuntime::Impl final {
+  static constexpr std::size_t kMaxCachedModules = 512U;
+
+  struct CachedModuleEntry final {
+    std::shared_ptr<backend::vulkan::VulkanKernelModule> module;
+    bool elementwise_count_bound = false;
+    bool uses_y_axis = false;
+    bool accepts_f64_scalars = false;
+    std::uint32_t binding_count = 0U;
+    std::array<std::uint8_t, backend::vulkan::kMaxBindingArguments> binding_sources{};
+    std::array<std::uint8_t, backend::vulkan::kMaxBindingArguments> binding_roles{};
+  };
+
+  std::mutex route_mutex;
+  std::atomic<bool> route_initialized{false};
+  std::shared_ptr<backend::vulkan::VulkanExecutionRoute> route;
+
+  mutable std::shared_mutex module_mutex;
+  std::unordered_map<std::string, std::shared_ptr<const CachedModuleEntry>> module_cache;
+  std::mutex inflight_mutex;
+  std::condition_variable inflight_cv;
+  std::unordered_set<std::string> inflight_keys;
+
+  std::atomic<std::uint64_t> route_reuses{0U};
+  std::atomic<std::uint64_t> pipeline_hits{0U};
+  std::atomic<std::uint64_t> pipeline_misses{0U};
+
+  struct InflightGuard final {
+    Impl* owner = nullptr;
+    std::string key;
+    ~InflightGuard() {
+      if (owner != nullptr && !key.empty()) {
+        {
+          std::lock_guard<std::mutex> lk(owner->inflight_mutex);
+          owner->inflight_keys.erase(key);
+        }
+        owner->inflight_cv.notify_all();
+      }
+    }
+  };
+
+  [[nodiscard]] std::shared_ptr<backend::vulkan::VulkanExecutionRoute> get_or_create_route() {
+    if (__builtin_expect(route_initialized.load(std::memory_order_acquire), 1)) {
+      if (route) {
+        route_reuses.fetch_add(1U, std::memory_order_relaxed);
+      }
+      return route;
+    }
+    std::lock_guard<std::mutex> lock(route_mutex);
+    if (!route_initialized.load(std::memory_order_relaxed)) {
+      route = backend::vulkan::create_vulkan_execution_route();
+      route_initialized.store(true, std::memory_order_release);
+    } else if (route) {
+      route_reuses.fetch_add(1U, std::memory_order_relaxed);
+    }
+    return route;
+  }
+
+  [[nodiscard]] std::shared_ptr<const CachedModuleEntry>
+  lookup_or_claim_module(const std::string& key_hex, InflightGuard& out_guard) {
+    {
+      std::shared_lock<std::shared_mutex> lock(module_mutex);
+      const auto it = module_cache.find(key_hex);
+      if (it != module_cache.end() && it->second != nullptr) {
+        pipeline_hits.fetch_add(1U, std::memory_order_relaxed);
+        return it->second;
+      }
+    }
+    std::unique_lock<std::mutex> ilk(inflight_mutex);
+    for (;;) {
+      {
+        std::shared_lock<std::shared_mutex> lock(module_mutex);
+        const auto it = module_cache.find(key_hex);
+        if (it != module_cache.end() && it->second != nullptr) {
+          pipeline_hits.fetch_add(1U, std::memory_order_relaxed);
+          return it->second;
+        }
+      }
+      if (!inflight_keys.contains(key_hex)) {
+        inflight_keys.insert(key_hex);
+        out_guard.owner = this;
+        out_guard.key = key_hex;
+        pipeline_misses.fetch_add(1U, std::memory_order_relaxed);
+        return nullptr;
+      }
+      inflight_cv.wait(ilk, [&]() { return !inflight_keys.contains(key_hex); });
+    }
+  }
+
+  void store_module(const std::string& key_hex, std::shared_ptr<const CachedModuleEntry> entry) {
+    if (key_hex.empty() || entry == nullptr) {
+      return;
+    }
+    std::unique_lock<std::shared_mutex> lock(module_mutex);
+    if (module_cache.size() >= kMaxCachedModules && !module_cache.contains(key_hex)) {
+      module_cache.erase(module_cache.begin());
+    }
+    module_cache.try_emplace(key_hex, std::move(entry));
+  }
+
+  void reset() noexcept {
+    {
+      std::unique_lock<std::shared_mutex> mlock(module_mutex);
+      module_cache.clear();
+    }
+    {
+      std::lock_guard<std::mutex> rlock(route_mutex);
+      route.reset();
+      route_initialized.store(false, std::memory_order_release);
+    }
+  }
+};
+
+SharedVulkanRuntime::SharedVulkanRuntime() : impl_(std::make_unique<Impl>()) {}
+SharedVulkanRuntime::~SharedVulkanRuntime() { reset(); }
+void SharedVulkanRuntime::reset() noexcept {
+  if (impl_) {
+    impl_->reset();
+  }
+}
+SharedVulkanRuntime::Stats SharedVulkanRuntime::stats() const noexcept {
+  if (!impl_) {
+    return {};
+  }
+  return Stats{
+      .route_reuses = impl_->route_reuses.load(std::memory_order_relaxed),
+      .pipeline_hits = impl_->pipeline_hits.load(std::memory_order_relaxed),
+      .pipeline_misses = impl_->pipeline_misses.load(std::memory_order_relaxed),
+  };
+}
+
+bool shared_vulkan_route_env_enabled() noexcept {
+  const char* val = std::getenv("METAFLUX_SHARED_VULKAN_ROUTE");
+  if (val == nullptr || val[0] == '\0') {
+    return true;
+  }
+  return !(val[0] == '0' || val[0] == 'n' || val[0] == 'N' || val[0] == 'f' || val[0] == 'F');
+}
+
 namespace {
 
 constexpr char kCacheFormatTag[] = "mf-spirv-disk-cache-v1";
@@ -259,13 +430,14 @@ class CachedVulkanCall final : public runtime::PreparedCall {
   };
 
   std::shared_ptr<backend::vulkan::VulkanExecutionRoute> route_;
-  std::unique_ptr<backend::vulkan::VulkanKernelModule> module_;
+  std::shared_ptr<backend::vulkan::VulkanKernelModule> module_;
   bool elementwise_count_bound_ = false;
   bool uses_y_axis_ = false;
   bool accepts_f64_scalars_ = false;
   std::uint32_t binding_count_ = 0U;
   std::array<std::uint8_t, backend::vulkan::kMaxBindingArguments> binding_sources_{};
   std::array<std::uint8_t, backend::vulkan::kMaxBindingArguments> binding_roles_{};
+  std::array<std::uint32_t, 3> max_wg_{65535U, 65535U, 65535U};
 
   static constexpr std::size_t kResolvedCacheSlots = 8U;
   struct ResolvedDeviceCacheEntry final {
@@ -428,7 +600,7 @@ class CachedVulkanCall final : public runtime::PreparedCall {
 public:
   CachedVulkanCall(
       std::shared_ptr<backend::vulkan::VulkanExecutionRoute> route,
-      std::unique_ptr<backend::vulkan::VulkanKernelModule> module, bool elementwise_count_bound,
+      std::shared_ptr<backend::vulkan::VulkanKernelModule> module, bool elementwise_count_bound,
       bool uses_y_axis, bool accepts_f64_scalars, std::uint32_t binding_count,
       const std::array<std::uint8_t, backend::vulkan::kMaxBindingArguments>& binding_sources,
       const std::array<std::uint8_t, backend::vulkan::kMaxBindingArguments>& binding_roles)
@@ -439,17 +611,22 @@ public:
         accepts_f64_scalars_(accepts_f64_scalars),
         binding_count_(binding_count),
         binding_sources_(binding_sources),
-        binding_roles_(binding_roles) {}
+        binding_roles_(binding_roles),
+        max_wg_(route_ ? route_->max_workgroup_count()
+                       : std::array<std::uint32_t, 3>{65535U, 65535U, 65535U}) {}
 
   runtime::BackendKind backend() const noexcept override { return runtime::BackendKind::Vulkan; }
 
   bool supports(const runtime::LaunchRequest& request) const noexcept override {
     const auto d = request.dimensions;
-    if (__builtin_expect(d.grid_x == 0U || d.block_x == 0U || d.grid_y == 0U || d.block_y == 0U,
+    const std::uint32_t grid_z = active_launch_grid_z();
+    const std::uint32_t block_z = active_launch_block_z();
+    if (__builtin_expect(d.grid_x == 0U || d.block_x == 0U || d.grid_y == 0U || d.block_y == 0U ||
+                             grid_z == 0U || block_z != 1U,
                          0)) {
       return false;
     }
-    if (__builtin_expect(uses_y_axis_ && (d.grid_y != 1U || d.block_y != 1U), 0)) {
+    if (__builtin_expect(uses_y_axis_ && (d.grid_y != 1U || d.block_y != 1U || grid_z != 1U), 0)) {
       return false;
     }
     const std::uint64_t threads = static_cast<std::uint64_t>(d.grid_x) * d.block_x;
@@ -459,6 +636,13 @@ public:
     if (__builtin_expect(
             elementwise_count_bound_ && request.element_count > 0U && threads < request.element_count,
             0)) {
+      return false;
+    }
+    const std::uint32_t dispatch_threads =
+        threads > 0U ? static_cast<std::uint32_t>(threads) : request.element_count;
+    const std::uint32_t gx =
+        (dispatch_threads == 0U) ? 1U : ((dispatch_threads - 1U) / 128U + 1U);
+    if (__builtin_expect(gx > max_wg_[0] || d.grid_y > max_wg_[1] || grid_z > max_wg_[2], 0)) {
       return false;
     }
     if (request.has_device_buffers) {
@@ -518,6 +702,8 @@ public:
   runtime::LaunchResult launch(const runtime::LaunchRequest& request) override {
     runtime::LaunchResult result = make_result();
     const std::uint32_t dispatch_threads = dispatch_threads_for(request);
+    const std::uint32_t grid_y = request.dimensions.grid_y;
+    const std::uint32_t grid_z = active_launch_grid_z();
 
     std::array<RawLaunchViewSlot, kStackViews> stack_views;
     std::vector<backend::vulkan::VulkanLaunchBuffer> heap_views;
@@ -538,7 +724,7 @@ public:
                      : 0U);
       backend::vulkan::VulkanAsyncTicket ticket{};
       if (route_->submit_async(*module_, launch_views, dispatch_threads, launch_flags, ticket,
-                               result.diagnostic)) {
+                               result.diagnostic, grid_y, grid_z)) {
         result.async_ticket = ticket.event_handle;
         result.status = MF_SHARED_SUCCESS;
         result.memory_active = true;
@@ -547,8 +733,8 @@ public:
       result.diagnostic.clear();
     }
 
-    auto frame =
-        route_->prepare_launch(*module_, launch_views, dispatch_threads, result.diagnostic);
+    auto frame = route_->prepare_launch(*module_, launch_views, dispatch_threads, result.diagnostic,
+                                        grid_y, grid_z);
     mf_runtime_execution execution{};
     const auto binding = frame ? frame->binding() : mf_backend_binding_v1{};
     const auto launch_req = frame ? frame->request() : mf_backend_launch_v1{};
@@ -656,10 +842,12 @@ public:
             : ((request.mode == backend::LaunchMode::AsyncNoBarrier)
                    ? MF_BACKEND_LAUNCH_NO_BARRIER
                    : 0U);
+    const std::uint32_t grid_y = request.dimensions.grid_y;
+    const std::uint32_t grid_z = active_launch_grid_z();
     backend::vulkan::VulkanAsyncTicket ticket{};
     if (route_->submit_async_with_bda_table(*module_, launch_views, dispatch_threads_for(request),
                                             launch_flags, translated_patches, ticket,
-                                            result.diagnostic)) {
+                                            result.diagnostic, grid_y, grid_z)) {
       result.async_ticket = ticket.event_handle;
       result.status = MF_SHARED_SUCCESS;
       result.memory_active = true;
@@ -672,11 +860,24 @@ public:
 
 class CachedVulkanProvider final : public runtime::Provider {
   SpirvArtifactDiskCache* cache_ = nullptr;
+  std::shared_ptr<SharedVulkanRuntime> shared_runtime_;
   std::shared_ptr<backend::vulkan::VulkanExecutionRoute> route_;
 
+  void ensure_route() {
+    if (!route_) {
+      if (shared_runtime_ != nullptr && shared_runtime_->impl() != nullptr) {
+        route_ = shared_runtime_->impl()->get_or_create_route();
+      } else {
+        route_ = backend::vulkan::create_vulkan_execution_route();
+      }
+    }
+  }
+
 public:
-  explicit CachedVulkanProvider(SpirvArtifactDiskCache* cache) noexcept
-      : cache_(cache != nullptr ? cache : &shared_vulkan_spirv_cache()) {}
+  explicit CachedVulkanProvider(SpirvArtifactDiskCache* cache,
+                                std::shared_ptr<SharedVulkanRuntime> shared_runtime = {}) noexcept
+      : cache_(cache != nullptr ? cache : &shared_vulkan_spirv_cache()),
+        shared_runtime_(std::move(shared_runtime)) {}
 
   runtime::ProviderDescriptor descriptor() const override {
     return {"vulkan", runtime::provider_interface_version,
@@ -691,9 +892,7 @@ public:
     if (byte_count == 0U) {
       return MF_SHARED_INVALID_ARGUMENT;
     }
-    if (!route_) {
-      route_ = backend::vulkan::create_vulkan_execution_route();
-    }
+    ensure_route();
     if (!route_ || !route_->ready()) {
       return MF_SHARED_NOT_SUPPORTED;
     }
@@ -722,9 +921,7 @@ public:
     if (host_ptr == nullptr || byte_count == 0U) {
       return MF_SHARED_INVALID_ARGUMENT;
     }
-    if (!route_) {
-      route_ = backend::vulkan::create_vulkan_execution_route();
-    }
+    ensure_route();
     if (!route_ || !route_->ready()) {
       return MF_SHARED_NOT_SUPPORTED;
     }
@@ -828,9 +1025,7 @@ public:
   }
 
   std::unique_ptr<runtime::PreparedCall> prepare(const runtime::PrepareRequest& request) override {
-    if (!route_) {
-      route_ = backend::vulkan::create_vulkan_execution_route();
-    }
+    ensure_route();
     if (!route_) {
       return {};
     }
@@ -851,11 +1046,22 @@ public:
     std::string cache_key;
     backend::vulkan::VulkanProgram program{};
     bool cache_hit = false;
+    auto* shared_impl = shared_runtime_ ? shared_runtime_->impl() : nullptr;
+    SharedVulkanRuntime::Impl::InflightGuard inflight_guard{};
 
     if (!bypass_cache && cache_ != nullptr) {
       const compiler::SerializationResult serialized = compiler::serialize_kernel(request.program);
       if (serialized.ok()) {
         cache_key = cache_->compute_key(route_->profile(), wg_size, serialized.text);
+        if (shared_impl != nullptr) {
+          if (auto cached_mod = shared_impl->lookup_or_claim_module(cache_key, inflight_guard);
+              cached_mod != nullptr) {
+            return std::make_unique<CachedVulkanCall>(
+                route_, cached_mod->module, cached_mod->elementwise_count_bound,
+                cached_mod->uses_y_axis, cached_mod->accepts_f64_scalars,
+                cached_mod->binding_count, cached_mod->binding_sources, cached_mod->binding_roles);
+          }
+        }
         cache_hit = cache_->lookup(cache_key, program);
       }
     }
@@ -905,13 +1111,26 @@ public:
     const auto binding_roles = program.reflection.argument_roles;
 
     std::string diagnostic;
-    auto module = route_->prepare(program, diagnostic);
-    if (!module) {
+    auto unique_module = route_->prepare(program, diagnostic);
+    if (!unique_module) {
       return {};
     }
-    return std::make_unique<CachedVulkanCall>(route_, std::move(module), elementwise_count_bound,
-                                              uses_y_axis, accepts_f64_scalars, binding_count,
-                                              binding_sources, binding_roles);
+    std::shared_ptr<backend::vulkan::VulkanKernelModule> shared_module(std::move(unique_module));
+    if (shared_impl != nullptr && !bypass_cache && !cache_key.empty()) {
+      auto entry = std::make_shared<SharedVulkanRuntime::Impl::CachedModuleEntry>();
+      entry->module = shared_module;
+      entry->elementwise_count_bound = elementwise_count_bound;
+      entry->uses_y_axis = uses_y_axis;
+      entry->accepts_f64_scalars = accepts_f64_scalars;
+      entry->binding_count = binding_count;
+      entry->binding_sources = binding_sources;
+      entry->binding_roles = binding_roles;
+      shared_impl->store_module(cache_key, std::move(entry));
+    }
+    return std::make_unique<CachedVulkanCall>(route_, std::move(shared_module),
+                                              elementwise_count_bound, uses_y_axis,
+                                              accepts_f64_scalars, binding_count, binding_sources,
+                                              binding_roles);
   }
 };
 
@@ -1397,12 +1616,14 @@ SpirvArtifactDiskCache& shared_vulkan_spirv_cache() {
 }
 
 std::shared_ptr<runtime::Provider>
-make_cached_vulkan_provider(SpirvArtifactDiskCache* cache) {
-  return std::make_shared<CachedVulkanProvider>(cache);
+make_cached_vulkan_provider(SpirvArtifactDiskCache* cache,
+                            std::shared_ptr<SharedVulkanRuntime> shared_runtime) {
+  return std::make_shared<CachedVulkanProvider>(cache, std::move(shared_runtime));
 }
 #endif
 
-runtime::ProviderRegistry make_daemon_runtime_registry() {
+runtime::ProviderRegistry
+make_daemon_runtime_registry(std::shared_ptr<SharedVulkanRuntime> shared_runtime) {
 #if METAFLUX_DAEMON_VULKAN_EXECUTION
   const char* plugin_list = std::getenv("METAFLUX_BACKEND_PLUGINS");
   if (plugin_list != nullptr && plugin_list[0] != '\0') {
@@ -1418,10 +1639,11 @@ runtime::ProviderRegistry make_daemon_runtime_registry() {
   if (auto amd = runtime::make_amd_provider()) {
     add(std::move(amd));
   }
-  add(make_cached_vulkan_provider());
+  add(make_cached_vulkan_provider(nullptr, std::move(shared_runtime)));
   add(runtime::make_cpu_provider());
   return registry;
 #else
+  static_cast<void>(shared_runtime);
   return runtime::make_default_registry();
 #endif
 }

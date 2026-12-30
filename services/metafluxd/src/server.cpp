@@ -10,9 +10,11 @@ Session::Session(UniqueFd peer, ucred credentials, std::shared_ptr<CpuExecutionE
                  std::shared_ptr<ResourceAuthority> resource_authority,
                  std::shared_ptr<CopyPathStatistics> copy_path_statistics,
                  SessionLease session_lease, bool observer,
-                 NvmeTierSupervisor* nvme_supervisor) noexcept
+                 NvmeTierSupervisor* nvme_supervisor,
+                 std::shared_ptr<SharedVulkanRuntime> shared_vulkan_runtime) noexcept
     : peer_(std::move(peer)), credentials_(credentials), view_id_(registry_authority->view_id()),
-      execution_(std::move(execution)), runtime_session_(make_daemon_runtime_registry()),
+      execution_(std::move(execution)),
+      runtime_session_(make_daemon_runtime_registry(std::move(shared_vulkan_runtime))),
       registry_authority_(std::move(registry_authority)),
       process_authority_(std::move(process_authority)),
       resource_authority_(std::move(resource_authority)),
@@ -152,6 +154,7 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
         ++plan.pin_objects[i]->tier_pin_count;
         out_pinned_ids.push_back(plan.pin_ids[i]);
       }
+      const ScopedVulkanLaunchDimZ dim_z_scope(plan.grid_z, plan.block_z);
       const auto result = runtime_session_.launch_async(
           *module->runtime_kernel, plan.arguments, plan.dimensions, std::stop_token{},
           backend::LaunchMode::Async);
@@ -788,13 +791,22 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
     }
   }
   backend::cpu::LaunchDimensions dimensions{};
+  std::uint32_t grid_z = 1U;
+  std::uint32_t block_z = 1U;
   if ((header->flags & MF_ARGUMENT_BLOCK_FLAG_LAUNCH_DIMENSIONS_XY_V1) != 0U) {
-    dimensions.grid_x =
-        static_cast<std::uint32_t>(header->reserved[MF_ARGUMENT_BLOCK_LAUNCH_GRID_X_INDEX_V1]);
+    const std::uint64_t gx_word = header->reserved[MF_ARGUMENT_BLOCK_LAUNCH_GRID_X_INDEX_V1];
+    const std::uint64_t bx_word = header->reserved[MF_ARGUMENT_BLOCK_LAUNCH_BLOCK_X_INDEX_V1];
+    if ((header->flags & MF_ARGUMENT_BLOCK_FLAG_LAUNCH_DIMENSIONS_Z_V1) != 0U) {
+      dimensions.grid_x = mf_client_unpack_dim_x_v1(gx_word);
+      grid_z = mf_client_unpack_dim_z_v1(gx_word);
+      dimensions.block_x = mf_client_unpack_dim_x_v1(bx_word);
+      block_z = mf_client_unpack_dim_z_v1(bx_word);
+    } else {
+      dimensions.grid_x = static_cast<std::uint32_t>(gx_word);
+      dimensions.block_x = static_cast<std::uint32_t>(bx_word);
+    }
     dimensions.grid_y =
         static_cast<std::uint32_t>(header->reserved[MF_ARGUMENT_BLOCK_LAUNCH_GRID_Y_INDEX_V1]);
-    dimensions.block_x =
-        static_cast<std::uint32_t>(header->reserved[MF_ARGUMENT_BLOCK_LAUNCH_BLOCK_X_INDEX_V1]);
     dimensions.block_y =
         static_cast<std::uint32_t>(header->reserved[MF_ARGUMENT_BLOCK_LAUNCH_BLOCK_Y_INDEX_V1]);
   } else {
@@ -807,6 +819,10 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
     return MF_SHARED_MALFORMED;
   }
   if (!module->runtime_kernel) return MF_SHARED_MALFORMED;
+  if ((grid_z > 1U || block_z > 1U) &&
+      (block_z != 1U || preferred_backend != runtime::BackendKind::Vulkan)) {
+    return MF_SHARED_NOT_SUPPORTED;
+  }
   const bool try_async =
       daemon_async_launch_ && !has_writable_patched_table &&
       (!has_bda_table || ro_tables_fit_async) &&
@@ -885,6 +901,7 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
   if (try_async && __builtin_expect(cached_stop_token_.stop_requested(), 0)) {
     return MF_SHARED_STALE_HANDLE;
   }
+  const ScopedVulkanLaunchDimZ dim_z_scope(grid_z, block_z);
   const auto result =
       try_async
           ? (launch_bda_patches_.empty()
@@ -895,6 +912,10 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
                        launch_bda_patches_, async_mode))
           : runtime_session_.launch(*module->runtime_kernel, arguments, dimensions,
                                     process_stop_token());
+  if ((grid_z > 1U || block_z > 1U) && result.ok() &&
+      result.backend != runtime::BackendKind::Vulkan) {
+    return MF_SHARED_NOT_SUPPORTED;
+  }
   if (result.ok() && has_writable_patched_table) {
     for (auto& slot : patched_tables_) {
       if (!slot.writable || slot.table_memory == nullptr ||
@@ -1026,6 +1047,8 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
         plan.module_generation = command.arguments[0];
         plan.module = module;
         plan.dimensions = dimensions;
+        plan.grid_z = grid_z;
+        plan.block_z = block_z;
         plan.arguments = arguments;
         plan.pin_objects = cache_pin_objects;
         plan.pin_ids = cache_pin_ids;
@@ -1233,6 +1256,7 @@ void serve_peer(UniqueFd peer, ucred credentials, std::shared_ptr<CpuExecutionEn
                 std::shared_ptr<ResourceAuthority> resource_authority,
                 std::shared_ptr<CopyPathStatistics> copy_path_statistics,
                 SessionLease session_lease, NvmeTierSupervisor* nvme_supervisor,
+                std::shared_ptr<SharedVulkanRuntime> shared_vulkan_runtime,
                 const std::shared_ptr<std::atomic_bool>& finished,
                 std::stop_token stop_token) noexcept {
   try {
@@ -1292,7 +1316,8 @@ void serve_peer(UniqueFd peer, ucred credentials, std::shared_ptr<CpuExecutionEn
       Session session(std::move(peer), credentials, std::move(execution),
                       std::move(registry_authority), std::move(process_authority),
                       std::move(resource_authority), std::move(copy_path_statistics),
-                      std::move(session_lease), observer, nvme_supervisor);
+                      std::move(session_lease), observer, nvme_supervisor,
+                      std::move(shared_vulkan_runtime));
       if (session.initialize() == MF_SHARED_SUCCESS) {
         session.serve(request, stop_token);
       }
@@ -1370,6 +1395,16 @@ int run(std::string_view socket_path) {
   }
 
   std::vector<ActiveSession> sessions;
+  std::shared_ptr<SharedVulkanRuntime> shared_vulkan_runtime;
+#if METAFLUX_DAEMON_VULKAN_EXECUTION
+  if (shared_vulkan_route_env_enabled()) {
+    try {
+      shared_vulkan_runtime = std::make_shared<SharedVulkanRuntime>();
+    } catch (const std::bad_alloc&) {
+      shared_vulkan_runtime.reset();
+    }
+  }
+#endif
   std::shared_ptr<RegistryAuthority> registry_authority;
   std::shared_ptr<ProcessAuthority> process_authority;
   std::shared_ptr<ResourceAuthority> resource_authority;
@@ -1457,12 +1492,13 @@ int run(std::string_view socket_path) {
           .thread = std::jthread([peer = std::move(peer), credentials, execution,
                                   registry_authority, process_authority, resource_authority,
                                   copy_path_statistics, session_lease = std::move(*session_lease),
-                                  nvme_ptr = &nvme_supervisor,
+                                  nvme_ptr = &nvme_supervisor, shared_vulkan_runtime,
                                   finished](std::stop_token stop_token) mutable {
             serve_peer(std::move(peer), credentials, std::move(execution),
                        std::move(registry_authority), std::move(process_authority),
                        std::move(resource_authority), std::move(copy_path_statistics),
-                       std::move(session_lease), nvme_ptr, finished, stop_token);
+                       std::move(session_lease), nvme_ptr, std::move(shared_vulkan_runtime),
+                       finished, stop_token);
           }),
       });
     }
@@ -1470,6 +1506,12 @@ int run(std::string_view socket_path) {
 
   sessions.clear();
   nvme_supervisor.stop();
+#if METAFLUX_DAEMON_VULKAN_EXECUTION
+  if (shared_vulkan_runtime) {
+    shared_vulkan_runtime->reset();
+    shared_vulkan_runtime.reset();
+  }
+#endif
 #if METAFLUX_DAEMON_VULKAN_EXECUTION
   {
     const auto spv_stats = shared_vulkan_spirv_cache().stats();

@@ -2993,7 +2993,8 @@ mf_shared_status_v1 validate_argument_block_v1(
     return mf_client_argument_block_validate_v1(bytes, byte_count);
   }
   constexpr std::uint32_t kAllowedWithBda =
-      MF_ARGUMENT_BLOCK_FLAG_LAUNCH_DIMENSIONS_XY_V1 | MF_ARGUMENT_BLOCK_FLAG_BDA_TABLE_V1;
+      MF_ARGUMENT_BLOCK_FLAG_LAUNCH_DIMENSIONS_XY_V1 |
+      MF_ARGUMENT_BLOCK_FLAG_LAUNCH_DIMENSIONS_Z_V1 | MF_ARGUMENT_BLOCK_FLAG_BDA_TABLE_V1;
   if (header->magic != MF_SHARED_ARGUMENT_BLOCK_MAGIC ||
       header->abi_version != MF_SHARED_DEVICE_ABI_VERSION_1 ||
       header->header_size != sizeof(*header) ||
@@ -3002,12 +3003,28 @@ mf_shared_status_v1 validate_argument_block_v1(
     return MF_SHARED_MALFORMED;
   }
   const bool has_dims = (header->flags & MF_ARGUMENT_BLOCK_FLAG_LAUNCH_DIMENSIONS_XY_V1) != 0U;
-  for (std::uint32_t r = 0U; r < 4U; ++r) {
-    if (!has_dims && header->reserved[r] != 0U) {
+  const bool has_dim_z = (header->flags & MF_ARGUMENT_BLOCK_FLAG_LAUNCH_DIMENSIONS_Z_V1) != 0U;
+  if (has_dim_z && !has_dims) {
+    return MF_SHARED_MALFORMED;
+  }
+  if (has_dim_z) {
+    const std::uint64_t gx_word = header->reserved[MF_ARGUMENT_BLOCK_LAUNCH_GRID_X_INDEX_V1];
+    const std::uint64_t gy_word = header->reserved[MF_ARGUMENT_BLOCK_LAUNCH_GRID_Y_INDEX_V1];
+    const std::uint64_t bx_word = header->reserved[MF_ARGUMENT_BLOCK_LAUNCH_BLOCK_X_INDEX_V1];
+    const std::uint64_t by_word = header->reserved[MF_ARGUMENT_BLOCK_LAUNCH_BLOCK_Y_INDEX_V1];
+    if (mf_client_unpack_dim_x_v1(gx_word) == 0U || mf_client_unpack_dim_z_v1(gx_word) == 0U ||
+        gy_word == 0U || gy_word > UINT32_MAX || mf_client_unpack_dim_x_v1(bx_word) == 0U ||
+        mf_client_unpack_dim_z_v1(bx_word) == 0U || by_word == 0U || by_word > UINT32_MAX) {
       return MF_SHARED_MALFORMED;
     }
-    if (has_dims && (header->reserved[r] == 0U || header->reserved[r] > UINT32_MAX)) {
-      return MF_SHARED_MALFORMED;
+  } else {
+    for (std::uint32_t r = 0U; r < 4U; ++r) {
+      if (!has_dims && header->reserved[r] != 0U) {
+        return MF_SHARED_MALFORMED;
+      }
+      if (has_dims && (header->reserved[r] == 0U || header->reserved[r] > UINT32_MAX)) {
+        return MF_SHARED_MALFORMED;
+      }
     }
   }
   std::uint64_t base_size = 0U;

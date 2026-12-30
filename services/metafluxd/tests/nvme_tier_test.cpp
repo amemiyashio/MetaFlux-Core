@@ -5838,7 +5838,7 @@ static void test_batch129_lossless_nvme_codec_and_persistent_compat(const std::s
       std::vector<std::vector<uint8_t>> originals(kCount, std::vector<uint8_t>(kBytes));
       std::vector<std::pair<uint64_t, uint64_t>> objs(kCount);
       for (size_t i = 0U; i < kCount; ++i) {
-        if (i == kCount - 1U) {
+        if (i == 0U) {
           for (size_t b = 0U; b < kBytes; b += 4U) {
             const uint32_t v = static_cast<uint32_t>(rng());
             std::memcpy(originals[i].data() + b, &v, 4U);

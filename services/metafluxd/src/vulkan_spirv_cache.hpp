@@ -2,10 +2,6 @@
 
 #include "metaflux/runtime/provider.hpp"
 
-#if METAFLUX_DAEMON_VULKAN_EXECUTION
-#include "metaflux/backend/vulkan_program.hpp"
-#include "metaflux/backend/vulkan_target.hpp"
-
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -18,7 +14,29 @@
 #include <string_view>
 #include <unordered_map>
 
+#if METAFLUX_DAEMON_VULKAN_EXECUTION
+#include "metaflux/backend/vulkan_program.hpp"
+#include "metaflux/backend/vulkan_target.hpp"
+#endif
+
 namespace metaflux::service {
+
+// Scoped thread-local Z launch dimensions for forwarding (grid_z, block_z) from
+// metafluxd Session::process_launch -> CachedVulkanCall across the frozen
+// contracts/backend/launch.hpp LaunchDimensions boundary. Zero overhead when (1, 1).
+struct ScopedVulkanLaunchDimZ final {
+  std::uint32_t prev_grid_z = 1U;
+  std::uint32_t prev_block_z = 1U;
+  bool active = false;
+  ScopedVulkanLaunchDimZ(std::uint32_t grid_z, std::uint32_t block_z) noexcept;
+  ~ScopedVulkanLaunchDimZ() noexcept;
+  ScopedVulkanLaunchDimZ(const ScopedVulkanLaunchDimZ&) = delete;
+  ScopedVulkanLaunchDimZ& operator=(const ScopedVulkanLaunchDimZ&) = delete;
+};
+
+class SharedVulkanRuntime;
+
+#if METAFLUX_DAEMON_VULKAN_EXECUTION
 
 struct SpirvDiskCacheOptions final {
   std::filesystem::path cache_dir{};
@@ -101,14 +119,42 @@ private:
 
 [[nodiscard]] SpirvArtifactDiskCache& shared_vulkan_spirv_cache();
 
-[[nodiscard]] std::shared_ptr<runtime::Provider>
-make_cached_vulkan_provider(SpirvArtifactDiskCache* cache = nullptr);
+[[nodiscard]] bool shared_vulkan_route_env_enabled() noexcept;
 
-} // namespace metaflux::service
+// Server-owned shared VulkanExecutionRoute + compiled VulkanKernelModule cache
+// across client sessions in one metafluxd process. Explicitly reset() after all
+// sessions join and before run() exits (zero static-destructor Vulkan hazards).
+class SharedVulkanRuntime final {
+public:
+  struct Stats final {
+    std::uint64_t route_reuses = 0U;
+    std::uint64_t pipeline_hits = 0U;
+    std::uint64_t pipeline_misses = 0U;
+  };
+
+  SharedVulkanRuntime();
+  ~SharedVulkanRuntime();
+  SharedVulkanRuntime(const SharedVulkanRuntime&) = delete;
+  SharedVulkanRuntime& operator=(const SharedVulkanRuntime&) = delete;
+
+  void reset() noexcept;
+  [[nodiscard]] Stats stats() const noexcept;
+
+  struct Impl;
+  [[nodiscard]] Impl* impl() noexcept { return impl_.get(); }
+  [[nodiscard]] const Impl* impl() const noexcept { return impl_.get(); }
+
+private:
+  std::unique_ptr<Impl> impl_;
+};
+
+[[nodiscard]] std::shared_ptr<runtime::Provider>
+make_cached_vulkan_provider(SpirvArtifactDiskCache* cache = nullptr,
+                            std::shared_ptr<SharedVulkanRuntime> shared_runtime = {});
+
 #endif
 
-namespace metaflux::service {
-
-[[nodiscard]] runtime::ProviderRegistry make_daemon_runtime_registry();
+[[nodiscard]] runtime::ProviderRegistry
+make_daemon_runtime_registry(std::shared_ptr<SharedVulkanRuntime> shared_runtime = {});
 
 } // namespace metaflux::service

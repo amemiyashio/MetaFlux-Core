@@ -27,6 +27,11 @@ typedef struct add_argument_block {
   mf_argument_entry_v1 entries[4];
 } add_argument_block;
 
+typedef struct cdist_3d_argument_block {
+  mf_argument_block_header_v1 header;
+  mf_argument_entry_v1 entries[9];
+} cdist_3d_argument_block;
+
 typedef struct copy_argument_block {
   mf_argument_block_header_v1 header;
   mf_argument_entry_v1 entries[4];
@@ -1388,6 +1393,265 @@ cleanup:
   return rc;
 }
 
+static const char cdist_lds_ptx[] = ".version 9.0\n"
+                                    ".target sm_70\n"
+                                    ".address_size 64\n"
+                                    ".visible .entry metaflux_general_cdist_lds(\n"
+                                    "  .param .u64 out,\n"
+                                    "  .param .u64 x1,\n"
+                                    "  .param .u64 x2,\n"
+                                    "  .param .u32 flags,\n"
+                                    "  .param .u32 p_rows,\n"
+                                    "  .param .u32 r_rows,\n"
+                                    "  .param .u32 m_cols,\n"
+                                    "  .param .u32 p_bits,\n"
+                                    "  .param .u32 inv_p_bits\n"
+                                    ")\n"
+                                    "{\n"
+                                    "  .reg .u32 %r0;\n"
+                                    "  .reg .u64 %rd<3>;\n"
+                                    "  ld.param.u64 %rd0, [out];\n"
+                                    "  ld.param.u64 %rd1, [x1];\n"
+                                    "  ld.param.u64 %rd2, [x2];\n"
+                                    "  ld.global.u32 %r0, [%rd1];\n"
+                                    "  st.global.u32 [%rd0], %r0;\n"
+                                    "  ret;\n"
+                                    "}\n";
+
+static int run_vulkan_cdist_3d_kernel(mf_client_session_v1* session, uint64_t* next_request_id) {
+  enum { kB = 2U, kP = 64U, kR = 128U, kM = 32U };
+  const size_t x1_count = (size_t)kB * kP * kM;
+  const size_t x2_count = (size_t)kB * kR * kM;
+  const size_t out_count = (size_t)kB * kP * kR;
+  const size_t x1_bytes = x1_count * sizeof(float);
+  const size_t x2_bytes = x2_count * sizeof(float);
+  const size_t out_bytes = out_count * sizeof(float);
+  const size_t ptx_len = strlen(cdist_lds_ptx);
+  const size_t req_len = MF_CLIENT_KERNEL_REQUEST_HEADER_SIZE_V1 + ptx_len;
+  uint8_t* req_bytes = (uint8_t*)malloc(req_len);
+  float* x1_host_arr = (float*)malloc(x1_bytes);
+  float* x2_host_arr = (float*)malloc(x2_bytes);
+  float* out_host_arr = (float*)malloc(out_bytes);
+  mf_client_payload_v1 host_x1 = {.owned_fd = -1};
+  mf_client_payload_v1 host_x2 = {.owned_fd = -1};
+  mf_client_payload_v1 host_out = {.owned_fd = -1};
+  mf_client_payload_v1 artifact_payload = {.owned_fd = -1};
+  mf_client_payload_v1 arg_payload = {.owned_fd = -1};
+  object_ref x1_h = {0, 0}, x2_h = {0, 0}, out_h = {0, 0};
+  object_ref x1_d = {0, 0}, x2_d = {0, 0}, out_d = {0, 0};
+  object_ref artifact = {0, 0}, module = {0, 0}, arg_block = {0, 0}, ignored = {0, 0};
+  cdist_3d_argument_block args;
+  mf_client_completion_v1 completion;
+  int rc = 0;
+
+  if (req_bytes == (uint8_t*)0 || x1_host_arr == (float*)0 || x2_host_arr == (float*)0 ||
+      out_host_arr == (float*)0) {
+    rc = 1;
+    goto cleanup;
+  }
+  for (size_t i = 0U; i < x1_count; ++i) {
+    x1_host_arr[i] = (float)((int)((i * 7U + 3U) % 29U) - 14) * 0.125f;
+  }
+  for (size_t i = 0U; i < x2_count; ++i) {
+    x2_host_arr[i] = (float)((int)((i * 11U + 5U) % 31U) - 15) * 0.125f;
+  }
+  for (size_t i = 0U; i < out_count; ++i) {
+    out_host_arr[i] = -777.0f;
+  }
+  if (mf_client_payload_create_v1((const uint8_t*)x1_host_arr, x1_bytes, 0U, &host_x1) !=
+          MF_SHARED_SUCCESS ||
+      mf_client_payload_create_v1((const uint8_t*)x2_host_arr, x2_bytes, 0U, &host_x2) !=
+          MF_SHARED_SUCCESS ||
+      mf_client_payload_create_v1((const uint8_t*)out_host_arr, out_bytes,
+                                  MF_CLIENT_PAYLOAD_WRITABLE_V1, &host_out) != MF_SHARED_SUCCESS) {
+    rc = 2;
+    goto cleanup;
+  }
+  if (!control_object(session, MF_CLIENT_CONTROL_HOST_MEMORY_REGISTER_V1,
+                      MF_CLIENT_CONTROL_FLAG_PAYLOAD_FD | MF_CLIENT_CONTROL_FLAG_READ,
+                      MF_CLIENT_RUNTIME_CONTEXT_ID_V1, x1_bytes, host_x1.owned_fd,
+                      MF_CLIENT_CONTROL_OK, &x1_h, (int32_t*)0) ||
+      !control_object(session, MF_CLIENT_CONTROL_HOST_MEMORY_REGISTER_V1,
+                      MF_CLIENT_CONTROL_FLAG_PAYLOAD_FD | MF_CLIENT_CONTROL_FLAG_READ,
+                      MF_CLIENT_RUNTIME_CONTEXT_ID_V1, x2_bytes, host_x2.owned_fd,
+                      MF_CLIENT_CONTROL_OK, &x2_h, (int32_t*)0) ||
+      !control_object(session, MF_CLIENT_CONTROL_HOST_MEMORY_REGISTER_V1,
+                      MF_CLIENT_CONTROL_FLAG_PAYLOAD_FD | MF_CLIENT_CONTROL_FLAG_READ |
+                          MF_CLIENT_CONTROL_FLAG_WRITE,
+                      MF_CLIENT_RUNTIME_CONTEXT_ID_V1, out_bytes, host_out.owned_fd,
+                      MF_CLIENT_CONTROL_OK, &out_h, (int32_t*)0) ||
+      !control_object(session, MF_CLIENT_CONTROL_DEVICE_MEMORY_ALLOC_V1, 0U,
+                      MF_CLIENT_RUNTIME_CONTEXT_ID_V1, x1_bytes, -1, MF_CLIENT_CONTROL_OK, &x1_d,
+                      (int32_t*)0) ||
+      !control_object(session, MF_CLIENT_CONTROL_DEVICE_MEMORY_ALLOC_V1, 0U,
+                      MF_CLIENT_RUNTIME_CONTEXT_ID_V1, x2_bytes, -1, MF_CLIENT_CONTROL_OK, &x2_d,
+                      (int32_t*)0) ||
+      !control_object(session, MF_CLIENT_CONTROL_DEVICE_MEMORY_ALLOC_V1, 0U,
+                      MF_CLIENT_RUNTIME_CONTEXT_ID_V1, out_bytes, -1, MF_CLIENT_CONTROL_OK, &out_d,
+                      (int32_t*)0)) {
+    rc = 3;
+    goto cleanup;
+  }
+  if (mf_client_submit_copy_v1(&session->submission, *next_request_id, x1_d.id, x1_d.generation,
+                               x1_h.id, x1_h.generation, x1_bytes, 0U) != MF_SHARED_SUCCESS ||
+      !wait_completion(session, (*next_request_id)++, MF_SHARED_SUCCESS, &completion) ||
+      mf_client_submit_copy_v1(&session->submission, *next_request_id, x2_d.id, x2_d.generation,
+                               x2_h.id, x2_h.generation, x2_bytes, 0U) != MF_SHARED_SUCCESS ||
+      !wait_completion(session, (*next_request_id)++, MF_SHARED_SUCCESS, &completion)) {
+    rc = 4;
+    goto cleanup;
+  }
+  mf_client_kernel_request_init_v1((mf_client_kernel_request_v1*)req_bytes,
+                                   MF_CLIENT_KERNEL_REQUEST_PROFILE_BASELINE_V1,
+                                   MF_CLIENT_KERNEL_REQUEST_OPERATION_ELEMENTWISE_ADD_F32_V1,
+                                   MF_CLIENT_KERNEL_REQUEST_KERNEL_IR_SCHEMA_VERSION_V1, req_len);
+  (void)memcpy(req_bytes + MF_CLIENT_KERNEL_REQUEST_HEADER_SIZE_V1, cdist_lds_ptx, ptx_len);
+  if (mf_client_kernel_request_validate_v1(req_bytes, req_len) != MF_CLIENT_CONTROL_OK ||
+      mf_client_payload_create_v1(req_bytes, req_len, 0U, &artifact_payload) != MF_SHARED_SUCCESS ||
+      !control_object(session, MF_CLIENT_CONTROL_KERNEL_REQUEST_REGISTER_V1,
+                      MF_CLIENT_CONTROL_FLAG_PAYLOAD_FD, MF_CLIENT_RUNTIME_CONTEXT_ID_V1, req_len,
+                      artifact_payload.owned_fd, MF_CLIENT_CONTROL_OK, &artifact, (int32_t*)0) ||
+      mf_client_submit_module_load_v1(&session->submission, *next_request_id, artifact.id,
+                                      artifact.generation, 0U) != MF_SHARED_SUCCESS ||
+      !wait_completion(session, (*next_request_id)++, MF_SHARED_SUCCESS, &completion)) {
+    rc = 5;
+    goto cleanup;
+  }
+  module.id = completion.result_id;
+  module.generation = completion.result_generation;
+  (void)control_object(session, MF_CLIENT_CONTROL_ARTIFACT_RELEASE_V1, 0U, artifact.id,
+                       artifact.generation, -1, MF_CLIENT_CONTROL_OK, &ignored, (int32_t*)0);
+
+  const size_t arg_bytes =
+      sizeof(mf_argument_block_header_v1) + (UINT32_C(9) * sizeof(mf_argument_entry_v1));
+  (void)memset(&args, 0, sizeof(args));
+  args.header.magic = MF_SHARED_ARGUMENT_BLOCK_MAGIC;
+  args.header.abi_version = MF_SHARED_DEVICE_ABI_VERSION_1;
+  args.header.header_size = (uint32_t)sizeof(args.header);
+  args.header.entry_size = (uint32_t)sizeof(args.entries[0]);
+  args.header.entry_count = UINT32_C(9);
+  args.header.flags = MF_ARGUMENT_BLOCK_FLAG_LAUNCH_DIMENSIONS_XYZ_V1;
+  args.header.total_size = arg_bytes;
+  args.header.reserved[MF_ARGUMENT_BLOCK_LAUNCH_GRID_X_INDEX_V1] =
+      mf_client_pack_dim_xz_v1((kR + 63U) / 64U, kB);
+  args.header.reserved[MF_ARGUMENT_BLOCK_LAUNCH_GRID_Y_INDEX_V1] = (uint64_t)((kP + 31U) / 32U);
+  args.header.reserved[MF_ARGUMENT_BLOCK_LAUNCH_BLOCK_X_INDEX_V1] =
+      mf_client_pack_dim_xz_v1(UINT32_C(128), UINT32_C(1));
+  args.header.reserved[MF_ARGUMENT_BLOCK_LAUNCH_BLOCK_Y_INDEX_V1] = UINT64_C(1);
+
+  args.entries[0].kind = MF_ARGUMENT_KIND_BUFFER;
+  args.entries[0].flags = MF_ARGUMENT_BUFFER_WRITE;
+  args.entries[0].object_id = out_d.id;
+  args.entries[0].object_generation = out_d.generation;
+  args.entries[1].kind = MF_ARGUMENT_KIND_BUFFER;
+  args.entries[1].flags = MF_ARGUMENT_BUFFER_READ;
+  args.entries[1].object_id = x1_d.id;
+  args.entries[1].object_generation = x1_d.generation;
+  args.entries[2].kind = MF_ARGUMENT_KIND_BUFFER;
+  args.entries[2].flags = MF_ARGUMENT_BUFFER_READ;
+  args.entries[2].object_id = x2_d.id;
+  args.entries[2].object_generation = x2_d.generation;
+  args.entries[3].kind = MF_ARGUMENT_KIND_U32;
+  args.entries[3].value = UINT64_C(4); /* f32 L1 cdist (dmode=1, bit2) */
+  args.entries[4].kind = MF_ARGUMENT_KIND_U32;
+  args.entries[4].value = (uint64_t)kP;
+  args.entries[5].kind = MF_ARGUMENT_KIND_U32;
+  args.entries[5].value = (uint64_t)kR;
+  args.entries[6].kind = MF_ARGUMENT_KIND_U32;
+  args.entries[6].value = (uint64_t)kM;
+  args.entries[7].kind = MF_ARGUMENT_KIND_U32;
+  args.entries[7].value = UINT64_C(0x3f800000); /* 1.0f */
+  args.entries[8].kind = MF_ARGUMENT_KIND_U32;
+  args.entries[8].value = UINT64_C(0x3f800000); /* 1.0f */
+
+  if (mf_client_argument_block_validate_v1((const uint8_t*)&args, arg_bytes) != MF_SHARED_SUCCESS) {
+    rc = 60;
+    goto cleanup;
+  }
+  if (mf_client_payload_create_v1((const uint8_t*)&args, arg_bytes, 0U, &arg_payload) !=
+      MF_SHARED_SUCCESS) {
+    rc = 61;
+    goto cleanup;
+  }
+  if (!control_object(session, MF_CLIENT_CONTROL_ARGUMENT_BLOCK_REGISTER_V1,
+                      MF_CLIENT_CONTROL_FLAG_PAYLOAD_FD, MF_CLIENT_RUNTIME_CONTEXT_ID_V1, arg_bytes,
+                      arg_payload.owned_fd, MF_CLIENT_CONTROL_OK, &arg_block, (int32_t*)0)) {
+    rc = 62;
+    goto cleanup;
+  }
+  if (mf_client_submit_launch_v1(&session->submission, *next_request_id, module.id,
+                                 module.generation, MF_KERNEL_PRIMARY_ENTRY_ID, arg_block.id,
+                                 arg_block.generation, 0U) != MF_SHARED_SUCCESS) {
+    rc = 63;
+    goto cleanup;
+  }
+  if (!wait_completion(session, (*next_request_id)++, MF_SHARED_SUCCESS, &completion)) {
+    fprintf(stderr, "cdist_3d launch completion status=%u\n", (unsigned)completion.status);
+    rc = 64;
+    goto cleanup;
+  }
+  if (mf_client_submit_copy_v1(&session->submission, *next_request_id, out_h.id, out_h.generation,
+                               out_d.id, out_d.generation, out_bytes, 0U) != MF_SHARED_SUCCESS ||
+      !wait_completion(session, (*next_request_id)++, MF_SHARED_SUCCESS, &completion)) {
+    rc = 65;
+    goto cleanup;
+  }
+  (void)memcpy(out_host_arr, host_out.mapping, out_bytes);
+  for (uint32_t b = 0U; b < kB; ++b) {
+    for (uint32_t pi = 0U; pi < kP; ++pi) {
+      for (uint32_t rj = 0U; rj < kR; ++rj) {
+        float want = 0.0f;
+        for (uint32_t k = 0U; k < kM; ++k) {
+          want += abs_f32_local(x1_host_arr[(b * kP + pi) * kM + k] -
+                                x2_host_arr[(b * kR + rj) * kM + k]);
+        }
+        const float got = out_host_arr[(b * kP + pi) * kR + rj];
+        if (abs_f32_local(got - want) > 1e-4f) {
+          fprintf(stderr, "cdist_3d mismatch at (%u,%u,%u): got=%f want=%f\n", b, pi, rj,
+                  (double)got, (double)want);
+          rc = 7;
+          goto cleanup;
+        }
+      }
+    }
+  }
+  (void)control_object(session, MF_CLIENT_CONTROL_ARGUMENT_BLOCK_RELEASE_V1, 0U, arg_block.id,
+                       arg_block.generation, -1, MF_CLIENT_CONTROL_OK, &ignored, (int32_t*)0);
+  if (mf_client_submit_module_unload_v1(&session->submission, *next_request_id, module.id,
+                                        module.generation) != MF_SHARED_SUCCESS ||
+      !wait_completion(session, (*next_request_id)++, MF_SHARED_SUCCESS, &completion)) {
+    rc = 8;
+    goto cleanup;
+  }
+
+cleanup:
+  if (rc != 0) {
+    fprintf(stderr, "run_vulkan_cdist_3d_kernel failed at step rc=%d\n", rc);
+  }
+  if (out_d.id != 0U) {
+    (void)control_object(session, MF_CLIENT_CONTROL_DEVICE_MEMORY_FREE_V1, 0U, out_d.id,
+                         out_d.generation, -1, MF_CLIENT_CONTROL_OK, &ignored, (int32_t*)0);
+  }
+  if (x2_d.id != 0U) {
+    (void)control_object(session, MF_CLIENT_CONTROL_DEVICE_MEMORY_FREE_V1, 0U, x2_d.id,
+                         x2_d.generation, -1, MF_CLIENT_CONTROL_OK, &ignored, (int32_t*)0);
+  }
+  if (x1_d.id != 0U) {
+    (void)control_object(session, MF_CLIENT_CONTROL_DEVICE_MEMORY_FREE_V1, 0U, x1_d.id,
+                         x1_d.generation, -1, MF_CLIENT_CONTROL_OK, &ignored, (int32_t*)0);
+  }
+  mf_client_payload_close_v1(&arg_payload);
+  mf_client_payload_close_v1(&artifact_payload);
+  mf_client_payload_close_v1(&host_out);
+  mf_client_payload_close_v1(&host_x2);
+  mf_client_payload_close_v1(&host_x1);
+  free(out_host_arr);
+  free(x2_host_arr);
+  free(x1_host_arr);
+  free(req_bytes);
+  return rc;
+}
+
 static int run_standalone_vulkan(const char* daemon_path, const char* socket_path) {
   enum { kTotal = 64U, kActive = 63U };
   int trace_pipe[2] = {-1, -1};
@@ -1506,6 +1770,12 @@ static int run_standalone_vulkan(const char* daemon_path, const char* socket_pat
     }
   }
 
+  /* 4. Native 1-dispatch 3D metaflux_general_cdist_lds (grid=(2,2,2), block=(128,1,1)) */
+  if (run_vulkan_cdist_3d_kernel(&session, &request_id) != 0) {
+    rc = 35;
+    goto cleanup;
+  }
+
   mf_client_session_close_v1(&session);
   connected = 0;
   if (kill(child, SIGTERM) != 0 || !wait_for_child(child)) {
@@ -1539,14 +1809,14 @@ static int run_standalone_vulkan(const char* daemon_path, const char* socket_pat
       vk_hits++;
       cursor += 19;
     }
-    if (vk_hits < 3U) {
-      fprintf(stderr, "daemon-cross-process-vulkan: expected >=3 MF_VULKAN_EXECUTION, got %u:\n%s\n",
+    if (vk_hits < 4U) {
+      fprintf(stderr, "daemon-cross-process-vulkan: expected >=4 MF_VULKAN_EXECUTION, got %u:\n%s\n",
               vk_hits, trace_buf);
       rc = 42;
       goto cleanup;
     }
     printf("Cross-process metafluxd Vulkan GPU qualification passed "
-           "(add_u32 + mul_f32 + div_f32, MF_VULKAN_EXECUTION=%u, 0 CPU fallbacks)\n",
+           "(add_u32 + mul_f32 + div_f32 + cdist_lds_3d, MF_VULKAN_EXECUTION=%u, 0 CPU fallbacks)\n",
            vk_hits);
   }
 

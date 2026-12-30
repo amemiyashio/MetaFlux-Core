@@ -64,6 +64,10 @@
 #define METAFLUX_DAEMON_CDEV_BACKEND 0
 #endif
 
+namespace metaflux::service {
+class SharedVulkanRuntime;
+} // namespace metaflux::service
+
 namespace metaflux::service::detail {
 
 inline constexpr std::uint32_t kRingCapacity = 256U;
@@ -1627,6 +1631,8 @@ struct CachedLaunchPlan final {
   std::uint64_t module_generation = 0U;
   Object* module = nullptr;
   backend::cpu::LaunchDimensions dimensions{};
+  std::uint32_t grid_z = 1U;
+  std::uint32_t block_z = 1U;
   std::vector<backend::cpu::Argument> arguments;
   std::array<Object*, kMaxPins> pin_objects{};
   std::array<std::uint64_t, kMaxPins> pin_ids{};
@@ -1813,7 +1819,8 @@ public:
           std::shared_ptr<ProcessAuthority> process_authority,
           std::shared_ptr<ResourceAuthority> resource_authority,
           std::shared_ptr<CopyPathStatistics> copy_path_statistics, SessionLease session_lease,
-          bool observer, NvmeTierSupervisor* nvme_supervisor = nullptr) noexcept;
+          bool observer, NvmeTierSupervisor* nvme_supervisor = nullptr,
+          std::shared_ptr<SharedVulkanRuntime> shared_vulkan_runtime = {}) noexcept;
   ~Session();
 
   Session(const Session&) = delete;
