@@ -20,6 +20,43 @@ if(METAFLUX_DAEMON_VULKAN_EXECUTION)
     metaflux.integration.daemon-cross-process-vulkan
     PROPERTIES LABELS "integration;runtime;daemon;vulkan" TIMEOUT 60
   )
+
+  add_executable(
+    metafluxd_spirv_disk_cache_test
+    spirv_disk_cache_test.cpp
+    ../src/vulkan_spirv_cache.cpp
+  )
+  target_include_directories(
+    metafluxd_spirv_disk_cache_test
+    PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../src"
+  )
+  target_compile_definitions(
+    metafluxd_spirv_disk_cache_test
+    PRIVATE
+      "METAFLUX_PROJECT_VERSION=\"${PROJECT_VERSION}\""
+      METAFLUX_DAEMON_VULKAN_EXECUTION=1
+  )
+  target_link_options(metafluxd_spirv_disk_cache_test PRIVATE "LINKER:--build-id=sha1")
+  target_link_libraries(
+    metafluxd_spirv_disk_cache_test
+    PRIVATE
+      MetaFlux::RuntimeSession
+      MetaFlux::RuntimeAssembly
+      MetaFlux::RuntimeExecution
+      MetaFlux::CompilerCore
+      MetaFlux::CompilerVulkan
+      MetaFlux::ExecutionVulkanWorker
+      ZLIB::ZLIB
+  )
+  metaflux_configure_target(metafluxd_spirv_disk_cache_test CXX)
+  add_test(
+    NAME metaflux.unit.daemon-spirv-disk-cache
+    COMMAND metafluxd_spirv_disk_cache_test $<TARGET_FILE:metafluxd>
+  )
+  set_tests_properties(
+    metaflux.unit.daemon-spirv-disk-cache
+    PROPERTIES LABELS "unit;runtime;daemon;vulkan" TIMEOUT 60
+  )
 endif()
 
 add_executable(metafluxd_noop_stress_test noop_stress.c)

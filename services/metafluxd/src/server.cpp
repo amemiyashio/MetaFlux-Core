@@ -1,5 +1,6 @@
 #include "server_internal.hpp"
 #include "server_nvme.hpp"
+#include "vulkan_spirv_cache.hpp"
 
 namespace metaflux::service::detail {
 
@@ -11,7 +12,7 @@ Session::Session(UniqueFd peer, ucred credentials, std::shared_ptr<CpuExecutionE
                  SessionLease session_lease, bool observer,
                  NvmeTierSupervisor* nvme_supervisor) noexcept
     : peer_(std::move(peer)), credentials_(credentials), view_id_(registry_authority->view_id()),
-      execution_(std::move(execution)), runtime_session_(runtime::make_default_registry()),
+      execution_(std::move(execution)), runtime_session_(make_daemon_runtime_registry()),
       registry_authority_(std::move(registry_authority)),
       process_authority_(std::move(process_authority)),
       resource_authority_(std::move(resource_authority)),
@@ -1469,6 +1470,18 @@ int run(std::string_view socket_path) {
 
   sessions.clear();
   nvme_supervisor.stop();
+#if METAFLUX_DAEMON_VULKAN_EXECUTION
+  {
+    const auto spv_stats = shared_vulkan_spirv_cache().stats();
+    if (spv_stats.memory_hits + spv_stats.disk_hits + spv_stats.misses > 0U) {
+      std::cerr << "metafluxd: vulkan-spirv-cache mem_hits=" << spv_stats.memory_hits
+                << " disk_hits=" << spv_stats.disk_hits << " misses=" << spv_stats.misses
+                << " writes=" << spv_stats.disk_writes
+                << " corrupt=" << spv_stats.corrupt_rejections
+                << " evictions=" << spv_stats.evictions << '\n';
+    }
+  }
+#endif
   const auto statistics = execution->statistics();
   std::cerr
       << "metafluxd: cpu-execution mode=" << cpu_execution_mode_name(execution->mode())

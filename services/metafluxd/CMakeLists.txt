@@ -25,11 +25,13 @@ add_executable(
   src/server_ipc.cpp
   src/server_nvme.cpp
   src/server_session.cpp
+  src/vulkan_spirv_cache.cpp
 )
 target_compile_definitions(
   metafluxd
   PRIVATE "METAFLUX_PROJECT_VERSION=\"${PROJECT_VERSION}\""
 )
+target_link_options(metafluxd PRIVATE "LINKER:--build-id=sha1")
 
 
 target_link_libraries(
@@ -47,6 +49,18 @@ target_link_libraries(
     Threads::Threads
     ZLIB::ZLIB
 )
+if(METAFLUX_DAEMON_VULKAN_EXECUTION)
+  target_compile_definitions(metafluxd PRIVATE METAFLUX_DAEMON_VULKAN_EXECUTION=1)
+  target_link_libraries(
+    metafluxd
+    PRIVATE
+      MetaFlux::CompilerVulkan
+      MetaFlux::ExecutionVulkanWorker
+      MetaFlux::RuntimeExecution
+  )
+else()
+  target_compile_definitions(metafluxd PRIVATE METAFLUX_DAEMON_VULKAN_EXECUTION=0)
+endif()
 target_include_directories(
   metafluxd
   PRIVATE "${PROJECT_SOURCE_DIR}/transports/cdev/worker/include"
