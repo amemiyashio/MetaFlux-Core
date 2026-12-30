@@ -2626,12 +2626,6 @@ mf_backend_status_v1 UniQueue::wait_timeline_locked(std::uint64_t target_timelin
   const std::uint32_t cur_spin_us = spin_us_.load(std::memory_order_relaxed);
   const bool use_adaptive = adaptive_wait_ && can_use_host_fence && cur_spin_us > 0U &&
                             cur_spin_us < 1500U && eff_timeout >= 1000000ULL && batch_key != 0ULL;
-  std::chrono::steady_clock::time_point wait_t0{};
-  if (use_adaptive || cur_spin_us > 0U) {
-    // CLOCK_MONOTONIC falls back to ~1.4 us HPET on hosts with cross-core TSC skew,
-    // so read it once and reuse as spin_start whenever presleep is skipped.
-    wait_t0 = std::chrono::steady_clock::now();
-  }
 
   // Per-batch-shape EWMA lookup (e.g. Layer 0 ~0.35ms, Layers 1..27 ~1.6ms, lm_head ~6.3ms,
   // fused_adamw ~6ms vs step_add ~0.3ms, logits D2H ~0.1ms, UniGraph ~50ms) so heterogenous
@@ -2644,13 +2638,42 @@ mf_backend_status_v1 UniQueue::wait_timeline_locked(std::uint64_t target_timelin
     }
   };
 
+  // For proven ultra-fast (<140 us) steady shapes (e.g. single-op pingpong), skip pre/post
+  // HPET CLOCK_MONOTONIC (~1.48 us/call) on 15/16 waits while sampling every 16th wait (or
+  // immediately if the pause-bounded fast spin expires) to keep ema_ns calibrated.
+  const bool fast_unsampled =
+      (prof != nullptr && prof->streak >= 4U && prof->ema_ns < 140000ULL &&
+       static_cast<std::uint64_t>(cur_spin_us) * 1000ULL >= 150000ULL &&
+       ((prof->last_use & 15U) != 0U));
+  std::chrono::steady_clock::time_point wait_t0{};
+  bool have_wait_t0 = false;
+  if (!fast_unsampled && (use_adaptive || cur_spin_us > 0U)) {
+    // CLOCK_MONOTONIC falls back to ~1.4 us HPET on hosts with cross-core TSC skew,
+    // so read it once and reuse as spin_start whenever presleep is skipped.
+    wait_t0 = std::chrono::steady_clock::now();
+    have_wait_t0 = true;
+  }
+
   bool did_presleep = false;
   if (cur_spin_us > 0U && can_use_host_fence) {
     bool skip_spin = false;
     std::uint64_t spin_ns =
         std::min<std::uint64_t>(static_cast<std::uint64_t>(cur_spin_us) * 1000ULL, eff_timeout);
-    if (prof != nullptr && prof->streak >= 2U && prof->ema_ns >= 180000ULL &&
-        prof->ema_ns < 500000ULL) {
+    if (fast_unsampled) {
+      for (std::uint32_t fast_iter = 0U; fast_iter < 4096U; ++fast_iter) {
+        update_completed_from_host_fence_locked();
+        if (completed_timeline_ >= target_timeline) {
+          device_.completed_work_items.store(
+              device_.committed_work_items.load(std::memory_order_relaxed),
+              std::memory_order_relaxed);
+          return MF_BACKEND_SUCCESS;
+        }
+        cpu_relax();
+      }
+      wait_t0 = std::chrono::steady_clock::now();
+      have_wait_t0 = true;
+    } else if (prof != nullptr && prof->streak >= 2U && prof->ema_ns >= 180000ULL &&
+               prof->ema_ns < 500000ULL) {
       // Bridge the [200 us, 500 us) dead zone where default 200 us spin misses completion
       // right before the presleep threshold and pays ~100 us DRM syncobj IRQ wake latency.
       const std::uint64_t bridge_spin_ns =
@@ -2701,11 +2724,12 @@ mf_backend_status_v1 UniQueue::wait_timeline_locked(std::uint64_t target_timelin
     if (!skip_spin) {
       const auto spin_start = did_presleep ? std::chrono::steady_clock::now() : wait_t0;
       const auto spin_deadline = spin_start + std::chrono::nanoseconds(spin_ns);
+      const std::uint32_t clock_check_mask = (spin_ns >= 100000ULL) ? 1023U : 255U;
       std::uint32_t iter = 0U;
       for (;;) {
         update_completed_from_host_fence_locked();
         if (completed_timeline_ >= target_timeline) {
-          if (prof != nullptr) {
+          if (prof != nullptr && have_wait_t0) {
             const auto done_t = std::chrono::steady_clock::now();
             const std::uint64_t dt_ns = static_cast<std::uint64_t>(
                 std::chrono::duration_cast<std::chrono::nanoseconds>(done_t - wait_t0).count());
@@ -2716,7 +2740,7 @@ mf_backend_status_v1 UniQueue::wait_timeline_locked(std::uint64_t target_timelin
               std::memory_order_relaxed);
           return MF_BACKEND_SUCCESS;
         }
-        if ((++iter & 255U) == 0U && std::chrono::steady_clock::now() >= spin_deadline) {
+        if ((++iter & clock_check_mask) == 0U && std::chrono::steady_clock::now() >= spin_deadline) {
           break;
         }
         cpu_relax();
