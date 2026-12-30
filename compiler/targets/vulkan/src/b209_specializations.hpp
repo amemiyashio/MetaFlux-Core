@@ -23,7 +23,8 @@
 //       0 atomics, 0 Float64, 0 spills, 16 SG/SIMD):
 //        - Retires monolithic general-index mode 14 (cummax / cummin) across f32/bf16/f16/i32/i64!
 //        - Exact PyTorch associative (val, idx) prefix scan: LAST index wins on ties (>= / <=),
-//          FIRST NaN propagates with its index, writes i64 indices via 16B v4i / 8B v2i stores.
+//          NaN propagates over finite values & LAST NaN updates its index (matches PyTorch CPU!),
+//          writes i64 indices via 16B v4i / 8B v2i stores.
 //        - Path A (bit7==1, inner==1, grid_x = outer): 128-thread Wave32+Wave64 + 96 B double-
 //          banked LDS (1 barrier per 512-elem chunk, 16B/8B direct vector loads & stores,
 //          100% in-place safe for dst_vals == src).
@@ -277,17 +278,17 @@ inline void emit_cummax_combine(std::ostringstream& out, const std::string& tag,
   out << "            %ai_neg_" << tag << " = spirv.SLessThan " << ai << ", %c0 : i32\n"
       << "            %bi_ok_" << tag << " = spirv.SGreaterThanEqual " << bi << ", %c0 : i32\n";
   if (val_kind == 0) {
-    out << "            %ao_" << tag << " = spirv.FOrdEqual " << al << ", " << al << " : f32\n"
-        << "            %bn_" << tag << " = spirv.FUnordNotEqual " << bl << ", " << bl << " : f32\n"
+    // PyTorch cummax/cummin rule: b wins iff b is NaN (even if a is also NaN, so later NaN
+    // updates the index!) OR ordered b >= a (cummax) / b <= a (cummin, both false if a is NaN).
+    out << "            %bn_" << tag << " = spirv.FUnordNotEqual " << bl << ", " << bl
+        << " : f32\n"
         << "            %ge_" << tag << " = spirv.FOrdGreaterThanEqual " << bl << ", " << al
         << " : f32\n"
         << "            %le_" << tag << " = spirv.FOrdLessThanEqual " << bl << ", " << al
         << " : f32\n"
         << "            %cmp_" << tag << " = spirv.Select %is_min, %le_" << tag << ", %ge_" << tag
         << " : i1, i1\n"
-        << "            %v0_" << tag << " = spirv.LogicalOr %bn_" << tag << ", %cmp_" << tag
-        << " : i1\n"
-        << "            %raw_" << tag << " = spirv.LogicalAnd %ao_" << tag << ", %v0_" << tag
+        << "            %raw_" << tag << " = spirv.LogicalOr %bn_" << tag << ", %cmp_" << tag
         << " : i1\n"
         << "            %or_" << tag << " = spirv.LogicalOr %ai_neg_" << tag << ", %raw_" << tag
         << " : i1\n"
