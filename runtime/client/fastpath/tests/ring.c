@@ -287,10 +287,70 @@ static int run_argument_block_test(void) {
   }
   block.entries[0].flags = MF_ARGUMENT_BUFFER_WRITE | MF_ARGUMENT_BUFFER_DISCARD_V1;
   block.entries[0].value = sizeof(uint32_t);
+  if (mf_client_argument_block_validate_v1((const uint8_t*)&block, sizeof(block)) !=
+      MF_SHARED_MALFORMED) {
+    return 15;
+  }
+  /* 3D launch dimensions extension (MF_ARGUMENT_BLOCK_FLAG_LAUNCH_DIMENSIONS_XYZ_V1). */
+  block.entries[0].flags = MF_ARGUMENT_BUFFER_READ;
+  block.entries[0].value = UINT64_C(0);
+  block.header.flags = MF_ARGUMENT_BLOCK_FLAG_LAUNCH_DIMENSIONS_XYZ_V1;
+  block.header.reserved[MF_ARGUMENT_BLOCK_LAUNCH_GRID_X_INDEX_V1] =
+      mf_client_pack_dim_xz_v1(UINT32_C(2), UINT32_C(3));
+  block.header.reserved[MF_ARGUMENT_BLOCK_LAUNCH_GRID_Y_INDEX_V1] = UINT64_C(4);
+  block.header.reserved[MF_ARGUMENT_BLOCK_LAUNCH_BLOCK_X_INDEX_V1] =
+      mf_client_pack_dim_xz_v1(UINT32_C(128), UINT32_C(1));
+  block.header.reserved[MF_ARGUMENT_BLOCK_LAUNCH_BLOCK_Y_INDEX_V1] = UINT64_C(1);
+  if (mf_client_argument_block_validate_v1((const uint8_t*)&block, sizeof(block)) !=
+      MF_SHARED_SUCCESS) {
+    return 16;
+  }
+  /* Z flag alone without XY is malformed. */
+  block.header.flags = MF_ARGUMENT_BLOCK_FLAG_LAUNCH_DIMENSIONS_Z_V1;
+  if (mf_client_argument_block_validate_v1((const uint8_t*)&block, sizeof(block)) !=
+      MF_SHARED_MALFORMED) {
+    return 17;
+  }
+  /* Z combined with COPY_REGION is malformed. */
+  block.header.flags =
+      MF_ARGUMENT_BLOCK_FLAG_COPY_REGION_V1 | MF_ARGUMENT_BLOCK_FLAG_LAUNCH_DIMENSIONS_Z_V1;
+  if (mf_client_argument_block_validate_v1((const uint8_t*)&block, sizeof(block)) !=
+      MF_SHARED_MALFORMED) {
+    return 18;
+  }
+  /* grid_z == 0 under XYZ is malformed. */
+  block.header.flags = MF_ARGUMENT_BLOCK_FLAG_LAUNCH_DIMENSIONS_XYZ_V1;
+  block.header.reserved[MF_ARGUMENT_BLOCK_LAUNCH_GRID_X_INDEX_V1] =
+      mf_client_pack_dim_xz_v1(UINT32_C(2), UINT32_C(0));
+  if (mf_client_argument_block_validate_v1((const uint8_t*)&block, sizeof(block)) !=
+      MF_SHARED_MALFORMED) {
+    return 19;
+  }
+  /* block_z == 0 under XYZ is malformed. */
+  block.header.reserved[MF_ARGUMENT_BLOCK_LAUNCH_GRID_X_INDEX_V1] =
+      mf_client_pack_dim_xz_v1(UINT32_C(2), UINT32_C(3));
+  block.header.reserved[MF_ARGUMENT_BLOCK_LAUNCH_BLOCK_X_INDEX_V1] =
+      mf_client_pack_dim_xz_v1(UINT32_C(128), UINT32_C(0));
+  if (mf_client_argument_block_validate_v1((const uint8_t*)&block, sizeof(block)) !=
+      MF_SHARED_MALFORMED) {
+    return 20;
+  }
+  /* High 32 bits of grid_y / block_y must stay zero. */
+  block.header.reserved[MF_ARGUMENT_BLOCK_LAUNCH_BLOCK_X_INDEX_V1] =
+      mf_client_pack_dim_xz_v1(UINT32_C(128), UINT32_C(1));
+  block.header.reserved[MF_ARGUMENT_BLOCK_LAUNCH_GRID_Y_INDEX_V1] =
+      mf_client_pack_dim_xz_v1(UINT32_C(4), UINT32_C(1));
+  if (mf_client_argument_block_validate_v1((const uint8_t*)&block, sizeof(block)) !=
+      MF_SHARED_MALFORMED) {
+    return 21;
+  }
+  block.header.reserved[MF_ARGUMENT_BLOCK_LAUNCH_GRID_Y_INDEX_V1] = UINT64_C(4);
+  block.header.reserved[MF_ARGUMENT_BLOCK_LAUNCH_BLOCK_Y_INDEX_V1] =
+      mf_client_pack_dim_xz_v1(UINT32_C(1), UINT32_C(1));
   return mf_client_argument_block_validate_v1((const uint8_t*)&block, sizeof(block)) ==
                  MF_SHARED_MALFORMED
              ? 0
-             : 15;
+             : 22;
 }
 
 static int run_copy_region_argument_test(void) {

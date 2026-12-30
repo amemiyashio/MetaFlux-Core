@@ -599,22 +599,37 @@ mf_shared_status_v1 mf_client_argument_block_validate_v1(const uint8_t* bytes,
       header->abi_version != MF_SHARED_DEVICE_ABI_VERSION_1 ||
       header->header_size != sizeof(*header) ||
       header->entry_size != sizeof(mf_argument_entry_v1) ||
-      (header->flags & ~MF_ARGUMENT_BLOCK_KNOWN_FLAGS_V1) != UINT32_C(0) ||
       (header->flags != UINT32_C(0) &&
        header->flags != MF_ARGUMENT_BLOCK_FLAG_LAUNCH_DIMENSIONS_XY_V1 &&
+       header->flags != MF_ARGUMENT_BLOCK_FLAG_LAUNCH_DIMENSIONS_XYZ_V1 &&
        header->flags != MF_ARGUMENT_BLOCK_FLAG_COPY_REGION_V1) ||
       header->total_size != byte_count ||
       mf_client_argument_block_size_v1(header->entry_count, &expected_size) != MF_SHARED_SUCCESS ||
       expected_size != byte_count) {
     return MF_SHARED_MALFORMED;
   }
-  for (reserved_index = 0; reserved_index < UINT32_C(4); ++reserved_index) {
-    if (((header->flags == UINT32_C(0) || header->flags == MF_ARGUMENT_BLOCK_FLAG_COPY_REGION_V1) &&
-         header->reserved[reserved_index] != UINT64_C(0)) ||
-        (header->flags == MF_ARGUMENT_BLOCK_FLAG_LAUNCH_DIMENSIONS_XY_V1 &&
-         (header->reserved[reserved_index] == UINT64_C(0) ||
-          header->reserved[reserved_index] > UINT32_MAX))) {
+  if (header->flags == MF_ARGUMENT_BLOCK_FLAG_LAUNCH_DIMENSIONS_XYZ_V1) {
+    const uint64_t gx_word = header->reserved[MF_ARGUMENT_BLOCK_LAUNCH_GRID_X_INDEX_V1];
+    const uint64_t gy_word = header->reserved[MF_ARGUMENT_BLOCK_LAUNCH_GRID_Y_INDEX_V1];
+    const uint64_t bx_word = header->reserved[MF_ARGUMENT_BLOCK_LAUNCH_BLOCK_X_INDEX_V1];
+    const uint64_t by_word = header->reserved[MF_ARGUMENT_BLOCK_LAUNCH_BLOCK_Y_INDEX_V1];
+    if (mf_client_unpack_dim_x_v1(gx_word) == UINT32_C(0) ||
+        mf_client_unpack_dim_z_v1(gx_word) == UINT32_C(0) || gy_word == UINT64_C(0) ||
+        gy_word > UINT32_MAX || mf_client_unpack_dim_x_v1(bx_word) == UINT32_C(0) ||
+        mf_client_unpack_dim_z_v1(bx_word) == UINT32_C(0) || by_word == UINT64_C(0) ||
+        by_word > UINT32_MAX) {
       return MF_SHARED_MALFORMED;
+    }
+  } else {
+    for (reserved_index = 0; reserved_index < UINT32_C(4); ++reserved_index) {
+      if (((header->flags == UINT32_C(0) ||
+            header->flags == MF_ARGUMENT_BLOCK_FLAG_COPY_REGION_V1) &&
+           header->reserved[reserved_index] != UINT64_C(0)) ||
+          (header->flags == MF_ARGUMENT_BLOCK_FLAG_LAUNCH_DIMENSIONS_XY_V1 &&
+           (header->reserved[reserved_index] == UINT64_C(0) ||
+            header->reserved[reserved_index] > UINT32_MAX))) {
+        return MF_SHARED_MALFORMED;
+      }
     }
   }
   entries = (const mf_argument_entry_v1*)(bytes + sizeof(*header));

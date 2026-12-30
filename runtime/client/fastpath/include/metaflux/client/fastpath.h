@@ -21,6 +21,33 @@ extern "C" {
 
 #define MF_CLIENT_PAYLOAD_WRITABLE_V1 UINT32_C(1)
 
+/*
+ * Optional 3D launch-dimension extension flag for mf_argument_block_header_v1.flags.
+ * Must be combined with MF_ARGUMENT_BLOCK_FLAG_LAUNCH_DIMENSIONS_XY_V1 (0x9, or 0xD
+ * with MF_ARGUMENT_BLOCK_FLAG_BDA_TABLE_V1), and is mutually exclusive with
+ * MF_ARGUMENT_BLOCK_FLAG_COPY_REGION_V1. When set:
+ *   reserved[MF_ARGUMENT_BLOCK_LAUNCH_GRID_X_INDEX_V1]  = grid_x  | (grid_z  << 32)
+ *   reserved[MF_ARGUMENT_BLOCK_LAUNCH_GRID_Y_INDEX_V1]  = grid_y  (high 32 bits 0)
+ *   reserved[MF_ARGUMENT_BLOCK_LAUNCH_BLOCK_X_INDEX_V1] = block_x | (block_z << 32)
+ *   reserved[MF_ARGUMENT_BLOCK_LAUNCH_BLOCK_Y_INDEX_V1] = block_y (high 32 bits 0)
+ * Every active dimension (grid_x, grid_y, grid_z, block_x, block_y, block_z) is nonzero.
+ */
+#define MF_ARGUMENT_BLOCK_FLAG_LAUNCH_DIMENSIONS_Z_V1 UINT32_C(8)
+#define MF_ARGUMENT_BLOCK_FLAG_LAUNCH_DIMENSIONS_XYZ_V1                                            \
+  (MF_ARGUMENT_BLOCK_FLAG_LAUNCH_DIMENSIONS_XY_V1 | MF_ARGUMENT_BLOCK_FLAG_LAUNCH_DIMENSIONS_Z_V1)
+
+static inline uint64_t mf_client_pack_dim_xz_v1(uint32_t dim_x, uint32_t dim_z) {
+  return (uint64_t)dim_x | ((uint64_t)dim_z << 32U);
+}
+
+static inline uint32_t mf_client_unpack_dim_x_v1(uint64_t packed) {
+  return (uint32_t)(packed & UINT64_C(0xffffffff));
+}
+
+static inline uint32_t mf_client_unpack_dim_z_v1(uint64_t packed) {
+  return (uint32_t)(packed >> 32U);
+}
+
 typedef struct mf_client_ring_v1 {
   void* mapping;
   uint64_t mapping_size;
