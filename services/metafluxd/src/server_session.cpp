@@ -450,9 +450,12 @@ void NvmePrefetcher::shutdown() noexcept {
       }
     }
   }
-  // Worker is fully stopped/joined: safe to destroy all slot DeviceBuffers before slabs
-  // on the session thread.
+  // Worker is fully stopped/joined: safe to unpin any remaining queued spiller comp pins
+  // and destroy all slot DeviceBuffers before slabs on the session thread.
   for (auto& slot : slots_) {
+    if (slot.from_spiller_comp && slot.spiller != nullptr) {
+      slot.spiller->unpin_borrowed_comp(slot.spiller_slot_idx);
+    }
     slot.entry.reset();
     slot.state = PrefetchState::kEmpty;
     slot.object_id = 0U;
@@ -462,6 +465,12 @@ void NvmePrefetcher::shutdown() noexcept {
     slot.enqueue_seq = 0U;
     slot.cancelled = false;
     slot.dma_started = false;
+    slot.from_spiller_comp = false;
+    slot.comp_precomp_ready = false;
+    slot.comp_src_bytes = 0U;
+    slot.comp_src_ptr = nullptr;
+    slot.spiller_slot_idx = 0U;
+    slot.spiller = nullptr;
   }
   reserved_bytes_ = 0U;
   registered_bytes_ = 0U;
@@ -530,6 +539,12 @@ bool NvmePrefetcher::enqueue(std::uint64_t object_id, std::uint32_t generation,
     slot.enqueue_seq = ++next_seq_;
     slot.cancelled = false;
     slot.dma_started = false;
+    slot.from_spiller_comp = false;
+    slot.comp_precomp_ready = false;
+    slot.comp_src_bytes = 0U;
+    slot.comp_src_ptr = nullptr;
+    slot.spiller_slot_idx = 0U;
+    slot.spiller = nullptr;
     slot.pf_group_key = pf_group_key;
     slot.demand_wait_state.store(0U, std::memory_order_relaxed);
     slot.entry = std::move(entry);
@@ -540,6 +555,86 @@ bool NvmePrefetcher::enqueue(std::uint64_t object_id, std::uint32_t generation,
   cv_worker_.notify_one();
   return true;
 }
+
+bool NvmePrefetcher::enqueue_spiller_comp(std::uint64_t object_id, std::uint32_t generation,
+                                          std::uint64_t logical_bytes, L2SlabPool::Entry& entry,
+                                          NvmeSpiller* spiller, std::size_t spiller_slot_idx,
+                                          const void* comp_ptr, std::uint32_t comp_bytes,
+                                          bool precomp_ready,
+                                          LaunchGroupKey pf_group_key) noexcept {
+  if (!running_ || max_slots_ == 0U || !entry.slab.valid() || logical_bytes == 0U ||
+      spiller == nullptr || comp_ptr == nullptr) {
+    return false;
+  }
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (stop_) {
+      return false;
+    }
+    std::size_t free_idx = kMaxSlots;
+    for (std::size_t i = 0U; i < max_slots_; ++i) {
+      const auto& s = slots_[i];
+      if (s.state == PrefetchState::kEmpty) {
+        if (free_idx == kMaxSlots) {
+          free_idx = i;
+        }
+      } else if (s.state != PrefetchState::kFailed && !s.cancelled &&
+                 s.object_id == object_id && s.object_generation == generation) {
+        return false;
+      }
+    }
+    if (free_idx >= max_slots_) {
+      return false;
+    }
+    PrefetchSlot& slot = slots_[free_idx];
+    slot.state = PrefetchState::kQueued;
+    slot.object_id = object_id;
+    slot.object_generation = generation;
+    slot.nvme_stored_bytes = 0U;
+    slot.logical_bytes = logical_bytes;
+    slot.registered_bytes = entry.device_buffer.valid() ? entry.slab.mapped_size() : 0U;
+    slot.enqueue_seq = ++next_seq_;
+    slot.cancelled = false;
+    slot.dma_started = false;
+    slot.from_spiller_comp = true;
+    slot.comp_precomp_ready = precomp_ready;
+    slot.comp_src_bytes = comp_bytes;
+    slot.comp_src_ptr = comp_ptr;
+    slot.spiller_slot_idx = spiller_slot_idx;
+    slot.spiller = spiller;
+    slot.pf_group_key = pf_group_key;
+    slot.demand_wait_state.store(1U, std::memory_order_relaxed);
+    slot.entry = std::move(entry);
+    reserved_bytes_ += logical_bytes;
+    registered_bytes_ += slot.registered_bytes;
+    active_slots_.fetch_add(1U, std::memory_order_release);
+  }
+  cv_worker_.notify_one();
+  return true;
+}
+
+namespace {
+struct SpillerUnpinList final {
+  std::array<std::pair<NvmeSpiller*, std::size_t>, NvmePrefetcher::kMaxSlots> items{};
+  std::size_t count = 0U;
+  void push(PrefetchSlot& s) noexcept {
+    if (s.from_spiller_comp && s.spiller != nullptr && count < items.size()) {
+      items[count++] = {s.spiller, s.spiller_slot_idx};
+    }
+    s.from_spiller_comp = false;
+    s.comp_precomp_ready = false;
+    s.comp_src_bytes = 0U;
+    s.comp_src_ptr = nullptr;
+    s.spiller_slot_idx = 0U;
+    s.spiller = nullptr;
+  }
+  ~SpillerUnpinList() {
+    for (std::size_t i = 0U; i < count; ++i) {
+      items[i].first->unpin_borrowed_comp(items[i].second);
+    }
+  }
+};
+}  // namespace
 
 NvmePrefetcher::ClaimStatus NvmePrefetcher::try_claim(
     std::uint64_t object_id, std::uint32_t generation, L2SlabPool::Entry& out_entry,
@@ -552,6 +647,7 @@ NvmePrefetcher::ClaimStatus NvmePrefetcher::try_claim(
   if (active_slots_.load(std::memory_order_acquire) == 0U) {
     return ClaimStatus::kMiss;
   }
+  SpillerUnpinList unpins;
   std::unique_lock<std::mutex> lock(mu_);
   for (std::size_t i = 0U; i < max_slots_; ++i) {
     PrefetchSlot& s = slots_[i];
@@ -617,6 +713,7 @@ NvmePrefetcher::ClaimStatus NvmePrefetcher::try_claim(
       s.enqueue_seq = 0U;
       s.cancelled = false;
       s.dma_started = false;
+      unpins.push(s);
       reserved_bytes_ = (reserved_bytes_ >= bytes) ? (reserved_bytes_ - bytes) : 0U;
       registered_bytes_ = (registered_bytes_ >= reg_bytes) ? (registered_bytes_ - reg_bytes) : 0U;
       active_slots_.fetch_sub(1U, std::memory_order_release);
@@ -635,6 +732,7 @@ NvmePrefetcher::ClaimStatus NvmePrefetcher::try_claim(
       s.enqueue_seq = 0U;
       s.cancelled = false;
       s.dma_started = false;
+      unpins.push(s);
       reserved_bytes_ = (reserved_bytes_ >= bytes) ? (reserved_bytes_ - bytes) : 0U;
       registered_bytes_ = (registered_bytes_ >= reg_bytes) ? (registered_bytes_ - reg_bytes) : 0U;
       active_slots_.fetch_sub(1U, std::memory_order_release);
@@ -653,6 +751,7 @@ NvmePrefetcher::ClaimStatus NvmePrefetcher::try_claim(
     s.enqueue_seq = 0U;
     s.cancelled = false;
     s.dma_started = false;
+    unpins.push(s);
     reserved_bytes_ = (reserved_bytes_ >= bytes) ? (reserved_bytes_ - bytes) : 0U;
     registered_bytes_ = (registered_bytes_ >= reg_bytes) ? (registered_bytes_ - reg_bytes) : 0U;
     active_slots_.fetch_sub(1U, std::memory_order_release);
@@ -667,6 +766,7 @@ void NvmePrefetcher::reap_failed(std::array<L2SlabPool::Entry, kMaxSlots>& out_r
   if (active_slots_.load(std::memory_order_acquire) == 0U) {
     return;
   }
+  SpillerUnpinList unpins;
   std::lock_guard<std::mutex> lock(mu_);
   for (std::size_t i = 0U; i < max_slots_; ++i) {
     PrefetchSlot& s = slots_[i];
@@ -686,6 +786,7 @@ void NvmePrefetcher::reap_failed(std::array<L2SlabPool::Entry, kMaxSlots>& out_r
       s.enqueue_seq = 0U;
       s.cancelled = false;
       s.dma_started = false;
+      unpins.push(s);
       reserved_bytes_ = (reserved_bytes_ >= bytes) ? (reserved_bytes_ - bytes) : 0U;
       registered_bytes_ = (registered_bytes_ >= reg_bytes) ? (registered_bytes_ - reg_bytes) : 0U;
       active_slots_.fetch_sub(1U, std::memory_order_release);
@@ -701,6 +802,7 @@ bool NvmePrefetcher::evict_stale_slot(std::span<const std::uint64_t> keep_ids,
   if (active_slots_.load(std::memory_order_acquire) == 0U) {
     return false;
   }
+  SpillerUnpinList unpins;
   std::lock_guard<std::mutex> lock(mu_);
   auto is_kept = [&](std::uint64_t obj_id) noexcept -> bool {
     for (std::uint64_t keep_id : keep_ids) {
@@ -766,6 +868,7 @@ bool NvmePrefetcher::evict_stale_slot(std::span<const std::uint64_t> keep_ids,
   s.enqueue_seq = 0U;
   s.cancelled = false;
   s.dma_started = false;
+  unpins.push(s);
   reserved_bytes_ = (reserved_bytes_ >= bytes) ? (reserved_bytes_ - bytes) : 0U;
   registered_bytes_ = (registered_bytes_ >= reg_bytes) ? (registered_bytes_ - reg_bytes) : 0U;
   active_slots_.fetch_sub(1U, std::memory_order_release);
@@ -780,6 +883,7 @@ bool NvmePrefetcher::evict_one_slot(L2SlabPool::Entry& out_reclaimed,
   if (active_slots_.load(std::memory_order_acquire) == 0U) {
     return false;
   }
+  SpillerUnpinList unpins;
   std::unique_lock<std::mutex> lock(mu_);
   std::size_t victim = kMaxSlots;
 
@@ -861,6 +965,7 @@ bool NvmePrefetcher::evict_one_slot(L2SlabPool::Entry& out_reclaimed,
   s.enqueue_seq = 0U;
   s.cancelled = false;
   s.dma_started = false;
+  unpins.push(s);
   reserved_bytes_ = (reserved_bytes_ >= bytes) ? (reserved_bytes_ - bytes) : 0U;
   registered_bytes_ = (registered_bytes_ >= reg_bytes) ? (registered_bytes_ - reg_bytes) : 0U;
   active_slots_.fetch_sub(1U, std::memory_order_release);
@@ -881,6 +986,7 @@ void NvmePrefetcher::invalidate(std::uint64_t object_id, std::uint32_t generatio
   if (active_slots_.load(std::memory_order_acquire) == 0U) {
     return;
   }
+  SpillerUnpinList unpins;
   std::unique_lock<std::mutex> lock(mu_);
   for (std::size_t i = 0U; i < max_slots_; ++i) {
     PrefetchSlot& s = slots_[i];
@@ -919,6 +1025,7 @@ void NvmePrefetcher::invalidate(std::uint64_t object_id, std::uint32_t generatio
     s.enqueue_seq = 0U;
     s.cancelled = false;
     s.dma_started = false;
+    unpins.push(s);
     s.pf_group_key = LaunchGroupKey{};
     reserved_bytes_ = (reserved_bytes_ >= bytes) ? (reserved_bytes_ - bytes) : 0U;
     registered_bytes_ = (registered_bytes_ >= reg_bytes) ? (registered_bytes_ - reg_bytes) : 0U;
@@ -951,6 +1058,12 @@ void NvmePrefetcher::worker_loop() noexcept {
     void* dst_ptr = nullptr;
     std::uint64_t logical_bytes = 0U;
     std::uint64_t mapped_cap = 0U;
+    bool from_spiller_comp = false;
+    bool comp_precomp_ready = false;
+    std::uint32_t comp_src_bytes = 0U;
+    const void* comp_src_ptr = nullptr;
+    std::size_t spiller_slot_idx = 0U;
+    NvmeSpiller* spiller_ptr = nullptr;
     {
       std::unique_lock<std::mutex> lock(mu_);
       cv_worker_.wait(lock, [this]() {
@@ -990,7 +1103,31 @@ void NvmePrefetcher::worker_loop() noexcept {
       dst_ptr = slot.entry.slab.data();
       logical_bytes = slot.logical_bytes;
       mapped_cap = slot.entry.slab.mapped_size();
+      from_spiller_comp = slot.from_spiller_comp;
+      comp_precomp_ready = slot.comp_precomp_ready;
+      comp_src_bytes = slot.comp_src_bytes;
+      comp_src_ptr = slot.comp_src_ptr;
+      spiller_slot_idx = slot.spiller_slot_idx;
+      spiller_ptr = slot.spiller;
+      slot.spiller = nullptr;
     }
+    bool ok = false;
+    if (from_spiller_comp) {
+      // Zero-DMA background RAM decompression directly from NvmeSpiller's pinned comp_slab:
+      // never touches dma_mu_ or in_flight_reads_ and always unpins spiller_slot_idx on exit!
+      if (comp_src_ptr != nullptr && dst_ptr != nullptr && logical_bytes > 0U) {
+        if (comp_precomp_ready) {
+          ok = (supervisor_ != nullptr) &&
+               supervisor_->decompress_chunk(comp_src_ptr, comp_src_bytes, dst_ptr, logical_bytes);
+        } else {
+          std::memcpy(dst_ptr, comp_src_ptr, static_cast<std::size_t>(logical_bytes));
+          ok = true;
+        }
+      }
+      if (spiller_ptr != nullptr) {
+        spiller_ptr->unpin_borrowed_comp(spiller_slot_idx);
+      }
+    } else {
     // Decoupled DMA permit gate (leaf dma_mu_, zero lock nesting with mu_ or kvstore):
     // up to max_active_readers_ (12) workers overlap NVMe DMA (capped at max_dma_readers_=8
     // matching MF_KVSTORE_READ_LANES) with parallel AVX-512 CPU decompression!
@@ -1054,7 +1191,6 @@ void NvmePrefetcher::worker_loop() noexcept {
         slots_[chosen].dma_started = true;
       }
     }
-    bool ok = false;
     if (skip_dma) {
       if (use_dma_gate) {
         std::lock_guard<std::mutex> dlock(dma_mu_);
@@ -1079,6 +1215,7 @@ void NvmePrefetcher::worker_loop() noexcept {
                                    &dma_guard);
       read_ns_.fetch_add(monotonic_time_ns() - read_t0, std::memory_order_relaxed);
       dma_guard.release();
+    }
     }
     bool notify_session = false;
     bool notify_worker = false;
@@ -1199,6 +1336,9 @@ void NvmeSpiller::clear_remaining_slots() noexcept {
     slot.registered_bytes = 0U;
     slot.enqueue_seq = 0U;
     slot.borrowed = false;
+    slot.borrowed_comp = false;
+    slot.stale_write = false;
+    slot.decompress_pins = 0U;
     slot.detached_comp = false;
     slot.precomp_ready = false;
     slot.precomp_attempted = false;
@@ -1323,6 +1463,9 @@ bool NvmeSpiller::enqueue(std::uint64_t object_id, std::uint32_t generation,
     slot.logical_bytes = logical_bytes;
     slot.enqueue_seq = ++next_seq_;
     slot.borrowed = false;
+    slot.borrowed_comp = false;
+    slot.stale_write = false;
+    slot.decompress_pins = 0U;
     slot.detached_comp = use_stage1_detach;
     slot.precomp_ready = false;
     slot.precomp_attempted = false;
@@ -1410,6 +1553,9 @@ bool NvmeSpiller::enqueue_writeback(std::uint64_t object_id, std::uint32_t gener
     slot.logical_bytes = logical_bytes;
     slot.enqueue_seq = ++next_seq_;
     slot.borrowed = true;
+    slot.borrowed_comp = false;
+    slot.stale_write = false;
+    slot.decompress_pins = 0U;
     slot.discard_on_done = false;
     slot.erase_on_discard = false;
     slot.discard_requested.store(false, std::memory_order_relaxed);
@@ -1435,17 +1581,49 @@ bool NvmeSpiller::enqueue_writeback(std::uint64_t object_id, std::uint32_t gener
   return true;
 }
 
-bool NvmeSpiller::promote_borrowed_to_evict(std::uint64_t object_id, std::uint32_t generation,
-                                            L2SlabPool::Entry& entry, bool& out_already_done,
-                                            bool& out_wrote_ok,
-                                            std::uint32_t* out_stored_bytes,
-                                            bool keep_device_buffer) noexcept {
-  out_already_done = false;
-  out_wrote_ok = false;
-  if (out_stored_bytes != nullptr) {
-    *out_stored_bytes = 0U;
+void NvmeSpiller::unpin_borrowed_comp(std::size_t slot_idx) noexcept {
+  if (slot_idx >= max_slots_) {
+    return;
   }
-  if (active_slots_.load(std::memory_order_acquire) == 0U || !entry.slab.valid()) {
+  bool notify_session = false;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (slots_[slot_idx].decompress_pins > 0U) {
+      if (--slots_[slot_idx].decompress_pins == 0U && session_waiters_ > 0U) {
+        notify_session = true;
+      }
+    }
+  }
+  if (notify_session) {
+    cv_session_.notify_all();
+  }
+}
+
+bool NvmeSpiller::can_prefetch_comp(std::uint64_t object_id, std::uint32_t generation) noexcept {
+  if (active_slots_.load(std::memory_order_acquire) == 0U) {
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(mu_);
+  const std::size_t idx = slot_hash_find_locked(object_id, generation);
+  if (idx >= max_slots_) {
+    return false;
+  }
+  const SpillSlot& s = slots_[idx];
+  return (s.state == SpillState::kQueued || s.state == SpillState::kWriting ||
+          s.state == SpillState::kDone) &&
+         s.detached_comp && s.comp_slab.valid() && !s.discard_on_done && !s.stale_write;
+}
+
+bool NvmeSpiller::pin_comp_for_prefetch(std::uint64_t object_id, std::uint32_t generation,
+                                        const void*& out_comp_ptr, std::uint32_t& out_comp_bytes,
+                                        std::uint64_t& out_logical_bytes, bool& out_precomp_ready,
+                                        std::size_t& out_slot_idx) noexcept {
+  out_comp_ptr = nullptr;
+  out_comp_bytes = 0U;
+  out_logical_bytes = 0U;
+  out_precomp_ready = false;
+  out_slot_idx = kMaxSlots;
+  if (active_slots_.load(std::memory_order_acquire) == 0U) {
     return false;
   }
   std::lock_guard<std::mutex> lock(mu_);
@@ -1454,8 +1632,226 @@ bool NvmeSpiller::promote_borrowed_to_evict(std::uint64_t object_id, std::uint32
     return false;
   }
   SpillSlot& s = slots_[idx];
-  if (!s.borrowed) {
+  if ((s.state != SpillState::kQueued && s.state != SpillState::kWriting &&
+       s.state != SpillState::kDone) ||
+      !s.detached_comp || !s.comp_slab.valid() || s.discard_on_done || s.stale_write) {
     return false;
+  }
+  ++s.decompress_pins;
+  out_comp_ptr = s.comp_slab.data();
+  out_comp_bytes = s.comp_bytes;
+  out_logical_bytes = s.logical_bytes;
+  out_precomp_ready = s.precomp_ready;
+  out_slot_idx = idx;
+  return true;
+}
+
+bool NvmeSpiller::handle_prefetched_reclaim(std::uint64_t object_id, std::uint32_t generation,
+                                            bool for_write, bool& out_still_in_flight,
+                                            bool& out_wrote_ok, std::uint32_t& out_stored_bytes,
+                                            AnonymousHostSlab& out_comp_slab) noexcept {
+  out_still_in_flight = false;
+  out_wrote_ok = false;
+  out_stored_bytes = 0U;
+  out_comp_slab.reset();
+  if (active_slots_.load(std::memory_order_acquire) == 0U) {
+    return false;
+  }
+  bool wake_reserve = false;
+  {
+    std::unique_lock<std::mutex> lock(mu_);
+    const std::size_t idx = slot_hash_find_locked(object_id, generation);
+    if (idx >= max_slots_) {
+      return false;
+    }
+    SpillSlot& s = slots_[idx];
+    if (s.state == SpillState::kQueued) {
+      if (s.decompress_pins > 0U) {
+        ++session_waiters_;
+        cv_session_.wait(lock, [&]() { return s.decompress_pins == 0U; });
+        --session_waiters_;
+      }
+      if (s.state == SpillState::kQueued) {
+        const std::uint64_t freed_bytes = s.logical_bytes;
+        out_comp_slab = std::move(s.comp_slab);
+        s.entry.reset();
+        release_slot_to_empty_locked(idx);
+        if (queued_count_ > 0U) {
+          --queued_count_;
+        }
+        release_pending_bytes_locked(freed_bytes);
+        shrink_high_water_locked();
+        release_active_bytes_locked(freed_bytes);
+        active_slots_.fetch_sub(1U, std::memory_order_release);
+        out_still_in_flight = false;
+        out_wrote_ok = false;
+        return true;
+      }
+    }
+    if (s.state == SpillState::kWriting) {
+      s.borrowed_comp = true;
+      if (for_write) {
+        s.stale_write = true;
+        s.discard_requested.store(true, std::memory_order_release);
+        wake_reserve = true;
+      }
+      out_still_in_flight = true;
+    } else if (s.state == SpillState::kDone || s.state == SpillState::kFailed) {
+      if (s.decompress_pins > 0U) {
+        ++session_waiters_;
+        cv_session_.wait(lock, [&]() { return s.decompress_pins == 0U; });
+        --session_waiters_;
+      }
+      const std::uint64_t freed_bytes = s.logical_bytes;
+      out_wrote_ok = (s.state == SpillState::kDone) && !s.stale_write;
+      out_stored_bytes = out_wrote_ok ? s.stored_bytes : 0U;
+      out_comp_slab = std::move(s.comp_slab);
+      s.entry.reset();
+      release_slot_to_empty_locked(idx);
+      shrink_high_water_locked();
+      release_active_bytes_locked(freed_bytes);
+      completed_slots_.fetch_sub(1U, std::memory_order_release);
+      active_slots_.fetch_sub(1U, std::memory_order_release);
+      out_still_in_flight = false;
+    } else {
+      return false;
+    }
+  }
+  if (wake_reserve) {
+    {
+      std::lock_guard<std::mutex> rlock(reserve_mu_);
+    }
+    reserve_cv_.notify_all();
+  }
+  return true;
+}
+
+bool NvmeSpiller::promote_borrowed_to_evict(std::uint64_t object_id, std::uint32_t generation,
+                                            L2SlabPool::Entry& entry, bool& out_already_done,
+                                            bool& out_wrote_ok,
+                                            std::uint32_t* out_stored_bytes,
+                                            bool keep_device_buffer,
+                                            AnonymousHostSlab* out_comp_slab,
+                                            bool* out_stale_drained,
+                                            void (*before_wait)(void*) noexcept,
+                                            void* before_wait_ctx) noexcept {
+  out_already_done = false;
+  out_wrote_ok = false;
+  if (out_stored_bytes != nullptr) {
+    *out_stored_bytes = 0U;
+  }
+  if (out_comp_slab != nullptr) {
+    out_comp_slab->reset();
+  }
+  if (out_stale_drained != nullptr) {
+    *out_stale_drained = false;
+  }
+  if (active_slots_.load(std::memory_order_acquire) == 0U || !entry.slab.valid()) {
+    return false;
+  }
+  std::unique_lock<std::mutex> lock(mu_);
+  const std::size_t idx = slot_hash_find_locked(object_id, generation);
+  if (idx >= max_slots_) {
+    return false;
+  }
+  SpillSlot& s = slots_[idx];
+  if (!s.borrowed && !s.borrowed_comp) {
+    return false;
+  }
+  if (s.borrowed_comp) {
+    if (s.stale_write) {
+      if (s.state == SpillState::kQueued) {
+        if (s.decompress_pins > 0U) {
+          ++session_waiters_;
+          cv_session_.wait(lock, [&]() { return s.decompress_pins == 0U; });
+          --session_waiters_;
+        }
+        if (s.state == SpillState::kQueued) {
+          const std::uint64_t freed_bytes = s.logical_bytes;
+          if (out_comp_slab != nullptr) {
+            *out_comp_slab = std::move(s.comp_slab);
+          }
+          release_slot_to_empty_locked(idx);
+          if (queued_count_ > 0U) {
+            --queued_count_;
+          }
+          release_pending_bytes_locked(freed_bytes);
+          shrink_high_water_locked();
+          release_active_bytes_locked(freed_bytes);
+          active_slots_.fetch_sub(1U, std::memory_order_release);
+          if (out_stale_drained != nullptr) {
+            *out_stale_drained = true;
+          }
+          return true;
+        }
+      }
+      if (s.state == SpillState::kWriting) {
+        if (before_wait != nullptr) {
+          lock.unlock();
+          before_wait(before_wait_ctx);
+          lock.lock();
+        }
+        if (s.state == SpillState::kWriting) {
+          const std::uint64_t wait_t0 = monotonic_time_ns();
+          {
+            SpillWaiterGuard waiter_guard(&spill_waiter_active_, &cv_worker_, &reserve_mu_,
+                                          &reserve_cv_);
+            ++session_waiters_;
+            cv_session_.wait(lock, [&]() { return s.state != SpillState::kWriting; });
+            --session_waiters_;
+          }
+          const std::uint64_t wdt = monotonic_time_ns() - wait_t0;
+          wait_ns_.fetch_add(wdt, std::memory_order_relaxed);
+        }
+      }
+      if (s.decompress_pins > 0U) {
+        ++session_waiters_;
+        cv_session_.wait(lock, [&]() { return s.decompress_pins == 0U; });
+        --session_waiters_;
+      }
+      const std::uint64_t freed_bytes = s.logical_bytes;
+      if (out_comp_slab != nullptr) {
+        *out_comp_slab = std::move(s.comp_slab);
+      }
+      release_slot_to_empty_locked(idx);
+      shrink_high_water_locked();
+      release_active_bytes_locked(freed_bytes);
+      completed_slots_.fetch_sub(1U, std::memory_order_release);
+      active_slots_.fetch_sub(1U, std::memory_order_release);
+      if (out_stale_drained != nullptr) {
+        *out_stale_drained = true;
+      }
+      return true;
+    }
+    if (s.state == SpillState::kQueued || s.state == SpillState::kWriting) {
+      // Unmutated borrowed_comp: s.comp_slab already holds the exact current bytes;
+      // keep it spilling and let caller immediately recycle entry (0 wait, 0 recompress!).
+      s.borrowed_comp = false;
+      out_already_done = false;
+      out_wrote_ok = false;
+      return true;
+    }
+    if (s.decompress_pins > 0U) {
+      ++session_waiters_;
+      cv_session_.wait(lock, [&]() { return s.decompress_pins == 0U; });
+      --session_waiters_;
+    }
+    out_already_done = true;
+    out_wrote_ok = (s.state == SpillState::kDone);
+    if (out_stored_bytes != nullptr && out_wrote_ok) {
+      *out_stored_bytes = s.stored_bytes;
+    }
+    const std::uint64_t freed_bytes = s.logical_bytes;
+    if (out_comp_slab != nullptr) {
+      *out_comp_slab = std::move(s.comp_slab);
+    }
+    s.entry.reset();
+    release_slot_to_empty_locked(idx);
+    shrink_high_water_locked();
+    release_active_bytes_locked(freed_bytes);
+    completed_slots_.fetch_sub(1U, std::memory_order_release);
+    active_slots_.fetch_sub(1U, std::memory_order_release);
+    return true;
   }
   if (s.state == SpillState::kQueued || s.state == SpillState::kWriting) {
     if (entry.slab.data() != s.raw_src_ptr) {
@@ -1509,6 +1905,9 @@ void NvmeSpiller::reap_completed(std::array<CompletedSpill, kMaxSlots>& out_comp
       const std::size_t idx = (w << 6U) + static_cast<std::size_t>(__builtin_ctzll(bits));
       bits &= (bits - 1U);
       SpillSlot& s = slots_[idx];
+      if (s.decompress_pins > 0U) {
+        continue;
+      }
       const std::uint64_t freed_bytes = s.logical_bytes;
       if (out_count < kMaxSlots) {
         CompletedSpill& dst = out_completed[out_count++];
@@ -1519,6 +1918,8 @@ void NvmeSpiller::reap_completed(std::array<CompletedSpill, kMaxSlots>& out_comp
         dst.logical_bytes = s.logical_bytes;
         dst.succeeded = (s.state == SpillState::kDone);
         dst.was_borrowed = s.borrowed;
+        dst.was_borrowed_comp = s.borrowed_comp;
+        dst.was_stale_write = s.stale_write;
         dst.detached_comp = s.detached_comp;
         dst.precomp_ready = s.precomp_ready;
         dst.entry = std::move(s.entry);
@@ -1554,7 +1955,7 @@ bool NvmeSpiller::wait_one_completed(CompletedSpill& out_completed,
       while (bits != 0U) {
         const std::size_t idx = (w << 6U) + static_cast<std::size_t>(__builtin_ctzll(bits));
         bits &= (bits - 1U);
-        if (slots_[idx].enqueue_seq < best_seq) {
+        if (slots_[idx].decompress_pins == 0U && slots_[idx].enqueue_seq < best_seq) {
           best_seq = slots_[idx].enqueue_seq;
           best = idx;
         }
@@ -1582,11 +1983,12 @@ bool NvmeSpiller::wait_one_completed(CompletedSpill& out_completed,
       SpillWaiterGuard waiter_guard(&spill_waiter_active_, &cv_worker_, &reserve_mu_, &reserve_cv_);
       ++session_waiters_;
       cv_session_.wait(lock, [&]() {
-        return completed_slots_.load(std::memory_order_relaxed) > 0U || !has_pending_work();
+        return find_completed() < max_slots_ || !has_pending_work();
       });
       --session_waiters_;
     }
-    wait_ns_.fetch_add(monotonic_time_ns() - wait_t0, std::memory_order_relaxed);
+    const std::uint64_t wait_dt = monotonic_time_ns() - wait_t0;
+    wait_ns_.fetch_add(wait_dt, std::memory_order_relaxed);
     idx = find_completed();
     if (idx >= max_slots_) {
       return false;
@@ -1602,6 +2004,8 @@ bool NvmeSpiller::wait_one_completed(CompletedSpill& out_completed,
   out_completed.logical_bytes = s.logical_bytes;
   out_completed.succeeded = (s.state == SpillState::kDone);
   out_completed.was_borrowed = s.borrowed;
+  out_completed.was_borrowed_comp = s.borrowed_comp;
+  out_completed.was_stale_write = s.stale_write;
   out_completed.detached_comp = s.detached_comp;
   out_completed.precomp_ready = s.precomp_ready;
   out_completed.entry = std::move(s.entry);
@@ -1628,9 +2032,12 @@ bool NvmeSpiller::reclaim_object(std::uint64_t object_id, std::uint32_t generati
   }
   if (out_comp_data != nullptr) {
     out_comp_data->comp_slab.reset();
+    out_comp_data->borrowed_comp_ptr = nullptr;
+    out_comp_data->pinned_slot_idx = kMaxSlots;
     out_comp_data->comp_bytes = 0U;
     out_comp_data->detached_comp = false;
     out_comp_data->precomp_ready = false;
+    out_comp_data->borrowed_comp = false;
   }
   if (active_slots_.load(std::memory_order_acquire) == 0U) {
     return false;
@@ -1673,38 +2080,75 @@ bool NvmeSpiller::reclaim_object(std::uint64_t object_id, std::uint32_t generati
       ++session_waiters_;
       cv_session_.wait(lock, [&]() { return s.state != SpillState::kCompressing; });
       --session_waiters_;
-      wait_ns_.fetch_add(monotonic_time_ns() - wait_t0, std::memory_order_relaxed);
+      const std::uint64_t wdt = monotonic_time_ns() - wait_t0;
+      wait_ns_.fetch_add(wdt, std::memory_order_relaxed);
     }
   }
   if (s.state == SpillState::kQueued) {
-    // Cancel strictly BEFORE Stage-2 DMA worker picks it up: 0-byte NVMe write + 0-byte read!
-    const std::uint64_t freed_bytes = s.logical_bytes;
-    if (s.detached_comp) {
-      if (out_comp_data != nullptr) {
-        out_comp_data->comp_slab = std::move(s.comp_slab);
-        out_comp_data->comp_bytes = s.comp_bytes;
-        out_comp_data->detached_comp = true;
-        out_comp_data->precomp_ready = s.precomp_ready;
+    if (s.decompress_pins > 0U) {
+      ++session_waiters_;
+      cv_session_.wait(lock, [&]() { return s.decompress_pins == 0U; });
+      --session_waiters_;
+    }
+    if (s.state == SpillState::kQueued) {
+      // Cancel strictly BEFORE Stage-2 DMA worker picks it up: 0-byte NVMe write + 0-byte read!
+      const std::uint64_t freed_bytes = s.logical_bytes;
+      if (s.detached_comp) {
+        if (out_comp_data != nullptr) {
+          out_comp_data->comp_slab = std::move(s.comp_slab);
+          out_comp_data->comp_bytes = s.comp_bytes;
+          out_comp_data->detached_comp = true;
+          out_comp_data->precomp_ready = s.precomp_ready;
+        } else {
+          out_entry.reset();
+          out_entry.slab = std::move(s.comp_slab);
+        }
       } else {
-        out_entry.reset();
-        out_entry.slab = std::move(s.comp_slab);
+        out_entry = std::move(s.entry);
       }
-    } else {
-      out_entry = std::move(s.entry);
+      out_wrote_ok = false;
+      out_borrowed = false;
+      release_slot_to_empty_locked(idx);
+      if (queued_count_ > 0U) {
+        --queued_count_;
+      }
+      release_pending_bytes_locked(freed_bytes);
+      shrink_high_water_locked();
+      release_active_bytes_locked(freed_bytes);
+      active_slots_.fetch_sub(1U, std::memory_order_release);
+      return true;
     }
-    out_wrote_ok = false;
-    out_borrowed = false;
-    release_slot_to_empty_locked(idx);
-    if (queued_count_ > 0U) {
-      --queued_count_;
-    }
-    release_pending_bytes_locked(freed_bytes);
-    shrink_high_water_locked();
-    release_active_bytes_locked(freed_bytes);
-    active_slots_.fetch_sub(1U, std::memory_order_release);
-    return true;
   }
   if (s.state == SpillState::kWriting) {
+    if (s.detached_comp && s.comp_slab.valid() && !s.discard_on_done && out_comp_data != nullptr) {
+      // Zero-wait borrow-decompress of immutable s.comp_slab while O_DIRECT write runs:
+      // s.comp_slab stays owned and pinned on SpillSlot until reap_completed(), while caller
+      // decompresses into a brand-new disjoint L2 slab with 0 ms wait!
+      s.borrowed_comp = true;
+      ++s.decompress_pins;
+      bool wake_reserve = false;
+      if (!allow_borrow) {
+        s.stale_write = true;
+        s.discard_requested.store(true, std::memory_order_release);
+        wake_reserve = true;
+      }
+      out_comp_data->borrowed_comp = true;
+      out_comp_data->borrowed_comp_ptr = s.comp_slab.data();
+      out_comp_data->pinned_slot_idx = idx;
+      out_comp_data->comp_bytes = s.comp_bytes;
+      out_comp_data->detached_comp = true;
+      out_comp_data->precomp_ready = s.precomp_ready;
+      out_wrote_ok = false;
+      out_borrowed = true;
+      lock.unlock();
+      if (wake_reserve) {
+        {
+          std::lock_guard<std::mutex> rlock(reserve_mu_);
+        }
+        reserve_cv_.notify_all();
+      }
+      return true;
+    }
     if (allow_borrow && !s.borrowed && !s.detached_comp) {
       // Zero-wait read-only borrow: worker only reads immutable slab bytes via O_DIRECT;
       // Session keeps object.nvme_spill_in_flight == true so slab is never mutated, evicted,
@@ -1731,10 +2175,16 @@ bool NvmeSpiller::reclaim_object(std::uint64_t object_id, std::uint32_t generati
         cv_session_.wait(lock, [&]() { return s.state != SpillState::kWriting; });
         --session_waiters_;
       }
-      wait_ns_.fetch_add(monotonic_time_ns() - wait_t0, std::memory_order_relaxed);
+      const std::uint64_t wdt = monotonic_time_ns() - wait_t0;
+      wait_ns_.fetch_add(wdt, std::memory_order_relaxed);
     }
   }
   // Now guaranteed kDone or kFailed; intact RAM slab (or comp_slab) returned with 0-byte NVMe read!
+  if (s.decompress_pins > 0U) {
+    ++session_waiters_;
+    cv_session_.wait(lock, [&]() { return s.decompress_pins == 0U; });
+    --session_waiters_;
+  }
   const std::uint64_t freed_bytes = s.logical_bytes;
   out_wrote_ok = (s.state == SpillState::kDone);
   if (out_stored_bytes != nullptr && out_wrote_ok) {
@@ -1766,10 +2216,18 @@ bool NvmeSpiller::wait_borrowed_complete(std::uint64_t object_id, std::uint32_t 
                                          bool& out_wrote_ok,
                                          void (*before_wait)(void*) noexcept,
                                          void* before_wait_ctx,
-                                         std::uint32_t* out_stored_bytes) noexcept {
+                                         std::uint32_t* out_stored_bytes,
+                                         bool* out_still_in_flight,
+                                         AnonymousHostSlab* out_comp_slab) noexcept {
   out_wrote_ok = false;
   if (out_stored_bytes != nullptr) {
     *out_stored_bytes = 0U;
+  }
+  if (out_still_in_flight != nullptr) {
+    *out_still_in_flight = false;
+  }
+  if (out_comp_slab != nullptr) {
+    out_comp_slab->reset();
   }
   if (active_slots_.load(std::memory_order_acquire) == 0U) {
     return false;
@@ -1781,22 +2239,43 @@ bool NvmeSpiller::wait_borrowed_complete(std::uint64_t object_id, std::uint32_t 
   }
   SpillSlot& s = slots_[idx];
   if (s.state == SpillState::kQueued) {
-    // Cancel proactive writeback strictly BEFORE worker starts reading: O(1), 0 wait!
-    // Decrement active_slots_ ONLY (completed_slots_ was never incremented for kQueued).
-    const std::uint64_t freed_bytes = s.logical_bytes;
-    out_wrote_ok = false;
-    s.entry.reset();
-    release_slot_to_empty_locked(idx);
-    if (queued_count_ > 0U) {
-      --queued_count_;
+    if (s.decompress_pins > 0U) {
+      ++session_waiters_;
+      cv_session_.wait(lock, [&]() { return s.decompress_pins == 0U; });
+      --session_waiters_;
     }
-    release_pending_bytes_locked(freed_bytes);
-    shrink_high_water_locked();
-    release_active_bytes_locked(freed_bytes);
-    active_slots_.fetch_sub(1U, std::memory_order_release);
-    return true;
+    if (s.state == SpillState::kQueued) {
+      // Cancel proactive writeback or borrowed_comp strictly BEFORE worker starts reading: O(1), 0 wait!
+      const std::uint64_t freed_bytes = s.logical_bytes;
+      out_wrote_ok = false;
+      if (out_comp_slab != nullptr && s.comp_slab.valid()) {
+        *out_comp_slab = std::move(s.comp_slab);
+      }
+      s.entry.reset();
+      release_slot_to_empty_locked(idx);
+      if (queued_count_ > 0U) {
+        --queued_count_;
+      }
+      release_pending_bytes_locked(freed_bytes);
+      shrink_high_water_locked();
+      release_active_bytes_locked(freed_bytes);
+      active_slots_.fetch_sub(1U, std::memory_order_release);
+      return true;
+    }
   }
   if (s.state == SpillState::kWriting) {
+    if (s.borrowed_comp && out_still_in_flight != nullptr) {
+      // Disjoint L2 slab vs s.comp_slab: mark write stale and let caller mutate L2 immediately!
+      s.stale_write = true;
+      s.discard_requested.store(true, std::memory_order_release);
+      *out_still_in_flight = true;
+      lock.unlock();
+      {
+        std::lock_guard<std::mutex> rlock(reserve_mu_);
+      }
+      reserve_cv_.notify_all();
+      return true;
+    }
     if (before_wait != nullptr) {
       lock.unlock();
       before_wait(before_wait_ctx);
@@ -1811,13 +2290,22 @@ bool NvmeSpiller::wait_borrowed_complete(std::uint64_t object_id, std::uint32_t 
         cv_session_.wait(lock, [&]() { return s.state != SpillState::kWriting; });
         --session_waiters_;
       }
-      wait_ns_.fetch_add(monotonic_time_ns() - wait_t0, std::memory_order_relaxed);
+      const std::uint64_t wdt = monotonic_time_ns() - wait_t0;
+      wait_ns_.fetch_add(wdt, std::memory_order_relaxed);
     }
   }
+  if (s.decompress_pins > 0U) {
+    ++session_waiters_;
+    cv_session_.wait(lock, [&]() { return s.decompress_pins == 0U; });
+    --session_waiters_;
+  }
   const std::uint64_t freed_bytes = s.logical_bytes;
-  out_wrote_ok = (s.state == SpillState::kDone);
+  out_wrote_ok = (s.state == SpillState::kDone) && !s.stale_write;
   if (out_stored_bytes != nullptr && out_wrote_ok) {
     *out_stored_bytes = s.stored_bytes;
+  }
+  if (out_comp_slab != nullptr && s.comp_slab.valid()) {
+    *out_comp_slab = std::move(s.comp_slab);
   }
   s.entry.reset();
   release_slot_to_empty_locked(idx);
@@ -1858,7 +2346,7 @@ bool NvmeSpiller::cancel_or_discard(std::uint64_t object_id, std::uint32_t gener
   }
   bool wake_reserve = false;
   {
-    std::lock_guard<std::mutex> lock(mu_);
+    std::unique_lock<std::mutex> lock(mu_);
     const std::size_t idx = slot_hash_find_locked(object_id, generation);
     if (idx >= max_slots_) {
       return false;
@@ -1880,20 +2368,27 @@ bool NvmeSpiller::cancel_or_discard(std::uint64_t object_id, std::uint32_t gener
       return true;
     }
     if (s.state == SpillState::kQueued) {
-      const std::uint64_t freed_bytes = s.logical_bytes;
-      if (!s.borrowed) {
-        out_entry = std::move(s.entry);
-        out_comp_slab = std::move(s.comp_slab);
+      if (s.decompress_pins > 0U) {
+        ++session_waiters_;
+        cv_session_.wait(lock, [&]() { return s.decompress_pins == 0U; });
+        --session_waiters_;
       }
-      release_slot_to_empty_locked(idx);
-      if (queued_count_ > 0U) {
-        --queued_count_;
+      if (s.state == SpillState::kQueued) {
+        const std::uint64_t freed_bytes = s.logical_bytes;
+        if (!s.borrowed) {
+          out_entry = std::move(s.entry);
+          out_comp_slab = std::move(s.comp_slab);
+        }
+        release_slot_to_empty_locked(idx);
+        if (queued_count_ > 0U) {
+          --queued_count_;
+        }
+        release_pending_bytes_locked(freed_bytes);
+        shrink_high_water_locked();
+        release_active_bytes_locked(freed_bytes);
+        active_slots_.fetch_sub(1U, std::memory_order_release);
+        return true;
       }
-      release_pending_bytes_locked(freed_bytes);
-      shrink_high_water_locked();
-      release_active_bytes_locked(freed_bytes);
-      active_slots_.fetch_sub(1U, std::memory_order_release);
-      return true;
     }
     if (s.state == SpillState::kCompressing) {
       if (!s.discard_on_done) {
@@ -1926,6 +2421,11 @@ bool NvmeSpiller::cancel_or_discard(std::uint64_t object_id, std::uint32_t gener
       wake_reserve = true;
     } else {
       // kDone or kFailed: reap immediately with 0 wait.
+      if (s.decompress_pins > 0U) {
+        ++session_waiters_;
+        cv_session_.wait(lock, [&]() { return s.decompress_pins == 0U; });
+        --session_waiters_;
+      }
       const std::uint64_t freed_bytes = s.logical_bytes;
       out_wrote_ok = (s.state == SpillState::kDone);
       if (!s.borrowed) {
@@ -2340,6 +2840,22 @@ void NvmeSpiller::worker_loop() noexcept {
         slots_[chosen].stored_bytes = 0U;
         slots_[chosen].state = SpillState::kFailed;
         pending_discards_.fetch_sub(1U, std::memory_order_release);
+      } else if (slots_[chosen].stale_write) {
+        if (ok && supervisor_ != nullptr) {
+          lock.unlock();
+          supervisor_->erase_tensor(incarnation_, session_id_, obj_id, obj_gen, logical_bytes);
+          lock.lock();
+        }
+        if (slots_[chosen].discard_on_done) {
+          if (!ok && slots_[chosen].erase_on_discard && supervisor_ != nullptr) {
+            lock.unlock();
+            supervisor_->erase_tensor(incarnation_, session_id_, obj_id, obj_gen, logical_bytes);
+            lock.lock();
+          }
+          pending_discards_.fetch_sub(1U, std::memory_order_release);
+        }
+        slots_[chosen].stored_bytes = 0U;
+        slots_[chosen].state = SpillState::kFailed;
       } else {
         slots_[chosen].stored_bytes = ok ? stored_bytes : 0U;
         slots_[chosen].state = ok ? SpillState::kDone : SpillState::kFailed;
@@ -2367,8 +2883,10 @@ void NvmeSpiller::worker_loop() noexcept {
 Session::~Session() {
   synchronize_in_flight_launches();
   flush_trace_buffer();
-  shutdown_spiller();
+  // Stop/join NvmePrefetcher strictly BEFORE NvmeSpiller so any worker decompressing
+  // a pinned NvmeSpiller comp_slab finishes before NvmeSpiller tears down its slots.
   shutdown_prefetcher();
+  shutdown_spiller();
   if (process_registered_) {
     process_authority_->unregister_session(process_session_id_);
     process_registered_ = false;
@@ -2686,10 +3204,11 @@ mf_shared_status_v1 Session::retire_completed_gpu_launches(bool wait_all) noexce
   std::uint64_t min_start_ns = UINT64_MAX;
   std::uint64_t mem_min_start_ns = UINT64_MAX;
   bool any_mem_active = false;
-  std::uint64_t batch_now_ns = monotonic_time_ns_coarse();
-  bool batch_admitted = process_admitted();
+  std::uint64_t batch_now_ns = 0U;
+  bool batch_admitted = true;
+  bool have_batch_meta = false;
   constexpr std::uint32_t kCompBatchMax = 64U;
-  std::array<mf_ring_descriptor_v1, kCompBatchMax> comp_batch{};
+  std::array<mf_ring_descriptor_v1, kCompBatchMax> comp_batch;
   std::uint32_t comp_batch_count = 0U;
   auto flush_work_batch = [&]() noexcept {
     if (retired_count > 0U) {
@@ -2755,6 +3274,7 @@ mf_shared_status_v1 Session::retire_completed_gpu_launches(bool wait_all) noexce
         }
         batch_now_ns = monotonic_time_ns_coarse();
         batch_admitted = process_admitted();
+        have_batch_meta = true;
         if (wst == MF_SHARED_TIMEOUT) {
           flush_work_batch();
           const mf_shared_status_v1 fb_st = flush_comp_batch();
@@ -2779,6 +3299,11 @@ mf_shared_status_v1 Session::retire_completed_gpu_launches(bool wait_all) noexce
           front.async_ticket = 0U;
         }
       }
+    }
+    if (!have_batch_meta) {
+      batch_now_ns = monotonic_time_ns_coarse();
+      batch_admitted = process_admitted();
+      have_batch_meta = true;
     }
     unpin_launch_objects(front.pinned_ids);
     recycle_pinned_ids(front.pinned_ids);
@@ -3510,7 +4035,8 @@ void Session::collect_ref_prefetch_candidates(
     std::size_t active_stream_count, std::span<const std::uint64_t> exclude_ids,
     std::array<PrefetchCandidate, NvmePrefetcher::kMaxSlots>& candidates, std::size_t& cand_count,
     std::array<std::uint64_t, kKeepIdsCapacity>& keep_ids, std::size_t& keep_count,
-    std::uint64_t prev_object_id, std::uint32_t prev_anchor) noexcept {
+    std::uint64_t prev_object_id, std::uint32_t prev_anchor,
+    std::uint64_t markov_next_hint) noexcept {
   if (cand_count >= max_slots) {
     return;
   }
@@ -3529,7 +4055,9 @@ void Session::collect_ref_prefetch_candidates(
                 cur_obj->l3_markov_next_id)) > static_cast<std::int64_t>(cur_slot_idx)));
   const bool has_clean_markov =
       cur_clean && (cur_obj->l3_markov_next_id != 0U || reverse_markov_match);
-  if (!has_clean_markov && (active_streak < 1U || active_stride == 0)) {
+  const bool has_write_markov_hint =
+      !allow_markov && markov_next_hint != 0U && cur_obj != nullptr && cur_obj->alive;
+  if (!has_clean_markov && !has_write_markov_hint && (active_streak < 1U || active_stride == 0)) {
     return;
   }
   const auto* raw_entries = objects_.raw_entries();
@@ -3713,6 +4241,55 @@ void Session::collect_ref_prefetch_candidates(
         }
       }
       walk_id = next_walk_id;
+    }
+  } else if (has_write_markov_hint) {
+    // First-time mutable sweep over previously clean read-only objects (e.g. Step-1
+    // AdamW opt.step() over W[0..D-1] under cross-config SlotTable fragmentation):
+    // walk the saved clean l3_markov_next_id chain for up to 3 L3 candidates before
+    // LaunchGroupMarkov has learned the mutable group transitions.
+    constexpr std::size_t kMaxWriteMarkovHops = 8U;
+    const std::size_t write_push_limit = std::min<std::size_t>(max_slots, std::size_t{3U});
+    std::size_t pushed = 0U;
+    std::array<std::uint64_t, kMaxWriteMarkovHops> visited{};
+    std::size_t visited_count = 0U;
+    std::uint64_t walk_id = markov_next_hint;
+    for (std::size_t hop = 0U;
+         hop < kMaxWriteMarkovHops && walk_id != 0U && cand_count < max_slots &&
+         pushed < write_push_limit;
+         ++hop) {
+      if (walk_id == current_object_id) {
+        break;
+      }
+      bool seen = false;
+      for (std::size_t v = 0U; v < visited_count; ++v) {
+        if (visited[v] == walk_id) {
+          seen = true;
+          break;
+        }
+      }
+      if (seen) {
+        break;
+      }
+      visited[visited_count++] = walk_id;
+      const Object* next_obj = find(walk_id);
+      if (next_obj == nullptr || !next_obj->alive || next_obj->kind != ObjectKind::kDeviceMemory ||
+          next_obj->nvme_dirty || next_obj->nvme_mutated_after_spill ||
+          next_obj->logical_byte_size != cur_obj->logical_byte_size) {
+        break;
+      }
+      if (!is_excluded(next_obj->id) && next_obj->memory_tier == MemoryTier::kL3Nvme &&
+          next_obj->nvme_spilled && !next_obj->nvme_zero_backed &&
+          !next_obj->nvme_spill_in_flight && next_obj->tier_pin_count == 0U &&
+          next_obj->logical_byte_size >= nvme_policy_.min_tier_bytes &&
+          next_obj->logical_byte_size <= nvme_policy_.l2_budget_bytes &&
+          !is_in_keep(next_obj->id)) {
+        push_candidate(*next_obj);
+        ++pushed;
+      }
+      walk_id = next_obj->l3_markov_next_id;
+    }
+    if (pushed > 0U) {
+      skip_markov_for_tail = true;
     }
   }
 
@@ -4065,11 +4642,30 @@ void Session::enqueue_prefetch_candidates(
         spill_entry.device_buffer = std::move(sized_borrowed->device_buffer);
         bool already_done = false;
         bool wrote_ok = false;
+        bool stale_drained = false;
         std::uint32_t stored_bytes = 0U;
+        AnonymousHostSlab reclaimed_comp_slab;
         if (nvme_spiller_.promote_borrowed_to_evict(
                 sized_borrowed->id, static_cast<std::uint32_t>(sized_borrowed->generation),
-                spill_entry, already_done, wrote_ok, &stored_bytes, can_keep_spill_registered())) {
+                spill_entry, already_done, wrote_ok, &stored_bytes, can_keep_spill_registered(),
+                &reclaimed_comp_slab, &stale_drained, &Session::flush_gpu_before_nvme_wait,
+                this)) {
+          if (reclaimed_comp_slab.valid()) {
+            L2SlabPool::Entry unreg_rec;
+            unreg_rec.slab = std::move(reclaimed_comp_slab);
+            recycle_l2_entry(std::move(unreg_rec));
+          }
+          if (stale_drained) {
+            sized_borrowed->l2_host_slab = std::move(spill_entry.slab);
+            sized_borrowed->device_buffer = std::move(spill_entry.device_buffer);
+            sized_borrowed->nvme_spill_in_flight = false;
+            sized_borrowed->nvme_dirty = true;
+            continue;
+          }
           if (!already_done) {
+            if (spill_entry.slab.valid() || spill_entry.device_buffer.valid()) {
+              recycle_l2_entry(std::move(spill_entry));
+            }
             record_first_spill_markov(*sized_borrowed);
             sized_borrowed->memory_tier = MemoryTier::kL3Nvme;
             sized_borrowed->nvme_spill_in_flight = true;
@@ -4324,11 +4920,30 @@ void Session::enqueue_prefetch_candidates(
           spill_entry.device_buffer = std::move(victim->device_buffer);
           bool already_done = false;
           bool wrote_ok = false;
+          bool stale_drained = false;
           std::uint32_t stored_bytes = 0U;
+          AnonymousHostSlab reclaimed_comp_slab;
           if (nvme_spiller_.promote_borrowed_to_evict(
                   victim->id, static_cast<std::uint32_t>(victim->generation), spill_entry,
-                  already_done, wrote_ok, &stored_bytes, can_keep_spill_registered())) {
+                  already_done, wrote_ok, &stored_bytes, can_keep_spill_registered(),
+                  &reclaimed_comp_slab, &stale_drained, &Session::flush_gpu_before_nvme_wait,
+                  this)) {
+            if (reclaimed_comp_slab.valid()) {
+              L2SlabPool::Entry unreg_rec;
+              unreg_rec.slab = std::move(reclaimed_comp_slab);
+              recycle_l2_entry(std::move(unreg_rec));
+            }
+            if (stale_drained) {
+              victim->l2_host_slab = std::move(spill_entry.slab);
+              victim->device_buffer = std::move(spill_entry.device_buffer);
+              victim->nvme_spill_in_flight = false;
+              victim->nvme_dirty = true;
+              continue;
+            }
             if (!already_done) {
+              if (spill_entry.slab.valid() || spill_entry.device_buffer.valid()) {
+                recycle_l2_entry(std::move(spill_entry));
+              }
               record_first_spill_markov(*victim);
               victim->memory_tier = MemoryTier::kL3Nvme;
               victim->nvme_spill_in_flight = true;
@@ -4441,8 +5056,37 @@ void Session::enqueue_prefetch_candidates(
                           /*register_now=*/false)) {
       break;
     }
-    if (nvme_prefetcher_.enqueue(cand.id, cand.generation, cand.logical_bytes, entry,
-                                 cand.nvme_stored_bytes, cand.pf_group_key)) {
+    bool enqueued = false;
+    if (cand.spill_in_flight) {
+      const void* comp_ptr = nullptr;
+      std::uint32_t comp_bytes = 0U;
+      std::uint64_t comp_logical = 0U;
+      bool comp_precomp_ready = false;
+      std::size_t comp_slot_idx = NvmeSpiller::kMaxSlots;
+      if (nvme_spiller_.pin_comp_for_prefetch(cand.id, cand.generation, comp_ptr, comp_bytes,
+                                              comp_logical, comp_precomp_ready, comp_slot_idx) &&
+          comp_logical == cand.logical_bytes) {
+        enqueued = nvme_prefetcher_.enqueue_spiller_comp(
+            cand.id, cand.generation, cand.logical_bytes, entry, &nvme_spiller_, comp_slot_idx,
+            comp_ptr, comp_bytes, comp_precomp_ready, cand.pf_group_key);
+        if (!enqueued) {
+          nvme_spiller_.unpin_borrowed_comp(comp_slot_idx);
+        }
+      } else {
+        reap_completed_spills();
+        if (const Object* obj = find(cand.id);
+            obj != nullptr && obj->alive && obj->memory_tier == MemoryTier::kL3Nvme &&
+            !obj->nvme_spill_in_flight && obj->nvme_spilled && !obj->nvme_zero_backed &&
+            !obj->nvme_dirty) {
+          enqueued = nvme_prefetcher_.enqueue(cand.id, cand.generation, cand.logical_bytes, entry,
+                                              obj->nvme_stored_bytes, cand.pf_group_key);
+        }
+      }
+    } else {
+      enqueued = nvme_prefetcher_.enqueue(cand.id, cand.generation, cand.logical_bytes, entry,
+                                          cand.nvme_stored_bytes, cand.pf_group_key);
+    }
+    if (enqueued) {
       ++tier_stats_.l3_prefetch_enqueued;
       ++pf_window_enqueued_;
       if (pure_ro_streaming) {
@@ -4484,7 +5128,8 @@ void Session::enqueue_prefetch_candidates(
 
 void Session::maybe_schedule_prefetch(std::uint32_t cur_slot_idx, std::uint64_t current_object_id,
                                       std::int64_t active_stride, std::uint32_t active_streak,
-                                      bool allow_markov, std::uint64_t prev_object_id) noexcept {
+                                      bool allow_markov, std::uint64_t prev_object_id,
+                                      std::uint64_t markov_next_hint) noexcept {
   if (!nvme_tier_enabled_ || observer_ || nvme_supervisor_ == nullptr ||
       nvme_prefetch_slots_ == 0U) {
     return;
@@ -4494,7 +5139,9 @@ void Session::maybe_schedule_prefetch(std::uint32_t cur_slot_idx, std::uint64_t 
       allow_markov && (cur_obj != nullptr && cur_obj->alive && !cur_obj->nvme_dirty &&
                        !cur_obj->nvme_mutated_after_spill &&
                        (cur_obj->l3_markov_next_id != 0U || cur_obj->l3_markov_prev_id != 0U));
-  if (!has_clean_markov && (active_streak < 1U || active_stride == 0)) {
+  const bool has_write_markov_hint =
+      !allow_markov && markov_next_hint != 0U && cur_obj != nullptr && cur_obj->alive;
+  if (!has_clean_markov && !has_write_markov_hint && (active_streak < 1U || active_stride == 0)) {
     return;
   }
   reap_completed_spills();
@@ -4553,7 +5200,7 @@ void Session::maybe_schedule_prefetch(std::uint32_t cur_slot_idx, std::uint64_t 
   collect_ref_prefetch_candidates(cur_slot_idx, current_object_id, active_stride, active_streak,
                                   allow_markov, effective_max_slots, active_stream_count,
                                   exclude_ids, candidates, cand_count, keep_ids, keep_count,
-                                  prev_object_id, 0U);
+                                  prev_object_id, 0U, markov_next_hint);
   if (cand_count == 0U) {
     return;
   }
@@ -4822,13 +5469,18 @@ void Session::run_post_launch_prefetch(bool just_launched_async) noexcept {
         if (tid == 0U || is_excluded(tid) || is_in_keep(tid)) {
           continue;
         }
-        const Object* obj = find(tid);
+        Object* obj = find(tid);
         if (obj == nullptr || !obj->alive || obj->kind != ObjectKind::kDeviceMemory ||
-            obj->memory_tier != MemoryTier::kL3Nvme || !obj->nvme_spilled ||
-            obj->nvme_zero_backed || obj->nvme_dirty ||
-            obj->nvme_spill_in_flight || obj->tier_pin_count != 0U ||
-            obj->logical_byte_size < nvme_policy_.min_tier_bytes ||
+            obj->memory_tier != MemoryTier::kL3Nvme || obj->nvme_zero_backed ||
+            obj->tier_pin_count != 0U || obj->logical_byte_size < nvme_policy_.min_tier_bytes ||
             obj->logical_byte_size > nvme_policy_.l2_budget_bytes) {
+          continue;
+        }
+        const bool spill_comp_ready =
+            obj->nvme_spill_in_flight &&
+            nvme_spiller_.can_prefetch_comp(obj->id, static_cast<std::uint32_t>(obj->generation));
+        const bool disk_l3_ready = !obj->nvme_spill_in_flight && obj->nvme_spilled && !obj->nvme_dirty;
+        if (!spill_comp_ready && !disk_l3_ready) {
           continue;
         }
         candidates[cand_count] = PrefetchCandidate{
@@ -4838,6 +5490,7 @@ void Session::run_post_launch_prefetch(bool just_launched_async) noexcept {
             .logical_bytes = obj->logical_byte_size,
             .pf_group_key = lookup.is_order2 ? LaunchGroupKey{walk_prev, walk_cur, walk_sig}
                                              : LaunchGroupKey{0U, walk_cur, walk_sig},
+            .spill_in_flight = spill_comp_ready,
         };
         cand_total_bytes += obj->logical_byte_size;
         if (keep_count < keep_ids.size()) {
@@ -4947,7 +5600,7 @@ void Session::run_post_launch_prefetch(bool just_launched_async) noexcept {
       collect_ref_prefetch_candidates(dp.slot_idx, dp.object_id, dp.stride, dp.streak,
                                       dp.allow_markov, effective_max_slots, eff_streams,
                                       exclude_ids, candidates, cand_count, keep_ids, keep_count,
-                                      dp.prev_object_id, dp_prev_anchor);
+                                      dp.prev_object_id, dp_prev_anchor, dp.markov_next_hint);
     }
   }
 
@@ -5129,6 +5782,32 @@ void Session::apply_completed_spill(CompletedSpill& cs, bool* out_any_failed) no
   if (obj != nullptr && obj->alive &&
       static_cast<std::uint32_t>(obj->generation) == cs.object_generation) {
     obj->nvme_spill_in_flight = false;
+    if (cs.was_borrowed_comp) {
+      if (cs.entry.slab.valid() || cs.entry.device_buffer.valid()) {
+        recycle_l2_entry(std::move(cs.entry));
+      }
+      if (cs.comp_slab.valid()) {
+        L2SlabPool::Entry unreg_rec;
+        unreg_rec.slab = std::move(cs.comp_slab);
+        recycle_l2_entry(std::move(unreg_rec));
+      }
+      if (!cs.was_stale_write) {
+        if (cs.succeeded) {
+          obj->nvme_spilled = true;
+          obj->nvme_dirty = false;
+          obj->nvme_zero_backed = false;
+          obj->nvme_stored_bytes = cs.stored_bytes;
+          ++tier_stats_.l3_spills;
+          ++tier_stats_.async_spills;
+        } else {
+          if (out_any_failed != nullptr) {
+            *out_any_failed = true;
+          }
+          obj->nvme_dirty = true;
+        }
+      }
+      return;
+    }
     if (cs.was_borrowed) {
       // Object already owns its intact RAM slab in kL2ZeroCopy; just finalize NVMe status.
       // Never call record_first_spill_markov here: multi-threaded spill completion order is
@@ -5482,11 +6161,29 @@ void Session::evict_l2_to_l3(std::uint64_t needed_bytes, std::uint64_t exclude_i
       spill_entry.device_buffer = std::move(victim->device_buffer);
       bool already_done = false;
       bool wrote_ok = false;
+      bool stale_drained = false;
       std::uint32_t stored_bytes = 0U;
+      AnonymousHostSlab reclaimed_comp_slab;
       if (nvme_spiller_.promote_borrowed_to_evict(
               victim->id, static_cast<std::uint32_t>(victim->generation), spill_entry,
-              already_done, wrote_ok, &stored_bytes, can_keep_spill_registered())) {
+              already_done, wrote_ok, &stored_bytes, can_keep_spill_registered(),
+              &reclaimed_comp_slab, &stale_drained, &Session::flush_gpu_before_nvme_wait, this)) {
+        if (reclaimed_comp_slab.valid()) {
+          L2SlabPool::Entry unreg_rec;
+          unreg_rec.slab = std::move(reclaimed_comp_slab);
+          recycle_l2_entry(std::move(unreg_rec));
+        }
+        if (stale_drained) {
+          victim->l2_host_slab = std::move(spill_entry.slab);
+          victim->device_buffer = std::move(spill_entry.device_buffer);
+          victim->nvme_spill_in_flight = false;
+          victim->nvme_dirty = true;
+          continue;
+        }
         if (!already_done) {
+          if (spill_entry.slab.valid() || spill_entry.device_buffer.valid()) {
+            recycle_l2_entry(std::move(spill_entry));
+          }
           record_first_spill_markov(*victim);
           victim->memory_tier = MemoryTier::kL3Nvme;
           victim->nvme_spill_in_flight = true;
@@ -5774,16 +6471,30 @@ mf_shared_status_v1 Session::ensure_object_resident(
   object.tier_lru_tick = for_write ? (tier_clock_ + UINT64_C(8)) : tier_clock_;
   object.tier_last_touch_tick = tier_clock_;
   const bool was_lazy_alloc = object.nvme_lazy_alloc;
+  const std::uint64_t saved_markov_next_id =
+      (for_write && !was_lazy_alloc && !object.nvme_mutated_after_spill &&
+       object.l3_markov_next_id != 0U)
+          ? object.l3_markov_next_id
+          : UINT64_C(0);
   if (for_write) {
     if (object.nvme_spill_in_flight && object.memory_tier == MemoryTier::kL2ZeroCopy) {
-      // Wait for borrowed background O_DIRECT spill write to finish reading slab before mutating!
+      // Wait for borrowed background O_DIRECT spill write to finish reading slab before mutating
+      // (or mark borrowed_comp stale with 0 wait since object.l2_host_slab is disjoint!).
       bool wrote_ok = false;
+      bool still_in_flight = false;
       std::uint32_t stored_bytes = 0U;
+      AnonymousHostSlab reclaimed_comp_slab;
       if (nvme_spiller_.wait_borrowed_complete(
               object.id, static_cast<std::uint32_t>(object.generation), wrote_ok,
-              &Session::flush_gpu_before_nvme_wait, this, &stored_bytes)) {
-        object.nvme_spill_in_flight = false;
-        if (wrote_ok) {
+              &Session::flush_gpu_before_nvme_wait, this, &stored_bytes, &still_in_flight,
+              &reclaimed_comp_slab)) {
+        if (reclaimed_comp_slab.valid()) {
+          L2SlabPool::Entry unreg_rec;
+          unreg_rec.slab = std::move(reclaimed_comp_slab);
+          recycle_l2_entry(std::move(unreg_rec));
+        }
+        object.nvme_spill_in_flight = still_in_flight;
+        if (!still_in_flight && wrote_ok) {
           object.nvme_spilled = true;
           object.nvme_stored_bytes = stored_bytes;
           ++tier_stats_.l3_spills;
@@ -5955,8 +6666,10 @@ mf_shared_status_v1 Session::ensure_object_resident(
       }
     }
     if (!suppress_predictors && !discard_contents && object.memory_tier == MemoryTier::kL2ZeroCopy &&
-        object.tier_touch_count <= 2U && sz >= nvme_policy_.min_tier_bytes &&
-        (object.nvme_spilled || object.l3_confirmed_stride != 0)) {
+        sz >= nvme_policy_.min_tier_bytes &&
+        ((object.tier_touch_count <= 2U &&
+          (object.nvme_spilled || object.l3_confirmed_stride != 0)) ||
+         saved_markov_next_id != 0U)) {
       const std::uint32_t cur_slot_idx =
           metaflux::backend::SlotTable<std::unique_ptr<Object>>::decode_index(object.id);
       std::int64_t probe_stride = static_cast<std::int64_t>(object.l3_confirmed_stride);
@@ -5969,10 +6682,19 @@ mf_shared_status_v1 Session::ensure_object_resident(
           break;
         }
       }
-      if (probe_stride != 0) {
+      bool next_in_l3 = false;
+      if (saved_markov_next_id != 0U) {
+        if (const Object* mn = find(saved_markov_next_id);
+            mn != nullptr && mn->alive && mn->kind == ObjectKind::kDeviceMemory &&
+            mn->id != object.id && mn->memory_tier == MemoryTier::kL3Nvme && mn->nvme_spilled &&
+            !mn->nvme_zero_backed && !mn->nvme_spill_in_flight && !mn->nvme_dirty &&
+            !mn->nvme_mutated_after_spill && mn->logical_byte_size == sz) {
+          next_in_l3 = true;
+        }
+      }
+      if (!next_in_l3 && probe_stride != 0) {
         const auto* raw_entries = objects_.raw_entries();
         const std::size_t raw_size = objects_.raw_size();
-        bool next_in_l3 = false;
         for (std::int64_t step = 1; step <= 2; ++step) {
           const std::int64_t next_i64 = static_cast<std::int64_t>(cur_slot_idx) + probe_stride * step;
           if (next_i64 < 0 || static_cast<std::size_t>(next_i64) >= raw_size) {
@@ -5988,26 +6710,28 @@ mf_shared_status_v1 Session::ensure_object_resident(
             break;
           }
         }
-        if (next_in_l3) {
-          std::int64_t active_stride = 0;
-          std::uint32_t active_streak = 0U;
-          update_l3_stride_detector(object, cur_slot_idx, for_write, arg_slot, multi_tensor_launch,
-                                    active_stride, active_streak);
-          if (out_deferred_prefetch != nullptr) {
-            *out_deferred_prefetch = DeferredPrefetch{
-                .slot_idx = cur_slot_idx,
-                .object_id = object.id,
-                .prev_object_id = last_nvme_obj_id_,
-                .stride = active_stride,
-                .streak = active_streak,
-                .arg_slot = arg_slot,
-                .allow_markov = !for_write,
-                .valid = true,
-            };
-          } else {
-            maybe_schedule_prefetch(cur_slot_idx, object.id, active_stride, active_streak,
-                                    /*allow_markov=*/!for_write, last_nvme_obj_id_);
-          }
+      }
+      if (next_in_l3) {
+        std::int64_t active_stride = 0;
+        std::uint32_t active_streak = 0U;
+        update_l3_stride_detector(object, cur_slot_idx, for_write, arg_slot, multi_tensor_launch,
+                                  active_stride, active_streak);
+        if (out_deferred_prefetch != nullptr) {
+          *out_deferred_prefetch = DeferredPrefetch{
+              .slot_idx = cur_slot_idx,
+              .object_id = object.id,
+              .prev_object_id = last_nvme_obj_id_,
+              .markov_next_hint = saved_markov_next_id,
+              .stride = active_stride,
+              .streak = active_streak,
+              .arg_slot = arg_slot,
+              .allow_markov = !for_write,
+              .valid = true,
+          };
+        } else {
+          maybe_schedule_prefetch(cur_slot_idx, object.id, active_stride, active_streak,
+                                  /*allow_markov=*/!for_write, last_nvme_obj_id_,
+                                  saved_markov_next_id);
         }
       }
     }
@@ -6033,7 +6757,9 @@ mf_shared_status_v1 Session::ensure_object_resident(
                                          /*allow_borrow=*/false, borrowed_unused,
                                          &Session::flush_gpu_before_nvme_wait, this,
                                          &stored_bytes, &reclaimed_comp)) {
-          if (reclaimed_comp.comp_slab.valid()) {
+          if (reclaimed_comp.borrowed_comp) {
+            nvme_spiller_.unpin_borrowed_comp(reclaimed_comp.pinned_slot_idx);
+          } else if (reclaimed_comp.comp_slab.valid()) {
             if (reclaimed_comp.detached_comp && !entry.slab.valid()) {
               entry.slab = std::move(reclaimed_comp.comp_slab);
             } else {
@@ -6042,8 +6768,8 @@ mf_shared_status_v1 Session::ensure_object_resident(
               recycle_l2_entry(std::move(unreg_rec));
             }
           }
-          object.nvme_spill_in_flight = false;
-          if (wrote_ok) {
+          object.nvme_spill_in_flight = borrowed_unused;
+          if (!borrowed_unused && wrote_ok) {
             object.nvme_spilled = true;
             object.nvme_stored_bytes = stored_bytes;
             ++tier_stats_.l3_spills;
@@ -6159,6 +6885,92 @@ mf_shared_status_v1 Session::ensure_object_resident(
       return MF_SHARED_SUCCESS;
     }
     if (object.nvme_spill_in_flight) {
+      L2SlabPool::Entry pf_entry;
+      const NvmePrefetcher::ClaimStatus pf_st = try_claim_prefetch(object.id, obj_gen, pf_entry);
+      if (pf_st == NvmePrefetcher::ClaimStatus::kReady) {
+        pf_miss_streak_ = 0U;
+        ++tier_stats_.l3_prefetch_hits;
+        if (l2_used_bytes_ + nvme_prefetcher_.reserved_bytes() + sz >
+            nvme_policy_.l2_budget_bytes) {
+          evict_l2_to_l3(sz, object.id);
+        }
+        bool still_in_flight = false;
+        bool wrote_ok = false;
+        std::uint32_t stored_bytes = 0U;
+        AnonymousHostSlab reclaimed_comp_slab;
+        if (nvme_spiller_.handle_prefetched_reclaim(object.id, obj_gen, for_write, still_in_flight,
+                                                    wrote_ok, stored_bytes, reclaimed_comp_slab)) {
+          if (reclaimed_comp_slab.valid()) {
+            L2SlabPool::Entry unreg_rec;
+            unreg_rec.slab = std::move(reclaimed_comp_slab);
+            recycle_l2_entry(std::move(unreg_rec));
+          }
+          object.nvme_spill_in_flight = still_in_flight;
+          if (!still_in_flight) {
+            if (wrote_ok) {
+              object.nvme_spilled = true;
+              object.nvme_dirty = for_write;
+              object.nvme_stored_bytes = stored_bytes;
+              ++tier_stats_.l3_spills;
+              ++tier_stats_.async_spills;
+            } else {
+              object.nvme_dirty = true;
+            }
+          } else {
+            object.nvme_dirty = for_write;
+          }
+        } else {
+          reap_completed_spills();
+          if (for_write) {
+            object.nvme_dirty = true;
+          }
+        }
+        object.l2_host_slab = std::move(pf_entry.slab);
+        object.device_buffer = std::move(pf_entry.device_buffer);
+        object.memory_tier = MemoryTier::kL2ZeroCopy;
+        object.tier_touch_count = 1U;
+        if (for_write) {
+          object.nvme_mutated_after_spill = true;
+          object.l3_markov_next_id = 0U;
+          object.l3_markov_prev_id = 0U;
+        } else {
+          object.nvme_discard_suppressed = false;
+        }
+        l3_used_bytes_ = (l3_used_bytes_ >= sz) ? (l3_used_bytes_ - sz) : 0U;
+        l2_used_bytes_ += sz;
+        track_l2_enter(&object);
+        ++tier_stats_.async_spill_reclaims;
+        if (!suppress_predictors && sz >= nvme_policy_.min_tier_bytes) {
+          const std::uint32_t cur_slot_idx =
+              metaflux::backend::SlotTable<std::unique_ptr<Object>>::decode_index(object.id);
+          std::int64_t active_stride = 0;
+          std::uint32_t active_streak = 0U;
+          update_l3_stride_detector(object, cur_slot_idx, for_write, arg_slot, multi_tensor_launch,
+                                    active_stride, active_streak);
+          if (out_deferred_prefetch != nullptr) {
+            *out_deferred_prefetch = DeferredPrefetch{
+                .slot_idx = cur_slot_idx,
+                .object_id = object.id,
+                .prev_object_id = last_nvme_obj_id_,
+                .markov_next_hint = saved_markov_next_id,
+                .stride = active_stride,
+                .streak = active_streak,
+                .arg_slot = arg_slot,
+                .allow_markov = !for_write,
+                .valid = true,
+            };
+          } else {
+            maybe_schedule_prefetch(cur_slot_idx, object.id, active_stride, active_streak,
+                                    /*allow_markov=*/!for_write, last_nvme_obj_id_,
+                                    saved_markov_next_id);
+          }
+        }
+        return MF_SHARED_SUCCESS;
+      }
+      if (pf_st == NvmePrefetcher::ClaimStatus::kQueued) {
+        pf_miss_streak_ = 0U;
+        recycle_l2_entry(std::move(pf_entry));
+      }
       L2SlabPool::Entry reclaimed_entry;
       ReclaimedCompData reclaimed_comp;
       bool wrote_ok = false;
@@ -6168,7 +6980,37 @@ mf_shared_status_v1 Session::ensure_object_resident(
                                        /*allow_borrow=*/!for_write, borrowed,
                                        &Session::flush_gpu_before_nvme_wait, this,
                                        &stored_bytes, &reclaimed_comp)) {
-        if (reclaimed_comp.detached_comp && reclaimed_comp.comp_slab.valid()) {
+        if (reclaimed_comp.borrowed_comp && reclaimed_comp.borrowed_comp_ptr != nullptr) {
+          struct UnpinGuard final {
+            NvmeSpiller* sp = nullptr;
+            std::size_t idx = NvmeSpiller::kMaxSlots;
+            ~UnpinGuard() {
+              if (sp != nullptr && idx < NvmeSpiller::kMaxSlots) {
+                sp->unpin_borrowed_comp(idx);
+              }
+            }
+          } unpin_guard{&nvme_spiller_, reclaimed_comp.pinned_slot_idx};
+          if (l2_used_bytes_ + nvme_prefetcher_.reserved_bytes() + sz >
+              nvme_policy_.l2_budget_bytes) {
+            evict_l2_to_l3(sz, object.id);
+          }
+          if (!acquire_l2_entry(sz, reclaimed_entry, /*prefer_registered=*/for_gpu_launch,
+                                /*register_now=*/for_gpu_launch)) {
+            return MF_SHARED_RESOURCE_EXHAUSTED;
+          }
+          if (reclaimed_comp.precomp_ready && nvme_supervisor_ != nullptr) {
+            if (!nvme_supervisor_->decompress_chunk(reclaimed_comp.borrowed_comp_ptr,
+                                                    reclaimed_comp.comp_bytes,
+                                                    reclaimed_entry.slab.data(), sz)) {
+              recycle_l2_entry(std::move(reclaimed_entry));
+              return MF_SHARED_SYSTEM_ERROR;
+            }
+          } else {
+            peer_copy_pool_.copy_local(reclaimed_entry.slab.data(),
+                                       reclaimed_comp.borrowed_comp_ptr,
+                                       static_cast<std::size_t>(sz), std::size_t{1U});
+          }
+        } else if (reclaimed_comp.detached_comp && reclaimed_comp.comp_slab.valid()) {
           if (l2_used_bytes_ + nvme_prefetcher_.reserved_bytes() + sz >
               nvme_policy_.l2_budget_bytes) {
             evict_l2_to_l3(sz, object.id);
@@ -6240,6 +7082,7 @@ mf_shared_status_v1 Session::ensure_object_resident(
                 .slot_idx = cur_slot_idx,
                 .object_id = object.id,
                 .prev_object_id = last_nvme_obj_id_,
+                .markov_next_hint = saved_markov_next_id,
                 .stride = active_stride,
                 .streak = active_streak,
                 .arg_slot = arg_slot,
@@ -6248,7 +7091,8 @@ mf_shared_status_v1 Session::ensure_object_resident(
             };
           } else {
             maybe_schedule_prefetch(cur_slot_idx, object.id, active_stride, active_streak,
-                                    /*allow_markov=*/!for_write, last_nvme_obj_id_);
+                                    /*allow_markov=*/!for_write, last_nvme_obj_id_,
+                                    saved_markov_next_id);
           }
         }
         return MF_SHARED_SUCCESS;
@@ -6377,6 +7221,7 @@ mf_shared_status_v1 Session::ensure_object_resident(
           .slot_idx = cur_slot_idx,
           .object_id = object.id,
           .prev_object_id = prev_nvme_obj_id,
+          .markov_next_hint = saved_markov_next_id,
           .stride = active_stride,
           .streak = active_streak,
           .arg_slot = arg_slot,
@@ -6385,7 +7230,8 @@ mf_shared_status_v1 Session::ensure_object_resident(
       };
       } else {
         maybe_schedule_prefetch(cur_slot_idx, object.id, active_stride, active_streak,
-                                /*allow_markov=*/!for_write, prev_nvme_obj_id);
+                                /*allow_markov=*/!for_write, prev_nvme_obj_id,
+                                saved_markov_next_id);
       }
     }
     return MF_SHARED_SUCCESS;
@@ -6577,7 +7423,9 @@ mf_shared_status_v1 Session::add_owned_object(ObjectKind kind, std::uint64_t byt
         }
       }
     }
-    bump_objects_mutation_epoch();
+    // Brand-new objects cannot be referenced by any existing CachedLaunchPlan (which
+    // only stores pointers/spans to live objects); tier evictions above already bump
+    // objects_mutation_epoch_ via track_l1_exit / track_l2_exit.
     out_id = stored->id;
     out_generation = stored->generation;
     return MF_SHARED_SUCCESS;
@@ -6690,7 +7538,6 @@ mf_shared_status_v1 Session::add_module(std::unique_ptr<PreparedModule> module,
     stored->id = handle;
     stored->generation =
         static_cast<std::uint64_t>(metaflux::backend::SlotTable<std::unique_ptr<Object>>::decode_generation(handle));
-    bump_objects_mutation_epoch();
     out_id = stored->id;
     out_generation = stored->generation;
     return MF_SHARED_SUCCESS;
@@ -6762,7 +7609,8 @@ mf_shared_status_v1 Session::release_object(std::uint64_t id, std::uint64_t gene
           unreg_rec.slab = std::move(reclaimed_comp_slab);
           recycle_l2_entry(std::move(unreg_rec));
         }
-        if (deferred_nvme_erase && object->memory_tier == MemoryTier::kL2ZeroCopy) {
+        if (deferred_nvme_erase && object->memory_tier == MemoryTier::kL2ZeroCopy &&
+            !object->l2_host_slab.valid()) {
           // Slab ownership moved to NvmeSpiller while kWriting finishes; unregister
           // VK_EXT_external_memory_host strictly on session thread now.
           object->device_buffer.reset();
@@ -6790,6 +7638,21 @@ mf_shared_status_v1 Session::release_object(std::uint64_t id, std::uint64_t gene
     account_tier_release(*object);
     if (l3_used_bytes_ == 0U && l2_used_bytes_ == 0U) {
       has_large_tiered_objects_ = false;
+      stride_streams_ = {};
+      last_nvme_obj_id_ = 0U;
+      last_first_spill_obj_id_ = 0U;
+      prev_launch_anchor_id_ = 0U;
+      last_launch_anchor_id_ = 0U;
+      last_launch_group_sig_ = 0U;
+      pf_window_enqueued_ = 0U;
+      pf_window_cancels_ = 0U;
+      pf_wide_cooldown_enqueues_ = 0U;
+      pf_wide_backoff_mult_ = 1U;
+      pf_pure_ro_clean_streak_ = 0U;
+      pf_miss_streak_ = 0U;
+      consecutive_cold_tier_allocs_ = 0U;
+      consecutive_cold_h2d_copies_ = 0U;
+      launch_group_markov_.clear();
       if (nvme_spiller_.has_pending_discards()) {
         nvme_spiller_.drain_pending_discards();
         reap_completed_spills();
@@ -7820,6 +8683,35 @@ mf_shared_status_v1 Session::pump_once() noexcept {
       }
     }
   }
+  // Coalesced QUEUE_SYNCHRONIZE fast path: when GPU launches are in flight, append the
+  // SYNC completion directly behind them and drain in ONE wait + ONE record_work_batch +
+  // ONE completion ring batch push (saves a mutex lock, telemetry publish, and SEQ_CST fence).
+  if (command.opcode == MF_RING_OPCODE_QUEUE_SYNCHRONIZE && !in_flight_launches_.empty() &&
+      !observer_ && command.request_id != 0U &&
+      command.target_id == MF_CLIENT_SUBMISSION_QUEUE_ID_V1 && process_admitted()) {
+    if (trace_execution_) {
+      flush_trace_buffer();
+    }
+    mf_ring_descriptor_v1 sync_comp{};
+    sync_comp.opcode = MF_RING_OPCODE_COMPLETION;
+    sync_comp.flags = command.flags;
+    sync_comp.request_id = command.request_id;
+    sync_comp.target_id = command.target_id;
+    sync_comp.arguments[0] = static_cast<std::uint32_t>(MF_SHARED_SUCCESS);
+    sync_comp.arguments[1] = MF_CLIENT_QUEUE_GENERATION_V1;
+    sync_comp.arguments[2] = 0U;
+    sync_comp.arguments[3] = 0U;
+    in_flight_launches_.push_back(PendingGpuLaunch{
+        .completion = sync_comp,
+        .async_ticket = 0U,
+        .work_start_ns = monotonic_time_ns_coarse(),
+        .memory_active = false,
+        .flushed = true,
+        .writes_host_memory = false,
+        .pinned_ids = {},
+    });
+    return retire_completed_gpu_launches(true);
+  }
   if (requires_gpu_drain && !in_flight_launches_.empty()) {
     const mf_shared_status_v1 drain_st = retire_completed_gpu_launches(true);
     if (drain_st != MF_SHARED_SUCCESS) {
@@ -8100,9 +8992,11 @@ std::uint32_t Session::pump_launch_burst(bool& fatal_error) noexcept {
   const std::uint64_t burst_start_ns = monotonic_time_ns_coarse();
   std::uint32_t launched = 0U;
   constexpr std::uint32_t kConsumeChunkMax = 64U;
-  std::array<mf_ring_descriptor_v1, kConsumeChunkMax> cmd_batch{};
+  std::array<mf_ring_descriptor_v1, kConsumeChunkMax> cmd_batch;
   const std::uint32_t ring_mask = submission_.capacity - UINT32_C(1);
-  const bool allow_in_burst_spin = !nvme_tier_enabled_ || (unflushed_l2_launches_ == 0U);
+  const bool allow_in_burst_spin =
+      (!nvme_tier_enabled_ || (unflushed_l2_launches_ == 0U)) &&
+      !(sync_pingpong_streak_ >= 2U && in_flight_launches_.size() <= 1U);
   {
     ActiveVulkanBatchScope batch_scope(true);
     while (launched < max_burst) {
@@ -8264,6 +9158,9 @@ std::uint32_t Session::pump_launch_burst(bool& fatal_error) noexcept {
     }
   }
 
+  if (launched >= 2U || unflushed_async_launches_ >= 2U) {
+    sync_pingpong_streak_ = 0U;
+  }
   if (launched > 0U &&
       (pending_l2_flush_ || in_flight_launches_.size() >= kMaxInFlightGpuLaunches ||
        unflushed_async_launches_ >= eff_target)) {
@@ -8476,6 +9373,7 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
       return;
     }
     bool did_work = false;
+    const bool had_in_flight_before_pump = !in_flight_launches_.empty();
     for (std::uint32_t count = 0; count < kRingCapacity; ++count) {
       bool burst_fatal = false;
       const std::uint32_t burst_count = pump_launch_burst(burst_fatal);
@@ -8517,6 +9415,9 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
       }
       break;
     }
+    if (did_work && had_in_flight_before_pump) {
+      sync_pingpong_streak_ = 0U;
+    }
 
     // Reap completed background NVMe spills and check if an open GPU command batch can
     // coalesce across interleaved control packets or brief inter-launch gaps before flushing.
@@ -8555,6 +9456,7 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
       }
       const bool ctrl_pollin = (ctrl_ready > 0 && (ctrl_poll.revents & POLLIN) != 0);
       if (ctrl_pollin && gpu_coalesce_rounds < ctrl_coalesce_limit) {
+        sync_pingpong_streak_ = 0U;
         ReceivedPacket packet;
         const PacketStatus packet_status = receive_packet(peer_.get(), 1U, packet);
         if (packet_status != PacketStatus::kOk || !handle_control_packet(std::move(packet))) {
@@ -8596,40 +9498,58 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
             gpu_coalesce_rounds < l1_flush_target) ||
            (allow_light_l2_coalesce && gpu_coalesce_rounds < l2_coalesce_round_limit));
       if (can_ring_wait && allow_l1_coalesce_wait) {
-        if (in_flight_launches_.size() >= std::size_t{256U} &&
-            in_flight_launches_.front().flushed) {
-          const mf_shared_status_v1 retire_st = retire_completed_gpu_launches(false);
-          if (retire_st != MF_SHARED_SUCCESS && retire_st != MF_SHARED_WOULD_BLOCK &&
-              retire_st != MF_SHARED_RETRY) {
-            flush_gpu_batch_if_dirty();
-            return;
+        const bool is_single_isolated_launch =
+            (unflushed_l2_launches_ == 0U && unflushed_async_launches_ == 1U &&
+             in_flight_launches_.size() == 1U && gpu_coalesce_rounds == 0U);
+        if (is_single_isolated_launch && sync_pingpong_streak_ >= 2U) {
+          // Proven synchronous single-op pingpong: flush immediately instead of spinning 40 us
+          // on an empty submission ring while the client waits for completion.
+        } else {
+          if (in_flight_launches_.size() >= std::size_t{256U} &&
+              in_flight_launches_.front().flushed) {
+            const mf_shared_status_v1 retire_st = retire_completed_gpu_launches(false);
+            if (retire_st != MF_SHARED_SUCCESS && retire_st != MF_SHARED_WOULD_BLOCK &&
+                retire_st != MF_SHARED_RETRY) {
+              flush_gpu_batch_if_dirty();
+              return;
+            }
+            if (pending_completion_.has_value()) {
+              continue;
+            }
           }
-          if (pending_completion_.has_value()) {
-            continue;
-          }
-        }
-        const std::uint64_t coalesce_wait_ns = UINT64_C(40000);
-        bool coalesce_ctrl_ready = false;
-        const std::uint32_t coalesce_ctrl_mask = (hot_ctrl_streak > 0U) ? UINT32_C(3) : UINT32_C(15);
-        if (wait_ring_or_ctrl(coalesce_wait_ns, coalesce_ctrl_mask, &coalesce_ctrl_ready)) {
-          ++gpu_coalesce_rounds;
-          continue;
-        }
-        if (coalesce_ctrl_ready) {
-          pollfd recheck{.fd = peer_.get(), .events = POLLIN, .revents = 0};
-          int recheck_ready = -1;
-          do {
-            recheck_ready = poll(&recheck, 1U, 0);
-          } while (recheck_ready < 0 && errno == EINTR && shutdown_requested == 0);
-          if (recheck_ready < 0 || (recheck.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
-            flush_gpu_batch_if_dirty();
-            return;
-          }
-          if (recheck_ready > 0 && (recheck.revents & POLLIN) != 0 &&
-              gpu_coalesce_rounds < ctrl_coalesce_limit) {
-            ctrl_recheck_pending = true;
+          const std::uint64_t coalesce_wait_ns = UINT64_C(40000);
+          bool coalesce_ctrl_ready = false;
+          const std::uint32_t coalesce_ctrl_mask =
+              (hot_ctrl_streak > 0U) ? UINT32_C(3) : UINT32_C(15);
+          if (wait_ring_or_ctrl(coalesce_wait_ns, coalesce_ctrl_mask, &coalesce_ctrl_ready)) {
+            sync_pingpong_streak_ = 0U;
             ++gpu_coalesce_rounds;
             continue;
+          }
+          if (coalesce_ctrl_ready) {
+            pollfd recheck{.fd = peer_.get(), .events = POLLIN, .revents = 0};
+            int recheck_ready = -1;
+            do {
+              recheck_ready = poll(&recheck, 1U, 0);
+            } while (recheck_ready < 0 && errno == EINTR && shutdown_requested == 0);
+            if (recheck_ready < 0 || (recheck.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+              flush_gpu_batch_if_dirty();
+              return;
+            }
+            if (recheck_ready > 0 && (recheck.revents & POLLIN) != 0 &&
+                gpu_coalesce_rounds < ctrl_coalesce_limit) {
+              sync_pingpong_streak_ = 0U;
+              ctrl_recheck_pending = true;
+              ++gpu_coalesce_rounds;
+              continue;
+            }
+          }
+          if (is_single_isolated_launch) {
+            if (sync_pingpong_streak_ < 16U) {
+              ++sync_pingpong_streak_;
+            }
+          } else {
+            sync_pingpong_streak_ = 0U;
           }
         }
       }
@@ -8653,6 +9573,49 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
         did_work = true;
       } else if (retire_st != MF_SHARED_WOULD_BLOCK && retire_st != MF_SHARED_RETRY) {
         return;
+      }
+      // Low-latency dual-poll for proven single-op sync pingpong: detect either GPU fence
+      // completion OR an incoming ring submission within ~0.5 us instead of spinning 10 us
+      // blind to GPU completion in wait_ring_or_ctrl().
+      if (can_ring_wait && !in_flight_launches_.empty() && sync_pingpong_streak_ >= 2U &&
+          in_flight_launches_.size() == 1U && in_flight_launches_.front().async_ticket != 0U &&
+          in_flight_launches_.front().flushed) {
+        const std::uint64_t pos =
+            __atomic_load_n(&submission_.header->consumer.position, __ATOMIC_RELAXED);
+        const std::uint32_t mask = submission_.capacity - UINT32_C(1);
+        const std::uint64_t* const slot_seq =
+            &submission_.descriptors[pos & static_cast<std::uint64_t>(mask)].sequence;
+        const std::uint64_t target_seq = pos + UINT64_C(1);
+        bool ring_arrived = false;
+        for (std::uint32_t round = 0U; round < 384U; ++round) {
+          for (std::uint32_t spin = 0U; spin < 32U; ++spin) {
+#if defined(__x86_64__) || defined(_M_X64)
+            __builtin_ia32_pause();
+#elif defined(__aarch64__)
+            __asm__ __volatile__("yield");
+#endif
+            if (__atomic_load_n(slot_seq, __ATOMIC_ACQUIRE) == target_seq) {
+              ring_arrived = true;
+              break;
+            }
+          }
+          if (ring_arrived) {
+            sync_pingpong_streak_ = 0U;
+            break;
+          }
+          const mf_shared_status_v1 poll_st = retire_completed_gpu_launches(false);
+          if (poll_st == MF_SHARED_SUCCESS && in_flight_launches_.empty()) {
+            did_work = true;
+            break;
+          }
+          if (poll_st != MF_SHARED_SUCCESS && poll_st != MF_SHARED_WOULD_BLOCK &&
+              poll_st != MF_SHARED_RETRY) {
+            return;
+          }
+        }
+        if (ring_arrived) {
+          continue;
+        }
       }
     }
     proactive_writeback_cold_dirty_l2();

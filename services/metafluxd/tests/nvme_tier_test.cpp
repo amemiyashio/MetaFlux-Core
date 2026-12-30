@@ -8291,6 +8291,305 @@ static void test_batch209_nonblocking_spill_cancel_discard_and_buffered_trace(
       trace_hits);
 }
 
+static void test_batch210_borrowed_comp_reclaim_write_markov_and_bg_comp_prefetch(
+    const std::string& daemon_bin, const std::string& dir, const std::string& cache) {
+  static const char kAddU32PtxB210[] =
+      ".version 9.0\n"
+      ".target sm_70\n"
+      ".address_size 64\n"
+      ".visible .entry add_u32(\n"
+      "  .param .u64 destination,\n"
+      "  .param .u64 left,\n"
+      "  .param .u64 right,\n"
+      "  .param .u32 count\n"
+      ")\n"
+      "{\n"
+      "  .reg .pred %p;\n"
+      "  .reg .b32 %r<10>;\n"
+      "  .reg .b64 %rd<10>;\n"
+      "  ld.param.u64 %rd0, [destination];\n"
+      "  ld.param.u64 %rd1, [left];\n"
+      "  ld.param.u64 %rd2, [right];\n"
+      "  ld.param.u32 %r0, [count];\n"
+      "  mov.u32 %r1, %tid.x;\n"
+      "  mov.u32 %r2, %ctaid.x;\n"
+      "  mov.u32 %r3, %ntid.x;\n"
+      "  mad.lo.u32 %r4, %r2, %r3, %r1;\n"
+      "  setp.ge.u32 %p, %r4, %r0;\n"
+      "  @%p bra done;\n"
+      "  mul.wide.u32 %rd3, %r4, 4;\n"
+      "  add.u64 %rd4, %rd0, %rd3;\n"
+      "  add.u64 %rd5, %rd1, %rd3;\n"
+      "  add.u64 %rd6, %rd2, %rd3;\n"
+      "  ld.global.u32 %r5, [%rd5];\n"
+      "  ld.global.u32 %r6, [%rd6];\n"
+      "  add.u32 %r7, %r5, %r6;\n"
+      "  st.global.u32 [%rd4], %r7;\n"
+      "done:\n"
+      "  ret;\n"
+      "}\n";
+
+  // Subtest A: borrowed_comp zero-wait reclaim during kWriting, stale_write mutation safety,
+  // and NvmePrefetcher zero-DMA background decompression of in-flight detached_comp spills.
+  {
+    const std::string store = dir + "/b210_bgcomp_store";
+    const std::string sock =
+        "/tmp/mf_nvme_b210_bgcomp_" + std::to_string(static_cast<long>(getpid())) + ".sock";
+    const std::string log_path = dir + "/daemon_b210_bgcomp.log";
+    unlink(sock.c_str());
+
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+      (void)prctl(PR_SET_PDEATHSIG, SIGTERM);
+      int lfd = open(log_path.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644);
+      if (lfd >= 0) {
+        dup2(lfd, STDERR_FILENO);
+        close(lfd);
+      }
+      setenv("METAFLUX_CPU_EXECUTION_MODE", "interpreter", 1);
+      setenv("METAFLUX_VULKAN_EXECUTION", "1", 1);
+      setenv("METAFLUX_AMDGPU_NATIVE_EXECUTION", "0", 1);
+      setenv("METAFLUX_NVME_TIER_L1_MIB", "1", 1);
+      setenv("METAFLUX_NVME_TIER_L2_MIB", "64", 1);
+      setenv("METAFLUX_NVME_TIER_MIN_KIB", "64", 1);
+      setenv("METAFLUX_NVME_PREFETCH_SLOTS", "4", 1);
+      setenv("METAFLUX_NVME_MAX_ACTIVE_WRITERS", "1", 1);
+      setenv("METAFLUX_NVME_MAX_SPILL_MIB", "256", 1);
+      setenv("METAFLUX_NVME_CALIBRATE", "0", 1);
+      setenv("METAFLUX_NVME_COMPRESS", "1", 1);
+      execl(daemon_bin.c_str(), daemon_bin.c_str(), "--socket", sock.c_str(),
+            "--nvme-auto", "--nvme-dir", store.c_str(), "--nvme-cache-dir", cache.c_str(),
+            static_cast<char*>(nullptr));
+      _exit(127);
+    }
+
+#ifdef PR_SET_PTRACER
+    (void)prctl(PR_SET_PTRACER, static_cast<unsigned long>(pid), 0, 0, 0);
+#endif
+
+    {
+      WireClient client;
+      client.connect_and_register(sock);
+      auto art = client.register_ptx_artifact(kAddU32PtxB210, sizeof(kAddU32PtxB210) - 1U);
+      auto mod = client.load_module(art.first, art.second);
+
+      constexpr size_t kWeights = 10U;
+      constexpr size_t kSlabBytes = 16U * 1024U * 1024U;
+      constexpr uint32_t kElemCount = 32U;
+      constexpr uint32_t kDelta = 7U;
+      auto delta_buf = client.alloc_device(4096U);
+      auto scratch_buf = client.alloc_device(4096U);
+      std::vector<uint32_t> small_host(1024U, kDelta);
+      assert(client.direct_copy(delta_buf.first, delta_buf.second,
+                                reinterpret_cast<uintptr_t>(small_host.data()), 0U, 4096U,
+                                true) == kStatusSuccess);
+
+      std::vector<uint32_t> host_buf(kSlabBytes / sizeof(uint32_t), 0U);
+      std::vector<std::pair<uint64_t, uint64_t>> weights(kWeights);
+      for (size_t i = 0U; i < kWeights; ++i) {
+        weights[i] = client.alloc_device(kSlabBytes);
+        const uint32_t base = static_cast<uint32_t>(0x21000000U + i * 256U);
+        for (size_t j = 0U; j < host_buf.size(); ++j) {
+          host_buf[j] = base + static_cast<uint32_t>(j & 0x3FU);
+        }
+        assert(client.direct_copy(weights[i].first, weights[i].second,
+                                  reinterpret_cast<uintptr_t>(host_buf.data()), 0U, kSlabBytes,
+                                  true) == kStatusSuccess);
+      }
+
+      // 3 in-place mutation sweeps over W[0..9]: sweep 1 registers L2 slabs and learns
+      // LaunchGroupMarkov; sweeps 2 & 3 trigger detached_comp spills, background zero-DMA
+      // NvmePrefetcher decompression from NvmeSpiller comp_slab, kQueued cancels, and
+      // kWriting borrowed_comp + stale_write mutation safety!
+      for (uint32_t step = 0U; step < 3U; ++step) {
+        for (size_t i = 0U; i < kWeights; ++i) {
+          auto ab = client.register_add_arg_block(weights[i], weights[i], delta_buf, kElemCount);
+          client.launch_kernel(mod, ab);
+          client.release_arg_block(ab.first, ab.second);
+        }
+      }
+
+      // Push a full read-only sweep to force re-eviction/reload of all mutated weights and
+      // verify every single weight holds exact (base + 3 * kDelta) with zero stale-write loss!
+      for (size_t i = 0U; i < kWeights; ++i) {
+        auto ab = client.register_add_arg_block(scratch_buf, weights[i], delta_buf, kElemCount);
+        client.launch_kernel(mod, ab);
+        client.release_arg_block(ab.first, ab.second);
+        std::fill(small_host.begin(), small_host.begin() + kElemCount, 0U);
+        assert(client.direct_copy(scratch_buf.first, scratch_buf.second,
+                                  reinterpret_cast<uintptr_t>(small_host.data()), 0U,
+                                  kElemCount * sizeof(uint32_t), false) == kStatusSuccess);
+        const uint32_t expected0 =
+            static_cast<uint32_t>(0x21000000U + i * 256U) + 4U * kDelta;
+        assert(small_host[0] == expected0);
+        assert(small_host[kElemCount - 1U] == expected0 + (kElemCount - 1U));
+      }
+
+      for (size_t i = 0U; i < kWeights; ++i) {
+        client.free_device(weights[i].first, weights[i].second);
+      }
+      client.free_device(scratch_buf.first, scratch_buf.second);
+      client.free_device(delta_buf.first, delta_buf.second);
+      client.unload_module(mod.first, mod.second);
+      client.release_artifact(art.first, art.second);
+      client.close_all();
+    }
+
+    kill(pid, SIGTERM);
+    int st = 0;
+    assert(waitpid(pid, &st, 0) == pid);
+    assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    unlink(sock.c_str());
+
+    const std::string log_text = read_file_text(log_path);
+    const uint64_t l2_zc = sum_log_metric(log_text, "l2_zc_imports=");
+    const uint64_t reclaims = sum_log_metric(log_text, "async_spill_reclaims=");
+    const uint64_t pf_hits = sum_log_metric(log_text, "l3_prefetch_hits=");
+    assert(log_text.find("nvme-kvstore entries=0 live-bytes=0") != std::string::npos);
+    assert(reclaims > 0U);
+    if (l2_zc > 0U) {
+      assert(pf_hits > 0U);
+    }
+  }
+
+  // Subtest B: Cross-config fragmented SlotTable first-time mutable sweep (saved_markov_next_id)
+  // and full-tier-drain predictor reset when l2_used_bytes == 0 && l3_used_bytes == 0.
+  {
+    const std::string store = dir + "/b210_wmarkov_store";
+    const std::string sock =
+        "/tmp/mf_nvme_b210_wmarkov_" + std::to_string(static_cast<long>(getpid())) + ".sock";
+    const std::string log_path = dir + "/daemon_b210_wmarkov.log";
+    unlink(sock.c_str());
+
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+      (void)prctl(PR_SET_PDEATHSIG, SIGTERM);
+      int lfd = open(log_path.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644);
+      if (lfd >= 0) {
+        dup2(lfd, STDERR_FILENO);
+        close(lfd);
+      }
+      setenv("METAFLUX_NVME_TIER_L1_MIB", "1", 1);
+      setenv("METAFLUX_NVME_TIER_L2_MIB", "64", 1);
+      setenv("METAFLUX_NVME_TIER_MIN_KIB", "64", 1);
+      setenv("METAFLUX_NVME_MAX_SPILL_MIB", "16", 1);
+      setenv("METAFLUX_NVME_CALIBRATE", "0", 1);
+      setenv("METAFLUX_NVME_COMPRESS", "1", 1);
+      execl(daemon_bin.c_str(), daemon_bin.c_str(), "--socket", sock.c_str(),
+            "--nvme-auto", "--nvme-dir", store.c_str(), "--nvme-cache-dir", cache.c_str(),
+            static_cast<char*>(nullptr));
+      _exit(127);
+    }
+
+#ifdef PR_SET_PTRACER
+    (void)prctl(PR_SET_PTRACER, static_cast<unsigned long>(pid), 0, 0, 0);
+#endif
+
+    {
+      WireClient client;
+      client.connect_and_register(sock);
+      auto art = client.register_ptx_artifact(kAddU32PtxB210, sizeof(kAddU32PtxB210) - 1U);
+      auto mod = client.load_module(art.first, art.second);
+
+      constexpr size_t kSlabBytes = 16U * 1024U * 1024U;
+      constexpr uint32_t kElemCount = 16U;
+      constexpr uint32_t kDelta = 11U;
+      auto delta_buf = client.alloc_device(4096U);
+      auto scratch_buf = client.alloc_device(4096U);
+      std::vector<uint32_t> small_host(1024U, kDelta);
+      assert(client.direct_copy(delta_buf.first, delta_buf.second,
+                                reinterpret_cast<uintptr_t>(small_host.data()), 0U, 4096U,
+                                true) == kStatusSuccess);
+
+      // Phase 1: Populate & drain L2+L3 to exercise full-tier-drain predictor reset, then leave
+      // non-contiguous SlotTable holes (stride-breaking freelist) via small placeholder slabs.
+      std::vector<uint32_t> host_buf(kSlabBytes / sizeof(uint32_t), 0x11223344U);
+      {
+        std::vector<std::pair<uint64_t, uint64_t>> phase1(6U);
+        for (size_t i = 0U; i < phase1.size(); ++i) {
+          phase1[i] = client.alloc_device(kSlabBytes);
+          assert(client.direct_copy(phase1[i].first, phase1[i].second,
+                                    reinterpret_cast<uintptr_t>(host_buf.data()), 0U, kSlabBytes,
+                                    true) == kStatusSuccess);
+        }
+        for (const auto& p : phase1) {
+          client.free_device(p.first, p.second);
+        }
+      }
+
+      // Fragment SlotTable with non-uniform gaps (1, 3, 2, 4, ...) so stride prediction fails
+      // 100% and ONLY saved_markov_next_id can prefetch the first-time mutable sweep!
+      std::vector<std::pair<uint64_t, uint64_t>> spacers;
+      constexpr size_t kWeights = 12U;
+      std::vector<std::pair<uint64_t, uint64_t>> weights(kWeights);
+      for (size_t i = 0U; i < kWeights; ++i) {
+        const size_t gap = 1U + ((i * 3U + 1U) % 5U);
+        for (size_t g = 0U; g < gap; ++g) {
+          spacers.push_back(client.alloc_device(4096U));
+        }
+        weights[i] = client.alloc_device(kSlabBytes);
+        const uint32_t base = static_cast<uint32_t>(0x21050000U + i * 512U);
+        for (size_t j = 0U; j < host_buf.size(); ++j) {
+          host_buf[j] = base + static_cast<uint32_t>(j & 0x3FU);
+        }
+        assert(client.direct_copy(weights[i].first, weights[i].second,
+                                  reinterpret_cast<uintptr_t>(host_buf.data()), 0U, kSlabBytes,
+                                  true) == kStatusSuccess);
+      }
+
+      // One clean read-only forward sweep over W[0..11] (builds clean l3_markov_next_id chain),
+      // then immediately a FIRST-TIME mutable in-place sweep over W[0..11] (for_write=true,
+      // unseen LaunchGroupMarkov signature, fragmented SlotTable slots!).
+      for (size_t i = 0U; i < kWeights; ++i) {
+        auto ab = client.register_add_arg_block(scratch_buf, weights[i], delta_buf, kElemCount);
+        client.launch_kernel(mod, ab);
+        client.release_arg_block(ab.first, ab.second);
+      }
+      for (size_t i = 0U; i < kWeights; ++i) {
+        auto ab = client.register_add_arg_block(weights[i], weights[i], delta_buf, kElemCount);
+        client.launch_kernel(mod, ab);
+        client.release_arg_block(ab.first, ab.second);
+      }
+      for (size_t i = 0U; i < kWeights; ++i) {
+        std::fill(small_host.begin(), small_host.begin() + kElemCount, 0U);
+        assert(client.direct_copy(weights[i].first, weights[i].second,
+                                  reinterpret_cast<uintptr_t>(small_host.data()), 0U,
+                                  kElemCount * sizeof(uint32_t), false) == kStatusSuccess);
+        const uint32_t expected0 = static_cast<uint32_t>(0x21050000U + i * 512U) + kDelta;
+        assert(small_host[0] == expected0);
+        assert(small_host[kElemCount - 1U] == expected0 + (kElemCount - 1U));
+      }
+
+      for (const auto& w : weights) client.free_device(w.first, w.second);
+      for (const auto& sp : spacers) client.free_device(sp.first, sp.second);
+      client.free_device(scratch_buf.first, scratch_buf.second);
+      client.free_device(delta_buf.first, delta_buf.second);
+      client.unload_module(mod.first, mod.second);
+      client.release_artifact(art.first, art.second);
+      client.close_all();
+    }
+
+    kill(pid, SIGTERM);
+    int st = 0;
+    assert(waitpid(pid, &st, 0) == pid);
+    assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    unlink(sock.c_str());
+
+    const std::string log_text = read_file_text(log_path);
+    const uint64_t pf_hits = sum_log_metric(log_text, "l3_prefetch_hits=");
+    assert(log_text.find("nvme-kvstore entries=0 live-bytes=0") != std::string::npos);
+    // Clean read sweep + first-time fragmented mutable sweep must prefetch >12 L3 loads
+    // (saved_markov_next_id sustains prefetching across fragmented slots during for_write!).
+    assert(pf_hits >= 14U);
+    std::printf(
+        "  [ok] batch210 borrowed_comp + bg comp prefetch + fragmented write-markov passed "
+        "(pf_hits=%llu)\n",
+        static_cast<unsigned long long>(pf_hits));
+  }
+}
+
 int main(int argc, char** argv) {
   assert(argc >= 2);
   const std::string daemon_bin = argv[1];
@@ -8467,6 +8766,10 @@ int main(int argc, char** argv) {
 
   /* 30. Verify Batch 209 non-blocking NvmeSpiller::cancel_or_discard + buffered trace flush. */
   test_batch209_nonblocking_spill_cancel_discard_and_buffered_trace(daemon_bin, dir, cache);
+
+  /* 31. Verify Batch 210 zero-wait borrowed_comp reclaim, background zero-DMA NvmePrefetcher
+   *     comp_slab decompression, and fragmented-slot saved_markov_next_id write continuity. */
+  test_batch210_borrowed_comp_reclaim_write_markov_and_bg_comp_prefetch(daemon_bin, dir, cache);
 
   std::error_code ec;
   fs::remove_all(dir, ec);

@@ -714,6 +714,8 @@ struct LaunchGroupKey final {
   [[nodiscard]] bool operator==(const LaunchGroupKey&) const noexcept = default;
 };
 
+class NvmeSpiller;
+
 enum class PrefetchState : std::uint8_t {
   kEmpty = 0U,
   kQueued = 1U,
@@ -732,6 +734,12 @@ struct PrefetchSlot final {
   std::uint64_t enqueue_seq = 0U;
   bool cancelled = false;
   bool dma_started = false;
+  bool from_spiller_comp = false;
+  bool comp_precomp_ready = false;
+  std::uint32_t comp_src_bytes = 0U;
+  const void* comp_src_ptr = nullptr;
+  std::size_t spiller_slot_idx = 0U;
+  NvmeSpiller* spiller = nullptr;
   LaunchGroupKey pf_group_key{};
   std::atomic<std::uint8_t> demand_wait_state{0U};
   L2SlabPool::Entry entry;
@@ -823,6 +831,12 @@ public:
                              std::uint64_t logical_bytes, L2SlabPool::Entry& entry,
                              std::uint32_t hint_stored_bytes = 0U,
                              LaunchGroupKey pf_group_key = {}) noexcept;
+  [[nodiscard]] bool enqueue_spiller_comp(std::uint64_t object_id, std::uint32_t generation,
+                                          std::uint64_t logical_bytes, L2SlabPool::Entry& entry,
+                                          NvmeSpiller* spiller, std::size_t spiller_slot_idx,
+                                          const void* comp_ptr, std::uint32_t comp_bytes,
+                                          bool precomp_ready,
+                                          LaunchGroupKey pf_group_key = {}) noexcept;
   [[nodiscard]] ClaimStatus try_claim(std::uint64_t object_id, std::uint32_t generation,
                                       L2SlabPool::Entry& out_entry,
                                       std::array<L2SlabPool::Entry, kMaxSlots>& out_reclaimed,
@@ -903,6 +917,9 @@ struct SpillSlot final {
   std::uint64_t registered_bytes = 0U;
   std::uint64_t enqueue_seq = 0U;
   bool borrowed = false;
+  bool borrowed_comp = false;
+  bool stale_write = false;
+  std::uint16_t decompress_pins = 0U;
   bool detached_comp = false;
   bool precomp_ready = false;
   bool precomp_attempted = false;
@@ -922,6 +939,8 @@ struct CompletedSpill final {
   std::uint64_t logical_bytes = 0U;
   bool succeeded = false;
   bool was_borrowed = false;
+  bool was_borrowed_comp = false;
+  bool was_stale_write = false;
   bool detached_comp = false;
   bool precomp_ready = false;
   L2SlabPool::Entry entry;
@@ -930,9 +949,12 @@ struct CompletedSpill final {
 
 struct ReclaimedCompData final {
   AnonymousHostSlab comp_slab;
+  const void* borrowed_comp_ptr = nullptr;
+  std::size_t pinned_slot_idx = ~std::size_t{0};
   std::uint32_t comp_bytes = 0U;
   bool detached_comp = false;
   bool precomp_ready = false;
+  bool borrowed_comp = false;
 };
 
 // Race-free detached-slab background dirty L2->L3 NVMe spiller.
@@ -964,7 +986,7 @@ public:
     return kMaxQueuedSpillBytes;
   }
   static constexpr std::size_t kWorkerCount = 6U;
-  static constexpr std::size_t kCompWorkerCount = 4U;
+  static constexpr std::size_t kCompWorkerCount = 6U;
 
   NvmeSpiller() noexcept {
     slot_hash_.fill(kHashEmpty);
@@ -1063,7 +1085,25 @@ public:
                                                L2SlabPool::Entry& entry, bool& out_already_done,
                                                bool& out_wrote_ok,
                                                std::uint32_t* out_stored_bytes = nullptr,
-                                               bool keep_device_buffer = false) noexcept;
+                                               bool keep_device_buffer = false,
+                                               AnonymousHostSlab* out_comp_slab = nullptr,
+                                               bool* out_stale_drained = nullptr,
+                                               void (*before_wait)(void*) noexcept = nullptr,
+                                               void* before_wait_ctx = nullptr) noexcept;
+  void unpin_borrowed_comp(std::size_t slot_idx) noexcept;
+  [[nodiscard]] bool can_prefetch_comp(std::uint64_t object_id,
+                                       std::uint32_t generation) noexcept;
+  [[nodiscard]] bool pin_comp_for_prefetch(std::uint64_t object_id, std::uint32_t generation,
+                                           const void*& out_comp_ptr,
+                                           std::uint32_t& out_comp_bytes,
+                                           std::uint64_t& out_logical_bytes,
+                                           bool& out_precomp_ready,
+                                           std::size_t& out_slot_idx) noexcept;
+  [[nodiscard]] bool handle_prefetched_reclaim(std::uint64_t object_id, std::uint32_t generation,
+                                               bool for_write, bool& out_still_in_flight,
+                                               bool& out_wrote_ok,
+                                               std::uint32_t& out_stored_bytes,
+                                               AnonymousHostSlab& out_comp_slab) noexcept;
   void reap_completed(std::array<CompletedSpill, kMaxSlots>& out_completed,
                       std::size_t& out_count) noexcept;
   [[nodiscard]] bool wait_one_completed(CompletedSpill& out_completed,
@@ -1080,7 +1120,9 @@ public:
                                             bool& out_wrote_ok,
                                             void (*before_wait)(void*) noexcept = nullptr,
                                             void* before_wait_ctx = nullptr,
-                                            std::uint32_t* out_stored_bytes = nullptr) noexcept;
+                                            std::uint32_t* out_stored_bytes = nullptr,
+                                            bool* out_still_in_flight = nullptr,
+                                            AnonymousHostSlab* out_comp_slab = nullptr) noexcept;
   [[nodiscard]] bool cancel_and_reclaim(std::uint64_t object_id, std::uint32_t generation,
                                         L2SlabPool::Entry& out_entry, bool& out_wrote_ok,
                                         void (*before_wait)(void*) noexcept = nullptr,
@@ -1285,6 +1327,9 @@ private:
     s.registered_bytes = 0U;
     s.enqueue_seq = 0U;
     s.borrowed = false;
+    s.borrowed_comp = false;
+    s.stale_write = false;
+    s.decompress_pins = 0U;
     s.detached_comp = false;
     s.precomp_ready = false;
     s.precomp_attempted = false;
@@ -1523,6 +1568,12 @@ public:
     }
     prune_in(order1_entries_.get(), kOrder1Sets,
              LaunchGroupKey{0U, key.cur_anchor, key.group_sig});
+  }
+
+  void clear() noexcept {
+    order1_entries_.reset();
+    order2_entries_.reset();
+    clock_ = 0U;
   }
 
 private:
@@ -1894,6 +1945,7 @@ private:
     std::uint32_t slot_idx = 0U;
     std::uint64_t object_id = 0U;
     std::uint64_t prev_object_id = 0U;
+    std::uint64_t markov_next_hint = 0U;
     std::int64_t stride = 0;
     std::uint32_t streak = 0U;
     std::uint8_t arg_slot = 0U;
@@ -1923,6 +1975,7 @@ private:
     std::uint32_t nvme_stored_bytes = 0U;
     std::uint64_t logical_bytes = 0U;
     LaunchGroupKey pf_group_key{};
+    bool spill_in_flight = false;
   };
   struct PendingPostLaunchPrefetch final {
     std::array<std::uint64_t, LaunchGroupMarkov::kMaxTargets> cur_targets{};
@@ -1992,7 +2045,7 @@ private:
       std::array<PrefetchCandidate, NvmePrefetcher::kMaxSlots>& candidates,
       std::size_t& cand_count, std::array<std::uint64_t, kKeepIdsCapacity>& keep_ids,
       std::size_t& keep_count, std::uint64_t prev_object_id = 0U,
-      std::uint32_t prev_anchor = 0U) noexcept;
+      std::uint32_t prev_anchor = 0U, std::uint64_t markov_next_hint = 0U) noexcept;
   void enqueue_prefetch_candidates(
       std::span<const PrefetchCandidate> candidates, std::span<const std::uint64_t> keep_span,
       std::span<const std::uint64_t> exclude_ids, std::size_t active_stream_count,
@@ -2001,7 +2054,8 @@ private:
   void maybe_schedule_prefetch(std::uint32_t cur_slot_idx, std::uint64_t current_object_id,
                                std::int64_t active_stride, std::uint32_t active_streak,
                                bool allow_markov = true,
-                               std::uint64_t prev_object_id = 0U) noexcept;
+                               std::uint64_t prev_object_id = 0U,
+                               std::uint64_t markov_next_hint = 0U) noexcept;
   void run_post_launch_prefetch(bool just_launched_async) noexcept;
   void record_first_spill_markov(Object& victim) noexcept;
   void record_prefetch_cancels(std::uint64_t cancels, bool trigger_cooldown = true) noexcept;
@@ -2149,6 +2203,7 @@ private:
   std::uint32_t unflushed_bda_launches_ = 0U;
   std::uint32_t unflushed_async_launches_ = 0U;
   std::uint32_t burst_flushes_since_idle_ = 0U;
+  std::uint32_t sync_pingpong_streak_ = 0U;
   bool daemon_async_launch_ = true;
   NvmeTierSupervisor* nvme_supervisor_ = nullptr;
   NvmeTierPolicy nvme_policy_{};
