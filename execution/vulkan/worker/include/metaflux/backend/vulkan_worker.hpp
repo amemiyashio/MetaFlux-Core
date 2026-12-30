@@ -117,6 +117,10 @@ public:
   void unregister_host_buffer(std::uint64_t handle) noexcept;
   [[nodiscard]] bool lookup_device_buffer(std::uint64_t handle, void*& out_ptr,
                                           std::uint64_t& out_byte_count) const noexcept;
+  [[nodiscard]] std::uint64_t buffer_map_epoch() const noexcept;
+  [[nodiscard]] bool lookup_device_buffers_batch(const std::uint64_t* handles, std::size_t count,
+                                                 void** out_ptrs, std::uint64_t* out_byte_counts,
+                                                 std::uint64_t* out_epoch = nullptr) const noexcept;
   [[nodiscard]] std::uint64_t direct_binding_count() const noexcept;
   [[nodiscard]] std::uint64_t staged_copy_count() const noexcept;
 

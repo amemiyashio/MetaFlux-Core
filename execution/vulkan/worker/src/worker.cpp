@@ -368,7 +368,18 @@ struct VulkanExecutionRoute::State final {
   std::uint64_t ssbo_offset_align_mask = 255U;
   bool ssbo_offset_align_pow2 = true;
   FastFutexMutex launch_mutex;
-  std::mutex buffer_map_mutex;
+  mutable FastFutexMutex buffer_map_mutex;
+  std::atomic<std::uint64_t> buffer_map_epoch{1U};
+  struct HandleCacheEntry final {
+    std::uint64_t handle = 0U;
+    void* ptr = nullptr;
+    std::uint64_t byte_count = 0U;
+  };
+  static constexpr std::size_t kHandleCacheSlots = 64U;
+  mutable std::array<HandleCacheEntry, kHandleCacheSlots> handle_cache{};
+  static constexpr std::size_t handle_cache_slot(std::uint64_t h) noexcept {
+    return static_cast<std::size_t>((h ^ (h >> 32U)) & (kHandleCacheSlots - 1U));
+  }
   std::vector<MappedBuffer> sorted_buffers;
   std::vector<BdaRange> sorted_bda_ranges;
   std::unordered_map<std::uint64_t, MappedBuffer> addr_by_handle;
@@ -564,6 +575,9 @@ struct VulkanExecutionRoute::State final {
       sorted_buffers.insert(it, buf);
     }
     addr_by_handle[buf.handle] = buf;
+    handle_cache[handle_cache_slot(buf.handle)] = HandleCacheEntry{
+        buf.handle, reinterpret_cast<void*>(buf.base_addr), buf.byte_count};
+    buffer_map_epoch.fetch_add(1U, std::memory_order_release);
     rebuild_buffer_bounds_locked();
   }
 
@@ -574,6 +588,11 @@ struct VulkanExecutionRoute::State final {
     }
     const std::uintptr_t base_addr = it->second.base_addr;
     addr_by_handle.erase(it);
+    auto& hslot = handle_cache[handle_cache_slot(handle)];
+    if (hslot.handle == handle) {
+      hslot = {};
+    }
+    buffer_map_epoch.fetch_add(1U, std::memory_order_release);
     auto sit = std::lower_bound(
         sorted_buffers.begin(), sorted_buffers.end(), base_addr,
         [](const MappedBuffer& entry, std::uintptr_t addr) { return entry.base_addr < addr; });
@@ -1630,7 +1649,7 @@ bool VulkanExecutionRoute::allocate_device_buffer(std::uint64_t byte_count, std:
   const auto base_addr = reinterpret_cast<std::uintptr_t>(mapped);
   {
     std::lock_guard<FastFutexMutex> launch_lock(state_->launch_mutex);
-    std::lock_guard<std::mutex> map_lock(state_->buffer_map_mutex);
+    std::lock_guard<FastFutexMutex> map_lock(state_->buffer_map_mutex);
     state_->upsert_buffer_locked(VulkanExecutionRoute::State::MappedBuffer{
         mem, base_addr, byte_count, mdesc.vk_buffer, mdesc.base_offset, mdesc.requested_size,
         mdesc.bda != 0U ? mdesc.bda : bda});
@@ -1647,7 +1666,7 @@ void VulkanExecutionRoute::free_device_buffer(std::uint64_t handle) noexcept {
   }
   std::lock_guard<FastFutexMutex> launch_lock(state_->launch_mutex);
   {
-    std::lock_guard<std::mutex> map_lock(state_->buffer_map_mutex);
+    std::lock_guard<FastFutexMutex> map_lock(state_->buffer_map_mutex);
     state_->erase_buffer_locked(handle);
   }
   auto& b = *state_->backend;
@@ -1688,7 +1707,7 @@ bool VulkanExecutionRoute::register_host_buffer(void* host_ptr, std::uint64_t by
   const auto base_addr = reinterpret_cast<std::uintptr_t>(host_ptr);
   {
     std::lock_guard<FastFutexMutex> launch_lock(state_->launch_mutex);
-    std::lock_guard<std::mutex> map_lock(state_->buffer_map_mutex);
+    std::lock_guard<FastFutexMutex> map_lock(state_->buffer_map_mutex);
     state_->upsert_buffer_locked(VulkanExecutionRoute::State::MappedBuffer{
         mem, base_addr, byte_count, mdesc.vk_buffer, mdesc.base_offset, mdesc.requested_size,
         mdesc.bda != 0U ? mdesc.bda : bda});
@@ -1709,13 +1728,73 @@ bool VulkanExecutionRoute::lookup_device_buffer(std::uint64_t handle, void*& out
   if (handle == 0U || !state_ || !state_->is_ready()) {
     return false;
   }
-  std::lock_guard<std::mutex> map_lock(state_->buffer_map_mutex);
+  std::lock_guard<FastFutexMutex> map_lock(state_->buffer_map_mutex);
+  auto& hslot = state_->handle_cache[State::handle_cache_slot(handle)];
+  if (hslot.handle == handle) {
+    out_ptr = hslot.ptr;
+    out_byte_count = hslot.byte_count;
+    return true;
+  }
   const auto hit = state_->addr_by_handle.find(handle);
   if (hit == state_->addr_by_handle.end()) {
     return false;
   }
   out_ptr = reinterpret_cast<void*>(hit->second.base_addr);
   out_byte_count = hit->second.byte_count;
+  hslot = State::HandleCacheEntry{handle, out_ptr, out_byte_count};
+  return true;
+}
+
+std::uint64_t VulkanExecutionRoute::buffer_map_epoch() const noexcept {
+  return state_ ? state_->buffer_map_epoch.load(std::memory_order_acquire) : 0U;
+}
+
+bool VulkanExecutionRoute::lookup_device_buffers_batch(const std::uint64_t* handles,
+                                                       std::size_t count, void** out_ptrs,
+                                                       std::uint64_t* out_byte_counts,
+                                                       std::uint64_t* out_epoch) const noexcept {
+  if (out_epoch != nullptr) {
+    *out_epoch = 0U;
+  }
+  if (!state_ || !state_->is_ready()) {
+    return false;
+  }
+  if (count == 0U) {
+    if (out_epoch != nullptr) {
+      *out_epoch = state_->buffer_map_epoch.load(std::memory_order_acquire);
+    }
+    return true;
+  }
+  if (handles == nullptr || out_ptrs == nullptr || out_byte_counts == nullptr) {
+    return false;
+  }
+  std::lock_guard<FastFutexMutex> map_lock(state_->buffer_map_mutex);
+  for (std::size_t i = 0U; i < count; ++i) {
+    const std::uint64_t h = handles[i];
+    if (h == 0U) {
+      out_ptrs[i] = nullptr;
+      out_byte_counts[i] = 0U;
+      continue;
+    }
+    auto& hslot = state_->handle_cache[State::handle_cache_slot(h)];
+    if (__builtin_expect(hslot.handle == h, 1)) {
+      out_ptrs[i] = hslot.ptr;
+      out_byte_counts[i] = hslot.byte_count;
+      continue;
+    }
+    const auto hit = state_->addr_by_handle.find(h);
+    if (__builtin_expect(hit == state_->addr_by_handle.end(), 0)) {
+      return false;
+    }
+    void* ptr = reinterpret_cast<void*>(hit->second.base_addr);
+    const std::uint64_t bytes = hit->second.byte_count;
+    hslot = State::HandleCacheEntry{h, ptr, bytes};
+    out_ptrs[i] = ptr;
+    out_byte_counts[i] = bytes;
+  }
+  if (out_epoch != nullptr) {
+    *out_epoch = state_->buffer_map_epoch.load(std::memory_order_acquire);
+  }
   return true;
 }
 
@@ -3504,6 +3583,15 @@ bool VulkanExecutionRoute::register_host_buffer(void*, std::uint64_t, std::uint6
 void VulkanExecutionRoute::unregister_host_buffer(std::uint64_t) noexcept {}
 bool VulkanExecutionRoute::lookup_device_buffer(std::uint64_t, void*&,
                                                 std::uint64_t&) const noexcept {
+  return false;
+}
+std::uint64_t VulkanExecutionRoute::buffer_map_epoch() const noexcept { return 0U; }
+bool VulkanExecutionRoute::lookup_device_buffers_batch(const std::uint64_t*, std::size_t, void**,
+                                                       std::uint64_t*,
+                                                       std::uint64_t* out_epoch) const noexcept {
+  if (out_epoch != nullptr) {
+    *out_epoch = 0U;
+  }
   return false;
 }
 std::uint64_t VulkanExecutionRoute::direct_binding_count() const noexcept { return 0U; }
