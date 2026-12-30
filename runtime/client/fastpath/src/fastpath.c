@@ -481,23 +481,42 @@ static mf_shared_status_v1 mf_client_ring_wait(mf_client_ring_v1* ring, uint32_t
    * cross-process completions and bursts without kernel futex round-trips,
    * while skipping spin immediately after an idle timeout on an unchanged ring. */
   if (ready != (int (*)(const mf_client_ring_v1*))0) {
-    current_position = (ready == mf_client_ring_is_readable)
+    const int is_read_wait = (ready == mf_client_ring_is_readable);
+    current_position = is_read_wait
                            ? mf_atomic_load_u64_relaxed(&ring->header->consumer.position)
                            : mf_atomic_load_u64_relaxed(&ring->header->producer.position);
     const int ring_idle =
         (mf_atomic_load_u64_relaxed(&g_idle_ring) == ring_key &&
          mf_atomic_load_u64_relaxed(&g_idle_position) == current_position);
     if (!ring_idle && timeout_ns >= UINT64_C(10000)) {
-      const uint32_t max_spins = timeout_ns >= UINT64_C(50000) ? UINT32_C(2048) : UINT32_C(512);
+      const uint32_t max_spins = timeout_ns >= UINT64_C(200000)
+                                     ? UINT32_C(8192)
+                                     : (timeout_ns >= UINT64_C(50000) ? UINT32_C(2048)
+                                                                      : UINT32_C(512));
+      const uint32_t mask = ring->capacity - UINT32_C(1);
+      const uint64_t* const slot_seq =
+          &ring->descriptors[current_position & (uint64_t)mask].sequence;
+      const uint64_t target_seq =
+          is_read_wait ? (current_position + UINT64_C(1)) : current_position;
       uint32_t spin = 0;
       for (spin = 0; spin < max_spins; ++spin) {
-        if (ready(ring) != 0) {
+        const uint64_t seq = mf_atomic_load_u64_acquire(slot_seq);
+        if (seq == target_seq) {
           if (mf_atomic_load_u64_relaxed(&g_idle_ring) == ring_key) {
             mf_atomic_store_u64_relaxed(&g_idle_ring, UINT64_C(0));
           }
           return MF_SHARED_SUCCESS;
         }
+        if (is_read_wait && seq != current_position) {
+          break;
+        }
         mf_client_cpu_relax();
+      }
+      if (ready(ring) != 0) {
+        if (mf_atomic_load_u64_relaxed(&g_idle_ring) == ring_key) {
+          mf_atomic_store_u64_relaxed(&g_idle_ring, UINT64_C(0));
+        }
+        return MF_SHARED_SUCCESS;
       }
     }
   }
