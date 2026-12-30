@@ -5,6 +5,7 @@
 #include "metaflux/backend/execution.h"
 #include "metaflux/backend/buffer.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -63,6 +64,8 @@ struct VulkanBatchDispatch {
   std::span<const VulkanLaunchBuffer> buffers{};
   std::uint32_t element_count = 0U;
   std::uint32_t launch_flags = 0U;
+  std::uint32_t grid_y = 1U;
+  std::uint32_t grid_z = 1U;
 };
 
 // Owns prepared device work and borrows host views until completion. Runtime
@@ -94,6 +97,7 @@ public:
 
   [[nodiscard]] bool ready() const noexcept;
   [[nodiscard]] const mf_vulkan_capability_profile_v1& profile() const noexcept;
+  [[nodiscard]] const std::array<std::uint32_t, 3>& max_workgroup_count() const noexcept;
 
   // Lowers one daemon-owned Kernel IR and builds the device pipelines.
   // Returns an empty module when the kernel shape has no verified SPIR-V
@@ -129,7 +133,8 @@ public:
   [[nodiscard]] bool submit_async(VulkanKernelModule& module,
                                   std::span<const VulkanLaunchBuffer> buffers,
                                   std::uint32_t element_count, std::uint32_t launch_flags,
-                                  VulkanAsyncTicket& out_ticket, std::string& diagnostic);
+                                  VulkanAsyncTicket& out_ticket, std::string& diagnostic,
+                                  std::uint32_t grid_y = 1U, std::uint32_t grid_z = 1U);
   // Lock-amortized multi-dispatch batch submit: acquires launch_mutex and UniQueue
   // mutex once across consecutive ready dispatches.
   [[nodiscard]] bool submit_async_batch(std::span<const VulkanBatchDispatch> dispatches,
@@ -147,7 +152,9 @@ public:
                                                  std::uint32_t launch_flags,
                                                  std::span<const VulkanBdaTablePatch> bda_patches,
                                                  VulkanAsyncTicket& out_ticket,
-                                                 std::string& diagnostic);
+                                                 std::string& diagnostic,
+                                                 std::uint32_t grid_y = 1U,
+                                                 std::uint32_t grid_z = 1U);
   [[nodiscard]] bool flush_async(std::string& diagnostic);
   [[nodiscard]] bool poll_ticket(const VulkanAsyncTicket& ticket,
                                  bool& out_complete) const noexcept;
@@ -158,7 +165,8 @@ public:
   // Uploads buffers and records work; submission and waiting belong to runtime.
   [[nodiscard]] std::unique_ptr<VulkanLaunch> prepare_launch(VulkanKernelModule& module,
                             std::span<const VulkanLaunchBuffer> buffers,
-                            std::uint32_t element_count, std::string& diagnostic);
+                            std::uint32_t element_count, std::string& diagnostic,
+                            std::uint32_t grid_y = 1U, std::uint32_t grid_z = 1U);
 
 private:
   struct State;

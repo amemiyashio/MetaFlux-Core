@@ -13,6 +13,10 @@ extern "C" const mf_backend_api_v1* mf_execution_vulkan_get_api_v1(void);
 extern "C" __attribute__((weak)) std::uint64_t
 mf_platform_vulkan_uni_min_ssbo_offset_alignment_v1(mf_backend_instance_v1 instance,
                                                     std::uint32_t device_index);
+extern "C" __attribute__((weak)) mf_backend_status_v1
+mf_platform_vulkan_uni_max_workgroup_count_v1(mf_backend_instance_v1 instance,
+                                              std::uint32_t device_index,
+                                              std::uint32_t out_counts[3]);
 
 // Optional zero-lookup fast-submit ABI exported by platform/vulkan-uni.
 // Bound weakly so alternative Vulkan backends fall back cleanly to api->submit.
@@ -363,6 +367,7 @@ struct VulkanExecutionRoute::State final {
 
   std::shared_ptr<SharedBackendOwner> backend = std::make_shared<SharedBackendOwner>();
   mf_vulkan_capability_profile_v1 profile{};
+  std::array<std::uint32_t, 3> max_workgroup_count{65535U, 65535U, 65535U};
   std::uint64_t generation = next_generation.fetch_add(1U, std::memory_order_relaxed);
   std::uint64_t ssbo_offset_align = 256U;
   std::uint64_t ssbo_offset_align_mask = 255U;
@@ -566,10 +571,13 @@ struct VulkanExecutionRoute::State final {
   }
 
   void upsert_buffer_locked(const MappedBuffer& buf) {
-    auto it = std::lower_bound(
+    const auto it = std::lower_bound(
         sorted_buffers.begin(), sorted_buffers.end(), buf.base_addr,
         [](const MappedBuffer& entry, std::uintptr_t addr) { return entry.base_addr < addr; });
-    if (it != sorted_buffers.end() && it->base_addr == buf.base_addr) {
+    const bool replaced = (it != sorted_buffers.end() && it->base_addr == buf.base_addr);
+    const std::size_t pos = static_cast<std::size_t>(it - sorted_buffers.begin());
+    const MappedBuffer old_buf = replaced ? *it : MappedBuffer{};
+    if (replaced) {
       *it = buf;
     } else {
       sorted_buffers.insert(it, buf);
@@ -578,6 +586,56 @@ struct VulkanExecutionRoute::State final {
     handle_cache[handle_cache_slot(buf.handle)] = HandleCacheEntry{
         buf.handle, reinterpret_cast<void*>(buf.base_addr), buf.byte_count};
     buffer_map_epoch.fetch_add(1U, std::memory_order_release);
+
+    const std::uintptr_t buf_end =
+        (buf.byte_count > std::numeric_limits<std::uintptr_t>::max() - buf.base_addr)
+            ? std::numeric_limits<std::uintptr_t>::max()
+            : (buf.base_addr + static_cast<std::uintptr_t>(buf.byte_count));
+    if (!replaced && !has_overlapping_ranges) {
+      bool overlaps_neighbor = false;
+      if (pos > 0U) {
+        const auto& prev = sorted_buffers[pos - 1U];
+        const std::uintptr_t prev_end =
+            (prev.byte_count > std::numeric_limits<std::uintptr_t>::max() - prev.base_addr)
+                ? std::numeric_limits<std::uintptr_t>::max()
+                : (prev.base_addr + static_cast<std::uintptr_t>(prev.byte_count));
+        if (prev_end > buf.base_addr) {
+          overlaps_neighbor = true;
+        }
+      }
+      if (!overlaps_neighbor && pos + 1U < sorted_buffers.size()) {
+        if (buf_end > sorted_buffers[pos + 1U].base_addr) {
+          overlaps_neighbor = true;
+        }
+      }
+      if (!overlaps_neighbor) {
+        if (sorted_buffers.size() == 1U) {
+          min_mapped_addr = buf.base_addr;
+          max_mapped_end = buf_end;
+        } else {
+          if (buf.base_addr < min_mapped_addr) {
+            min_mapped_addr = buf.base_addr;
+          }
+          if (buf_end > max_mapped_end) {
+            max_mapped_end = buf_end;
+          }
+        }
+        mapped_span = (max_mapped_end > min_mapped_addr) ? (max_mapped_end - min_mapped_addr) : 0U;
+        if (buf.bda != 0U && buf.vk_buffer != 0U && buf.byte_count > 0U) {
+          const std::uint64_t bda_end =
+              (buf.byte_count > std::numeric_limits<std::uint64_t>::max() - buf.bda)
+                  ? std::numeric_limits<std::uint64_t>::max()
+                  : (buf.bda + buf.byte_count);
+          const BdaRange nr{buf.bda, bda_end, buf.vk_buffer};
+          auto bit = std::lower_bound(
+              sorted_bda_ranges.begin(), sorted_bda_ranges.end(), nr.base_bda,
+              [](const BdaRange& r, std::uint64_t addr) noexcept { return r.base_bda < addr; });
+          sorted_bda_ranges.insert(bit, nr);
+        }
+        return;
+      }
+    }
+    (void)old_buf;
     rebuild_buffer_bounds_locked();
   }
 
@@ -586,7 +644,7 @@ struct VulkanExecutionRoute::State final {
     if (it == addr_by_handle.end()) {
       return;
     }
-    const std::uintptr_t base_addr = it->second.base_addr;
+    const MappedBuffer removed = it->second;
     addr_by_handle.erase(it);
     auto& hslot = handle_cache[handle_cache_slot(handle)];
     if (hslot.handle == handle) {
@@ -594,11 +652,50 @@ struct VulkanExecutionRoute::State final {
     }
     buffer_map_epoch.fetch_add(1U, std::memory_order_release);
     auto sit = std::lower_bound(
-        sorted_buffers.begin(), sorted_buffers.end(), base_addr,
+        sorted_buffers.begin(), sorted_buffers.end(), removed.base_addr,
         [](const MappedBuffer& entry, std::uintptr_t addr) { return entry.base_addr < addr; });
-    if (sit != sorted_buffers.end() && sit->base_addr == base_addr && sit->handle == handle) {
+    if (sit != sorted_buffers.end() && sit->base_addr == removed.base_addr &&
+        sit->handle == handle) {
       sorted_buffers.erase(sit);
-      rebuild_buffer_bounds_locked();
+      if (sorted_buffers.empty() || has_overlapping_ranges) {
+        rebuild_buffer_bounds_locked();
+        return;
+      }
+      for (auto& m : direct_mru) {
+        if (m.handle == handle) {
+          m = {};
+        }
+      }
+      for (auto& c : direct_cache) {
+        if (c.handle == handle) {
+          c.handle = 0U;
+        }
+      }
+      if (removed.bda != 0U && removed.vk_buffer != 0U && !sorted_bda_ranges.empty()) {
+        auto bit = std::lower_bound(
+            sorted_bda_ranges.begin(), sorted_bda_ranges.end(), removed.bda,
+            [](const BdaRange& r, std::uint64_t addr) noexcept { return r.base_bda < addr; });
+        while (bit != sorted_bda_ranges.end() && bit->base_bda == removed.bda) {
+          if (bit->vk_buffer == removed.vk_buffer) {
+            sorted_bda_ranges.erase(bit);
+            break;
+          }
+          ++bit;
+        }
+      }
+      const std::uintptr_t rem_end =
+          (removed.byte_count > std::numeric_limits<std::uintptr_t>::max() - removed.base_addr)
+              ? std::numeric_limits<std::uintptr_t>::max()
+              : (removed.base_addr + static_cast<std::uintptr_t>(removed.byte_count));
+      min_mapped_addr = sorted_buffers.front().base_addr;
+      if (rem_end >= max_mapped_end) {
+        const auto& last = sorted_buffers.back();
+        max_mapped_end =
+            (last.byte_count > std::numeric_limits<std::uintptr_t>::max() - last.base_addr)
+                ? std::numeric_limits<std::uintptr_t>::max()
+                : (last.base_addr + static_cast<std::uintptr_t>(last.byte_count));
+      }
+      mapped_span = (max_mapped_end > min_mapped_addr) ? (max_mapped_end - min_mapped_addr) : 0U;
     }
   }
 
@@ -1171,14 +1268,14 @@ struct VulkanExecutionRoute::State final {
 
   [[gnu::noinline]] bool submit_async_legacy_locked(
       VulkanKernelModule::State& state, const VulkanLaunchBuffer* buf_ptr, std::size_t buf_count,
-      std::uint32_t element_count, std::uint32_t launch_flags, VulkanAsyncTicket& out_ticket,
-      std::string& diagnostic);
+      std::uint32_t element_count, std::uint32_t launch_flags, std::uint32_t grid_y,
+      std::uint32_t grid_z, VulkanAsyncTicket& out_ticket, std::string& diagnostic);
 
   template <bool HasPush, bool QueueLocked = false>
   [[gnu::always_inline]] inline bool submit_async_fast_locked(
       VulkanKernelModule::State& state, const VulkanLaunchBuffer* buf_ptr, std::size_t buf_count,
-      std::uint32_t element_count, std::uint32_t launch_flags, VulkanAsyncTicket& out_ticket,
-      std::string& diagnostic);
+      std::uint32_t element_count, std::uint32_t launch_flags, std::uint32_t grid_y,
+      std::uint32_t grid_z, VulkanAsyncTicket& out_ticket, std::string& diagnostic);
 
   static inline thread_local State* tls_active_batch_state = nullptr;
   static inline thread_local std::shared_ptr<State> tls_batch_owner_hold{};
@@ -1239,6 +1336,8 @@ struct VulkanLaunch::State final {
   std::uint32_t event_slot = 0U;
   std::uint64_t timeline = 0U;
   std::uint32_t groups = 0U;
+  std::uint32_t grid_y = 1U;
+  std::uint32_t grid_z = 1U;
   bool has_staged_write = false;
   bool submitted = false;
   bool completed = false;
@@ -1302,8 +1401,9 @@ struct VulkanLaunch::State final {
     auto& self = *reinterpret_cast<State*>(instance);
     if (!request || queue != 1U || event != self.timeline ||
         request->module != reinterpret_cast<std::uintptr_t>(self.module.get()) ||
-        request->kernel_id != 1U || request->grid[0] != self.groups || request->grid[1] != 1U ||
-        request->grid[2] != 1U || request->block[0] != kWorkgroupSizeX || request->block[1] != 1U ||
+        request->kernel_id != 1U || request->grid[0] != self.groups ||
+        request->grid[1] != self.grid_y || request->grid[2] != self.grid_z ||
+        request->block[0] != kWorkgroupSizeX || request->block[1] != 1U ||
         request->block[2] != 1U || request->argument_size || request->dynamic_shared_bytes) {
       return MF_BACKEND_INVALID_ARGUMENT;
     }
@@ -1320,8 +1420,8 @@ struct VulkanLaunch::State final {
     real_launch.argument_bytes = self.packed_args.data();
     real_launch.argument_size = static_cast<std::uint64_t>(self.packed_args_size);
     real_launch.grid[0] = self.groups;
-    real_launch.grid[1] = 1U;
-    real_launch.grid[2] = 1U;
+    real_launch.grid[1] = self.grid_y;
+    real_launch.grid[2] = self.grid_z;
     real_launch.block[0] = kWorkgroupSizeX;
     real_launch.block[1] = 1U;
     real_launch.block[2] = 1U;
@@ -1387,7 +1487,8 @@ mf_backend_launch_v1 VulkanLaunch::request() const noexcept {
   value.module = reinterpret_cast<std::uintptr_t>(state_->module.get());
   value.kernel_id = 1U;
   value.grid[0] = state_->groups;
-  value.grid[1] = value.grid[2] = 1U;
+  value.grid[1] = state_->grid_y;
+  value.grid[2] = state_->grid_z;
   value.block[0] = kWorkgroupSizeX;
   value.block[1] = value.block[2] = 1U;
   return value;
@@ -1470,6 +1571,10 @@ VulkanExecutionRoute::~VulkanExecutionRoute() = default;
 
 const mf_vulkan_capability_profile_v1& VulkanExecutionRoute::profile() const noexcept {
   return state_->profile;
+}
+
+const std::array<std::uint32_t, 3>& VulkanExecutionRoute::max_workgroup_count() const noexcept {
+  return state_->max_workgroup_count;
 }
 
 bool VulkanExecutionRoute::ready() const noexcept { return state_->is_ready(); }
@@ -1648,7 +1753,10 @@ bool VulkanExecutionRoute::allocate_device_buffer(std::uint64_t byte_count, std:
   }
   const auto base_addr = reinterpret_cast<std::uintptr_t>(mapped);
   {
-    std::lock_guard<FastFutexMutex> launch_lock(state_->launch_mutex);
+    std::unique_lock<FastFutexMutex> launch_lock(state_->launch_mutex, std::defer_lock);
+    if (State::tls_active_batch_state != state_.get()) {
+      launch_lock.lock();
+    }
     std::lock_guard<FastFutexMutex> map_lock(state_->buffer_map_mutex);
     state_->upsert_buffer_locked(VulkanExecutionRoute::State::MappedBuffer{
         mem, base_addr, byte_count, mdesc.vk_buffer, mdesc.base_offset, mdesc.requested_size,
@@ -1664,11 +1772,16 @@ void VulkanExecutionRoute::free_device_buffer(std::uint64_t handle) noexcept {
   if (handle == 0U || !state_ || !state_->is_ready()) {
     return;
   }
-  std::lock_guard<FastFutexMutex> launch_lock(state_->launch_mutex);
+  const bool in_batch = (State::tls_active_batch_state == state_.get());
   {
+    std::unique_lock<FastFutexMutex> launch_lock(state_->launch_mutex, std::defer_lock);
+    if (!in_batch) {
+      launch_lock.lock();
+    }
     std::lock_guard<FastFutexMutex> map_lock(state_->buffer_map_mutex);
     state_->erase_buffer_locked(handle);
   }
+  VulkanExecutionRoute::State::QueueBatchTempUnlock temp_unlock(in_batch ? state_.get() : nullptr);
   auto& b = *state_->backend;
   b.api->free_memory(b.instance, static_cast<mf_backend_memory_v1>(handle));
 }
@@ -1706,7 +1819,10 @@ bool VulkanExecutionRoute::register_host_buffer(void* host_ptr, std::uint64_t by
   }
   const auto base_addr = reinterpret_cast<std::uintptr_t>(host_ptr);
   {
-    std::lock_guard<FastFutexMutex> launch_lock(state_->launch_mutex);
+    std::unique_lock<FastFutexMutex> launch_lock(state_->launch_mutex, std::defer_lock);
+    if (State::tls_active_batch_state != state_.get()) {
+      launch_lock.lock();
+    }
     std::lock_guard<FastFutexMutex> map_lock(state_->buffer_map_mutex);
     state_->upsert_buffer_locked(VulkanExecutionRoute::State::MappedBuffer{
         mem, base_addr, byte_count, mdesc.vk_buffer, mdesc.base_offset, mdesc.requested_size,
@@ -1808,9 +1924,17 @@ std::uint64_t VulkanExecutionRoute::staged_copy_count() const noexcept {
 
 bool VulkanExecutionRoute::State::submit_async_legacy_locked(
     VulkanKernelModule::State& state, const VulkanLaunchBuffer* buf_ptr, std::size_t buf_count,
-    std::uint32_t element_count, std::uint32_t launch_flags, VulkanAsyncTicket& out_ticket,
-    std::string& diagnostic) {
+    std::uint32_t element_count, std::uint32_t launch_flags, std::uint32_t grid_y,
+    std::uint32_t grid_z, VulkanAsyncTicket& out_ticket, std::string& diagnostic) {
   auto& route_state = *this;
+  const std::uint32_t groups_raw =
+      element_count / kWorkgroupSizeX + (element_count % kWorkgroupSizeX != 0U ? 1U : 0U);
+  const std::uint32_t gx = groups_raw == 0U ? 1U : groups_raw;
+  if (grid_y == 0U || grid_z == 0U || gx > route_state.max_workgroup_count[0] ||
+      grid_y > route_state.max_workgroup_count[1] || grid_z > route_state.max_workgroup_count[2]) {
+    diagnostic = "vulkan async submit: dispatch grid exceeds device maxComputeWorkGroupCount";
+    return false;
+  }
   auto& b = *route_state.backend;
   const auto& refl = state.lowered.reflection;
   const auto& sources = refl.argument_sources;
@@ -1903,17 +2027,15 @@ bool VulkanExecutionRoute::State::submit_async_legacy_locked(
     return false;
   }
 
-  const std::uint32_t groups =
-      element_count / kWorkgroupSizeX + (element_count % kWorkgroupSizeX != 0U ? 1U : 0U);
   mf_backend_launch_v1 real_launch{};
   real_launch.struct_size = static_cast<std::uint32_t>(sizeof(real_launch));
   real_launch.flags = launch_flags;
   real_launch.module = state.module_handle;
   real_launch.argument_bytes = packed_args.data();
   real_launch.argument_size = static_cast<std::uint64_t>(arg_count) * kPackedArgRecordSize;
-  real_launch.grid[0] = groups == 0U ? 1U : groups;
-  real_launch.grid[1] = 1U;
-  real_launch.grid[2] = 1U;
+  real_launch.grid[0] = gx;
+  real_launch.grid[1] = grid_y;
+  real_launch.grid[2] = grid_z;
   real_launch.block[0] = kWorkgroupSizeX;
   real_launch.block[1] = 1U;
   real_launch.block[2] = 1U;
@@ -1948,9 +2070,19 @@ bool VulkanExecutionRoute::State::submit_async_legacy_locked(
 template <bool HasPush, bool QueueLocked>
 [[gnu::always_inline]] inline bool VulkanExecutionRoute::State::submit_async_fast_locked(
     VulkanKernelModule::State& state, const VulkanLaunchBuffer* buf_ptr, std::size_t buf_count,
-    std::uint32_t element_count, std::uint32_t launch_flags, VulkanAsyncTicket& out_ticket,
-    std::string& diagnostic) {
+    std::uint32_t element_count, std::uint32_t launch_flags, std::uint32_t grid_y,
+    std::uint32_t grid_z, VulkanAsyncTicket& out_ticket, std::string& diagnostic) {
   auto& rs = *this;
+  const std::uint32_t groups_raw =
+      (element_count == 0U) ? 1U : ((element_count - 1U) / kWorkgroupSizeX + 1U);
+  if (__builtin_expect(grid_y == 0U || grid_z == 0U ||
+                           groups_raw > rs.max_workgroup_count[0] ||
+                           grid_y > rs.max_workgroup_count[1] ||
+                           grid_z > rs.max_workgroup_count[2],
+                       0)) {
+    diagnostic = "vulkan async submit: dispatch grid exceeds device maxComputeWorkGroupCount";
+    return false;
+  }
   const std::uint32_t arg_count = state.argument_count;
   if (__builtin_expect(state.max_source_index >= buf_count, 0)) {
     diagnostic = "vulkan async submit: binding source exceeds the launch arguments";
@@ -2069,7 +2201,6 @@ template <bool HasPush, bool QueueLocked>
     }
   }
 
-  const std::uint32_t groups = (element_count + (kWorkgroupSizeX - 1U)) / kWorkgroupSizeX;
   mf_vulkan_uni_fast_dispatch_v1 fast_disp{};
   fast_disp.ssbo_bindings = ssbo_bindings.data();
   fast_disp.ssbo_count = ssbo_count;
@@ -2079,9 +2210,9 @@ template <bool HasPush, bool QueueLocked>
   fast_disp.read_hazard_count = read_hazard_count;
   fast_disp.write_hazards = write_hazards.data();
   fast_disp.write_hazard_count = write_hazard_count;
-  fast_disp.grid[0] = groups == 0U ? 1U : groups;
-  fast_disp.grid[1] = 1U;
-  fast_disp.grid[2] = 1U;
+  fast_disp.grid[0] = groups_raw;
+  fast_disp.grid[1] = grid_y;
+  fast_disp.grid[2] = grid_z;
   fast_disp.flags = launch_flags;
 
   std::uint64_t gpu_tl = 0U;
@@ -2127,7 +2258,8 @@ template <bool HasPush, bool QueueLocked>
 bool VulkanExecutionRoute::submit_async(VulkanKernelModule& module,
                                         std::span<const VulkanLaunchBuffer> buffers,
                                         std::uint32_t element_count, std::uint32_t launch_flags,
-                                        VulkanAsyncTicket& out_ticket, std::string& diagnostic) {
+                                        VulkanAsyncTicket& out_ticket, std::string& diagnostic,
+                                        std::uint32_t grid_y, std::uint32_t grid_z) {
   out_ticket = {};
   if (__builtin_expect(!state_ || !state_->is_ready(), 0)) {
     diagnostic = "vulkan async submit: execution route is not ready";
@@ -2156,41 +2288,41 @@ bool VulkanExecutionRoute::submit_async(VulkanKernelModule& module,
                          1)) {
       if (state.push_mask == 0U) {
         return state_->submit_async_fast_locked<false, true>(state, buffers.data(), buffers.size(),
-                                                             element_count, launch_flags,
-                                                             out_ticket, diagnostic);
+                                                             element_count, launch_flags, grid_y,
+                                                             grid_z, out_ticket, diagnostic);
       }
       return state_->submit_async_fast_locked<true, true>(state, buffers.data(), buffers.size(),
-                                                          element_count, launch_flags, out_ticket,
-                                                          diagnostic);
+                                                          element_count, launch_flags, grid_y,
+                                                          grid_z, out_ticket, diagnostic);
     }
     VulkanExecutionRoute::State::QueueBatchTempUnlock temp_unlock(state_.get());
     if (b.fast_queue != nullptr && state.fast_pipeline != nullptr) {
       if (state.push_mask == 0U) {
         return state_->submit_async_fast_locked<false, false>(state, buffers.data(), buffers.size(),
-                                                              element_count, launch_flags,
-                                                              out_ticket, diagnostic);
+                                                              element_count, launch_flags, grid_y,
+                                                              grid_z, out_ticket, diagnostic);
       }
       return state_->submit_async_fast_locked<true, false>(state, buffers.data(), buffers.size(),
-                                                           element_count, launch_flags, out_ticket,
-                                                           diagnostic);
+                                                           element_count, launch_flags, grid_y,
+                                                           grid_z, out_ticket, diagnostic);
     }
     return state_->submit_async_legacy_locked(state, buffers.data(), buffers.size(), element_count,
-                                              launch_flags, out_ticket, diagnostic);
+                                              launch_flags, grid_y, grid_z, out_ticket, diagnostic);
   }
 
   std::lock_guard<FastFutexMutex> launch_lock(state_->launch_mutex);
   if (__builtin_expect(b.fast_queue != nullptr && state.fast_pipeline != nullptr, 1)) {
     if (state.push_mask == 0U) {
       return state_->submit_async_fast_locked<false, false>(state, buffers.data(), buffers.size(),
-                                                            element_count, launch_flags, out_ticket,
-                                                            diagnostic);
+                                                            element_count, launch_flags, grid_y,
+                                                            grid_z, out_ticket, diagnostic);
     }
     return state_->submit_async_fast_locked<true, false>(state, buffers.data(), buffers.size(),
-                                                         element_count, launch_flags, out_ticket,
-                                                         diagnostic);
+                                                         element_count, launch_flags, grid_y,
+                                                         grid_z, out_ticket, diagnostic);
   }
   return state_->submit_async_legacy_locked(state, buffers.data(), buffers.size(), element_count,
-                                            launch_flags, out_ticket, diagnostic);
+                                            launch_flags, grid_y, grid_z, out_ticket, diagnostic);
 }
 
 void VulkanExecutionRoute::begin_submit_batch() noexcept {
@@ -2274,7 +2406,8 @@ bool VulkanExecutionRoute::submit_async_batch(std::span<const VulkanBatchDispatc
     for (std::size_t i = 0U; i < dispatches.size(); ++i) {
       if (dispatches[i].module == nullptr ||
           !submit_async(*dispatches[i].module, dispatches[i].buffers, dispatches[i].element_count,
-                        dispatches[i].launch_flags, out_tickets[i], diagnostic)) {
+                        dispatches[i].launch_flags, out_tickets[i], diagnostic,
+                        dispatches[i].grid_y, dispatches[i].grid_z)) {
         return false;
       }
     }
@@ -2427,7 +2560,16 @@ bool VulkanExecutionRoute::submit_async_batch(std::span<const VulkanBatchDispatc
         break;
       }
 
-      const std::uint32_t groups = (req.element_count + (kWorkgroupSizeX - 1U)) / kWorkgroupSizeX;
+      const std::uint32_t gx =
+          (req.element_count == 0U) ? 1U : ((req.element_count - 1U) / kWorkgroupSizeX + 1U);
+      if (__builtin_expect(req.grid_y == 0U || req.grid_z == 0U ||
+                               gx > rs.max_workgroup_count[0] ||
+                               req.grid_y > rs.max_workgroup_count[1] ||
+                               req.grid_z > rs.max_workgroup_count[2],
+                           0)) {
+        diagnostic = "vulkan async batch submit: dispatch grid exceeds device maxComputeWorkGroupCount";
+        return false;
+      }
       mf_vulkan_uni_fast_batch_item_v1& item = batch_items[chunk_n];
       item.resolved_pipeline = mstate.fast_pipeline;
       item.dispatch.ssbo_bindings = ssbos;
@@ -2438,9 +2580,9 @@ bool VulkanExecutionRoute::submit_async_batch(std::span<const VulkanBatchDispatc
       item.dispatch.read_hazard_count = rh_count;
       item.dispatch.write_hazards = whaz;
       item.dispatch.write_hazard_count = wh_count;
-      item.dispatch.grid[0] = groups == 0U ? 1U : groups;
-      item.dispatch.grid[1] = 1U;
-      item.dispatch.grid[2] = 1U;
+      item.dispatch.grid[0] = gx;
+      item.dispatch.grid[1] = req.grid_y;
+      item.dispatch.grid[2] = req.grid_z;
       item.dispatch.flags = req.launch_flags;
 
       total_direct_inc += item_direct;
@@ -2473,14 +2615,14 @@ bool VulkanExecutionRoute::submit_async_batch(std::span<const VulkanBatchDispatc
         ok = (mstate.push_mask == 0U)
                  ? rs.submit_async_fast_locked<false, false>(
                        mstate, req.buffers.data(), req.buffers.size(), req.element_count,
-                       req.launch_flags, out_tickets[idx], diagnostic)
+                       req.launch_flags, req.grid_y, req.grid_z, out_tickets[idx], diagnostic)
                  : rs.submit_async_fast_locked<true, false>(
                        mstate, req.buffers.data(), req.buffers.size(), req.element_count,
-                       req.launch_flags, out_tickets[idx], diagnostic);
+                       req.launch_flags, req.grid_y, req.grid_z, out_tickets[idx], diagnostic);
       } else {
         ok = rs.submit_async_legacy_locked(mstate, req.buffers.data(), req.buffers.size(),
-                                           req.element_count, req.launch_flags, out_tickets[idx],
-                                           diagnostic);
+                                           req.element_count, req.launch_flags, req.grid_y,
+                                           req.grid_z, out_tickets[idx], diagnostic);
       }
       if (!ok) {
         return false;
@@ -2571,13 +2713,21 @@ bool VulkanExecutionRoute::submit_async_with_bda_table(
     VulkanKernelModule& module, std::span<const VulkanLaunchBuffer> buffers,
     std::uint32_t element_count, std::uint32_t launch_flags,
     std::span<const VulkanBdaTablePatch> bda_patches, VulkanAsyncTicket& out_ticket,
-    std::string& diagnostic) {
+    std::string& diagnostic, std::uint32_t grid_y, std::uint32_t grid_z) {
   if (bda_patches.empty()) {
-    return submit_async(module, buffers, element_count, launch_flags, out_ticket, diagnostic);
+    return submit_async(module, buffers, element_count, launch_flags, out_ticket, diagnostic,
+                        grid_y, grid_z);
   }
   out_ticket = {};
   if (!state_ || !state_->is_ready()) {
     diagnostic = "vulkan async bda submit: execution route is not ready";
+    return false;
+  }
+  const std::uint32_t gx =
+      (element_count == 0U) ? 1U : ((element_count - 1U) / kWorkgroupSizeX + 1U);
+  if (grid_y == 0U || grid_z == 0U || gx > state_->max_workgroup_count[0] ||
+      grid_y > state_->max_workgroup_count[1] || grid_z > state_->max_workgroup_count[2]) {
+    diagnostic = "vulkan async bda submit: dispatch grid exceeds device maxComputeWorkGroupCount";
     return false;
   }
   VulkanKernelModule::State& state = *module.state();
@@ -2811,8 +2961,6 @@ bool VulkanExecutionRoute::submit_async_with_bda_table(
       }
     }
 
-    const std::uint32_t groups =
-        element_count / kWorkgroupSizeX + (element_count % kWorkgroupSizeX != 0U ? 1U : 0U);
     mf_vulkan_uni_fast_dispatch_v1 fast_disp{};
     fast_disp.ssbo_bindings = ssbo_bindings.data();
     fast_disp.ssbo_count = ssbo_count;
@@ -2822,9 +2970,9 @@ bool VulkanExecutionRoute::submit_async_with_bda_table(
     fast_disp.read_hazard_count = 0U;
     fast_disp.write_hazards = nullptr;
     fast_disp.write_hazard_count = 0U;
-    fast_disp.grid[0] = groups == 0U ? 1U : groups;
-    fast_disp.grid[1] = 1U;
-    fast_disp.grid[2] = 1U;
+    fast_disp.grid[0] = gx;
+    fast_disp.grid[1] = grid_y;
+    fast_disp.grid[2] = grid_z;
     fast_disp.flags = launch_flags | MF_BACKEND_LAUNCH_BARRIER_ALL;
 
     const std::uint64_t* extra_ptr =
@@ -2974,17 +3122,15 @@ bool VulkanExecutionRoute::submit_async_with_bda_table(
     std::memcpy(dst + patch.byte_offset + 4U, &hi, sizeof(hi));
   }
 
-  const std::uint32_t groups =
-      element_count / kWorkgroupSizeX + (element_count % kWorkgroupSizeX != 0U ? 1U : 0U);
   mf_backend_launch_v1 real_launch{};
   real_launch.struct_size = static_cast<std::uint32_t>(sizeof(real_launch));
   real_launch.flags = launch_flags;
   real_launch.module = state.module_handle;
   real_launch.argument_bytes = packed_args.data();
   real_launch.argument_size = static_cast<std::uint64_t>(state.argument_count) * kPackedArgRecordSize;
-  real_launch.grid[0] = groups == 0U ? 1U : groups;
-  real_launch.grid[1] = 1U;
-  real_launch.grid[2] = 1U;
+  real_launch.grid[0] = gx;
+  real_launch.grid[1] = grid_y;
+  real_launch.grid[2] = grid_z;
   real_launch.block[0] = kWorkgroupSizeX;
   real_launch.block[1] = 1U;
   real_launch.block[2] = 1U;
@@ -3174,10 +3320,18 @@ bool VulkanExecutionRoute::synchronize(std::uint64_t timeout_ns) noexcept {
 
 std::unique_ptr<VulkanLaunch> VulkanExecutionRoute::prepare_launch(
     VulkanKernelModule& module, std::span<const VulkanLaunchBuffer> buffers,
-    std::uint32_t element_count, std::string& diagnostic) {
+    std::uint32_t element_count, std::string& diagnostic, std::uint32_t grid_y,
+    std::uint32_t grid_z) {
   VulkanKernelModule::State& state = *module.state();
   if (state.module_handle == 0U || buffers.size() < state.argument_count) {
     diagnostic = "vulkan launch: module is not dispatchable";
+    return nullptr;
+  }
+  const std::uint32_t gx =
+      (element_count == 0U) ? 1U : ((element_count - 1U) / kWorkgroupSizeX + 1U);
+  if (grid_y == 0U || grid_z == 0U || gx > state_->max_workgroup_count[0] ||
+      grid_y > state_->max_workgroup_count[1] || grid_z > state_->max_workgroup_count[2]) {
+    diagnostic = "vulkan launch: dispatch grid exceeds device maxComputeWorkGroupCount";
     return nullptr;
   }
   auto frame = std::make_unique<VulkanLaunch::State>(state_, module.state_, buffers);
@@ -3348,9 +3502,9 @@ std::unique_ptr<VulkanLaunch> VulkanExecutionRoute::prepare_launch(
   const std::uint64_t tl = state_->timeline_value.load(std::memory_order_relaxed);
   state_->timeline_value.store(tl + 1U, std::memory_order_relaxed);
   frame->timeline = tl;
-  const std::uint32_t groups =
-      element_count / kWorkgroupSizeX + (element_count % kWorkgroupSizeX != 0U ? 1U : 0U);
-  frame->groups = groups == 0U ? 1U : groups;
+  frame->groups = gx;
+  frame->grid_y = grid_y;
+  frame->grid_z = grid_z;
   return std::make_unique<VulkanLaunch>(std::move(frame));
 }
 
@@ -3447,6 +3601,14 @@ std::shared_ptr<VulkanExecutionRoute> create_vulkan_execution_route() {
         mf_platform_vulkan_uni_min_ssbo_offset_alignment_v1(b.instance, 0U);
     if (ssbo_align > 0U) {
       st.ssbo_offset_align = ssbo_align;
+    }
+  }
+  if (mf_platform_vulkan_uni_max_workgroup_count_v1 != nullptr) {
+    std::array<std::uint32_t, 3> wg_counts{65535U, 65535U, 65535U};
+    if (mf_platform_vulkan_uni_max_workgroup_count_v1(b.instance, 0U, wg_counts.data()) ==
+            MF_BACKEND_SUCCESS &&
+        wg_counts[0] > 0U && wg_counts[1] > 0U && wg_counts[2] > 0U) {
+      st.max_workgroup_count = wg_counts;
     }
   }
   st.ssbo_offset_align_pow2 =
@@ -3564,6 +3726,11 @@ const mf_vulkan_capability_profile_v1& VulkanExecutionRoute::profile() const noe
   return empty;
 }
 
+const std::array<std::uint32_t, 3>& VulkanExecutionRoute::max_workgroup_count() const noexcept {
+  static constexpr std::array<std::uint32_t, 3> kDefault{65535U, 65535U, 65535U};
+  return kDefault;
+}
+
 bool VulkanExecutionRoute::ready() const noexcept { return false; }
 std::unique_ptr<VulkanKernelModule> VulkanExecutionRoute::prepare(const VulkanProgram& program,
                                                                   std::string& diagnostic) {
@@ -3598,7 +3765,7 @@ std::uint64_t VulkanExecutionRoute::direct_binding_count() const noexcept { retu
 std::uint64_t VulkanExecutionRoute::staged_copy_count() const noexcept { return 0U; }
 bool VulkanExecutionRoute::submit_async(VulkanKernelModule&, std::span<const VulkanLaunchBuffer>,
                                         std::uint32_t, std::uint32_t, VulkanAsyncTicket&,
-                                        std::string& diagnostic) {
+                                        std::string& diagnostic, std::uint32_t, std::uint32_t) {
   diagnostic = "vulkan execution route is not built into this daemon";
   return false;
 }
@@ -3619,7 +3786,8 @@ bool VulkanExecutionRoute::submit_async_with_bda_table(VulkanKernelModule&,
                                                        std::uint32_t, std::uint32_t,
                                                        std::span<const VulkanBdaTablePatch>,
                                                        VulkanAsyncTicket&,
-                                                       std::string& diagnostic) {
+                                                       std::string& diagnostic, std::uint32_t,
+                                                       std::uint32_t) {
   diagnostic = "vulkan execution route is not built into this daemon";
   return false;
 }
@@ -3636,11 +3804,14 @@ bool VulkanExecutionRoute::wait_ticket(const VulkanAsyncTicket&, std::uint64_t) 
 bool VulkanExecutionRoute::synchronize(std::uint64_t) noexcept { return false; }
 std::unique_ptr<VulkanLaunch> VulkanExecutionRoute::prepare_launch(
     VulkanKernelModule& module, std::span<const VulkanLaunchBuffer> buffers,
-    std::uint32_t element_count, std::string& diagnostic) {
+    std::uint32_t element_count, std::string& diagnostic, std::uint32_t grid_y,
+    std::uint32_t grid_z) {
   static_cast<void>(module);
   static_cast<void>(buffers);
   static_cast<void>(element_count);
   static_cast<void>(diagnostic);
+  static_cast<void>(grid_y);
+  static_cast<void>(grid_z);
   return nullptr;
 }
 
