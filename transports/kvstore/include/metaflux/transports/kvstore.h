@@ -141,6 +141,18 @@ int mf_kvstore_contains(const mf_kvstore_t* store, const mf_kv_key_v1* key,
 
 int mf_kvstore_erase(mf_kvstore_t* store, const mf_kv_key_v1* key);
 
+/* Configure a warm LBA reuse floor (bytes) for ephemeral_no_crc stores: while active
+ * sessions free and re-allocate tensors (e.g. multi-depth training), retain up to
+ * floor_bytes of preallocated segment extents across erases so subsequent puts
+ * overwrite the same physical NVMe LBAs in-place instead of triggering ftruncate +
+ * fresh extent allocation (which defeats SSD FTL invalidation on non-discard XFS).
+ * Pass 0 (the default) to truncate ephemeral segments all the way to 0 when empty. */
+void mf_kvstore_set_ephemeral_reuse_floor(mf_kvstore_t* store, uint64_t floor_bytes);
+
+/* Truncate an empty, idle ephemeral_no_crc segment file all the way to 0 bytes
+ * (ignoring any configured reuse floor), e.g. on session close or idle reclaim. */
+void mf_kvstore_trim_empty(mf_kvstore_t* store);
+
 /* Atomically persist live index to <store_dir>/kvstore.idx. */
 int mf_kvstore_flush_index(mf_kvstore_t* store);
 

@@ -493,6 +493,7 @@ struct mf_kvstore {
 
   uint64_t segment_cap_bytes __attribute__((aligned(64)));
   uint64_t seg_preallocated_bytes;
+  uint64_t ephemeral_reuse_floor_bytes;
   uint64_t disk_quota_bytes;
   uint64_t daily_write_budget_bytes;
   uint64_t write_head;
@@ -1571,10 +1572,14 @@ static void kv_maybe_preallocate_seg(mf_kvstore_t* s, uint32_t wlane,
   mf_blockio_t* bio = s->write_bio[wlane];
   if (bio == NULL) return;
   const uint64_t kGiB = 1024ULL * 1024ULL * 1024ULL;
-  const uint64_t lookahead =
-      (s->segment_cap_bytes >= 32ULL * kGiB) ? (4ULL * kGiB) : (1ULL * kGiB);
   uint64_t cur_prealloc =
       __atomic_load_n(&s->seg_preallocated_bytes, __ATOMIC_ACQUIRE);
+  const uint64_t reuse_floor =
+      __atomic_load_n(&s->ephemeral_reuse_floor_bytes, __ATOMIC_ACQUIRE);
+  const uint64_t lookahead =
+      (reuse_floor > 0ULL && cur_prealloc == reuse_floor)
+          ? (1ULL * kGiB)
+          : ((s->segment_cap_bytes >= 32ULL * kGiB) ? (4ULL * kGiB) : (1ULL * kGiB));
   int proactive = 0;
   if (end_off <= cur_prealloc) {
     /* Fast path: well inside preallocated extent, zero mutex contention! */
@@ -2488,6 +2493,13 @@ void mf_kvstore_close(mf_kvstore_t* store) {
   if (store->auto_flush_on_close && !store->read_only_active &&
       !store->ephemeral_no_crc) {
     (void)flush_index_locked(store);
+  }
+  if (store->ephemeral_no_crc && !store->read_only_active &&
+      store->entry_count == 0U && store->write_bio[0] != NULL &&
+      __atomic_load_n(&store->seg_preallocated_bytes, __ATOMIC_ACQUIRE) > 0ULL) {
+    if (mf_blockio_truncate_to(store->write_bio[0], 0ULL) == 0) {
+      __atomic_store_n(&store->seg_preallocated_bytes, 0ULL, __ATOMIC_RELEASE);
+    }
   }
   for (uint32_t i = 0U; i < MF_KVSTORE_READ_LANES; ++i) {
     if (store->read_bio[i] != NULL && store->read_bio[i] != store->write_bio[0]) {
@@ -4639,11 +4651,16 @@ int mf_kvstore_erase(mf_kvstore_t* store, const mf_kv_key_v1* key) {
       store->write_bio[0] != NULL) {
     const uint64_t cur_prealloc =
         __atomic_load_n(&store->seg_preallocated_bytes, __ATOMIC_ACQUIRE);
+    const uint64_t reuse_floor = store->ephemeral_reuse_floor_bytes;
     if (store->entry_count == 0U) {
-      if (cur_prealloc >= kEmptyTruncMin ||
-          (store->seg_was_tail_truncated && cur_prealloc > 0ULL)) {
+      const uint64_t empty_target = reuse_floor;
+      if (cur_prealloc > empty_target &&
+          ((empty_target == 0ULL &&
+            (cur_prealloc >= kEmptyTruncMin || store->seg_was_tail_truncated)) ||
+           (empty_target > 0ULL &&
+            (cur_prealloc - empty_target) >= kLiveTailShrinkMin))) {
         should_truncate = 1;
-        cached_target_tail = 0ULL;
+        cached_target_tail = empty_target;
       }
     } else if (store->ephemeral_tail_truncate &&
                store->live_bytes <= kLiveTailMaxBytes &&
@@ -4662,10 +4679,12 @@ int mf_kvstore_erase(mf_kvstore_t* store, const mf_kv_key_v1* key) {
         kv_free_extents_invalidate_range_locked(store, live_tail,
                                                 UINT64_MAX - live_tail);
       }
-      if (cur_prealloc > live_tail &&
-          (cur_prealloc - live_tail) >= kLiveTailShrinkMin) {
+      const uint64_t eff_target =
+          (live_tail > reuse_floor) ? live_tail : reuse_floor;
+      if (cur_prealloc > eff_target &&
+          (cur_prealloc - eff_target) >= kLiveTailShrinkMin) {
         should_truncate = 1;
-        cached_target_tail = live_tail;
+        cached_target_tail = eff_target;
       }
     }
   }
@@ -4686,7 +4705,8 @@ int mf_kvstore_erase(mf_kvstore_t* store, const mf_kv_key_v1* key) {
         store->free_slot_hint = 0U;
         kv_free_extents_clear_locked(store);
       } else {
-        store->seg_was_tail_truncated = 1U;
+        store->seg_was_tail_truncated =
+            (cached_target_tail < kEmptyTruncMin) ? 1U : 0U;
         kv_free_extents_invalidate_range_locked(store, cached_target_tail,
                                                 UINT64_MAX - cached_target_tail);
       }
@@ -4708,20 +4728,28 @@ int mf_kvstore_erase(mf_kvstore_t* store, const mf_kv_key_v1* key) {
         store->write_bio[0] != NULL) {
       const uint64_t cur_prealloc =
           __atomic_load_n(&store->seg_preallocated_bytes, __ATOMIC_ACQUIRE);
+      const uint64_t reuse_floor = store->ephemeral_reuse_floor_bytes;
       int do_trunc = 0;
       uint64_t target_tail = 0ULL;
       if (store->entry_count == 0U) {
-        if (cur_prealloc >= kEmptyTruncMin ||
-            (store->seg_was_tail_truncated && cur_prealloc > 0ULL)) {
+        const uint64_t empty_target = reuse_floor;
+        if (cur_prealloc > empty_target &&
+            ((empty_target == 0ULL &&
+              (cur_prealloc >= kEmptyTruncMin || store->seg_was_tail_truncated)) ||
+             (empty_target > 0ULL &&
+              (cur_prealloc - empty_target) >= kLiveTailShrinkMin))) {
           do_trunc = 1;
-          target_tail = 0ULL;
+          target_tail = empty_target;
         }
       } else if (store->ephemeral_tail_truncate &&
                  store->live_bytes <= kLiveTailMaxBytes) {
-        target_tail = kv_compute_live_tail_locked(store);
-        if (cur_prealloc > target_tail &&
-            (cur_prealloc - target_tail) >= kLiveTailShrinkMin) {
+        const uint64_t live_tail = kv_compute_live_tail_locked(store);
+        const uint64_t eff_target =
+            (live_tail > reuse_floor) ? live_tail : reuse_floor;
+        if (cur_prealloc > eff_target &&
+            (cur_prealloc - eff_target) >= kLiveTailShrinkMin) {
           do_trunc = 1;
+          target_tail = eff_target;
         }
       }
       if (do_trunc &&
@@ -4739,7 +4767,8 @@ int mf_kvstore_erase(mf_kvstore_t* store, const mf_kv_key_v1* key) {
           store->free_slot_hint = 0U;
           kv_free_extents_clear_locked(store);
         } else {
-          store->seg_was_tail_truncated = 1U;
+          store->seg_was_tail_truncated =
+              (target_tail < kEmptyTruncMin) ? 1U : 0U;
           kv_free_extents_invalidate_range_locked(store, target_tail,
                                                   UINT64_MAX - target_tail);
         }
@@ -4749,6 +4778,45 @@ int mf_kvstore_erase(mf_kvstore_t* store, const mf_kv_key_v1* key) {
     pthread_mutex_unlock(&store->prealloc_mu);
   }
   return MF_KV_OK;
+}
+
+void mf_kvstore_set_ephemeral_reuse_floor(mf_kvstore_t* store,
+                                          uint64_t floor_bytes) {
+  if (store == NULL || !store->ephemeral_no_crc) return;
+  pthread_mutex_lock(&store->mu);
+  uint64_t aligned = align_down_u64(floor_bytes, MF_KVSTORE_ALIGN);
+  const uint64_t max_floor = align_down_u64(store->segment_cap_bytes / 2ULL,
+                                            MF_KVSTORE_ALIGN);
+  if (aligned > max_floor) aligned = max_floor;
+  __atomic_store_n(&store->ephemeral_reuse_floor_bytes, aligned,
+                   __ATOMIC_RELEASE);
+  pthread_mutex_unlock(&store->mu);
+}
+
+void mf_kvstore_trim_empty(mf_kvstore_t* store) {
+  if (store == NULL || !store->ephemeral_no_crc) return;
+  pthread_mutex_lock(&store->prealloc_mu);
+  pthread_mutex_lock(&store->mu);
+  kv_seqlock_write_begin(store);
+  const int no_active_reads = !kv_any_read_active_locked(store);
+  kv_seqlock_write_end(store);
+  if (!store->read_only_active && store->entry_count == 0U &&
+      !kv_any_write_active_locked(store) && no_active_reads &&
+      store->write_bio[0] != NULL) {
+    const uint64_t cur_prealloc =
+        __atomic_load_n(&store->seg_preallocated_bytes, __ATOMIC_ACQUIRE);
+    if (cur_prealloc > 0ULL &&
+        mf_blockio_truncate_to(store->write_bio[0], 0ULL) == 0) {
+      __atomic_store_n(&store->seg_preallocated_bytes, 0ULL, __ATOMIC_RELEASE);
+      store->write_head = 0ULL;
+      store->max_extent_end = 0ULL;
+      store->seg_was_tail_truncated = 0U;
+      store->free_slot_hint = 0U;
+      kv_free_extents_clear_locked(store);
+    }
+  }
+  pthread_mutex_unlock(&store->mu);
+  pthread_mutex_unlock(&store->prealloc_mu);
 }
 
 int mf_kvstore_flush_index(mf_kvstore_t* store) {

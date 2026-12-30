@@ -4901,6 +4901,195 @@ static void test_batch205_seqlock_8r6w_concurrent_integrity(void) {
   cleanup_dir(dir);
 }
 
+static void test_batch208_ephemeral_reuse_floor_and_trim_empty(void) {
+  /* 1. Ephemeral store with 256 MiB warm reuse floor inside 1 GiB segment cap:
+   *    - Erase-to-empty shrinks excess (> floor + 512 MiB) down to floor (not 0),
+   *    - Subsequent put reuses offset 0 in-place without re-growing segment,
+   *    - mf_kvstore_trim_empty() is a no-op while non-empty and truncates to 0 when empty,
+   *    - mf_kvstore_close() truncates empty ephemeral segment to 0. */
+  {
+    char dir[256];
+    assert(make_temp_dir(dir, sizeof(dir), "b208fl") != NULL);
+
+    const uint64_t kCap1G = 1024ULL * 1024ULL * 1024ULL;
+    const uint64_t kFloor256M = 256ULL * 1024ULL * 1024ULL;
+    mf_nvme_optimal_config_v1 cfg =
+        make_test_cfg(MF_NVME_HEALTH_HEALTHY, MF_NVME_TIER_FULL_TIERED);
+    cfg.disk_quota_bytes = kCap1G;
+    cfg.daily_write_budget_bytes = 8192ULL * 1024ULL * 1024ULL;
+    mf_kvstore_opts_t opts;
+    mf_kvstore_opts_init_default(&opts, dir);
+    opts.explicit_config = &cfg;
+    opts.override_disk_quota_bytes = kCap1G;
+    opts.segment_cap_bytes = kCap1G;
+    opts.override_daily_write_budget_bytes = 8192ULL * 1024ULL * 1024ULL;
+    opts.ephemeral_no_crc = 1U;
+
+    mf_kvstore_t* store = NULL;
+    assert(mf_kvstore_open(&opts, &store) == MF_KV_OK);
+    mf_kvstore_set_ephemeral_reuse_floor(store, kFloor256M);
+
+    const uint32_t k4M = 4U * 1024U * 1024U;
+    void* src = NULL;
+    void* dst = NULL;
+    assert(posix_memalign(&src, 4096U, k4M) == 0 && src != NULL);
+    assert(posix_memalign(&dst, 4096U, k4M) == 0 && dst != NULL);
+
+    mf_kv_key_v1 k0 = mf_kvstore_make_key(MF_KV_NS_MOE_EXPERT, 0xB2081ULL, "f0", 2, 0, 0, 0);
+    mf_kv_key_v1 k1 = mf_kvstore_make_key(MF_KV_NS_MOE_EXPERT, 0xB2081ULL, "f1", 2, 1, 0, 0);
+    mf_kv_key_v1 k2 = mf_kvstore_make_key(MF_KV_NS_MOE_EXPERT, 0xB2081ULL, "f2", 2, 2, 0, 0);
+
+    fill_gen_pattern((uint8_t*)src, k4M, 0xA1U);
+    assert(mf_kvstore_put_aligned(store, &k0, src, k4M) == MF_KV_OK);
+
+    char seg_path[512];
+    snprintf(seg_path, sizeof(seg_path), "%s/kvstore.seg", dir);
+    struct stat seg_st;
+    assert(stat(seg_path, &seg_st) == 0 && (uint64_t)seg_st.st_size == kCap1G);
+
+    /* Erase k0 -> entry_count == 0, prealloc (1 GiB) - floor (256 MiB) >= 512 MiB
+     * -> shrinks to exactly kFloor256M (NOT 0). */
+    assert(mf_kvstore_erase(store, &k0) == MF_KV_OK);
+    assert(stat(seg_path, &seg_st) == 0 && (uint64_t)seg_st.st_size == kFloor256M);
+
+    /* Next put reuses offset 0 inside the warm 256 MiB floor (proactive lookahead
+     * may extend prealloc back up to kCap1G since lookahead=1 GiB > kFloor256M). */
+    fill_gen_pattern((uint8_t*)src, k4M, 0xB2U);
+    assert(mf_kvstore_put_aligned(store, &k1, src, k4M) == MF_KV_OK);
+    assert(stat(seg_path, &seg_st) == 0 && (uint64_t)seg_st.st_size >= kFloor256M);
+    {
+      int sfd = open(seg_path, O_RDONLY);
+      assert(sfd >= 0);
+      uint8_t sample[64];
+      uint8_t expect[64];
+      assert(pread(sfd, sample, sizeof(sample), 0) == (ssize_t)sizeof(sample));
+      fill_gen_pattern(expect, sizeof(expect), 0xB2U);
+      assert(memcmp(sample, expect, sizeof(sample)) == 0);
+      close(sfd);
+    }
+    uint32_t got_len = 0U;
+    assert(mf_kvstore_get_aligned(store, &k1, dst, k4M, &got_len) == MF_KV_OK);
+    assert(got_len == k4M && memcmp(src, dst, k4M) == 0);
+
+    /* trim_empty() while non-empty MUST be a no-op! */
+    const off_t live_sz = seg_st.st_size;
+    mf_kvstore_trim_empty(store);
+    assert(stat(seg_path, &seg_st) == 0 && seg_st.st_size == live_sz);
+    assert(mf_kvstore_get_aligned(store, &k1, dst, k4M, &got_len) == MF_KV_OK);
+    assert(got_len == k4M && memcmp(src, dst, k4M) == 0);
+
+    /* Erase k1 -> shrinks back to kFloor256M (stays warm, NOT 0); trim_empty() -> 0. */
+    assert(mf_kvstore_erase(store, &k1) == MF_KV_OK);
+    assert(stat(seg_path, &seg_st) == 0 && (uint64_t)seg_st.st_size == kFloor256M);
+    mf_kvstore_trim_empty(store);
+    assert(stat(seg_path, &seg_st) == 0 && seg_st.st_size == 0);
+
+    /* Re-populate, erase to warm floor, then close -> close trims empty segment to 0! */
+    fill_gen_pattern((uint8_t*)src, k4M, 0xC3U);
+    assert(mf_kvstore_put_aligned(store, &k2, src, k4M) == MF_KV_OK);
+    assert(mf_kvstore_erase(store, &k2) == MF_KV_OK);
+    assert(stat(seg_path, &seg_st) == 0 && (uint64_t)seg_st.st_size == kFloor256M);
+
+    free(dst);
+    free(src);
+    mf_kvstore_close(store);
+    assert(stat(seg_path, &seg_st) == 0 && seg_st.st_size == 0);
+    cleanup_dir(dir);
+  }
+
+  /* 1b. Reuse floor equal to segment_cap (320 MiB): zero re-growth on erase + rewrite. */
+  {
+    char dir[256];
+    assert(make_temp_dir(dir, sizeof(dir), "b208f2") != NULL);
+
+    const uint64_t kCap320M = 320ULL * 1024ULL * 1024ULL;
+    mf_nvme_optimal_config_v1 cfg =
+        make_test_cfg(MF_NVME_HEALTH_HEALTHY, MF_NVME_TIER_FULL_TIERED);
+    cfg.disk_quota_bytes = kCap320M;
+    cfg.daily_write_budget_bytes = 8192ULL * 1024ULL * 1024ULL;
+    mf_kvstore_opts_t opts;
+    mf_kvstore_opts_init_default(&opts, dir);
+    opts.explicit_config = &cfg;
+    opts.override_disk_quota_bytes = kCap320M;
+    opts.segment_cap_bytes = kCap320M;
+    opts.override_daily_write_budget_bytes = 8192ULL * 1024ULL * 1024ULL;
+    opts.ephemeral_no_crc = 1U;
+
+    mf_kvstore_t* store = NULL;
+    assert(mf_kvstore_open(&opts, &store) == MF_KV_OK);
+    mf_kvstore_set_ephemeral_reuse_floor(store, kCap320M);
+
+    const uint32_t k4M = 4U * 1024U * 1024U;
+    void* src = NULL;
+    assert(posix_memalign(&src, 4096U, k4M) == 0 && src != NULL);
+    mf_kv_key_v1 k0 = mf_kvstore_make_key(MF_KV_NS_MOE_EXPERT, 0xB2083ULL, "w0", 2, 0, 0, 0);
+    mf_kv_key_v1 k1 = mf_kvstore_make_key(MF_KV_NS_MOE_EXPERT, 0xB2083ULL, "w1", 2, 1, 0, 0);
+
+    fill_gen_pattern((uint8_t*)src, k4M, 0xD4U);
+    assert(mf_kvstore_put_aligned(store, &k0, src, k4M) == MF_KV_OK);
+    char seg_path[512];
+    snprintf(seg_path, sizeof(seg_path), "%s/kvstore.seg", dir);
+    struct stat seg_st;
+    assert(stat(seg_path, &seg_st) == 0 && (uint64_t)seg_st.st_size == kCap320M);
+    assert(mf_kvstore_erase(store, &k0) == MF_KV_OK);
+    assert(stat(seg_path, &seg_st) == 0 && (uint64_t)seg_st.st_size == kCap320M);
+    fill_gen_pattern((uint8_t*)src, k4M, 0xE5U);
+    assert(mf_kvstore_put_aligned(store, &k1, src, k4M) == MF_KV_OK);
+    assert(stat(seg_path, &seg_st) == 0 && (uint64_t)seg_st.st_size == kCap320M);
+    assert(mf_kvstore_erase(store, &k1) == MF_KV_OK);
+    assert(stat(seg_path, &seg_st) == 0 && (uint64_t)seg_st.st_size == kCap320M);
+    mf_kvstore_trim_empty(store);
+    assert(stat(seg_path, &seg_st) == 0 && seg_st.st_size == 0);
+
+    free(src);
+    mf_kvstore_close(store);
+    cleanup_dir(dir);
+  }
+
+  /* 2. Persistent store (ephemeral_no_crc == 0): reuse floor & trim_empty are strict no-ops. */
+  {
+    char dir[256];
+    assert(make_temp_dir(dir, sizeof(dir), "b208per") != NULL);
+
+    const uint64_t kCap320M = 320ULL * 1024ULL * 1024ULL;
+    mf_nvme_optimal_config_v1 cfg =
+        make_test_cfg(MF_NVME_HEALTH_HEALTHY, MF_NVME_TIER_FULL_TIERED);
+    cfg.disk_quota_bytes = kCap320M;
+    cfg.daily_write_budget_bytes = 8192ULL * 1024ULL * 1024ULL;
+    mf_kvstore_opts_t opts;
+    mf_kvstore_opts_init_default(&opts, dir);
+    opts.explicit_config = &cfg;
+    opts.override_disk_quota_bytes = kCap320M;
+    opts.segment_cap_bytes = kCap320M;
+    opts.override_daily_write_budget_bytes = 8192ULL * 1024ULL * 1024ULL;
+    opts.ephemeral_no_crc = 0U;
+
+    mf_kvstore_t* store = NULL;
+    assert(mf_kvstore_open(&opts, &store) == MF_KV_OK);
+    mf_kvstore_set_ephemeral_reuse_floor(store, 64ULL * 1024ULL * 1024ULL);
+
+    const uint32_t k1M = 1U * 1024U * 1024U;
+    void* src = NULL;
+    assert(posix_memalign(&src, 4096U, k1M) == 0 && src != NULL);
+    memset(src, 0x5A, k1M);
+    mf_kv_key_v1 kp = mf_kvstore_make_key(MF_KV_NS_KV_PREFIX, 0xB2082ULL, "p0", 2, 0, 0, 0);
+    assert(mf_kvstore_put_aligned(store, &kp, src, k1M) == MF_KV_OK);
+    assert(mf_kvstore_erase(store, &kp) == MF_KV_OK);
+
+    char seg_path[512];
+    snprintf(seg_path, sizeof(seg_path), "%s/kvstore.seg", dir);
+    struct stat seg_st;
+    assert(stat(seg_path, &seg_st) == 0 && seg_st.st_size > 0);
+    const off_t before_sz = seg_st.st_size;
+    mf_kvstore_trim_empty(store);
+    assert(stat(seg_path, &seg_st) == 0 && seg_st.st_size == before_sz);
+
+    free(src);
+    mf_kvstore_close(store);
+    cleanup_dir(dir);
+  }
+}
+
 int main(void) {
   test_roundtrip_and_restart_persistence();
   test_quota_lru_and_tbw_budget_trip();
@@ -4931,6 +5120,7 @@ int main(void) {
   test_batch134_ephemeral_overwrite_reclaims_extents();
   test_batch135_ephemeral_shrink_grow_in_place_and_coalesce();
   test_batch205_seqlock_8r6w_concurrent_integrity();
+  test_batch208_ephemeral_reuse_floor_and_trim_empty();
   printf("metaflux.transport.kvstore.unit: ALL PASSED\n");
   return 0;
 }
