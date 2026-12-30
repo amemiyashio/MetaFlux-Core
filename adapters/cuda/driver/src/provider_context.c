@@ -569,6 +569,32 @@ CUresult cuDevicePrimaryCtxGetState(CUdevice device, unsigned int* flags, int* a
   }
   *flags = 0;
   *active = 0;
+  /* Fast path: when this thread has an active primary context for `device`,
+     holding its context gate via mf_cuda_queue_lock(0) excludes all global
+     mf_cuda_lock() writers (ctx create/destroy/reset/setflags) while avoiding
+     the global spinlock, context_gate_bound loop, and 64-slot scan. */
+  if (mf_cuda_queue_lock(UINT32_C(0)) == CUDA_SUCCESS) {
+    mf_cuda_tls_state* tls_state = mf_cuda_thread_state(UINT32_C(0));
+    const uint32_t ctx_idx =
+        (tls_state != (mf_cuda_tls_state*)0) ? tls_state->queue_context_index : MF_CUDA_INDEX_NONE;
+    if (mf_cuda_require_locked() == CUDA_SUCCESS &&
+        mf_cuda_registry_index_locked(device, &registry_index) == CUDA_SUCCESS &&
+        ctx_idx < MF_CUDA_OBJECT_CAPACITY) {
+      const mf_cuda_object* record = &mf_cuda_global.contexts[ctx_idx];
+      if (record->active != UINT32_C(0) && record->flags != UINT32_C(0) &&
+          record->device_index == registry_index) {
+        *active = 1;
+        *flags = (unsigned int)(record->last_request & UINT64_C(0xffffffff));
+        mf_cuda_queue_unlock();
+        if (mf_cuda_entry_trace_enabled() != 0) {
+          fprintf(stderr, "MF_PCGS dev=%d flags=%u active=%d rc=%d\n", (int)device, *flags,
+                  *active, (int)result);
+        }
+        return CUDA_SUCCESS;
+      }
+    }
+    mf_cuda_queue_unlock();
+  }
   mf_cuda_lock();
   result = mf_cuda_require_locked();
   if (result == CUDA_SUCCESS) {
@@ -662,6 +688,24 @@ CUresult cuCtxGetCurrent(CUcontext* context) {
   CUresult result = CUDA_SUCCESS;
   if (context == (CUcontext*)0) {
     return CUDA_ERROR_INVALID_VALUE;
+  }
+  /* Fast path: when TLS already holds a current context, acquire only its
+     per-context gate (excluding all mf_cuda_lock() writers) instead of the
+     global spinlock + full gate sweep. */
+  if (state != (mf_cuda_tls_state*)0 && state->current != (CUcontext)0 &&
+      mf_cuda_queue_lock(UINT32_C(0)) == CUDA_SUCCESS) {
+    result = mf_cuda_require_locked();
+    if (result == CUDA_SUCCESS) {
+      result = mf_cuda_context_locked(state->current, &index, &record);
+      if (result == CUDA_SUCCESS) {
+        *context = state->current;
+      }
+    }
+    mf_cuda_queue_unlock();
+    if (mf_cuda_entry_trace_enabled() != 0) {
+      fprintf(stderr, "MF_CGC ctx=%p rc=%d\n", (void*)*context, (int)result);
+    }
+    return result;
   }
   mf_cuda_lock();
   result = mf_cuda_require_locked();

@@ -69,7 +69,7 @@ int mf_cuda_entry_trace_enabled(void);
 #define MF_CUDA_ARGUMENT_CACHE_CAPACITY UINT32_C(16384)
 #define MF_CUDA_ARGUMENT_CACHE_HASH_CAPACITY UINT32_C(32768)
 #define MF_CUDA_MEMORY_ADDR_HASH_CAPACITY UINT32_C(65536)
-#define MF_CUDA_MEMORY_MRU_CAPACITY UINT32_C(8)
+#define MF_CUDA_MEMORY_MRU_CAPACITY UINT32_C(16)
 #define MF_CUDA_H2D_STAGE_SLOTS UINT32_C(4)
 #define MF_CUDA_H2D_STAGE_MIN_BYTES (UINT64_C(1) * UINT64_C(1024) * UINT64_C(1024))
 #define MF_CUDA_H2D_STAGE_MAX_BYTES (UINT64_C(16) * UINT64_C(1024) * UINT64_C(1024))
@@ -664,6 +664,12 @@ CUresult mf_cuda_poll_locked(void);
 CUresult mf_cuda_drain_pending_below_locked(uint32_t target_count);
 CUresult mf_cuda_enqueue_locked(const mf_cuda_command* command, mf_cuda_pending* pending,
                                 uint64_t* out_request_id);
+CUresult mf_cuda_enqueue_launch_fast_locked(
+    uint64_t module_remote_id, uint64_t module_remote_gen, uint64_t function_remote_id,
+    uint64_t arg_id, uint64_t arg_gen, uint32_t arg_cached, uint32_t context_index,
+    mf_cuda_object* context, uint32_t module_index, uint32_t module_generation,
+    uint32_t stream_index, uint32_t stream_generation, uint32_t buffer_count,
+    const uint32_t* memory_indices, const uint32_t* memory_generations, uint64_t* out_request_id);
 CUresult mf_cuda_drain_request_locked(uint64_t request_id, mf_client_completion_v1* out_completion,
                                       CUresult* out_completion_result);
 CUresult mf_cuda_submit_locked(const mf_cuda_command* command, mf_client_completion_v1* completion);
@@ -709,6 +715,9 @@ CUresult mf_cuda_memory_batch_locked(uint32_t count, const uint32_t* kinds,
                                      void* const* kernel_parameters, uint32_t context_index,
                                      CUdeviceptr* pointers, mf_cuda_object** memories,
                                      uint64_t* offsets);
+CUresult mf_cuda_memory_batch_ptrs_locked(uint32_t count, const CUdeviceptr* pointers,
+                                          uint32_t context_index, const mf_cuda_object* context,
+                                          mf_cuda_object** memories, uint64_t* offsets);
 size_t mf_cuda_string_length(const char* text, size_t limit);
 
 /* Context resource release helpers (provider_context.c). */

@@ -775,7 +775,60 @@ static uint64_t mf_cuda_argument_cache_hash_key(const mf_cuda_add_argument_block
   return mf_cuda_mix64(h);
 }
 
-static int32_t mf_arg_last_slot[MF_CUDA_OBJECT_CAPACITY];
+#define MF_CUDA_ARG_MRU_CAPACITY UINT32_C(16)
+
+typedef struct mf_arg_ctx_mru {
+  uint64_t fp[MF_CUDA_ARG_MRU_CAPACITY];
+  int32_t slot[MF_CUDA_ARG_MRU_CAPACITY];
+  uint32_t count;
+  uint32_t next;
+} mf_arg_ctx_mru;
+
+static mf_arg_ctx_mru mf_arg_mru[MF_CUDA_OBJECT_CAPACITY];
+
+static inline uint64_t mf_arg_fast_fp(const mf_cuda_add_argument_block* block,
+                                      uint32_t module_index) {
+  const uint32_t n = block->header.entry_count;
+  uint64_t f = ((uint64_t)module_index << 48U) ^ block->header.total_size ^
+               (block->header.reserved[0] << 16U);
+  if (n > UINT32_C(0)) {
+    f ^= (block->entries[0].object_id * UINT64_C(0x9e3779b97f4a7c15)) ^
+         (block->entries[0].value << 3U) ^ ((uint64_t)block->entries[0].flags << 32U);
+  }
+  if (n > UINT32_C(1)) {
+    f ^= (block->entries[1].object_id * UINT64_C(0xbf58476d1ce4e5b9)) ^
+         (block->entries[1].value << 7U);
+  }
+  if (n > UINT32_C(2)) {
+    f ^= (block->entries[2].object_id * UINT64_C(0x94d049bb133111eb)) ^
+         (block->entries[2].value << 11U);
+  }
+  if (n > UINT32_C(3)) {
+    f ^= (block->entries[n - UINT32_C(1)].value * UINT64_C(0x517cc1b727220a95));
+  }
+  return f;
+}
+
+static inline void mf_arg_mru_insert_nolock(uint32_t context_index, uint64_t fp, int32_t slot) {
+  mf_arg_ctx_mru* mru = &mf_arg_mru[context_index];
+  const uint32_t count = mru->count;
+  for (uint32_t i = UINT32_C(0); i < count; ++i) {
+    if (mru->slot[i] == slot) {
+      mru->fp[i] = fp;
+      return;
+    }
+  }
+  uint32_t dst = UINT32_C(0);
+  if (count < MF_CUDA_ARG_MRU_CAPACITY) {
+    dst = count;
+    mru->count = count + UINT32_C(1);
+  } else {
+    dst = mru->next;
+    mru->next = (dst + UINT32_C(1)) & (MF_CUDA_ARG_MRU_CAPACITY - UINT32_C(1));
+  }
+  mru->fp[dst] = fp;
+  mru->slot[dst] = slot;
+}
 
 static void mf_cuda_argument_cache_hash_ensure_nolock(void) {
   if (mf_cuda_global.argument_cache_hash_ready == UINT32_C(0)) {
@@ -784,7 +837,7 @@ static void mf_cuda_argument_cache_hash_ensure_nolock(void) {
     (void)memset(mf_cuda_global.mem_arg_head, 0xff, sizeof(mf_cuda_global.mem_arg_head));
     (void)memset(mf_cuda_global.mem_arg_prev, 0xfe, sizeof(mf_cuda_global.mem_arg_prev));
     (void)memset(mf_cuda_global.mem_arg_next, 0xfe, sizeof(mf_cuda_global.mem_arg_next));
-    (void)memset(mf_arg_last_slot, 0xff, sizeof(mf_arg_last_slot));
+    (void)memset(mf_arg_mru, 0, sizeof(mf_arg_mru));
     mf_cuda_global.argument_cache_free_hint = UINT32_C(0);
     mf_cuda_global.argument_cache_hash_ready = UINT32_C(1);
   }
@@ -797,7 +850,7 @@ void mf_cuda_argument_cache_hash_clear_locked(void) {
   (void)memset(mf_cuda_global.mem_arg_head, 0xff, sizeof(mf_cuda_global.mem_arg_head));
   (void)memset(mf_cuda_global.mem_arg_prev, 0xfe, sizeof(mf_cuda_global.mem_arg_prev));
   (void)memset(mf_cuda_global.mem_arg_next, 0xfe, sizeof(mf_cuda_global.mem_arg_next));
-  (void)memset(mf_arg_last_slot, 0xff, sizeof(mf_arg_last_slot));
+  (void)memset(mf_arg_mru, 0, sizeof(mf_arg_mru));
   mf_cuda_global.argument_cache_free_hint = UINT32_C(0);
   mf_cuda_global.argument_cache_hash_ready = UINT32_C(1);
   mf_cuda_gate_unlock(&mf_cuda_global.argument_cache_gate);
@@ -1065,32 +1118,55 @@ CUresult mf_cuda_argument_cache_acquire_locked(
   *out_generation = UINT64_C(0);
   *out_cached = UINT32_C(0);
 
-  /* Single argument_cache_gate acquisition: check 1-slot per-context hit first,
-     then fall through directly to O(1) hash probe + free-slot claim without
-     releasing and re-acquiring the spin gate on multi-buffer storms. */
-  mf_cuda_gate_lock(&mf_cuda_global.argument_cache_gate);
+  /* Single-context gate elision: when context_gate_bound <= 1, the caller's held
+     context_gates[0] (or mf_cuda_lock) already guarantees total mutual exclusion.
+     Check 16-slot per-context fingerprint MRU first to avoid FNV-1a hashing and
+     128 KiB hash-table probing on multi-buffer storms and rotating RoPE ops. */
+  const int need_gate =
+      (mf_atomic_load_u32_relaxed(&mf_cuda_global.context_gate_bound) > UINT32_C(1)) ? 1 : 0;
+  const uint64_t fast_fp = mf_arg_fast_fp(block, module_index);
+  if (need_gate != 0) {
+    mf_cuda_gate_lock(&mf_cuda_global.argument_cache_gate);
+  }
   mf_cuda_argument_cache_hash_ensure_nolock();
   if (context_index < MF_CUDA_OBJECT_CAPACITY) {
-    const int32_t last_slot = mf_arg_last_slot[context_index];
-    if (last_slot >= 0 && (uint32_t)last_slot < MF_CUDA_ARGUMENT_CACHE_CAPACITY) {
-      const mf_cuda_argument_cache_entry* entry =
-          &mf_cuda_global.argument_cache[(uint32_t)last_slot];
-      if (mf_atomic_load_u32_acquire(&entry->active) == MF_CUDA_CACHE_READY &&
-          entry->context_index == context_index &&
-          entry->context_generation == context_generation &&
-          entry->module_index == module_index &&
-          entry->module_generation == module_generation &&
-          entry->block.header.total_size == block->header.total_size &&
-          (block->header.entry_count == UINT32_C(0) ||
-           (entry->block.entries[0].value == block->entries[0].value &&
-            entry->block.entries[0].object_id == block->entries[0].object_id)) &&
-          memcmp(&entry->block, block, (size_t)block->header.total_size) == 0) {
-        *out_id = entry->id;
-        *out_generation = entry->generation;
-        *out_cached = UINT32_C(1);
-        mf_cuda_gate_unlock(&mf_cuda_global.argument_cache_gate);
-        mf_cuda_pending_refs_mark(memory_indices, buffer_count);
-        return CUDA_SUCCESS;
+    mf_arg_ctx_mru* mru = &mf_arg_mru[context_index];
+    const uint32_t mru_n = mru->count;
+    for (uint32_t mi = UINT32_C(0); mi < mru_n; ++mi) {
+      if (mru->fp[mi] != fast_fp) {
+        continue;
+      }
+      const int32_t cand_slot = mru->slot[mi];
+      if (cand_slot >= 0 && (uint32_t)cand_slot < MF_CUDA_ARGUMENT_CACHE_CAPACITY) {
+        const mf_cuda_argument_cache_entry* entry =
+            &mf_cuda_global.argument_cache[(uint32_t)cand_slot];
+        if (mf_atomic_load_u32_acquire(&entry->active) == MF_CUDA_CACHE_READY &&
+            entry->context_index == context_index &&
+            entry->context_generation == context_generation &&
+            entry->module_index == module_index &&
+            entry->module_generation == module_generation &&
+            entry->block.header.total_size == block->header.total_size &&
+            (block->header.entry_count == UINT32_C(0) ||
+             (entry->block.entries[0].value == block->entries[0].value &&
+              entry->block.entries[0].object_id == block->entries[0].object_id)) &&
+            memcmp(&entry->block, block, (size_t)block->header.total_size) == 0) {
+          if (mi != UINT32_C(0)) {
+            const uint64_t tmp_fp = mru->fp[0];
+            const int32_t tmp_slot = mru->slot[0];
+            mru->fp[0] = mru->fp[mi];
+            mru->slot[0] = cand_slot;
+            mru->fp[mi] = tmp_fp;
+            mru->slot[mi] = tmp_slot;
+          }
+          *out_id = entry->id;
+          *out_generation = entry->generation;
+          *out_cached = UINT32_C(1);
+          if (need_gate != 0) {
+            mf_cuda_gate_unlock(&mf_cuda_global.argument_cache_gate);
+          }
+          mf_cuda_pending_refs_mark(memory_indices, buffer_count);
+          return CUDA_SUCCESS;
+        }
       }
     }
   }
@@ -1123,9 +1199,11 @@ CUresult mf_cuda_argument_cache_acquire_locked(
           *out_generation = entry->generation;
           *out_cached = UINT32_C(1);
           if (context_index < MF_CUDA_OBJECT_CAPACITY) {
-            mf_arg_last_slot[context_index] = slot;
+            mf_arg_mru_insert_nolock(context_index, fast_fp, slot);
           }
-          mf_cuda_gate_unlock(&mf_cuda_global.argument_cache_gate);
+          if (need_gate != 0) {
+            mf_cuda_gate_unlock(&mf_cuda_global.argument_cache_gate);
+          }
           mf_cuda_pending_refs_mark(memory_indices, buffer_count);
           return CUDA_SUCCESS;
         }
@@ -1149,7 +1227,9 @@ CUresult mf_cuda_argument_cache_acquire_locked(
       }
     }
   }
-  mf_cuda_gate_unlock(&mf_cuda_global.argument_cache_gate);
+  if (need_gate != 0) {
+    mf_cuda_gate_unlock(&mf_cuda_global.argument_cache_gate);
+  }
 
   if (claimed_index == MF_CUDA_ARGUMENT_CACHE_CAPACITY) {
     /* Clock eviction: reclaim one idle (not referenced by any pending launch)
@@ -1235,7 +1315,7 @@ CUresult mf_cuda_argument_cache_acquire_locked(
     mf_cuda_arg_cache_mem_link_nolock(claimed_index, entry->memory_indices);
     mf_cuda_argument_cache_hash_insert_nolock(claimed_index, key_hash);
     if (context_index < MF_CUDA_OBJECT_CAPACITY) {
-      mf_arg_last_slot[context_index] = (int32_t)claimed_index;
+      mf_arg_mru_insert_nolock(context_index, fast_fp, (int32_t)claimed_index);
     }
     mf_atomic_store_u32_release(&entry->active, MF_CUDA_CACHE_READY);
     mf_cuda_gate_unlock(&mf_cuda_global.argument_cache_gate);
