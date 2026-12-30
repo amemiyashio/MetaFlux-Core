@@ -84,6 +84,8 @@ __attribute__((weak)) mf_backend_status_v1 mf_platform_vulkan_uni_flush_resolved
     void* resolved_queue);
 __attribute__((weak)) mf_backend_status_v1 mf_platform_vulkan_uni_sync_resolved_queue_v1(
     void* resolved_queue, std::uint64_t timeout_ns);
+__attribute__((weak)) const std::uint32_t* mf_platform_vulkan_uni_host_fence_ptr_v1(
+    void* resolved_queue);
 }
 
 #include <algorithm>
@@ -1914,6 +1916,26 @@ bool VulkanExecutionRoute::lookup_device_buffers_batch(const std::uint64_t* hand
   return true;
 }
 
+const std::uint32_t* VulkanExecutionRoute::host_fence_ptr() const noexcept {
+  if (!state_ || !state_->is_ready()) {
+    return nullptr;
+  }
+  const auto& b = *state_->backend;
+  if (b.fast_queue == nullptr || mf_platform_vulkan_uni_host_fence_ptr_v1 == nullptr) {
+    return nullptr;
+  }
+  return mf_platform_vulkan_uni_host_fence_ptr_v1(b.fast_queue);
+}
+
+bool VulkanExecutionRoute::fast_ticket_timeline_u32(std::uint64_t ticket_handle,
+                                                    std::uint32_t& out_tl32) noexcept {
+  if ((ticket_handle & kFastTicketTag) == 0U) {
+    return false;
+  }
+  out_tl32 = static_cast<std::uint32_t>(ticket_handle & ~kFastTicketTag);
+  return true;
+}
+
 std::uint64_t VulkanExecutionRoute::direct_binding_count() const noexcept {
   return state_ ? state_->direct_bindings.load(std::memory_order_relaxed) : 0U;
 }
@@ -2152,13 +2174,17 @@ template <bool HasPush, bool QueueLocked>
           std::memcpy(&v64, view.bytes, 8U);
           std::memcpy(dst, &v64, 8U);
         }
-        std::uint64_t direct_offset = 0U;
-        if (rs.find_direct_buffer_hoisted_locked(view_addr, bytes, min_addr, span_val,
-                                                 no_overlap, align_pow2, align_mask, align_val,
-                                                 cache_ptr, last_buf, direct_offset) != nullptr) {
-          ++direct_inc;
-        } else {
+        if (__builtin_expect(view_addr - min_addr >= span_val, 1)) {
           ++staged_inc;
+        } else {
+          std::uint64_t direct_offset = 0U;
+          if (rs.find_direct_buffer_hoisted_locked(view_addr, bytes, min_addr, span_val,
+                                                   no_overlap, align_pow2, align_mask, align_val,
+                                                   cache_ptr, last_buf, direct_offset) != nullptr) {
+            ++direct_inc;
+          } else {
+            ++staged_inc;
+          }
         }
         continue;
       }
@@ -2517,13 +2543,18 @@ bool VulkanExecutionRoute::submit_async_batch(std::span<const VulkanBatchDispatc
             std::memcpy(&v64, view.bytes, 8U);
             std::memcpy(dst, &v64, 8U);
           }
-          std::uint64_t direct_offset = 0U;
-          if (rs.find_direct_buffer_hoisted_locked(view_addr, bytes, min_addr, span_val, no_overlap,
-                                                   align_pow2, align_mask, align_val, cache_ptr,
-                                                   last_buf, direct_offset) != nullptr) {
-            ++item_direct;
-          } else {
+          if (__builtin_expect(view_addr - min_addr >= span_val, 1)) {
             ++item_staged;
+          } else {
+            std::uint64_t direct_offset = 0U;
+            if (rs.find_direct_buffer_hoisted_locked(view_addr, bytes, min_addr, span_val,
+                                                     no_overlap, align_pow2, align_mask, align_val,
+                                                     cache_ptr, last_buf, direct_offset) !=
+                nullptr) {
+              ++item_direct;
+            } else {
+              ++item_staged;
+            }
           }
           continue;
         }
@@ -2898,13 +2929,17 @@ bool VulkanExecutionRoute::submit_async_with_bda_table(
           std::memcpy(&v64, view.bytes, 8U);
           std::memcpy(dst, &v64, 8U);
         }
-        std::uint64_t direct_offset = 0U;
-        if (rs.find_direct_buffer_hoisted_locked(view_addr, bytes, min_addr, span_val,
-                                                 no_overlap, align_pow2, align_mask, align_val,
-                                                 cache_ptr, last_buf, direct_offset) != nullptr) {
-          ++direct_inc;
-        } else {
+        if (__builtin_expect(view_addr - min_addr >= span_val, 1)) {
           ++staged_inc;
+        } else {
+          std::uint64_t direct_offset = 0U;
+          if (rs.find_direct_buffer_hoisted_locked(view_addr, bytes, min_addr, span_val,
+                                                   no_overlap, align_pow2, align_mask, align_val,
+                                                   cache_ptr, last_buf, direct_offset) != nullptr) {
+            ++direct_inc;
+          } else {
+            ++staged_inc;
+          }
         }
         continue;
       }
@@ -3793,6 +3828,10 @@ bool VulkanExecutionRoute::submit_async_with_bda_table(VulkanKernelModule&,
 }
 bool VulkanExecutionRoute::flush_async(std::string& diagnostic) {
   diagnostic = "vulkan execution route is not built into this daemon";
+  return false;
+}
+const std::uint32_t* VulkanExecutionRoute::host_fence_ptr() const noexcept { return nullptr; }
+bool VulkanExecutionRoute::fast_ticket_timeline_u32(std::uint64_t, std::uint32_t&) noexcept {
   return false;
 }
 bool VulkanExecutionRoute::poll_ticket(const VulkanAsyncTicket&, bool&) const noexcept {

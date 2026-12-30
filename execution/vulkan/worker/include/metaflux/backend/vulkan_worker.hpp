@@ -156,6 +156,9 @@ public:
                                                  std::uint32_t grid_y = 1U,
                                                  std::uint32_t grid_z = 1U);
   [[nodiscard]] bool flush_async(std::string& diagnostic);
+  [[nodiscard]] const std::uint32_t* host_fence_ptr() const noexcept;
+  [[nodiscard]] static bool fast_ticket_timeline_u32(std::uint64_t ticket_handle,
+                                                     std::uint32_t& out_tl32) noexcept;
   [[nodiscard]] bool poll_ticket(const VulkanAsyncTicket& ticket,
                                  bool& out_complete) const noexcept;
   [[nodiscard]] bool wait_ticket(const VulkanAsyncTicket& ticket,
