@@ -335,6 +335,22 @@ mf_shared_status_v1 mf_client_submit_launch_v1(mf_client_ring_v1* ring, uint64_t
                                                uint64_t kernel_id, uint64_t argument_block_id,
                                                uint64_t argument_block_generation, uint32_t flags);
 
+typedef struct mf_client_launch_request_v1 {
+  uint64_t request_id;
+  uint64_t module_id;
+  uint64_t module_generation;
+  uint64_t kernel_id;
+  uint64_t argument_block_id;
+  uint64_t argument_block_generation;
+  uint32_t flags;
+  uint32_t reserved;
+} mf_client_launch_request_v1;
+
+/* Validate and publish a contiguous batch of launch descriptors in one atomic ring reservation. */
+mf_shared_status_v1 mf_client_submit_launch_batch_v1(mf_client_ring_v1* ring,
+                                                     const mf_client_launch_request_v1* launches,
+                                                     uint32_t launch_count);
+
 mf_shared_status_v1 mf_client_submit_event_record_v1(mf_client_ring_v1* ring, uint64_t request_id,
                                                      uint64_t event_id, uint64_t event_generation,
                                                      uint64_t timeline_value, uint32_t flags);

@@ -451,24 +451,42 @@ static inline void mf_client_cpu_relax(void) {
 #endif
 }
 
+typedef enum mf_client_ring_wait_mode {
+  MF_CLIENT_RING_WAIT_UPDATE = 0,
+  MF_CLIENT_RING_WAIT_READABLE = 1,
+  MF_CLIENT_RING_WAIT_WRITABLE = 2
+} mf_client_ring_wait_mode;
+
+static inline int mf_client_ring_mode_ready(const mf_client_ring_v1* ring,
+                                            mf_client_ring_wait_mode mode) {
+  if (mode == MF_CLIENT_RING_WAIT_READABLE) {
+    return mf_client_ring_is_readable(ring);
+  }
+  if (mode == MF_CLIENT_RING_WAIT_WRITABLE) {
+    return mf_client_ring_is_writable(ring);
+  }
+  return 0;
+}
+
 static mf_shared_status_v1 mf_client_ring_wait(mf_client_ring_v1* ring, uint32_t* waiter_count,
                                                uint32_t* wake_sequence, uint64_t timeout_ns,
-                                               int (*ready)(const mf_client_ring_v1*)) {
+                                               mf_client_ring_wait_mode mode) {
   /* Pure performance hint (no TLS to keep libcuda.so DT_NEEDED strictly libc.so.6). */
   static uint64_t g_idle_ring = UINT64_C(0);
   static uint64_t g_idle_position = UINT64_C(0);
   struct timespec timeout = {0, 0};
   const struct timespec* timeout_pointer = &timeout;
   const uint64_t ring_key = (uint64_t)(uintptr_t)ring;
+  const int has_predicate = (mode != MF_CLIENT_RING_WAIT_UPDATE);
   uint32_t observed_sequence = 0;
   uint64_t current_position = UINT64_C(0);
   long result = 0;
 
-  if (!mf_client_ring_handle_valid(ring)) {
+  if (__builtin_expect(!mf_client_ring_handle_valid(ring), 0)) {
     return MF_SHARED_INVALID_ARGUMENT;
   }
-  if (ready != (int (*)(const mf_client_ring_v1*))0 && ready(ring) != 0) {
-    if (mf_atomic_load_u64_relaxed(&g_idle_ring) == ring_key) {
+  if (has_predicate && mf_client_ring_mode_ready(ring, mode) != 0) {
+    if (__builtin_expect(mf_atomic_load_u64_relaxed(&g_idle_ring) == ring_key, 0)) {
       mf_atomic_store_u64_relaxed(&g_idle_ring, UINT64_C(0));
     }
     return MF_SHARED_SUCCESS;
@@ -480,8 +498,8 @@ static mf_shared_status_v1 mf_client_ring_wait(mf_client_ring_v1* ring, uint32_t
   /* Adaptive bounded userspace spin (zero clock_gettime syscalls): catch hot
    * cross-process completions and bursts without kernel futex round-trips,
    * while skipping spin immediately after an idle timeout on an unchanged ring. */
-  if (ready != (int (*)(const mf_client_ring_v1*))0) {
-    const int is_read_wait = (ready == mf_client_ring_is_readable);
+  if (has_predicate) {
+    const int is_read_wait = (mode == MF_CLIENT_RING_WAIT_READABLE);
     current_position = is_read_wait
                            ? mf_atomic_load_u64_relaxed(&ring->header->consumer.position)
                            : mf_atomic_load_u64_relaxed(&ring->header->producer.position);
@@ -503,19 +521,19 @@ static mf_shared_status_v1 mf_client_ring_wait(mf_client_ring_v1* ring, uint32_t
       uint32_t spin = 0;
       for (spin = 0; spin < max_spins; ++spin) {
         const uint64_t seq = mf_atomic_load_u64_acquire(slot_seq);
-        if (seq == target_seq) {
-          if (mf_atomic_load_u64_relaxed(&g_idle_ring) == ring_key) {
+        if (__builtin_expect(seq == target_seq, 0)) {
+          if (__builtin_expect(mf_atomic_load_u64_relaxed(&g_idle_ring) == ring_key, 0)) {
             mf_atomic_store_u64_relaxed(&g_idle_ring, UINT64_C(0));
           }
           return MF_SHARED_SUCCESS;
         }
-        if (is_read_wait && seq != current_position) {
+        if (__builtin_expect(is_read_wait && seq != current_position, 0)) {
           break;
         }
         mf_client_cpu_relax();
       }
-      if (ready(ring) != 0) {
-        if (mf_atomic_load_u64_relaxed(&g_idle_ring) == ring_key) {
+      if (mf_client_ring_mode_ready(ring, mode) != 0) {
+        if (__builtin_expect(mf_atomic_load_u64_relaxed(&g_idle_ring) == ring_key, 0)) {
           mf_atomic_store_u64_relaxed(&g_idle_ring, UINT64_C(0));
         }
         return MF_SHARED_SUCCESS;
@@ -530,9 +548,8 @@ static mf_shared_status_v1 mf_client_ring_wait(mf_client_ring_v1* ring, uint32_t
       return register_status;
     }
   }
-  if ((ready != (int (*)(const mf_client_ring_v1*))0 && ready(ring) != 0) ||
-      (ready == (int (*)(const mf_client_ring_v1*))0 &&
-       mf_atomic_load_u32_acquire(wake_sequence) != observed_sequence)) {
+  if ((has_predicate && mf_client_ring_mode_ready(ring, mode) != 0) ||
+      (!has_predicate && mf_atomic_load_u32_acquire(wake_sequence) != observed_sequence)) {
     (void)mf_atomic_fetch_sub_u32_acq_rel(waiter_count, UINT32_C(1));
     if (mf_atomic_load_u64_relaxed(&g_idle_ring) == ring_key) {
       mf_atomic_store_u64_relaxed(&g_idle_ring, UINT64_C(0));
@@ -550,9 +567,8 @@ static mf_shared_status_v1 mf_client_ring_wait(mf_client_ring_v1* ring, uint32_t
   result = syscall(SYS_futex, wake_sequence, FUTEX_WAIT, observed_sequence, timeout_pointer,
                    (void*)0, 0);
   (void)mf_atomic_fetch_sub_u32_acq_rel(waiter_count, UINT32_C(1));
-  if ((ready != (int (*)(const mf_client_ring_v1*))0 && ready(ring) != 0) ||
-      (ready == (int (*)(const mf_client_ring_v1*))0 &&
-       mf_atomic_load_u32_acquire(wake_sequence) != observed_sequence)) {
+  if ((has_predicate && mf_client_ring_mode_ready(ring, mode) != 0) ||
+      (!has_predicate && mf_atomic_load_u32_acquire(wake_sequence) != observed_sequence)) {
     if (mf_atomic_load_u64_relaxed(&g_idle_ring) == ring_key) {
       mf_atomic_store_u64_relaxed(&g_idle_ring, UINT64_C(0));
     }
@@ -562,7 +578,7 @@ static mf_shared_status_v1 mf_client_ring_wait(mf_client_ring_v1* ring, uint32_t
     return MF_SHARED_RETRY;
   }
   if (errno == ETIMEDOUT) {
-    if (ready != (int (*)(const mf_client_ring_v1*))0) {
+    if (has_predicate) {
       mf_atomic_store_u64_relaxed(&g_idle_position, current_position);
       mf_atomic_store_u64_relaxed(&g_idle_ring, ring_key);
     }
@@ -2002,7 +2018,7 @@ mf_shared_status_v1 mf_client_ring_wait_readable_v1(mf_client_ring_v1* ring, uin
   }
   return mf_client_ring_wait(ring, &ring->header->wait.consumer_wait_state,
                              &ring->header->wait.consumer_wake_sequence, timeout_ns,
-                             mf_client_ring_is_readable);
+                             MF_CLIENT_RING_WAIT_READABLE);
 }
 
 mf_shared_status_v1 mf_client_ring_wait_readable_update_v1(mf_client_ring_v1* ring,
@@ -2012,12 +2028,11 @@ mf_shared_status_v1 mf_client_ring_wait_readable_update_v1(mf_client_ring_v1* ri
   }
   /*
    * An already-readable ring needs a wake-sequence wait when its next
-   * descriptor is below a caller's timeline target. A null ready predicate
-   * makes mf_client_ring_wait wait for a later producer publication.
+   * descriptor is below a caller's timeline target.
    */
   return mf_client_ring_wait(ring, &ring->header->wait.consumer_wait_state,
                              &ring->header->wait.consumer_wake_sequence, timeout_ns,
-                             (int (*)(const mf_client_ring_v1*))0);
+                             MF_CLIENT_RING_WAIT_UPDATE);
 }
 
 mf_shared_status_v1 mf_client_ring_wait_writable_v1(mf_client_ring_v1* ring, uint64_t timeout_ns) {
@@ -2026,7 +2041,7 @@ mf_shared_status_v1 mf_client_ring_wait_writable_v1(mf_client_ring_v1* ring, uin
   }
   return mf_client_ring_wait(ring, &ring->header->wait.producer_wait_state,
                              &ring->header->wait.producer_wake_sequence, timeout_ns,
-                             mf_client_ring_is_writable);
+                             MF_CLIENT_RING_WAIT_WRITABLE);
 }
 
 uint64_t mf_client_ring_consumer_doorbells_v1(const mf_client_ring_v1* ring) {
@@ -2137,6 +2152,112 @@ mf_shared_status_v1 mf_client_submit_launch_v1(mf_client_ring_v1* ring, uint64_t
   return mf_client_submit_command(ring, MF_RING_OPCODE_LAUNCH, flags, request_id, module_id,
                                   module_generation, kernel_id, argument_block_id,
                                   argument_block_generation);
+}
+
+mf_shared_status_v1 mf_client_submit_launch_batch_v1(mf_client_ring_v1* ring,
+                                                     const mf_client_launch_request_v1* launches,
+                                                     uint32_t launch_count) {
+  enum { kBatchStackCap = 64 };
+  mf_ring_descriptor_v1 descriptors[kBatchStackCap];
+  uint32_t index = 0;
+
+  if (__builtin_expect(!mf_client_ring_handle_valid(ring) ||
+                           launches == (const mf_client_launch_request_v1*)0 ||
+                           launch_count == UINT32_C(0),
+                       0)) {
+    return MF_SHARED_INVALID_ARGUMENT;
+  }
+  if (launch_count == UINT32_C(1)) {
+    const mf_client_launch_request_v1* l = &launches[0];
+    if (__builtin_expect(l->reserved != UINT32_C(0), 0)) {
+      return MF_SHARED_INVALID_ARGUMENT;
+    }
+    return mf_client_submit_launch_v1(ring, l->request_id, l->module_id, l->module_generation,
+                                      l->kernel_id, l->argument_block_id,
+                                      l->argument_block_generation, l->flags);
+  }
+  if (__builtin_expect(launch_count > ring->capacity, 0)) {
+    return MF_SHARED_WOULD_BLOCK;
+  }
+  for (index = 0; index < launch_count; ++index) {
+    const mf_client_launch_request_v1* l = &launches[index];
+    if (__builtin_expect(l->request_id == UINT64_C(0) || l->module_id == UINT64_C(0) ||
+                             l->module_generation == UINT64_C(0) || l->kernel_id == UINT64_C(0) ||
+                             l->argument_block_id == UINT64_C(0) ||
+                             l->argument_block_generation == UINT64_C(0) ||
+                             l->reserved != UINT32_C(0),
+                         0)) {
+      return MF_SHARED_INVALID_ARGUMENT;
+    }
+  }
+  if (__builtin_expect(launch_count <= (uint32_t)kBatchStackCap, 1)) {
+    for (index = 0; index < launch_count; ++index) {
+      const mf_client_launch_request_v1* l = &launches[index];
+      descriptors[index].sequence = UINT64_C(0);
+      descriptors[index].opcode = MF_RING_OPCODE_LAUNCH;
+      descriptors[index].flags = l->flags;
+      descriptors[index].request_id = l->request_id;
+      descriptors[index].target_id = l->module_id;
+      descriptors[index].arguments[0] = l->module_generation;
+      descriptors[index].arguments[1] = l->kernel_id;
+      descriptors[index].arguments[2] = l->argument_block_id;
+      descriptors[index].arguments[3] = l->argument_block_generation;
+    }
+    return mf_client_ring_try_submit_batch_v1(ring, descriptors, launch_count);
+  }
+  {
+    const uint32_t mask = ring->capacity - UINT32_C(1);
+    uint64_t position = mf_atomic_load_u64_relaxed(&ring->header->producer.position);
+    for (;;) {
+      int retry = 0;
+      for (index = 0; index < launch_count; ++index) {
+        const uint64_t candidate = position + (uint64_t)index;
+        const mf_ring_descriptor_v1* slot = &ring->descriptors[candidate & (uint64_t)mask];
+        const uint64_t sequence = mf_atomic_load_u64_acquire(&slot->sequence);
+        if (__builtin_expect(sequence == candidate, 1)) {
+          continue;
+        }
+        if (sequence - candidate > UINT64_MAX / UINT64_C(2)) {
+          return MF_SHARED_WOULD_BLOCK;
+        }
+        position = mf_atomic_load_u64_relaxed(&ring->header->producer.position);
+        retry = 1;
+        break;
+      }
+      if (retry != 0) {
+        continue;
+      }
+      {
+        uint64_t expected = position;
+        if (__builtin_expect(mf_atomic_compare_exchange_u64_weak_relaxed(
+                                 &ring->header->producer.position, &expected,
+                                 position + (uint64_t)launch_count),
+                             1)) {
+          break;
+        }
+        position = expected;
+      }
+    }
+    for (index = 0; index < launch_count; ++index) {
+      const uint64_t published_position = position + (uint64_t)index;
+      mf_ring_descriptor_v1* slot = &ring->descriptors[published_position & (uint64_t)mask];
+      const mf_client_launch_request_v1* l = &launches[index];
+      slot->opcode = MF_RING_OPCODE_LAUNCH;
+      slot->flags = l->flags;
+      slot->request_id = l->request_id;
+      slot->target_id = l->module_id;
+      slot->arguments[0] = l->module_generation;
+      slot->arguments[1] = l->kernel_id;
+      slot->arguments[2] = l->argument_block_id;
+      slot->arguments[3] = l->argument_block_generation;
+      mf_atomic_store_u64_release(&slot->sequence, published_position + UINT64_C(1));
+    }
+    mf_atomic_thread_fence_seq_cst();
+    mf_client_ring_wake_post_seq_cst(&ring->header->wait.consumer_wait_state,
+                                     &ring->header->wait.consumer_wake_sequence,
+                                     &ring->header->wait.consumer_doorbell_count);
+    return MF_SHARED_SUCCESS;
+  }
 }
 
 mf_shared_status_v1 mf_client_submit_event_record_v1(mf_client_ring_v1* ring, uint64_t request_id,

@@ -720,6 +720,77 @@ static int run_batch_consume_test(void) {
   return 0;
 }
 
+static int run_launch_batch_submission_test(void) {
+  const mf_registry_view_id_v1 view_id = {UINT64_C(0x501), UINT64_C(0x502)};
+  mf_client_ring_v1 ring;
+  mf_client_launch_request_v1 launches[4];
+  mf_ring_descriptor_v1 consumed[4];
+  uint32_t count = UINT32_C(0);
+  uint32_t i = UINT32_C(0);
+
+  if (mf_client_ring_create_v1(UINT32_C(4), view_id, UINT64_C(503), UINT64_C(504), &ring) !=
+      MF_SHARED_SUCCESS) {
+    return 1;
+  }
+  for (i = 0; i < UINT32_C(4); ++i) {
+    launches[i].request_id = UINT64_C(100) + (uint64_t)i;
+    launches[i].module_id = UINT64_C(10) + (uint64_t)i;
+    launches[i].module_generation = UINT64_C(1);
+    launches[i].kernel_id = UINT64_C(1);
+    launches[i].argument_block_id = UINT64_C(20) + (uint64_t)i;
+    launches[i].argument_block_generation = UINT64_C(2);
+    launches[i].flags = UINT32_C(0);
+    launches[i].reserved = UINT32_C(0);
+  }
+  /* Reject non-zero reserved field atomically before touching ring. */
+  launches[2].reserved = UINT32_C(1);
+  if (mf_client_submit_launch_batch_v1(&ring, launches, UINT32_C(4)) != MF_SHARED_INVALID_ARGUMENT) {
+    mf_client_ring_close_v1(&ring);
+    return 2;
+  }
+  launches[2].reserved = UINT32_C(0);
+  /* Reject zero argument_block_id atomically before touching ring. */
+  launches[3].argument_block_id = UINT64_C(0);
+  if (mf_client_submit_launch_batch_v1(&ring, launches, UINT32_C(4)) != MF_SHARED_INVALID_ARGUMENT) {
+    mf_client_ring_close_v1(&ring);
+    return 3;
+  }
+  launches[3].argument_block_id = UINT64_C(23);
+  /* Single-element batch fast path. */
+  if (mf_client_submit_launch_batch_v1(&ring, &launches[0], UINT32_C(1)) != MF_SHARED_SUCCESS) {
+    mf_client_ring_close_v1(&ring);
+    return 4;
+  }
+  /* Remaining 3 fit cleanly; a 4th batch must return WOULD_BLOCK without partial publish. */
+  if (mf_client_submit_launch_batch_v1(&ring, launches, UINT32_C(4)) != MF_SHARED_WOULD_BLOCK) {
+    mf_client_ring_close_v1(&ring);
+    return 5;
+  }
+  if (mf_client_submit_launch_batch_v1(&ring, &launches[1], UINT32_C(3)) != MF_SHARED_SUCCESS) {
+    mf_client_ring_close_v1(&ring);
+    return 6;
+  }
+  if (mf_client_ring_try_consume_batch_v1(&ring, consumed, UINT32_C(4), &count) !=
+          MF_SHARED_SUCCESS ||
+      count != UINT32_C(4)) {
+    mf_client_ring_close_v1(&ring);
+    return 7;
+  }
+  for (i = 0; i < UINT32_C(4); ++i) {
+    if (consumed[i].opcode != MF_RING_OPCODE_LAUNCH ||
+        consumed[i].request_id != UINT64_C(100) + (uint64_t)i ||
+        consumed[i].target_id != UINT64_C(10) + (uint64_t)i ||
+        consumed[i].arguments[0] != UINT64_C(1) || consumed[i].arguments[1] != UINT64_C(1) ||
+        consumed[i].arguments[2] != UINT64_C(20) + (uint64_t)i ||
+        consumed[i].arguments[3] != UINT64_C(2)) {
+      mf_client_ring_close_v1(&ring);
+      return 8;
+    }
+  }
+  mf_client_ring_close_v1(&ring);
+  return 0;
+}
+
 int main(void) {
   const mf_registry_view_id_v1 view_id = {UINT64_C(0x1234), UINT64_C(0x5678)};
   mf_client_ring_v1 ring;
@@ -731,7 +802,8 @@ int main(void) {
 
   if (run_argument_block_test() != 0 || run_copy_region_argument_test() != 0 ||
       run_copy_region_submission_test() != 0 || run_batch_submission_test() != 0 ||
-      run_batch_consume_test() != 0 || run_wrap_test() != 0 ||
+      run_batch_consume_test() != 0 || run_launch_batch_submission_test() != 0 ||
+      run_wrap_test() != 0 ||
       run_metadata_snapshot_test() != 0 || run_capacity_test() != 0 || run_mpmc_test() != 0 ||
       mf_client_ring_create_v1(UINT32_C(1024), view_id, UINT64_C(17), UINT64_C(3), &ring) !=
           MF_SHARED_SUCCESS) {
