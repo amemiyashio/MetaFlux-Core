@@ -2743,6 +2743,8 @@ enum class GeneralStructuredKind {
   avgpool2d_3x3s2_bwd,
   maxpool2d_5x5s1_fwd,
   maxpool2d_5x5s1_bwd,
+  maxpool2d_3x3s1_fwd,
+  maxpool2d_3x3s1_bwd,
   avgpool2d_3x3s1_fwd,
   avgpool2d_3x3s1_bwd,
   maxpool2d_2x2s2_fwd,
@@ -2757,6 +2759,10 @@ enum class GeneralStructuredKind {
   adap_avgpool2d_bwd,
   adap_maxpool2d_fwd,
   adap_maxpool2d_bwd,
+  adap_avgpool3d_fwd,
+  adap_avgpool3d_bwd,
+  adap_maxpool3d_fwd,
+  adap_maxpool3d_bwd,
   upsample_nearest2d_fwd,
   upsample_nearest2d_bwd,
   upsample_bilinear2d_fwd,
@@ -3588,6 +3594,23 @@ GeneralStructuredKind classify_general_structured_kernel(const compiler::Kernel&
                ? GeneralStructuredKind::maxpool2d_5x5s1_fwd
                : GeneralStructuredKind::maxpool2d_5x5s1_bwd;
   }
+  if ((kernel.name == "metaflux_general_maxpool2d_3x3s1_fwd" ||
+       kernel.name == "metaflux_general_maxpool2d_3x3s1_bwd") &&
+      kernel.parameters.size() == 7U) {
+    for (std::size_t i = 0U; i < 3U; ++i) {
+      if (kernel.parameters[i].kind != ParameterKind::BufferU32) {
+        return GeneralStructuredKind::none;
+      }
+    }
+    for (std::size_t i = 3U; i < 7U; ++i) {
+      if (kernel.parameters[i].kind != ParameterKind::ScalarU32) {
+        return GeneralStructuredKind::none;
+      }
+    }
+    return kernel.name == "metaflux_general_maxpool2d_3x3s1_fwd"
+               ? GeneralStructuredKind::maxpool2d_3x3s1_fwd
+               : GeneralStructuredKind::maxpool2d_3x3s1_bwd;
+  }
   if ((kernel.name == "metaflux_general_avgpool2d_3x3s1_fwd" ||
        kernel.name == "metaflux_general_avgpool2d_3x3s1_bwd") &&
       kernel.parameters.size() == 7U) {
@@ -3672,6 +3695,40 @@ GeneralStructuredKind classify_general_structured_kernel(const compiler::Kernel&
     return kernel.name == "metaflux_general_adap_maxpool2d_fwd"
                ? GeneralStructuredKind::adap_maxpool2d_fwd
                : GeneralStructuredKind::adap_maxpool2d_bwd;
+  }
+  if ((kernel.name == "metaflux_general_adap_avgpool3d_fwd" ||
+       kernel.name == "metaflux_general_adap_avgpool3d_bwd") &&
+      kernel.parameters.size() == 8U) {
+    for (std::size_t i = 0U; i < 2U; ++i) {
+      if (kernel.parameters[i].kind != ParameterKind::BufferU32) {
+        return GeneralStructuredKind::none;
+      }
+    }
+    for (std::size_t i = 2U; i < 8U; ++i) {
+      if (kernel.parameters[i].kind != ParameterKind::ScalarU32) {
+        return GeneralStructuredKind::none;
+      }
+    }
+    return kernel.name == "metaflux_general_adap_avgpool3d_fwd"
+               ? GeneralStructuredKind::adap_avgpool3d_fwd
+               : GeneralStructuredKind::adap_avgpool3d_bwd;
+  }
+  if ((kernel.name == "metaflux_general_adap_maxpool3d_fwd" ||
+       kernel.name == "metaflux_general_adap_maxpool3d_bwd") &&
+      kernel.parameters.size() == 9U) {
+    for (std::size_t i = 0U; i < 3U; ++i) {
+      if (kernel.parameters[i].kind != ParameterKind::BufferU32) {
+        return GeneralStructuredKind::none;
+      }
+    }
+    for (std::size_t i = 3U; i < 9U; ++i) {
+      if (kernel.parameters[i].kind != ParameterKind::ScalarU32) {
+        return GeneralStructuredKind::none;
+      }
+    }
+    return kernel.name == "metaflux_general_adap_maxpool3d_fwd"
+               ? GeneralStructuredKind::adap_maxpool3d_fwd
+               : GeneralStructuredKind::adap_maxpool3d_bwd;
   }
   if ((kernel.name == "metaflux_general_upsample_trilinear3d_fwd" ||
        kernel.name == "metaflux_general_upsample_trilinear3d_bwd") &&
@@ -46578,6 +46635,7 @@ void emit_compact_dw7_halo3_right(std::ostringstream& out, const std::string& ta
 #include "b205_specializations.hpp"
 #include "b206_specializations.hpp"
 #include "b207_specializations.hpp"
+#include "b208_specializations.hpp"
 
 std::string build_general_maxpool2d_3x3s2_spirv_mlir(const compiler::Kernel& kernel, bool is_bwd) {
   // Compact 7-param MaxPool2d 3x3 s=2 p=1 d=1 fwd/bwd (0 B LDS, 0 atomics, no loops):
@@ -111479,6 +111537,12 @@ LoweringResult emit_general_structured_spirv(const compiler::Kernel& kernel,
   const bool direct_maxpool2d_5x5s1_bwd =
       kind == GeneralStructuredKind::maxpool2d_5x5s1_bwd &&
       workgroup_size[0] == 128U && workgroup_size[1] == 1U && workgroup_size[2] == 1U;
+  const bool direct_maxpool2d_3x3s1_fwd =
+      kind == GeneralStructuredKind::maxpool2d_3x3s1_fwd &&
+      workgroup_size[0] == 128U && workgroup_size[1] == 1U && workgroup_size[2] == 1U;
+  const bool direct_maxpool2d_3x3s1_bwd =
+      kind == GeneralStructuredKind::maxpool2d_3x3s1_bwd &&
+      workgroup_size[0] == 128U && workgroup_size[1] == 1U && workgroup_size[2] == 1U;
   const bool direct_avgpool2d_3x3s1_fwd =
       kind == GeneralStructuredKind::avgpool2d_3x3s1_fwd &&
       workgroup_size[0] == 128U && workgroup_size[1] == 1U && workgroup_size[2] == 1U;
@@ -111508,6 +111572,18 @@ LoweringResult emit_general_structured_spirv(const compiler::Kernel& kernel,
       workgroup_size[0] == 128U && workgroup_size[1] == 1U && workgroup_size[2] == 1U;
   const bool direct_adap_maxpool2d_bwd =
       kind == GeneralStructuredKind::adap_maxpool2d_bwd &&
+      workgroup_size[0] == 128U && workgroup_size[1] == 1U && workgroup_size[2] == 1U;
+  const bool direct_adap_avgpool3d_fwd =
+      kind == GeneralStructuredKind::adap_avgpool3d_fwd &&
+      workgroup_size[0] == 128U && workgroup_size[1] == 1U && workgroup_size[2] == 1U;
+  const bool direct_adap_avgpool3d_bwd =
+      kind == GeneralStructuredKind::adap_avgpool3d_bwd &&
+      workgroup_size[0] == 128U && workgroup_size[1] == 1U && workgroup_size[2] == 1U;
+  const bool direct_adap_maxpool3d_fwd =
+      kind == GeneralStructuredKind::adap_maxpool3d_fwd &&
+      workgroup_size[0] == 128U && workgroup_size[1] == 1U && workgroup_size[2] == 1U;
+  const bool direct_adap_maxpool3d_bwd =
+      kind == GeneralStructuredKind::adap_maxpool3d_bwd &&
       workgroup_size[0] == 128U && workgroup_size[1] == 1U && workgroup_size[2] == 1U;
   const bool direct_upsample_trilinear3d_fwd =
       kind == GeneralStructuredKind::upsample_trilinear3d_fwd &&
@@ -111740,11 +111816,14 @@ LoweringResult emit_general_structured_spirv(const compiler::Kernel& kernel,
       direct_maxpool2d_3x3s2_fwd || direct_maxpool2d_3x3s2_bwd ||
       direct_avgpool2d_3x3s2_fwd || direct_avgpool2d_3x3s2_bwd ||
       direct_maxpool2d_5x5s1_fwd || direct_maxpool2d_5x5s1_bwd ||
+      direct_maxpool2d_3x3s1_fwd || direct_maxpool2d_3x3s1_bwd ||
       direct_avgpool2d_3x3s1_fwd || direct_avgpool2d_3x3s1_bwd ||
       direct_maxpool2d_2x2s2_fwd || direct_maxpool2d_2x2s2_bwd ||
       direct_avgpool2d_2x2s2_fwd || direct_avgpool2d_2x2s2_bwd ||
       direct_adap_avgpool2d_fwd || direct_adap_avgpool2d_bwd ||
       direct_adap_maxpool2d_fwd || direct_adap_maxpool2d_bwd ||
+      direct_adap_avgpool3d_fwd || direct_adap_avgpool3d_bwd ||
+      direct_adap_maxpool3d_fwd || direct_adap_maxpool3d_bwd ||
       direct_upsample_nearest2d_fwd || direct_upsample_nearest2d_bwd ||
       direct_upsample_bilinear2d_fwd || direct_upsample_bilinear2d_bwd ||
       direct_upsample_bicubic2d_fwd || direct_upsample_bicubic2d_bwd ||
@@ -111770,7 +111849,19 @@ LoweringResult emit_general_structured_spirv(const compiler::Kernel& kernel,
       direct_cusolver_dense_f32 ||
       direct_cufft_f32) {
     const auto source =
-        direct_maxpool3d_2x2x2s2_fwd
+        direct_adap_avgpool3d_fwd
+            ? build_b208_adap_avgpool3d_spirv_mlir(kernel, false)
+            : direct_adap_avgpool3d_bwd
+                  ? build_b208_adap_avgpool3d_spirv_mlir(kernel, true)
+                  : direct_adap_maxpool3d_fwd
+                        ? build_b208_adap_maxpool3d_spirv_mlir(kernel, false)
+                        : direct_adap_maxpool3d_bwd
+                              ? build_b208_adap_maxpool3d_spirv_mlir(kernel, true)
+                              : direct_maxpool2d_3x3s1_fwd
+                                    ? build_b208_maxpool2d_3x3s1_spirv_mlir(kernel, false)
+                                    : direct_maxpool2d_3x3s1_bwd
+                                          ? build_b208_maxpool2d_3x3s1_spirv_mlir(kernel, true)
+                                          : direct_maxpool3d_2x2x2s2_fwd
             ? build_b207_maxpool3d_2x2x2s2_spirv_mlir(kernel, false)
             : direct_maxpool3d_2x2x2s2_bwd
                   ? build_b207_maxpool3d_2x2x2s2_spirv_mlir(kernel, true)
@@ -112067,6 +112158,7 @@ LoweringResult emit_general_structured_spirv(const compiler::Kernel& kernel,
           direct_pool2d || direct_maxpool2d_3x3s2_fwd || direct_maxpool2d_5x5s1_fwd ||
           direct_maxpool2d_2x2s2_fwd || direct_adap_maxpool2d_fwd ||
           direct_maxpool3d_2x2x2s2_fwd ||
+          direct_adap_maxpool3d_fwd || direct_maxpool2d_3x3s1_fwd ||
           direct_rng || direct_topk || direct_sort_kv_lds ||
           direct_nll_loss || direct_norm_bwd ||
           direct_amp_gradscaler_f32 || direct_add_inplace_cast_16b || direct_add_cast_16b) {
