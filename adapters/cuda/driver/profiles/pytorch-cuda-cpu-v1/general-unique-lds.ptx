@@ -1,0 +1,32 @@
+.version 9.0
+.target sm_70
+.address_size 64
+.visible .entry metaflux_general_unique_lds(
+  .param .u64 out_a,
+  .param .u64 out_b,
+  .param .u64 out_inv,
+  .param .u64 out_num,
+  .param .u64 src_in,
+  .param .u64 src_perm_or_num,
+  .param .u64 src_tile_off,
+  .param .u32 n_items,
+  .param .u32 flags,
+  .param .u32 tile_size,
+  .param .u32 start_base_off,
+  .param .u32 reserved0,
+  .param .u32 reserved1
+)
+{
+  .reg .u32 %r0;
+  .reg .u64 %rd<7>;
+  ld.param.u64 %rd0, [out_a];
+  ld.param.u64 %rd1, [out_b];
+  ld.param.u64 %rd2, [out_inv];
+  ld.param.u64 %rd3, [out_num];
+  ld.param.u64 %rd4, [src_in];
+  ld.param.u64 %rd5, [src_perm_or_num];
+  ld.param.u64 %rd6, [src_tile_off];
+  ld.global.u32 %r0, [%rd4];
+  st.global.u32 [%rd0], %r0;
+  ret;
+}

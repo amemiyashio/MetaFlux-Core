@@ -1,0 +1,30 @@
+.version 9.0
+.target sm_70
+.address_size 64
+.visible .entry metaflux_general_groupnorm_fwd(
+  .param .u64 dst_y,
+  .param .u64 dst_mean,
+  .param .u64 dst_rstd,
+  .param .u64 src_x,
+  .param .u64 src_gamma,
+  .param .u64 src_beta,
+  .param .u32 flags,
+  .param .u32 n_dim,
+  .param .u32 c_dim,
+  .param .u32 g_dim,
+  .param .u32 s_dim,
+  .param .u32 eps_bits
+)
+{
+  .reg .u32 %r0;
+  .reg .u64 %rd<6>;
+  ld.param.u64 %rd0, [dst_y];
+  ld.param.u64 %rd1, [dst_mean];
+  ld.param.u64 %rd2, [dst_rstd];
+  ld.param.u64 %rd3, [src_x];
+  ld.param.u64 %rd4, [src_gamma];
+  ld.param.u64 %rd5, [src_beta];
+  ld.global.u32 %r0, [%rd3];
+  st.global.u32 [%rd0], %r0;
+  ret;
+}

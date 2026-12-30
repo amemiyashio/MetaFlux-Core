@@ -790,7 +790,8 @@ static inline uint64_t mf_arg_fast_fp(const mf_cuda_add_argument_block* block,
                                       uint32_t module_index) {
   const uint32_t n = block->header.entry_count;
   uint64_t f = ((uint64_t)module_index << 48U) ^ block->header.total_size ^
-               (block->header.reserved[0] << 16U);
+               ((uint64_t)block->header.flags << 40U) ^ (block->header.reserved[0] << 16U) ^
+               (block->header.reserved[1] * UINT64_C(0x9e3779b97f4a7c15));
   if (n > UINT32_C(0)) {
     f ^= (block->entries[0].object_id * UINT64_C(0x9e3779b97f4a7c15)) ^
          (block->entries[0].value << 3U) ^ ((uint64_t)block->entries[0].flags << 32U);

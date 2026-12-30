@@ -353,6 +353,7 @@ typedef struct mf_subphase_step {
   uint32_t in_elem_size;
   uint32_t grid_x;
   uint32_t grid_y;
+  uint32_t grid_z;
   uint32_t block_x;
   uint64_t ptrs[12];
   uint32_t buf_elems[12];
