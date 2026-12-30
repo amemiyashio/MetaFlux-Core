@@ -8,6 +8,9 @@
 #include <fstream>
 #include <sstream>
 #include <iomanip>
+#if defined(__linux__)
+#include <unistd.h>
+#endif
 
 namespace metaflux::platform::vulkan_uni {
 namespace {
@@ -800,6 +803,7 @@ std::string UniDevice::pipeline_cache_path() const {
 }
 
 void UniDevice::load_pipeline_cache() noexcept {
+  initial_pipeline_cache_size_ = 0U;
   try {
     std::vector<std::uint8_t> initial_data;
     const std::string path = pipeline_cache_path();
@@ -826,6 +830,15 @@ void UniDevice::load_pipeline_cache() noexcept {
       info.initialDataSize = 0U;
       info.pInitialData = nullptr;
       (void)ddisp_.create_pipeline_cache(device_, &info, nullptr, &pipeline_cache_);
+      initial_data.clear();
+    }
+    if (pipeline_cache_ != VK_NULL_HANDLE && !initial_data.empty() &&
+        ddisp_.get_pipeline_cache_data != nullptr) {
+      std::size_t loaded_size = 0U;
+      if (ddisp_.get_pipeline_cache_data(device_, pipeline_cache_, &loaded_size, nullptr) ==
+          VK_SUCCESS) {
+        initial_pipeline_cache_size_ = loaded_size;
+      }
     }
   } catch (...) {
     VkPipelineCacheCreateInfo info{};
@@ -851,6 +864,11 @@ void UniDevice::save_pipeline_cache() noexcept {
         data_size == 0U || data_size > static_cast<std::size_t>(64 * 1024 * 1024)) {
       return;
     }
+    // Skip re-serializing and rewriting the multi-MB cache blob when no new shader
+    // binaries were added beyond the already-persisted cache snapshot.
+    if (initial_pipeline_cache_size_ > 0U && data_size <= initial_pipeline_cache_size_) {
+      return;
+    }
     std::vector<std::uint8_t> data(data_size);
     if (ddisp_.get_pipeline_cache_data(device_, pipeline_cache_, &data_size, data.data()) !=
         VK_SUCCESS) {
@@ -862,7 +880,15 @@ void UniDevice::save_pipeline_cache() noexcept {
     if (ec) {
       return;
     }
-    const std::filesystem::path tmp = target.string() + ".tmp";
+    static std::atomic<std::uint64_t> save_seq{1U};
+    const std::uint64_t seq = save_seq.fetch_add(1U, std::memory_order_relaxed);
+#if defined(__linux__)
+    const auto pid_tag = static_cast<unsigned long long>(::getpid());
+#else
+    const unsigned long long pid_tag = 0ULL;
+#endif
+    const std::filesystem::path tmp =
+        target.string() + ".tmp." + std::to_string(pid_tag) + "." + std::to_string(seq);
     {
       std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
       if (!out.is_open()) {
@@ -871,6 +897,7 @@ void UniDevice::save_pipeline_cache() noexcept {
       out.write(reinterpret_cast<const char*>(data.data()),
                 static_cast<std::streamsize>(data_size));
       if (!out.good()) {
+        std::filesystem::remove(tmp, ec);
         return;
       }
     }

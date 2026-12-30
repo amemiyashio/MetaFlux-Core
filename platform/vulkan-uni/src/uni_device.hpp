@@ -166,6 +166,7 @@ private:
   std::mutex transfer_mutex_;
 
   VkPipelineCache pipeline_cache_ = VK_NULL_HANDLE;
+  std::size_t initial_pipeline_cache_size_ = 0U;
   std::atomic<bool> pipeline_cache_dirty_{false};
 
   VkPipelineLayout bda_layout_ = VK_NULL_HANDLE;
