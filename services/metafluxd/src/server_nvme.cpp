@@ -804,6 +804,9 @@ bool NvmeTierSupervisor::put_tensor_ordered(std::uint64_t incarnation, std::uint
               if (last.ptr == f.precomp_data && last.stored_bytes == f.precomp_bytes) {
                 chunk_mode = last.mode;
                 last.ptr = nullptr;
+              } else if (f.precomp_bytes >= sizeof(nvme_codec::Header)) {
+                chunk_mode = static_cast<const std::uint8_t*>(
+                    f.precomp_data)[offsetof(nvme_codec::Header, mode)];
               }
             }
           } else if (!(c == 0U && f.precomp_attempted) &&
@@ -1052,6 +1055,9 @@ bool NvmeTierSupervisor::put_tensor_ordered(std::uint64_t incarnation, std::uint
           if (last.ptr == precomp_data && last.stored_bytes == precomp_bytes) {
             chunk_mode = last.mode;
             last.ptr = nullptr;
+          } else if (precomp_bytes >= sizeof(nvme_codec::Header)) {
+            chunk_mode = static_cast<const std::uint8_t*>(
+                precomp_data)[offsetof(nvme_codec::Header, mode)];
           }
         }
       } else if (use_pipelined_comp && next_comp_active && next_comp_chunk_idx == chunk_idx) {

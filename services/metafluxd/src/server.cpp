@@ -37,17 +37,18 @@ Session::Session(UniqueFd peer, ucred credentials, std::shared_ptr<CpuExecutionE
          std::numeric_limits<std::uint64_t>::max() / UINT64_C(8))
             ? std::numeric_limits<std::uint64_t>::max()
             : (nvme_policy_.l2_budget_bytes * UINT64_C(8));
-    // Co-scale L2SlabPool with NvmeSpiller (2 GiB + 512 MiB L2 headroom) so draining a full
+    // Co-scale L2SlabPool with NvmeSpiller (spill cap + 512 MiB L2 headroom) so draining a full
     // async spill burst never trims and re-imports slabs (prevents l2_pool_misses spikes).
+    const std::uint64_t default_spill_cap = NvmeSpiller::default_max_queued_spill_bytes();
     const std::uint64_t pool_floor =
         (nvme_async_spill_enabled_ &&
          nvme_policy_.l2_budget_bytes >= UINT64_C(256) * UINT64_C(1024) * UINT64_C(1024))
-            ? (NvmeSpiller::kMaxQueuedSpillBytes + UINT64_C(512) * UINT64_C(1024) * UINT64_C(1024))
+            ? (default_spill_cap + UINT64_C(512) * UINT64_C(1024) * UINT64_C(1024))
             : UINT64_C(0);
     const std::uint64_t pool_cap = std::clamp<std::uint64_t>(
         std::max<std::uint64_t>(oct_l2, pool_floor),
         UINT64_C(128) * UINT64_C(1024) * UINT64_C(1024),
-        UINT64_C(2560) * UINT64_C(1024) * UINT64_C(1024));
+        UINT64_C(4608) * UINT64_C(1024) * UINT64_C(1024));
     const std::size_t pool_entries =
         (pool_cap > UINT64_C(1024) * UINT64_C(1024) * UINT64_C(1024)) ? std::size_t{512U}
                                                                       : std::size_t{256U};
@@ -94,12 +95,17 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
   last_launch_writes_host_memory_ = false;
   consecutive_cold_tier_allocs_ = 0U;
   consecutive_cold_h2d_copies_ = 0U;
-  pending_post_launch_prefetch_.valid = false;
-  pending_post_launch_prefetch_.cur_target_count = 0U;
-  pending_post_launch_prefetch_.prev_anchor = 0U;
-  pending_post_launch_prefetch_.cur_anchor = 0U;
-  pending_post_launch_prefetch_.group_sig = 0U;
-  pending_post_launch_prefetch_.deferred_refs.clear();
+  if (__builtin_expect(pending_post_launch_prefetch_.valid ||
+                           pending_post_launch_prefetch_.cur_target_count != 0U ||
+                           !pending_post_launch_prefetch_.deferred_refs.empty(),
+                       0)) {
+    pending_post_launch_prefetch_.valid = false;
+    pending_post_launch_prefetch_.cur_target_count = 0U;
+    pending_post_launch_prefetch_.prev_anchor = 0U;
+    pending_post_launch_prefetch_.cur_anchor = 0U;
+    pending_post_launch_prefetch_.group_sig = 0U;
+    pending_post_launch_prefetch_.deferred_refs.clear();
+  }
   Object* module = nullptr;
   Object* argument_block = nullptr;
   if (resolve(command.target_id, command.arguments[0], ObjectKind::kModule, module) !=
@@ -113,9 +119,7 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
   if (command.arguments[1] != MF_KERNEL_PRIMARY_ENTRY_ID) {
     return MF_SHARED_INVALID_ARGUMENT;
   }
-  if (__builtin_expect(daemon_async_launch_ && !trace_execution_ &&
-                           argument_block->cached_launch != nullptr,
-                       1)) {
+  if (__builtin_expect(daemon_async_launch_ && argument_block->cached_launch != nullptr, 1)) {
     const CachedLaunchPlan& plan = *argument_block->cached_launch;
     if (__builtin_expect(plan.mutation_epoch == objects_mutation_epoch_ &&
                              plan.module == module &&
@@ -139,13 +143,16 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
           }
         }
       }
+      if (__builtin_expect(cached_stop_token_.stop_requested(), 0)) {
+        return MF_SHARED_STALE_HANDLE;
+      }
       last_launch_writes_host_memory_ = plan.writes_host_memory;
       for (std::uint8_t i = 0U; i < plan.pin_count; ++i) {
         ++plan.pin_objects[i]->tier_pin_count;
         out_pinned_ids.push_back(plan.pin_ids[i]);
       }
       const auto result = runtime_session_.launch_async(
-          *module->runtime_kernel, plan.arguments, plan.dimensions, process_stop_token(),
+          *module->runtime_kernel, plan.arguments, plan.dimensions, std::stop_token{},
           backend::LaunchMode::Async);
       memory_active = result.memory_active;
       if (__builtin_expect(result.ok() && result.async_ticket != 0U, 1)) {
@@ -153,6 +160,10 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
         gpu_batch_dirty_ = true;
         ++tier_stats_.async_launches;
         ++unflushed_async_launches_;
+        if (__builtin_expect(trace_execution_, 0)) {
+          emit_execution_trace(result.backend, result.executor_name, command,
+                               module->kernel_operation);
+        }
         return MF_SHARED_SUCCESS;
       }
       unpin_launch_objects(out_pinned_ids);
@@ -870,13 +881,16 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
   // and after indirect PhysicalStorageBuffer64 accesses without splitting the cmdbuf.
   const backend::LaunchMode async_mode =
       has_bda_table ? backend::LaunchMode::AsyncBarrierAll : backend::LaunchMode::Async;
+  if (try_async && __builtin_expect(cached_stop_token_.stop_requested(), 0)) {
+    return MF_SHARED_STALE_HANDLE;
+  }
   const auto result =
       try_async
           ? (launch_bda_patches_.empty()
                  ? runtime_session_.launch_async(*module->runtime_kernel, arguments, dimensions,
-                                                 process_stop_token(), async_mode)
+                                                 std::stop_token{}, async_mode)
                  : runtime_session_.launch_async_with_bda_table(
-                       *module->runtime_kernel, arguments, dimensions, process_stop_token(),
+                       *module->runtime_kernel, arguments, dimensions, std::stop_token{},
                        launch_bda_patches_, async_mode))
           : runtime_session_.launch(*module->runtime_kernel, arguments, dimensions,
                                     process_stop_token());
@@ -1051,21 +1065,14 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
     }
   }
   if (result.ok() && trace_execution_) {
-    const char* trace=result.backend==runtime::BackendKind::AmdgpuRdna3KfdDirect
-        ? "MF_AMDGPU_RDNA3_KFD_DIRECT_EXECUTION"
-        : result.backend==runtime::BackendKind::Vulkan ? "MF_VULKAN_EXECUTION"
-        : result.backend==runtime::BackendKind::Plugin ? "MF_PLUGIN_EXECUTION" : "MF_CPU_EXECUTION";
-    const std::string executor=result.backend==runtime::BackendKind::Cpu
-        ? std::string(" executor=")+result.executor_name : std::string{};
-    std::fprintf(stderr,"%s pid=%ld session=%llu request=%llu module=%llu generation=%llu operation=%u%s status=complete\n",
-        trace,static_cast<long>(credentials_.pid),
-        static_cast<unsigned long long>(process_session_id_),
-        static_cast<unsigned long long>(command.request_id),
-        static_cast<unsigned long long>(command.target_id),
-        static_cast<unsigned long long>(command.arguments[0]),module->kernel_operation,executor.c_str());
+    emit_execution_trace(result.backend, result.executor_name, command, module->kernel_operation);
   }
-  if (!result.ok() && !result.diagnostic.empty())
+  if (!result.ok() && !result.diagnostic.empty()) {
+    if (trace_execution_) {
+      flush_trace_buffer();
+    }
     std::cerr<<"metafluxd: runtime launch failed diagnostic="<<result.diagnostic<<'\n';
+  }
   return result.status;
 }
 

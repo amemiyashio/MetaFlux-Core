@@ -906,6 +906,9 @@ struct SpillSlot final {
   bool detached_comp = false;
   bool precomp_ready = false;
   bool precomp_attempted = false;
+  bool discard_on_done = false;
+  bool erase_on_discard = false;
+  std::atomic<bool> discard_requested{false};
   const void* raw_src_ptr = nullptr;
   L2SlabPool::Entry entry;
   AnonymousHostSlab comp_slab;
@@ -945,6 +948,21 @@ public:
   static_assert((kSlotHashCap & (kSlotHashCap - 1U)) == 0U && kSlotHashCap >= kMaxSlots * 2U);
   static constexpr std::uint64_t kMaxQueuedSpillBytes =
       UINT64_C(2048) * UINT64_C(1024) * UINT64_C(1024);
+  [[nodiscard]] static std::uint64_t default_max_queued_spill_bytes() noexcept {
+    const long pages = sysconf(_SC_PHYS_PAGES);
+    const long page_size = sysconf(_SC_PAGE_SIZE);
+    if (pages > 0 && page_size > 0) {
+      const std::uint64_t total_ram =
+          static_cast<std::uint64_t>(pages) * static_cast<std::uint64_t>(page_size);
+      constexpr std::uint64_t kMiB = UINT64_C(1024) * UINT64_C(1024);
+      if (total_ram >= UINT64_C(28) * UINT64_C(1024) * kMiB) {
+        return UINT64_C(4096) * kMiB;
+      }
+      return std::clamp<std::uint64_t>(total_ram / UINT64_C(8), UINT64_C(256) * kMiB,
+                                       kMaxQueuedSpillBytes);
+    }
+    return kMaxQueuedSpillBytes;
+  }
   static constexpr std::size_t kWorkerCount = 6U;
   static constexpr std::size_t kCompWorkerCount = 4U;
 
@@ -1072,6 +1090,16 @@ public:
     return reclaim_object(object_id, generation, out_entry, out_wrote_ok, false, borrowed,
                           before_wait, before_wait_ctx, nullptr, out_comp_data);
   }
+  [[nodiscard]] bool has_pending_discards() const noexcept {
+    return pending_discards_.load(std::memory_order_acquire) > 0U;
+  }
+  void drain_pending_discards() noexcept;
+  [[nodiscard]] bool cancel_or_discard(std::uint64_t object_id, std::uint32_t generation,
+                                       bool already_spilled_on_nvme,
+                                       AnonymousHostSlab* borrowed_l2_slab,
+                                       L2SlabPool::Entry& out_entry,
+                                       AnonymousHostSlab& out_comp_slab, bool& out_wrote_ok,
+                                       bool& out_deferred_erase) noexcept;
 
 private:
   void worker_loop() noexcept;
@@ -1101,6 +1129,7 @@ private:
   std::atomic<std::size_t> completed_slots_{0U};
   std::atomic<std::size_t> detached_entry_count_{0U};
   std::atomic<std::size_t> comp_in_flight_{0U};
+  std::atomic<std::size_t> pending_discards_{0U};
   std::atomic<std::uint64_t> active_bytes_{0U};
   std::atomic<std::uint64_t> registered_bytes_{0U};
   std::atomic<std::uint64_t> wait_ns_{0U};
@@ -1259,6 +1288,9 @@ private:
     s.detached_comp = false;
     s.precomp_ready = false;
     s.precomp_attempted = false;
+    s.discard_on_done = false;
+    s.erase_on_discard = false;
+    s.discard_requested.store(false, std::memory_order_relaxed);
     s.raw_src_ptr = nullptr;
     s.comp_slab.reset();
   }
@@ -1926,6 +1958,10 @@ private:
       objects_mutation_epoch_ = 1U;
     }
   }
+  void flush_trace_buffer() noexcept;
+  void emit_execution_trace(runtime::BackendKind backend, const std::string& executor_name,
+                            const mf_ring_descriptor_v1& command,
+                            std::uint32_t kernel_operation) noexcept;
   [[nodiscard]] mf_shared_status_v1 retire_completed_gpu_launches(bool wait_all) noexcept;
   [[nodiscard]] bool retire_oldest_in_flight_launch() noexcept;
   void synchronize_in_flight_launches() noexcept;
@@ -2071,6 +2107,7 @@ private:
   bool process_registered_ = false;
   bool observer_ = false;
   bool trace_execution_ = false;
+  std::string trace_buf_;
   bool terminate_after_response_ = false;
   std::uint64_t negotiated_capabilities_ = 0;
   UniqueFd host_address_space_;

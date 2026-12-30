@@ -3202,6 +3202,7 @@ static void test_batch121_l3_markov_sort_l1_hot_read_h2d_coalesce_and_inline_zer
       setenv("METAFLUX_NVME_TIER_L1_MIB", "1", 1);
       setenv("METAFLUX_NVME_TIER_L2_MIB", "8", 1);
       setenv("METAFLUX_NVME_TIER_MIN_KIB", "64", 1);
+      setenv("METAFLUX_NVME_MAX_SPILL_MIB", "1", 1);
       setenv("METAFLUX_NVME_CALIBRATE", "0", 1);
       execl(daemon_bin.c_str(), daemon_bin.c_str(), "--socket", sock.c_str(),
             "--nvme-auto", "--nvme-dir", store.c_str(), "--nvme-cache-dir", cache.c_str(),
@@ -8120,6 +8121,176 @@ static void test_batch163_zero_dma_queued_evict_routing(
       "  [ok] batch163 zero-DMA / kQueued invalidate routing to l3_prefetch_queued_evicts passed\n");
 }
 
+static void test_batch209_nonblocking_spill_cancel_discard_and_buffered_trace(
+    const std::string& daemon_bin, const std::string& dir, const std::string& cache) {
+  static constexpr char kAddU32PtxB209[] =
+      ".version 9.0\n"
+      ".target sm_70\n"
+      ".address_size 64\n"
+      ".visible .entry add_u32(\n"
+      "  .param .u64 destination,\n"
+      "  .param .u64 left,\n"
+      "  .param .u64 right,\n"
+      "  .param .u32 count\n"
+      ")\n"
+      "{\n"
+      "  .reg .pred %p;\n"
+      "  .reg .b32 %r<10>;\n"
+      "  .reg .b64 %rd<10>;\n"
+      "  ld.param.u64 %rd0, [destination];\n"
+      "  ld.param.u64 %rd1, [left];\n"
+      "  ld.param.u64 %rd2, [right];\n"
+      "  ld.param.u32 %r0, [count];\n"
+      "  mov.u32 %r1, %tid.x;\n"
+      "  mov.u32 %r2, %ctaid.x;\n"
+      "  mov.u32 %r3, %ntid.x;\n"
+      "  mad.lo.u32 %r4, %r2, %r3, %r1;\n"
+      "  setp.ge.u32 %p, %r4, %r0;\n"
+      "  @%p bra done;\n"
+      "  mul.wide.u32 %rd3, %r4, 4;\n"
+      "  add.u64 %rd4, %rd0, %rd3;\n"
+      "  add.u64 %rd5, %rd1, %rd3;\n"
+      "  add.u64 %rd6, %rd2, %rd3;\n"
+      "  ld.global.u32 %r5, [%rd5];\n"
+      "  ld.global.u32 %r6, [%rd6];\n"
+      "  add.u32 %r7, %r5, %r6;\n"
+      "  st.global.u32 [%rd4], %r7;\n"
+      "done:\n"
+      "  ret;\n"
+      "}\n";
+
+  const std::string store = dir + "/b209_cancel_store";
+  const std::string sock =
+      "/tmp/mf_nvme_b209_cancel_" + std::to_string(static_cast<long>(getpid())) + ".sock";
+  const std::string log_path = dir + "/daemon_b209_cancel.log";
+  unlink(sock.c_str());
+
+  pid_t pid = fork();
+  assert(pid >= 0);
+  if (pid == 0) {
+    (void)prctl(PR_SET_PDEATHSIG, SIGTERM);
+    int lfd = open(log_path.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    if (lfd >= 0) {
+      dup2(lfd, STDERR_FILENO);
+      close(lfd);
+    }
+    setenv("METAFLUX_CPU_EXECUTION_MODE", "interpreter", 1);
+    setenv("METAFLUX_TRACE_EXECUTION", "1", 1);
+    setenv("METAFLUX_NVME_TIER_L1_MIB", "1", 1);
+    setenv("METAFLUX_NVME_TIER_L2_MIB", "64", 1);
+    setenv("METAFLUX_NVME_TIER_MIN_KIB", "64", 1);
+    setenv("METAFLUX_NVME_MAX_ACTIVE_WRITERS", "1", 1);
+    setenv("METAFLUX_NVME_MAX_SPILL_MIB", "256", 1);
+    setenv("METAFLUX_NVME_CALIBRATE", "0", 1);
+    setenv("METAFLUX_NVME_COMPRESS", "1", 1);
+    execl(daemon_bin.c_str(), daemon_bin.c_str(), "--socket", sock.c_str(),
+          "--nvme-auto", "--nvme-dir", store.c_str(), "--nvme-cache-dir", cache.c_str(),
+          static_cast<char*>(nullptr));
+    _exit(127);
+  }
+
+#ifdef PR_SET_PTRACER
+  (void)prctl(PR_SET_PTRACER, static_cast<unsigned long>(pid), 0, 0, 0);
+#endif
+
+  {
+    WireClient client;
+    client.connect_and_register(sock);
+    auto art = client.register_ptx_artifact(kAddU32PtxB209, sizeof(kAddU32PtxB209) - 1U);
+    auto mod = client.load_module(art.first, art.second);
+
+    constexpr size_t kInitial = 12U;
+    constexpr size_t kKeep = 4U;
+    constexpr size_t kSlabBytes = 16U * 1024U * 1024U;
+    constexpr uint32_t kElemCount = 16U;
+    auto tmp_buf = client.alloc_device(4096U);
+
+    std::vector<uint32_t> host_buf(kSlabBytes / sizeof(uint32_t), 0U);
+    std::vector<std::pair<uint64_t, uint64_t>> weights(kInitial);
+    for (size_t i = 0U; i < kInitial; ++i) {
+      weights[i] = client.alloc_device(kSlabBytes);
+      const uint32_t base = static_cast<uint32_t>(0x20900000U + i * 1024U);
+      for (size_t j = 0U; j < host_buf.size(); ++j) {
+        host_buf[j] = base + static_cast<uint32_t>(j & 0xFFU);
+      }
+      assert(client.direct_copy(weights[i].first, weights[i].second,
+                                reinterpret_cast<uintptr_t>(host_buf.data()), 0U, kSlabBytes,
+                                true) == kStatusSuccess);
+    }
+
+    // Immediately free W[4..11] while background spills are in kCompQueued / kCompressing /
+    // kQueued / kWriting; cancel_or_discard() must complete non-blockingly with zero leak.
+    std::vector<uint64_t> free_reqs;
+    free_reqs.reserve(kInitial - kKeep);
+    for (size_t i = kKeep; i < kInitial; ++i) {
+      free_reqs.push_back(client.submit_free_async(weights[i].first, weights[i].second));
+    }
+    for (uint64_t req_id : free_reqs) {
+      RingDescriptor c = client.comp.consume();
+      assert(c.request_id == req_id);
+      assert(static_cast<int32_t>(c.arguments[0]) == kStatusSuccess);
+    }
+
+    // Immediately reuse freed object slots with new generations and verify zero key collision.
+    std::vector<std::pair<uint64_t, uint64_t>> repl(kKeep);
+    for (size_t i = 0U; i < kKeep; ++i) {
+      repl[i] = client.alloc_device(kSlabBytes);
+      const uint32_t base = static_cast<uint32_t>(0x20980000U + i * 1024U);
+      for (size_t j = 0U; j < host_buf.size(); ++j) {
+        host_buf[j] = base + static_cast<uint32_t>(j & 0xFFU);
+      }
+      assert(client.direct_copy(repl[i].first, repl[i].second,
+                                reinterpret_cast<uintptr_t>(host_buf.data()), 0U, kSlabBytes,
+                                true) == kStatusSuccess);
+    }
+
+    // Exercise launches (with METAFLUX_TRACE_EXECUTION=1 buffered trace) and verify survivors
+    // and replacement tensors stay bit-exact.
+    for (size_t i = 0U; i < kKeep; ++i) {
+      auto ab = client.register_add_arg_block(tmp_buf, weights[i], repl[i], kElemCount);
+      client.launch_kernel(mod, ab);
+      client.release_arg_block(ab.first, ab.second);
+      std::fill(host_buf.begin(), host_buf.begin() + kElemCount, 0U);
+      assert(client.direct_copy(tmp_buf.first, tmp_buf.second,
+                                reinterpret_cast<uintptr_t>(host_buf.data()), 0U,
+                                kElemCount * sizeof(uint32_t), false) == kStatusSuccess);
+      const uint32_t expected0 =
+          static_cast<uint32_t>(0x20900000U + i * 1024U) +
+          static_cast<uint32_t>(0x20980000U + i * 1024U);
+      assert(host_buf[0] == expected0);
+      assert(host_buf[kElemCount - 1U] == expected0 + 2U * (kElemCount - 1U));
+    }
+
+    for (size_t i = 0U; i < kKeep; ++i) {
+      client.free_device(weights[i].first, weights[i].second);
+      client.free_device(repl[i].first, repl[i].second);
+    }
+    client.free_device(tmp_buf.first, tmp_buf.second);
+    client.unload_module(mod.first, mod.second);
+    client.release_artifact(art.first, art.second);
+    client.close_all();
+  }
+
+  kill(pid, SIGTERM);
+  int st = 0;
+  assert(waitpid(pid, &st, 0) == pid);
+  assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+  unlink(sock.c_str());
+
+  const std::string log_text = read_file_text(log_path);
+  assert(log_text.find("nvme-kvstore entries=0 live-bytes=0") != std::string::npos);
+  size_t trace_hits = 0U;
+  for (size_t pos = 0U;
+       (pos = log_text.find("EXECUTION pid=", pos)) != std::string::npos;
+       pos += 14U) {
+    ++trace_hits;
+  }
+  assert(trace_hits >= 4U);
+  std::printf(
+      "  [ok] batch209 non-blocking spill cancel_or_discard + buffered trace passed (traces=%zu)\n",
+      trace_hits);
+}
+
 int main(int argc, char** argv) {
   assert(argc >= 2);
   const std::string daemon_bin = argv[1];
@@ -8293,6 +8464,9 @@ int main(int argc, char** argv) {
 
   /* 29. Verify Batch 163 zero-DMA skip_dma / kQueued invalidate routing to queued_evicts. */
   test_batch163_zero_dma_queued_evict_routing(daemon_bin, dir, cache);
+
+  /* 30. Verify Batch 209 non-blocking NvmeSpiller::cancel_or_discard + buffered trace flush. */
+  test_batch209_nonblocking_spill_cancel_discard_and_buffered_trace(daemon_bin, dir, cache);
 
   std::error_code ec;
   fs::remove_all(dir, ec);

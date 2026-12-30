@@ -1113,7 +1113,7 @@ void NvmeSpiller::start(NvmeTierSupervisor* supervisor, std::uint64_t incarnatio
   max_active_writers_ =
       parse_nvme_concurrency_env("METAFLUX_NVME_MAX_ACTIVE_WRITERS", kWorkerCount, kWorkerCount);
   max_queued_spill_bytes_ = parse_nvme_mib_env("METAFLUX_NVME_MAX_SPILL_MIB",
-                                               kMaxQueuedSpillBytes, UINT64_C(1),
+                                               default_max_queued_spill_bytes(), UINT64_C(1),
                                                UINT64_C(4096));
   last_read_ns_ = last_read_ns;
   prefetch_in_flight_ = prefetch_in_flight;
@@ -1202,6 +1202,9 @@ void NvmeSpiller::clear_remaining_slots() noexcept {
     slot.detached_comp = false;
     slot.precomp_ready = false;
     slot.precomp_attempted = false;
+    slot.discard_on_done = false;
+    slot.erase_on_discard = false;
+    slot.discard_requested.store(false, std::memory_order_relaxed);
     slot.raw_src_ptr = nullptr;
   }
   detached_entries_.clear();
@@ -1209,6 +1212,7 @@ void NvmeSpiller::clear_remaining_slots() noexcept {
   completed_slots_.store(0U, std::memory_order_release);
   detached_entry_count_.store(0U, std::memory_order_release);
   comp_in_flight_.store(0U, std::memory_order_release);
+  pending_discards_.store(0U, std::memory_order_release);
   active_bytes_.store(0U, std::memory_order_release);
   registered_bytes_.store(0U, std::memory_order_release);
   comp_queued_count_ = 0U;
@@ -1322,6 +1326,9 @@ bool NvmeSpiller::enqueue(std::uint64_t object_id, std::uint32_t generation,
     slot.detached_comp = use_stage1_detach;
     slot.precomp_ready = false;
     slot.precomp_attempted = false;
+    slot.discard_on_done = false;
+    slot.erase_on_discard = false;
+    slot.discard_requested.store(false, std::memory_order_relaxed);
     slot.raw_src_ptr = entry.slab.data();
     slot.comp_slab.reset();
     if (use_stage1_detach && prealloc_comp_slab != nullptr && prealloc_comp_slab->valid()) {
@@ -1403,6 +1410,9 @@ bool NvmeSpiller::enqueue_writeback(std::uint64_t object_id, std::uint32_t gener
     slot.logical_bytes = logical_bytes;
     slot.enqueue_seq = ++next_seq_;
     slot.borrowed = true;
+    slot.discard_on_done = false;
+    slot.erase_on_discard = false;
+    slot.discard_requested.store(false, std::memory_order_relaxed);
     slot.raw_src_ptr = raw_src_ptr;
     slot.entry.reset();
     clear_bitmap_bit(empty_bitmap_, free_idx);
@@ -1818,6 +1828,127 @@ bool NvmeSpiller::wait_borrowed_complete(std::uint64_t object_id, std::uint32_t 
   return true;
 }
 
+void NvmeSpiller::drain_pending_discards() noexcept {
+  if (pending_discards_.load(std::memory_order_acquire) == 0U) {
+    return;
+  }
+  std::unique_lock<std::mutex> lock(mu_);
+  if (pending_discards_.load(std::memory_order_acquire) == 0U) {
+    return;
+  }
+  ++session_waiters_;
+  cv_session_.wait(lock, [this]() {
+    return stop_ || pending_discards_.load(std::memory_order_acquire) == 0U;
+  });
+  --session_waiters_;
+}
+
+bool NvmeSpiller::cancel_or_discard(std::uint64_t object_id, std::uint32_t generation,
+                                    bool already_spilled_on_nvme,
+                                    AnonymousHostSlab* borrowed_l2_slab,
+                                    L2SlabPool::Entry& out_entry,
+                                    AnonymousHostSlab& out_comp_slab, bool& out_wrote_ok,
+                                    bool& out_deferred_erase) noexcept {
+  out_entry.reset();
+  out_comp_slab.reset();
+  out_wrote_ok = false;
+  out_deferred_erase = false;
+  if (active_slots_.load(std::memory_order_acquire) == 0U) {
+    return false;
+  }
+  bool wake_reserve = false;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    const std::size_t idx = slot_hash_find_locked(object_id, generation);
+    if (idx >= max_slots_) {
+      return false;
+    }
+    SpillSlot& s = slots_[idx];
+    if (s.state == SpillState::kCompQueued) {
+      const std::uint64_t freed_bytes = s.logical_bytes;
+      out_entry = std::move(s.entry);
+      out_comp_slab = std::move(s.comp_slab);
+      release_slot_to_empty_locked(idx);
+      if (comp_queued_count_ > 0U) {
+        --comp_queued_count_;
+      }
+      comp_in_flight_.fetch_sub(1U, std::memory_order_release);
+      release_pending_bytes_locked(freed_bytes);
+      shrink_high_water_locked();
+      release_active_bytes_locked(freed_bytes);
+      active_slots_.fetch_sub(1U, std::memory_order_release);
+      return true;
+    }
+    if (s.state == SpillState::kQueued) {
+      const std::uint64_t freed_bytes = s.logical_bytes;
+      if (!s.borrowed) {
+        out_entry = std::move(s.entry);
+        out_comp_slab = std::move(s.comp_slab);
+      }
+      release_slot_to_empty_locked(idx);
+      if (queued_count_ > 0U) {
+        --queued_count_;
+      }
+      release_pending_bytes_locked(freed_bytes);
+      shrink_high_water_locked();
+      release_active_bytes_locked(freed_bytes);
+      active_slots_.fetch_sub(1U, std::memory_order_release);
+      return true;
+    }
+    if (s.state == SpillState::kCompressing) {
+      if (!s.discard_on_done) {
+        s.discard_on_done = true;
+        pending_discards_.fetch_add(1U, std::memory_order_release);
+      }
+      s.erase_on_discard = s.erase_on_discard || already_spilled_on_nvme;
+      s.discard_requested.store(true, std::memory_order_release);
+      out_deferred_erase = true;
+      return true;
+    }
+    if (s.state == SpillState::kWriting) {
+      if (s.borrowed) {
+        if (borrowed_l2_slab == nullptr || !borrowed_l2_slab->valid() ||
+            borrowed_l2_slab->data() != s.raw_src_ptr) {
+          return false;
+        }
+        s.registered_bytes = 0U;
+        s.entry.reset();
+        s.entry.slab = std::move(*borrowed_l2_slab);
+        s.borrowed = false;
+      }
+      if (!s.discard_on_done) {
+        s.discard_on_done = true;
+        pending_discards_.fetch_add(1U, std::memory_order_release);
+      }
+      s.erase_on_discard = s.erase_on_discard || already_spilled_on_nvme;
+      s.discard_requested.store(true, std::memory_order_release);
+      out_deferred_erase = true;
+      wake_reserve = true;
+    } else {
+      // kDone or kFailed: reap immediately with 0 wait.
+      const std::uint64_t freed_bytes = s.logical_bytes;
+      out_wrote_ok = (s.state == SpillState::kDone);
+      if (!s.borrowed) {
+        out_entry = std::move(s.entry);
+        out_comp_slab = std::move(s.comp_slab);
+      }
+      release_slot_to_empty_locked(idx);
+      shrink_high_water_locked();
+      release_active_bytes_locked(freed_bytes);
+      completed_slots_.fetch_sub(1U, std::memory_order_release);
+      active_slots_.fetch_sub(1U, std::memory_order_release);
+      return true;
+    }
+  }
+  if (wake_reserve) {
+    {
+      std::lock_guard<std::mutex> rlock(reserve_mu_);
+    }
+    reserve_cv_.notify_all();
+  }
+  return true;
+}
+
 void NvmeSpiller::comp_worker_loop() noexcept {
   for (;;) {
     std::size_t chosen = kMaxSlots;
@@ -1861,60 +1992,103 @@ void NvmeSpiller::comp_worker_loop() noexcept {
     }
     // mu_ strictly UNLOCKED: compress directly into unregistered comp_buf (or raw copy fallback)
     // so the registered 2 MiB hugepage slab returns to Session in ~1.5 ms with 0 session-thread copy!
-    if (!comp_buf.valid()) {
-      (void)comp_buf.allocate(logical_bytes, /*huge_align=*/false);
-    }
     bool precomp_ok = false;
     std::uint32_t comp_bytes = 0U;
-    if (comp_buf.valid() && src_ptr != nullptr && logical_bytes > 0U) {
-      if (supervisor_ != nullptr && supervisor_->compress_enabled() &&
-          supervisor_->compress_chunk_into(src_ptr, logical_bytes, comp_buf.data(),
-                                           comp_buf.mapped_size(), comp_bytes)) {
-        precomp_ok = true;
-      } else {
-        std::memcpy(comp_buf.data(), src_ptr, static_cast<std::size_t>(logical_bytes));
-        precomp_ok = false;
-        comp_bytes = 0U;
+    if (!slots_[chosen].discard_requested.load(std::memory_order_acquire)) {
+      if (!comp_buf.valid()) {
+        (void)comp_buf.allocate(logical_bytes, /*huge_align=*/false);
+      }
+      if (comp_buf.valid() && src_ptr != nullptr && logical_bytes > 0U) {
+        if (supervisor_ != nullptr && supervisor_->compress_enabled() &&
+            supervisor_->compress_chunk_into(src_ptr, logical_bytes, comp_buf.data(),
+                                             comp_buf.mapped_size(), comp_bytes)) {
+          precomp_ok = true;
+        } else {
+          std::memcpy(comp_buf.data(), src_ptr, static_cast<std::size_t>(logical_bytes));
+          precomp_ok = false;
+          comp_bytes = 0U;
+        }
       }
     }
     std::size_t new_queued = 0U;
     bool notify_session = false;
+    bool discarded = false;
     {
-      std::lock_guard<std::mutex> lock(mu_);
-      if (compressing_count_ > 0U) {
-        --compressing_count_;
-      }
+      std::unique_lock<std::mutex> lock(mu_);
       SpillSlot& slot = slots_[chosen];
-      if (comp_buf.valid()) {
+      if (slot.discard_on_done) {
+        discarded = true;
+        const bool need_erase = slot.erase_on_discard;
+        const std::uint64_t disc_obj_id = slot.object_id;
+        const std::uint32_t disc_obj_gen = slot.object_generation;
         slot.comp_slab = std::move(comp_buf);
-        slot.comp_bytes = comp_bytes;
-        slot.precomp_ready = precomp_ok;
+        slot.comp_bytes = 0U;
+        slot.precomp_ready = false;
         slot.precomp_attempted = true;
-        slot.raw_src_ptr = slot.comp_slab.data();
-        release_registered_bytes_locked(slot.registered_bytes);
-        slot.registered_bytes = 0U;
-        // Move registered {slab, device_buffer} to detached_entries_ (never runs ~DeviceBuffer here!).
-        try {
-          detached_entries_.push_back(std::move(slot.entry));
-          detached_entry_count_.store(detached_entries_.size(), std::memory_order_release);
-        } catch (...) {
-          // OOM pushing vector: keep entry attached on slot until completion.
+        slot.raw_src_ptr = nullptr;
+        if (slot.entry.slab.valid() || slot.entry.device_buffer.valid()) {
+          release_registered_bytes_locked(slot.registered_bytes);
+          slot.registered_bytes = 0U;
+          try {
+            detached_entries_.push_back(std::move(slot.entry));
+            detached_entry_count_.store(detached_entries_.size(), std::memory_order_release);
+          } catch (...) {
+            // Leave on slot.entry; reap_completed_spills() recycles it on session thread.
+          }
+        }
+        if (need_erase && supervisor_ != nullptr) {
+          lock.unlock();
+          supervisor_->erase_tensor(incarnation_, session_id_, disc_obj_id, disc_obj_gen,
+                                    logical_bytes);
+          lock.lock();
+        }
+        if (compressing_count_ > 0U) {
+          --compressing_count_;
+        }
+        slot.state = SpillState::kFailed;
+        set_bitmap_bit(done_bitmap_, chosen);
+        release_pending_bytes_locked(logical_bytes);
+        comp_in_flight_.fetch_sub(1U, std::memory_order_release);
+        completed_slots_.fetch_add(1U, std::memory_order_release);
+        pending_discards_.fetch_sub(1U, std::memory_order_release);
+        notify_session = (session_waiters_ > 0U);
+      } else {
+        if (compressing_count_ > 0U) {
+          --compressing_count_;
+        }
+        if (comp_buf.valid()) {
+          slot.comp_slab = std::move(comp_buf);
+          slot.comp_bytes = comp_bytes;
+          slot.precomp_ready = precomp_ok;
+          slot.precomp_attempted = true;
+          slot.raw_src_ptr = slot.comp_slab.data();
+          release_registered_bytes_locked(slot.registered_bytes);
+          slot.registered_bytes = 0U;
+          // Move registered {slab, device_buffer} to detached_entries_ (never runs ~DeviceBuffer here!).
+          try {
+            detached_entries_.push_back(std::move(slot.entry));
+            detached_entry_count_.store(detached_entries_.size(), std::memory_order_release);
+          } catch (...) {
+            // OOM pushing vector: keep entry attached on slot until completion.
+            slot.detached_comp = false;
+          }
+        } else {
           slot.detached_comp = false;
         }
-      } else {
-        slot.detached_comp = false;
+        slot.state = SpillState::kQueued;
+        set_bitmap_bit(queued_bitmap_, chosen);
+        ++queued_count_;
+        new_queued = queued_count_;
+        comp_in_flight_.fetch_sub(1U, std::memory_order_release);
+        notify_session = (session_waiters_ > 0U);
       }
-      slot.state = SpillState::kQueued;
-      set_bitmap_bit(queued_bitmap_, chosen);
-      ++queued_count_;
-      new_queued = queued_count_;
-      comp_in_flight_.fetch_sub(1U, std::memory_order_release);
-      notify_session = (session_waiters_ > 0U);
     }
-    if (new_queued >= 2U) {
-      cv_worker_.notify_all();
-    } else {
-      cv_worker_.notify_one();
+    if (!discarded) {
+      if (new_queued >= 2U) {
+        cv_worker_.notify_all();
+      } else {
+        cv_worker_.notify_one();
+      }
     }
     if (notify_session) {
       cv_session_.notify_all();
@@ -2047,12 +2221,13 @@ void NvmeSpiller::worker_loop() noexcept {
       my_seq = next_dispatch_seq_++;
     }
     // Compress chunk 0 in FULL PARALLEL across all 6 writer threads BEFORE waiting on reserve_mu_
-    // (skip when Stage-1 compressor already pre-compressed or attempted this slot!).
+    // (skip when Stage-1 compressor already pre-compressed or attempted this slot, or discarded!).
     std::uint32_t precomp_bytes = slot_precomp_ready ? slot_comp_bytes : 0U;
     const void* precomp_ptr = slot_precomp_ready ? src_ptr : nullptr;
     bool precomp_attempted = slot_precomp_attempted;
     if (!slot_precomp_ready && !slot_precomp_attempted && supervisor_ != nullptr &&
-        src_ptr != nullptr && logical_bytes > 0U && supervisor_->compress_enabled()) {
+        src_ptr != nullptr && logical_bytes > 0U && supervisor_->compress_enabled() &&
+        !slots_[chosen].discard_requested.load(std::memory_order_acquire)) {
       const std::uint64_t precomp_len =
           std::min<std::uint64_t>(logical_bytes, NvmeTierSupervisor::kTensorChunkBytes);
       precomp_ptr = supervisor_->try_compress_chunk(src_ptr, precomp_len, precomp_bytes);
@@ -2060,11 +2235,15 @@ void NvmeSpiller::worker_loop() noexcept {
     }
     // Serialize Phase 1 LBA reservation strictly by my_seq with ZERO locks held across
     // put_tensor_ordered(): on_reserved_cb advances next_reserve_seq_ right before Phase 2 DMA!
+    bool skipped_put = false;
     {
       std::unique_lock<std::mutex> rlock(reserve_mu_);
-      reserve_cv_.wait(rlock, [this, my_seq]() {
+      reserve_cv_.wait(rlock, [this, my_seq, chosen]() {
         if (next_reserve_seq_ != my_seq) {
           return false;
+        }
+        if (slots_[chosen].discard_requested.load(std::memory_order_acquire)) {
+          return true;
         }
         // Recompute DMA cap from live atomics so threads woken after demand_read_waiter
         // drops or spill_waiter activates never stall on a stale allowed_dma_writers_.
@@ -2120,28 +2299,51 @@ void NvmeSpiller::worker_loop() noexcept {
         dma_cap = std::max<std::size_t>(std::size_t{1U}, dma_cap);
         return dma_active_ < dma_cap;
       });
-      ++dma_active_;
+      if (slots_[chosen].discard_requested.load(std::memory_order_acquire)) {
+        ++next_reserve_seq_;
+        skipped_put = true;
+      } else {
+        ++dma_active_;
+      }
+    }
+    if (skipped_put) {
+      reserve_cv_.notify_all();
     }
     // Both mu_ and reserve_mu_ are strictly UNLOCKED across NVMe write DMA (zero lock nesting).
     bool ok = false;
     std::uint32_t stored_bytes = 0U;
-    const std::uint64_t write_t0 = monotonic_time_ns();
-    {
-      NvmeSpillerDmaGuard dma_guard{&reserve_mu_, &reserve_cv_, &dma_active_};
-      NvmeSpillerReserveGuard reserve_guard{&reserve_mu_, &reserve_cv_, &next_reserve_seq_, false};
-      ok = (supervisor_ != nullptr && src_ptr != nullptr && logical_bytes > 0U) &&
-           supervisor_->put_tensor_ordered(incarnation_, session_id_, obj_id, obj_gen, src_ptr,
-                                           logical_bytes, &nvme_spiller_on_reserved_cb,
-                                           &reserve_guard, precomp_ptr, precomp_bytes,
-                                           &stored_bytes, precomp_attempted);
+    if (!skipped_put) {
+      const std::uint64_t write_t0 = monotonic_time_ns();
+      {
+        NvmeSpillerDmaGuard dma_guard{&reserve_mu_, &reserve_cv_, &dma_active_};
+        NvmeSpillerReserveGuard reserve_guard{&reserve_mu_, &reserve_cv_, &next_reserve_seq_,
+                                              false};
+        ok = (supervisor_ != nullptr && src_ptr != nullptr && logical_bytes > 0U) &&
+             supervisor_->put_tensor_ordered(incarnation_, session_id_, obj_id, obj_gen, src_ptr,
+                                             logical_bytes, &nvme_spiller_on_reserved_cb,
+                                             &reserve_guard, precomp_ptr, precomp_bytes,
+                                             &stored_bytes, precomp_attempted);
+      }
+      write_ns_.fetch_add(monotonic_time_ns() - write_t0, std::memory_order_relaxed);
     }
-    write_ns_.fetch_add(monotonic_time_ns() - write_t0, std::memory_order_relaxed);
     std::size_t remaining_queued = 0U;
     bool notify_session = false;
     {
-      std::lock_guard<std::mutex> lock(mu_);
-      slots_[chosen].stored_bytes = ok ? stored_bytes : 0U;
-      slots_[chosen].state = ok ? SpillState::kDone : SpillState::kFailed;
+      std::unique_lock<std::mutex> lock(mu_);
+      if (slots_[chosen].discard_on_done) {
+        const bool need_erase = ok || slots_[chosen].erase_on_discard;
+        if (need_erase && supervisor_ != nullptr) {
+          lock.unlock();
+          supervisor_->erase_tensor(incarnation_, session_id_, obj_id, obj_gen, logical_bytes);
+          lock.lock();
+        }
+        slots_[chosen].stored_bytes = 0U;
+        slots_[chosen].state = SpillState::kFailed;
+        pending_discards_.fetch_sub(1U, std::memory_order_release);
+      } else {
+        slots_[chosen].stored_bytes = ok ? stored_bytes : 0U;
+        slots_[chosen].state = ok ? SpillState::kDone : SpillState::kFailed;
+      }
       set_bitmap_bit(done_bitmap_, chosen);
       if (writing_count_ > 0U) {
         --writing_count_;
@@ -2164,6 +2366,7 @@ void NvmeSpiller::worker_loop() noexcept {
 
 Session::~Session() {
   synchronize_in_flight_launches();
+  flush_trace_buffer();
   shutdown_spiller();
   shutdown_prefetcher();
   if (process_registered_) {
@@ -2866,7 +3069,9 @@ bool Session::ensure_l2_gpu_registered(Object& obj) noexcept {
   constexpr std::uint64_t kHugeL2MinBudget = UINT64_C(64) * UINT64_C(1024) * UINT64_C(1024);
   const bool want_huge_reg = (nvme_policy_.l2_budget_bytes >= kHugeL2MinBudget) &&
                              (obj.l2_host_slab.mapped_size() >= kHugeSlabMinBytes);
-  if (want_huge_reg && !obj.l2_host_slab.is_huge_aligned()) {
+  // Never move/recycle obj.l2_host_slab while NvmeSpiller holds a borrowed raw pointer to it;
+  // fall through to in-place register_l2_slab() instead so background compression stays safe.
+  if (want_huge_reg && !obj.l2_host_slab.is_huge_aligned() && !obj.nvme_spill_in_flight) {
     L2SlabPool::Entry reg_entry;
     if (acquire_l2_entry(obj.logical_byte_size, reg_entry, /*prefer_registered=*/true,
                          /*register_now=*/true) &&
@@ -4999,12 +5204,13 @@ void Session::apply_completed_spill(CompletedSpill& cs, bool* out_any_failed) no
       track_l2_enter(obj);
     }
   } else if (!cs.was_borrowed) {
-    if (cs.detached_comp) {
+    if (cs.entry.slab.valid() || cs.entry.device_buffer.valid()) {
+      recycle_l2_entry(std::move(cs.entry));
+    }
+    if (cs.comp_slab.valid()) {
       L2SlabPool::Entry unreg_rec;
       unreg_rec.slab = std::move(cs.comp_slab);
       recycle_l2_entry(std::move(unreg_rec));
-    } else {
-      recycle_l2_entry(std::move(cs.entry));
     }
   }
 }
@@ -6431,7 +6637,9 @@ mf_shared_status_v1 Session::add_mapped_object(ObjectKind kind, std::uint32_t ac
     stored->generation =
         static_cast<std::uint64_t>(metaflux::backend::SlotTable<std::unique_ptr<Object>>::decode_generation(handle));
     mapped_memory_bytes_ += mapping_size;
-    bump_objects_mutation_epoch();
+    if (kind != ObjectKind::kArgumentBlock && kind != ObjectKind::kArtifact) {
+      bump_objects_mutation_epoch();
+    }
     out_id = stored->id;
     out_generation = stored->generation;
     return MF_SHARED_SUCCESS;
@@ -6525,9 +6733,41 @@ mf_shared_status_v1 Session::release_object(std::uint64_t id, std::uint64_t gene
     }
     invalidate_object_prefetch(object->id, static_cast<std::uint32_t>(object->generation),
                                /*trigger_cooldown=*/false);
+    bool deferred_nvme_erase = false;
     if (object->nvme_spill_in_flight) {
       bool wrote_ok = false;
-      if (object->memory_tier == MemoryTier::kL2ZeroCopy) {
+      L2SlabPool::Entry reclaimed_entry;
+      AnonymousHostSlab reclaimed_comp_slab;
+      AnonymousHostSlab* borrowed_slab =
+          (object->memory_tier == MemoryTier::kL2ZeroCopy && object->l2_host_slab.valid())
+              ? &object->l2_host_slab
+              : nullptr;
+      const bool already_on_nvme = object->nvme_spilled && !object->nvme_zero_backed;
+      if (nvme_spiller_.cancel_or_discard(object->id,
+                                          static_cast<std::uint32_t>(object->generation),
+                                          already_on_nvme, borrowed_slab, reclaimed_entry,
+                                          reclaimed_comp_slab, wrote_ok, deferred_nvme_erase)) {
+        object->nvme_spill_in_flight = false;
+        if (wrote_ok) {
+          object->nvme_spilled = true;
+          object->nvme_zero_backed = false;
+          ++tier_stats_.l3_spills;
+          ++tier_stats_.async_spills;
+        }
+        if (reclaimed_entry.slab.valid() || reclaimed_entry.device_buffer.valid()) {
+          recycle_l2_entry(std::move(reclaimed_entry));
+        }
+        if (reclaimed_comp_slab.valid()) {
+          L2SlabPool::Entry unreg_rec;
+          unreg_rec.slab = std::move(reclaimed_comp_slab);
+          recycle_l2_entry(std::move(unreg_rec));
+        }
+        if (deferred_nvme_erase && object->memory_tier == MemoryTier::kL2ZeroCopy) {
+          // Slab ownership moved to NvmeSpiller while kWriting finishes; unregister
+          // VK_EXT_external_memory_host strictly on session thread now.
+          object->device_buffer.reset();
+        }
+      } else if (object->memory_tier == MemoryTier::kL2ZeroCopy) {
         if (nvme_spiller_.wait_borrowed_complete(
                 object->id, static_cast<std::uint32_t>(object->generation), wrote_ok,
                 &Session::flush_gpu_before_nvme_wait, this)) {
@@ -6541,27 +6781,19 @@ mf_shared_status_v1 Session::release_object(std::uint64_t id, std::uint64_t gene
           reap_completed_spills();
         }
       } else {
-        L2SlabPool::Entry reclaimed_entry;
-        if (nvme_spiller_.cancel_and_reclaim(object->id,
-                                             static_cast<std::uint32_t>(object->generation),
-                                             reclaimed_entry, wrote_ok,
-                                             &Session::flush_gpu_before_nvme_wait, this)) {
-          object->nvme_spill_in_flight = false;
-          if (wrote_ok) {
-            object->nvme_spilled = true;
-            ++tier_stats_.l3_spills;
-            ++tier_stats_.async_spills;
-          }
-          recycle_l2_entry(std::move(reclaimed_entry));
-        } else {
-          reap_completed_spills();
-        }
+        reap_completed_spills();
       }
     }
-    erase_object_nvme(*object);
+    if (!deferred_nvme_erase) {
+      erase_object_nvme(*object);
+    }
     account_tier_release(*object);
     if (l3_used_bytes_ == 0U && l2_used_bytes_ == 0U) {
       has_large_tiered_objects_ = false;
+      if (nvme_spiller_.has_pending_discards()) {
+        nvme_spiller_.drain_pending_discards();
+        reap_completed_spills();
+      }
     }
     track_l1_exit(object);
     track_l2_exit(object);
@@ -6586,7 +6818,9 @@ mf_shared_status_v1 Session::release_object(std::uint64_t id, std::uint64_t gene
   retire_cdev_module(*object);
 #endif
   (void)objects_.erase(id);
-  bump_objects_mutation_epoch();
+  if (kind != ObjectKind::kArgumentBlock && kind != ObjectKind::kArtifact) {
+    bump_objects_mutation_epoch();
+  }
   return MF_SHARED_SUCCESS;
 }
 
@@ -7444,6 +7678,9 @@ mf_shared_status_v1 Session::process_command(const mf_ring_descriptor_v1& comman
     return MF_SHARED_SUCCESS;
   case MF_RING_OPCODE_QUEUE_SYNCHRONIZE:
   case MF_RING_OPCODE_QUEUE_CANCEL:
+    if (trace_execution_) {
+      flush_trace_buffer();
+    }
     result_generation = MF_CLIENT_QUEUE_GENERATION_V1;
     return command.target_id == MF_CLIENT_SUBMISSION_QUEUE_ID_V1 ? MF_SHARED_SUCCESS
                                                                  : MF_SHARED_STALE_HANDLE;
@@ -7710,10 +7947,74 @@ mf_shared_status_v1 Session::pump_once() noexcept {
   return submit_status;
 }
 
+void Session::flush_trace_buffer() noexcept {
+  if (trace_buf_.empty()) {
+    return;
+  }
+  (void)std::fwrite(trace_buf_.data(), 1U, trace_buf_.size(), stderr);
+  (void)std::fflush(stderr);
+  trace_buf_.clear();
+}
+
+void Session::emit_execution_trace(runtime::BackendKind backend,
+                                   const std::string& executor_name,
+                                   const mf_ring_descriptor_v1& command,
+                                   std::uint32_t kernel_operation) noexcept {
+  const char* trace =
+      backend == runtime::BackendKind::AmdgpuRdna3KfdDirect
+          ? "MF_AMDGPU_RDNA3_KFD_DIRECT_EXECUTION"
+          : backend == runtime::BackendKind::Vulkan
+                ? "MF_VULKAN_EXECUTION"
+                : backend == runtime::BackendKind::Plugin ? "MF_PLUGIN_EXECUTION"
+                                                          : "MF_CPU_EXECUTION";
+  char line[320];
+  int n = 0;
+  if (backend == runtime::BackendKind::Cpu) {
+    n = std::snprintf(
+        line, sizeof(line),
+        "%s pid=%ld session=%llu request=%llu module=%llu generation=%llu operation=%u executor=%s status=complete\n",
+        trace, static_cast<long>(credentials_.pid),
+        static_cast<unsigned long long>(process_session_id_),
+        static_cast<unsigned long long>(command.request_id),
+        static_cast<unsigned long long>(command.target_id),
+        static_cast<unsigned long long>(command.arguments[0]), kernel_operation,
+        executor_name.c_str());
+  } else {
+    n = std::snprintf(
+        line, sizeof(line),
+        "%s pid=%ld session=%llu request=%llu module=%llu generation=%llu operation=%u status=complete\n",
+        trace, static_cast<long>(credentials_.pid),
+        static_cast<unsigned long long>(process_session_id_),
+        static_cast<unsigned long long>(command.request_id),
+        static_cast<unsigned long long>(command.target_id),
+        static_cast<unsigned long long>(command.arguments[0]), kernel_operation);
+  }
+  if (n <= 0) {
+    return;
+  }
+  const std::size_t len = std::min<std::size_t>(static_cast<std::size_t>(n), sizeof(line) - 1U);
+  if (trace_buf_.capacity() == 0U) {
+    try {
+      trace_buf_.reserve(16384U);
+    } catch (...) {
+      (void)std::fwrite(line, 1U, len, stderr);
+      return;
+    }
+  }
+  if (trace_buf_.size() + len > 16384U) {
+    flush_trace_buffer();
+  }
+  try {
+    trace_buf_.append(line, len);
+  } catch (...) {
+    (void)std::fwrite(line, 1U, len, stderr);
+  }
+}
+
 std::uint32_t Session::pump_launch_burst(bool& fatal_error) noexcept {
   fatal_error = false;
   if (observer_ || pending_completion_.has_value() || deferred_ring_command_.has_value() ||
-      !daemon_async_launch_ || trace_execution_ || process_tombstoned() ||
+      !daemon_async_launch_ || process_tombstoned() ||
       in_flight_launches_.size() >= kMaxInFlightGpuLaunches) {
     return 0U;
   }
@@ -8105,6 +8406,7 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
   CdevDataPlaneWorker cdev_worker(*this);
 #endif
   std::uint32_t hot_ring_streak = 0U;
+  std::uint32_t hot_ctrl_streak = 0U;
   std::uint32_t idle_wait_rounds = 0U;
   std::uint32_t gpu_coalesce_rounds = 0U;
   std::uint32_t ctrl_poll_skip = 0U;
@@ -8114,7 +8416,11 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
   // Tighten session-thread futex timer slack so 20-100 us ring waits do not overshoot by ~50 us.
   (void)prctl(PR_SET_TIMERSLACK, 1000UL, 0UL, 0UL, 0UL);
 #endif
-  auto wait_ring_or_ctrl = [&](std::uint64_t wait_ns) noexcept -> bool {
+  auto wait_ring_or_ctrl = [&](std::uint64_t wait_ns, std::uint32_t ctrl_poll_mask = 7U,
+                               bool* out_ctrl_ready = nullptr) noexcept -> bool {
+    if (out_ctrl_ready != nullptr) {
+      *out_ctrl_ready = false;
+    }
     const std::uint64_t pos =
         __atomic_load_n(&submission_.header->consumer.position, __ATOMIC_RELAXED);
     const std::uint32_t mask = submission_.capacity - UINT32_C(1);
@@ -8146,14 +8452,19 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
           return true;
         }
       }
-      if ((round & 15U) == 0U && round < max_rounds) {
+      if (((round & ctrl_poll_mask) == 0U || round == max_rounds)) {
         pollfd ctrl_check{.fd = peer_.get(), .events = POLLIN, .revents = 0};
         int ready = -1;
         do {
           ready = poll(&ctrl_check, 1U, 0);
         } while (ready < 0 && errno == EINTR && shutdown_requested == 0);
-        if (ready != 0 ||
-            (coarse_deadline != 0U && monotonic_time_ns_coarse() >= coarse_deadline)) {
+        if (ready != 0) {
+          if (out_ctrl_ready != nullptr) {
+            *out_ctrl_ready = true;
+          }
+          return false;
+        }
+        if (coarse_deadline != 0U && monotonic_time_ns_coarse() >= coarse_deadline) {
           return false;
         }
       }
@@ -8222,6 +8533,11 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
                                ;
     if (gpu_batch_dirty_ && !pending_l2_flush_ && !tombstoned && !pending_completion_.has_value() &&
         in_flight_launches_.size() < kMaxInFlightGpuLaunches) {
+      const std::uint32_t l1_flush_target = burst_flush_target(burst_flushes_since_idle_);
+      const std::uint32_t ctrl_coalesce_limit =
+          (unflushed_l2_launches_ == 0U)
+              ? std::min<std::uint32_t>(l1_flush_target, UINT32_C(32))
+              : UINT32_C(8);
       int ctrl_ready = 0;
       pollfd ctrl_poll{.fd = peer_.get(), .events = POLLIN, .revents = 0};
       const bool check_ctrl_now =
@@ -8238,13 +8554,14 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
         }
       }
       const bool ctrl_pollin = (ctrl_ready > 0 && (ctrl_poll.revents & POLLIN) != 0);
-      if (ctrl_pollin && gpu_coalesce_rounds < 8U) {
+      if (ctrl_pollin && gpu_coalesce_rounds < ctrl_coalesce_limit) {
         ReceivedPacket packet;
         const PacketStatus packet_status = receive_packet(peer_.get(), 1U, packet);
         if (packet_status != PacketStatus::kOk || !handle_control_packet(std::move(packet))) {
           flush_gpu_batch_if_dirty();
           return;
         }
+        hot_ctrl_streak = 32U;
         if (!gpu_batch_dirty_) {
           last_async_flushes = tier_stats_.async_flushes;
           gpu_coalesce_rounds = 0U;
@@ -8255,7 +8572,7 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
         const int more_ready = poll(&more_ctrl, 1U, 0);
         if (more_ready > 0 && (more_ctrl.revents & POLLIN) != 0) {
           ctrl_recheck_pending = true;
-        } else if (can_ring_wait && !wait_ring_or_ctrl(UINT64_C(40000))) {
+        } else if (can_ring_wait && !wait_ring_or_ctrl(UINT64_C(40000), /*ctrl_poll_mask=*/1U)) {
           ctrl_recheck_pending = true;
         }
         ++gpu_coalesce_rounds;
@@ -8273,7 +8590,6 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
           nvme_tier_enabled_ && (nvme_policy_.l2_budget_bytes >= kLargeL2BudgetThresholdBytes) &&
           !pending_l2_flush_ && (unflushed_l2_launches_ < l2_flush_launch_limit(false)) &&
           (unflushed_l2_pinned_bytes_ < l2_coalesce_byte_limit);
-      const std::uint32_t l1_flush_target = burst_flush_target(burst_flushes_since_idle_);
       const bool allow_l1_coalesce_wait =
           !ctrl_pollin && in_flight_launches_.size() < kMaxInFlightGpuLaunches &&
           ((unflushed_l2_launches_ == 0U && unflushed_async_launches_ < l1_flush_target &&
@@ -8293,23 +8609,28 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
           }
         }
         const std::uint64_t coalesce_wait_ns = UINT64_C(40000);
-        if (wait_ring_or_ctrl(coalesce_wait_ns)) {
+        bool coalesce_ctrl_ready = false;
+        const std::uint32_t coalesce_ctrl_mask = (hot_ctrl_streak > 0U) ? UINT32_C(3) : UINT32_C(15);
+        if (wait_ring_or_ctrl(coalesce_wait_ns, coalesce_ctrl_mask, &coalesce_ctrl_ready)) {
           ++gpu_coalesce_rounds;
           continue;
         }
-        pollfd recheck{.fd = peer_.get(), .events = POLLIN, .revents = 0};
-        int recheck_ready = -1;
-        do {
-          recheck_ready = poll(&recheck, 1U, 0);
-        } while (recheck_ready < 0 && errno == EINTR && shutdown_requested == 0);
-        if (recheck_ready < 0 || (recheck.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
-          flush_gpu_batch_if_dirty();
-          return;
-        }
-        if (recheck_ready > 0 && (recheck.revents & POLLIN) != 0 && gpu_coalesce_rounds < 8U) {
-          ctrl_recheck_pending = true;
-          ++gpu_coalesce_rounds;
-          continue;
+        if (coalesce_ctrl_ready) {
+          pollfd recheck{.fd = peer_.get(), .events = POLLIN, .revents = 0};
+          int recheck_ready = -1;
+          do {
+            recheck_ready = poll(&recheck, 1U, 0);
+          } while (recheck_ready < 0 && errno == EINTR && shutdown_requested == 0);
+          if (recheck_ready < 0 || (recheck.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+            flush_gpu_batch_if_dirty();
+            return;
+          }
+          if (recheck_ready > 0 && (recheck.revents & POLLIN) != 0 &&
+              gpu_coalesce_rounds < ctrl_coalesce_limit) {
+            ctrl_recheck_pending = true;
+            ++gpu_coalesce_rounds;
+            continue;
+          }
         }
       }
     }
@@ -8363,11 +8684,14 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
       }
       if (hot_ctrl_ready == 0) {
         ++hot_ring_streak;
+        bool ctrl_arrived = false;
+        const std::uint32_t hot_ctrl_mask = (hot_ctrl_streak > 0U) ? UINT32_C(3) : UINT32_C(15);
         if (!has_in_flight) {
-          if (wait_ring_or_ctrl(UINT64_C(50000))) {
+          if (wait_ring_or_ctrl(UINT64_C(50000), hot_ctrl_mask, &ctrl_arrived)) {
             continue;
           }
-        } else if (wait_ring_or_ctrl(UINT64_C(10000)) || has_in_flight) {
+        } else if (wait_ring_or_ctrl(UINT64_C(10000), hot_ctrl_mask, &ctrl_arrived) ||
+                   (!ctrl_arrived && has_in_flight)) {
           continue;
         }
       }
@@ -8399,6 +8723,19 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
       if (tombstoned) {
         return;
       }
+      if (can_ring_wait && hot_ctrl_streak > 0U) {
+        // Avoid sleeping 100-500 us in ring futex wait during active control-socket bursts
+        // (e.g. empty_cache() cuMemFree/arg-block releases, storm_alloc, full_rope).
+        bool ctrl_arrived = false;
+        if (wait_ring_or_ctrl(UINT64_C(40000), /*ctrl_poll_mask=*/1U, &ctrl_arrived)) {
+          continue;
+        }
+        if (ctrl_arrived) {
+          --hot_ctrl_streak;
+          continue;
+        }
+        hot_ctrl_streak = 0U;
+      }
       // Wait on the submission ring so both hot bursts and active-window requests wake quickly
       // without a 2 ms poll blindspot, while keeping true long-idle CPU usage low.
       if (can_ring_wait) {
@@ -8416,6 +8753,7 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
     }
     if ((descriptor.revents & POLLIN) != 0) {
       idle_wait_rounds = 0U;
+      hot_ctrl_streak = 32U;
       ReceivedPacket packet;
       const PacketStatus packet_status = receive_packet(peer_.get(), 1U, packet);
       if (packet_status != PacketStatus::kOk || !handle_control_packet(std::move(packet))) {
