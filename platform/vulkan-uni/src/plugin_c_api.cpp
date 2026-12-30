@@ -2693,6 +2693,22 @@ extern "C" mf_backend_status_v1 mf_platform_vulkan_uni_submit_fast_v1(
                              out_timeline);
 }
 
+extern "C" mf_backend_status_v1 mf_platform_vulkan_uni_submit_fast_extra_buffers_v1(
+    void* resolved_queue, const void* resolved_pipeline,
+    const mf_vulkan_uni_fast_dispatch_v1* dispatch, const std::uint64_t* extra_vk_buffers,
+    std::uint32_t extra_vk_buffer_count, std::uint64_t* out_timeline) {
+  if (__builtin_expect(resolved_queue == nullptr || resolved_pipeline == nullptr ||
+                           dispatch == nullptr || dispatch->grid[0] == 0U ||
+                           dispatch->grid[1] == 0U || dispatch->grid[2] == 0U,
+                       0)) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  return static_cast<vu::UniQueue*>(resolved_queue)
+      ->record_dispatch_fast_extra_buffers(*static_cast<const vu::UniPipeline*>(resolved_pipeline),
+                                           *dispatch, extra_vk_buffers, extra_vk_buffer_count,
+                                           out_timeline);
+}
+
 extern "C" mf_backend_status_v1 mf_platform_vulkan_uni_submit_batch_fast_v1(
     void* resolved_queue, const mf_vulkan_uni_fast_batch_item_v1* items, std::uint32_t item_count,
     std::uint64_t* out_timelines) {

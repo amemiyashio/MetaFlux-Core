@@ -1597,7 +1597,8 @@ void UniQueue::end_batch_fast() noexcept { mutex_.unlock(); }
 
 mf_backend_status_v1 UniQueue::record_dispatch_fast_locked(
     const UniPipeline& pipeline, const mf_vulkan_uni_fast_dispatch_v1& dispatch,
-    std::uint64_t* out_timeline) noexcept {
+    std::uint64_t* out_timeline, const std::uint64_t* extra_vk_buffers,
+    std::uint32_t extra_vk_buffer_count) noexcept {
   if (__builtin_expect(is_transfer_only_, 0)) {
     return MF_BACKEND_UNSUPPORTED;
   }
@@ -1675,6 +1676,17 @@ mf_backend_status_v1 UniQueue::record_dispatch_fast_locked(
   }
 
   auto& cur_slot = slots_[active_slot_];
+  if (!is_bda) {
+    if (__builtin_expect(extra_vk_buffer_count == std::numeric_limits<std::uint32_t>::max(), 0)) {
+      cur_slot.all_buffers_used = true;
+    } else if (extra_vk_buffer_count > 0U && extra_vk_buffers != nullptr) {
+      for (std::uint32_t j = 0U; j < extra_vk_buffer_count; ++j) {
+        if (extra_vk_buffers[j] != 0U) {
+          cur_slot.mark_buffer_used_u64(extra_vk_buffers[j]);
+        }
+      }
+    }
+  }
   if (push_size > 0U && (is_bda || pipeline.push_constant_bytes() > 0U)) {
     const std::uint32_t aligned_push = static_cast<std::uint32_t>(align_up_sz(push_size, 4U));
     const std::uint32_t send_bytes =
@@ -1724,6 +1736,22 @@ mf_backend_status_v1 UniQueue::record_dispatch_fast(
   }
   std::lock_guard lock(mutex_);
   return record_dispatch_fast_locked(pipeline, dispatch, out_timeline);
+}
+
+mf_backend_status_v1 UniQueue::record_dispatch_fast_extra_buffers(
+    const UniPipeline& pipeline, const mf_vulkan_uni_fast_dispatch_v1& dispatch,
+    const std::uint64_t* extra_vk_buffers, std::uint32_t extra_vk_buffer_count,
+    std::uint64_t* out_timeline) noexcept {
+  if (__builtin_expect(is_transfer_only_, 0)) {
+    return MF_BACKEND_UNSUPPORTED;
+  }
+  if (__builtin_expect(
+          dispatch.ssbo_count > kMaxSsboBindings || dispatch.push_size > push_constant_limit_, 0)) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  std::lock_guard lock(mutex_);
+  return record_dispatch_fast_locked(pipeline, dispatch, out_timeline, extra_vk_buffers,
+                                     extra_vk_buffer_count);
 }
 
 mf_backend_status_v1 UniQueue::record_dispatch_batch_fast(

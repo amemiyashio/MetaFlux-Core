@@ -140,6 +140,13 @@ public:
                        std::uint64_t* out_timeline) noexcept;
 
   [[nodiscard]] [[gnu::visibility("hidden")]] mf_backend_status_v1
+  record_dispatch_fast_extra_buffers(const UniPipeline& pipeline,
+                                     const mf_vulkan_uni_fast_dispatch_v1& dispatch,
+                                     const std::uint64_t* extra_vk_buffers,
+                                     std::uint32_t extra_vk_buffer_count,
+                                     std::uint64_t* out_timeline) noexcept;
+
+  [[nodiscard]] [[gnu::visibility("hidden")]] mf_backend_status_v1
   record_dispatch_batch_fast(const mf_vulkan_uni_fast_batch_item_v1* items,
                              std::uint32_t item_count, std::uint64_t* out_timelines) noexcept;
 
@@ -147,7 +154,9 @@ public:
   [[nodiscard]] [[gnu::visibility("hidden")]] mf_backend_status_v1
   record_dispatch_fast_locked(const UniPipeline& pipeline,
                               const mf_vulkan_uni_fast_dispatch_v1& dispatch,
-                              std::uint64_t* out_timeline) noexcept;
+                              std::uint64_t* out_timeline,
+                              const std::uint64_t* extra_vk_buffers = nullptr,
+                              std::uint32_t extra_vk_buffer_count = 0U) noexcept;
   [[gnu::visibility("hidden")]] void end_batch_fast() noexcept;
 
   [[nodiscard]] mf_backend_status_v1 record_raw_bda_dispatch(const UniPipeline& pipeline,

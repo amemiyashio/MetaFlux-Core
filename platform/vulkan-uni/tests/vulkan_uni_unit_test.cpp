@@ -396,6 +396,67 @@ void run_tier_roundtrip(const mf_backend_api_v1* api, const mf_backend_vulkan_un
       for (std::uint32_t i = 0U; i < kHostWords; ++i) {
         assert(pc[i] == pa[i] + pb[i]);
       }
+
+      // 4b. Fast-submit with explicit indirect BDA extra_vk_buffers bloom tracking:
+      // verify exact dispatch result, free of unrelated buffer without GPU drain,
+      // and conservative UINT32_MAX fallback.
+      {
+        void* fq = mf_platform_vulkan_uni_resolve_queue_v1(inst, q);
+        const void* fp_pipe = mf_platform_vulkan_uni_resolve_pipeline_v1(inst, mod);
+        mf_vulkan_uni_mem_desc_v1 md_a{}, md_b{}, md_c{}, md_unrel{};
+        mf_backend_memory_v1 m_unrel = 0U;
+        assert(api->allocate_memory(inst, ctx, 4096U, 256U, &m_unrel) == MF_BACKEND_SUCCESS);
+        assert(fq != nullptr && fp_pipe != nullptr);
+        assert(mf_platform_vulkan_uni_query_mem_desc_v1(inst, m_a, &md_a) == MF_BACKEND_SUCCESS);
+        assert(mf_platform_vulkan_uni_query_mem_desc_v1(inst, m_b, &md_b) == MF_BACKEND_SUCCESS);
+        assert(mf_platform_vulkan_uni_query_mem_desc_v1(inst, m_c, &md_c) == MF_BACKEND_SUCCESS);
+        assert(mf_platform_vulkan_uni_query_mem_desc_v1(inst, m_unrel, &md_unrel) ==
+               MF_BACKEND_SUCCESS);
+        for (std::uint32_t i = 0U; i < kHostWords; ++i) {
+          pc[i] = 0U;
+        }
+        struct AddPush {
+          std::uint64_t dst_bda;
+          std::uint64_t lhs_bda;
+          std::uint64_t rhs_bda;
+          std::uint32_t n;
+          std::uint32_t pad;
+        };
+        const AddPush add_pc{md_c.bda, md_a.bda, md_b.bda, kHostWords, 0U};
+        mf_vulkan_uni_fast_dispatch_v1 disp{};
+        disp.push_bytes = &add_pc;
+        disp.push_size = 28U;
+        disp.grid[0] = (kHostWords + 255U) / 256U;
+        disp.grid[1] = 1U;
+        disp.grid[2] = 1U;
+        disp.flags = MF_BACKEND_LAUNCH_BARRIER_ALL;
+        const std::uint64_t extra_bufs[3] = {md_c.vk_buffer, md_a.vk_buffer, md_b.vk_buffer};
+        std::uint64_t tl = 0U;
+        assert(mf_platform_vulkan_uni_submit_fast_extra_buffers_v1(
+                   fq, fp_pipe, &disp, extra_bufs, 3U, &tl) == MF_BACKEND_SUCCESS);
+        assert(tl != 0U);
+        // Free unrelated buffer while fast-submit is still recording/in-flight (must succeed cleanly).
+        api->free_memory(inst, m_unrel);
+        assert(mf_platform_vulkan_uni_wait_timeline_v1(fq, tl, UINT64_C(5000000000)) ==
+               MF_BACKEND_SUCCESS);
+        for (std::uint32_t i = 0U; i < kHostWords; ++i) {
+          assert(pc[i] == pa[i] + pb[i]);
+        }
+        // Conservative UINT32_MAX extra_vk_buffer_count fallback must also work cleanly.
+        for (std::uint32_t i = 0U; i < kHostWords; ++i) {
+          pc[i] = 0U;
+        }
+        std::uint64_t tl2 = 0U;
+        assert(mf_platform_vulkan_uni_submit_fast_extra_buffers_v1(
+                   fq, fp_pipe, &disp, nullptr, UINT32_MAX, &tl2) == MF_BACKEND_SUCCESS);
+        assert(tl2 > tl);
+        assert(mf_platform_vulkan_uni_wait_timeline_v1(fq, tl2, UINT64_C(5000000000)) ==
+               MF_BACKEND_SUCCESS);
+        for (std::uint32_t i = 0U; i < kHostWords; ++i) {
+          assert(pc[i] == pa[i] + pb[i]);
+        }
+      }
+
       api->free_memory(inst, m_c);
       api->free_memory(inst, m_b);
       api->free_memory(inst, m_a);
