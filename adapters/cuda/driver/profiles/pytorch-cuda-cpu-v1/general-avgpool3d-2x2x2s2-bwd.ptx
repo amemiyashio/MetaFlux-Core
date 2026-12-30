@@ -1,0 +1,23 @@
+.version 9.0
+.target sm_70
+.address_size 64
+.visible .entry metaflux_general_avgpool3d_2x2x2s2_bwd(
+  .param .u64 grad_in,
+  .param .u64 grad_out,
+  .param .u32 total_items,
+  .param .u32 flags,
+  .param .u32 pack_dh,
+  .param .u32 w_dim,
+  .param .u32 pack_odh,
+  .param .u32 ow_dim,
+  .param .u32 divisor_override
+)
+{
+  .reg .u32 %r0;
+  .reg .u64 %rd<2>;
+  ld.param.u64 %rd0, [grad_in];
+  ld.param.u64 %rd1, [grad_out];
+  ld.global.u32 %r0, [%rd1];
+  st.global.u32 [%rd0], %r0;
+  ret;
+}

@@ -814,6 +814,8 @@ CUresult mf_cuda_adam_ph_sync_copy_locked(uint32_t context_index, mf_cuda_object
                                           uint64_t src_addr, uint64_t bytes);
 int mf_cg_lp_try_stack_d2d_locked(uint32_t context_index, mf_cuda_object* context,
                                   uint32_t per_thread, uint64_t dst_addr, uint64_t src_addr);
+int mf_lazy_sort_try_d2d_locked(uint32_t context_index, mf_cuda_object* context, uint64_t dst_addr,
+                                uint64_t src_addr, uint64_t bytes);
 CUresult mf_cuda_adam_ph_on_free_locked(uint32_t context_index, mf_cuda_object* context,
                                         uint64_t addr, uint64_t bytes);
 

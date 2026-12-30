@@ -999,6 +999,15 @@ static CUresult mf_cuda_copy_impl_core_locked(
     (void)stream_last_request;
     return CUDA_SUCCESS;
   }
+  if (result == CUDA_SUCCESS && direction == MF_CUDA_COPY_D2D && stream == (CUstream)0 &&
+      asynchronous != UINT32_C(0) && per_thread_default == UINT32_C(0) &&
+      mf_cuda_adam_ph_has_any() != 0 &&
+      mf_lazy_sort_try_d2d_locked(context_index, context, (uint64_t)destination_device,
+                                  (uint64_t)source_device, (uint64_t)bytes) != 0) {
+    mf_client_payload_close_v1(&host_payload);
+    (void)stream_last_request;
+    return CUDA_SUCCESS;
+  }
   if (result == CUDA_SUCCESS && mf_cuda_adam_ph_has_any() != 0) {
     result = mf_cuda_adam_ph_sync_copy_locked(context_index, context, (uint32_t)direction,
                                               (uint64_t)destination_device,
