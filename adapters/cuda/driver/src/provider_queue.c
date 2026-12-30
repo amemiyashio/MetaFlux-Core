@@ -70,6 +70,43 @@ static void mf_cuda_ctx_pending_unlink_locked(uint32_t context_index, uint32_t s
   }
 }
 
+static int mf_cuda_completion_ring_should_poll_on_enqueue_locked(uint32_t pending_count) {
+  if (mf_cuda_global.completion.header != (mf_ring_header_v1*)0) {
+    const uint32_t cap = mf_cuda_global.completion.capacity;
+    const uint32_t thresh = (cap >= UINT32_C(64))
+                                ? UINT32_C(32)
+                                : (cap > UINT32_C(1) ? (cap >> 1U) : UINT32_C(1));
+    if (pending_count >= thresh) {
+      const uint64_t prod =
+          mf_atomic_load_u64_acquire(&mf_cuda_global.completion.header->producer.position);
+      const uint64_t cons =
+          mf_atomic_load_u64_relaxed(&mf_cuda_global.completion.header->consumer.position);
+      if (prod - cons >= (uint64_t)thresh) {
+        return 1;
+      }
+    }
+  }
+#if METAFLUX_PROVIDER_CDEV
+  if (mf_cuda_global.cdev_active != UINT32_C(0) &&
+      mf_cuda_global.cdev_session.completion.header != (mf_ring_header_v1*)0) {
+    const uint32_t cap = mf_cuda_global.cdev_session.completion.capacity;
+    const uint32_t thresh = (cap >= UINT32_C(64))
+                                ? UINT32_C(32)
+                                : (cap > UINT32_C(1) ? (cap >> 1U) : UINT32_C(1));
+    if (pending_count >= thresh) {
+      const uint64_t prod = mf_atomic_load_u64_acquire(
+          &mf_cuda_global.cdev_session.completion.header->producer.position);
+      const uint64_t cons = mf_atomic_load_u64_relaxed(
+          &mf_cuda_global.cdev_session.completion.header->consumer.position);
+      if (prod - cons >= (uint64_t)thresh) {
+        return 1;
+      }
+    }
+  }
+#endif
+  return 0;
+}
+
 static int mf_cuda_completion_ring_has_ready_locked(void) {
   if (mf_cuda_global.completion.header != (mf_ring_header_v1*)0) {
     const uint64_t prod =
@@ -440,7 +477,9 @@ static CUresult mf_cuda_finish_pending_locked(mf_cuda_pending* pending,
       result = release_result;
     }
   }
-  mf_client_payload_close_v1(&pending->host_payload);
+  if (pending->host_payload.mapping != (void*)0 || pending->host_payload.owned_fd >= 0) {
+    mf_client_payload_close_v1(&pending->host_payload);
+  }
   if (pending->kind == (uint32_t)MF_CUDA_PENDING_EVENT_RECORD &&
       pending->event_index != MF_CUDA_INDEX_NONE) {
     mf_cuda_object* event = &mf_cuda_global.events[pending->event_index];
@@ -782,10 +821,208 @@ static CUresult mf_cuda_consume_one_locked(uint32_t blocking,
   return mf_cuda_process_ready_locked();
 }
 
+static void mf_cuda_pending_flush_batch_released(uint32_t* batch_released) {
+  const uint32_t n = *batch_released;
+  if (n != UINT32_C(0)) {
+    *batch_released = UINT32_C(0);
+    if (mf_atomic_fetch_sub_u32_acq_rel(&mf_cuda_global.pending_count, n) == n) {
+      atomic_store_explicit(&mf_cuda_global.pending_slot_hint, UINT32_C(0), memory_order_relaxed);
+    }
+  }
+}
+
 CUresult mf_cuda_poll_locked(void) {
   CUresult result = mf_cuda_process_ready_locked();
   if (result != CUDA_SUCCESS) {
     return result;
+  }
+#if METAFLUX_PROVIDER_CDEV
+  if (mf_cuda_global.cdev_active == UINT32_C(0))
+#endif
+  {
+    const CUresult transport_error =
+        (CUresult)mf_atomic_load_u32_acquire(&mf_cuda_global.transport_error);
+    if (transport_error != CUDA_SUCCESS) {
+      return transport_error;
+    }
+    if (mf_cuda_global.completion.header != (mf_ring_header_v1*)0) {
+      mf_cuda_tls_state* const thread = mf_cuda_thread_state(UINT32_C(0));
+      const uint32_t thread_lock_depth =
+          thread != (mf_cuda_tls_state*)0 ? thread->lock_depth : UINT32_C(0);
+      const uint32_t thread_qctx =
+          thread != (mf_cuda_tls_state*)0 ? thread->queue_context_index : MF_CUDA_INDEX_NONE;
+      for (;;) {
+        mf_ring_descriptor_v1 descs[32];
+        uint32_t n_consumed = UINT32_C(0);
+        uint32_t batch_released = UINT32_C(0);
+        mf_shared_status_v1 status = MF_SHARED_SUCCESS;
+        if (mf_atomic_load_u32_acquire(&mf_cuda_global.pending_count) == UINT32_C(0)) {
+          return CUDA_SUCCESS;
+        }
+        status = mf_client_ring_try_consume_batch_v1(&mf_cuda_global.completion, descs,
+                                                     UINT32_C(32), &n_consumed);
+        if (status == MF_SHARED_WOULD_BLOCK || n_consumed == UINT32_C(0)) {
+          return CUDA_SUCCESS;
+        }
+        if (status != MF_SHARED_SUCCESS) {
+          mf_atomic_store_u32_release(&mf_cuda_global.transport_error,
+                                      (uint32_t)mf_cuda_status(status));
+          mf_cuda_abandon_pending_locked();
+          return (CUresult)mf_atomic_load_u32_acquire(&mf_cuda_global.transport_error);
+        }
+        for (uint32_t di = UINT32_C(0); di < n_consumed; ++di) {
+          const mf_ring_descriptor_v1* d = &descs[di];
+          uint32_t pending_index = MF_CUDA_PENDING_CAPACITY;
+          uint64_t tagged_state = UINT64_C(0);
+          if (d->opcode != MF_RING_OPCODE_COMPLETION || d->request_id == UINT64_C(0)) {
+            mf_cuda_pending_flush_batch_released(&batch_released);
+            mf_atomic_store_u32_release(&mf_cuda_global.transport_error,
+                                        (uint32_t)mf_cuda_status(MF_SHARED_MALFORMED));
+            mf_cuda_abandon_pending_locked();
+            return (CUresult)mf_atomic_load_u32_acquire(&mf_cuda_global.transport_error);
+          }
+          if (!mf_cuda_pending_slot_for_request(d->request_id, &pending_index, &tagged_state) ||
+              mf_cuda_pending_state(tagged_state) != MF_CUDA_PENDING_STATE_SUBMITTED) {
+            mf_cuda_pending_flush_batch_released(&batch_released);
+            mf_atomic_store_u32_release(&mf_cuda_global.transport_error,
+                                        (uint32_t)CUDA_ERROR_UNKNOWN);
+            mf_cuda_abandon_pending_locked();
+            return CUDA_ERROR_UNKNOWN;
+          }
+          {
+            mf_cuda_pending_slot* slot = &mf_cuda_global.pending[pending_index];
+            const uint64_t tag = mf_cuda_pending_tag(tagged_state);
+            const uint32_t slot_ci = slot->pending.context_index;
+            const int caller_owns_ctx =
+                (thread_lock_depth != UINT32_C(0) ||
+                 (slot_ci < MF_CUDA_OBJECT_CAPACITY && thread_qctx == slot_ci))
+                    ? 1
+                    : 0;
+            if (caller_owns_ctx != 0 && slot_ci < MF_CUDA_OBJECT_CAPACITY &&
+                mf_cuda_global.ctx_pending_head[slot_ci] == (int16_t)pending_index &&
+                slot->pending.synchronous == UINT32_C(0) &&
+                (int32_t)(uint32_t)d->arguments[0] == MF_SHARED_SUCCESS &&
+                slot->pending.kind == (uint32_t)MF_CUDA_PENDING_LAUNCH &&
+                slot->pending.argument_cached != UINT32_C(0) &&
+                slot->pending.host_id == UINT64_C(0) &&
+                slot->pending.host_payload.owned_fd < 0 &&
+                slot->pending.host_payload.mapping == (void*)0 &&
+                slot->pending.memory_count > UINT32_C(0) &&
+                slot->pending.memory_count <= MF_CUDA_LAUNCH_BUFFER_CAPACITY) {
+              const uint64_t finalizing =
+                  mf_cuda_pending_pack(tag, MF_CUDA_PENDING_STATE_FINALIZING);
+              if (!mf_atomic_compare_exchange_u64_seq_cst(&slot->tagged_state, &tagged_state,
+                                                          finalizing)) {
+                mf_cuda_pending_flush_batch_released(&batch_released);
+                mf_atomic_store_u32_release(&mf_cuda_global.transport_error,
+                                            (uint32_t)CUDA_ERROR_UNKNOWN);
+                mf_cuda_abandon_pending_locked();
+                return CUDA_ERROR_UNKNOWN;
+              }
+              {
+                const int16_t next = slot->ctx_next_slot;
+                mf_cuda_global.ctx_pending_head[slot_ci] = next;
+                if (next < 0) {
+                  mf_cuda_global.ctx_pending_tail[slot_ci] = (int16_t)-1;
+                }
+                slot->ctx_next_slot = (int16_t)-1;
+              }
+              {
+                const uint32_t h =
+                    (uint32_t)(d->request_id & (uint64_t)(MF_CUDA_PENDING_CAPACITY - UINT32_C(1)));
+                if (atomic_load_explicit(&mf_cuda_global.pending_req_slot[h],
+                                         memory_order_relaxed) == (int16_t)pending_index) {
+                  atomic_store_explicit(&mf_cuda_global.pending_req_slot[h], (int16_t)-1,
+                                        memory_order_relaxed);
+                }
+              }
+              {
+                const uint32_t mc = slot->pending.memory_count;
+                for (uint32_t mi = UINT32_C(0); mi < mc; ++mi) {
+                  slot->pending.memory_indices[mi] = MF_CUDA_INDEX_NONE;
+                }
+              }
+              slot->pending.argument_id = UINT64_C(0);
+              slot->pending.argument_generation = UINT64_C(0);
+              slot->pending.request_id = UINT64_C(0);
+              slot->pending.kind = (uint32_t)MF_CUDA_PENDING_GENERIC;
+              slot->pending.defer_error = UINT32_C(0);
+              slot->pending.argument_cached = UINT32_C(0);
+              slot->pending.synchronous = UINT32_C(0);
+              slot->pending.memory_count = UINT32_C(0);
+              slot->completion_result = (int32_t)CUDA_SUCCESS;
+              mf_atomic_store_u64_relaxed(&slot->request_id, UINT64_C(0));
+              mf_atomic_store_u64_relaxed(&slot->context_key, UINT64_C(0));
+              mf_atomic_store_u64_release(&slot->tagged_state,
+                                          mf_cuda_pending_pack(tag, MF_CUDA_PENDING_STATE_FREE));
+              batch_released += UINT32_C(1);
+              continue;
+            }
+            mf_cuda_pending_flush_batch_released(&batch_released);
+            {
+              mf_client_completion_v1 completion;
+              const uint64_t completing =
+                  mf_cuda_pending_pack(tag, MF_CUDA_PENDING_STATE_COMPLETING);
+              completion.request_id = d->request_id;
+              completion.status = (int32_t)(uint32_t)d->arguments[0];
+              completion.flags = d->flags;
+              completion.result_id = d->target_id;
+              completion.result_generation = d->arguments[1];
+              completion.timeline_value = d->arguments[2];
+              completion.detail = d->arguments[3];
+              if (!mf_atomic_compare_exchange_u64_seq_cst(&slot->tagged_state, &tagged_state,
+                                                          completing)) {
+                mf_atomic_store_u32_release(&mf_cuda_global.transport_error,
+                                            (uint32_t)CUDA_ERROR_UNKNOWN);
+                mf_cuda_abandon_pending_locked();
+                return CUDA_ERROR_UNKNOWN;
+              }
+              if (caller_owns_ctx != 0 && slot_ci < MF_CUDA_OBJECT_CAPACITY &&
+                  mf_cuda_global.ctx_pending_head[slot_ci] == (int16_t)pending_index) {
+                const int16_t next = slot->ctx_next_slot;
+                CUresult finish_res = CUDA_SUCCESS;
+                mf_cuda_global.ctx_pending_head[slot_ci] = next;
+                if (next < 0) {
+                  mf_cuda_global.ctx_pending_tail[slot_ci] = (int16_t)-1;
+                }
+                slot->ctx_next_slot = (int16_t)-1;
+                mf_atomic_store_u64_release(
+                    &slot->tagged_state,
+                    mf_cuda_pending_pack(tag, MF_CUDA_PENDING_STATE_FINALIZING));
+                finish_res = mf_cuda_finish_pending_locked(&slot->pending, &completion);
+                if (slot->pending.synchronous != UINT32_C(0)) {
+                  slot->completion = completion;
+                  slot->completion_result = (int32_t)finish_res;
+                  mf_atomic_store_u64_release(
+                      &slot->tagged_state,
+                      mf_cuda_pending_pack(tag, MF_CUDA_PENDING_STATE_COMPLETED));
+                } else {
+                  mf_cuda_pending_release_slot(slot, tag, UINT32_C(0));
+                }
+              } else {
+                slot->completion = completion;
+                (void)atomic_fetch_add_explicit(&mf_cuda_global.completion_ready_count, UINT32_C(1),
+                                                memory_order_acq_rel);
+                mf_atomic_store_u64_release(
+                    &slot->tagged_state,
+                    mf_cuda_pending_pack(tag, MF_CUDA_PENDING_STATE_COMPLETION_READY));
+              }
+            }
+          }
+        }
+        mf_cuda_pending_flush_batch_released(&batch_released);
+        if (atomic_load_explicit(&mf_cuda_global.completion_ready_count, memory_order_acquire) !=
+            UINT32_C(0)) {
+          result = mf_cuda_process_ready_locked();
+          if (result != CUDA_SUCCESS) {
+            return result;
+          }
+        }
+        if (n_consumed < UINT32_C(32)) {
+          return CUDA_SUCCESS;
+        }
+      }
+    }
   }
   for (;;) {
     mf_client_completion_v1 completion;
@@ -872,14 +1109,16 @@ CUresult mf_cuda_enqueue_locked(const mf_cuda_command* command, mf_cuda_pending*
   if (result != CUDA_SUCCESS) {
     return result;
   }
-  if (mf_atomic_load_u32_acquire(&mf_cuda_global.pending_count) >=
-          (MF_CUDA_PENDING_CAPACITY / UINT32_C(2)) ||
-      atomic_load_explicit(&mf_cuda_global.completion_ready_count, memory_order_acquire) !=
-          UINT32_C(0) ||
-      mf_cuda_completion_ring_has_ready_locked() != 0) {
-    result = mf_cuda_poll_locked();
-    if (result != CUDA_SUCCESS) {
-      return result;
+  {
+    const uint32_t pending_count = mf_atomic_load_u32_acquire(&mf_cuda_global.pending_count);
+    if (pending_count >= (MF_CUDA_PENDING_CAPACITY / UINT32_C(2)) ||
+        atomic_load_explicit(&mf_cuda_global.completion_ready_count, memory_order_acquire) !=
+            UINT32_C(0) ||
+        mf_cuda_completion_ring_should_poll_on_enqueue_locked(pending_count) != 0) {
+      result = mf_cuda_poll_locked();
+      if (result != CUDA_SUCCESS) {
+        return result;
+      }
     }
   }
   result = mf_cuda_claim_pending_slot(&slot, &pending_tag);
@@ -1946,37 +2185,55 @@ CUresult mf_cuda_memory_batch_locked(uint32_t count, const uint32_t* kinds,
                                      uint64_t* offsets) {
   CUresult result = CUDA_SUCCESS;
   uint32_t idx = UINT32_C(0);
+  mf_cuda_object* last_mem = (mf_cuda_object*)0;
   mf_cuda_gate_lock(&mf_cuda_global.memory_hash_gate);
   mf_cuda_memory_addr_hash_ensure_nolock();
-  for (idx = UINT32_C(0); idx < count; ++idx) {
-    CUdeviceptr ptr = (CUdeviceptr)0;
-    mf_cuda_object* hit = (mf_cuda_object*)0;
-    uint64_t hit_offset = UINT64_C(0);
-    if (kinds[idx] != UINT32_C(0)) {
-      pointers[idx] = (CUdeviceptr)0;
-      memories[idx] = (mf_cuda_object*)0;
-      offsets[idx] = UINT64_C(0);
-      continue;
+  {
+    const uint32_t no_overlap =
+        (mf_cuda_global.memory_ranges_has_overlap == UINT32_C(0)) ? UINT32_C(1) : UINT32_C(0);
+    for (idx = UINT32_C(0); idx < count; ++idx) {
+      CUdeviceptr ptr = (CUdeviceptr)0;
+      mf_cuda_object* hit = (mf_cuda_object*)0;
+      uint64_t hit_offset = UINT64_C(0);
+      if (kinds[idx] != UINT32_C(0)) {
+        pointers[idx] = (CUdeviceptr)0;
+        memories[idx] = (mf_cuda_object*)0;
+        offsets[idx] = UINT64_C(0);
+        continue;
+      }
+      (void)memcpy(&ptr, kernel_parameters[idx], sizeof(ptr));
+      pointers[idx] = ptr;
+      if ((uint64_t)ptr == UINT64_C(0)) {
+        result = CUDA_ERROR_INVALID_VALUE;
+        break;
+      }
+      if (idx > UINT32_C(0) && kinds[idx - UINT32_C(1)] == UINT32_C(0) &&
+          ptr == pointers[idx - UINT32_C(1)]) {
+        memories[idx] = memories[idx - UINT32_C(1)];
+        offsets[idx] = offsets[idx - UINT32_C(1)];
+        continue;
+      }
+      if (idx > UINT32_C(1) && kinds[0] == UINT32_C(0) && ptr == pointers[0]) {
+        memories[idx] = memories[0];
+        offsets[idx] = offsets[0];
+        continue;
+      }
+      if (no_overlap != UINT32_C(0) && last_mem != (mf_cuda_object*)0 &&
+          (uint64_t)ptr >= last_mem->address &&
+          ((uint64_t)ptr - last_mem->address) < last_mem->size) {
+        memories[idx] = last_mem;
+        offsets[idx] = (uint64_t)ptr - last_mem->address;
+        continue;
+      }
+      hit = mf_cuda_memory_lookup_nolock((uint64_t)ptr, UINT64_C(1), &hit_offset);
+      if (hit == (mf_cuda_object*)0) {
+        result = CUDA_ERROR_INVALID_VALUE;
+        break;
+      }
+      memories[idx] = hit;
+      offsets[idx] = hit_offset;
+      last_mem = hit;
     }
-    (void)memcpy(&ptr, kernel_parameters[idx], sizeof(ptr));
-    pointers[idx] = ptr;
-    if ((uint64_t)ptr == UINT64_C(0)) {
-      result = CUDA_ERROR_INVALID_VALUE;
-      break;
-    }
-    if (idx > UINT32_C(0) && kinds[idx - UINT32_C(1)] == UINT32_C(0) &&
-        ptr == pointers[idx - UINT32_C(1)]) {
-      memories[idx] = memories[idx - UINT32_C(1)];
-      offsets[idx] = offsets[idx - UINT32_C(1)];
-      continue;
-    }
-    hit = mf_cuda_memory_lookup_nolock((uint64_t)ptr, UINT64_C(1), &hit_offset);
-    if (hit == (mf_cuda_object*)0) {
-      result = CUDA_ERROR_INVALID_VALUE;
-      break;
-    }
-    memories[idx] = hit;
-    offsets[idx] = hit_offset;
   }
   mf_cuda_gate_unlock(&mf_cuda_global.memory_hash_gate);
   if (result != CUDA_SUCCESS) {
@@ -1992,6 +2249,9 @@ CUresult mf_cuda_memory_batch_locked(uint32_t count, const uint32_t* kinds,
       }
       if (idx > UINT32_C(0) && kinds[idx - UINT32_C(1)] == UINT32_C(0) &&
           memories[idx] == memories[idx - UINT32_C(1)]) {
+        continue;
+      }
+      if (idx > UINT32_C(1) && kinds[0] == UINT32_C(0) && memories[idx] == memories[0]) {
         continue;
       }
       result = mf_cuda_validate_same_device_locked(memories[idx], memories[idx]->generation,

@@ -1065,7 +1065,9 @@ CUresult mf_cuda_argument_cache_acquire_locked(
   *out_generation = UINT64_C(0);
   *out_cached = UINT32_C(0);
 
-  /* Fast 1-slot per-context hit before hashing or probing the 128 KiB table. */
+  /* Single argument_cache_gate acquisition: check 1-slot per-context hit first,
+     then fall through directly to O(1) hash probe + free-slot claim without
+     releasing and re-acquiring the spin gate on multi-buffer storms. */
   mf_cuda_gate_lock(&mf_cuda_global.argument_cache_gate);
   mf_cuda_argument_cache_hash_ensure_nolock();
   if (context_index < MF_CUDA_OBJECT_CAPACITY) {
@@ -1079,6 +1081,9 @@ CUresult mf_cuda_argument_cache_acquire_locked(
           entry->module_index == module_index &&
           entry->module_generation == module_generation &&
           entry->block.header.total_size == block->header.total_size &&
+          (block->header.entry_count == UINT32_C(0) ||
+           (entry->block.entries[0].value == block->entries[0].value &&
+            entry->block.entries[0].object_id == block->entries[0].object_id)) &&
           memcmp(&entry->block, block, (size_t)block->header.total_size) == 0) {
         *out_id = entry->id;
         *out_generation = entry->generation;
@@ -1089,14 +1094,10 @@ CUresult mf_cuda_argument_cache_acquire_locked(
       }
     }
   }
-  mf_cuda_gate_unlock(&mf_cuda_global.argument_cache_gate);
 
   key_hash = mf_cuda_argument_cache_hash_key(block, context_index, context_generation,
                                              module_index, module_generation);
 
-  /* O(1) open-addressed lookup + O(1) amortized free-slot claim under argument_cache_gate. */
-  mf_cuda_gate_lock(&mf_cuda_global.argument_cache_gate);
-  mf_cuda_argument_cache_hash_ensure_nolock();
   {
     uint32_t pos = (uint32_t)(key_hash & (uint64_t)hash_mask);
     uint32_t probe = UINT32_C(0);
@@ -1114,6 +1115,9 @@ CUresult mf_cuda_argument_cache_acquire_locked(
             entry->module_index == module_index &&
             entry->module_generation == module_generation &&
             entry->block.header.total_size == block->header.total_size &&
+            (block->header.entry_count == UINT32_C(0) ||
+             (entry->block.entries[0].value == block->entries[0].value &&
+              entry->block.entries[0].object_id == block->entries[0].object_id)) &&
             memcmp(&entry->block, block, (size_t)block->header.total_size) == 0) {
           *out_id = entry->id;
           *out_generation = entry->generation;
