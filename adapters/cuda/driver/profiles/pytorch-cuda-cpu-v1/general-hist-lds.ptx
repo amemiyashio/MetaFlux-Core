@@ -1,0 +1,24 @@
+.version 9.0
+.target sm_70
+.address_size 64
+.visible .entry metaflux_general_hist_lds(
+  .param .u64 out,
+  .param .u64 src,
+  .param .u64 weights,
+  .param .u32 n_elems,
+  .param .u32 n_bins,
+  .param .u32 flags,
+  .param .u32 min_bits,
+  .param .u32 max_bits,
+  .param .u32 tile_size
+)
+{
+  .reg .u32 %r0;
+  .reg .u64 %rd<3>;
+  ld.param.u64 %rd0, [out];
+  ld.param.u64 %rd1, [src];
+  ld.param.u64 %rd2, [weights];
+  ld.global.u32 %r0, [%rd1];
+  st.global.u32 [%rd0], %r0;
+  ret;
+}
