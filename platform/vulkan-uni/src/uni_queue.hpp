@@ -229,6 +229,7 @@ private:
     std::uint32_t last_ssbo_valid_mask = 0U;
     bool recording = false;
     bool timestamps_harvested = true;
+    bool has_pending_transfer = false;
     std::int32_t open_scope_idx = -1;
     std::array<VkDescriptorBufferInfo, kMaxSsboBindings> last_ssbo_infos{};
     PushConstantCache push_cache{};
@@ -294,7 +295,7 @@ private:
   void update_completed_from_host_fence_locked() noexcept;
   void note_retired_timeline_locked(std::uint64_t observed) noexcept;
   void flush_committed_to_device_locked() noexcept;
-  void emit_intra_batch_barrier_locked(VkCommandBuffer cmd) noexcept;
+  void emit_intra_batch_barrier_locked(VkCommandBuffer cmd, bool include_transfer = true) noexcept;
   [[nodiscard]] bool emit_batch_epilogue_locked(VkCommandBuffer cmd, std::uint64_t timeline_value,
                                                 bool need_host_visibility) noexcept;
   [[gnu::noinline]] [[nodiscard]] mf_backend_status_v1 record_dispatch_capturing_locked(
@@ -370,6 +371,7 @@ private:
   std::array<VkDescriptorBufferInfo, kMaxSsboBindings> capture_last_ssbo_infos_{};
   PushConstantCache capture_push_cache_{};
   std::uint32_t capture_dispatch_count_ = 0U;
+  bool capture_has_pending_transfer_ = false;
   HazardTracker capture_hazard_{};
 
   // Ping-pong hardware timestamp profiling state.

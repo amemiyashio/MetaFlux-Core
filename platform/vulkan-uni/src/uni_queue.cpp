@@ -343,6 +343,7 @@ void UniQueue::abort_capture_locked() noexcept {
   capture_last_ssbo_valid_mask_ = 0U;
   capture_push_cache_.reset();
   capture_dispatch_count_ = 0U;
+  capture_has_pending_transfer_ = false;
   capture_hazard_.reset();
   capturing_ = false;
 }
@@ -804,6 +805,7 @@ mf_backend_status_v1 UniQueue::prepare_active_slot_locked(std::uint64_t timeline
   slot.last_ssbo_valid_mask = 0U;
   slot.push_cache.reset();
   slot.hazard.reset();
+  slot.has_pending_transfer = false;
   slot.clear_used_buffers();
   slot.recording = true;
   return MF_BACKEND_SUCCESS;
@@ -817,7 +819,8 @@ mf_backend_status_v1 UniQueue::ensure_recording_locked() noexcept {
   return prepare_active_slot_locked(next_timeline_++);
 }
 
-void UniQueue::emit_intra_batch_barrier_locked(VkCommandBuffer cmd) noexcept {
+void UniQueue::emit_intra_batch_barrier_locked(VkCommandBuffer cmd,
+                                               bool include_transfer) noexcept {
   static constexpr VkMemoryBarrier2 kTransferBarrier{
       VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
       nullptr,
@@ -825,6 +828,13 @@ void UniQueue::emit_intra_batch_barrier_locked(VkCommandBuffer cmd) noexcept {
       VK_ACCESS_2_TRANSFER_WRITE_BIT,
       VK_PIPELINE_STAGE_2_COPY_BIT,
       VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT};
+  static constexpr VkMemoryBarrier2 kComputeOnlyBarrier{
+      VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      nullptr,
+      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      VK_ACCESS_2_SHADER_WRITE_BIT,
+      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT};
   static constexpr VkMemoryBarrier2 kComputeBarrier{
       VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
       nullptr,
@@ -836,10 +846,14 @@ void UniQueue::emit_intra_batch_barrier_locked(VkCommandBuffer cmd) noexcept {
   static constexpr VkDependencyInfo kTransferDep{
       VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0U, 1U, &kTransferBarrier, 0U, nullptr, 0U,
       nullptr};
+  static constexpr VkDependencyInfo kComputeOnlyDep{
+      VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0U, 1U, &kComputeOnlyBarrier, 0U, nullptr, 0U,
+      nullptr};
   static constexpr VkDependencyInfo kComputeDep{
       VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0U, 1U, &kComputeBarrier, 0U, nullptr, 0U,
       nullptr};
-  ddisp_->cmd_pipeline_barrier2(cmd, is_transfer_only_ ? &kTransferDep : &kComputeDep);
+  ddisp_->cmd_pipeline_barrier2(
+      cmd, is_transfer_only_ ? &kTransferDep : (include_transfer ? &kComputeDep : &kComputeOnlyDep));
 }
 
 bool UniQueue::emit_batch_epilogue_locked(VkCommandBuffer cmd, std::uint64_t timeline_value,
@@ -1155,10 +1169,11 @@ mf_backend_status_v1 UniQueue::record_dispatch_capturing_locked(
       capture_dispatch_count_, force_barrier_, barrier_all, no_barrier, op_reads, op_read_count,
       op_writes, op_write_count, op_hazard_overflow);
   if (did_cap_bar) {
-    emit_intra_batch_barrier_locked(capture_cmd_);
+    emit_intra_batch_barrier_locked(capture_cmd_, capture_has_pending_transfer_);
     if (capture_pingpong_cmd_ != VK_NULL_HANDLE) {
-      emit_intra_batch_barrier_locked(capture_pingpong_cmd_);
+      emit_intra_batch_barrier_locked(capture_pingpong_cmd_, capture_has_pending_transfer_);
     }
+    capture_has_pending_transfer_ = false;
   }
   if (capture_last_pipeline_ != pipeline.handle()) {
     d.cmd_bind_pipeline(capture_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.handle());
@@ -1474,14 +1489,16 @@ mf_backend_status_v1 UniQueue::record_dispatch(
   auto& slot = slots_[active_slot_];
   if (__builtin_expect(barrier_all, 0)) {
     if (slot.dispatch_count > 0U) {
-      emit_intra_batch_barrier_locked(slot.cmd);
+      emit_intra_batch_barrier_locked(slot.cmd, slot.has_pending_transfer);
+      slot.has_pending_transfer = false;
       slot.hazard.reset();
     }
     slot.hazard.overflow = true;
   } else if (slot.hazard.evaluate_dispatch(slot.dispatch_count, force_barrier_, false, no_barrier,
                                            op_reads, op_read_count, op_writes, op_write_count,
                                            op_hazard_overflow)) {
-    emit_intra_batch_barrier_locked(slot.cmd);
+    emit_intra_batch_barrier_locked(slot.cmd, slot.has_pending_transfer);
+    slot.has_pending_transfer = false;
   }
 
   if (__builtin_expect(slot.last_pipeline != pipeline.handle(), 0)) {
@@ -1632,7 +1649,8 @@ mf_backend_status_v1 UniQueue::record_dispatch_fast_locked(
   auto& slot = slots_[active_slot_];
   if (__builtin_expect(barrier_all, 0)) {
     if (slot.dispatch_count > 0U) {
-      emit_intra_batch_barrier_locked(slot.cmd);
+      emit_intra_batch_barrier_locked(slot.cmd, slot.has_pending_transfer);
+      slot.has_pending_transfer = false;
       slot.hazard.reset();
     }
     slot.hazard.overflow = true;
@@ -1640,7 +1658,8 @@ mf_backend_status_v1 UniQueue::record_dispatch_fast_locked(
                                            dispatch.read_hazards, dispatch.read_hazard_count,
                                            dispatch.write_hazards, dispatch.write_hazard_count,
                                            false)) {
-    emit_intra_batch_barrier_locked(slot.cmd);
+    emit_intra_batch_barrier_locked(slot.cmd, slot.has_pending_transfer);
+    slot.has_pending_transfer = false;
   }
 
   if (__builtin_expect(slot.last_pipeline != pipeline.handle(), 0)) {
@@ -1847,14 +1866,16 @@ mf_backend_status_v1 UniQueue::record_dispatch_batch_fast(
 
     if (__builtin_expect(barrier_all, 0)) {
       if (slot->dispatch_count > 0U) {
-        emit_intra_batch_barrier_locked(cmd);
+        emit_intra_batch_barrier_locked(cmd, slot->has_pending_transfer);
+        slot->has_pending_transfer = false;
         slot->hazard.reset();
       }
       slot->hazard.overflow = true;
     } else if (slot->hazard.evaluate_dispatch(slot->dispatch_count, force_bar, false, no_barrier,
                                               disp.read_hazards, disp.read_hazard_count,
                                               disp.write_hazards, disp.write_hazard_count, false)) {
-      emit_intra_batch_barrier_locked(cmd);
+      emit_intra_batch_barrier_locked(cmd, slot->has_pending_transfer);
+      slot->has_pending_transfer = false;
     }
 
     const VkPipeline pl_handle = pl->handle();
@@ -1978,10 +1999,11 @@ mf_backend_status_v1 UniQueue::record_raw_bda_dispatch(const UniPipeline& pipeli
 
   if (capturing_) {
     if (capture_dispatch_count_ > 0U && !skip_barrier) {
-      emit_intra_batch_barrier_locked(capture_cmd_);
+      emit_intra_batch_barrier_locked(capture_cmd_, capture_has_pending_transfer_);
       if (capture_pingpong_cmd_ != VK_NULL_HANDLE) {
-        emit_intra_batch_barrier_locked(capture_pingpong_cmd_);
+        emit_intra_batch_barrier_locked(capture_pingpong_cmd_, capture_has_pending_transfer_);
       }
+      capture_has_pending_transfer_ = false;
     }
     capture_hazard_.overflow = true;
     if (capture_last_pipeline_ != pipeline.handle()) {
@@ -2027,7 +2049,8 @@ mf_backend_status_v1 UniQueue::record_raw_bda_dispatch(const UniPipeline& pipeli
 
   auto& slot = slots_[active_slot_];
   if (slot.dispatch_count > 0U && !skip_barrier) {
-    emit_intra_batch_barrier_locked(slot.cmd);
+    emit_intra_batch_barrier_locked(slot.cmd, slot.has_pending_transfer);
+    slot.has_pending_transfer = false;
   }
   slot.hazard.overflow = true;
   slot.all_buffers_used = true;
@@ -2088,12 +2111,13 @@ mf_backend_status_v1 UniQueue::record_buffer_copy(VkBuffer src_buffer, VkDeviceS
     const bool did_copy_bar =
         check_copy_hazard(capture_cmd_, capture_hazard_, capture_dispatch_count_);
     if (capture_pingpong_cmd_ != VK_NULL_HANDLE && did_copy_bar) {
-      emit_intra_batch_barrier_locked(capture_pingpong_cmd_);
+      emit_intra_batch_barrier_locked(capture_pingpong_cmd_, true);
     }
     device_.ddisp().cmd_copy_buffer(capture_cmd_, src_buffer, dst_buffer, 1U, &region);
     if (capture_pingpong_cmd_ != VK_NULL_HANDLE) {
       device_.ddisp().cmd_copy_buffer(capture_pingpong_cmd_, src_buffer, dst_buffer, 1U, &region);
     }
+    capture_has_pending_transfer_ = true;
     ++capture_dispatch_count_;
     if (out_timeline != nullptr) {
       *out_timeline = 0U;
@@ -2118,6 +2142,7 @@ mf_backend_status_v1 UniQueue::record_buffer_copy(VkBuffer src_buffer, VkDeviceS
   slot.mark_buffer_used(src_buffer);
   slot.mark_buffer_used(dst_buffer);
   device_.ddisp().cmd_copy_buffer(slot.cmd, src_buffer, dst_buffer, 1U, &region);
+  slot.has_pending_transfer = true;
   ++slot.dispatch_count;
   wait_tracker_.record_copy(static_cast<std::uint64_t>(bytes));
   last_recorded_timeline_ = slot.pending_timeline;
@@ -2220,6 +2245,7 @@ mf_backend_status_v1 UniQueue::begin_capture() noexcept {
   capture_last_ssbo_valid_mask_ = 0U;
   capture_push_cache_.reset();
   capture_dispatch_count_ = 0U;
+  capture_has_pending_transfer_ = false;
   capture_hazard_.reset();
   capturing_ = true;
   return MF_BACKEND_SUCCESS;
@@ -2284,6 +2310,7 @@ mf_backend_status_v1 UniQueue::end_capture(std::unique_ptr<UniGraph>& out_graph)
   capture_last_ssbo_valid_mask_ = 0U;
   capture_push_cache_.reset();
   capture_dispatch_count_ = 0U;
+  capture_has_pending_transfer_ = false;
   capture_hazard_.reset();
   capturing_ = false;
   return MF_BACKEND_SUCCESS;
@@ -2622,7 +2649,15 @@ mf_backend_status_v1 UniQueue::wait_timeline_locked(std::uint64_t target_timelin
     bool skip_spin = false;
     std::uint64_t spin_ns =
         std::min<std::uint64_t>(static_cast<std::uint64_t>(cur_spin_us) * 1000ULL, eff_timeout);
-    if (prof != nullptr && prof->streak >= 3U) {
+    if (prof != nullptr && prof->streak >= 2U && prof->ema_ns >= 180000ULL &&
+        prof->ema_ns < 500000ULL) {
+      // Bridge the [200 us, 500 us) dead zone where default 200 us spin misses completion
+      // right before the presleep threshold and pays ~100 us DRM syncobj IRQ wake latency.
+      const std::uint64_t bridge_spin_ns =
+          std::min<std::uint64_t>(prof->ema_ns + 150000ULL, 650000ULL);
+      spin_ns = std::min<std::uint64_t>(std::max<std::uint64_t>(spin_ns, bridge_spin_ns),
+                                        eff_timeout);
+    } else if (prof != nullptr && prof->streak >= 3U) {
       const bool is_steady_graph = ((batch_key & 2ULL) != 0ULL);
       const std::uint64_t presleep_max_ns = is_steady_graph ? 100000000ULL : 16000000ULL;
       if (prof->ema_ns >= 500000ULL && prof->ema_ns <= presleep_max_ns) {

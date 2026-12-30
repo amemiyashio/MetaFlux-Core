@@ -203,6 +203,19 @@ struct HazardTracker {
             e.size = r.size;
             return;
           }
+          // Exact set union for touching or overlapping spans (zero gaps, zero false hazards).
+          if (e.offset <= r_end && r.offset <= e_end) {
+            const std::uint64_t u_off = (e.offset < r.offset) ? e.offset : r.offset;
+            const std::uint64_t u_end = (e_end > r_end) ? e_end : r_end;
+            if (u_end == UINT64_MAX) {
+              e.offset = 0U;
+              e.size = 0U;
+            } else {
+              e.offset = u_off;
+              e.size = u_end - u_off;
+            }
+            return;
+          }
           if (coalesce_same_handle) {
             const std::uint64_t u_off = (e.offset < r.offset) ? e.offset : r.offset;
             const std::uint64_t u_end = (e_end > r_end) ? e_end : r_end;
@@ -265,16 +278,30 @@ struct HazardTracker {
       } else {
         for (std::uint32_t i = 0U; i < n; ++i) {
           if (handles[i] == h) {
-            const auto& e = spans[i];
+            auto& e = spans[i];
             if (e.size == 0U || (e.offset == r.offset && e.size == r.size)) {
               return;
             }
             if (!coalesce_same_handle && r.size != 0U) {
-              const bool disjoint = (e.offset <= r.offset)
-                                        ? (r.offset - e.offset >= e.size)
-                                        : (e.offset - r.offset >= r.size);
-              if (disjoint) {
-                continue;
+              if (e.offset <= r.offset) {
+                const std::uint64_t delta = r.offset - e.offset;
+                if (delta == e.size && e.size <= UINT64_MAX - r.size) {
+                  e.size += r.size;
+                  return;
+                }
+                if (delta > e.size) {
+                  continue;
+                }
+              } else {
+                const std::uint64_t delta = e.offset - r.offset;
+                if (delta == r.size && e.size <= UINT64_MAX - r.size) {
+                  e.offset = r.offset;
+                  e.size += r.size;
+                  return;
+                }
+                if (delta > r.size) {
+                  continue;
+                }
               }
             }
             add_range_slow(handles, spans, count, has_subrange, bloom, overflow_flag, r,
