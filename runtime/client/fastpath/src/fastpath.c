@@ -489,10 +489,12 @@ static mf_shared_status_v1 mf_client_ring_wait(mf_client_ring_v1* ring, uint32_t
         (mf_atomic_load_u64_relaxed(&g_idle_ring) == ring_key &&
          mf_atomic_load_u64_relaxed(&g_idle_position) == current_position);
     if (!ring_idle && timeout_ns >= UINT64_C(10000)) {
-      const uint32_t max_spins = timeout_ns >= UINT64_C(200000)
-                                     ? UINT32_C(8192)
-                                     : (timeout_ns >= UINT64_C(50000) ? UINT32_C(2048)
-                                                                      : UINT32_C(512));
+      const uint32_t max_spins = timeout_ns >= UINT64_C(1000000)
+                                     ? UINT32_C(32768)
+                                     : (timeout_ns >= UINT64_C(200000)
+                                            ? UINT32_C(8192)
+                                            : (timeout_ns >= UINT64_C(50000) ? UINT32_C(2048)
+                                                                             : UINT32_C(512)));
       const uint32_t mask = ring->capacity - UINT32_C(1);
       const uint64_t* const slot_seq =
           &ring->descriptors[current_position & (uint64_t)mask].sequence;
