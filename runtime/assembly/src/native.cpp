@@ -217,6 +217,15 @@ public:
     if (elementwise_count_bound_ && request.element_count > 0U && threads < request.element_count) {
       return false;
     }
+    if (route_ && route_->ready()) {
+      const auto& max_wg = route_->max_workgroup_count();
+      const std::uint32_t dispatch_threads = dispatch_threads_for(request);
+      const std::uint32_t gx =
+          (dispatch_threads == 0U) ? 1U : ((dispatch_threads - 1U) / 128U + 1U);
+      if (gx > max_wg[0] || d.grid_y > max_wg[1]) {
+        return false;
+      }
+    }
     return true;
   }
   bool supports_bda_table_patches() const noexcept override {
@@ -246,7 +255,7 @@ public:
                      : 0U);
       backend::vulkan::VulkanAsyncTicket ticket{};
       if (route_->submit_async(*module_, launch_views, dispatch_threads, launch_flags, ticket,
-                               result.diagnostic)) {
+                               result.diagnostic, request.dimensions.grid_y, 1U)) {
         result.async_ticket = ticket.event_handle;
         result.status = MF_SHARED_SUCCESS;
         result.memory_active = true;
@@ -255,8 +264,8 @@ public:
       result.diagnostic.clear();
     }
 
-    auto frame =
-        route_->prepare_launch(*module_, launch_views, dispatch_threads, result.diagnostic);
+    auto frame = route_->prepare_launch(*module_, launch_views, dispatch_threads,
+                                        result.diagnostic, request.dimensions.grid_y, 1U);
     mf_runtime_execution execution{};
     const auto binding = frame ? frame->binding() : mf_backend_binding_v1{};
     const auto launch = frame ? frame->request() : mf_backend_launch_v1{};
@@ -365,7 +374,7 @@ public:
     backend::vulkan::VulkanAsyncTicket ticket{};
     if (route_->submit_async_with_bda_table(*module_, launch_views, dispatch_threads_for(request),
                                             launch_flags, translated_patches, ticket,
-                                            result.diagnostic)) {
+                                            result.diagnostic, request.dimensions.grid_y, 1U)) {
       result.async_ticket = ticket.event_handle;
       result.status = MF_SHARED_SUCCESS;
       result.memory_active = true;
