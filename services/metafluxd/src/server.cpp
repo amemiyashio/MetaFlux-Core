@@ -51,15 +51,15 @@ Session::Session(UniqueFd peer, ucred credentials, std::shared_ptr<CpuExecutionE
     const std::size_t pool_entries =
         (pool_cap > UINT64_C(1024) * UINT64_C(1024) * UINT64_C(1024)) ? std::size_t{512U}
                                                                       : std::size_t{256U};
-    // Cap live VK_EXT_external_memory_host (AMDGPU_GEM_USERPTR) BOs pooled in L2SlabPool so
-    // amdgpu_cs_parser_bos never walks GiB of idle userptr pages on every vkQueueSubmit2,
-    // while retaining up to pool_cap (2.5 GiB) of already-faulted unregistered slabs for
-    // NvmeSpiller with zero munmap/re-fault overhead.
+    // Keep up to l2_budget_bytes + 64 MiB of persistent registered VK_EXT_external_memory_host
+    // (AMDGPU_GEM_USERPTR) slabs warm in L2SlabPool so GPU launches recycle registered BOs
+    // with minimal live USERPTR footprint in amdgpu_cs_parser_bos, while NvmeSpiller detaches
+    // registered slabs right after Stage-1 compression and unreg_buckets_ retains up to pool_cap.
     const std::uint64_t reg_cap = std::clamp<std::uint64_t>(
-        nvme_policy_.l2_budget_bytes / UINT64_C(4),
+        nvme_policy_.l2_budget_bytes + UINT64_C(128) * UINT64_C(1024) * UINT64_C(1024),
         UINT64_C(32) * UINT64_C(1024) * UINT64_C(1024),
-        UINT64_C(64) * UINT64_C(1024) * UINT64_C(1024));
-    l2_slab_pool_.configure(pool_cap, pool_entries, reg_cap, std::size_t{64U});
+        UINT64_C(384) * UINT64_C(1024) * UINT64_C(1024));
+    l2_slab_pool_.configure(pool_cap, pool_entries, reg_cap, std::size_t{128U});
     l1_resident_objects_.reserve(64U);
     l2_resident_objects_.reserve(64U);
     pending_post_launch_prefetch_.deferred_refs.reserve(8U);
@@ -502,7 +502,8 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
           }
         }
         L2SlabPool::Entry pf_entry;
-        if (!acquire_l2_entry(ahead.object->logical_byte_size, pf_entry)) {
+        if (!acquire_l2_entry(ahead.object->logical_byte_size, pf_entry,
+                              /*prefer_registered=*/true, /*register_now=*/false)) {
           break;
         }
         if (nvme_prefetcher_.enqueue(ahead.object->id, gen, ahead.object->logical_byte_size,
@@ -637,6 +638,10 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
     if (writable && memory->kind == ObjectKind::kHostMemory) {
       last_launch_writes_host_memory_ = true;
     }
+    if (memory->memory_tier == MemoryTier::kL2ZeroCopy && memory->l2_host_slab.valid() &&
+        !memory->has_device_buffer()) {
+      (void)ensure_l2_gpu_registered(*memory);
+    }
     if (memory->has_device_buffer() && is_plugin_backend) {
       if ((entry.value % alignof(std::uint32_t)) != 0U) {
         return MF_SHARED_INVALID_ARGUMENT;
@@ -748,13 +753,7 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
       }
       if (target->memory_tier == MemoryTier::kL2ZeroCopy && target->l2_host_slab.valid() &&
           (!target->has_device_buffer() || target->device_buffer.device_address() == 0U)) {
-        runtime::DeviceBuffer zc = runtime_session_.register_host_buffer(
-            target->l2_host_slab.data(), target->l2_host_slab.mapped_size());
-        if (zc.valid() && zc.device_address() != 0U) {
-          target->device_buffer = std::move(zc);
-          bump_objects_mutation_epoch();
-          ++tier_stats_.l2_zc_imports;
-        }
+        (void)ensure_l2_gpu_registered(*target);
       }
       const std::uint64_t base_bda =
           target->has_device_buffer() ? target->device_buffer.device_address() : UINT64_C(0);
@@ -1041,7 +1040,10 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
           (unflushed_l2_launches_ >= UINT32_C(2)) &&
           is_pure_ro_l2_streaming(last_launch_writes_host_memory_);
       const std::uint32_t l2_launch_limit = l2_flush_launch_limit(pure_ro_128m);
-      const std::uint64_t l2_byte_limit = nvme_policy_.l2_budget_bytes / UINT64_C(2);
+      const std::uint64_t l2_byte_limit =
+          (nvme_policy_.l2_budget_bytes >= UINT64_C(256) * UINT64_C(1024) * UINT64_C(1024))
+              ? ((nvme_policy_.l2_budget_bytes / UINT64_C(4)) * UINT64_C(3))
+              : (nvme_policy_.l2_budget_bytes / UINT64_C(2));
       if (unflushed_l2_launches_ >= l2_launch_limit ||
           unflushed_l2_pinned_bytes_ >= l2_byte_limit) {
         pending_l2_flush_ = true;

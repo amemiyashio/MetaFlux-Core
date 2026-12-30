@@ -49,6 +49,10 @@ class NvmeTierSupervisor {
    * Returns nullptr when bypassed/incompressible (out_stored_bytes = 0). */
   const void* try_compress_chunk(const void* data, std::uint64_t byte_count,
                                  std::uint32_t& out_stored_bytes) noexcept;
+  bool compress_chunk_into(const void* data, std::uint64_t byte_count, void* dst,
+                           std::size_t dst_cap, std::uint32_t& out_stored_bytes) noexcept;
+  bool decompress_chunk(const void* comp_data, std::uint32_t comp_bytes, void* dst,
+                        std::uint64_t logical_bytes) noexcept;
 
   /* Thread-safe 3-tier CUDA tensor spill / restore / erase over io_uring NVMe. */
   bool put_tensor(std::uint64_t incarnation, std::uint64_t session_id, std::uint64_t object_id,

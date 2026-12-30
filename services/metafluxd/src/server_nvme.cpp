@@ -575,6 +575,52 @@ const void* NvmeTierSupervisor::try_compress_chunk(const void* data, std::uint64
   return slab.data();
 }
 
+bool NvmeTierSupervisor::compress_chunk_into(const void* data, std::uint64_t byte_count, void* dst,
+                                             std::size_t dst_cap,
+                                             std::uint32_t& out_stored_bytes) noexcept {
+  out_stored_bytes = 0U;
+  if (!active_ || !compress_enabled_ || data == nullptr || dst == nullptr ||
+      byte_count < nvme_codec::kMinCompressBytes || byte_count > kNvmeTensorChunkBytes ||
+      dst_cap < byte_count) {
+    return false;
+  }
+  const bool timing = __builtin_expect(codec_timing_enabled_, 0);
+  const std::uint64_t t0 = timing ? codec_now_ns() : 0U;
+  const nvme_codec::CompressResult cr = nvme_codec::compress(
+      data, byte_count, static_cast<std::uint8_t*>(dst), dst_cap, /*prefer_fast=*/true);
+  if (timing) {
+    const std::uint64_t enc_elapsed = codec_now_ns() - t0;
+    codec_enc_ns_.fetch_add(enc_elapsed, std::memory_order_relaxed);
+    if (__builtin_expect(mode_stats_enabled_ && codec_mode_stats_ != nullptr, 0)) {
+      codec_mode_stats_->at(static_cast<std::uint8_t>(cr.mode))
+          .enc_ns.fetch_add(enc_elapsed, std::memory_order_relaxed);
+    }
+  }
+  if (!cr.compressed || cr.stored_bytes == 0U || cr.stored_bytes >= byte_count ||
+      cr.stored_bytes > std::numeric_limits<std::uint32_t>::max()) {
+    return false;
+  }
+  if (cr.zero_chunks > 0U) {
+    codec_zero_chunks_.fetch_add(cr.zero_chunks, std::memory_order_relaxed);
+  }
+  out_stored_bytes = static_cast<std::uint32_t>(cr.stored_bytes);
+  return true;
+}
+
+bool NvmeTierSupervisor::decompress_chunk(const void* comp_data, std::uint32_t comp_bytes,
+                                          void* dst, std::uint64_t logical_bytes) noexcept {
+  if (comp_data == nullptr || comp_bytes == 0U || dst == nullptr || logical_bytes == 0U) {
+    return false;
+  }
+  const bool timing = __builtin_expect(codec_timing_enabled_, 0);
+  const std::uint64_t t0 = timing ? codec_now_ns() : 0U;
+  const bool ok = nvme_codec::decompress(comp_data, comp_bytes, dst, logical_bytes);
+  if (timing) {
+    codec_dec_ns_.fetch_add(codec_now_ns() - t0, std::memory_order_relaxed);
+  }
+  return ok;
+}
+
 bool NvmeTierSupervisor::put_tensor_ordered(std::uint64_t incarnation, std::uint64_t session_id,
                                             std::uint64_t object_id, std::uint32_t generation,
                                             const void* data, std::uint64_t byte_count,

@@ -638,22 +638,14 @@ mf_shared_status_v1 PeerCopyPool::execute(std::span<StripeTask> tasks) noexcept 
   return MF_SHARED_SUCCESS;
 }
 
-void PeerCopyPool::copy_local(void* dst, const void* src, std::size_t byte_count) noexcept {
+void PeerCopyPool::copy_local(void* dst, const void* src, std::size_t byte_count,
+                              std::size_t max_stripes) noexcept {
   if (dst == nullptr || src == nullptr || byte_count == 0U) {
     return;
   }
   constexpr std::size_t kParallelLocalMinBytes = 2U * 1024U * 1024U;
   constexpr std::size_t kStripeAlign = 4096U;
-  if (byte_count < kParallelLocalMinBytes) {
-    std::memcpy(dst, src, byte_count);
-    return;
-  }
-  const std::size_t raw_stripe = byte_count / kTotalStripes;
-  const std::size_t aligned_stripe = (raw_stripe / kStripeAlign) * kStripeAlign;
-  if (aligned_stripe == 0U) {
-    std::memcpy(dst, src, byte_count);
-    return;
-  }
+  const std::size_t num_stripes = std::clamp<std::size_t>(max_stripes, std::size_t{1U}, kTotalStripes);
   auto* dst_u8 = static_cast<std::uint8_t*>(dst);
   const auto* src_u8 = static_cast<const std::uint8_t*>(src);
   constexpr std::size_t kNtCopyMinBytes = 16U * 1024U * 1024U;
@@ -667,10 +659,34 @@ void PeerCopyPool::copy_local(void* dst, const void* src, std::size_t byte_count
     use_nt_copy = disjoint;
   }
 #endif
+  if (num_stripes == 1U || byte_count < kParallelLocalMinBytes) {
+    StripeTask single{
+        .fd = -1,
+        .peer_pid = 0,
+        .address = 0U,
+        .bytes = dst_u8,
+        .local_src = src_u8,
+        .byte_count = static_cast<std::uint64_t>(byte_count),
+        .read_from_peer = false,
+        .use_process_vm = false,
+        .is_local_copy = true,
+        .is_local_zero = false,
+        .use_nt_copy = use_nt_copy,
+        .status = MF_SHARED_SUCCESS,
+    };
+    (void)run_stripe_task(single);
+    return;
+  }
+  const std::size_t raw_stripe = byte_count / num_stripes;
+  const std::size_t aligned_stripe = (raw_stripe / kStripeAlign) * kStripeAlign;
+  if (aligned_stripe == 0U) {
+    std::memcpy(dst, src, byte_count);
+    return;
+  }
   std::array<StripeTask, kTotalStripes> tasks{};
   std::size_t off = 0U;
-  for (std::size_t i = 0U; i < kTotalStripes; ++i) {
-    const std::size_t len = (i + 1U == kTotalStripes) ? (byte_count - off) : aligned_stripe;
+  for (std::size_t i = 0U; i < num_stripes; ++i) {
+    const std::size_t len = (i + 1U == num_stripes) ? (byte_count - off) : aligned_stripe;
     tasks[i] = StripeTask{
         .fd = -1,
         .peer_pid = 0,
@@ -687,7 +703,7 @@ void PeerCopyPool::copy_local(void* dst, const void* src, std::size_t byte_count
     };
     off += len;
   }
-  (void)execute(tasks);
+  (void)execute(std::span<StripeTask>(tasks.data(), num_stripes));
 }
 
 void PeerCopyPool::zero_local(void* dst, std::size_t byte_count) noexcept {

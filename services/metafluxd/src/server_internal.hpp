@@ -205,7 +205,8 @@ public:
   PeerCopyPool& operator=(const PeerCopyPool&) = delete;
 
   [[nodiscard]] mf_shared_status_v1 execute(std::span<StripeTask> tasks) noexcept;
-  void copy_local(void* dst, const void* src, std::size_t byte_count) noexcept;
+  void copy_local(void* dst, const void* src, std::size_t byte_count,
+                  std::size_t max_stripes = kTotalStripes) noexcept;
   void zero_local(void* dst, std::size_t byte_count) noexcept;
   [[nodiscard]] bool is_all_zero(const void* src, std::size_t byte_count) noexcept;
   void shutdown() noexcept;
@@ -540,18 +541,20 @@ public:
 
   AnonymousHostSlab(AnonymousHostSlab&& other) noexcept
       : ptr_(std::exchange(other.ptr_, nullptr)),
-        mapped_size_(std::exchange(other.mapped_size_, 0U)) {}
+        mapped_size_(std::exchange(other.mapped_size_, 0U)),
+        huge_aligned_(std::exchange(other.huge_aligned_, false)) {}
 
   AnonymousHostSlab& operator=(AnonymousHostSlab&& other) noexcept {
     if (this != &other) {
       reset();
       ptr_ = std::exchange(other.ptr_, nullptr);
       mapped_size_ = std::exchange(other.mapped_size_, 0U);
+      huge_aligned_ = std::exchange(other.huge_aligned_, false);
     }
     return *this;
   }
 
-  [[nodiscard]] bool allocate(std::uint64_t byte_count) noexcept {
+  [[nodiscard]] bool allocate(std::uint64_t byte_count, bool huge_align = false) noexcept {
     reset();
     if (byte_count == 0U || byte_count > std::numeric_limits<std::uint64_t>::max() - 4095U) {
       return false;
@@ -560,6 +563,37 @@ public:
     if (aligned == 0U || aligned > std::numeric_limits<std::size_t>::max()) {
       return false;
     }
+#ifdef MADV_HUGEPAGE
+    if (huge_align && aligned >= UINT64_C(2) * UINT64_C(1024) * UINT64_C(1024)) {
+      constexpr std::size_t kHugeAlign = std::size_t{2U} * 1024U * 1024U;
+      if (aligned <= std::numeric_limits<std::size_t>::max() - kHugeAlign) {
+        const std::size_t alloc_sz = static_cast<std::size_t>(aligned) + kHugeAlign;
+        void* raw = mmap(nullptr, alloc_sz, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (raw != MAP_FAILED) {
+          const auto raw_addr = reinterpret_cast<std::uintptr_t>(raw);
+          const auto aligned_addr = (raw_addr + (kHugeAlign - 1U)) & ~(kHugeAlign - 1U);
+          const std::size_t lead = static_cast<std::size_t>(aligned_addr - raw_addr);
+          const std::size_t trail = kHugeAlign - lead;
+          if (lead > 0U) {
+            (void)munmap(raw, lead);
+          }
+          if (trail > 0U) {
+            (void)munmap(reinterpret_cast<void*>(aligned_addr + static_cast<std::size_t>(aligned)),
+                         trail);
+          }
+          void* p = reinterpret_cast<void*>(aligned_addr);
+          (void)madvise(p, static_cast<std::size_t>(aligned), MADV_HUGEPAGE);
+          ptr_ = p;
+          mapped_size_ = static_cast<std::size_t>(aligned);
+          huge_aligned_ = true;
+          return true;
+        }
+      }
+    }
+#else
+    (void)huge_align;
+#endif
     void* p = mmap(nullptr, static_cast<std::size_t>(aligned), PROT_READ | PROT_WRITE,
                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (p == MAP_FAILED) {
@@ -567,6 +601,7 @@ public:
     }
     ptr_ = p;
     mapped_size_ = static_cast<std::size_t>(aligned);
+    huge_aligned_ = false;
     return true;
   }
 
@@ -576,6 +611,7 @@ public:
     }
     ptr_ = nullptr;
     mapped_size_ = 0U;
+    huge_aligned_ = false;
   }
 
   [[nodiscard]] void* data() const noexcept { return ptr_; }
@@ -583,10 +619,12 @@ public:
     return static_cast<std::uint64_t>(mapped_size_);
   }
   [[nodiscard]] bool valid() const noexcept { return ptr_ != nullptr; }
+  [[nodiscard]] bool is_huge_aligned() const noexcept { return huge_aligned_; }
 
 private:
   void* ptr_ = nullptr;
   std::size_t mapped_size_ = 0U;
+  bool huge_aligned_ = false;
 };
 
 // Strictly session-thread-owned pool of recycled 4 KiB-aligned AnonymousHostSlab +
@@ -631,7 +669,9 @@ public:
   void configure(std::uint64_t max_bytes, std::size_t max_entries = 64U,
                  std::uint64_t max_registered_bytes = 0U,
                  std::size_t max_registered_entries = 0U) noexcept;
-  [[nodiscard]] bool acquire(std::uint64_t aligned_bytes, Entry& out) noexcept;
+  [[nodiscard]] bool acquire(std::uint64_t aligned_bytes, Entry& out,
+                             bool prefer_registered = true,
+                             bool allow_unreg_fallback = true) noexcept;
   [[nodiscard]] bool recycle(Entry&& entry) noexcept;
   void clear() noexcept;
 
@@ -688,6 +728,7 @@ struct PrefetchSlot final {
   std::uint32_t object_generation = 0U;
   std::uint32_t nvme_stored_bytes = 0U;
   std::uint64_t logical_bytes = 0U;
+  std::uint64_t registered_bytes = 0U;
   std::uint64_t enqueue_seq = 0U;
   bool cancelled = false;
   bool dma_started = false;
@@ -755,6 +796,7 @@ public:
   [[nodiscard]] bool enabled() const noexcept { return running_ && max_slots_ > 0U; }
   [[nodiscard]] std::size_t max_slots() const noexcept { return max_slots_; }
   [[nodiscard]] std::uint64_t reserved_bytes() const noexcept { return reserved_bytes_; }
+  [[nodiscard]] std::uint64_t registered_bytes() const noexcept { return registered_bytes_; }
   [[nodiscard]] std::size_t active_slot_count() const noexcept {
     return active_slots_.load(std::memory_order_acquire);
   }
@@ -819,6 +861,7 @@ private:
   std::size_t max_dma_readers_ = kDefaultMaxDmaReaders;
   bool running_ = false;
   std::uint64_t reserved_bytes_ = 0U;
+  std::uint64_t registered_bytes_ = 0U;
   std::uint64_t next_seq_ = 0U;
   std::atomic<std::size_t> active_slots_{0U};
   std::atomic<std::size_t> in_flight_reads_{0U};
@@ -843,10 +886,12 @@ private:
 
 enum class SpillState : std::uint8_t {
   kEmpty = 0U,
-  kQueued = 1U,
-  kWriting = 2U,
-  kDone = 3U,
-  kFailed = 4U,
+  kCompQueued = 1U,
+  kCompressing = 2U,
+  kQueued = 3U,
+  kWriting = 4U,
+  kDone = 5U,
+  kFailed = 6U,
 };
 
 struct SpillSlot final {
@@ -854,22 +899,38 @@ struct SpillSlot final {
   std::uint64_t object_id = 0U;
   std::uint32_t object_generation = 0U;
   std::uint32_t stored_bytes = 0U;
+  std::uint32_t comp_bytes = 0U;
   std::uint64_t logical_bytes = 0U;
   std::uint64_t registered_bytes = 0U;
   std::uint64_t enqueue_seq = 0U;
   bool borrowed = false;
+  bool detached_comp = false;
+  bool precomp_ready = false;
+  bool precomp_attempted = false;
   const void* raw_src_ptr = nullptr;
   L2SlabPool::Entry entry;
+  AnonymousHostSlab comp_slab;
 };
 
 struct CompletedSpill final {
   std::uint64_t object_id = 0U;
   std::uint32_t object_generation = 0U;
   std::uint32_t stored_bytes = 0U;
+  std::uint32_t comp_bytes = 0U;
   std::uint64_t logical_bytes = 0U;
   bool succeeded = false;
   bool was_borrowed = false;
+  bool detached_comp = false;
+  bool precomp_ready = false;
   L2SlabPool::Entry entry;
+  AnonymousHostSlab comp_slab;
+};
+
+struct ReclaimedCompData final {
+  AnonymousHostSlab comp_slab;
+  std::uint32_t comp_bytes = 0U;
+  bool detached_comp = false;
+  bool precomp_ready = false;
 };
 
 // Race-free detached-slab background dirty L2->L3 NVMe spiller.
@@ -886,6 +947,7 @@ public:
   static constexpr std::uint64_t kMaxQueuedSpillBytes =
       UINT64_C(2048) * UINT64_C(1024) * UINT64_C(1024);
   static constexpr std::size_t kWorkerCount = 6U;
+  static constexpr std::size_t kCompWorkerCount = 4U;
 
   NvmeSpiller() noexcept {
     slot_hash_.fill(kHashEmpty);
@@ -931,6 +993,12 @@ public:
   [[nodiscard]] std::size_t completed_slot_count() const noexcept {
     return completed_slots_.load(std::memory_order_acquire);
   }
+  [[nodiscard]] std::size_t detached_entry_count() const noexcept {
+    return detached_entry_count_.load(std::memory_order_acquire);
+  }
+  [[nodiscard]] std::size_t comp_in_flight_count() const noexcept {
+    return comp_in_flight_.load(std::memory_order_acquire);
+  }
   [[nodiscard]] std::uint64_t active_bytes() const noexcept {
     return active_bytes_.load(std::memory_order_acquire);
   }
@@ -966,7 +1034,11 @@ public:
 
   [[nodiscard]] bool enqueue(std::uint64_t object_id, std::uint32_t generation,
                              std::uint64_t logical_bytes, L2SlabPool::Entry& entry,
-                             bool keep_device_buffer = false) noexcept;
+                             bool keep_device_buffer = false,
+                             bool detach_after_compress = false,
+                             AnonymousHostSlab* prealloc_comp_slab = nullptr) noexcept;
+  void reap_detached_entries(std::vector<L2SlabPool::Entry>& out_entries) noexcept;
+  [[nodiscard]] bool wait_one_detached_entry(L2SlabPool::Entry& out_entry) noexcept;
   [[nodiscard]] bool enqueue_writeback(std::uint64_t object_id, std::uint32_t generation,
                                        std::uint64_t logical_bytes,
                                        const void* raw_src_ptr) noexcept;
@@ -985,7 +1057,8 @@ public:
                                     bool allow_borrow, bool& out_borrowed,
                                     void (*before_wait)(void*) noexcept = nullptr,
                                     void* before_wait_ctx = nullptr,
-                                    std::uint32_t* out_stored_bytes = nullptr) noexcept;
+                                    std::uint32_t* out_stored_bytes = nullptr,
+                                    ReclaimedCompData* out_comp_data = nullptr) noexcept;
   [[nodiscard]] bool wait_borrowed_complete(std::uint64_t object_id, std::uint32_t generation,
                                             bool& out_wrote_ok,
                                             void (*before_wait)(void*) noexcept = nullptr,
@@ -994,14 +1067,17 @@ public:
   [[nodiscard]] bool cancel_and_reclaim(std::uint64_t object_id, std::uint32_t generation,
                                         L2SlabPool::Entry& out_entry, bool& out_wrote_ok,
                                         void (*before_wait)(void*) noexcept = nullptr,
-                                        void* before_wait_ctx = nullptr) noexcept {
+                                        void* before_wait_ctx = nullptr,
+                                        ReclaimedCompData* out_comp_data = nullptr) noexcept {
     bool borrowed = false;
     return reclaim_object(object_id, generation, out_entry, out_wrote_ok, false, borrowed,
-                          before_wait, before_wait_ctx);
+                          before_wait, before_wait_ctx, nullptr, out_comp_data);
   }
 
 private:
   void worker_loop() noexcept;
+  void comp_worker_loop() noexcept;
+  [[nodiscard]] bool ensure_comp_workers_locked() noexcept;
   void release_active_bytes_locked(std::uint64_t bytes) noexcept {
     const std::uint64_t cur = active_bytes_.load(std::memory_order_relaxed);
     active_bytes_.store((cur >= bytes) ? (cur - bytes) : 0U, std::memory_order_release);
@@ -1024,6 +1100,8 @@ private:
   std::uint64_t next_seq_ = 0U;
   std::atomic<std::size_t> active_slots_{0U};
   std::atomic<std::size_t> completed_slots_{0U};
+  std::atomic<std::size_t> detached_entry_count_{0U};
+  std::atomic<std::size_t> comp_in_flight_{0U};
   std::atomic<std::uint64_t> active_bytes_{0U};
   std::atomic<std::uint64_t> registered_bytes_{0U};
   std::atomic<std::uint64_t> wait_ns_{0U};
@@ -1035,8 +1113,11 @@ private:
 
   std::mutex mu_;
   std::condition_variable cv_worker_;
+  std::condition_variable cv_comp_;
   std::condition_variable cv_session_;
   std::size_t session_waiters_ = 0U;
+  std::size_t comp_queued_count_ = 0U;
+  std::size_t compressing_count_ = 0U;
   std::size_t queued_count_ = 0U;
   std::size_t writing_count_ = 0U;
   std::uint64_t pending_bytes_ = 0U;
@@ -1048,12 +1129,16 @@ private:
   std::size_t dma_active_ = 0U;
   std::atomic<std::size_t> allowed_dma_writers_{kWorkerCount};
   bool stop_ = false;
+  bool comp_workers_started_ = false;
   std::array<SpillSlot, kMaxSlots> slots_{};
   std::array<std::int16_t, kSlotHashCap> slot_hash_{};
   std::array<std::uint64_t, kBitmapWords> empty_bitmap_{};
+  std::array<std::uint64_t, kBitmapWords> comp_queued_bitmap_{};
   std::array<std::uint64_t, kBitmapWords> queued_bitmap_{};
   std::array<std::uint64_t, kBitmapWords> done_bitmap_{};
+  std::vector<L2SlabPool::Entry> detached_entries_;
   std::array<std::thread, kWorkerCount> workers_{};
+  std::array<std::thread, kCompWorkerCount> comp_workers_{};
 
   [[nodiscard]] static constexpr std::size_t hash_slot_key(std::uint64_t object_id,
                                                            std::uint32_t generation) noexcept {
@@ -1157,6 +1242,7 @@ private:
   }
   void release_slot_to_empty_locked(std::size_t idx) noexcept {
     slot_hash_remove_locked(idx);
+    clear_bitmap_bit(comp_queued_bitmap_, idx);
     clear_bitmap_bit(queued_bitmap_, idx);
     clear_bitmap_bit(done_bitmap_, idx);
     set_bitmap_bit(empty_bitmap_, idx);
@@ -1165,12 +1251,17 @@ private:
     s.object_id = 0U;
     s.object_generation = 0U;
     s.stored_bytes = 0U;
+    s.comp_bytes = 0U;
     s.logical_bytes = 0U;
     release_registered_bytes_locked(s.registered_bytes);
     s.registered_bytes = 0U;
     s.enqueue_seq = 0U;
     s.borrowed = false;
+    s.detached_comp = false;
+    s.precomp_ready = false;
+    s.precomp_attempted = false;
     s.raw_src_ptr = nullptr;
+    s.comp_slab.reset();
   }
   void shrink_high_water_locked() noexcept {
     while (high_water_slot_ > 0U && slots_[high_water_slot_ - 1U].state == SpillState::kEmpty) {
@@ -1842,17 +1933,16 @@ private:
   void flush_gpu_batch_if_dirty() noexcept;
   static void flush_gpu_before_nvme_wait(void* ctx) noexcept;
   static void notify_spiller_demand_zero(void* ctx) noexcept;
-  [[nodiscard]] bool acquire_l2_entry(std::uint64_t logical_bytes,
-                                      L2SlabPool::Entry& out) noexcept;
+  [[nodiscard]] bool acquire_l2_entry(std::uint64_t logical_bytes, L2SlabPool::Entry& out,
+                                      bool prefer_registered = true,
+                                      bool register_now = true) noexcept;
+  [[nodiscard]] std::uint64_t live_l2_registered_bytes() const noexcept;
+  [[nodiscard]] bool register_l2_slab(AnonymousHostSlab& slab,
+                                      runtime::DeviceBuffer& out_buf) noexcept;
+  [[nodiscard]] bool ensure_l2_gpu_registered(Object& obj) noexcept;
+  [[nodiscard]] bool enqueue_dirty_l2_spill(Object& victim, std::uint64_t sz) noexcept;
   void recycle_l2_entry(L2SlabPool::Entry&& entry) noexcept;
-  [[nodiscard]] bool can_keep_spill_registered() const noexcept {
-    const std::uint64_t cap = std::max<std::uint64_t>(
-        nvme_policy_.l2_budget_bytes + UINT64_C(128) * UINT64_C(1024) * UINT64_C(1024),
-        UINT64_C(384) * UINT64_C(1024) * UINT64_C(1024));
-    const std::uint64_t cur = l2_used_bytes_ + nvme_prefetcher_.reserved_bytes() +
-                              l2_slab_pool_.registered_bytes() + nvme_spiller_.registered_bytes();
-    return cur <= cap;
-  }
+  [[nodiscard]] bool can_keep_spill_registered() const noexcept { return false; }
   void update_l3_stride_detector(Object& cur_obj, std::uint32_t cur_slot_idx, bool for_write,
                                  std::uint8_t arg_slot, bool multi_tensor_launch,
                                  std::int64_t& out_stride, std::uint32_t& out_streak) noexcept;
@@ -1887,6 +1977,7 @@ private:
                                   bool prune_markov_on_discard = false,
                                   bool* out_had_cancel = nullptr) noexcept;
   void shutdown_prefetcher() noexcept;
+  void reap_detached_spill_entries() noexcept;
   void apply_completed_spill(CompletedSpill& cs, bool* out_any_failed = nullptr) noexcept;
   void reap_completed_spills(bool* out_any_failed = nullptr) noexcept;
   [[nodiscard]] bool wait_and_reap_one_spill(bool* out_any_failed = nullptr) noexcept;
@@ -1902,12 +1993,13 @@ private:
   [[nodiscard]] mf_shared_status_v1 ensure_object_resident(
       Object& object, bool for_write, bool discard_contents = false,
       DeferredPrefetch* out_deferred_prefetch = nullptr, std::uint8_t arg_slot = 0U,
-      bool multi_tensor_launch = false) noexcept;
+      bool multi_tensor_launch = false, bool for_gpu_launch = true) noexcept;
   void erase_object_nvme(Object& object) noexcept;
   void account_tier_release(const Object& object) noexcept;
 
   [[nodiscard]] mf_shared_status_v1 pump_once() noexcept;
   [[nodiscard]] std::uint32_t pump_launch_burst(bool& fatal_error) noexcept;
+  [[nodiscard]] std::uint32_t pump_noop_burst(bool& fatal_error) noexcept;
   [[nodiscard]] mf_shared_status_v1 process_command(const mf_ring_descriptor_v1& command,
                                                     std::uint64_t& result_id,
                                                     std::uint64_t& result_generation,
@@ -2028,6 +2120,7 @@ private:
   std::uint64_t l1_used_bytes_ = 0U;
   std::uint64_t l2_used_bytes_ = 0U;
   std::uint64_t l3_used_bytes_ = 0U;
+  std::vector<L2SlabPool::Entry> scratch_detached_entries_;
   std::vector<Object*> l1_resident_objects_;
   std::vector<Object*> l2_resident_objects_;
   std::uint64_t tier_clock_ = 0U;
