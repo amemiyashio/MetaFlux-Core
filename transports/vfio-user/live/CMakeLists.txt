@@ -37,7 +37,7 @@ if(METAFLUX_VFIO_USER_INCLUDE_DIR AND METAFLUX_VFIO_USER_LIBRARY)
     PRIVATE
       "${CMAKE_BINARY_DIR}/contracts/generated/include"
       "${CMAKE_SOURCE_DIR}/contracts/shared/device/v1/include"
-      "${CMAKE_SOURCE_DIR}/contracts/uapi/linux/v1/include"
+      "${CMAKE_SOURCE_DIR}/contracts/driver/linux/v1/include"
   )
   target_link_libraries(
     metaflux_vfu_live_server

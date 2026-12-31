@@ -25,7 +25,7 @@ target_include_directories(
   PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
     "${PROJECT_SOURCE_DIR}/compiler/core/include"
-    "${PROJECT_SOURCE_DIR}/contracts/plugin/backend/v1/include"
+    "${PROJECT_SOURCE_DIR}/contracts/hal/v1/include"
 )
 target_include_directories(metaflux_compiler_vulkan SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS} ${MLIR_INCLUDE_DIRS})
 target_link_libraries(

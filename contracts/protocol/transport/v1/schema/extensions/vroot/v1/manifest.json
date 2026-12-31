@@ -7,13 +7,13 @@
       "id": "transport.base.v0",
       "version": "0.1",
       "path": "contracts/protocol/transport/v1/schema/manifest.json",
-      "sha256": "bb02d23f23cd4dac518cae4b73363a59f8092a708ea8ab70f99d4b5e8d7b7831"
+      "sha256": "10359f77c4aa7350097c4ee13e3d81f763ea9ce588c4d7c70730fdbe566293bc"
     },
     {
       "id": "transport.lifecycle-extension.v1",
       "version": "1.0",
       "path": "contracts/protocol/transport/v1/schema/extensions/lifecycle/v1/manifest.json",
-      "sha256": "91206a1668002615759e6ae66d5e6b34ab8be06190acc21c0b2ba122e6668bff"
+      "sha256": "0a13a71abe99f8dd8564ab169b848f07c48592915e97c0abeddfa8aed9e7a5f6"
     }
   ],
   "profile": {

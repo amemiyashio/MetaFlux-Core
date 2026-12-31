@@ -12,8 +12,8 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-ARGUMENTS_H = ROOT / "contracts/plugin/backend/v1/include/metaflux/backend/vulkan_arguments.h"
-ARGUMENTS_TEST = ROOT / "contracts/plugin/backend/v1/tests/vulkan_arguments.c"
+ARGUMENTS_H = ROOT / "contracts/hal/v1/include/metaflux/contracts/hal/vulkan_arguments.h"
+ARGUMENTS_TEST = ROOT / "contracts/hal/v1/tests/vulkan_arguments.c"
 BACKEND_README = ROOT / "execution/vulkan/README.md"
 LOWERING = ROOT / "compiler/targets/vulkan/src/lowering.cpp"
 

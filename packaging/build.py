@@ -253,7 +253,7 @@ def validate_payload(stage: Path, kind: str, readelf: str) -> None:
     if kind == "backend-vulkan":
         required = [
             BACKEND_VULKAN_SHARED_LIBRARY,
-            *(f"usr/include/metaflux/backend/{name}" for name in BACKEND_VULKAN_HEADERS),
+            *(f"usr/include/metaflux/contracts/hal/{name}" for name in BACKEND_VULKAN_HEADERS),
             "usr/share/doc/metaflux-backend-vulkan/README.md",
         ]
     else:
@@ -333,8 +333,8 @@ def stage_backend_vulkan(build_dir: Path, stage: Path) -> None:
     shutil.copyfile(candidates[0], stage / BACKEND_VULKAN_SHARED_LIBRARY)
     shutil.copymode(candidates[0], stage / BACKEND_VULKAN_SHARED_LIBRARY)
 
-    header_source = PROJECT_ROOT / "contracts/plugin/backend/v1/include/metaflux/backend"
-    header_stage = stage / "usr/include/metaflux/backend"
+    header_source = PROJECT_ROOT / "contracts/hal/v1/include/metaflux/contracts/hal"
+    header_stage = stage / "usr/include/metaflux/contracts/hal"
     header_stage.mkdir(parents=True, exist_ok=True)
     for name in BACKEND_VULKAN_HEADERS:
         source = header_source / name

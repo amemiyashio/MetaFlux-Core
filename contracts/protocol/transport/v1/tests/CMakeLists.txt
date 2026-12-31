@@ -4,7 +4,7 @@ target_include_directories(
   metaflux_transport_schema_fixture
   PRIVATE
     "${PROJECT_SOURCE_DIR}/contracts/shared/device/v1/include"
-    "${PROJECT_SOURCE_DIR}/contracts/uapi/linux/v1/include"
+    "${PROJECT_SOURCE_DIR}/contracts/driver/linux/v1/include"
 )
 metaflux_configure_target(metaflux_transport_schema_fixture C)
 add_test(NAME metaflux.contract.transport-schema-c COMMAND metaflux_transport_schema_fixture)
@@ -17,7 +17,7 @@ if(CMAKE_CXX_COMPILER_LOADED)
     metaflux_transport_schema_cpp_fixture
     PRIVATE
       "${PROJECT_SOURCE_DIR}/contracts/shared/device/v1/include"
-      "${PROJECT_SOURCE_DIR}/contracts/uapi/linux/v1/include"
+      "${PROJECT_SOURCE_DIR}/contracts/driver/linux/v1/include"
   )
   metaflux_configure_target(metaflux_transport_schema_cpp_fixture CXX)
   add_test(NAME metaflux.contract.transport-schema-cpp COMMAND metaflux_transport_schema_cpp_fixture)

@@ -23,7 +23,7 @@ metaflux_register_component_graph_entry(
 target_include_directories(
   metaflux_execution_vulkan
   PUBLIC
-    "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/contracts/plugin/backend/v1/include>"
+    "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/contracts/hal/v1/include>"
     "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>"
 )
 target_link_libraries(

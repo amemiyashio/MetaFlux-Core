@@ -131,8 +131,8 @@ def main() -> int:
         contents = run(["dpkg-deb", "--contents", str(deb)])
         for token in (
             SHARED_LIBRARY_NAME,
-            "metaflux/backend/vulkan.h",
-            "metaflux/backend/api.h",
+            "metaflux/contracts/hal/vulkan.h",
+            "metaflux/contracts/hal/api.h",
             "metaflux-backend-vulkan/README.md",
         ):
             assert token in contents, f"deb is missing {token}: {contents}"

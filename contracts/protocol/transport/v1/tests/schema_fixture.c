@@ -1,9 +1,9 @@
 #include <stdint.h>
 #include <string.h>
 
-#include <metaflux/shared/device.h>
+#include <metaflux/contracts/shared/device.h>
 #include <metaflux/transport/generated.h>
-#include <metaflux/uapi/transport.h>
+#include <metaflux/contracts/driver/linux/transport.h>
 
 int main(void) {
   mf_transport_negotiate_v0 negotiation;

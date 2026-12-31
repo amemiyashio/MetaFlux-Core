@@ -1,7 +1,7 @@
 #include <cstdint>
 #include <cstring>
 
-#include <metaflux/shared/device.h>
+#include <metaflux/contracts/shared/device.h>
 #include <metaflux/transport/generated.h>
 
 int main() {

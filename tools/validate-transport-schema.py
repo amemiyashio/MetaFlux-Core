@@ -282,7 +282,7 @@ def emit_header(root: Path, manifest_path: Path, manifest: dict[str, Any], loade
         "#include <stdint.h>",
         "#include <stdalign.h>",
         "#include <linux/ioctl.h>",
-        '#include "metaflux/shared/device.h"',
+        '#include "metaflux/contracts/shared/device.h"',
         "#define MF_SCHEMA_U8 uint8_t",
         "#define MF_SCHEMA_U16 uint16_t",
         "#define MF_SCHEMA_U32 uint32_t",

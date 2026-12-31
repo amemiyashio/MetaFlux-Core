@@ -21,7 +21,7 @@ add_custom_command(
     "${PROJECT_SOURCE_DIR}/contracts/shared/device/v1/schema/ring.json"
     "${PROJECT_SOURCE_DIR}/contracts/protocol/transport/v1/schema/negotiation.json"
     "${PROJECT_SOURCE_DIR}/contracts/protocol/transport/v1/schema/vfio_user.json"
-    "${PROJECT_SOURCE_DIR}/contracts/uapi/linux/v1/schema/uapi.json"
+    "${PROJECT_SOURCE_DIR}/contracts/driver/linux/v1/schema/uapi.json"
   VERBATIM
 )
 add_custom_target(metaflux_transport_schema ALL DEPENDS "${METAFLUX_TRANSPORT_SCHEMA_HEADER}")
@@ -111,7 +111,7 @@ target_include_directories(
   INTERFACE
     "$<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/generated/include>"
     "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/shared/device/v1/include>"
-    "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/uapi/linux/v1/include>"
+    "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/driver/linux/v1/include>"
     "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>"
 )
 install(
@@ -127,7 +127,7 @@ install(
   COMPONENT Runtime
 )
 install(
-  DIRECTORY uapi/linux/v1/include/
+  DIRECTORY driver/linux/v1/include/
   DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
   COMPONENT Runtime
 )
@@ -143,9 +143,10 @@ metaflux_add_component(
 )
 list(APPEND metaflux_runtime_contract_targets metaflux_shared_device_layout)
 
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/plugin/backend/v1/include/metaflux/backend/api.h")
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/hal/v1/include/metaflux/contracts/hal/api.h")
   add_library(metaflux_backend_plugin_api INTERFACE)
   add_library(MetaFlux::BackendPluginApi ALIAS metaflux_backend_plugin_api)
+  add_library(MetaFlux::ContractsHal ALIAS metaflux_backend_plugin_api)
   set_target_properties(
     metaflux_backend_plugin_api
     PROPERTIES EXPORT_NAME BackendPluginApi
@@ -159,20 +160,21 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/plugin/backend/v1/include/metaflux/backen
   target_include_directories(
     metaflux_backend_plugin_api
     INTERFACE
-      "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/plugin/backend/v1/include>"
+      "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/hal/v1/include>"
       "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>"
   )
   list(APPEND metaflux_runtime_contract_targets metaflux_backend_plugin_api)
   install(
-    DIRECTORY plugin/backend/v1/include/
+    DIRECTORY hal/v1/include/
     DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
     COMPONENT Runtime
   )
 endif()
 
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/protocol/client/v1/include/metaflux/client/protocol.h")
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/protocol/client/v1/include/metaflux/contracts/protocol/client.h")
   add_library(metaflux_client_protocol INTERFACE)
   add_library(MetaFlux::ClientProtocol ALIAS metaflux_client_protocol)
+  add_library(MetaFlux::ContractsClient ALIAS metaflux_client_protocol)
   set_target_properties(metaflux_client_protocol PROPERTIES EXPORT_NAME ClientProtocol)
   metaflux_register_component_graph_entry(
     metaflux_client_protocol
@@ -197,6 +199,7 @@ endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/operator/v1/include/metaflux/contracts/operator/operator.h")
   add_library(metaflux_operator_contract INTERFACE)
   add_library(MetaFlux::OperatorContract ALIAS metaflux_operator_contract)
+  add_library(MetaFlux::ContractsOperator ALIAS metaflux_operator_contract)
   set_target_properties(metaflux_operator_contract PROPERTIES EXPORT_NAME OperatorContract)
   metaflux_register_component_graph_entry(
     metaflux_operator_contract
@@ -218,9 +221,10 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/operator/v1/include/metaflux/contracts/op
   )
 endif()
 
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/kvtier/v1/include/metaflux/contracts/kvtier/kvtier.h")
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/storage/v1/include/metaflux/contracts/storage/storage.h")
   add_library(metaflux_kvtier_contract INTERFACE)
   add_library(MetaFlux::KvTierContract ALIAS metaflux_kvtier_contract)
+  add_library(MetaFlux::ContractsStorage ALIAS metaflux_kvtier_contract)
   set_target_properties(metaflux_kvtier_contract PROPERTIES EXPORT_NAME KvTierContract)
   metaflux_register_component_graph_entry(
     metaflux_kvtier_contract
@@ -231,12 +235,12 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/kvtier/v1/include/metaflux/contracts/kvti
   target_include_directories(
     metaflux_kvtier_contract
     INTERFACE
-      "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/kvtier/v1/include>"
+      "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/storage/v1/include>"
       "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>"
   )
   list(APPEND metaflux_runtime_contract_targets metaflux_kvtier_contract)
   install(
-    DIRECTORY kvtier/v1/include/
+    DIRECTORY storage/v1/include/
     DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
     COMPONENT Runtime
   )
@@ -275,8 +279,8 @@ if(BUILD_TESTING AND METAFLUX_BUILD_TESTS)
   add_subdirectory(protocol/transport/v1/tests)
   add_subdirectory(shared/device/v1/tests)
   add_subdirectory(protocol/client/v1/tests)
-  add_subdirectory(plugin/backend/v1/tests)
+  add_subdirectory(hal/v1/tests)
   if(TARGET metaflux_kvtier_contract)
-    add_subdirectory(kvtier/v1/tests)
+    add_subdirectory(storage/v1/tests)
   endif()
 endif()
