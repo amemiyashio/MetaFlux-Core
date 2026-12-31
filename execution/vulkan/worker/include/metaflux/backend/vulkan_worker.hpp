@@ -68,6 +68,38 @@ struct VulkanBatchDispatch {
   std::uint32_t grid_z = 1U;
 };
 
+// Pre-resolved fast-submit payload for immutable direct-buffer + push-constant
+// launches, validated by VulkanExecutionRoute::buffer_map_epoch().
+struct VulkanPreparedFastDispatch {
+  static constexpr std::size_t kMaxBindings = 16U;
+  static constexpr std::size_t kMaxPushBytes = 128U;
+  struct SsboBinding {
+    std::uint64_t vk_buffer = 0U;
+    std::uint64_t offset = 0U;
+    std::uint64_t range = 0U;
+  };
+  struct HazardRange {
+    std::uint64_t handle = 0U;
+    std::uint64_t offset = 0U;
+    std::uint64_t size = 0U;
+  };
+  const void* fast_pipeline = nullptr;
+  std::uint64_t buffer_map_epoch = 0U;
+  std::uint64_t direct_inc = 0U;
+  std::uint64_t staged_inc = 0U;
+  std::array<SsboBinding, kMaxBindings> ssbo_bindings{};
+  std::array<HazardRange, kMaxBindings> read_hazards{};
+  std::array<HazardRange, kMaxBindings> write_hazards{};
+  alignas(8) std::array<std::uint8_t, kMaxPushBytes> push_buf{};
+  std::uint32_t ssbo_count = 0U;
+  std::uint32_t read_hazard_count = 0U;
+  std::uint32_t write_hazard_count = 0U;
+  std::uint32_t push_size = 0U;
+  std::uint32_t grid[3] = {1U, 1U, 1U};
+  std::uint32_t flags = 0U;
+  bool valid = false;
+};
+
 // Owns prepared device work and borrows host views until completion. Runtime
 // submits and waits through the neutral backend ABI before requesting copy-back.
 class VulkanLaunch final {
@@ -135,6 +167,18 @@ public:
                                   std::uint32_t element_count, std::uint32_t launch_flags,
                                   VulkanAsyncTicket& out_ticket, std::string& diagnostic,
                                   std::uint32_t grid_y = 1U, std::uint32_t grid_z = 1U);
+  // Pre-resolves a direct-buffer + push-constant launch once so repeated hits skip
+  // per-argument buffer-map lookup and SSBO/hazard/push-constant packing.
+  [[nodiscard]] bool prepare_fast_dispatch(VulkanKernelModule& module,
+                                           std::span<const VulkanLaunchBuffer> buffers,
+                                           std::uint32_t element_count, std::uint32_t launch_flags,
+                                           VulkanPreparedFastDispatch& out_prepared,
+                                           std::uint32_t grid_y = 1U,
+                                           std::uint32_t grid_z = 1U) noexcept;
+  [[nodiscard]] bool submit_prepared_async(const VulkanPreparedFastDispatch& prepared,
+                                           VulkanAsyncTicket& out_ticket,
+                                           bool flush_now = false) noexcept;
+  void poll_and_preopen_next_slot() noexcept;
   // Lock-amortized multi-dispatch batch submit: acquires launch_mutex and UniQueue
   // mutex once across consecutive ready dispatches.
   [[nodiscard]] bool submit_async_batch(std::span<const VulkanBatchDispatch> dispatches,

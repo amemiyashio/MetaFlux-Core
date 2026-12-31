@@ -64,6 +64,10 @@ __attribute__((weak)) mf_backend_status_v1 mf_platform_vulkan_uni_query_mem_desc
 __attribute__((weak)) mf_backend_status_v1 mf_platform_vulkan_uni_submit_fast_v1(
     void* resolved_queue, const void* resolved_pipeline,
     const mf_vulkan_uni_fast_dispatch_v1* dispatch, std::uint64_t* out_timeline);
+__attribute__((weak)) mf_backend_status_v1 mf_platform_vulkan_uni_submit_fast_and_flush_v1(
+    void* resolved_queue, const void* resolved_pipeline,
+    const mf_vulkan_uni_fast_dispatch_v1* dispatch, std::uint64_t* out_timeline);
+__attribute__((weak)) void mf_platform_vulkan_uni_preopen_next_slot_v1(void* resolved_queue);
 __attribute__((weak)) mf_backend_status_v1 mf_platform_vulkan_uni_submit_fast_extra_buffers_v1(
     void* resolved_queue, const void* resolved_pipeline,
     const mf_vulkan_uni_fast_dispatch_v1* dispatch, const std::uint64_t* extra_vk_buffers,
@@ -2351,6 +2355,304 @@ bool VulkanExecutionRoute::submit_async(VulkanKernelModule& module,
                                             launch_flags, grid_y, grid_z, out_ticket, diagnostic);
 }
 
+bool VulkanExecutionRoute::prepare_fast_dispatch(VulkanKernelModule& module,
+                                                 std::span<const VulkanLaunchBuffer> buffers,
+                                                 std::uint32_t element_count,
+                                                 std::uint32_t launch_flags,
+                                                 VulkanPreparedFastDispatch& out_prepared,
+                                                 std::uint32_t grid_y,
+                                                 std::uint32_t grid_z) noexcept {
+  static_assert(sizeof(VulkanPreparedFastDispatch::SsboBinding) ==
+                sizeof(mf_vulkan_uni_ssbo_binding_v1));
+  static_assert(alignof(VulkanPreparedFastDispatch::SsboBinding) ==
+                alignof(mf_vulkan_uni_ssbo_binding_v1));
+  static_assert(offsetof(VulkanPreparedFastDispatch::SsboBinding, vk_buffer) ==
+                offsetof(mf_vulkan_uni_ssbo_binding_v1, vk_buffer));
+  static_assert(offsetof(VulkanPreparedFastDispatch::SsboBinding, offset) ==
+                offsetof(mf_vulkan_uni_ssbo_binding_v1, offset));
+  static_assert(offsetof(VulkanPreparedFastDispatch::SsboBinding, range) ==
+                offsetof(mf_vulkan_uni_ssbo_binding_v1, range));
+  static_assert(sizeof(VulkanPreparedFastDispatch::HazardRange) ==
+                sizeof(mf_vulkan_uni_hazard_range_v1));
+  static_assert(alignof(VulkanPreparedFastDispatch::HazardRange) ==
+                alignof(mf_vulkan_uni_hazard_range_v1));
+  static_assert(offsetof(VulkanPreparedFastDispatch::HazardRange, handle) ==
+                offsetof(mf_vulkan_uni_hazard_range_v1, handle));
+  static_assert(offsetof(VulkanPreparedFastDispatch::HazardRange, offset) ==
+                offsetof(mf_vulkan_uni_hazard_range_v1, offset));
+  static_assert(offsetof(VulkanPreparedFastDispatch::HazardRange, size) ==
+                offsetof(mf_vulkan_uni_hazard_range_v1, size));
+  static_assert(VulkanPreparedFastDispatch::kMaxBindings == kMaxBindingArguments);
+
+  out_prepared.valid = false;
+  if (!state_ || !state_->is_ready()) {
+    return false;
+  }
+  VulkanKernelModule::State& state = *module.state();
+  auto& b = *state_->backend;
+  if (state.module_handle == 0U || b.fast_queue == nullptr || state.fast_pipeline == nullptr ||
+      state.generation != state_->generation || state.backend != state_->backend ||
+      buffers.size() < state.argument_count || state.max_source_index >= buffers.size()) {
+    return false;
+  }
+  const std::uint32_t groups_raw =
+      (element_count == 0U) ? 1U : ((element_count - 1U) / kWorkgroupSizeX + 1U);
+  if (grid_y == 0U || grid_z == 0U || groups_raw > state_->max_workgroup_count[0] ||
+      grid_y > state_->max_workgroup_count[1] || grid_z > state_->max_workgroup_count[2]) {
+    return false;
+  }
+
+  std::unique_lock<FastFutexMutex> launch_lock(state_->launch_mutex, std::defer_lock);
+  if (State::tls_active_batch_state != state_.get()) {
+    launch_lock.lock();
+  }
+
+  auto& rs = *state_;
+  const std::uint32_t arg_count = state.argument_count;
+  const auto* sources = state.lowered.reflection.argument_sources.data();
+  const bool identity_sources = state.identity_sources;
+  const std::uint32_t write_mask = state.write_mask;
+  const std::uint32_t push_mask = state.push_mask;
+  const bool barrier_all = (launch_flags & MF_BACKEND_LAUNCH_BARRIER_ALL) != 0U;
+
+  if (push_mask != 0U && state.push_has_padding) {
+    std::memset(out_prepared.push_buf.data(), 0, state.push_packed_bytes);
+  }
+  std::uint32_t ssbo_count = 0U;
+  std::uint32_t read_hazard_count = 0U;
+  std::uint32_t write_hazard_count = 0U;
+  std::uint64_t direct_inc = 0U;
+  std::uint64_t staged_inc = 0U;
+
+  auto* read_haz_ptr =
+      reinterpret_cast<mf_vulkan_uni_hazard_range_v1*>(out_prepared.read_hazards.data());
+
+  const std::uintptr_t min_addr = rs.min_mapped_addr;
+  const std::uintptr_t span_val = rs.mapped_span;
+  const bool no_overlap = !rs.has_overlapping_ranges;
+  const bool align_pow2 = rs.ssbo_offset_align_pow2;
+  const std::uint64_t align_mask = rs.ssbo_offset_align_mask;
+  const std::uint64_t align_val = rs.ssbo_offset_align;
+  const auto* const cache_ptr = rs.direct_cache.data();
+  const State::MappedBuffer* last_buf = nullptr;
+
+  for (std::uint32_t binding = 0U; binding < arg_count; ++binding) {
+    const std::uint32_t src_idx = identity_sources ? binding : sources[binding];
+    const VulkanLaunchBuffer& view = buffers[src_idx];
+    const std::size_t bytes = view.size_bytes;
+    const std::uint32_t bind_bit = UINT32_C(1) << binding;
+    const bool is_write = (write_mask & bind_bit) != 0U;
+    if (!bytes || !view.bytes || (is_write && !view.writable)) {
+      return false;
+    }
+    const auto view_addr = reinterpret_cast<std::uintptr_t>(view.bytes);
+    if ((push_mask & bind_bit) != 0U) {
+      const std::uint32_t expected_sz = state.push_sizes[binding];
+      if (bytes != expected_sz) {
+        return false;
+      }
+      std::uint8_t* dst = out_prepared.push_buf.data() + state.push_offsets[binding];
+      if (expected_sz == 4U) {
+        std::uint32_t v32;
+        std::memcpy(&v32, view.bytes, 4U);
+        std::memcpy(dst, &v32, 4U);
+      } else {
+        std::uint64_t v64;
+        std::memcpy(&v64, view.bytes, 8U);
+        std::memcpy(dst, &v64, 8U);
+      }
+      if (view_addr - min_addr >= span_val) {
+        ++staged_inc;
+      } else {
+        std::uint64_t direct_offset = 0U;
+        if (rs.find_direct_buffer_hoisted_locked(view_addr, bytes, min_addr, span_val, no_overlap,
+                                                 align_pow2, align_mask, align_val, cache_ptr,
+                                                 last_buf, direct_offset) != nullptr) {
+          ++direct_inc;
+        } else {
+          ++staged_inc;
+        }
+      }
+      continue;
+    }
+    std::uint64_t direct_offset = 0U;
+    const auto* hit = rs.find_direct_buffer_hoisted_locked(
+        view_addr, bytes, min_addr, span_val, no_overlap, align_pow2, align_mask, align_val,
+        cache_ptr, last_buf, direct_offset);
+    if (hit == nullptr || hit->vk_buffer == 0U) {
+      return false;
+    }
+    const std::uint64_t req_sz = hit->vk_requested_size;
+    const std::uint64_t rem = req_sz - direct_offset;
+    out_prepared.ssbo_bindings[ssbo_count++] = VulkanPreparedFastDispatch::SsboBinding{
+        hit->vk_buffer, hit->vk_base_offset + direct_offset, rem};
+    if (!barrier_all) {
+      const std::uint64_t hsz =
+          (direct_offset == 0U && static_cast<std::uint64_t>(bytes) >= req_sz)
+              ? 0U
+              : (static_cast<std::uint64_t>(bytes) < rem ? static_cast<std::uint64_t>(bytes) : rem);
+      if (is_write) {
+        out_prepared.write_hazards[write_hazard_count++] =
+            VulkanPreparedFastDispatch::HazardRange{hit->handle, direct_offset, hsz};
+      } else {
+        append_coalesced_read_hazard(read_haz_ptr, read_hazard_count, hit->handle, direct_offset,
+                                     hsz);
+      }
+    }
+    ++direct_inc;
+  }
+
+  out_prepared.fast_pipeline = state.fast_pipeline;
+  out_prepared.buffer_map_epoch = rs.buffer_map_epoch.load(std::memory_order_acquire);
+  out_prepared.direct_inc = direct_inc;
+  out_prepared.staged_inc = staged_inc;
+  out_prepared.ssbo_count = ssbo_count;
+  out_prepared.read_hazard_count = read_hazard_count;
+  out_prepared.write_hazard_count = write_hazard_count;
+  out_prepared.push_size = (push_mask != 0U) ? state.push_packed_bytes : 0U;
+  out_prepared.grid[0] = groups_raw;
+  out_prepared.grid[1] = grid_y;
+  out_prepared.grid[2] = grid_z;
+  out_prepared.flags = launch_flags;
+  out_prepared.valid = true;
+  return true;
+}
+
+bool VulkanExecutionRoute::submit_prepared_async(const VulkanPreparedFastDispatch& prepared,
+                                                 VulkanAsyncTicket& out_ticket,
+                                                 bool flush_now) noexcept {
+  out_ticket = {};
+  if (__builtin_expect(!prepared.valid || prepared.fast_pipeline == nullptr || !state_ ||
+                           !state_->is_ready(),
+                       0)) {
+    return false;
+  }
+  auto& rs = *state_;
+  auto& b = *rs.backend;
+  if (__builtin_expect(b.fast_queue == nullptr, 0)) {
+    return false;
+  }
+  if (__builtin_expect(State::tls_last_route_raw != state_.get(), 0)) {
+    State::tls_last_route_state = state_;
+    State::tls_last_route_raw = state_.get();
+  }
+
+  mf_vulkan_uni_fast_dispatch_v1 fast_disp{};
+  fast_disp.ssbo_bindings =
+      reinterpret_cast<const mf_vulkan_uni_ssbo_binding_v1*>(prepared.ssbo_bindings.data());
+  fast_disp.ssbo_count = prepared.ssbo_count;
+  fast_disp.push_bytes = (prepared.push_size > 0U) ? prepared.push_buf.data() : nullptr;
+  fast_disp.push_size = prepared.push_size;
+  fast_disp.read_hazards =
+      reinterpret_cast<const mf_vulkan_uni_hazard_range_v1*>(prepared.read_hazards.data());
+  fast_disp.read_hazard_count = prepared.read_hazard_count;
+  fast_disp.write_hazards =
+      reinterpret_cast<const mf_vulkan_uni_hazard_range_v1*>(prepared.write_hazards.data());
+  fast_disp.write_hazard_count = prepared.write_hazard_count;
+  fast_disp.grid[0] = prepared.grid[0];
+  fast_disp.grid[1] = prepared.grid[1];
+  fast_disp.grid[2] = prepared.grid[2];
+  fast_disp.flags = prepared.flags;
+
+  std::uint64_t gpu_tl = 0U;
+  if (__builtin_expect(!flush_now && State::tls_active_batch_state == state_.get(), 1)) {
+    if (__builtin_expect(rs.buffer_map_epoch.load(std::memory_order_relaxed) !=
+                             prepared.buffer_map_epoch,
+                         0)) {
+      return false;
+    }
+    if (__builtin_expect(rs.queue_batch_locked, 1)) {
+      if (__builtin_expect(mf_platform_vulkan_uni_submit_fast_locked_v1(
+                               b.fast_queue, prepared.fast_pipeline, &fast_disp, &gpu_tl) !=
+                               MF_BACKEND_SUCCESS,
+                           0)) {
+        return false;
+      }
+      rs.batch_last_gpu_tl = gpu_tl;
+      rs.batch_direct_inc += prepared.direct_inc;
+      rs.batch_staged_inc += prepared.staged_inc;
+      out_ticket = VulkanAsyncTicket{kFastTicketTag | gpu_tl, gpu_tl};
+      return true;
+    }
+    if (__builtin_expect(mf_platform_vulkan_uni_submit_fast_v1(
+                             b.fast_queue, prepared.fast_pipeline, &fast_disp, &gpu_tl) !=
+                             MF_BACKEND_SUCCESS,
+                         0)) {
+      return false;
+    }
+    if (__builtin_expect(gpu_tl != rs.last_submitted_gpu_tl, 0)) {
+      rs.last_submitted_gpu_tl = gpu_tl;
+      rs.submitted_gpu_timeline.store(gpu_tl, std::memory_order_release);
+    }
+    if (prepared.direct_inc > 0U) {
+      rs.direct_bindings.store(rs.direct_bindings.load(std::memory_order_relaxed) +
+                                   prepared.direct_inc,
+                               std::memory_order_relaxed);
+    }
+    if (prepared.staged_inc > 0U) {
+      rs.staged_copies.store(rs.staged_copies.load(std::memory_order_relaxed) +
+                                 prepared.staged_inc,
+                             std::memory_order_relaxed);
+    }
+    out_ticket = VulkanAsyncTicket{kFastTicketTag | gpu_tl, gpu_tl};
+    return true;
+  }
+
+  std::unique_lock<FastFutexMutex> launch_lock(rs.launch_mutex, std::defer_lock);
+  if (State::tls_active_batch_state != state_.get()) {
+    launch_lock.lock();
+  }
+  VulkanExecutionRoute::State::QueueBatchTempUnlock temp_unlock(
+      State::tls_active_batch_state == state_.get() ? state_.get() : nullptr);
+  if (__builtin_expect(rs.buffer_map_epoch.load(std::memory_order_relaxed) !=
+                           prepared.buffer_map_epoch,
+                       0)) {
+    return false;
+  }
+  mf_backend_status_v1 sub_st = MF_BACKEND_INTERNAL_ERROR;
+  if (flush_now && mf_platform_vulkan_uni_submit_fast_and_flush_v1 != nullptr) {
+    sub_st = mf_platform_vulkan_uni_submit_fast_and_flush_v1(b.fast_queue, prepared.fast_pipeline,
+                                                             &fast_disp, &gpu_tl);
+  } else {
+    sub_st = mf_platform_vulkan_uni_submit_fast_v1(b.fast_queue, prepared.fast_pipeline, &fast_disp,
+                                                   &gpu_tl);
+    if (sub_st == MF_BACKEND_SUCCESS && flush_now &&
+        mf_platform_vulkan_uni_flush_resolved_queue_v1 != nullptr) {
+      sub_st = mf_platform_vulkan_uni_flush_resolved_queue_v1(b.fast_queue);
+    }
+  }
+  if (__builtin_expect(sub_st != MF_BACKEND_SUCCESS, 0)) {
+    return false;
+  }
+  if (__builtin_expect(gpu_tl != rs.last_submitted_gpu_tl, 0)) {
+    rs.last_submitted_gpu_tl = gpu_tl;
+    rs.submitted_gpu_timeline.store(gpu_tl, std::memory_order_release);
+  }
+  if (prepared.direct_inc > 0U) {
+    rs.direct_bindings.store(rs.direct_bindings.load(std::memory_order_relaxed) +
+                                 prepared.direct_inc,
+                             std::memory_order_relaxed);
+  }
+  if (prepared.staged_inc > 0U) {
+    rs.staged_copies.store(rs.staged_copies.load(std::memory_order_relaxed) +
+                               prepared.staged_inc,
+                           std::memory_order_relaxed);
+  }
+  out_ticket = VulkanAsyncTicket{kFastTicketTag | gpu_tl, gpu_tl};
+  return true;
+}
+
+void VulkanExecutionRoute::poll_and_preopen_next_slot() noexcept {
+  if (__builtin_expect(!state_ || !state_->is_ready(), 0)) {
+    return;
+  }
+  auto& b = *state_->backend;
+  if (__builtin_expect(
+          b.fast_queue != nullptr && mf_platform_vulkan_uni_preopen_next_slot_v1 != nullptr, 1)) {
+    mf_platform_vulkan_uni_preopen_next_slot_v1(b.fast_queue);
+  }
+}
+
 void VulkanExecutionRoute::begin_submit_batch() noexcept {
   if (!state_ || !state_->is_ready()) {
     return;
@@ -3804,6 +4106,18 @@ bool VulkanExecutionRoute::submit_async(VulkanKernelModule&, std::span<const Vul
   diagnostic = "vulkan execution route is not built into this daemon";
   return false;
 }
+bool VulkanExecutionRoute::prepare_fast_dispatch(VulkanKernelModule&,
+                                                 std::span<const VulkanLaunchBuffer>, std::uint32_t,
+                                                 std::uint32_t, VulkanPreparedFastDispatch& out,
+                                                 std::uint32_t, std::uint32_t) noexcept {
+  out.valid = false;
+  return false;
+}
+bool VulkanExecutionRoute::submit_prepared_async(const VulkanPreparedFastDispatch&,
+                                                 VulkanAsyncTicket&, bool) noexcept {
+  return false;
+}
+void VulkanExecutionRoute::poll_and_preopen_next_slot() noexcept {}
 bool VulkanExecutionRoute::submit_async_batch(std::span<const VulkanBatchDispatch>,
                                               std::span<VulkanAsyncTicket>,
                                               std::string& diagnostic) {
