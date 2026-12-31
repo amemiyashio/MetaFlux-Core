@@ -33,7 +33,11 @@ struct PluginProviderOptions {
 [[nodiscard]] std::optional<ProviderRegistry>
 make_registry_from_plugins(std::span<const PluginProviderOptions> specs, std::string& diagnostic,
                            bool append_cpu_fallback = false);
+class SharedBackendRuntime;
+
 // Fresh native owners per host/session. Priority: AMD, Vulkan, CPU.
 // Environment gates belong to this host boundary.
 [[nodiscard]] ProviderRegistry make_default_registry();
+[[nodiscard]] ProviderRegistry
+make_default_registry(std::shared_ptr<SharedBackendRuntime> shared_runtime);
 } // namespace metaflux::runtime

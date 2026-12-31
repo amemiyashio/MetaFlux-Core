@@ -2,11 +2,6 @@
 
 #include <sys/prctl.h>
 
-extern "C" {
-__attribute__((weak)) void* mf_vulkan_worker_begin_active_route_batch_v1(void);
-__attribute__((weak)) void mf_vulkan_worker_end_active_route_batch_v1(void* token);
-}
-
 namespace metaflux::service::detail {
 
 void Session::notify_spiller_demand_zero(void* ctx) noexcept {
@@ -30,26 +25,6 @@ inline constexpr std::uint32_t kSteadyBurstFlushLaunches = 64U;
   }
   return kSteadyBurstFlushLaunches;
 }
-
-struct ActiveVulkanBatchScope final {
-  void* token = nullptr;
-  explicit ActiveVulkanBatchScope(bool enable) noexcept {
-    if (enable && mf_vulkan_worker_begin_active_route_batch_v1 != nullptr &&
-        mf_vulkan_worker_end_active_route_batch_v1 != nullptr) {
-      token = mf_vulkan_worker_begin_active_route_batch_v1();
-    }
-  }
-  ActiveVulkanBatchScope(const ActiveVulkanBatchScope&) = delete;
-  ActiveVulkanBatchScope& operator=(const ActiveVulkanBatchScope&) = delete;
-  void release() noexcept {
-    if (token != nullptr) {
-      void* t = token;
-      token = nullptr;
-      mf_vulkan_worker_end_active_route_batch_v1(t);
-    }
-  }
-  ~ActiveVulkanBatchScope() { release(); }
-};
 
 inline constexpr std::uint64_t kZeroElisionMinBytes = UINT64_C(1024) * UINT64_C(1024);
 inline constexpr std::uint64_t kLargeL2BudgetThresholdBytes =
@@ -6909,22 +6884,21 @@ mf_shared_status_v1 Session::pump_once() noexcept {
     sync_comp.arguments[1] = MF_CLIENT_QUEUE_GENERATION_V1;
     sync_comp.arguments[2] = 0U;
     sync_comp.arguments[3] = 0U;
-#if METAFLUX_DAEMON_VULKAN_EXECUTION
     if (single_l1_sync && !pending_completion_.has_value() && !terminate_after_response_ &&
-        vulkan_host_fence_ptr_ != nullptr) {
+        fast_host_fence_ptr_ != nullptr) {
       flush_gpu_batch_if_dirty();
       std::uint32_t fast_target_tl32 = 0U;
-      if (backend::vulkan::VulkanExecutionRoute::fast_ticket_timeline_u32(
+      if (runtime::fast_ticket_timeline_u32(
               in_flight_launches_.front().async_ticket, fast_target_tl32) &&
           fast_target_tl32 != 0U && fast_target_tl32 < UINT32_C(0x70000000)) {
-        const std::uint32_t* const fence_ptr = vulkan_host_fence_ptr_;
-        const std::uint32_t hint_next = (vulkan_host_fence_hint_slot_ + 1U) & 15U;
-        const std::uint32_t hint_cur = vulkan_host_fence_hint_slot_ & 15U;
+        const std::uint32_t* const fence_ptr = fast_host_fence_ptr_;
+        const std::uint32_t hint_next = (fast_host_fence_hint_slot_ + 1U) & 15U;
+        const std::uint32_t hint_cur = fast_host_fence_hint_slot_ & 15U;
         bool gpu_ready = false;
         for (std::uint32_t spin = 0U; spin < 10240U; ++spin) {
           const std::uint32_t vn = __atomic_load_n(fence_ptr + hint_next, __ATOMIC_ACQUIRE);
           if (__builtin_expect(vn >= fast_target_tl32 && vn < UINT32_C(0x80000000), 0)) {
-            vulkan_host_fence_hint_slot_ = hint_next;
+            fast_host_fence_hint_slot_ = hint_next;
             gpu_ready = true;
             break;
           }
@@ -6937,7 +6911,7 @@ mf_shared_status_v1 Session::pump_once() noexcept {
             for (std::uint32_t s = 0U; s < 16U; ++s) {
               const std::uint32_t v = __atomic_load_n(fence_ptr + s, __ATOMIC_ACQUIRE);
               if (v >= fast_target_tl32 && v < UINT32_C(0x80000000)) {
-                vulkan_host_fence_hint_slot_ = s;
+                fast_host_fence_hint_slot_ = s;
                 gpu_ready = true;
                 break;
               }
@@ -6969,8 +6943,8 @@ mf_shared_status_v1 Session::pump_once() noexcept {
           (void)registry_authority_->record_work_batch(
               2U, min_start, work_end,
               done_launch.memory_active ? min_start : UINT64_MAX, done_launch.memory_active);
-          if (vulkan_route_ref_ != nullptr) {
-            vulkan_route_ref_->poll_and_preopen_next_slot();
+          if (fast_route_ref_ != nullptr) {
+            runtime::poll_and_preopen_route_slot(fast_route_ref_.get());
           } else {
             bool synced_done = false;
             (void)runtime_session_.poll_launch(done_launch.async_ticket, synced_done);
@@ -7010,7 +6984,6 @@ mf_shared_status_v1 Session::pump_once() noexcept {
         }
       }
     }
-#endif
     in_flight_launches_.push_back(PendingGpuLaunch{
         .completion = sync_comp,
         .async_ticket = 0U,
@@ -7352,7 +7325,7 @@ std::uint32_t Session::pump_launch_burst(bool& fatal_error) noexcept {
       !(sync_pingpong_streak_ >= 2U && in_flight_launches_.size() <= 1U);
   bool have_prefetched_first = true;
   {
-    ActiveVulkanBatchScope batch_scope(true);
+    runtime::ScopedActiveRouteBatch batch_scope(true);
     while (launched < max_burst) {
       if (__builtin_expect(!process_admitted(), 0)) {
         break;
@@ -7412,24 +7385,22 @@ std::uint32_t Session::pump_launch_burst(bool& fatal_error) noexcept {
       bool abort_burst = false;
       for (std::uint32_t ci = 0U; ci < consumed; ++ci) {
         const mf_ring_descriptor_v1& command = cmd_batch[ci];
-#if METAFLUX_DAEMON_VULKAN_EXECUTION
         if (__builtin_expect(!abort_burst && ab_batch[ci] != nullptr &&
                                  ab_batch[ci]->cached_launch != nullptr && !trace_execution_ &&
                                  !cached_stop_token_.stop_requested() &&
                                  !pending_post_launch_prefetch_.valid,
                              1)) {
           const CachedLaunchPlan& plan = *ab_batch[ci]->cached_launch;
-          if (__builtin_expect(plan.vk_direct_ready && plan.vk_prepared.valid &&
-                                   plan.vk_route != nullptr && plan.vk_module != nullptr &&
+          if (__builtin_expect(plan.fast_dispatch.direct_ready() &&
+                                   plan.fast_dispatch.prepared_valid() &&
                                    plan.mutation_epoch == objects_mutation_epoch_ &&
                                    plan.module == mod_batch[ci] &&
                                    plan.module_generation == command.arguments[0] &&
                                    (!nvme_tier_enabled_ || plan.all_untiered ||
                                     plan.l1_fast_eligible),
                                1)) {
-            backend::vulkan::VulkanAsyncTicket ticket{};
-            if (__builtin_expect(plan.vk_route->submit_prepared_async(plan.vk_prepared, ticket),
-                                 1)) {
+            std::uint64_t fast_ticket = 0U;
+            if (__builtin_expect(plan.fast_dispatch.submit_prepared_async(fast_ticket), 1)) {
               if (nvme_tier_enabled_ && plan.l1_count > 0U) {
                 for (std::uint8_t li = 0U; li < plan.l1_count; ++li) {
                   Object* obj = plan.l1_objects[li];
@@ -7461,7 +7432,7 @@ std::uint32_t Session::pump_launch_burst(bool& fatal_error) noexcept {
               inflight.completion.arguments[1] = command.arguments[0];
               inflight.completion.arguments[2] = 0U;
               inflight.completion.arguments[3] = 0U;
-              inflight.async_ticket = ticket.event_handle;
+              inflight.async_ticket = fast_ticket;
               inflight.work_start_ns = burst_start_ns;
               inflight.memory_active = true;
               inflight.flushed = false;
@@ -7475,7 +7446,6 @@ std::uint32_t Session::pump_launch_burst(bool& fatal_error) noexcept {
             }
           }
         }
-#endif
         if (scratch_pinned_ids_.overflow.capacity() == 0U && !pinned_ids_pool_.empty()) {
           scratch_pinned_ids_.overflow = std::move(pinned_ids_pool_.back());
           pinned_ids_pool_.pop_back();
@@ -7801,10 +7771,9 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
     bool did_work = false;
     last_pump_single_sync_ = false;
     const bool had_in_flight_before_pump = !in_flight_launches_.empty();
-#if METAFLUX_DAEMON_VULKAN_EXECUTION
     // Single-lock direct pingpong launch+flush fast path: when proven isolated single-op
     // pingpong is active, submit + host-visible flush in ONE lock on a pre-opened cmdbuf
-    // without entering/exiting ActiveVulkanBatchScope or bouncing through serve().
+    // without entering/exiting ScopedActiveRouteBatch or bouncing through serve().
     if (sync_pingpong_streak_ >= 2U && in_flight_launches_.empty() && !gpu_batch_dirty_ &&
         !observer_ && !pending_completion_.has_value() && !deferred_ring_command_.has_value() &&
         daemon_async_launch_ && !process_tombstoned() &&
@@ -7829,8 +7798,8 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
             ab->generation == pslot->arguments[3] && ab->arg_block_validated &&
             !ab->arg_block_has_bda && ab->cached_launch != nullptr) {
           const CachedLaunchPlan& plan = *ab->cached_launch;
-          if (__builtin_expect(plan.vk_direct_ready && plan.vk_prepared.valid &&
-                                   plan.vk_route != nullptr && plan.vk_module != nullptr &&
+          if (__builtin_expect(plan.fast_dispatch.direct_ready() &&
+                                   plan.fast_dispatch.prepared_valid() &&
                                    plan.mutation_epoch == objects_mutation_epoch_ &&
                                    (!nvme_tier_enabled_ || plan.all_untiered ||
                                     plan.l1_fast_eligible) &&
@@ -7845,10 +7814,9 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
                                      MF_SHARED_SUCCESS,
                                  1)) {
               const std::uint64_t work_start_ns = monotonic_time_ns_coarse();
-              backend::vulkan::VulkanAsyncTicket ticket{};
+              std::uint64_t fast_ticket = 0U;
               if (__builtin_expect(
-                      plan.vk_route->submit_prepared_async(plan.vk_prepared, ticket,
-                                                           /*flush_now=*/true),
+                      plan.fast_dispatch.submit_prepared_async(fast_ticket, /*flush_now=*/true),
                       1)) {
                 if (nvme_tier_enabled_ && plan.l1_count > 0U) {
                   for (std::uint8_t li = 0U; li < plan.l1_count; ++li) {
@@ -7892,7 +7860,7 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
                 completion.arguments[3] = 0U;
                 in_flight_launches_.push_back(PendingGpuLaunch{
                     .completion = completion,
-                    .async_ticket = ticket.event_handle,
+                    .async_ticket = fast_ticket,
                     .work_start_ns = work_start_ns,
                     .memory_active = true,
                     .flushed = true,
@@ -7909,7 +7877,6 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
       }
     }
     if (!did_work)
-#endif
     for (std::uint32_t count = 0; count < kRingCapacity; ++count) {
       bool burst_fatal = false;
       const std::uint32_t burst_count = pump_launch_burst(burst_fatal);
@@ -8134,16 +8101,12 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
       const bool pingpong_dual_poll =
           can_ring_wait && sync_pingpong_streak_ >= 2U && in_flight_launches_.size() == 1U &&
           in_flight_launches_.front().async_ticket != 0U && in_flight_launches_.front().flushed;
-#if METAFLUX_DAEMON_VULKAN_EXECUTION
       std::uint32_t fast_target_tl32 = 0U;
       const bool use_lockfree_fence =
-          pingpong_dual_poll && vulkan_host_fence_ptr_ != nullptr &&
-          backend::vulkan::VulkanExecutionRoute::fast_ticket_timeline_u32(
+          pingpong_dual_poll && fast_host_fence_ptr_ != nullptr &&
+          runtime::fast_ticket_timeline_u32(
               in_flight_launches_.front().async_ticket, fast_target_tl32) &&
           fast_target_tl32 != 0U && fast_target_tl32 < UINT32_C(0x70000000);
-#else
-      constexpr bool use_lockfree_fence = false;
-#endif
       if (!use_lockfree_fence) {
         const mf_shared_status_v1 retire_st = retire_completed_gpu_launches(false);
         if (retire_st == MF_SHARED_SUCCESS) {
@@ -8163,16 +8126,15 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
             &submission_.descriptors[pos & static_cast<std::uint64_t>(mask)].sequence;
         const std::uint64_t target_seq = pos + UINT64_C(1);
         bool ring_arrived = false;
-#if METAFLUX_DAEMON_VULKAN_EXECUTION
         if (use_lockfree_fence) {
-          const std::uint32_t* const fence_ptr = vulkan_host_fence_ptr_;
-          const std::uint32_t hint_next = (vulkan_host_fence_hint_slot_ + 1U) & 15U;
-          const std::uint32_t hint_cur = vulkan_host_fence_hint_slot_ & 15U;
+          const std::uint32_t* const fence_ptr = fast_host_fence_ptr_;
+          const std::uint32_t hint_next = (fast_host_fence_hint_slot_ + 1U) & 15U;
+          const std::uint32_t hint_cur = fast_host_fence_hint_slot_ & 15U;
           bool gpu_ready = false;
           for (std::uint32_t spin = 0U; spin < 12288U; ++spin) {
             const std::uint32_t vn = __atomic_load_n(fence_ptr + hint_next, __ATOMIC_ACQUIRE);
             if (__builtin_expect(vn >= fast_target_tl32 && vn < UINT32_C(0x80000000), 0)) {
-              vulkan_host_fence_hint_slot_ = hint_next;
+              fast_host_fence_hint_slot_ = hint_next;
               gpu_ready = true;
               break;
             }
@@ -8185,7 +8147,7 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
               for (std::uint32_t s = 0U; s < 16U; ++s) {
                 const std::uint32_t v = __atomic_load_n(fence_ptr + s, __ATOMIC_ACQUIRE);
                 if (v >= fast_target_tl32 && v < UINT32_C(0x80000000)) {
-                  vulkan_host_fence_hint_slot_ = s;
+                  fast_host_fence_hint_slot_ = s;
                   gpu_ready = true;
                   break;
                 }
@@ -8230,8 +8192,8 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
                   1U, done_launch.work_start_ns, work_end,
                   done_launch.memory_active ? done_launch.work_start_ns : UINT64_MAX,
                   done_launch.memory_active);
-              if (vulkan_route_ref_ != nullptr) {
-                vulkan_route_ref_->poll_and_preopen_next_slot();
+              if (fast_route_ref_ != nullptr) {
+                runtime::poll_and_preopen_route_slot(fast_route_ref_.get());
               } else {
                 bool synced_done = false;
                 (void)runtime_session_.poll_launch(done_launch.async_ticket, synced_done);
@@ -8253,7 +8215,6 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
             }
           }
         } else
-#endif
         {
           for (std::uint32_t round = 0U; round < 384U; ++round) {
             for (std::uint32_t spin = 0U; spin < 32U; ++spin) {

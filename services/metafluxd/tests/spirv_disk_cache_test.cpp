@@ -1,4 +1,4 @@
-#include "vulkan_spirv_cache.hpp"
+#include "metaflux/runtime/vulkan_spirv_cache.hpp"
 
 #include "metaflux/compiler/targets/vulkan/lowering.hpp"
 #include "metaflux/compute/engines/vulkan/worker.hpp"
@@ -34,8 +34,8 @@ namespace {
 
 namespace fs = std::filesystem;
 using metaflux::backend::vulkan::VulkanProgram;
-using metaflux::service::SpirvArtifactDiskCache;
-using metaflux::service::SpirvDiskCacheOptions;
+using metaflux::runtime::SpirvArtifactDiskCache;
+using metaflux::runtime::SpirvDiskCacheOptions;
 
 mf_vulkan_capability_profile_v1 make_test_profile() {
   mf_vulkan_capability_profile_v1 p{};
@@ -431,10 +431,10 @@ void run_live_3d_cdist_and_shared_runtime_tests(const fs::path& work_dir) {
   shared_opt.cache_dir = work_dir / "shared_rt_cache";
   shared_opt.compiler_fingerprint = "fp-shared-rt";
   SpirvArtifactDiskCache local_cache(shared_opt);
-  auto shared_rt = std::make_shared<metaflux::service::SharedVulkanRuntime>();
+  auto shared_rt = std::make_shared<metaflux::runtime::SharedVulkanRuntime>();
 
-  auto p1 = metaflux::service::make_cached_vulkan_provider(&local_cache, shared_rt);
-  auto p2 = metaflux::service::make_cached_vulkan_provider(&local_cache, shared_rt);
+  auto p1 = metaflux::runtime::make_cached_vulkan_provider(&local_cache, shared_rt);
+  auto p2 = metaflux::runtime::make_cached_vulkan_provider(&local_cache, shared_rt);
   MF_CHECK(p1 != nullptr && p2 != nullptr);
 
   const metaflux::runtime::PrepareRequest prep_req{cdist_ir, 0U, {}};
@@ -514,15 +514,15 @@ void run_live_3d_cdist_and_shared_runtime_tests(const fs::path& work_dir) {
     lreq.has_device_buffers = true;
 
     {
-      metaflux::service::ScopedVulkanLaunchDimZ bad_z(0U, 1U);
+      metaflux::runtime::ScopedVulkanLaunchDimZ bad_z(0U, 1U);
       MF_CHECK(!call.supports(lreq));
     }
     {
-      metaflux::service::ScopedVulkanLaunchDimZ bad_bz(kB, 2U);
+      metaflux::runtime::ScopedVulkanLaunchDimZ bad_bz(kB, 2U);
       MF_CHECK(!call.supports(lreq));
     }
     {
-      metaflux::service::ScopedVulkanLaunchDimZ dim_z(kB, 1U);
+      metaflux::runtime::ScopedVulkanLaunchDimZ dim_z(kB, 1U);
       MF_CHECK(call.supports(lreq));
       const auto res = call.launch(lreq);
       MF_CHECK(res.status == MF_SHARED_SUCCESS && res.async_ticket != 0U);
@@ -580,11 +580,11 @@ int main(int argc, char** argv) {
 
   // 1. Verify ELF build-id fingerprint detection on metafluxd binary and self.
   if (argc >= 2 && argv[1] != nullptr && argv[1][0] != '\0') {
-    const std::string daemon_fp = metaflux::service::detect_elf_binary_fingerprint(argv[1]);
+    const std::string daemon_fp = metaflux::runtime::detect_elf_binary_fingerprint(argv[1]);
     MF_CHECK(daemon_fp.rfind("elf-gnu-build-id:", 0U) == 0U);
-    MF_CHECK(daemon_fp == metaflux::service::detect_elf_binary_fingerprint(argv[1]));
+    MF_CHECK(daemon_fp == metaflux::runtime::detect_elf_binary_fingerprint(argv[1]));
   }
-  const std::string self_fp = metaflux::service::detect_current_binary_fingerprint();
+  const std::string self_fp = metaflux::runtime::detect_current_binary_fingerprint();
   MF_CHECK(self_fp.rfind("elf-gnu-build-id:", 0U) == 0U);
 
   const auto profile = make_test_profile();
@@ -671,11 +671,11 @@ int main(int argc, char** argv) {
 
   // 5. Env bypass & disabled-disk mode.
   ::setenv("METAFLUX_SPIRV_DISK_CACHE", "0", 1);
-  MF_CHECK(!metaflux::service::spirv_disk_cache_env_enabled());
+  MF_CHECK(!metaflux::runtime::spirv_disk_cache_env_enabled());
   ::setenv("METAFLUX_SPIRV_DISK_CACHE", "1", 1);
-  MF_CHECK(metaflux::service::spirv_disk_cache_env_enabled());
+  MF_CHECK(metaflux::runtime::spirv_disk_cache_env_enabled());
   ::unsetenv("METAFLUX_SPIRV_DISK_CACHE");
-  MF_CHECK(metaflux::service::spirv_disk_cache_env_enabled());
+  MF_CHECK(metaflux::runtime::spirv_disk_cache_env_enabled());
 
   const fs::path disabled_dir = work_dir / "cache_disabled";
   SpirvDiskCacheOptions opt_disabled;

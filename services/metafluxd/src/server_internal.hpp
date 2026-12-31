@@ -71,13 +71,7 @@
 #define METAFLUX_DAEMON_VULKAN_EXECUTION 0
 #endif
 
-#if METAFLUX_DAEMON_VULKAN_EXECUTION
-#include "metaflux/compute/engines/vulkan/worker.hpp"
-#endif
-
-namespace metaflux::service {
-class SharedVulkanRuntime;
-} // namespace metaflux::service
+#include "metaflux/runtime/fast_dispatch.hpp"
 
 namespace metaflux::service::detail {
 
@@ -1013,7 +1007,6 @@ struct Object;
 
 struct CachedLaunchPlan final {
   static constexpr std::size_t kMaxPins = 16U;
-  static constexpr std::size_t kMaxDirectViews = 16U;
   std::uint64_t mutation_epoch = 0U;
   std::uint64_t module_generation = 0U;
   Object* module = nullptr;
@@ -1021,17 +1014,7 @@ struct CachedLaunchPlan final {
   std::uint32_t grid_z = 1U;
   std::uint32_t block_z = 1U;
   std::vector<backend::cpu::Argument> arguments;
-#if METAFLUX_DAEMON_VULKAN_EXECUTION
-  std::shared_ptr<backend::vulkan::VulkanExecutionRoute> vk_route;
-  std::shared_ptr<backend::vulkan::VulkanKernelModule> vk_module;
-  backend::vulkan::VulkanPreparedFastDispatch vk_prepared{};
-  std::uint32_t vk_dispatch_threads = 0U;
-  std::array<std::uint64_t, kMaxDirectViews> vk_scalar_storage{};
-  std::array<backend::vulkan::VulkanLaunchBuffer, kMaxDirectViews> vk_views{};
-  std::uint8_t vk_view_count = 0U;
-  bool vk_direct_ready = false;
-  bool vk_prepared_attempted = false;
-#endif
+  runtime::FastDispatchPlan fast_dispatch;
   std::array<Object*, kMaxPins> pin_objects{};
   std::array<Object*, kMaxPins> l1_objects{};
   std::uint16_t l1_write_mask = 0U;
@@ -1221,7 +1204,7 @@ public:
           std::shared_ptr<ResourceAuthority> resource_authority,
           std::shared_ptr<CopyPathStatistics> copy_path_statistics, SessionLease session_lease,
           bool observer, NvmeTierSupervisor* nvme_supervisor = nullptr,
-          std::shared_ptr<SharedVulkanRuntime> shared_vulkan_runtime = {}) noexcept;
+          std::shared_ptr<runtime::SharedBackendRuntime> shared_backend_runtime = {}) noexcept;
   ~Session();
 
   Session(const Session&) = delete;
@@ -1616,11 +1599,9 @@ private:
   std::uint32_t burst_flushes_since_idle_ = 0U;
   std::uint32_t sync_pingpong_streak_ = 0U;
   bool last_pump_single_sync_ = false;
-#if METAFLUX_DAEMON_VULKAN_EXECUTION
-  std::shared_ptr<backend::vulkan::VulkanExecutionRoute> vulkan_route_ref_;
-  const std::uint32_t* vulkan_host_fence_ptr_ = nullptr;
-  std::uint32_t vulkan_host_fence_hint_slot_ = 0U;
-#endif
+  std::shared_ptr<void> fast_route_ref_;
+  const std::uint32_t* fast_host_fence_ptr_ = nullptr;
+  std::uint32_t fast_host_fence_hint_slot_ = 0U;
   bool daemon_async_launch_ = true;
   NvmeTierSupervisor* nvme_supervisor_ = nullptr;
   NvmeTierPolicy nvme_policy_{};

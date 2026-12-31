@@ -24,17 +24,6 @@ if(METAFLUX_DAEMON_VULKAN_EXECUTION)
   add_executable(
     metafluxd_spirv_disk_cache_test
     spirv_disk_cache_test.cpp
-    ../src/vulkan_spirv_cache.cpp
-  )
-  target_include_directories(
-    metafluxd_spirv_disk_cache_test
-    PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../src"
-  )
-  target_compile_definitions(
-    metafluxd_spirv_disk_cache_test
-    PRIVATE
-      "METAFLUX_PROJECT_VERSION=\"${PROJECT_VERSION}\""
-      METAFLUX_DAEMON_VULKAN_EXECUTION=1
   )
   target_link_options(metafluxd_spirv_disk_cache_test PRIVATE "LINKER:--build-id=sha1")
   target_link_libraries(
@@ -46,7 +35,6 @@ if(METAFLUX_DAEMON_VULKAN_EXECUTION)
       MetaFlux::CompilerCore
       MetaFlux::CompilerVulkan
       MetaFlux::ExecutionVulkanWorker
-      ZLIB::ZLIB
   )
   metaflux_configure_target(metafluxd_spirv_disk_cache_test CXX)
   add_test(

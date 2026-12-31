@@ -1,4 +1,4 @@
-#include "vulkan_spirv_cache.hpp"
+#include "metaflux/runtime/vulkan_spirv_cache.hpp"
 
 #include "metaflux/runtime/assembly.hpp"
 
@@ -6,7 +6,7 @@
 #include <stdexcept>
 #include <string>
 
-#if METAFLUX_DAEMON_VULKAN_EXECUTION
+#if METAFLUX_RUNTIME_VULKAN
 #include "metaflux/compiler/targets/vulkan/lowering.hpp"
 #include "metaflux/compute/engines/vulkan/worker.hpp"
 #include "metaflux/compiler/ir/cache.hpp"
@@ -32,23 +32,22 @@
 #include <zlib.h>
 #endif
 
-namespace metaflux::service {
+namespace metaflux::runtime {
 
 namespace {
 
 thread_local std::uint32_t g_tls_launch_grid_z = 1U;
 thread_local std::uint32_t g_tls_launch_block_z = 1U;
 
-#if METAFLUX_DAEMON_VULKAN_EXECUTION
-thread_local LastVulkanAsyncLaunchInfo* g_tls_async_launch_capture = nullptr;
+#if METAFLUX_RUNTIME_VULKAN
+thread_local AsyncLaunchCaptureInfo* g_tls_async_launch_capture = nullptr;
 [[nodiscard]] inline std::uint32_t active_launch_grid_z() noexcept { return g_tls_launch_grid_z; }
 [[nodiscard]] inline std::uint32_t active_launch_block_z() noexcept { return g_tls_launch_block_z; }
 #endif
 
 } // namespace
 
-ScopedVulkanLaunchDimZ::ScopedVulkanLaunchDimZ(std::uint32_t grid_z,
-                                               std::uint32_t block_z) noexcept {
+ScopedLaunchDimZ::ScopedLaunchDimZ(std::uint32_t grid_z, std::uint32_t block_z) noexcept {
   if (__builtin_expect(grid_z != 1U || block_z != 1U, 0)) {
     prev_grid_z = g_tls_launch_grid_z;
     prev_block_z = g_tls_launch_block_z;
@@ -58,26 +57,31 @@ ScopedVulkanLaunchDimZ::ScopedVulkanLaunchDimZ(std::uint32_t grid_z,
   }
 }
 
-ScopedVulkanLaunchDimZ::~ScopedVulkanLaunchDimZ() noexcept {
+ScopedLaunchDimZ::~ScopedLaunchDimZ() noexcept {
   if (__builtin_expect(active, 0)) {
     g_tls_launch_grid_z = prev_grid_z;
     g_tls_launch_block_z = prev_block_z;
   }
 }
 
-#if METAFLUX_DAEMON_VULKAN_EXECUTION
-ScopedVulkanAsyncLaunchCapture::ScopedVulkanAsyncLaunchCapture() noexcept
+ScopedAsyncLaunchCapture::ScopedAsyncLaunchCapture() noexcept
+#if METAFLUX_RUNTIME_VULKAN
     : prev(g_tls_async_launch_capture) {
   g_tls_async_launch_capture = &info;
 }
-
-ScopedVulkanAsyncLaunchCapture::~ScopedVulkanAsyncLaunchCapture() noexcept {
-  g_tls_async_launch_capture = prev;
+#else
+{
 }
 #endif
 
-#if METAFLUX_DAEMON_VULKAN_EXECUTION
-struct SharedVulkanRuntime::Impl final {
+ScopedAsyncLaunchCapture::~ScopedAsyncLaunchCapture() noexcept {
+#if METAFLUX_RUNTIME_VULKAN
+  g_tls_async_launch_capture = prev;
+#endif
+}
+
+#if METAFLUX_RUNTIME_VULKAN
+struct SharedBackendRuntime::Impl final {
   static constexpr std::size_t kMaxCachedModules = 512U;
 
   struct CachedModuleEntry final {
@@ -190,14 +194,14 @@ struct SharedVulkanRuntime::Impl final {
   }
 };
 
-SharedVulkanRuntime::SharedVulkanRuntime() : impl_(std::make_unique<Impl>()) {}
-SharedVulkanRuntime::~SharedVulkanRuntime() { reset(); }
-void SharedVulkanRuntime::reset() noexcept {
+SharedBackendRuntime::SharedBackendRuntime() : impl_(std::make_unique<Impl>()) {}
+SharedBackendRuntime::~SharedBackendRuntime() { reset(); }
+void SharedBackendRuntime::reset() noexcept {
   if (impl_) {
     impl_->reset();
   }
 }
-SharedVulkanRuntime::Stats SharedVulkanRuntime::stats() const noexcept {
+SharedBackendRuntime::Stats SharedBackendRuntime::stats() const noexcept {
   if (!impl_) {
     return {};
   }
@@ -208,12 +212,168 @@ SharedVulkanRuntime::Stats SharedVulkanRuntime::stats() const noexcept {
   };
 }
 
-bool shared_vulkan_route_env_enabled() noexcept {
+bool shared_backend_runtime_env_enabled() noexcept {
   const char* val = std::getenv("METAFLUX_SHARED_VULKAN_ROUTE");
   if (val == nullptr || val[0] == '\0') {
     return true;
   }
   return !(val[0] == '0' || val[0] == 'n' || val[0] == 'N' || val[0] == 'f' || val[0] == 'F');
+}
+
+struct FastDispatchPlan::PreparedState final {
+  backend::vulkan::VulkanPreparedFastDispatch vk{};
+};
+
+FastDispatchPlan::FastDispatchPlan() = default;
+FastDispatchPlan::~FastDispatchPlan() = default;
+
+void FastDispatchPlan::reset() noexcept {
+  direct_ready_ = false;
+  prepared_valid_ = false;
+  prepared_attempted_ = false;
+  if (prepared_) {
+    prepared_->vk.valid = false;
+  }
+  route_.reset();
+  module_.reset();
+  dispatch_threads_ = 0U;
+  view_count_ = 0U;
+}
+
+bool FastDispatchPlan::try_capture(const AsyncLaunchCaptureInfo& info,
+                                   std::span<const backend::Argument> arguments) noexcept {
+  reset();
+  if (!info.captured || info.route == nullptr || info.module == nullptr ||
+      arguments.size() > kMaxDirectViews) {
+    return false;
+  }
+  for (std::size_t vi = 0U; vi < arguments.size(); ++vi) {
+    const auto& arg = arguments[vi];
+    if (const auto* buf = std::get_if<backend::BufferArgument>(&arg)) {
+      views_[vi] = mf_buffer_view_v1{
+          reinterpret_cast<std::byte*>(buf->words.data()),
+          buf->words.size_bytes(),
+          buf->writable,
+          0,
+      };
+    } else if (const auto* u32v = std::get_if<std::uint32_t>(&arg)) {
+      scalar_storage_[vi] = static_cast<std::uint64_t>(*u32v);
+      views_[vi] = mf_buffer_view_v1{
+          reinterpret_cast<std::byte*>(&scalar_storage_[vi]),
+          sizeof(std::uint32_t),
+          false,
+          0,
+      };
+    } else if (const auto* f32v = std::get_if<backend::Float32Argument>(&arg)) {
+      scalar_storage_[vi] = static_cast<std::uint64_t>(f32v->bits);
+      views_[vi] = mf_buffer_view_v1{
+          reinterpret_cast<std::byte*>(&scalar_storage_[vi]),
+          sizeof(std::uint32_t),
+          false,
+          0,
+      };
+    } else if (const auto* f64v = std::get_if<backend::Float64Argument>(&arg)) {
+      scalar_storage_[vi] = f64v->bits;
+      views_[vi] = mf_buffer_view_v1{
+          reinterpret_cast<std::byte*>(&scalar_storage_[vi]),
+          sizeof(std::uint64_t),
+          false,
+          0,
+      };
+    } else {
+      return false;
+    }
+  }
+  route_ = info.route;
+  module_ = info.module;
+  dispatch_threads_ = info.dispatch_threads;
+  view_count_ = static_cast<std::uint8_t>(arguments.size());
+  direct_ready_ = true;
+  prepared_attempted_ = false;
+  return true;
+}
+
+bool FastDispatchPlan::submit_prepared_async(std::uint64_t& out_ticket,
+                                             bool flush_now) const noexcept {
+  if (__builtin_expect(!prepared_valid_ || prepared_ == nullptr || route_ == nullptr, 0)) {
+    return false;
+  }
+  auto* route = static_cast<backend::vulkan::VulkanExecutionRoute*>(route_.get());
+  backend::vulkan::VulkanAsyncTicket ticket{};
+  if (__builtin_expect(route->submit_prepared_async(prepared_->vk, ticket, flush_now), 1)) {
+    out_ticket = ticket.event_handle;
+    return true;
+  }
+  return false;
+}
+
+bool FastDispatchPlan::prepare_and_submit_async(std::uint32_t grid_y, std::uint32_t grid_z,
+                                                std::uint64_t& out_ticket,
+                                                std::string& out_diagnostic) {
+  if (__builtin_expect(!direct_ready_ || route_ == nullptr || module_ == nullptr, 0)) {
+    return false;
+  }
+  auto* route = static_cast<backend::vulkan::VulkanExecutionRoute*>(route_.get());
+  auto* mod = static_cast<backend::vulkan::VulkanKernelModule*>(module_.get());
+  backend::vulkan::VulkanAsyncTicket ticket{};
+  if (__builtin_expect(prepared_valid_ && prepared_ != nullptr &&
+                           route->submit_prepared_async(prepared_->vk, ticket),
+                       1)) {
+    out_ticket = ticket.event_handle;
+    return true;
+  }
+  const auto view_span = std::span<const backend::vulkan::VulkanLaunchBuffer>(views_.data(), view_count_);
+  if (prepared_valid_ || !prepared_attempted_) {
+    prepared_attempted_ = true;
+    if (!prepared_) {
+      prepared_ = std::make_unique<PreparedState>();
+    }
+    if (route->prepare_fast_dispatch(*mod, view_span, dispatch_threads_, 0U, prepared_->vk, grid_y,
+                                     grid_z)) {
+      prepared_valid_ = prepared_->vk.valid;
+      if (prepared_valid_ && route->submit_prepared_async(prepared_->vk, ticket)) {
+        out_ticket = ticket.event_handle;
+        return true;
+      }
+    }
+  }
+  if (__builtin_expect(route->submit_async(*mod, view_span, dispatch_threads_, 0U, ticket,
+                                           out_diagnostic, grid_y, grid_z),
+                       1)) {
+    out_ticket = ticket.event_handle;
+    return true;
+  }
+  return false;
+}
+
+bool fast_ticket_timeline_u32(std::uint64_t ticket_handle, std::uint32_t& out_tl32) noexcept {
+  return backend::vulkan::VulkanExecutionRoute::fast_ticket_timeline_u32(ticket_handle, out_tl32);
+}
+
+void poll_and_preopen_route_slot(void* opaque_route) noexcept {
+  if (opaque_route != nullptr) {
+    static_cast<backend::vulkan::VulkanExecutionRoute*>(opaque_route)->poll_and_preopen_next_slot();
+  }
+}
+
+ScopedActiveRouteBatch::ScopedActiveRouteBatch(bool enable) noexcept {
+  if (enable) {
+    token = backend::vulkan::VulkanExecutionRoute::begin_active_thread_batch();
+  }
+}
+
+void ScopedActiveRouteBatch::release() noexcept {
+  if (token != nullptr) {
+    void* t = token;
+    token = nullptr;
+    backend::vulkan::VulkanExecutionRoute::end_active_thread_batch(t);
+  }
+}
+
+ScopedActiveRouteBatch::~ScopedActiveRouteBatch() noexcept { release(); }
+
+SpirvCacheSummary shared_spirv_cache_summary() noexcept {
+  return shared_vulkan_spirv_cache().stats();
 }
 
 namespace {
@@ -740,6 +900,7 @@ public:
         if (__builtin_expect(g_tls_async_launch_capture != nullptr && launch_flags == 0U, 0)) {
           g_tls_async_launch_capture->route = route_;
           g_tls_async_launch_capture->module = module_;
+          g_tls_async_launch_capture->host_fence_ptr = route_->host_fence_ptr();
           g_tls_async_launch_capture->dispatch_threads = dispatch_threads;
           g_tls_async_launch_capture->captured = true;
         }
@@ -878,7 +1039,7 @@ public:
 
 class CachedVulkanProvider final : public runtime::Provider {
   SpirvArtifactDiskCache* cache_ = nullptr;
-  std::shared_ptr<SharedVulkanRuntime> shared_runtime_;
+  std::shared_ptr<SharedBackendRuntime> shared_runtime_;
   std::shared_ptr<backend::vulkan::VulkanExecutionRoute> route_;
 
   void ensure_route() {
@@ -893,7 +1054,7 @@ class CachedVulkanProvider final : public runtime::Provider {
 
 public:
   explicit CachedVulkanProvider(SpirvArtifactDiskCache* cache,
-                                std::shared_ptr<SharedVulkanRuntime> shared_runtime = {}) noexcept
+                                std::shared_ptr<SharedBackendRuntime> shared_runtime = {}) noexcept
       : cache_(cache != nullptr ? cache : &shared_vulkan_spirv_cache()),
         shared_runtime_(std::move(shared_runtime)) {}
 
@@ -1065,7 +1226,7 @@ public:
     backend::vulkan::VulkanProgram program{};
     bool cache_hit = false;
     auto* shared_impl = shared_runtime_ ? shared_runtime_->impl() : nullptr;
-    SharedVulkanRuntime::Impl::InflightGuard inflight_guard{};
+    SharedBackendRuntime::Impl::InflightGuard inflight_guard{};
 
     if (!bypass_cache && cache_ != nullptr) {
       const compiler::SerializationResult serialized = compiler::serialize_kernel(request.program);
@@ -1135,7 +1296,7 @@ public:
     }
     std::shared_ptr<backend::vulkan::VulkanKernelModule> shared_module(std::move(unique_module));
     if (shared_impl != nullptr && !bypass_cache && !cache_key.empty()) {
-      auto entry = std::make_shared<SharedVulkanRuntime::Impl::CachedModuleEntry>();
+      auto entry = std::make_shared<SharedBackendRuntime::Impl::CachedModuleEntry>();
       entry->module = shared_module;
       entry->elementwise_count_bound = elementwise_count_bound;
       entry->uses_y_axis = uses_y_axis;
@@ -1633,37 +1794,70 @@ SpirvArtifactDiskCache& shared_vulkan_spirv_cache() {
   return instance;
 }
 
-std::shared_ptr<runtime::Provider>
+std::shared_ptr<Provider>
 make_cached_vulkan_provider(SpirvArtifactDiskCache* cache,
-                            std::shared_ptr<SharedVulkanRuntime> shared_runtime) {
+                            std::shared_ptr<SharedBackendRuntime> shared_runtime) {
   return std::make_shared<CachedVulkanProvider>(cache, std::move(shared_runtime));
 }
+#else
+struct SharedBackendRuntime::Impl final {};
+SharedBackendRuntime::SharedBackendRuntime() = default;
+SharedBackendRuntime::~SharedBackendRuntime() = default;
+void SharedBackendRuntime::reset() noexcept {}
+SharedBackendRuntime::Stats SharedBackendRuntime::stats() const noexcept { return {}; }
+bool shared_backend_runtime_env_enabled() noexcept { return false; }
+
+struct FastDispatchPlan::PreparedState final {};
+FastDispatchPlan::FastDispatchPlan() = default;
+FastDispatchPlan::~FastDispatchPlan() = default;
+void FastDispatchPlan::reset() noexcept {
+  direct_ready_ = false;
+  prepared_valid_ = false;
+  prepared_attempted_ = false;
+  dispatch_threads_ = 0U;
+  view_count_ = 0U;
+  scalar_storage_.fill(0U);
+}
+bool FastDispatchPlan::try_capture(const AsyncLaunchCaptureInfo&,
+                                   std::span<const backend::Argument>) noexcept {
+  return false;
+}
+bool FastDispatchPlan::submit_prepared_async(std::uint64_t&, bool) const noexcept { return false; }
+bool FastDispatchPlan::prepare_and_submit_async(std::uint32_t, std::uint32_t, std::uint64_t&,
+                                                std::string&) {
+  return false;
+}
+bool fast_ticket_timeline_u32(std::uint64_t, std::uint32_t&) noexcept { return false; }
+void poll_and_preopen_route_slot(void*) noexcept {}
+ScopedActiveRouteBatch::ScopedActiveRouteBatch(bool) noexcept {}
+void ScopedActiveRouteBatch::release() noexcept {}
+ScopedActiveRouteBatch::~ScopedActiveRouteBatch() noexcept = default;
+SpirvCacheSummary shared_spirv_cache_summary() noexcept { return {}; }
 #endif
 
-runtime::ProviderRegistry
-make_daemon_runtime_registry(std::shared_ptr<SharedVulkanRuntime> shared_runtime) {
-#if METAFLUX_DAEMON_VULKAN_EXECUTION
+ProviderRegistry make_default_registry(std::shared_ptr<SharedBackendRuntime> shared_runtime) {
+#if METAFLUX_RUNTIME_VULKAN
   const char* plugin_list = std::getenv("METAFLUX_BACKEND_PLUGINS");
   if (plugin_list != nullptr && plugin_list[0] != '\0') {
-    return runtime::make_default_registry();
+    return make_default_registry();
   }
-  runtime::ProviderRegistry registry;
+  ProviderRegistry registry;
   std::string diagnostic;
-  auto add = [&](std::shared_ptr<runtime::Provider> provider) {
+  auto add = [&](std::shared_ptr<Provider> provider) {
     if (!registry.add(std::move(provider), diagnostic)) {
       throw std::logic_error(diagnostic);
     }
   };
-  if (auto amd = runtime::make_amd_provider()) {
+  if (auto amd = make_amd_provider()) {
     add(std::move(amd));
   }
   add(make_cached_vulkan_provider(nullptr, std::move(shared_runtime)));
-  add(runtime::make_cpu_provider());
+  add(make_cpu_provider());
   return registry;
 #else
   static_cast<void>(shared_runtime);
-  return runtime::make_default_registry();
+  return make_default_registry();
 #endif
 }
 
-} // namespace metaflux::service
+} // namespace metaflux::runtime

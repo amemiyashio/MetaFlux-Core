@@ -25,7 +25,6 @@ add_executable(
   src/server_ipc.cpp
   src/server_nvme.cpp
   src/server_session.cpp
-  src/vulkan_spirv_cache.cpp
 )
 target_compile_definitions(
   metafluxd
@@ -48,17 +47,9 @@ target_link_libraries(
     MetaFlux::KvdRuntime
     MetaFlux::StorageTiering
     Threads::Threads
-    ZLIB::ZLIB
 )
 if(METAFLUX_DAEMON_VULKAN_EXECUTION)
   target_compile_definitions(metafluxd PRIVATE METAFLUX_DAEMON_VULKAN_EXECUTION=1)
-  target_link_libraries(
-    metafluxd
-    PRIVATE
-      MetaFlux::CompilerVulkan
-      MetaFlux::ExecutionVulkanWorker
-      MetaFlux::RuntimeExecution
-  )
 else()
   target_compile_definitions(metafluxd PRIVATE METAFLUX_DAEMON_VULKAN_EXECUTION=0)
 endif()
@@ -84,7 +75,7 @@ metaflux_configure_target(metafluxd CXX)
 metaflux_register_component_graph_entry(
   metafluxd
   services.metafluxd
-  daemon
+  l10-service
   CXX
 )
 

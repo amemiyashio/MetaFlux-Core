@@ -1,6 +1,6 @@
 #include "server_internal.hpp"
 #include "server_nvme.hpp"
-#include "vulkan_spirv_cache.hpp"
+#include "metaflux/runtime/assembly.hpp"
 
 namespace metaflux::service::detail {
 
@@ -11,10 +11,10 @@ Session::Session(UniqueFd peer, ucred credentials, std::shared_ptr<CpuExecutionE
                  std::shared_ptr<CopyPathStatistics> copy_path_statistics,
                  SessionLease session_lease, bool observer,
                  NvmeTierSupervisor* nvme_supervisor,
-                 std::shared_ptr<SharedVulkanRuntime> shared_vulkan_runtime) noexcept
+                 std::shared_ptr<runtime::SharedBackendRuntime> shared_backend_runtime) noexcept
     : peer_(std::move(peer)), credentials_(credentials), view_id_(registry_authority->view_id()),
       execution_(std::move(execution)),
-      runtime_session_(make_daemon_runtime_registry(std::move(shared_vulkan_runtime))),
+      runtime_session_(runtime::make_default_registry(std::move(shared_backend_runtime))),
       registry_authority_(std::move(registry_authority)),
       process_authority_(std::move(process_authority)),
       resource_authority_(std::move(resource_authority)),
@@ -162,53 +162,15 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
         ++plan.pin_objects[i]->tier_pin_count;
         out_pinned_ids.push_back(plan.pin_objects[i]);
       }
-#if METAFLUX_DAEMON_VULKAN_EXECUTION
-      if (__builtin_expect(plan.vk_direct_ready && plan.vk_route != nullptr &&
-                               plan.vk_module != nullptr,
-                           1)) {
-        backend::vulkan::VulkanAsyncTicket ticket{};
-        if (__builtin_expect(plan.vk_prepared.valid &&
-                                 plan.vk_route->submit_prepared_async(plan.vk_prepared, ticket),
-                             1)) {
-          memory_active = true;
-          out_async_ticket = ticket.event_handle;
-          gpu_batch_dirty_ = true;
-          ++tier_stats_.async_launches;
-          ++unflushed_async_launches_;
-          if (__builtin_expect(trace_execution_, 0)) {
-            emit_execution_trace(runtime::BackendKind::Vulkan, "vulkan-native", command,
-                                 module->kernel_operation);
-          }
-          return MF_SHARED_SUCCESS;
-        }
-        const auto view_span = std::span<const backend::vulkan::VulkanLaunchBuffer>(
-            plan.vk_views.data(), plan.vk_view_count);
-        if (plan.vk_prepared.valid || !plan.vk_prepared_attempted) {
-          plan.vk_prepared_attempted = true;
-          if (plan.vk_route->prepare_fast_dispatch(*plan.vk_module, view_span,
-                                                   plan.vk_dispatch_threads, 0U, plan.vk_prepared,
-                                                   plan.dimensions.grid_y, plan.grid_z) &&
-              plan.vk_route->submit_prepared_async(plan.vk_prepared, ticket)) {
-            memory_active = true;
-            out_async_ticket = ticket.event_handle;
-            gpu_batch_dirty_ = true;
-            ++tier_stats_.async_launches;
-            ++unflushed_async_launches_;
-            if (__builtin_expect(trace_execution_, 0)) {
-              emit_execution_trace(runtime::BackendKind::Vulkan, "vulkan-native", command,
-                                   module->kernel_operation);
-            }
-            return MF_SHARED_SUCCESS;
-          }
-        }
-        std::string vk_diag;
+      if (__builtin_expect(plan.fast_dispatch.direct_ready(), 1)) {
+        std::uint64_t fast_ticket = 0U;
+        std::string fast_diag;
         if (__builtin_expect(
-                plan.vk_route->submit_async(*plan.vk_module, view_span, plan.vk_dispatch_threads,
-                                            0U, ticket, vk_diag, plan.dimensions.grid_y,
-                                            plan.grid_z),
+                plan.fast_dispatch.prepare_and_submit_async(plan.dimensions.grid_y, plan.grid_z,
+                                                            fast_ticket, fast_diag),
                 1)) {
           memory_active = true;
-          out_async_ticket = ticket.event_handle;
+          out_async_ticket = fast_ticket;
           gpu_batch_dirty_ = true;
           ++tier_stats_.async_launches;
           ++unflushed_async_launches_;
@@ -219,8 +181,7 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
           return MF_SHARED_SUCCESS;
         }
       }
-#endif
-      const ScopedVulkanLaunchDimZ dim_z_scope(plan.grid_z, plan.block_z);
+      const runtime::ScopedLaunchDimZ dim_z_scope(plan.grid_z, plan.block_z);
       const auto result = runtime_session_.launch_async(
           *module->runtime_kernel, plan.arguments, plan.dimensions, std::stop_token{},
           backend::LaunchMode::Async);
@@ -1014,10 +975,8 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
   if (try_async && __builtin_expect(cached_stop_token_.stop_requested(), 0)) {
     return MF_SHARED_STALE_HANDLE;
   }
-  const ScopedVulkanLaunchDimZ dim_z_scope(grid_z, block_z);
-#if METAFLUX_DAEMON_VULKAN_EXECUTION
-  ScopedVulkanAsyncLaunchCapture vk_capture;
-#endif
+  const runtime::ScopedLaunchDimZ dim_z_scope(grid_z, block_z);
+  runtime::ScopedAsyncLaunchCapture fast_capture;
   const auto result =
       try_async
           ? (launch_bda_patches_.empty()
@@ -1028,13 +987,11 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
                        launch_bda_patches_, async_mode))
           : runtime_session_.launch(*module->runtime_kernel, arguments, dimensions,
                                     process_stop_token());
-#if METAFLUX_DAEMON_VULKAN_EXECUTION
-  if (vk_capture.info.captured && vk_capture.info.route != nullptr &&
-      vulkan_host_fence_ptr_ == nullptr) {
-    vulkan_route_ref_ = vk_capture.info.route;
-    vulkan_host_fence_ptr_ = vk_capture.info.route->host_fence_ptr();
+  if (fast_capture.info.captured && fast_capture.info.route != nullptr &&
+      fast_host_fence_ptr_ == nullptr) {
+    fast_route_ref_ = fast_capture.info.route;
+    fast_host_fence_ptr_ = fast_capture.info.host_fence_ptr;
   }
-#endif
   if ((grid_z > 1U || block_z > 1U) && result.ok() &&
       result.backend != runtime::BackendKind::Vulkan) {
     return MF_SHARED_NOT_SUPPORTED;
@@ -1181,68 +1138,7 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
         plan.writes_host_memory = last_launch_writes_host_memory_;
         plan.all_untiered = all_untiered_buffers;
         plan.l1_fast_eligible = (!nvme_tier_enabled_ || all_untiered_buffers || nvme_fast_l1_only);
-#if METAFLUX_DAEMON_VULKAN_EXECUTION
-        plan.vk_direct_ready = false;
-        plan.vk_prepared.valid = false;
-        plan.vk_prepared_attempted = false;
-        plan.vk_route.reset();
-        plan.vk_module.reset();
-        plan.vk_dispatch_threads = 0U;
-        plan.vk_view_count = 0U;
-        if (vk_capture.info.captured && vk_capture.info.route != nullptr &&
-            vk_capture.info.module != nullptr &&
-            plan.arguments.size() <= CachedLaunchPlan::kMaxDirectViews) {
-          bool all_direct = true;
-          for (std::size_t vi = 0U; vi < plan.arguments.size(); ++vi) {
-            const auto& arg = plan.arguments[vi];
-            if (const auto* buf = std::get_if<backend::cpu::BufferArgument>(&arg)) {
-              plan.vk_views[vi] = backend::vulkan::VulkanLaunchBuffer{
-                  reinterpret_cast<std::byte*>(buf->words.data()),
-                  buf->words.size_bytes(),
-                  buf->writable,
-                  0,
-              };
-            } else if (const auto* u32v = std::get_if<std::uint32_t>(&arg)) {
-              plan.vk_scalar_storage[vi] = static_cast<std::uint64_t>(*u32v);
-              plan.vk_views[vi] = backend::vulkan::VulkanLaunchBuffer{
-                  reinterpret_cast<std::byte*>(&plan.vk_scalar_storage[vi]),
-                  sizeof(std::uint32_t),
-                  false,
-                  0,
-              };
-            } else if (const auto* f32v = std::get_if<backend::cpu::Float32Argument>(&arg)) {
-              plan.vk_scalar_storage[vi] = static_cast<std::uint64_t>(f32v->bits);
-              plan.vk_views[vi] = backend::vulkan::VulkanLaunchBuffer{
-                  reinterpret_cast<std::byte*>(&plan.vk_scalar_storage[vi]),
-                  sizeof(std::uint32_t),
-                  false,
-                  0,
-              };
-            } else if (const auto* f64v = std::get_if<backend::cpu::Float64Argument>(&arg)) {
-              plan.vk_scalar_storage[vi] = f64v->bits;
-              plan.vk_views[vi] = backend::vulkan::VulkanLaunchBuffer{
-                  reinterpret_cast<std::byte*>(&plan.vk_scalar_storage[vi]),
-                  sizeof(std::uint64_t),
-                  false,
-                  0,
-              };
-            } else {
-              all_direct = false;
-              break;
-            }
-          }
-          if (all_direct) {
-            plan.vk_route = vk_capture.info.route;
-            plan.vk_module = vk_capture.info.module;
-            plan.vk_dispatch_threads = vk_capture.info.dispatch_threads;
-            plan.vk_view_count = static_cast<std::uint8_t>(plan.arguments.size());
-            plan.vk_direct_ready = true;
-            // Defer prepare_fast_dispatch() until launch #2 so 1-shot argument blocks pay zero
-            // extra route lock / buffer lookup cost.
-            plan.vk_prepared_attempted = false;
-          }
-        }
-#endif
+        (void)plan.fast_dispatch.try_capture(fast_capture.info, plan.arguments);
       }
     }
     if (!launch_bda_patches_.empty()) {
@@ -1440,7 +1336,7 @@ void serve_peer(UniqueFd peer, ucred credentials, std::shared_ptr<CpuExecutionEn
                 std::shared_ptr<ResourceAuthority> resource_authority,
                 std::shared_ptr<CopyPathStatistics> copy_path_statistics,
                 SessionLease session_lease, NvmeTierSupervisor* nvme_supervisor,
-                std::shared_ptr<SharedVulkanRuntime> shared_vulkan_runtime,
+                std::shared_ptr<runtime::SharedBackendRuntime> shared_backend_runtime,
                 const std::shared_ptr<std::atomic_bool>& finished,
                 std::stop_token stop_token) noexcept {
   try {
@@ -1501,7 +1397,7 @@ void serve_peer(UniqueFd peer, ucred credentials, std::shared_ptr<CpuExecutionEn
                       std::move(registry_authority), std::move(process_authority),
                       std::move(resource_authority), std::move(copy_path_statistics),
                       std::move(session_lease), observer, nvme_supervisor,
-                      std::move(shared_vulkan_runtime));
+                      std::move(shared_backend_runtime));
       if (session.initialize() == MF_SHARED_SUCCESS) {
         session.serve(request, stop_token);
       }
@@ -1579,16 +1475,14 @@ int run(std::string_view socket_path) {
   }
 
   std::vector<ActiveSession> sessions;
-  std::shared_ptr<SharedVulkanRuntime> shared_vulkan_runtime;
-#if METAFLUX_DAEMON_VULKAN_EXECUTION
-  if (shared_vulkan_route_env_enabled()) {
+  std::shared_ptr<runtime::SharedBackendRuntime> shared_backend_runtime;
+  if (runtime::shared_backend_runtime_env_enabled()) {
     try {
-      shared_vulkan_runtime = std::make_shared<SharedVulkanRuntime>();
+      shared_backend_runtime = std::make_shared<runtime::SharedBackendRuntime>();
     } catch (const std::bad_alloc&) {
-      shared_vulkan_runtime.reset();
+      shared_backend_runtime.reset();
     }
   }
-#endif
   std::shared_ptr<RegistryAuthority> registry_authority;
   std::shared_ptr<ProcessAuthority> process_authority;
   std::shared_ptr<ResourceAuthority> resource_authority;
@@ -1676,12 +1570,12 @@ int run(std::string_view socket_path) {
           .thread = std::jthread([peer = std::move(peer), credentials, execution,
                                   registry_authority, process_authority, resource_authority,
                                   copy_path_statistics, session_lease = std::move(*session_lease),
-                                  nvme_ptr = &nvme_supervisor, shared_vulkan_runtime,
+                                  nvme_ptr = &nvme_supervisor, shared_backend_runtime,
                                   finished](std::stop_token stop_token) mutable {
             serve_peer(std::move(peer), credentials, std::move(execution),
                        std::move(registry_authority), std::move(process_authority),
                        std::move(resource_authority), std::move(copy_path_statistics),
-                       std::move(session_lease), nvme_ptr, std::move(shared_vulkan_runtime),
+                       std::move(session_lease), nvme_ptr, std::move(shared_backend_runtime),
                        finished, stop_token);
           }),
       });
@@ -1690,15 +1584,12 @@ int run(std::string_view socket_path) {
 
   sessions.clear();
   nvme_supervisor.stop();
-#if METAFLUX_DAEMON_VULKAN_EXECUTION
-  if (shared_vulkan_runtime) {
-    shared_vulkan_runtime->reset();
-    shared_vulkan_runtime.reset();
+  if (shared_backend_runtime) {
+    shared_backend_runtime->reset();
+    shared_backend_runtime.reset();
   }
-#endif
-#if METAFLUX_DAEMON_VULKAN_EXECUTION
   {
-    const auto spv_stats = shared_vulkan_spirv_cache().stats();
+    const auto spv_stats = runtime::shared_spirv_cache_summary();
     if (spv_stats.memory_hits + spv_stats.disk_hits + spv_stats.misses > 0U) {
       std::cerr << "metafluxd: vulkan-spirv-cache mem_hits=" << spv_stats.memory_hits
                 << " disk_hits=" << spv_stats.disk_hits << " misses=" << spv_stats.misses
@@ -1707,7 +1598,6 @@ int run(std::string_view socket_path) {
                 << " evictions=" << spv_stats.evictions << '\n';
     }
   }
-#endif
   const auto statistics = execution->statistics();
   std::cerr
       << "metafluxd: cpu-execution mode=" << cpu_execution_mode_name(execution->mode())
