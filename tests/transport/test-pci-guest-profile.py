@@ -15,7 +15,7 @@ SCRIPT = ROOT / "tools/generate-pci-guest-profile.py"
 # Consumers that previously hardcoded CI Type-0 identity / BAR sizes.
 HANDWRITTEN_TARGETS = (
     ROOT / "kernel/linux/vpci/metaflux_pci_main.c",
-    ROOT / "transports/vfio-user/live/src/metaflux_vfu_live_server.c",
+    ROOT / "transport/vfio-user/live/src/metaflux_vfu_live_server.c",
 )
 
 # Raw literals that must not reappear as competing layout owners once the
