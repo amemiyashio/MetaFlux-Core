@@ -345,6 +345,7 @@ void UniQueue::abort_capture_locked() noexcept {
   capture_push_cache_.reset();
   capture_dispatch_count_ = 0U;
   capture_has_pending_transfer_ = false;
+  capture_any_transfer_ = false;
   capture_hazard_.reset();
   capturing_ = false;
 }
@@ -408,6 +409,7 @@ void UniQueue::destroy_handles() noexcept {
   }
   pending_wait_count_ = 0U;
   pending_graph_count_ = 0U;
+  pending_graph_has_transfer_ = false;
   fence_slot_submitted_.fill(0U);
   queue_ = VK_NULL_HANDLE;
 }
@@ -989,6 +991,7 @@ mf_backend_status_v1 UniQueue::flush_pending_graphs_locked(bool need_host_visibi
   const std::uint32_t count = pending_graph_count_;
   const std::uint32_t dispatches = pending_graph_dispatches_;
   const std::uint64_t seq = pending_graph_timeline_;
+  const bool graphs_had_transfer = pending_graph_has_transfer_;
   std::array<VkCommandBuffer, kMaxCoalescedGraphs> local_graphs;
   for (std::uint32_t i = 0U; i < count; ++i) {
     local_graphs[i] = pending_graphs_[i];
@@ -996,6 +999,7 @@ mf_backend_status_v1 UniQueue::flush_pending_graphs_locked(bool need_host_visibi
   pending_graph_count_ = 0U;
   pending_graph_dispatches_ = 0U;
   pending_graph_timeline_ = 0U;
+  pending_graph_has_transfer_ = false;
 
   const auto prep_st = prepare_active_slot_locked(seq);
   if (prep_st != MF_BACKEND_SUCCESS) {
@@ -1004,8 +1008,8 @@ mf_backend_status_v1 UniQueue::flush_pending_graphs_locked(bool need_host_visibi
 
   auto& slot = slots_[active_slot_];
   const auto& d = device_.ddisp();
-  const bool wrote_host_fence =
-      emit_batch_epilogue_locked(slot.cmd, seq, need_host_visibility, true, active_slot_);
+  const bool wrote_host_fence = emit_batch_epilogue_locked(
+      slot.cmd, seq, need_host_visibility, graphs_had_transfer, active_slot_);
   const VkResult end_res = d.end_command_buffer(slot.cmd);
   if (end_res != VK_SUCCESS) {
     std::fprintf(stderr,
@@ -2271,6 +2275,7 @@ mf_backend_status_v1 UniQueue::record_buffer_copy(VkBuffer src_buffer, VkDeviceS
       device_.ddisp().cmd_copy_buffer(capture_pingpong_cmd_, src_buffer, dst_buffer, 1U, &region);
     }
     capture_has_pending_transfer_ = true;
+    capture_any_transfer_ = true;
     ++capture_dispatch_count_;
     if (out_timeline != nullptr) {
       *out_timeline = 0U;
@@ -2399,6 +2404,7 @@ mf_backend_status_v1 UniQueue::begin_capture() noexcept {
   capture_push_cache_.reset();
   capture_dispatch_count_ = 0U;
   capture_has_pending_transfer_ = false;
+  capture_any_transfer_ = false;
   capture_hazard_.reset();
   capturing_ = true;
   return MF_BACKEND_SUCCESS;
@@ -2417,9 +2423,29 @@ mf_backend_status_v1 UniQueue::end_capture(std::unique_ptr<UniGraph>& out_graph)
   }
   const auto& d = device_.ddisp();
   if (capture_dispatch_count_ > 0U) {
-    emit_intra_batch_barrier_locked(capture_cmd_);
-    if (capture_pingpong_cmd_ != VK_NULL_HANDLE) {
-      emit_intra_batch_barrier_locked(capture_pingpong_cmd_);
+    if (is_transfer_only_ || capture_has_pending_transfer_) {
+      emit_intra_batch_barrier_locked(capture_cmd_, true);
+      if (capture_pingpong_cmd_ != VK_NULL_HANDLE) {
+        emit_intra_batch_barrier_locked(capture_pingpong_cmd_, true);
+      }
+    } else {
+      // Pure-compute trailing edge: avoid source-side COPY_BIT wait while keeping dstStage
+      // covering both COMPUTE and COPY so a subsequent coalesced transfer graph stays SyncVal-clean.
+      static constexpr VkMemoryBarrier2 kGraphComputeEndBarrier{
+          VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+          nullptr,
+          VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+          VK_ACCESS_2_SHADER_WRITE_BIT,
+          VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT,
+          VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT |
+              VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT};
+      static constexpr VkDependencyInfo kGraphComputeEndDep{
+          VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0U, 1U, &kGraphComputeEndBarrier, 0U,
+          nullptr, 0U, nullptr};
+      d.cmd_pipeline_barrier2(capture_cmd_, &kGraphComputeEndDep);
+      if (capture_pingpong_cmd_ != VK_NULL_HANDLE) {
+        d.cmd_pipeline_barrier2(capture_pingpong_cmd_, &kGraphComputeEndDep);
+      }
     }
   }
   if (d.end_command_buffer(capture_cmd_) != VK_SUCCESS) {
@@ -2444,6 +2470,7 @@ mf_backend_status_v1 UniQueue::end_capture(std::unique_ptr<UniGraph>& out_graph)
     g->fallback_pool = capture_fallback_pool_;
     g->dispatch_count = capture_dispatch_count_;
     g->queue_family_index = queue_family_index_;
+    g->has_transfer = capture_any_transfer_;
     out_graph = std::move(g);
   } catch (...) {
     abort_capture_locked();
@@ -2464,6 +2491,7 @@ mf_backend_status_v1 UniQueue::end_capture(std::unique_ptr<UniGraph>& out_graph)
   capture_push_cache_.reset();
   capture_dispatch_count_ = 0U;
   capture_has_pending_transfer_ = false;
+  capture_any_transfer_ = false;
   capture_hazard_.reset();
   capturing_ = false;
   return MF_BACKEND_SUCCESS;
@@ -2524,6 +2552,7 @@ mf_backend_status_v1 UniQueue::replay_graph(const UniGraph& graph,
 
   pending_graphs_[pending_graph_count_++] = chosen_cmd;
   pending_graph_dispatches_ += graph.dispatch_count;
+  pending_graph_has_transfer_ = pending_graph_has_transfer_ || graph.has_transfer;
   untracked_use_timeline_ = std::max(untracked_use_timeline_, pending_graph_timeline_);
   // Fold graph.cmd (not chosen_cmd) so ping-pong halves share the same wait profile.
   wait_tracker_.record_graph(reinterpret_cast<std::uintptr_t>(graph.cmd), graph.dispatch_count);

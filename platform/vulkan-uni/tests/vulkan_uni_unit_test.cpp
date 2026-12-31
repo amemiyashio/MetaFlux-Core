@@ -290,11 +290,56 @@ void run_tier_roundtrip(const mf_backend_api_v1* api, const mf_backend_vulkan_un
   cpy.source = d_snap;
   cpy.byte_count = kBytes;
   assert(api->copy(inst, q, &cpy, 0U) == MF_BACKEND_SUCCESS);
-  const std::uint32_t expected_after_graph = (kBatchIters + kReplays * kGraphSteps) * 7U;
+  std::uint32_t expected_after_graph = (kBatchIters + kReplays * kGraphSteps) * 7U;
   for (std::uint32_t i = 0U; i < kN; ++i) {
     assert(snap[i] == 100U + i + expected_after_graph);
   }
   ext->destroy_graph(inst, graph);
+
+  // 2a. Pure-Compute UniGraph Coalesced Replay + Pure-Compute-to-Transfer Coalesced Replay
+  // (verifies compute-only graph trailing barrier + epilogue and mixed transfer safety under SyncVal!)
+  {
+    assert(ext->begin_capture(inst, q) == MF_BACKEND_SUCCESS);
+    constexpr std::uint32_t kPureSteps = 8U;
+    for (std::uint32_t step = 0U; step < kPureSteps; ++step) {
+      assert(api->submit(inst, q, &launch, 0U) == MF_BACKEND_SUCCESS);
+    }
+    mf_backend_graph_v1 pure_graph = 0U;
+    assert(ext->end_capture(inst, q, &pure_graph) == MF_BACKEND_SUCCESS && pure_graph != 0U);
+
+    assert(ext->begin_capture(inst, q) == MF_BACKEND_SUCCESS);
+    cpy.flags = 0U;
+    cpy.destination = d_snap;
+    cpy.source = d_acc;
+    cpy.byte_count = kBytes;
+    assert(api->copy(inst, q, &cpy, 0U) == MF_BACKEND_SUCCESS);
+    mf_backend_graph_v1 copy_graph = 0U;
+    assert(ext->end_capture(inst, q, &copy_graph) == MF_BACKEND_SUCCESS && copy_graph != 0U);
+
+    // 4x back-to-back pure-compute coalesced replays (no COPY_BIT source stage!).
+    for (std::uint32_t r = 0U; r < 4U; ++r) {
+      assert(ext->replay_graph(inst, q, pure_graph, (r == 3U) ? ev : 0U) == MF_BACKEND_SUCCESS);
+    }
+    assert(api->wait_event(inst, ev, UINT64_C(5000000000)) == MF_BACKEND_SUCCESS);
+
+    // Mixed coalesced replay: pure-compute graph immediately followed by transfer graph in ONE submit!
+    assert(ext->replay_graph(inst, q, pure_graph, 0U) == MF_BACKEND_SUCCESS);
+    assert(ext->replay_graph(inst, q, copy_graph, ev) == MF_BACKEND_SUCCESS);
+    assert(api->wait_event(inst, ev, UINT64_C(5000000000)) == MF_BACKEND_SUCCESS);
+
+    std::fill(snap.begin(), snap.end(), 0U);
+    cpy.flags = MF_BACKEND_COPY_FLAG_HOST_DESTINATION;
+    cpy.destination = reinterpret_cast<std::uintptr_t>(snap.data());
+    cpy.source = d_snap;
+    cpy.byte_count = kBytes;
+    assert(api->copy(inst, q, &cpy, 0U) == MF_BACKEND_SUCCESS);
+    expected_after_graph += (5U * kPureSteps) * 7U;
+    for (std::uint32_t i = 0U; i < kN; ++i) {
+      assert(snap[i] == 100U + i + expected_after_graph);
+    }
+    ext->destroy_graph(inst, copy_graph);
+    ext->destroy_graph(inst, pure_graph);
+  }
   api->free_memory(inst, d_snap);
 
   // 2b. GPU-Side Cross-Queue Timeline Event Wait (queue_wait_event, ZERO CPU stall!)

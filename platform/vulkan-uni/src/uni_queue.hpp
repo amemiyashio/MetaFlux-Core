@@ -97,6 +97,7 @@ struct UniGraph final {
   VkDescriptorPool fallback_pool = VK_NULL_HANDLE;
   std::uint32_t dispatch_count = 0U;
   std::uint32_t queue_family_index = UINT32_MAX;
+  bool has_transfer = false;
   mutable std::array<std::uint64_t, 2> half_timeline{0U, 0U};
   mutable std::array<bool, 2> half_submitted{false, false};
   mutable std::array<bool, 2> half_read{true, true};
@@ -366,6 +367,7 @@ private:
   std::array<VkCommandBuffer, kMaxCoalescedGraphs> pending_graphs_{};
   std::uint32_t pending_graph_dispatches_ = 0U;
   std::uint64_t pending_graph_timeline_ = 0U;
+  bool pending_graph_has_transfer_ = false;
 
   // Pending GPU-side cross-queue semaphore waits attached to the next submission.
   std::array<PendingWait, kMaxPendingQueueWaits> pending_waits_{};
@@ -387,6 +389,7 @@ private:
   PushConstantCache capture_push_cache_{};
   std::uint32_t capture_dispatch_count_ = 0U;
   bool capture_has_pending_transfer_ = false;
+  bool capture_any_transfer_ = false;
   HazardTracker capture_hazard_{};
 
   // Ping-pong hardware timestamp profiling state.
