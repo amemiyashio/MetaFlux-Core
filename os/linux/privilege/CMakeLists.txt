@@ -5,6 +5,7 @@ add_library(
   src/privilege.c
 )
 add_library(MetaFlux::OsLinuxPrivilege ALIAS metaflux_os_linux_privilege)
+add_library(MetaFlux::OsPrivilege ALIAS metaflux_os_linux_privilege)
 
 set_target_properties(
   metaflux_os_linux_privilege
@@ -16,6 +17,7 @@ set_target_properties(
 target_include_directories(
   metaflux_os_linux_privilege
   PUBLIC
+    "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/os/include>"
     "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
     "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>"
 )

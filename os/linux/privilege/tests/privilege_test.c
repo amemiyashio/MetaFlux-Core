@@ -1,6 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 
-#include "metaflux/os/linux/privilege.h"
+#include "metaflux/os/privilege.h"
 
 #include <errno.h>
 #include <fcntl.h>

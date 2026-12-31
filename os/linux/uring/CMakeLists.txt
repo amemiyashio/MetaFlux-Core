@@ -4,6 +4,7 @@ add_library(
   src/linux_block_sysfs.c
 )
 add_library(MetaFlux::OsLinuxUring ALIAS metaflux_os_linux_uring)
+add_library(MetaFlux::OsAsyncIo ALIAS metaflux_os_linux_uring)
 
 set_target_properties(
   metaflux_os_linux_uring
@@ -15,6 +16,7 @@ set_target_properties(
 target_include_directories(
   metaflux_os_linux_uring
   PUBLIC
+    "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/os/include>"
     "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
     "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>"
 )
