@@ -9,26 +9,28 @@ Source directories express responsibility. Process and package boundaries are
 separate from source ownership: an application or worker may assemble several
 modules while preserving the C17 application closure.
 
-## The three axes
+## The three axes (v0.3 Strict 11-Layer Unidirectional DAG: `L00 -> L10`)
 
-- **By function**: what the code is. `contracts/`, `platform/`, `execution/`,
-  `runtime/`, `compiler/`, `compute/`, `adapters/`, `transports/` are functional layers.
+- **By function (11 layers, 6-way 1-to-1 bijection)**:
+  `L00 contracts/`, `L01 kernel/`, `L02 os/`, `L03 hal/`, `L04 storage/`,
+  `L05 compiler/`, `L06 compute/`, `L07 runtime/`, `L08 transport/`,
+  `L09 adapters/`, `L10 services/`.
 - **By deployment image**: what process or package the code ships in.
-  `services/` (daemon and workers), `linux-kernel-drivers/` (Linux Kbuild modules),
-  and the halves of each transport (`client/` into the application closure,
-  `worker/` into the daemon) follow the load image, not the function.
+  `services/` (daemon and workers), `kernel/` (host Ring-0/Kbuild modules),
+  and the halves of each transport (`client/` into the C17 application closure,
+  `worker/` into the daemon) follow the load image while preserving layer order.
 - **By artifact**: `tests/` (cross-component qualification), `cmake/` `nix/`
   `toolchains/` (build), `packaging/` (release), `docs/` `.agent/` (records).
 
-`adapters/` presents application ecosystems. `platform/` owns hardware-specific
-platform plugins and OS/hardware HALs (`cpu`, `gpu/amd-kfd`, `vulkan-uni`,
-extensible to ARM/RISC-V/FPGA/NPU); its C17 KFD bridge can be linked into an
-application, while its C++ platform wrappers export `mf_backend_api_v1`.
-`execution/` owns execution-model engines (`native`, `cuda`, `vulkan`);
-`execution/native` loads `platform/*.so` dynamically with zero compile-time
-platform coupling, and `execution/vulkan` delegates its `mf_backend_api_v1`
-plugin execution to `platform/vulkan-uni`. Target compilers live under
-`compiler/targets/`.
+`L09 adapters/` presents application ecosystems (strict pure-C17 closure).
+`L03 hal/` owns hardware-specific HAL plugins (`cpu`, `gpu/amd-kfd`,
+`gpu/vulkan`, `power/amd`, extensible to `metal`/`fpga`/`npu`) plus pure-C17
+`hal/binding` (breaking the `runtime <-> compute` cycle). `L04 storage/` owns
+tiered NVMe `blockio`, `kvstore`, and multi-ISA `tiering`. `L06 compute/` owns
+`core`, target `kernels/`, and execution `engines/` (`native`, `cuda`, `vulkan`,
+`amd-rdna3`), where `compute/engines/native` loads `L03 hal/*.so` dynamically
+with zero compile-time HAL coupling. Target compilers live under
+`L05 compiler/targets/`.
 
 ## Product execution and direct-path validation
 
@@ -91,25 +93,18 @@ link graph alone does not prove all source boundaries are enforced.
 
 | Change | Home |
 | --- | --- |
-| Wire protocol, shared-memory layout, kernel UAPI, plugin ABI | `contracts/<zone>/...` |
-| Neutral operator descriptors (GEMM, attention, dequant) | `contracts/operator/v1/` |
-| Application-side fast path | `runtime/client/` (C17 enforced) |
-| Neutral registry/runtime mechanisms | `runtime/core/` |
-| Neutral session, provider matching and call/result lifetime | `runtime/session/` |
-| Native host assembly and explicit backend plugin loading | `runtime/assembly/` |
-| Direct C17 AMD context assembly and code artifact composition | `runtime/targets/amd/` |
-| C17 execution binding, generation and submission/wait coordination | `runtime/execution/` |
-| Neutral C17 compute calls and launch validation | `compute/core/dispatch/` |
-| Neutral compute-kernel IR, passes, cache keys | `compiler/` |
-| Multi-device operator acceleration engine, HAL, and targets | `compute/` |
-| Ecosystem ABI presentation (CUDA, NVML, ggml) | `adapters/<ecosystem>/...` |
-| PTX parsing | `compiler/frontends/ptx/` |
-| Target code generation | `compiler/targets/<target>/` |
-| Execution model engine (`native`, `cuda`, `vulkan`) | `execution/<model>/...` |
-| Hardware platform plugin (CPU, GPU, FPGA, NPU) | `platform/<kind>/<target>/...` |
-| Transport implementation | `transports/<name>/client/` and `transports/<name>/worker/` |
-| Long-lived process | `services/<name>/` |
-| Linux kernel driver | `linux-kernel-drivers/<name>/` (Kbuild; companion userspace models/tests may use CMake) |
+| Wire protocol, shared-memory layout, kernel UAPI, HAL & storage C ABI | `L00 contracts/<zone>/...` |
+| Neutral operator descriptors (GEMM, attention, dequant) | `L00 contracts/operator/v1/` |
+| Host kernel drivers & virtual PCI/vroot models | `L01 kernel/<os>/<name>/` |
+| Thin host OS primitives (pure C17 `libc`-only) | `L02 os/` (`metaflux/os/*.h` + `os/<os>/`) |
+| Hardware HAL plugin (CPU, GPU, power, FPGA, NPU) & C17 binding | `L03 hal/{cpu,gpu,power,binding}/` |
+| Tiered NVMe blockio, KV/MoE pager, and multi-ISA codec/spiller | `L04 storage/{blockio,kvstore,tiering}/` |
+| PTX parsing, Kernel IR, artifact cache, target codegen | `L05 compiler/{frontends,ir,targets}/` |
+| Neutral C17 compute dispatch, planners, kernels & execution engines | `L06 compute/{core,kernels,engines}/` |
+| Neutral runtime core, vendor-free session, assembly & C17 client | `L07 runtime/{core,session,assembly,client}/` |
+| Pure IPC transport implementation (`client/` + `worker/`) | `L08 transport/{shm,cdev,vfio-user}/` |
+| Ecosystem ABI presentation (CUDA, cuBLAS, cuFFT, cuSOLVER, NVML, ggml) | `L09 adapters/<ecosystem>/...` (pure C17 closure) |
+| Long-lived host daemon | `L10 services/<name>/` (no L06/L09 links) |
 | Component-owned unit tests | `<component>/tests/` |
 | Cross-component qualification | `tests/` |
 | Performance and device probe executables | `tests/performance/` (one source per probe; SPIR-V and device fixtures stay component-owned under the backend's `tests/fixtures/`) |

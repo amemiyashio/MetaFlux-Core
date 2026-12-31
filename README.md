@@ -18,21 +18,21 @@ Start with the [capability scan](docs/architecture/module-capabilities.md),
 
 ```mermaid
 flowchart TD
-    CUDA[CUDA / NVML / cuBLAS adapters] --> Client[runtime client]
-    Client --> Transport[memfd / cdev transports]
-    Transport --> Service[metafluxd: objects and policy]
-    Service --> Compiler[compiler: PTX / Kernel IR / artifacts]
-    Service --> Assembly[runtime assembly]
+    CUDA[L09: CUDA / NVML / cuBLAS / cuFFT / cuSOLVER adapters] --> Client[L07: runtime/client]
+    Client --> Transport[L08: transport/shm, cdev, vfio-user]
+    Transport --> Service[L10: services/metafluxd + L04: storage/tiering]
+    Service --> Compiler[L05: compiler/frontends, ir, targets]
+    Service --> Assembly[L07: runtime/assembly]
     Compiler --> Assembly
     Plugin[Explicit backend C ABI plugin] -. host adaptation .-> Assembly
-    Assembly --> Session[runtime session / Provider / PreparedCall]
-    Session --> Compute[compute: algorithms and kernels]
-    Session --> Execution[execution: native / CUDA / Vulkan]
-    Execution -. dlopen via mf_backend_api_v1 .-> Platform[platform: CPU / AMD KFD / Vulkan-Uni / FPGA / NPU]
-    GGML[Pinned llama.cpp / ggml · temporary validation] --> Direct[runtime AMD C17 assembly]
+    Assembly --> Session[L07: runtime/session · L00-only]
+    Session --> Compute[L06: compute/core, kernels, engines]
+    Compute -. dlopen via mf_backend_api_v1 .-> HAL[L03: hal/cpu, gpu/amd-kfd, gpu/vulkan, power, binding]
+    GGML[L09: adapters/ggml] --> Direct[L07: runtime/client/amd-direct]
     Direct --> Compute
-    Compute --> Platform
-    Platform --> Device[Hardware devices, queues and completion]
+    Compute --> HAL
+    HAL --> OS[L02: os/ · libc-only]
+    HAL --> Device[Hardware devices, queues and completion]
 ```
 
 The CUDA service route is part of the product architecture and has bounded CPU
@@ -49,38 +49,38 @@ ggml results establish a direct-path reference for the tested workloads. The
 paired comparison against the integrated upper stack remains open. See the
 [AMD integration target and evidence boundaries](docs/architecture/module-layout.md#amd-直连与上层接入).
 
-| Module | Responsibility |
-| --- | --- |
-| [adapters](adapters/README.md) | Ecosystem APIs, tensor formats and application integration |
-| [runtime](runtime/README.md) | Neutral objects, session selection, host assembly and execution binding |
-| [compiler](compiler/README.md) | PTX / Kernel IR, compilation and executable artifacts |
-| [compute](compute/README.md) | Mathematical algorithms, packing, dispatch and kernels |
-| [execution](execution/README.md) | Execution model engines (`native`, `cuda`, `vulkan`) |
-| [platform](platform/README.md) | Hardware platform plugins (`cpu`, `gpu/amd-kfd`, `vulkan-uni`, extensible to ARM/RISC-V/FPGA/NPU) |
-| [os](os/README.md) | Thin host OS interaction layer (`linux/privilege` sysfs permission broker & rule lifecycle; zero hardware policy) |
-| [contracts](contracts/README.md) | Cross-boundary C ABI, wire records, shared memory and UAPI |
-| [transports](transports/README.md) | Shared-memory, cdev and vfio-user movement/protocols |
-| [services](services/README.md) | Long-lived hosts, object policy and orchestration |
-| [linux-kernel-drivers](linux-kernel-drivers/README.md) | Kernel transport and PCI/vroot presentation |
+| Layer | Module | Responsibility |
+| --- | --- | --- |
+| **L00** | [contracts](contracts/README.md) | Cross-boundary C ABI (`hal`, `operator`, `storage`, `protocol`, `shared`, `driver/linux`), `Deps = ∅` |
+| **L01** | [kernel](kernel/README.md) | Ring-0 host kernel modules & virtual PCI/vroot models (`kernel/linux/{cdev,vpci,vroot,tests}`) |
+| **L02** | [os](os/README.md) | Pure-C17 `libc`-only host OS primitives (`metaflux/os/{async_io,privilege}.h`, `os/linux/{privilege,uring}`) |
+| **L03** | [hal](hal/README.md) | Hardware platform plugins (`cpu`, `gpu/amd-kfd`, `gpu/vulkan`, `power/amd`) and C17 `hal/binding` |
+| **L04** | [storage](storage/README.md) | Tiered memory & NVMe engine (`blockio`, `kvstore/{pager,sparse,moe}`, multi-ISA `tiering`) |
+| **L05** | [compiler](compiler/README.md) | PTX frontend, Kernel IR (`ir`), artifact cache, and CPU/Vulkan target codegen |
+| **L06** | [compute](compute/README.md) | Mathematical planners (`core`), kernel libraries (`kernels/*`), and execution engines (`engines/*`) |
+| **L07** | [runtime](runtime/README.md) | Neutral `core`, vendor-free `session`, `assembly` (plugin loader, fast dispatch), and C17 `client/` |
+| **L08** | [transport](transport/README.md) | Pure IPC & remote fabric (`shm`, `cdev`, `vfio-user` split client/worker halves) |
+| **L09** | [adapters](adapters/README.md) | Pure-C17 ecosystem frontends (`cuda/{driver,cublas,cufft,cusolver,nvml,passthrough}`, `ggml`) |
+| **L10** | [services](services/README.md) | Long-lived host daemons (`metafluxd`, `metaflux-kvd`, `metaflux-vfio-userd`) |
 
 Plugins attach at their owning boundary using a 2-tier double-plugin model over
 `mf_backend_api_v1` + self-describing `mf_backend_descriptor_ext_v1`
 (`backend_class`, `device_kind`, `target_arch`, `artifact_formats`,
 `argument_format`):
-- **Layer 3 execution model plugins (`execution/`)**:
-  `libmetaflux_exec_native.so` (`exec-native`, zero compile-time platform links;
-  dynamically loads Layer 2 platforms via `METAFLUX_NATIVE_PLATFORMS`),
+- **L06 execution engine plugins (`compute/engines/`)**:
+  `libmetaflux_exec_native.so` (`exec-native`, zero compile-time HAL links;
+  dynamically loads L03 HALs via `METAFLUX_NATIVE_PLATFORMS`),
   `libmetaflux_exec_cuda.so` (`nvidia-cuda`, `GPU / NVIDIA_CUDA`), and
   `libmetaflux_exec_vulkan.so` / `libmetaflux_vulkan_backend.so`
   (`vulkan-portable`, `GPU / VULKAN_SPIRV`).
-- **Layer 2 hardware platform plugins (`platform/`)**:
+- **L03 hardware HAL plugins (`hal/`)**:
   `libmetaflux_platform_amd_kfd.so` (`amd-kfd`, `GPU / AMD_RDNA3`),
   `libmetaflux_platform_vulkan_uni.so` (`vulkan-uni`, `GPU / VULKAN_SPIRV`,
   pure `dlopen("libvulkan.so.1")` with Async Compute, ReBAR slab pool, BDA +
   256B push constants, Wave32 CoopMat, and 16-slot command batching), and
   `libmetaflux_platform_cpu.so` (`cpu-reference`, `CPU / GENERIC`), loadable
-  either directly into `runtime::Session`, via `execution/vulkan`, or underneath
-  `exec-native`.
+  either directly into `runtime::Session`, via `compute/engines/vulkan`, or
+  underneath `exec-native`.
 Hosts assemble plugins via `make_registry_from_plugins()` or
 `METAFLUX_BACKEND_PLUGINS`. Physical NVIDIA qualification, automatic discovery
 and hot upgrades remain separate work.

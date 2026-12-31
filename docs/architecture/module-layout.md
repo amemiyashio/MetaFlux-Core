@@ -38,21 +38,19 @@ execution 不反向链接 runtime 或 compute。
 
 ## 模块与源码位置
 
-| 模块 | 内部内容 | 边界 |
-| --- | --- | --- |
-| adapters | CUDA/cuBLAS/NVML、ggml API、张量与参数转换 | 不拥有服务端设备队列 |
-| runtime/core | 对象注册、协议中立生命周期与恢复机制 | 不识别数学内核 |
-| runtime/session | ProviderRegistry 快照、Kernel、Session、参数视图与结果 | 不包含 AMD/Vulkan 类型、环境探测或编译实现 |
-| runtime/assembly | 默认原生 Provider 装配、独立设备 owner、backend 动态库加载 | 宿主显式调用；无全局设备注册器 |
-| runtime/targets/amd | 进程内 C17 上下文和代码包装配 | 保留轻量应用依赖闭包 |
-| runtime/execution | C17 binding、generation、submit/wait、图队列协调 | 不调用 KFD 特有接口 |
-| compiler | PTX、Kernel IR、验证、已证明语义、CPU/SPIR-V 代码生成 | 交付产物，不持有设备队列 |
-| compute | 操作分派、算法、布局、打包、融合和目标数学内核 | 使用注入的 execution owner |
-| execution | CPU、AMD KFD/HSA、Vulkan 的资源、队列、事件与回收 | 接收不透明代码产物 |
-| contracts | backend C ABI、数学记录、参数视图、协议与 Linux UAPI | 不创建设备或插件实例 |
-| transports | memfd、cdev、vfio-user 的连接、映射和通知 | 不决定数学实现 |
-| services | 客户端对象、权限、配额、CPU 编译/缓存和进程策略 | 使用装配入口与统一 Session，不分支启动 GPU |
-| linux-kernel-drivers | cdev、PCI、vroot | 独立 Kbuild；不承担数学计算 |
+| 层号 | 模块 | 内部内容 | 边界 |
+| --- | --- | --- | --- |
+| **L00** | `contracts/` | `hal`、`operator`、`storage`、`protocol`、`shared`、`driver/linux` | `Deps = ∅`，不创建设备或插件实例 |
+| **L01** | `kernel/` | `kernel/linux/{cdev,vpci,vroot,tests}` | 独立 Kbuild/DKMS；仅依赖 `L00` |
+| **L02** | `os/` | OS 无关 `metaflux/os/{async_io,privilege}.h` 与 `os/linux/{privilege,uring}` | 纯 C17 `libc`-only，零硬件策略 |
+| **L03** | `hal/` | `cpu`、`gpu/{amd-kfd,vulkan}`、`power/amd` 与 C17 `binding` | 仅依赖 `L00/L02`；`binding` 斩断 `runtime ↔ compute` 循环 |
+| **L04** | `storage/` | `blockio`、`kvstore/{pager,sparse,moe}` 与多 ISA `tiering` | 分级存储与 NVMe 编解码/溢出，不依赖上层 |
+| **L05** | `compiler/` | `frontends/ptx`、`ir`（验证/缓存/预编译）、`targets/{cpu,vulkan}` | 交付产物，不持有设备队列 |
+| **L06** | `compute/` | `core`、`kernels/{vulkan,amd-rdna3,cpu}`、`engines/{native,vulkan,amd-rdna3,cuda}` | `engines/native` 纯 `dlopen`，零编译期 `hal` 链接 |
+| **L07** | `runtime/` | `core`、`session`（仅 `L00`）、`assembly`（装配/缓存/快路径）、`client/{fastpath,amd-direct}` | `session` 零厂商耦合；`assembly` 承担具体组合 |
+| **L08** | `transport/` | `shm`（Linux `memfd` 等）、`cdev`、`vfio-user` | 纯跨进程/跨机连接，客户端与服务端严格拆半 |
+| **L09** | `adapters/` | `cuda/{driver,cublas,cufft,cusolver,nvml,passthrough}`、`ggml` | 全传递闭包严格纯 C17，禁 `L05` 与 `L10` |
+| **L10** | `services/` | `metafluxd`、`metaflux-kvd`、`metaflux-vfio-userd` | 通过 `L07 runtime/session` & `assembly` 路由，禁 `L06` 与 `L09` |
 
 模块内部各职责按代码规模组织，不要求每个概念对应新目录。
 cuBLAS/NVML 继续位于 adapters/cuda 生态内；不建立集中容纳所有实现的 plugins 根目录。
