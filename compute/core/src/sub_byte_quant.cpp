@@ -1,4 +1,4 @@
-#include "metaflux/operators/sub_byte_quant.hpp"
+#include "metaflux/compute/core/sub_byte_quant.hpp"
 
 namespace metaflux::operators {
 

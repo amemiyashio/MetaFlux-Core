@@ -1,4 +1,4 @@
-#include "metaflux/operators/structured_output.hpp"
+#include "metaflux/compute/core/structured_output.hpp"
 
 #include <algorithm>
 #include <cstring>

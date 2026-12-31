@@ -1,4 +1,4 @@
-#include "metaflux/operators/direct_to_kv.hpp"
+#include "metaflux/compute/core/direct_to_kv.hpp"
 
 namespace metaflux::operators {
 

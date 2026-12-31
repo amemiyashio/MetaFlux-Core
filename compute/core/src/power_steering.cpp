@@ -1,4 +1,4 @@
-#include "metaflux/operators/power_steering.hpp"
+#include "metaflux/compute/core/power_steering.hpp"
 
 #include <algorithm>
 

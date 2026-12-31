@@ -5,7 +5,7 @@
 #ifndef METAFLUX_COMPUTE_HW_COST_MODEL_H
 #define METAFLUX_COMPUTE_HW_COST_MODEL_H
 
-#include "metaflux/backend/api.h"
+#include "metaflux/contracts/hal/api.h"
 
 #include <stdbool.h>
 #include <stdint.h>

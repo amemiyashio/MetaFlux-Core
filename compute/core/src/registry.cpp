@@ -1,6 +1,6 @@
-#include "metaflux/operators/registry.hpp"
+#include "metaflux/compute/core/registry.hpp"
 #include "metaflux/compute/dispatch.h"
-#include "metaflux/backend/execution.h"
+#include "metaflux/contracts/hal/execution.h"
 
 namespace metaflux::operators {
 

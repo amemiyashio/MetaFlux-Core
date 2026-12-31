@@ -1,4 +1,4 @@
-#include "metaflux/operators/micro_pipeline.hpp"
+#include "metaflux/compute/core/micro_pipeline.hpp"
 
 namespace metaflux::operators {
 

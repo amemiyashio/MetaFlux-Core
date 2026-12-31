@@ -1,4 +1,4 @@
-#include "metaflux/operators/speculative_verifier.hpp"
+#include "metaflux/compute/core/speculative_verifier.hpp"
 
 #include <algorithm>
 #include <cmath>

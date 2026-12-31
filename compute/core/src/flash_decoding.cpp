@@ -1,4 +1,4 @@
-#include "metaflux/operators/flash_decoding.hpp"
+#include "metaflux/compute/core/flash_decoding.hpp"
 
 #include <algorithm>
 #include <cmath>

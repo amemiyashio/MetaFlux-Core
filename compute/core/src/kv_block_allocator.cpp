@@ -1,4 +1,4 @@
-#include "metaflux/operators/kv_block_allocator.hpp"
+#include "metaflux/compute/core/kv_block_allocator.hpp"
 
 #include <algorithm>
 #include <bit>

@@ -1,5 +1,5 @@
-#include "metaflux/operators/persistent_scheduler.hpp"
-#include "metaflux/operators/tiling.hpp"
+#include "metaflux/compute/core/persistent_scheduler.hpp"
+#include "metaflux/compute/core/tiling.hpp"
 
 namespace metaflux::operators {
 

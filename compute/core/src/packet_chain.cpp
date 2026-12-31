@@ -1,4 +1,4 @@
-#include "metaflux/operators/packet_chain.hpp"
+#include "metaflux/compute/core/packet_chain.hpp"
 
 namespace metaflux::operators {
 

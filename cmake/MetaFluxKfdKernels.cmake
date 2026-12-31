@@ -10,7 +10,7 @@ include(MetaFluxGeneratedFile)
 
 function(metaflux_embed_kfd_kernels out_header)
   set(blob_source
-    "${PROJECT_SOURCE_DIR}/compute/targets/amd/rdna3/include/metaflux/backend/amdgpu_rdna3_kfd_direct/native_kernels_blob.hpp")
+    "${PROJECT_SOURCE_DIR}/compute/kernels/amd-rdna3/include/metaflux/compute/kernels/amd_rdna3/native_kernels_blob.hpp")
   if(NOT EXISTS "${blob_source}")
     message(FATAL_ERROR "missing the kernel code object: ${blob_source}")
   endif()
