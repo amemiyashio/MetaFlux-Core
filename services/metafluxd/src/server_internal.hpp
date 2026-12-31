@@ -935,6 +935,7 @@ struct SpillSlot final {
   bool detached_comp = false;
   bool precomp_ready = false;
   bool precomp_attempted = false;
+  std::uint8_t spill_prio = 1U;  // 0=RMW-only state (write first), 1=normal/weights, 2=GPU transient (keep in RAM)
   bool discard_on_done = false;
   bool erase_on_discard = false;
   std::atomic<bool> discard_requested{false};
@@ -975,8 +976,8 @@ struct ReclaimedCompData final {
 // BEFORE calling NvmeTierSupervisor::put_tensor(); zero lock nesting with NvmePrefetcher::mu_.
 class NvmeSpiller final {
 public:
-  static constexpr std::size_t kMaxSlots = 256U;
-  static constexpr std::size_t kSlotHashCap = 512U;
+  static constexpr std::size_t kMaxSlots = 1024U;
+  static constexpr std::size_t kSlotHashCap = 2048U;
   static constexpr std::size_t kBitmapWords = (kMaxSlots + 63U) / 64U;
   static constexpr std::int16_t kHashEmpty = -1;
   static_assert((kSlotHashCap & (kSlotHashCap - 1U)) == 0U && kSlotHashCap >= kMaxSlots * 2U);
@@ -1012,7 +1013,8 @@ public:
              std::size_t max_slots = kMaxSlots,
              const std::atomic<std::uint64_t>* last_read_ns = nullptr,
              const std::atomic<std::size_t>* prefetch_in_flight = nullptr,
-             const std::atomic<std::size_t>* demand_read_waiter = nullptr) noexcept;
+             const std::atomic<std::size_t>* demand_read_waiter = nullptr,
+             bool allow_read_deferral = false) noexcept;
   void wake_workers() noexcept {
     {
       std::lock_guard<std::mutex> lock(mu_);
@@ -1087,7 +1089,8 @@ public:
                              std::uint64_t logical_bytes, L2SlabPool::Entry& entry,
                              bool keep_device_buffer = false,
                              bool detach_after_compress = false,
-                             AnonymousHostSlab* prealloc_comp_slab = nullptr) noexcept;
+                             AnonymousHostSlab* prealloc_comp_slab = nullptr,
+                             std::uint8_t spill_prio = 1U) noexcept;
   void reap_detached_entries(std::vector<L2SlabPool::Entry>& out_entries) noexcept;
   [[nodiscard]] bool wait_one_detached_entry(L2SlabPool::Entry& out_entry) noexcept;
   [[nodiscard]] bool enqueue_writeback(std::uint64_t object_id, std::uint32_t generation,
@@ -1106,6 +1109,8 @@ public:
   void unpin_borrowed_comp(std::size_t slot_idx) noexcept;
   [[nodiscard]] bool can_prefetch_comp(std::uint64_t object_id,
                                        std::uint32_t generation) noexcept;
+  [[nodiscard]] bool can_prefetch_queued_comp(std::uint64_t object_id,
+                                              std::uint32_t generation) noexcept;
   [[nodiscard]] bool pin_comp_for_prefetch(std::uint64_t object_id, std::uint32_t generation,
                                            const void*& out_comp_ptr,
                                            std::uint32_t& out_comp_bytes,
@@ -1117,8 +1122,7 @@ public:
                                                bool& out_wrote_ok,
                                                std::uint32_t& out_stored_bytes,
                                                AnonymousHostSlab& out_comp_slab) noexcept;
-  void reap_completed(std::array<CompletedSpill, kMaxSlots>& out_completed,
-                      std::size_t& out_count) noexcept;
+  void reap_completed(std::span<CompletedSpill> out_completed, std::size_t& out_count) noexcept;
   [[nodiscard]] bool wait_one_completed(CompletedSpill& out_completed,
                                         void (*before_wait)(void*) noexcept = nullptr,
                                         void* before_wait_ctx = nullptr) noexcept;
@@ -1213,6 +1217,7 @@ private:
   std::atomic<std::size_t> allowed_dma_writers_{kWorkerCount};
   bool stop_ = false;
   bool comp_workers_started_ = false;
+  bool allow_read_deferral_ = false;
   std::array<SpillSlot, kMaxSlots> slots_{};
   std::array<std::int16_t, kSlotHashCap> slot_hash_{};
   std::array<std::uint64_t, kBitmapWords> empty_bitmap_{};
@@ -1728,6 +1733,9 @@ struct Object final {
   bool nvme_spill_in_flight = false;
   bool nvme_spill_stale = false;
   bool nvme_mutated_after_spill = false;
+  bool nvme_gpu_transient = false;
+  bool nvme_in_place_updated = false;
+  bool nvme_seen_readonly_gpu = false;
   bool l3_first_spill_recorded = false;
   bool nvme_discard_suppressed = false;
   bool arg_block_validated = false;

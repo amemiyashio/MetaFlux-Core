@@ -53,7 +53,7 @@ Session::Session(UniqueFd peer, ucred credentials, std::shared_ptr<CpuExecutionE
         UINT64_C(128) * UINT64_C(1024) * UINT64_C(1024),
         UINT64_C(4608) * UINT64_C(1024) * UINT64_C(1024));
     const std::size_t pool_entries =
-        (pool_cap > UINT64_C(1024) * UINT64_C(1024) * UINT64_C(1024)) ? std::size_t{512U}
+        (pool_cap > UINT64_C(1024) * UINT64_C(1024) * UINT64_C(1024)) ? std::size_t{1024U}
                                                                       : std::size_t{256U};
     // Keep up to l2_budget_bytes + 64 MiB of persistent registered VK_EXT_external_memory_host
     // (AMDGPU_GEM_USERPTR) slabs warm in L2SlabPool so GPU launches recycle registered BOs
@@ -527,6 +527,16 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
       if (res != MF_SHARED_SUCCESS) {
         return res;
       }
+      if (ref.writable && ref.readable && !ref.discard_ok) {
+        ref.object->nvme_gpu_transient = false;
+        ref.object->nvme_in_place_updated = true;
+      } else if (ref.writable && (!ref.readable || ref.discard_ok)) {
+        ref.object->nvme_gpu_transient = true;
+        ref.object->nvme_in_place_updated = false;
+        ref.object->nvme_seen_readonly_gpu = false;
+      } else if (ref.readable && !ref.writable) {
+        ref.object->nvme_seen_readonly_gpu = true;
+      }
       if (ref.object->memory_tier == MemoryTier::kL2ZeroCopy) {
         uses_l2_tier = true;
         if (ref.object->tier_pin_count == 0U) {
@@ -538,9 +548,9 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
       ref.resolved = true;
       return MF_SHARED_SUCCESS;
     };
-    auto enqueue_bda_phase1c_lookahead = [&](std::size_t start_idx,
-                                             std::uint64_t self_reserve) noexcept {
-      if (bda_header == nullptr || observer_ || nvme_supervisor_ == nullptr ||
+    auto enqueue_phase1c_lookahead = [&](std::size_t start_idx,
+                                         std::uint64_t self_reserve) noexcept {
+      if (observer_ || nvme_supervisor_ == nullptr ||
           nvme_prefetch_slots_ == 0U || unique_refs.size() <= 1U) {
         return;
       }
@@ -558,14 +568,22 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
         const UniqueBufRef& ahead = unique_refs[j];
         if (ahead.resolved || ahead.discard_ok || ahead.object == nullptr ||
             !ahead.object->alive || ahead.object->kind != ObjectKind::kDeviceMemory ||
-            ahead.object->memory_tier != MemoryTier::kL3Nvme || !ahead.object->nvme_spilled ||
-            ahead.object->nvme_zero_backed || ahead.object->nvme_spill_in_flight ||
-            ahead.object->tier_pin_count != 0U ||
+            ahead.object->memory_tier != MemoryTier::kL3Nvme ||
+            ahead.object->nvme_zero_backed || ahead.object->tier_pin_count != 0U ||
             ahead.object->logical_byte_size < nvme_policy_.min_tier_bytes ||
             ahead.object->logical_byte_size > nvme_policy_.l2_budget_bytes) {
           continue;
         }
         const auto gen = static_cast<std::uint32_t>(ahead.object->generation);
+        const bool spill_comp_ready =
+            ahead.object->nvme_spill_in_flight &&
+            nvme_spiller_.can_prefetch_queued_comp(ahead.object->id, gen);
+        const bool disk_l3_ready =
+            !ahead.object->nvme_spill_in_flight && ahead.object->nvme_spilled &&
+            !ahead.object->nvme_dirty;
+        if (!spill_comp_ready && !disk_l3_ready) {
+          continue;
+        }
         if (nvme_prefetcher_.has_object(ahead.object->id, gen)) {
           continue;
         }
@@ -587,8 +605,39 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
                               /*prefer_registered=*/true, /*register_now=*/false)) {
           break;
         }
-        if (nvme_prefetcher_.enqueue(ahead.object->id, gen, ahead.object->logical_byte_size,
-                                     pf_entry, ahead.object->nvme_stored_bytes)) {
+        bool enqueued = false;
+        if (spill_comp_ready) {
+          const void* comp_ptr = nullptr;
+          std::uint32_t comp_bytes = 0U;
+          std::uint64_t comp_logical = 0U;
+          bool comp_precomp_ready = false;
+          std::size_t comp_slot_idx = NvmeSpiller::kMaxSlots;
+          if (nvme_spiller_.pin_comp_for_prefetch(ahead.object->id, gen, comp_ptr, comp_bytes,
+                                                  comp_logical, comp_precomp_ready,
+                                                  comp_slot_idx) &&
+              comp_logical == ahead.object->logical_byte_size) {
+            enqueued = nvme_prefetcher_.enqueue_spiller_comp(
+                ahead.object->id, gen, ahead.object->logical_byte_size, pf_entry, &nvme_spiller_,
+                comp_slot_idx, comp_ptr, comp_bytes, comp_precomp_ready);
+            if (!enqueued) {
+              nvme_spiller_.unpin_borrowed_comp(comp_slot_idx);
+            }
+          } else {
+            reap_completed_spills();
+            if (ahead.object->alive && ahead.object->memory_tier == MemoryTier::kL3Nvme &&
+                !ahead.object->nvme_spill_in_flight && ahead.object->nvme_spilled &&
+                !ahead.object->nvme_zero_backed && !ahead.object->nvme_dirty) {
+              enqueued = nvme_prefetcher_.enqueue(ahead.object->id, gen,
+                                                  ahead.object->logical_byte_size, pf_entry,
+                                                  ahead.object->nvme_stored_bytes);
+            }
+          }
+        } else {
+          enqueued = nvme_prefetcher_.enqueue(ahead.object->id, gen,
+                                              ahead.object->logical_byte_size, pf_entry,
+                                              ahead.object->nvme_stored_bytes);
+        }
+        if (enqueued) {
           ++tier_stats_.l3_prefetch_enqueued;
         } else {
           recycle_l2_entry(std::move(pf_entry));
@@ -629,7 +678,7 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
              !nvme_prefetcher_.has_object(ref.object->id, ref_gen))
                 ? ref.object->logical_byte_size
                 : UINT64_C(0);
-        enqueue_bda_phase1c_lookahead(idx + 1U, self_reserve);
+        enqueue_phase1c_lookahead(idx + 1U, self_reserve);
         const mf_shared_status_v1 res = resolve_ref_phase1(ref);
         if (res != MF_SHARED_SUCCESS) {
           return res;
