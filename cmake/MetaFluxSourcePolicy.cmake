@@ -2,7 +2,8 @@ set(METAFLUX_SOURCE_ROOTS
     contracts
     kernel
     os
-    platform
+    hal
+    storage
     runtime
     compiler
     adapters

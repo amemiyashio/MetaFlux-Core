@@ -68,6 +68,13 @@ include(MetaFluxComponentGraph)
 add_subdirectory(contracts)
 add_subdirectory(os)
 
+if(METAFLUX_BUILD_VULKAN_BACKEND OR METAFLUX_BUILD_VULKAN_UNI_PLATFORM)
+  include(MetaFluxVulkan)
+endif()
+
+add_subdirectory(hal)
+add_subdirectory(storage)
+
 if(
   METAFLUX_BUILD_RUNTIME_CORE
   OR METAFLUX_BUILD_CLIENT_FASTPATH
@@ -82,12 +89,7 @@ if(
   add_subdirectory(runtime)
 endif()
 
-if(METAFLUX_BUILD_VULKAN_BACKEND OR METAFLUX_BUILD_VULKAN_UNI_PLATFORM)
-  include(MetaFluxVulkan)
-endif()
-
 add_subdirectory(compute)
-add_subdirectory(platform)
 add_subdirectory(execution)
 add_subdirectory(compiler)
 add_subdirectory(adapters)
@@ -116,6 +118,7 @@ metaflux_write_component_graph("${CMAKE_BINARY_DIR}/metaflux-component-graph.jso
 include(MetaFluxInstall)
 
 if(BUILD_TESTING AND METAFLUX_BUILD_TESTS)
+  include(hal/tests.cmake)
   add_subdirectory(tests)
 endif()
 

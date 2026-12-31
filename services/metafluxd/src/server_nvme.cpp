@@ -1,5 +1,5 @@
 #include "server_nvme.hpp"
-#include "nvme_codec.hpp"
+#include "metaflux/storage/tiering/codec/nvme_codec.hpp"
 
 #include <algorithm>
 #include <array>
@@ -18,6 +18,8 @@ void set_next_initialize_ephemeral_no_crc(bool enable) noexcept;
 }  // namespace metaflux::kvd
 
 namespace metaflux::service {
+
+namespace nvme_codec = metaflux::storage::tiering::codec;
 
 namespace {
 

@@ -177,6 +177,7 @@ set_tests_properties(
 )
 
 add_executable(metafluxd_nvme_tier_test nvme_tier_test.cpp)
+target_link_libraries(metafluxd_nvme_tier_test PRIVATE MetaFlux::StorageTiering)
 metaflux_configure_target(metafluxd_nvme_tier_test CXX)
 add_test(
   NAME metaflux.integration.daemon-nvme-tier

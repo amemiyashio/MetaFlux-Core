@@ -46,6 +46,7 @@ target_link_libraries(
     MetaFlux::CompilerCpu
     MetaFlux::ExecutionCpu
     MetaFlux::KvdRuntime
+    MetaFlux::StorageTiering
     Threads::Threads
     ZLIB::ZLIB
 )

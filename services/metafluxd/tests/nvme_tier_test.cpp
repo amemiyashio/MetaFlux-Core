@@ -32,7 +32,7 @@
 #include <thread>
 #include <vector>
 
-#include "../src/nvme_codec.hpp"
+#include "metaflux/storage/tiering/codec/nvme_codec.hpp"
 
 namespace fs = std::filesystem;
 
@@ -5645,7 +5645,7 @@ static void test_batch128_order1_hub_suppression_and_backlog_hysteresis(
 static void test_batch129_lossless_nvme_codec_and_persistent_compat(const std::string& daemon_bin,
                                                                    const std::string& dir,
                                                                    const std::string& cache) {
-  namespace codec = metaflux::service::nvme_codec;
+  namespace codec = metaflux::storage::tiering::codec;
 
   auto check_roundtrip = [](const std::vector<uint8_t>& raw, bool prefer_fast, bool expect_comp,
                             codec::Mode required_mode, bool check_mode) {
@@ -5945,7 +5945,7 @@ static void test_batch129_lossless_nvme_codec_and_persistent_compat(const std::s
 }
 
 static void test_batch130_v3_se5_zeromask_and_chunk_escapes() {
-  namespace codec = metaflux::service::nvme_codec;
+  namespace codec = metaflux::storage::tiering::codec;
 
   auto to_fp16 = [](float f) -> uint16_t {
     uint32_t u = 0U;
@@ -6148,7 +6148,7 @@ static void test_batch130_v3_se5_zeromask_and_chunk_escapes() {
 }
 
 static void test_batch131_v4_se5_pal4_and_fp32_pal4_avx512() {
-  namespace codec = metaflux::service::nvme_codec;
+  namespace codec = metaflux::storage::tiering::codec;
 
   auto to_fp16 = [](float f) -> uint16_t {
     uint32_t u = 0U;
@@ -6271,7 +6271,7 @@ static void test_batch131_v4_se5_pal4_and_fp32_pal4_avx512() {
 }
 
 static void test_batch132_v5_cas4_s22_and_pal4_zeromask() {
-  namespace codec = metaflux::service::nvme_codec;
+  namespace codec = metaflux::storage::tiering::codec;
 
   std::mt19937 rng(13201U);
   std::normal_distribution<float> n002(0.0f, 0.02f);
@@ -6434,7 +6434,7 @@ static void test_batch132_v5_cas4_s22_and_pal4_zeromask() {
 }
 
 static void test_batch135_v6_s122_s224_se5s224_and_nt() {
-  namespace codec = metaflux::service::nvme_codec;
+  namespace codec = metaflux::storage::tiering::codec;
 
   std::mt19937 rng(13501U);
   std::normal_distribution<float> n002(0.0f, 0.02f);
@@ -6618,7 +6618,7 @@ static void test_batch135_v6_s122_s224_se5s224_and_nt() {
 }
 
 static void test_batch137_v7_s324_s44_and_se5_guard() {
-  namespace codec = metaflux::service::nvme_codec;
+  namespace codec = metaflux::storage::tiering::codec;
 
   std::mt19937 rng(13701U);
   std::uniform_real_distribution<float> p01(0.0f, 1.0f);
@@ -6803,7 +6803,7 @@ static void test_batch137_v7_s324_s44_and_se5_guard() {
 }
 
 static void test_batch140_v8_exp8_cas4_and_pack7b() {
-  namespace codec = metaflux::service::nvme_codec;
+  namespace codec = metaflux::storage::tiering::codec;
 
   std::mt19937 rng(14001U);
   std::uniform_real_distribution<float> p01(0.0f, 1.0f);
@@ -6929,7 +6929,7 @@ static void test_batch140_v8_exp8_cas4_and_pack7b() {
 }
 
 static void test_batch142_exp8_s224_pal1_s144() {
-  namespace codec = metaflux::service::nvme_codec;
+  namespace codec = metaflux::storage::tiering::codec;
 
   std::mt19937 rng(14201U);
   std::normal_distribution<float> n002(0.0f, 0.02f), nln(1.0f, 0.05f), lgn_v(0.0f, 3.5f);
@@ -7116,7 +7116,7 @@ static void test_batch142_exp8_s224_pal1_s144() {
 }
 
 static void test_batch144_rans7() {
-  namespace codec = metaflux::service::nvme_codec;
+  namespace codec = metaflux::storage::tiering::codec;
 
   std::mt19937 rng(14401U);
   std::normal_distribution<float> n02(0.0f, 0.02f), n1(1.0f, 0.05f);
@@ -7378,7 +7378,7 @@ static void test_batch144_rans7() {
 }
 
 static void test_batch216_se5_rans7_and_avx512_upgrades() {
-  namespace codec = metaflux::service::nvme_codec;
+  namespace codec = metaflux::storage::tiering::codec;
 
   std::mt19937 rng(21601U);
   std::normal_distribution<float> n02(0.0f, 0.02f);
