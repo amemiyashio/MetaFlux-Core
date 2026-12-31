@@ -93,7 +93,7 @@ static LastPrecompInfo& thread_local_last_precomp() noexcept {
 }
 
 inline constexpr std::size_t kCodecModeCount =
-    static_cast<std::size_t>(nvme_codec::Mode::kU16Exp8Rans7) + 1U;
+    static_cast<std::size_t>(nvme_codec::Mode::kU16Se5Rans7) + 1U;
 
 struct CodecModeEntry {
   std::atomic<std::uint64_t> puts{0U};

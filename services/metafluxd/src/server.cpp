@@ -46,12 +46,12 @@ Session::Session(UniqueFd peer, ucred credentials, std::shared_ptr<CpuExecutionE
     const std::uint64_t pool_floor =
         (nvme_async_spill_enabled_ &&
          nvme_policy_.l2_budget_bytes >= UINT64_C(256) * UINT64_C(1024) * UINT64_C(1024))
-            ? (default_spill_cap + UINT64_C(512) * UINT64_C(1024) * UINT64_C(1024))
+            ? (default_spill_cap + (default_spill_cap / UINT64_C(2)))
             : UINT64_C(0);
     const std::uint64_t pool_cap = std::clamp<std::uint64_t>(
         std::max<std::uint64_t>(oct_l2, pool_floor),
         UINT64_C(128) * UINT64_C(1024) * UINT64_C(1024),
-        UINT64_C(4608) * UINT64_C(1024) * UINT64_C(1024));
+        UINT64_C(6144) * UINT64_C(1024) * UINT64_C(1024));
     const std::size_t pool_entries =
         (pool_cap > UINT64_C(1024) * UINT64_C(1024) * UINT64_C(1024)) ? std::size_t{1024U}
                                                                       : std::size_t{256U};

@@ -742,6 +742,7 @@ struct PrefetchSlot final {
   std::uint32_t object_generation = 0U;
   std::uint32_t nvme_stored_bytes = 0U;
   std::uint64_t logical_bytes = 0U;
+  std::uint64_t accounted_bytes = 0U;
   std::uint64_t registered_bytes = 0U;
   std::uint64_t enqueue_seq = 0U;
   bool cancelled = false;
@@ -926,6 +927,7 @@ struct SpillSlot final {
   std::uint32_t stored_bytes = 0U;
   std::uint32_t comp_bytes = 0U;
   std::uint64_t logical_bytes = 0U;
+  std::uint64_t accounted_bytes = 0U;
   std::uint64_t registered_bytes = 0U;
   std::uint64_t enqueue_seq = 0U;
   bool borrowed = false;
@@ -1125,7 +1127,9 @@ public:
   void reap_completed(std::span<CompletedSpill> out_completed, std::size_t& out_count) noexcept;
   [[nodiscard]] bool wait_one_completed(CompletedSpill& out_completed,
                                         void (*before_wait)(void*) noexcept = nullptr,
-                                        void* before_wait_ctx = nullptr) noexcept;
+                                        void* before_wait_ctx = nullptr,
+                                        std::uint64_t wake_if_free_bytes = 0U,
+                                        bool* out_woke_free = nullptr) noexcept;
   [[nodiscard]] bool reclaim_object(std::uint64_t object_id, std::uint32_t generation,
                                     L2SlabPool::Entry& out_entry, bool& out_wrote_ok,
                                     bool allow_borrow, bool& out_borrowed,
@@ -1341,6 +1345,7 @@ private:
     s.stored_bytes = 0U;
     s.comp_bytes = 0U;
     s.logical_bytes = 0U;
+    s.accounted_bytes = 0U;
     release_registered_bytes_locked(s.registered_bytes);
     s.registered_bytes = 0U;
     s.enqueue_seq = 0U;
@@ -2105,7 +2110,8 @@ private:
   void reap_detached_spill_entries() noexcept;
   void apply_completed_spill(CompletedSpill& cs, bool* out_any_failed = nullptr) noexcept;
   void reap_completed_spills(bool* out_any_failed = nullptr) noexcept;
-  [[nodiscard]] bool wait_and_reap_one_spill(bool* out_any_failed = nullptr) noexcept;
+  [[nodiscard]] bool wait_and_reap_one_spill(bool* out_any_failed = nullptr,
+                                             std::uint64_t wake_if_free_bytes = 0U) noexcept;
   void shutdown_spiller() noexcept;
   void evict_l1_to_l2(std::uint64_t needed_bytes, std::uint64_t exclude_id = 0U) noexcept;
   void evict_l2_to_l3(std::uint64_t needed_bytes, std::uint64_t exclude_id = 0U) noexcept;
