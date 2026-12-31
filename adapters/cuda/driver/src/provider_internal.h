@@ -349,6 +349,7 @@ typedef struct mf_subphase_step {
   uint32_t elem_count;
   uint32_t write_mask;
   uint32_t output_read;
+  uint32_t output_read_mask;
   uint32_t overwrite_all_mask;
   uint32_t out_elem_size;
   uint32_t in_elem_size;

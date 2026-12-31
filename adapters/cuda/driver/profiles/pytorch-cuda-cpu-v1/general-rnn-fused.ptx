@@ -1,0 +1,38 @@
+.version 9.0
+.target sm_70
+.address_size 64
+.visible .entry metaflux_general_rnn_fused(
+  .param .u64 dst0,
+  .param .u64 dst1,
+  .param .u64 dst2,
+  .param .u64 src0,
+  .param .u64 src1,
+  .param .u64 src2,
+  .param .u64 src3,
+  .param .u64 src4,
+  .param .u32 total_items,
+  .param .u32 flags,
+  .param .u32 batch_b,
+  .param .u32 hidden_h,
+  .param .u32 ig_st0,
+  .param .u32 hg_st0,
+  .param .u32 h_st0,
+  .param .u32 ws_st0
+)
+{
+  .reg .u32 %r0;
+  .reg .u64 %rd<8>;
+  ld.param.u64 %rd0, [dst0];
+  ld.param.u64 %rd1, [dst1];
+  ld.param.u64 %rd2, [dst2];
+  ld.param.u64 %rd3, [src0];
+  ld.param.u64 %rd4, [src1];
+  ld.param.u64 %rd5, [src2];
+  ld.param.u64 %rd6, [src3];
+  ld.param.u64 %rd7, [src4];
+  ld.global.u32 %r0, [%rd3];
+  st.global.u32 [%rd0], %r0;
+  st.global.u32 [%rd1], %r0;
+  st.global.u32 [%rd2], %r0;
+  ret;
+}

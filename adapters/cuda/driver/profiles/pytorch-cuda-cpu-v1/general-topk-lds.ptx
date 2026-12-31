@@ -1,0 +1,30 @@
+.version 9.0
+.target sm_70
+.address_size 64
+.visible .entry metaflux_general_topk_lds(
+  .param .u64 dst_vals,
+  .param .u64 dst_idx,
+  .param .u64 src_vals,
+  .param .u64 src_idx,
+  .param .u32 rows,
+  .param .u32 dim_n,
+  .param .u32 top_k,
+  .param .u32 flags,
+  .param .u32 inner,
+  .param .u32 src_os,
+  .param .u32 dst_os,
+  .param .u32 tile_elems,
+  .param .u32 num_tiles
+)
+{
+  .reg .u32 %r0;
+  .reg .u64 %rd<4>;
+  ld.param.u64 %rd0, [dst_vals];
+  ld.param.u64 %rd1, [dst_idx];
+  ld.param.u64 %rd2, [src_vals];
+  ld.param.u64 %rd3, [src_idx];
+  ld.global.u32 %r0, [%rd2];
+  st.global.u32 [%rd0], %r0;
+  st.global.u32 [%rd1], %r0;
+  ret;
+}

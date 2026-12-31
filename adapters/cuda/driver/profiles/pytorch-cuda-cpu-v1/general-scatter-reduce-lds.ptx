@@ -1,0 +1,32 @@
+.version 9.0
+.target sm_70
+.address_size 64
+.visible .entry metaflux_general_scatter_reduce_lds(
+  .param .u64 dst,
+  .param .u64 src,
+  .param .u64 idx,
+  .param .u64 base_buf,
+  .param .u32 total_items,
+  .param .u32 flags,
+  .param .u32 outer,
+  .param .u32 dst_dim,
+  .param .u32 idx_dim,
+  .param .u32 inner,
+  .param .u32 p0,
+  .param .u32 p1,
+  .param .u32 p2,
+  .param .u32 src_off,
+  .param .u32 dst_off,
+  .param .u32 base_off
+)
+{
+  .reg .u32 %r0;
+  .reg .u64 %rd<4>;
+  ld.param.u64 %rd0, [dst];
+  ld.param.u64 %rd1, [src];
+  ld.param.u64 %rd2, [idx];
+  ld.param.u64 %rd3, [base_buf];
+  ld.global.u32 %r0, [%rd1];
+  st.global.u32 [%rd0], %r0;
+  ret;
+}
