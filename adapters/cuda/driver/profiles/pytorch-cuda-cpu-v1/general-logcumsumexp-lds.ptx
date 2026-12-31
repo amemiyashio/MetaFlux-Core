@@ -1,0 +1,25 @@
+.version 9.0
+.target sm_70
+.address_size 64
+.visible .entry metaflux_general_logcumsumexp_lds(
+  .param .u64 dst,
+  .param .u64 src,
+  .param .u64 tile_prefix,
+  .param .u32 rows,
+  .param .u32 cols,
+  .param .u32 flags,
+  .param .u32 p6,
+  .param .u32 p7,
+  .param .u32 p8,
+  .param .u32 dst_offset
+)
+{
+  .reg .u32 %r0;
+  .reg .u64 %rd<3>;
+  ld.param.u64 %rd0, [dst];
+  ld.param.u64 %rd1, [src];
+  ld.param.u64 %rd2, [tile_prefix];
+  ld.global.u32 %r0, [%rd1];
+  st.global.u32 [%rd0], %r0;
+  ret;
+}

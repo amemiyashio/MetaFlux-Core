@@ -1,0 +1,32 @@
+.version 9.0
+.target sm_70
+.address_size 64
+.visible .entry metaflux_general_rng_philox(
+  .param .u64 dst,
+  .param .u64 dst_aux,
+  .param .u64 src0,
+  .param .u64 src1,
+  .param .u32 total_elems,
+  .param .u32 flags,
+  .param .u32 seed_lo,
+  .param .u32 seed_hi,
+  .param .u32 off_lo,
+  .param .u32 off_hi,
+  .param .u32 domain,
+  .param .u32 p0,
+  .param .u32 p1,
+  .param .u32 p2,
+  .param .u32 p3
+)
+{
+  .reg .u32 %r0;
+  .reg .u64 %rd<4>;
+  ld.param.u64 %rd0, [dst];
+  ld.param.u64 %rd1, [dst_aux];
+  ld.param.u64 %rd2, [src0];
+  ld.param.u64 %rd3, [src1];
+  ld.global.u32 %r0, [%rd2];
+  st.global.u32 [%rd0], %r0;
+  st.global.u32 [%rd1], %r0;
+  ret;
+}
