@@ -26,9 +26,9 @@ SOURCE_PATHS = (
     "benchmark/gpu_weight_cache/analyze.py",
     "adapters/ggml/tests/gpu_acceptance.py",
     "adapters/ggml/tests/gpu_residency.cpp",
-    "compute/targets/amd/rdna3/dispatch/src/matmul.c",
-    "compute/targets/amd/rdna3/kernels/native.cl",
-    "compute/targets/amd/rdna3/include/metaflux/backend/amdgpu_rdna3_kfd_direct/native_kernels_blob.hpp",
+    "compute/kernels/amd-rdna3/dispatch/src/matmul.c",
+    "compute/kernels/amd-rdna3/kernels/native.cl",
+    "compute/kernels/amd-rdna3/include/metaflux/compute/kernels/amd_rdna3/native_kernels_blob.hpp",
 )
 HEALTH_FLAGS = (
     "repo_reset_flags_before", "repo_reset_flags_after", "repo_remaining_pids",

@@ -44,7 +44,7 @@ target_link_options(
 )
 set_property(TARGET cusolver_so APPEND PROPERTY LINK_DEPENDS "${cusolver_exports_map}")
 metaflux_configure_target(cusolver_so C)
-metaflux_register_component_graph_entry(cusolver_so adapters.cuda.cusolver.abi compat-provider C)
+metaflux_register_component_graph_entry(cusolver_so adapters.cuda.cusolver.abi l09-adapter C)
 
 install(
   TARGETS cusolver_so

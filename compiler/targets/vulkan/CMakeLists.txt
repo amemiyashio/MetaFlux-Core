@@ -70,7 +70,7 @@ metaflux_configure_target(metaflux_compiler_vulkan CXX)
 metaflux_register_component_graph_entry(
   metaflux_compiler_vulkan
   compiler.targets.vulkan
-  backend-compiler
+  l05-compiler-target
   CXX
 )
 

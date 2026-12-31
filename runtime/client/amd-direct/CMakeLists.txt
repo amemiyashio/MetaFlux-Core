@@ -11,7 +11,7 @@ target_link_libraries(metaflux_runtime_amd PUBLIC MetaFlux::ComputeDispatch
   PRIVATE MetaFlux::ComputeAmdRdna3Dispatch MetaFlux::ExecutionAmdKfdBridge MetaFlux::RuntimeExecution)
 set_target_properties(metaflux_runtime_amd PROPERTIES EXPORT_NAME RuntimeAmd)
 metaflux_configure_target(metaflux_runtime_amd C)
-metaflux_register_component_graph_entry(metaflux_runtime_amd runtime.targets.amd runtime-host C)
+metaflux_register_component_graph_entry(metaflux_runtime_amd runtime.client.amd-direct l07-runtime-client C)
 install(TARGETS metaflux_runtime_amd EXPORT MetaFluxRdna3Targets
   ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}" COMPONENT Rdna3Compute)
 install(DIRECTORY include/ DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}" COMPONENT Rdna3Compute)

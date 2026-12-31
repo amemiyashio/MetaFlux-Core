@@ -42,7 +42,7 @@ target_link_libraries(
 metaflux_register_component_graph_entry(
   metaflux_compute_core
   compute.core
-  operator-core
+  l06-compute-core
   CXX
 )
 

@@ -7,7 +7,7 @@ target_link_libraries(
 )
 metaflux_configure_target(metaflux_execution_native CXX)
 metaflux_register_component_graph_entry(
-  metaflux_execution_native execution.native backend-runtime CXX
+  metaflux_execution_native compute.engines.native l06-compute-engine CXX
 )
 
 add_library(metaflux_execution_native_plugin SHARED src/native_engine.cpp)

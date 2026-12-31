@@ -44,7 +44,7 @@ target_link_options(
 )
 set_property(TARGET cufft_so APPEND PROPERTY LINK_DEPENDS "${cufft_exports_map}")
 metaflux_configure_target(cufft_so C)
-metaflux_register_component_graph_entry(cufft_so adapters.cuda.cufft.abi compat-provider C)
+metaflux_register_component_graph_entry(cufft_so adapters.cuda.cufft.abi l09-adapter C)
 
 install(
   TARGETS cufft_so

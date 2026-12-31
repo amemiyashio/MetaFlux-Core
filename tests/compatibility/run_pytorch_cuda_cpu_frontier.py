@@ -775,7 +775,7 @@ def qualify_executors(
     output: str, entries: list[dict[str, Any]], cases: dict[str, Any], mode: str
 ) -> None:
     # Read operation identities from their protocol owner, not a second enum.
-    protocol = (ROOT / "contracts/protocol/client/v1/include/metaflux/client/protocol.h").read_text(
+    protocol = (ROOT / "contracts/protocol/client/v1/include/metaflux/contracts/protocol/client.h").read_text(
         encoding="utf-8"
     )
     operations = {

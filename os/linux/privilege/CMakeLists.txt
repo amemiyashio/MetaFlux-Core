@@ -30,7 +30,7 @@ metaflux_configure_target(metaflux_os_linux_privilege C)
 metaflux_register_component_graph_entry(
   metaflux_os_linux_privilege
   os.linux.privilege
-  execution-host
+  l02-os
   C
 )
 
@@ -55,7 +55,7 @@ metaflux_configure_target(metaflux_linux_priv_helper C)
 metaflux_register_component_graph_entry(
   metaflux_linux_priv_helper
   os.linux.privilege.helper
-  execution-host
+  l02-os
   C
 )
 
@@ -73,7 +73,7 @@ metaflux_configure_target(metaflux_linux_priv_ctl C)
 metaflux_register_component_graph_entry(
   metaflux_linux_priv_ctl
   os.linux.privilege.ctl
-  execution-host
+  l02-os
   C
 )
 

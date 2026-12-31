@@ -19,7 +19,7 @@ endif()
 set_target_properties(metaflux_execution_amd_kfd_bridge PROPERTIES EXPORT_NAME ExecutionAmdKfdBridge)
 metaflux_configure_target(metaflux_execution_amd_kfd_bridge C)
 metaflux_register_component_graph_entry(
-  metaflux_execution_amd_kfd_bridge platform.gpu.amd-kfd.bridge execution-host C
+  metaflux_execution_amd_kfd_bridge hal.gpu.amd-kfd.bridge l03-hal-c C
 )
 install(TARGETS metaflux_execution_amd_kfd_bridge EXPORT MetaFluxKfdTargets
   ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}" COMPONENT KfdExecution)

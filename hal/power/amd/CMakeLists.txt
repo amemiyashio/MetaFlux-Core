@@ -31,8 +31,8 @@ target_link_libraries(
 metaflux_configure_target(metaflux_platform_amd_power C)
 metaflux_register_component_graph_entry(
   metaflux_platform_amd_power
-  platform.gpu.amd-power
-  execution-host
+  hal.power.amd
+  l03-hal-c
   C
 )
 
@@ -60,8 +60,8 @@ target_link_libraries(
 metaflux_configure_target(metaflux_power_ctl C)
 metaflux_register_component_graph_entry(
   metaflux_power_ctl
-  platform.gpu.amd-power.ctl
-  execution-host
+  hal.power.amd.ctl
+  l03-hal-c
   C
 )
 

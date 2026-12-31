@@ -1,3 +1,5 @@
+find_package(Threads REQUIRED)
+
 add_executable(metaflux_execution_amd_kfd_test test_amdgpu_rdna3_kfd_direct.cpp)
 add_executable(metaflux_execution_modules_test "${PROJECT_SOURCE_DIR}/tests/architecture/execution_modules.cpp")
 target_include_directories(metaflux_execution_modules_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")

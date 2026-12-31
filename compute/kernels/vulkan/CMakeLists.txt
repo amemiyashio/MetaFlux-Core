@@ -29,8 +29,8 @@ target_link_libraries(
 metaflux_configure_target(metaflux_compute_vulkan_uni CXX)
 metaflux_register_component_graph_entry(
   metaflux_compute_vulkan_uni
-  compute.targets.vulkan-uni
-  operator-target
+  compute.kernels.vulkan
+  l06-compute-kernel
   CXX
 )
 
@@ -81,8 +81,8 @@ if(METAFLUX_BUILD_VULKAN_UNI_PLATFORM)
   metaflux_configure_target(metaflux_compute_vulkan_uni_direct CXX)
   metaflux_register_component_graph_entry(
     metaflux_compute_vulkan_uni_direct
-    compute.targets.vulkan-uni.direct
-    backend-runtime
+    compute.kernels.vulkan.direct
+    l06-compute-kernel
     CXX
   )
 endif()

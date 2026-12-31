@@ -25,7 +25,7 @@ metaflux_configure_target(metaflux_os_linux_uring C)
 metaflux_register_component_graph_entry(
   metaflux_os_linux_uring
   os.linux.uring
-  execution-host
+  l02-os
   C
 )
 

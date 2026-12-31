@@ -41,8 +41,8 @@ target_link_libraries(
 
 metaflux_register_component_graph_entry(
   metaflux_compute_amd_rdna3
-  compute.targets.amd.rdna3
-  operator-target
+  compute.kernels.amd-rdna3
+  l06-compute-kernel
   CXX
 )
 

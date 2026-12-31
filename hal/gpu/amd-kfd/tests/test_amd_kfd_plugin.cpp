@@ -4,7 +4,7 @@
 
 #include "metaflux/hal/gpu/amd_kfd/device.hpp"
 #include "metaflux/hal/gpu/amd_kfd/memory.hpp"
-#include "metaflux/hal/gpu/amd_kfd/native_kernels_blob.hpp"
+#include "metaflux/compute/kernels/amd_rdna3/native_kernels_blob.hpp"
 #include "metaflux/contracts/hal/api.h"
 #include "metaflux/contracts/hal/execution.h"
 

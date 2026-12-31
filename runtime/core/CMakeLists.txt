@@ -29,7 +29,7 @@ metaflux_configure_target(metaflux_runtime_core CXX)
 metaflux_register_component_graph_entry(
   metaflux_runtime_core
   runtime.core
-  runtime-core
+  l07-runtime-core
   CXX
 )
 

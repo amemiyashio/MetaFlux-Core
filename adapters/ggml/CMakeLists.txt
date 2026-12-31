@@ -97,7 +97,7 @@ if(METAFLUX_BUILD_LLAMA_BACKEND)
   set_target_properties(metaflux_adapter_ggml PROPERTIES
     PREFIX "" OUTPUT_NAME "libggml-metaflux"
   )
-  metaflux_register_component_graph_entry(metaflux_adapter_ggml adapters.ggml application-host C)
+  metaflux_register_component_graph_entry(metaflux_adapter_ggml adapters.ggml l09-adapter C)
   install(TARGETS metaflux_adapter_ggml LIBRARY DESTINATION lib)
 
   if(BUILD_TESTING AND METAFLUX_BUILD_TESTS)
@@ -127,6 +127,7 @@ if(METAFLUX_BUILD_LLAMA_BACKEND)
   target_compile_features(metaflux_attention_audit_test PRIVATE c_std_17)
   target_link_libraries(metaflux_attention_audit_test PRIVATE "${METAFLUX_LLAMA_CPP_LIBRARY}"
     MetaFlux::ComputeAmdRdna3Dispatch MetaFlux::RuntimeAmd MetaFlux::RuntimeExecution m)
+  target_link_options(metaflux_attention_audit_test PRIVATE "-Wl,--allow-multiple-definition")
 
   add_executable(metaflux_rdna3_sampling_batch_invariant_test tests/test_rdna3_sampling_batch_invariant.c)
   target_include_directories(metaflux_rdna3_sampling_batch_invariant_test PRIVATE
@@ -184,7 +185,9 @@ if(METAFLUX_BUILD_LLAMA_BACKEND)
 
 
   if(BUILD_TESTING)
-    add_executable(metaflux_kfd_bridge_regression tests/kfd_bridge_regression.c)
+    add_executable(metaflux_kfd_bridge_regression
+      tests/kfd_bridge_regression.c
+      "${PROJECT_SOURCE_DIR}/hal/gpu/amd-kfd/bridge/src/power_policy_state.c")
     target_include_directories(metaflux_kfd_bridge_regression PRIVATE "${_hsa_include_dir}" "${METAFLUX_LLAMA_CPP_SOURCE}/ggml/include" "${PROJECT_SOURCE_DIR}/hal/gpu/amd-kfd/bridge/include")
     target_link_libraries(metaflux_kfd_bridge_regression PRIVATE dl)
     add_test(NAME metaflux.bld
@@ -216,7 +219,9 @@ if(METAFLUX_BUILD_LLAMA_BACKEND)
     set_tests_properties(metaflux.scratch_pad PROPERTIES
       LABELS "check:serving-baseline;check:w4a16-route;check:kfd-driver-repair" RESOURCE_LOCK "metaflux-gfx1103")
 
-    add_executable(metaflux_prefill_mapping_regression tests/prefill_mapping_regression.c)
+    add_executable(metaflux_prefill_mapping_regression
+      tests/prefill_mapping_regression.c
+      "${PROJECT_SOURCE_DIR}/hal/gpu/amd-kfd/bridge/src/power_policy_state.c")
     target_include_directories(metaflux_prefill_mapping_regression PRIVATE
       "${METAFLUX_LLAMA_CPP_SOURCE}/ggml/include"
       "${METAFLUX_LLAMA_CPP_SOURCE}/ggml/src"

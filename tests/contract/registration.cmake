@@ -104,7 +104,7 @@ if(
     metaflux_add_provider_abi_gate(
       cuda
       metaflux_adapter_cuda_driver
-      metaflux/cuda/provider.h
+      metaflux/adapters/cuda/driver/provider.h
       mf_cuda_provider_bootstrap_abi_version
       libcuda.so.1
       METAFLUX_CUDA_PROVIDER_1
@@ -115,7 +115,7 @@ if(
     metaflux_add_provider_abi_gate(
       cublas
       metaflux_adapter_cuda_cublas
-      metaflux/cublas/provider.h
+      metaflux/adapters/cuda/cublas/provider.h
       mf_cublas_provider_bootstrap_abi_version
       libmetaflux-cublas-provider.so.1
       METAFLUX_CUBLAS_PROVIDER_1
@@ -126,7 +126,7 @@ if(
     metaflux_add_provider_abi_gate(
       nvml
       metaflux_adapter_cuda_nvml
-      metaflux/nvml/provider.h
+      metaflux/adapters/cuda/nvml/provider.h
       mf_nvml_provider_bootstrap_abi_version
       libnvidia-ml.so.1
       METAFLUX_NVML_PROVIDER_1

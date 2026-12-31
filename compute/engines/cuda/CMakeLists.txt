@@ -1,6 +1,6 @@
 metaflux_add_component(
-  ID execution.cuda
-  ROLE backend-runtime
+  ID compute.engines.cuda
+  ROLE l06-compute-engine
   OPTION METAFLUX_BUILD_GPU_BACKEND_PASSTHROUGH
   DIRECTORY src
   TARGET metaflux_execution_passthrough

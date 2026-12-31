@@ -35,8 +35,8 @@ target_link_libraries(
 metaflux_configure_target(metaflux_transport_kvstore C)
 metaflux_register_component_graph_entry(
   metaflux_transport_kvstore
-  transports.kvstore
-  execution-host
+  storage.kvstore
+  l04-storage-c
   C
 )
 

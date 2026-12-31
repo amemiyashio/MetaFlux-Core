@@ -1,16 +1,29 @@
-# Component registry and dependency-graph export for architecture checks
-# (decision-0011). Every boundary target registers itself with a stable component id,
-# role, and language; the generated JSON is validated by
-# tools/check-component-graph.py so that illegal dependency directions fail the
-# build instead of surviving as convention.
+# Component registry and 11-layer (L00..L10) dependency-graph export for
+# architecture checks (decision-0011, v0.3 11-layer redesign). Every boundary
+# target registers itself with a stable component id, layer-prefixed role
+# (l00-*..l10-*), and language; the generated JSON is validated by
+# tools/check-component-graph.py so that illegal dependency directions, cycles,
+# or C->CXX violations fail the build instead of surviving as convention.
+
+function(metaflux_role_to_layer role out_var)
+  if(role MATCHES "^l(0[0-9]|10)-")
+    set("${out_var}" "L${CMAKE_MATCH_1}" PARENT_SCOPE)
+  else()
+    message(
+      FATAL_ERROR
+      "component graph role '${role}' must start with a canonical v0.3 layer prefix 'l00-'..'l10-'"
+    )
+  endif()
+endfunction()
 
 function(metaflux_register_component_graph_entry target id role language)
   if(NOT TARGET "${target}")
     message(FATAL_ERROR "component graph entry: '${target}' is not a target")
   endif()
+  metaflux_role_to_layer("${role}" _mf_layer)
   set_property(
     GLOBAL APPEND PROPERTY METAFLUX_COMPONENT_GRAPH_ENTRIES
-    "${id}|${role}|${target}|${language}"
+    "${id}|${role}|${target}|${language}|${_mf_layer}"
   )
 endfunction()
 
@@ -40,6 +53,7 @@ function(metaflux_write_component_graph output_path)
     list(GET fields 1 entry_role)
     list(GET fields 2 entry_target)
     list(GET fields 3 entry_language)
+    list(GET fields 4 entry_layer)
     get_target_property(entry_source_dir "${entry_target}" SOURCE_DIR)
     file(RELATIVE_PATH entry_source_dir "${PROJECT_SOURCE_DIR}" "${entry_source_dir}")
     if(entry_id IN_LIST component_ids)
@@ -48,7 +62,7 @@ function(metaflux_write_component_graph output_path)
     list(APPEND component_ids "${entry_id}")
     list(
       APPEND component_lines
-      "  {\"id\": \"${entry_id}\", \"role\": \"${entry_role}\", \"target\": \"${entry_target}\", \"language\": \"${entry_language}\", \"source_dir\": \"${entry_source_dir}\"}"
+      "  {\"id\": \"${entry_id}\", \"layer\": \"${entry_layer}\", \"role\": \"${entry_role}\", \"target\": \"${entry_target}\", \"language\": \"${entry_language}\", \"source_dir\": \"${entry_source_dir}\"}"
     )
   endforeach()
 

@@ -21,8 +21,8 @@ target_link_libraries(
 metaflux_configure_target(metaflux_transport_vfio_user_guest C)
 metaflux_register_component_graph_entry(
   metaflux_transport_vfio_user_guest
-  transports.vfio-user.guest
-  transport-client
+  transport.vfio-user.guest
+  l08-transport-client
   C
 )
 install(

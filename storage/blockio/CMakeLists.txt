@@ -33,8 +33,8 @@ target_link_libraries(
 metaflux_configure_target(metaflux_transport_blockio C)
 metaflux_register_component_graph_entry(
   metaflux_transport_blockio
-  transports.blockio
-  execution-host
+  storage.blockio
+  l04-storage-c
   C
 )
 
@@ -62,8 +62,8 @@ target_link_libraries(
 metaflux_configure_target(metaflux_nvme_ctl C)
 metaflux_register_component_graph_entry(
   metaflux_nvme_ctl
-  transports.blockio.ctl
-  execution-host
+  storage.blockio.ctl
+  l04-storage-c
   C
 )
 

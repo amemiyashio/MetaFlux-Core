@@ -134,8 +134,8 @@ install(
 
 set(METAFLUX_BUILD_SHARED_DEVICE_LAYOUT ON)
 metaflux_add_component(
-  ID contracts.shared-device-layout
-  ROLE shared-device-layout
+  ID contracts.shared.device
+  ROLE l00-contract
   OPTION METAFLUX_BUILD_SHARED_DEVICE_LAYOUT
   DIRECTORY shared/device/v1
   TARGET metaflux_shared_device_layout
@@ -153,8 +153,8 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/hal/v1/include/metaflux/contracts/hal/api
   )
   metaflux_register_component_graph_entry(
     metaflux_backend_plugin_api
-    contracts.backend-plugin-api
-    backend-plugin-api
+    contracts.hal
+    l00-contract
     C
   )
   target_include_directories(
@@ -178,8 +178,8 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/protocol/client/v1/include/metaflux/contr
   set_target_properties(metaflux_client_protocol PROPERTIES EXPORT_NAME ClientProtocol)
   metaflux_register_component_graph_entry(
     metaflux_client_protocol
-    contracts.client-protocol
-    client-protocol
+    contracts.protocol.client
+    l00-contract
     C
   )
   target_include_directories(
@@ -204,7 +204,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/operator/v1/include/metaflux/contracts/op
   metaflux_register_component_graph_entry(
     metaflux_operator_contract
     contracts.operator
-    operator-contract
+    l00-contract
     C
   )
   target_include_directories(
@@ -228,8 +228,8 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/storage/v1/include/metaflux/contracts/sto
   set_target_properties(metaflux_kvtier_contract PROPERTIES EXPORT_NAME KvTierContract)
   metaflux_register_component_graph_entry(
     metaflux_kvtier_contract
-    contracts.kvtier
-    backend-plugin-api
+    contracts.storage
+    l00-contract
     C
   )
   target_include_directories(

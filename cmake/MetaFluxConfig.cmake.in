@@ -18,6 +18,21 @@ if(TARGET MetaFlux::Contracts)
   set(MetaFlux_Contracts_FOUND TRUE)
 endif()
 
+set(MetaFlux_Os_FOUND FALSE)
+if(TARGET MetaFlux::OsLinuxPrivilege OR TARGET MetaFlux::OsLinuxUring)
+  set(MetaFlux_Os_FOUND TRUE)
+endif()
+
+set(MetaFlux_Hal_FOUND FALSE)
+if(TARGET MetaFlux::RuntimeExecution OR TARGET MetaFlux::AmdPower OR TARGET MetaFlux::ExecutionAmdKfdCore)
+  set(MetaFlux_Hal_FOUND TRUE)
+endif()
+
+set(MetaFlux_Storage_FOUND FALSE)
+if(TARGET MetaFlux::TransportBlockIo OR TARGET MetaFlux::TransportKvStore OR TARGET MetaFlux::StorageTiering)
+  set(MetaFlux_Storage_FOUND TRUE)
+endif()
+
 set(MetaFlux_Runtime_FOUND FALSE)
 if(TARGET MetaFlux::RuntimeExecution)
   set(MetaFlux_Runtime_FOUND TRUE)
@@ -38,8 +53,10 @@ if(TARGET MetaFlux::ComputeAmdRdna3Dispatch AND TARGET MetaFlux::ComputeAmdRdna3
   set(MetaFlux_Rdna3Compute_FOUND TRUE)
 endif()
 
+set(MetaFlux_Transport_FOUND FALSE)
 set(MetaFlux_Transports_FOUND FALSE)
 if(TARGET MetaFlux::TransportMemfdClient OR TARGET MetaFlux::TransportCdevClient OR TARGET MetaFlux::TransportVfioUserGuest)
+  set(MetaFlux_Transport_FOUND TRUE)
   set(MetaFlux_Transports_FOUND TRUE)
 endif()
 

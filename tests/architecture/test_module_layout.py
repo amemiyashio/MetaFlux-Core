@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""Exercise configured module ownership, application closures and optional builds."""
+"""Exercise configured v0.3 11-layer module ownership, C17 closures and optional builds."""
 from __future__ import annotations
 
 import argparse
 import hashlib
 import json
-import os
 from pathlib import Path
 import shlex
 import subprocess
@@ -13,6 +12,14 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / ".agent"))
+
+CANONICAL_ELEVEN_ROOTS = (
+    'contracts', 'kernel', 'os', 'hal', 'storage',
+    'compiler', 'compute', 'runtime', 'transport', 'adapters', 'services',
+)
+LEGACY_REMOVED_ROOTS = (
+    'plugins', 'operators', 'platform', 'execution', 'transports', 'linux-kernel-drivers',
+)
 
 
 def run(argv: list[str]) -> str:
@@ -30,11 +37,14 @@ def graph(build: Path) -> dict[str, dict]:
     run([sys.executable, '-B', str(ROOT / 'tools/check-component-graph.py'),
          str(build / 'metaflux-component-graph.json')])
     by_id = {item['id']: item for item in document['components']}
+    legacy_prefixes = tuple(root + '/' for root in LEGACY_REMOVED_ROOTS)
     for item in by_id.values():
         identity, directory = item['id'], item['source_dir']
-        assert not directory.startswith(('plugins/', 'operators/')), item
-        if identity.startswith(('adapters.', 'compiler.', 'compute.', 'platform.', 'execution.')):
-            assert directory.startswith(identity.split('.')[0] + '/'), item
+        assert not directory.startswith(legacy_prefixes), item
+        assert item.get('layer', '').startswith('L'), item
+        top_root = identity.split('.', 1)[0]
+        assert top_root in CANONICAL_ELEVEN_ROOTS, item
+        assert directory == top_root or directory.startswith(top_root + '/'), item
     edges: dict[str, set[str]] = {identity: set() for identity in by_id}
     for source, target in document['edges']:
         edges[source].add(target)
@@ -49,32 +59,44 @@ def graph(build: Path) -> dict[str, dict]:
                 continue
             visited.add(current)
             assert by_id[current]['language'] == 'C', (identity, current)
-            assert by_id[current]['role'] != 'daemon', (identity, current)
+            assert by_id[current]['role'] != 'l10-service', (identity, current)
             pending.extend(edges[current])
     return by_id
 
 
 def source_graph(build: Path) -> None:
-    assert not (ROOT / 'plugins').exists(), 'superseded plugins root remains'
-    assert not (ROOT / 'operators').exists(), 'superseded operators root remains'
+    for legacy in LEGACY_REMOVED_ROOTS:
+        assert not (ROOT / legacy).exists(), f'superseded {legacy}/ root remains'
+    for canonical in CANONICAL_ELEVEN_ROOTS:
+        assert (ROOT / canonical).is_dir(), f'missing canonical layer root {canonical}/'
     by_id = graph(build)
     required = {
+        'contracts.hal', 'contracts.operator', 'contracts.protocol.client',
+        'contracts.shared.device', 'contracts.storage',
+        'os.linux.privilege', 'os.linux.uring',
+        'hal.cpu', 'hal.binding', 'hal.power.amd',
+        'hal.gpu.amd-kfd', 'hal.gpu.amd-kfd.bridge', 'hal.gpu.amd-kfd.core',
+        'storage.blockio', 'storage.kvstore', 'storage.tiering',
+        'compiler.ir', 'compiler.frontends.ptx', 'compiler.targets.cpu',
+        'compute.core', 'compute.core.dispatch', 'compute.engines.native',
+        'compute.kernels.amd-rdna3', 'compute.kernels.amd-rdna3.blob',
+        'runtime.core', 'runtime.session', 'runtime.assembly',
+        'transport.shm.client', 'transport.shm.worker',
         'adapters.cuda.driver', 'adapters.cuda.cublas', 'adapters.cuda.nvml',
-        'adapters.cuda.cublas.abi', 'adapters.cuda.cublaslt.abi', 'adapters.ggml',
-        'compiler.frontends.ptx', 'compiler.targets.cpu', 'platform.cpu',
-        'platform.gpu.amd-kfd', 'platform.gpu.amd-kfd.bridge', 'execution.native',
-        'compute.core',
-        'compute.targets.amd.rdna3', 'compute.targets.amd.rdna3.kernels',
+        'adapters.cuda.cublas.abi', 'adapters.cuda.cublaslt.abi',
+        'adapters.cuda.cufft.abi', 'adapters.cuda.cusolver.abi', 'adapters.ggml',
+        'services.metafluxd',
     }
     assert required <= by_id.keys(), sorted(required - by_id.keys())
     commands = json.loads((build / 'compile_commands.json').read_text())
+    legacy_prefixes = tuple(root + '/' for root in LEGACY_REMOVED_ROOTS)
     bridge_commands = []
     for command in commands:
         source = Path(command['file']).resolve()
         relative = source.relative_to(ROOT).as_posix()
-        assert not relative.startswith(('plugins/', 'operators/')), relative
+        assert not relative.startswith(legacy_prefixes), relative
         assert source.is_file(), source
-        if relative == 'platform/gpu/amd-kfd/bridge/src/bridge.c':
+        if relative == 'hal/gpu/amd-kfd/bridge/src/bridge.c':
             bridge_commands.append(command['command'])
         if '/metaflux_adapter_' in command['command'] or relative.startswith('adapters/ggml/src/'):
             assert '-std=c17' in command['command'], command
@@ -85,13 +107,13 @@ def source_graph(build: Path) -> None:
     assert len(production) == 1, production
     assert 'metaflux_execution_amd_kfd_bridge.dir' in production[0], production
     for relative, expected in {
-        'compute/targets/amd/rdna3/kernels/native.cl':
+        'compute/kernels/amd-rdna3/kernels/native.cl':
             '1ee82d16d8dec103dd8d7c0155b6c6e5460cab93bdb1e908de2a602054511a66',
-        'compute/targets/amd/rdna3/include/metaflux/backend/amdgpu_rdna3_kfd_direct/native_kernels_blob.hpp':
+        'compute/kernels/amd-rdna3/include/metaflux/compute/kernels/amd_rdna3/native_kernels_blob.hpp':
             '1588870c101bb37a04ee53fe9cf07851f7d35215a0e014284299993bbb03629e',
     }.items():
         assert hashlib.sha256((ROOT / relative).read_bytes()).hexdigest() == expected, relative
-    print('Configured ownership, transitive C17 closure and original kernel bytes verified')
+    print('Configured v0.3 11-layer ownership, transitive C17 closure and original kernel bytes verified')
 
 
 def provider() -> None:
@@ -108,9 +130,11 @@ def provider() -> None:
 
 
 def vulkan() -> None:
-    from repo_engine.repo_environment import RepoEnvironmentSpec, repo_nix_command
-    context = json.loads((ROOT / '.agent/agent_tmp/harness/repo-scheduler.json').read_text())
-    spec = RepoEnvironmentSpec('vulkan', context['repo_flake_revision'], '')
+    from repo_engine.repo_environment import RepoEnvironmentSpec, repo_flake_revision, repo_nix_command
+    scheduler_path = ROOT / '.agent/agent_tmp/harness/repo-scheduler.json'
+    flake_rev = (json.loads(scheduler_path.read_text())['repo_flake_revision']
+                 if scheduler_path.is_file() else repo_flake_revision(ROOT))
+    spec = RepoEnvironmentSpec('vulkan', flake_rev, '')
     build = ROOT / 'tmp/build/module-layout-vulkan'
     options = {
         'CMAKE_C_COMPILER': 'clang', 'CMAKE_CXX_COMPILER': 'clang++',
@@ -133,8 +157,8 @@ def vulkan() -> None:
     run(repo_nix_command(ROOT, spec, ['cmake', '--build', str(build), '--parallel', '2',
                                     '--target', 'metaflux_execution_vulkan', 'metaflux_compiler_vulkan']))
     by_id = graph(build)
-    assert {'platform.vulkan-uni', 'execution.vulkan', 'compiler.targets.vulkan'} <= by_id.keys(), by_id
-    assert (build / 'execution/vulkan/libmetaflux_vulkan_backend.so').is_file()
+    assert {'hal.gpu.vulkan', 'compute.engines.vulkan', 'compiler.targets.vulkan'} <= by_id.keys(), by_id
+    assert (build / 'compute/engines/vulkan/libmetaflux_vulkan_backend.so').is_file()
     print('Vulkan runtime and compiler built and registered with preserved packaged library name')
 
 

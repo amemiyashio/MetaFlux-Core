@@ -34,7 +34,7 @@ metaflux_configure_target(metaflux_storage_tiering CXX)
 metaflux_register_component_graph_entry(
   metaflux_storage_tiering
   storage.tiering
-  backend-runtime
+  l04-storage-tiering
   CXX
 )
 

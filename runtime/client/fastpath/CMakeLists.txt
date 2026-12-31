@@ -22,8 +22,8 @@ target_link_libraries(
 metaflux_configure_target(metaflux_client_fastpath C)
 metaflux_register_component_graph_entry(
   metaflux_client_fastpath
-  runtime.client-fastpath
-  client-fastpath
+  runtime.client.fastpath
+  l07-runtime-client
   C
 )
 

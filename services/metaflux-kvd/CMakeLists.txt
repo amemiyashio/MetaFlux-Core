@@ -29,7 +29,7 @@ metaflux_configure_target(metaflux_kvd_runtime CXX)
 metaflux_register_component_graph_entry(
   metaflux_kvd_runtime
   services.metaflux-kvd.runtime
-  backend-runtime
+  l10-service
   CXX
 )
 
@@ -47,7 +47,7 @@ metaflux_configure_target(metaflux_kvd CXX)
 metaflux_register_component_graph_entry(
   metaflux_kvd
   services.metaflux-kvd
-  daemon
+  l10-service
   CXX
 )
 

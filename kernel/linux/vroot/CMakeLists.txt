@@ -34,8 +34,8 @@ target_include_directories(
 metaflux_configure_target(metaflux_vroot_model C)
 metaflux_register_component_graph_entry(
   metaflux_vroot_model
-  presentation.vroot-model
-  pci-presentation
+  kernel.linux.vroot
+  l01-kernel
   C
 )
 

@@ -14,7 +14,7 @@ metaflux_configure_target(metaflux-vfio-userd CXX)
 metaflux_register_component_graph_entry(
   metaflux-vfio-userd
   services.metaflux-vfio-userd
-  daemon
+  l10-service
   CXX
 )
 

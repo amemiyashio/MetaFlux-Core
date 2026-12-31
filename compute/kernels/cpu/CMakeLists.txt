@@ -35,8 +35,8 @@ target_link_libraries(
 
 metaflux_register_component_graph_entry(
   metaflux_compute_cpu
-  compute.targets.cpu
-  operator-target
+  compute.kernels.cpu
+  l06-compute-kernel
   CXX
 )
 

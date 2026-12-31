@@ -3,16 +3,10 @@ find_package(MLIR CONFIG REQUIRED)
 find_program(METAFLUX_LLD_EXECUTABLE NAMES ld.lld REQUIRED)
 
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/generated/metaflux/compiler/targets/cpu")
-file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/generated/metaflux/backend/cpu")
 configure_file(
   "${CMAKE_CURRENT_SOURCE_DIR}/include/metaflux/compiler/targets/cpu/compiler_build_identity.hpp.in"
   "${CMAKE_CURRENT_BINARY_DIR}/generated/metaflux/compiler/targets/cpu/compiler_build_identity.hpp"
   @ONLY
-)
-file(
-  WRITE
-  "${CMAKE_CURRENT_BINARY_DIR}/generated/metaflux/backend/cpu/compiler_build_identity.hpp"
-  "#pragma once\n#include \"metaflux/compiler/targets/cpu/compiler_build_identity.hpp\"\n"
 )
 
 set(

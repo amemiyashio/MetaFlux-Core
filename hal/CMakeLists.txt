@@ -4,7 +4,7 @@
 add_subdirectory(binding)
 
 metaflux_add_component(
-  ID platform.cpu ROLE backend-runtime
+  ID hal.cpu ROLE l03-hal-plugin
   OPTION METAFLUX_BUILD_CPU_BACKEND_RUNTIME DIRECTORY cpu
   TARGET metaflux_execution_cpu LANGUAGE CXX
 )
@@ -30,7 +30,7 @@ if(
 endif()
 
 metaflux_add_component(
-  ID platform.gpu.amd-kfd ROLE backend-runtime
+  ID hal.gpu.amd-kfd ROLE l03-hal-plugin
   OPTION METAFLUX_BUILD_AMDGPU_RDNA3_KFD_DIRECT_BACKEND DIRECTORY gpu/amd-kfd
   TARGET metaflux_execution_amd_kfd LANGUAGE CXX
 )

@@ -213,5 +213,5 @@ install(
   COMPONENT Provider
 )
 
-metaflux_register_component_graph_entry(cublas_so adapters.cuda.cublas.abi compat-provider C)
-metaflux_register_component_graph_entry(cublaslt_so adapters.cuda.cublaslt.abi compat-provider C)
+metaflux_register_component_graph_entry(cublas_so adapters.cuda.cublas.abi l09-adapter C)
+metaflux_register_component_graph_entry(cublaslt_so adapters.cuda.cublaslt.abi l09-adapter C)

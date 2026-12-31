@@ -19,8 +19,8 @@ set_target_properties(
 )
 metaflux_register_component_graph_entry(
   metaflux_platform_vulkan_uni
-  platform.vulkan-uni
-  platform-runtime
+  hal.gpu.vulkan
+  l03-hal-plugin
   CXX
 )
 

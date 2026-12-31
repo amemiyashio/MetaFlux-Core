@@ -22,8 +22,8 @@ target_link_libraries(
 metaflux_configure_target(metaflux_transport_vfio_user_server CXX)
 metaflux_register_component_graph_entry(
   metaflux_transport_vfio_user_server
-  transports.vfio-user.server
-  transport-worker
+  transport.vfio-user.server
+  l08-transport-worker
   CXX
 )
 install(

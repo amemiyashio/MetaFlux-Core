@@ -16,7 +16,7 @@ target_link_libraries(metaflux_compute_amd_rdna3_dispatch
 set_target_properties(metaflux_compute_amd_rdna3_dispatch PROPERTIES EXPORT_NAME ComputeAmdRdna3Dispatch)
 metaflux_configure_target(metaflux_compute_amd_rdna3_dispatch C)
 metaflux_register_component_graph_entry(
-  metaflux_compute_amd_rdna3_dispatch compute.targets.amd.rdna3.dispatch compute-dispatch C)
+  metaflux_compute_amd_rdna3_dispatch compute.kernels.amd-rdna3.dispatch l06-compute-kernel C)
 install(TARGETS metaflux_compute_amd_rdna3_dispatch EXPORT MetaFluxRdna3Targets
   ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}" COMPONENT Rdna3Compute)
 install(DIRECTORY include/ DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}" COMPONENT Rdna3Compute)

@@ -5,7 +5,7 @@ endif()
 
 metaflux_add_component(
   ID adapters.cuda.passthrough
-  ROLE passthrough-helper
+  ROLE l09-adapter
   OPTION METAFLUX_BUILD_CUDA_PASSTHROUGH_HELPER
   DIRECTORY passthrough
   TARGET metaflux_adapter_cuda_passthrough
@@ -14,7 +14,7 @@ metaflux_add_component(
 
 metaflux_add_component(
   ID adapters.cuda.driver
-  ROLE application-host
+  ROLE l09-adapter
   OPTION METAFLUX_BUILD_CUDA_DRIVER_PROVIDER
   DIRECTORY driver
   TARGET metaflux_adapter_cuda_driver
@@ -23,7 +23,7 @@ metaflux_add_component(
 
 metaflux_add_component(
   ID adapters.cuda.cublas
-  ROLE compat-provider
+  ROLE l09-adapter
   OPTION METAFLUX_BUILD_CUBLAS_PROVIDER
   DIRECTORY cublas
   TARGET metaflux_adapter_cuda_cublas
@@ -37,7 +37,7 @@ endif()
 
 metaflux_add_component(
   ID adapters.cuda.nvml
-  ROLE management-provider
+  ROLE l09-adapter
   OPTION METAFLUX_BUILD_NVML_PROVIDER
   DIRECTORY nvml
   TARGET metaflux_adapter_cuda_nvml

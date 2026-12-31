@@ -2,7 +2,7 @@
 #include "metaflux/hal/gpu/amd_kfd/fence.hpp"
 #include "metaflux/hal/gpu/amd_kfd/kernel.hpp"
 #include "metaflux/hal/gpu/amd_kfd/memory.hpp"
-#include "metaflux/hal/gpu/amd_kfd/native_kernels_blob.hpp"
+#include "metaflux/compute/kernels/amd_rdna3/native_kernels_blob.hpp"
 #include "metaflux/hal/gpu/amd_kfd/queue.hpp"
 #include "metaflux/hal/gpu/amd_kfd/types.hpp"
 #include "test_kernel_fixture.hpp"

@@ -17,7 +17,7 @@ add_library(
 add_library(MetaFlux::ExecutionVulkan ALIAS metaflux_execution_vulkan)
 set_target_properties(metaflux_execution_vulkan PROPERTIES OUTPUT_NAME metaflux_vulkan_backend)
 metaflux_register_component_graph_entry(
-  metaflux_execution_vulkan execution.vulkan backend-runtime CXX
+  metaflux_execution_vulkan compute.engines.vulkan l06-compute-engine CXX
 )
 
 target_include_directories(

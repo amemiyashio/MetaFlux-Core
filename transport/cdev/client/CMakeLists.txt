@@ -21,8 +21,8 @@ target_link_libraries(
 metaflux_configure_target(metaflux_transport_cdev_client C)
 metaflux_register_component_graph_entry(
   metaflux_transport_cdev_client
-  transports.cdev.client
-  transport-client
+  transport.cdev.client
+  l08-transport-client
   C
 )
 install(
