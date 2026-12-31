@@ -1,0 +1,29 @@
+.version 9.0
+.target sm_70
+.address_size 64
+.visible .entry metaflux_general_radix_sort_lds(
+  .param .u64 out0,
+  .param .u64 out1,
+  .param .u64 in0,
+  .param .u64 in1,
+  .param .u64 in2,
+  .param .u32 n,
+  .param .u32 flags,
+  .param .u32 bit_shift,
+  .param .u32 num_tiles,
+  .param .u32 tile_size,
+  .param .u32 reserved
+)
+{
+  .reg .u32 %r0;
+  .reg .u64 %rd<5>;
+  ld.param.u64 %rd0, [out0];
+  ld.param.u64 %rd1, [out1];
+  ld.param.u64 %rd2, [in0];
+  ld.param.u64 %rd3, [in1];
+  ld.param.u64 %rd4, [in2];
+  ld.global.u32 %r0, [%rd2];
+  st.global.u32 [%rd0], %r0;
+  st.global.u32 [%rd1], %r0;
+  ret;
+}

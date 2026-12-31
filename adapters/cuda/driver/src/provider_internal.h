@@ -77,6 +77,7 @@ int mf_cuda_entry_trace_enabled(void);
 #define MF_CUDA_BASELINE_CACHE_CAPACITY UINT32_C(256)
 #define MF_CUDA_LAUNCH_ARGUMENT_CAPACITY UINT32_C(64)
 #define MF_CUDA_LAUNCH_BUFFER_CAPACITY UINT32_C(32)
+#define MF_CUDA_LAUNCH_BATCH_MAX UINT32_C(64)
 #define MF_CUDA_NORMALIZED_KIND_U32 UINT32_C(1)
 #define MF_CUDA_NORMALIZED_KIND_F32 UINT32_C(2)
 #define MF_CUDA_NORMALIZED_KIND_F64 UINT32_C(3)
@@ -362,7 +363,7 @@ typedef struct mf_subphase_step {
 } mf_subphase_step;
 
 typedef struct mf_cuda_launch_scratch {
-  mf_subphase_step subphases[12];
+  mf_subphase_step subphases[MF_CUDA_LAUNCH_BATCH_MAX];
   uint32_t ctc_in_len[128];
   uint32_t ctc_tg_len[128];
   uint32_t ctc_tg_off[128];
@@ -676,7 +677,6 @@ CUresult mf_cuda_poll_locked(void);
 CUresult mf_cuda_drain_pending_below_locked(uint32_t target_count);
 CUresult mf_cuda_enqueue_locked(const mf_cuda_command* command, mf_cuda_pending* pending,
                                 uint64_t* out_request_id);
-#define MF_CUDA_LAUNCH_BATCH_MAX UINT32_C(64)
 
 typedef struct mf_cuda_batch_launch_item {
   uint64_t module_remote_id;
