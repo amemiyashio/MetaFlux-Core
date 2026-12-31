@@ -600,12 +600,26 @@ void UniQueue::flush_committed_to_device_locked() noexcept {
 }
 
 void UniQueue::update_completed_from_host_fence_locked() noexcept {
-  if (fence_mapped_ == nullptr) {
+  if (fence_mapped_ == nullptr || fence_submitted_timeline_ <= completed_timeline_) {
     return;
   }
   if (uses_buffer_marker_) {
+    const std::uint32_t newest_slot =
+        (active_slot_ + kCommandRingSlots - 1U) & (kCommandRingSlots - 1U);
+    const std::uint64_t newest_sub = fence_slot_submitted_[newest_slot];
+    if (newest_sub > completed_timeline_) {
+      const std::uint32_t obs = std::atomic_ref<std::uint32_t>(fence_mapped_[newest_slot])
+                                    .load(std::memory_order_acquire);
+      if (obs == static_cast<std::uint32_t>(newest_sub)) {
+        completed_timeline_ = newest_sub;
+        return;
+      }
+    }
     std::uint64_t max_done = completed_timeline_;
     for (std::uint32_t s = 0U; s < kCommandRingSlots; ++s) {
+      if (s == newest_slot) {
+        continue;
+      }
       const std::uint64_t sub = fence_slot_submitted_[s];
       if (sub > max_done) {
         const std::uint32_t obs =
@@ -749,6 +763,14 @@ void UniQueue::harvest_slot_timestamps_locked(CommandSlot& slot) noexcept {
 
 mf_backend_status_v1 UniQueue::prepare_active_slot_locked(std::uint64_t timeline_value) noexcept {
   auto& slot = slots_[active_slot_];
+  if (__builtin_expect(slot.pre_opened, 0)) {
+    slot.pre_opened = false;
+    if (__builtin_expect(!timestamps_enabled_, 1)) {
+      slot.pending_timeline = timeline_value;
+      slot.recording = true;
+      return MF_BACKEND_SUCCESS;
+    }
+  }
   if (slot.pending_timeline > retired_timeline_) {
     // Retire ring-wrap slot directly via timeline semaphore without disturbing
     // wait_tracker_ state belonging to the active batch.
@@ -1810,6 +1832,77 @@ mf_backend_status_v1 UniQueue::record_dispatch_fast(
   }
   std::lock_guard lock(mutex_);
   return record_dispatch_fast_locked(pipeline, dispatch, out_timeline);
+}
+
+mf_backend_status_v1 UniQueue::record_dispatch_fast_and_flush(
+    const UniPipeline& pipeline, const mf_vulkan_uni_fast_dispatch_v1& dispatch,
+    std::uint64_t* out_timeline) noexcept {
+  if (__builtin_expect(is_transfer_only_, 0)) {
+    return MF_BACKEND_UNSUPPORTED;
+  }
+  if (__builtin_expect(
+          dispatch.ssbo_count > kMaxSsboBindings || dispatch.push_size > push_constant_limit_, 0)) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  std::lock_guard lock(mutex_);
+  const mf_backend_status_v1 st = record_dispatch_fast_locked(pipeline, dispatch, out_timeline);
+  if (__builtin_expect(st != MF_BACKEND_SUCCESS, 0)) {
+    return st;
+  }
+  if (__builtin_expect(!capturing_ && slots_[active_slot_].recording, 1)) {
+    return flush_locked(true);
+  }
+  return MF_BACKEND_SUCCESS;
+}
+
+void UniQueue::preopen_next_slot() noexcept {
+  std::lock_guard lock(mutex_);
+  if (fence_mapped_ != nullptr) {
+    update_completed_from_host_fence_locked();
+  }
+  if (completed_timeline_ >= submitted_timeline_ && !slots_[active_slot_].recording &&
+      pending_graph_count_ == 0U) {
+    wait_tracker_.reset_pending();
+  }
+  if (capturing_ || timestamps_enabled_ || pending_graph_count_ > 0U) {
+    return;
+  }
+  auto& slot = slots_[active_slot_];
+  if (slot.recording || slot.pre_opened || slot.cmd == VK_NULL_HANDLE) {
+    return;
+  }
+  if (slot.pending_timeline > retired_timeline_) {
+    if (ensure_retired_locked(slot.pending_timeline, kDefaultTimeoutNs) != MF_BACKEND_SUCCESS) {
+      return;
+    }
+  }
+  harvest_slot_timestamps_locked(slot);
+  const VkDevice dev = device_.handle();
+  const auto& d = device_.ddisp();
+  if (slot.fallback_pool != VK_NULL_HANDLE) {
+    if (d.reset_descriptor_pool(dev, slot.fallback_pool, 0U) != VK_SUCCESS) {
+      return;
+    }
+  }
+  VkCommandBufferBeginInfo begin{};
+  begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+  begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+  if (d.begin_command_buffer(slot.cmd, &begin) != VK_SUCCESS) {
+    return;
+  }
+  slot.scope_ids.clear();
+  slot.open_scope_idx = -1;
+  slot.timestamps_harvested = true;
+  slot.pending_timeline = 0U;
+  slot.dispatch_count = 0U;
+  slot.last_pipeline = VK_NULL_HANDLE;
+  slot.last_ssbo_layout = VK_NULL_HANDLE;
+  slot.last_ssbo_valid_mask = 0U;
+  slot.push_cache.reset();
+  slot.hazard.reset();
+  slot.has_pending_transfer = false;
+  slot.clear_used_buffers();
+  slot.pre_opened = true;
 }
 
 mf_backend_status_v1 UniQueue::record_dispatch_fast_extra_buffers(

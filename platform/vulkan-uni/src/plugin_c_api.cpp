@@ -2721,6 +2721,26 @@ extern "C" mf_backend_status_v1 mf_platform_vulkan_uni_submit_fast_v1(
                              out_timeline);
 }
 
+extern "C" mf_backend_status_v1 mf_platform_vulkan_uni_submit_fast_and_flush_v1(
+    void* resolved_queue, const void* resolved_pipeline,
+    const mf_vulkan_uni_fast_dispatch_v1* dispatch, std::uint64_t* out_timeline) {
+  if (__builtin_expect(resolved_queue == nullptr || resolved_pipeline == nullptr ||
+                           dispatch == nullptr || dispatch->grid[0] == 0U ||
+                           dispatch->grid[1] == 0U || dispatch->grid[2] == 0U,
+                       0)) {
+    return MF_BACKEND_INVALID_ARGUMENT;
+  }
+  return static_cast<vu::UniQueue*>(resolved_queue)
+      ->record_dispatch_fast_and_flush(*static_cast<const vu::UniPipeline*>(resolved_pipeline),
+                                       *dispatch, out_timeline);
+}
+
+extern "C" void mf_platform_vulkan_uni_preopen_next_slot_v1(void* resolved_queue) {
+  if (__builtin_expect(resolved_queue != nullptr, 1)) {
+    static_cast<vu::UniQueue*>(resolved_queue)->preopen_next_slot();
+  }
+}
+
 extern "C" mf_backend_status_v1 mf_platform_vulkan_uni_submit_fast_extra_buffers_v1(
     void* resolved_queue, const void* resolved_pipeline,
     const mf_vulkan_uni_fast_dispatch_v1* dispatch, const std::uint64_t* extra_vk_buffers,

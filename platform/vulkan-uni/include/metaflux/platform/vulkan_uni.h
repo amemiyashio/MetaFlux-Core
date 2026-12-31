@@ -106,6 +106,13 @@ mf_backend_status_v1 mf_platform_vulkan_uni_query_mem_desc_v1(
 mf_backend_status_v1 mf_platform_vulkan_uni_submit_fast_v1(
     void* resolved_queue, const void* resolved_pipeline,
     const mf_vulkan_uni_fast_dispatch_v1* dispatch, uint64_t* out_timeline);
+/* Single-lock record + immediate host-visible flush for isolated low-latency dispatches. */
+mf_backend_status_v1 mf_platform_vulkan_uni_submit_fast_and_flush_v1(
+    void* resolved_queue, const void* resolved_pipeline,
+    const mf_vulkan_uni_fast_dispatch_v1* dispatch, uint64_t* out_timeline);
+/* Syncs completed_timeline_ from the host fence and pre-opens the next command buffer
+ * slot off the critical path (e.g. while the client prepares the next request). */
+void mf_platform_vulkan_uni_preopen_next_slot_v1(void* resolved_queue);
 /* Same as submit_fast_v1, plus marks extra_vk_buffers[0..extra_vk_buffer_count-1]
  * (e.g. indirect BDA pointer-table targets) in the slot's buffer-use bloom filter
  * so vuni_free_memory skips unrelated queue drains. Pass UINT32_MAX to mark all. */

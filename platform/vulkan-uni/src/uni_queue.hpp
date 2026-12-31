@@ -141,6 +141,13 @@ public:
                        std::uint64_t* out_timeline) noexcept;
 
   [[nodiscard]] [[gnu::visibility("hidden")]] mf_backend_status_v1
+  record_dispatch_fast_and_flush(const UniPipeline& pipeline,
+                                 const mf_vulkan_uni_fast_dispatch_v1& dispatch,
+                                 std::uint64_t* out_timeline) noexcept;
+
+  [[gnu::visibility("hidden")]] void preopen_next_slot() noexcept;
+
+  [[nodiscard]] [[gnu::visibility("hidden")]] mf_backend_status_v1
   record_dispatch_fast_extra_buffers(const UniPipeline& pipeline,
                                      const mf_vulkan_uni_fast_dispatch_v1& dispatch,
                                      const std::uint64_t* extra_vk_buffers,
@@ -229,6 +236,7 @@ private:
     std::uint32_t dispatch_count = 0U;
     std::uint32_t last_ssbo_valid_mask = 0U;
     bool recording = false;
+    bool pre_opened = false;
     bool timestamps_harvested = true;
     bool has_pending_transfer = false;
     std::int32_t open_scope_idx = -1;
