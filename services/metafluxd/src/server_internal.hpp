@@ -1000,7 +1000,9 @@ public:
     }
     return kMaxQueuedSpillBytes;
   }
-  static constexpr std::size_t kWorkerCount = 6U;
+  static constexpr std::size_t kDefaultMaxDmaWriters = 6U;
+  static constexpr std::size_t kExtraPrecompWorkers = 3U;
+  static constexpr std::size_t kWorkerCount = kDefaultMaxDmaWriters + kExtraPrecompWorkers;
   static constexpr std::size_t kCompWorkerCount = 6U;
 
   NvmeSpiller() noexcept {
@@ -1184,7 +1186,7 @@ private:
   std::uint64_t incarnation_ = 0U;
   std::uint64_t session_id_ = 0U;
   std::size_t max_slots_ = 0U;
-  std::size_t max_active_writers_ = kWorkerCount;
+  std::size_t max_active_writers_ = kDefaultMaxDmaWriters;
   std::uint64_t max_queued_spill_bytes_ = kMaxQueuedSpillBytes;
   bool running_ = false;
   std::uint64_t next_seq_ = 0U;
@@ -1218,7 +1220,7 @@ private:
   std::uint64_t next_dispatch_seq_ = 0U;
   std::uint64_t next_reserve_seq_ = 0U;
   std::size_t dma_active_ = 0U;
-  std::atomic<std::size_t> allowed_dma_writers_{kWorkerCount};
+  std::atomic<std::size_t> allowed_dma_writers_{kDefaultMaxDmaWriters};
   bool stop_ = false;
   bool comp_workers_started_ = false;
   bool allow_read_deferral_ = false;

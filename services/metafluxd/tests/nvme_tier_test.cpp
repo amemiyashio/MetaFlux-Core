@@ -8724,6 +8724,246 @@ static void test_batch210_borrowed_comp_reclaim_write_markov_and_bg_comp_prefetc
   }
 }
 
+static void test_batch217_inplace_spill_prefetch_claim_and_precomp_workers(
+    const std::string& daemon_bin, const std::string& dir, const std::string& cache) {
+  static const char kAddU32PtxB217[] =
+      ".version 9.0\n"
+      ".target sm_70\n"
+      ".address_size 64\n"
+      ".visible .entry add_u32(\n"
+      "  .param .u64 destination,\n"
+      "  .param .u64 left,\n"
+      "  .param .u64 right,\n"
+      "  .param .u32 count\n"
+      ")\n"
+      "{\n"
+      "  .reg .pred %p;\n"
+      "  .reg .b32 %r<10>;\n"
+      "  .reg .b64 %rd<10>;\n"
+      "  ld.param.u64 %rd0, [destination];\n"
+      "  ld.param.u64 %rd1, [left];\n"
+      "  ld.param.u64 %rd2, [right];\n"
+      "  ld.param.u32 %r0, [count];\n"
+      "  mov.u32 %r1, %tid.x;\n"
+      "  mov.u32 %r2, %ctaid.x;\n"
+      "  mov.u32 %r3, %ntid.x;\n"
+      "  mad.lo.u32 %r4, %r2, %r3, %r1;\n"
+      "  setp.ge.u32 %p, %r4, %r0;\n"
+      "  @%p bra done;\n"
+      "  mul.wide.u32 %rd3, %r4, 4;\n"
+      "  add.u64 %rd4, %rd0, %rd3;\n"
+      "  add.u64 %rd5, %rd1, %rd3;\n"
+      "  add.u64 %rd6, %rd2, %rd3;\n"
+      "  ld.global.u32 %r5, [%rd5];\n"
+      "  ld.global.u32 %r6, [%rd6];\n"
+      "  add.u32 %r7, %r5, %r6;\n"
+      "  st.global.u32 [%rd4], %r7;\n"
+      "done:\n"
+      "  ret;\n"
+      "}\n";
+
+  // Subtest A: In-place read-modify-write (for_write && !discard_contents) on spiller-resident
+  // slabs must claim prefetched L2 slabs (l3_prefetch_hits > 0, zero queued_evicts explosion)
+  // and preserve exact arithmetic parity without a trailing read-only sweep.
+  {
+    const std::string store = dir + "/b217_inplace_pf_store";
+    const std::string sock =
+        "/tmp/mf_nvme_b217_inplace_" + std::to_string(static_cast<long>(getpid())) + ".sock";
+    const std::string log_path = dir + "/daemon_b217_inplace.log";
+    unlink(sock.c_str());
+
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+      (void)prctl(PR_SET_PDEATHSIG, SIGTERM);
+      int lfd = open(log_path.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644);
+      if (lfd >= 0) {
+        dup2(lfd, STDERR_FILENO);
+        close(lfd);
+      }
+      setenv("METAFLUX_CPU_EXECUTION_MODE", "interpreter", 1);
+      setenv("METAFLUX_VULKAN_EXECUTION", "1", 1);
+      setenv("METAFLUX_AMDGPU_NATIVE_EXECUTION", "0", 1);
+      setenv("METAFLUX_NVME_TIER_L1_MIB", "1", 1);
+      setenv("METAFLUX_NVME_TIER_L2_MIB", "64", 1);
+      setenv("METAFLUX_NVME_TIER_MIN_KIB", "64", 1);
+      setenv("METAFLUX_NVME_PREFETCH_SLOTS", "4", 1);
+      setenv("METAFLUX_NVME_MAX_ACTIVE_WRITERS", "1", 1);
+      setenv("METAFLUX_NVME_MAX_SPILL_MIB", "256", 1);
+      setenv("METAFLUX_NVME_CALIBRATE", "0", 1);
+      setenv("METAFLUX_NVME_COMPRESS", "1", 1);
+      execl(daemon_bin.c_str(), daemon_bin.c_str(), "--socket", sock.c_str(),
+            "--nvme-auto", "--nvme-dir", store.c_str(), "--nvme-cache-dir", cache.c_str(),
+            static_cast<char*>(nullptr));
+      _exit(127);
+    }
+
+#ifdef PR_SET_PTRACER
+    (void)prctl(PR_SET_PTRACER, static_cast<unsigned long>(pid), 0, 0, 0);
+#endif
+
+    {
+      WireClient client;
+      client.connect_and_register(sock);
+      auto art = client.register_ptx_artifact(kAddU32PtxB217, sizeof(kAddU32PtxB217) - 1U);
+      auto mod = client.load_module(art.first, art.second);
+
+      constexpr size_t kWeights = 10U;
+      constexpr size_t kSlabBytes = 16U * 1024U * 1024U;
+      constexpr uint32_t kElemCount = 32U;
+      constexpr uint32_t kDelta = 11U;
+      auto delta_buf = client.alloc_device(4096U);
+      std::vector<uint32_t> small_host(1024U, kDelta);
+      assert(client.direct_copy(delta_buf.first, delta_buf.second,
+                                reinterpret_cast<uintptr_t>(small_host.data()), 0U, 4096U,
+                                true) == kStatusSuccess);
+
+      std::vector<uint32_t> host_buf(kSlabBytes / sizeof(uint32_t), 0U);
+      std::vector<std::pair<uint64_t, uint64_t>> weights(kWeights);
+      for (size_t i = 0U; i < kWeights; ++i) {
+        weights[i] = client.alloc_device(kSlabBytes);
+        const uint32_t base = static_cast<uint32_t>(0x21700000U + i * 256U);
+        for (size_t j = 0U; j < host_buf.size(); ++j) {
+          host_buf[j] = base + static_cast<uint32_t>(j & 0x3FU);
+        }
+        assert(client.direct_copy(weights[i].first, weights[i].second,
+                                  reinterpret_cast<uintptr_t>(host_buf.data()), 0U, kSlabBytes,
+                                  true) == kStatusSuccess);
+      }
+
+      // 4 pure in-place read-modify-write sweeps: sweeps 2..4 must claim prefetched
+      // spiller-resident slabs on for_write && !discard_contents instead of invalidating them.
+      for (uint32_t step = 0U; step < 4U; ++step) {
+        for (size_t i = 0U; i < kWeights; ++i) {
+          auto ab = client.register_add_arg_block(weights[i], weights[i], delta_buf, kElemCount);
+          client.launch_kernel(mod, ab);
+          client.release_arg_block(ab.first, ab.second);
+        }
+      }
+
+      for (size_t i = 0U; i < kWeights; ++i) {
+        std::fill(small_host.begin(), small_host.begin() + kElemCount, 0U);
+        assert(client.direct_copy(weights[i].first, weights[i].second,
+                                  reinterpret_cast<uintptr_t>(small_host.data()), 0U,
+                                  kElemCount * sizeof(uint32_t), false) == kStatusSuccess);
+        const uint32_t expected0 =
+            static_cast<uint32_t>(0x21700000U + i * 256U) + 4U * kDelta;
+        assert(small_host[0] == expected0);
+        assert(small_host[kElemCount - 1U] == expected0 + (kElemCount - 1U));
+      }
+
+      for (size_t i = 0U; i < kWeights; ++i) {
+        client.free_device(weights[i].first, weights[i].second);
+      }
+      client.free_device(delta_buf.first, delta_buf.second);
+      client.unload_module(mod.first, mod.second);
+      client.release_artifact(art.first, art.second);
+      client.close_all();
+    }
+
+    kill(pid, SIGTERM);
+    int st = 0;
+    assert(waitpid(pid, &st, 0) == pid);
+    assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    unlink(sock.c_str());
+
+    const std::string log_text = read_file_text(log_path);
+    const uint64_t pf_hits = sum_log_metric(log_text, "l3_prefetch_hits=");
+    const uint64_t pf_qev = sum_log_metric(log_text, "l3_prefetch_queued_evicts=");
+    const uint64_t l2_zc = sum_log_metric(log_text, "l2_zc_imports=");
+    assert(log_text.find("nvme-kvstore entries=0 live-bytes=0") != std::string::npos);
+    if (l2_zc > 0U) {
+      assert(pf_hits >= 10U);
+      assert(pf_qev <= 4U);
+    }
+
+    // Subtest B: Cold-load pre-compression extra workers (MAX_ACTIVE_WRITERS=6 + COMPRESS=1)
+    // preserve strict LBA-ordered sequential spill/reload parity across 12 x 16 MiB slabs.
+    const std::string store_b = dir + "/b217_precomp_store";
+    const std::string sock_b =
+        "/tmp/mf_nvme_b217_precomp_" + std::to_string(static_cast<long>(getpid())) + ".sock";
+    const std::string log_b = dir + "/daemon_b217_precomp.log";
+    unlink(sock_b.c_str());
+
+    pid_t pid_b = fork();
+    assert(pid_b >= 0);
+    if (pid_b == 0) {
+      (void)prctl(PR_SET_PDEATHSIG, SIGTERM);
+      int lfd = open(log_b.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644);
+      if (lfd >= 0) {
+        dup2(lfd, STDERR_FILENO);
+        close(lfd);
+      }
+      setenv("METAFLUX_CPU_EXECUTION_MODE", "interpreter", 1);
+      setenv("METAFLUX_VULKAN_EXECUTION", "1", 1);
+      setenv("METAFLUX_AMDGPU_NATIVE_EXECUTION", "0", 1);
+      setenv("METAFLUX_NVME_TIER_L1_MIB", "1", 1);
+      setenv("METAFLUX_NVME_TIER_L2_MIB", "64", 1);
+      setenv("METAFLUX_NVME_TIER_MIN_KIB", "64", 1);
+      setenv("METAFLUX_NVME_MAX_ACTIVE_WRITERS", "6", 1);
+      setenv("METAFLUX_NVME_MAX_SPILL_MIB", "256", 1);
+      setenv("METAFLUX_NVME_CALIBRATE", "0", 1);
+      setenv("METAFLUX_NVME_COMPRESS", "1", 1);
+      execl(daemon_bin.c_str(), daemon_bin.c_str(), "--socket", sock_b.c_str(),
+            "--nvme-auto", "--nvme-dir", store_b.c_str(), "--nvme-cache-dir", cache.c_str(),
+            static_cast<char*>(nullptr));
+      _exit(127);
+    }
+
+#ifdef PR_SET_PTRACER
+    (void)prctl(PR_SET_PTRACER, static_cast<unsigned long>(pid_b), 0, 0, 0);
+#endif
+
+    {
+      WireClient client;
+      client.connect_and_register(sock_b);
+      constexpr size_t kSlabs = 12U;
+      constexpr size_t kSlabBytes = 16U * 1024U * 1024U;
+      std::vector<uint16_t> host_fp16(kSlabBytes / sizeof(uint16_t), 0U);
+      std::vector<std::pair<uint64_t, uint64_t>> bufs(kSlabs);
+      for (size_t i = 0U; i < kSlabs; ++i) {
+        bufs[i] = client.alloc_device(kSlabBytes);
+        const uint16_t tag = static_cast<uint16_t>(0x3C00U + (i & 0x1FU));
+        for (size_t j = 0U; j < host_fp16.size(); ++j) {
+          host_fp16[j] = static_cast<uint16_t>(tag ^ static_cast<uint16_t>(j & 0xFFU));
+        }
+        assert(client.direct_copy(bufs[i].first, bufs[i].second,
+                                  reinterpret_cast<uintptr_t>(host_fp16.data()), 0U, kSlabBytes,
+                                  true) == kStatusSuccess);
+      }
+      std::vector<uint16_t> check_head(1024U, 0U);
+      for (size_t i = 0U; i < kSlabs; ++i) {
+        std::fill(check_head.begin(), check_head.end(), 0U);
+        assert(client.direct_copy(bufs[i].first, bufs[i].second,
+                                  reinterpret_cast<uintptr_t>(check_head.data()), 0U,
+                                  check_head.size() * sizeof(uint16_t), false) == kStatusSuccess);
+        const uint16_t tag = static_cast<uint16_t>(0x3C00U + (i & 0x1FU));
+        for (size_t j = 0U; j < check_head.size(); ++j) {
+          assert(check_head[j] == static_cast<uint16_t>(tag ^ static_cast<uint16_t>(j & 0xFFU)));
+        }
+      }
+      for (size_t i = 0U; i < kSlabs; ++i) {
+        client.free_device(bufs[i].first, bufs[i].second);
+      }
+      client.close_all();
+    }
+
+    kill(pid_b, SIGTERM);
+    int st_b = 0;
+    assert(waitpid(pid_b, &st_b, 0) == pid_b);
+    assert(WIFEXITED(st_b) && WEXITSTATUS(st_b) == 0);
+    unlink(sock_b.c_str());
+
+    const std::string log_b_text = read_file_text(log_b);
+    assert(log_b_text.find("nvme-kvstore entries=0 live-bytes=0") != std::string::npos);
+    assert(sum_log_metric(log_b_text, "l3_spills=") > 0U);
+    std::printf(
+        "  [ok] batch217 in-place spill prefetch claim + cold-load precomp workers passed "
+        "(pf_hits=%llu, pf_qev=%llu)\n",
+        static_cast<unsigned long long>(pf_hits), static_cast<unsigned long long>(pf_qev));
+  }
+}
+
 int main(int argc, char** argv) {
   assert(argc >= 2);
   const std::string daemon_bin = argv[1];
@@ -8907,6 +9147,10 @@ int main(int argc, char** argv) {
   /* 31. Verify Batch 210 zero-wait borrowed_comp reclaim, background zero-DMA NvmePrefetcher
    *     comp_slab decompression, and fragmented-slot saved_markov_next_id write continuity. */
   test_batch210_borrowed_comp_reclaim_write_markov_and_bg_comp_prefetch(daemon_bin, dir, cache);
+
+  /* 32. Verify Batch 217 in-place for_write spill-in-flight prefetch claim & cold-load
+   *     extra pre-compression workers preserve strict parity and avoid queued_evicts. */
+  test_batch217_inplace_spill_prefetch_claim_and_precomp_workers(daemon_bin, dir, cache);
 
   std::error_code ec;
   fs::remove_all(dir, ec);

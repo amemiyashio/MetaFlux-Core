@@ -1248,8 +1248,8 @@ void NvmeSpiller::start(NvmeTierSupervisor* supervisor, std::uint64_t incarnatio
   incarnation_ = incarnation;
   session_id_ = session_id;
   max_slots_ = std::min<std::size_t>(max_slots, kMaxSlots);
-  max_active_writers_ =
-      parse_nvme_concurrency_env("METAFLUX_NVME_MAX_ACTIVE_WRITERS", kWorkerCount, kWorkerCount);
+  max_active_writers_ = parse_nvme_concurrency_env(
+      "METAFLUX_NVME_MAX_ACTIVE_WRITERS", kDefaultMaxDmaWriters, kDefaultMaxDmaWriters);
   max_queued_spill_bytes_ = parse_nvme_mib_env("METAFLUX_NVME_MAX_SPILL_MIB",
                                                default_max_queued_spill_bytes(), UINT64_C(1),
                                                UINT64_C(4096));
@@ -1264,7 +1264,12 @@ void NvmeSpiller::start(NvmeTierSupervisor* supervisor, std::uint64_t incarnatio
   dma_active_ = 0U;
   allowed_dma_writers_.store(max_active_writers_, std::memory_order_release);
   stop_ = false;
-  const std::size_t target_workers = std::min<std::size_t>(max_active_writers_, max_slots_);
+  const std::size_t extra_precomp =
+      (supervisor_->compress_enabled() && max_active_writers_ >= std::size_t{2U})
+          ? kExtraPrecompWorkers
+          : std::size_t{0U};
+  const std::size_t target_workers = std::min<std::size_t>(
+      std::min<std::size_t>(max_active_writers_ + extra_precomp, kWorkerCount), max_slots_);
   try {
     for (std::size_t w = 0U; w < target_workers; ++w) {
       workers_[w] = std::thread([this]() { worker_loop(); });
@@ -2785,7 +2790,17 @@ void NvmeSpiller::worker_loop() noexcept {
              (spill_waiter || critical_write_backlog))
                 ? max_active_writers_
                 : allowed_writers;
-        if (candidate < max_slots_ && writing < allowed_dispatch) {
+        const bool needs_inline_comp =
+            (candidate < max_slots_) && !slots_[candidate].precomp_ready &&
+            !slots_[candidate].precomp_attempted && supervisor_ != nullptr &&
+            supervisor_->compress_enabled();
+        const std::size_t precomp_slack =
+            (needs_inline_comp && allowed_dispatch >= std::size_t{2U} && !demand_read_waiter)
+                ? kExtraPrecompWorkers
+                : std::size_t{0U};
+        const std::size_t effective_dispatch =
+            std::min<std::size_t>(allowed_dispatch + precomp_slack, kWorkerCount);
+        if (candidate < max_slots_ && writing < effective_dispatch) {
           chosen = candidate;
           break;
         }
@@ -3377,6 +3392,7 @@ mf_shared_status_v1 Session::retire_completed_gpu_launches(bool wait_all) noexce
     }
     return MF_SHARED_SUCCESS;
   };
+  std::uint64_t last_done_ticket = 0U;
   while (!in_flight_launches_.empty()) {
     auto& front = in_flight_launches_.front();
     if (front.async_ticket != 0U) {
@@ -3403,15 +3419,20 @@ mf_shared_status_v1 Session::retire_completed_gpu_launches(bool wait_all) noexce
         if (!front.flushed) {
           break;
         }
-        bool done = false;
-        const mf_shared_status_v1 pst = runtime_session_.poll_launch(front.async_ticket, done);
-        if (pst != MF_SHARED_SUCCESS) {
-          front.completion.arguments[0] = static_cast<std::uint32_t>(pst);
+        if (last_done_ticket != 0U && front.async_ticket == last_done_ticket) {
           front.async_ticket = 0U;
-        } else if (!done) {
-          break;
         } else {
-          front.async_ticket = 0U;
+          bool done = false;
+          const mf_shared_status_v1 pst = runtime_session_.poll_launch(front.async_ticket, done);
+          if (pst != MF_SHARED_SUCCESS) {
+            front.completion.arguments[0] = static_cast<std::uint32_t>(pst);
+            front.async_ticket = 0U;
+          } else if (!done) {
+            break;
+          } else {
+            last_done_ticket = front.async_ticket;
+            front.async_ticket = 0U;
+          }
         }
       }
     }
@@ -6690,7 +6711,7 @@ mf_shared_status_v1 Session::ensure_object_resident(
       object.l3_markov_next_id = 0U;
       object.l3_markov_prev_id = 0U;
     }
-    if (object.memory_tier != MemoryTier::kL3Nvme || object.nvme_spill_in_flight) {
+    if (object.memory_tier != MemoryTier::kL3Nvme) {
       if (object.nvme_zero_backed) {
         object.nvme_zero_backed = false;
         object.nvme_spilled = false;
@@ -7090,10 +7111,9 @@ mf_shared_status_v1 Session::ensure_object_resident(
       if (pf_st == NvmePrefetcher::ClaimStatus::kReady) {
         pf_miss_streak_ = 0U;
         ++tier_stats_.l3_prefetch_hits;
-        if (l2_used_bytes_ + nvme_prefetcher_.reserved_bytes() + sz >
-            nvme_policy_.l2_budget_bytes) {
-          evict_l2_to_l3(sz, object.id);
-        }
+        // Reclaim/cancel object from NvmeSpiller BEFORE evict_l2_to_l3():
+        // frees spill queue capacity immediately (avoiding sp_wait_full stalls), cancels
+        // queued spills before a writer grabs them, and recycles comp_slab for the next spill!
         bool still_in_flight = false;
         bool wrote_ok = false;
         std::uint32_t stored_bytes = 0U;
@@ -7126,14 +7146,24 @@ mf_shared_status_v1 Session::ensure_object_resident(
             object.nvme_dirty = true;
           }
         }
+        if (l2_used_bytes_ + nvme_prefetcher_.reserved_bytes() + sz >
+            nvme_policy_.l2_budget_bytes) {
+          evict_l2_to_l3(sz, object.id);
+        }
         object.l2_host_slab = std::move(pf_entry.slab);
         object.device_buffer = std::move(pf_entry.device_buffer);
         object.memory_tier = MemoryTier::kL2ZeroCopy;
         object.tier_touch_count = 1U;
+        object.nvme_lazy_alloc = false;
         if (for_write) {
+          object.nvme_zero_backed = false;
           object.nvme_mutated_after_spill = true;
           object.l3_markov_next_id = 0U;
           object.l3_markov_prev_id = 0U;
+          if (!for_gpu_launch) {
+            object.nvme_gpu_transient = false;
+            object.nvme_in_place_updated = false;
+          }
         } else {
           object.nvme_discard_suppressed = false;
         }
@@ -7252,6 +7282,14 @@ mf_shared_status_v1 Session::ensure_object_resident(
         object.device_buffer = std::move(reclaimed_entry.device_buffer);
         object.memory_tier = MemoryTier::kL2ZeroCopy;
         object.tier_touch_count = 1U;
+        object.nvme_lazy_alloc = false;
+        if (for_write) {
+          object.nvme_zero_backed = false;
+          if (!for_gpu_launch) {
+            object.nvme_gpu_transient = false;
+            object.nvme_in_place_updated = false;
+          }
+        }
         object.nvme_spill_in_flight = borrowed;
         object.nvme_spill_stale = borrowed && for_write;
         if (!borrowed) {
@@ -7306,6 +7344,13 @@ mf_shared_status_v1 Session::ensure_object_resident(
         ++tier_stats_.l2_hits;
         if (for_write) {
           object.nvme_dirty = true;
+          object.nvme_lazy_alloc = false;
+          object.nvme_zero_backed = false;
+          if (!for_gpu_launch) {
+            object.nvme_gpu_transient = false;
+            object.nvme_in_place_updated = false;
+          }
+          invalidate_object_prefetch(object.id, obj_gen);
         }
         return MF_SHARED_SUCCESS;
       }
