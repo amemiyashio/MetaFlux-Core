@@ -101,7 +101,7 @@ if(
 endif()
 
 if(METAFLUX_BUILD_VROOT_MODEL)
-  add_subdirectory(linux-kernel-drivers)
+  add_subdirectory(kernel)
 endif()
 
 if(METAFLUX_BUILD_DAEMON)

@@ -1,4 +1,4 @@
-#include "metaflux/vroot/config_model.h"
+#include "metaflux/kernel/linux/vroot/config_model.h"
 #include "metaflux/vroot/generated_profile.h"
 
 #include <string.h>

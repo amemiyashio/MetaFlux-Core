@@ -22,6 +22,7 @@ add_custom_target(metaflux_vroot_profile DEPENDS "${MF_VROOT_PROFILE_HEADER}")
 
 add_library(metaflux_vroot_model STATIC src/config_model.c)
 add_library(MetaFlux::VrootModel ALIAS metaflux_vroot_model)
+add_library(MetaFlux::KernelLinuxVroot ALIAS metaflux_vroot_model)
 add_dependencies(metaflux_vroot_model metaflux_vroot_profile)
 
 target_include_directories(

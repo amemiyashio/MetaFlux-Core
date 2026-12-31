@@ -18,8 +18,8 @@
 #include <linux/vmalloc.h>
 #include <linux/wait.h>
 
-#include <metaflux/shared/device.h>
-#include <metaflux/uapi/transport.h>
+#include <metaflux/contracts/shared/device.h>
+#include <metaflux/contracts/driver/linux/transport.h>
 
 #define MF_CDEV_RING_CAPACITY UINT32_C(256)
 #define MF_CDEV_SUBMISSION_QUEUE_ID UINT64_C(1)

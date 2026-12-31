@@ -1,5 +1,8 @@
 set(METAFLUX_SOURCE_ROOTS
     contracts
+    kernel
+    os
+    platform
     runtime
     compiler
     adapters
@@ -9,7 +12,6 @@ set(METAFLUX_SOURCE_ROOTS
     tests
     tools
     transports
-    linux-kernel-drivers
 )
 
 set(METAFLUX_FORBIDDEN_LANGUAGE_SOURCES)

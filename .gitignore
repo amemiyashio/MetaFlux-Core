@@ -31,4 +31,4 @@ __pycache__/
 /linux-*/
 
 # Product drivers are tracked; their local Kbuild outputs are ignored inside.
-!/linux-kernel-drivers/
+!/kernel/linux/
