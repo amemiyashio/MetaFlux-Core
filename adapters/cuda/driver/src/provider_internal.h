@@ -603,7 +603,11 @@ mf_cuda_tls_state* mf_cuda_thread_state(uint32_t create);
 void mf_cuda_gate_lock(uint32_t* gate);
 void mf_cuda_gate_unlock(uint32_t* gate);
 CUresult mf_cuda_queue_lock(uint32_t create_thread_state);
+CUresult mf_cuda_queue_lock_with_tls(uint32_t create_thread_state, mf_cuda_tls_state** out_tls,
+                                     uint32_t* out_context_index,
+                                     uint32_t* out_context_generation);
 void mf_cuda_queue_unlock(void);
+void mf_cuda_queue_unlock_tls(mf_cuda_tls_state* state);
 void mf_cuda_lock(void);
 void mf_cuda_unlock(void);
 mf_shared_status_v1 mf_cuda_wait_deadline(uint64_t timeout_ns, uint64_t* out_deadline_ns);
@@ -634,6 +638,12 @@ void mf_cuda_argument_cache_hash_clear_locked(void);
 CUresult mf_cuda_argument_cache_release_locked(mf_cuda_argument_cache_scope scope, uint32_t index,
                                                uint32_t generation);
 int mf_cuda_argument_cache_is_empty_locked(void);
+CUresult mf_cuda_argument_cache_acquire_slot_locked(
+    const mf_cuda_add_argument_block* block, uint32_t context_index, uint32_t context_generation,
+    uint32_t module_index, uint32_t module_generation, uint32_t buffer_count,
+    const uint32_t memory_indices[MF_CUDA_LAUNCH_BUFFER_CAPACITY],
+    const uint32_t memory_generations[MF_CUDA_LAUNCH_BUFFER_CAPACITY], uint64_t* out_id,
+    uint64_t* out_generation, uint32_t* out_cached, uint32_t* out_slot);
 CUresult mf_cuda_argument_cache_acquire_locked(
     const mf_cuda_add_argument_block* block, uint32_t context_index, uint32_t context_generation,
     uint32_t module_index, uint32_t module_generation, uint32_t buffer_count,
@@ -666,12 +676,32 @@ CUresult mf_cuda_poll_locked(void);
 CUresult mf_cuda_drain_pending_below_locked(uint32_t target_count);
 CUresult mf_cuda_enqueue_locked(const mf_cuda_command* command, mf_cuda_pending* pending,
                                 uint64_t* out_request_id);
+#define MF_CUDA_LAUNCH_BATCH_MAX UINT32_C(64)
+
+typedef struct mf_cuda_batch_launch_item {
+  uint64_t module_remote_id;
+  uint64_t module_remote_gen;
+  uint64_t function_remote_id;
+  uint64_t arg_id;
+  uint64_t arg_gen;
+  uint32_t arg_cached;
+  uint32_t module_index;
+  uint32_t module_generation;
+  uint32_t buffer_count;
+  uint32_t memory_indices[MF_CUDA_LAUNCH_BUFFER_CAPACITY];
+  uint32_t memory_generations[MF_CUDA_LAUNCH_BUFFER_CAPACITY];
+} mf_cuda_batch_launch_item;
+
 CUresult mf_cuda_enqueue_launch_fast_locked(
     uint64_t module_remote_id, uint64_t module_remote_gen, uint64_t function_remote_id,
     uint64_t arg_id, uint64_t arg_gen, uint32_t arg_cached, uint32_t context_index,
     mf_cuda_object* context, uint32_t module_index, uint32_t module_generation,
     uint32_t stream_index, uint32_t stream_generation, uint32_t buffer_count,
     const uint32_t* memory_indices, const uint32_t* memory_generations, uint64_t* out_request_id);
+CUresult mf_cuda_enqueue_launch_batch_locked(
+    const mf_cuda_batch_launch_item* items, uint32_t item_count, uint32_t context_index,
+    mf_cuda_object* context, uint32_t stream_index, uint32_t stream_generation,
+    uint64_t* out_last_request_id);
 CUresult mf_cuda_drain_request_locked(uint64_t request_id, mf_client_completion_v1* out_completion,
                                       CUresult* out_completion_result);
 CUresult mf_cuda_submit_locked(const mf_cuda_command* command, mf_client_completion_v1* completion);
@@ -702,6 +732,8 @@ CUresult mf_cuda_lookup_token_same_device_locked(void* token, uint64_t tag, uint
                                                  const mf_cuda_object* context,
                                                  uint32_t* out_index, mf_cuda_object** out_object);
 CUresult mf_cuda_context_locked(CUcontext token, uint32_t* index, mf_cuda_object** context);
+CUresult mf_cuda_context_decoded_locked(uint32_t index, uint32_t generation,
+                                        mf_cuda_object** context);
 CUresult mf_cuda_current_locked(uint32_t* index, mf_cuda_object** context);
 CUresult mf_cuda_stream_scope_locked(uint32_t context_index, const mf_cuda_object* context,
                                      mf_cuda_object* stream_record, uint32_t per_thread_default,

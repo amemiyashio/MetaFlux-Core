@@ -279,9 +279,11 @@ static CUresult mf_cuda_dispatch_resolve_v1(const char* symbol, void** out_symbo
   *out_symbol = (void*)0;
   *out_vendor = UINT32_C(0);
   selected = atomic_load_explicit(&mf_cuda_dispatch_global.selected_runtime, memory_order_acquire);
-  if (selected == MF_CUDA_SELECTED_MANAGED_V1) {
-    return atomic_load_explicit(&mf_cuda_dispatch_global.owner_pid, memory_order_acquire) >
-                   (pid_t)0
+  if (__builtin_expect(selected == MF_CUDA_SELECTED_MANAGED_V1, 1)) {
+    return __builtin_expect(
+               atomic_load_explicit(&mf_cuda_dispatch_global.owner_pid, memory_order_acquire) >
+                   (pid_t)0,
+               1)
                ? CUDA_SUCCESS
                : CUDA_ERROR_DEINITIALIZED;
   }
