@@ -1,4 +1,3 @@
-add_subdirectory(execution)
 if(METAFLUX_BUILD_CLIENT_FASTPATH)
   add_subdirectory(client)
 endif()

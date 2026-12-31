@@ -192,12 +192,12 @@ option(METAFLUX_BUILD_GPU_BACKEND_PASSTHROUGH "Build the GPU passthrough backend
 option(METAFLUX_BUILD_VULKAN_BACKEND "Build the Vulkan capability/backend fixture" OFF)
 option(
   METAFLUX_BUILD_VULKAN_UNI_PLATFORM
-  "Build the universal high-performance Vulkan platform plugin (platform/vulkan-uni)"
+  "Build the universal high-performance Vulkan HAL plugin (hal/gpu/vulkan)"
   ${METAFLUX_BUILD_VULKAN_BACKEND}
 )
 if(METAFLUX_BUILD_VULKAN_BACKEND AND NOT METAFLUX_BUILD_VULKAN_UNI_PLATFORM)
   set(METAFLUX_BUILD_VULKAN_UNI_PLATFORM ON CACHE BOOL
-      "Build the universal high-performance Vulkan platform plugin (platform/vulkan-uni)" FORCE)
+      "Build the universal high-performance Vulkan HAL plugin (hal/gpu/vulkan)" FORCE)
 endif()
 option(
   METAFLUX_VULKAN_BACKEND_SHARED

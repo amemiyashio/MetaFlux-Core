@@ -139,7 +139,7 @@ metaflux_embed_kfd_kernels("${CMAKE_CURRENT_BINARY_DIR}/kfd-kernels-blob.h")
 add_executable(
   metaflux_kfd_driver_repair_bridge_test
   kfd_driver_repair_bridge_test.c
-  ${PROJECT_SOURCE_DIR}/platform/gpu/amd-kfd/bridge/src/bridge.c
+  ${PROJECT_SOURCE_DIR}/hal/gpu/amd-kfd/bridge/src/bridge.c
 )
 target_include_directories(
   metaflux_kfd_driver_repair_bridge_test
@@ -147,7 +147,7 @@ target_include_directories(
     ../src
     "${CMAKE_CURRENT_BINARY_DIR}"
     ${HSA_HEADER_DIR}
-    "${PROJECT_SOURCE_DIR}/platform/gpu/amd-kfd/bridge/include"
+    "${PROJECT_SOURCE_DIR}/hal/gpu/amd-kfd/bridge/include"
 )
 target_link_libraries(
   metaflux_kfd_driver_repair_bridge_test
