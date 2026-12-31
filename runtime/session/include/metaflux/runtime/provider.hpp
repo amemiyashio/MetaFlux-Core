@@ -1,8 +1,8 @@
 #pragma once
-#include "metaflux/backend/buffer.h"
-#include "metaflux/backend/launch.hpp"
-#include "metaflux/backend/power.h"
-#include "metaflux/shared/device.h"
+#include "metaflux/contracts/hal/buffer.h"
+#include "metaflux/contracts/hal/launch.hpp"
+#include "metaflux/contracts/hal/power.h"
+#include "metaflux/contracts/shared/device.h"
 #include <memory>
 #include <span>
 #include <stop_token>

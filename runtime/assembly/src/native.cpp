@@ -1,14 +1,14 @@
-#include "metaflux/compiler/kernel_ir.hpp"
+#include "metaflux/compiler/ir/kernel_ir.hpp"
 #include "metaflux/runtime/assembly.hpp"
-#include "metaflux/runtime/execution.h"
+#include "metaflux/hal/binding/execution.h"
 #if METAFLUX_RUNTIME_AMD
-#include "metaflux/compiler/compute.hpp"
-#include "metaflux/compute/amd/rdna3/worker.hpp"
-#include "metaflux/execution/amd/kfd/session.hpp"
+#include "metaflux/compiler/ir/compute.hpp"
+#include "metaflux/compute/engines/amd_rdna3/worker.hpp"
+#include "metaflux/hal/gpu/amd_kfd/session.hpp"
 #endif
 #if METAFLUX_RUNTIME_VULKAN
-#include "metaflux/backend/vulkan_lowering.hpp"
-#include "metaflux/backend/vulkan_worker.hpp"
+#include "metaflux/compiler/targets/vulkan/lowering.hpp"
+#include "metaflux/compute/engines/vulkan/worker.hpp"
 #endif
 #include <array>
 #include <cstddef>

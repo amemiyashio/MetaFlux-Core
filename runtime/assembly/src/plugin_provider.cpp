@@ -1,5 +1,5 @@
-#include "metaflux/backend/execution.h"
-#include "metaflux/compiler/kernel_ir.hpp"
+#include "metaflux/contracts/hal/execution.h"
+#include "metaflux/compiler/ir/kernel_ir.hpp"
 #include "metaflux/runtime/assembly.hpp"
 #include "metaflux/runtime/backend_plugin.hpp"
 

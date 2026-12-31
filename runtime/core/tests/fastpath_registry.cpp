@@ -1,4 +1,4 @@
-#include "metaflux/client/fastpath.h"
+#include "metaflux/runtime/client/fastpath.h"
 #include "metaflux/runtime/core.hpp"
 
 #include <array>

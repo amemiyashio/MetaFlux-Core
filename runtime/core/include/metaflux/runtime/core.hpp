@@ -4,7 +4,7 @@
 #include <cstdint>
 #include <span>
 
-#include "metaflux/shared/device.h"
+#include "metaflux/contracts/shared/device.h"
 
 namespace metaflux::runtime {
 

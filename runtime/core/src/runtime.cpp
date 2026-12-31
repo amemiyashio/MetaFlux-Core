@@ -1,6 +1,6 @@
 #include "metaflux/runtime/core.hpp"
 
-#include "metaflux/client/protocol.h"
+#include "metaflux/contracts/protocol/client.h"
 
 #include <atomic>
 #include <cstddef>

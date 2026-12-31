@@ -1,7 +1,7 @@
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
-#include "metaflux/compiler/kernel_ir.hpp"
+#include "metaflux/compiler/ir/kernel_ir.hpp"
 #include "metaflux/runtime/session.hpp"
 #include <array>
 #include <cassert>

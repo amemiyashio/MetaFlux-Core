@@ -1,6 +1,6 @@
 #include "metaflux/runtime/host_fixture.h"
 
-#include "metaflux/client/fastpath.h"
+#include "metaflux/runtime/client/fastpath.h"
 
 #include <array>
 #include <cstddef>

@@ -1,7 +1,7 @@
 #ifndef METAFLUX_RUNTIME_SESSION_HPP
 #define METAFLUX_RUNTIME_SESSION_HPP
 #include "metaflux/runtime/provider.hpp"
-#include "metaflux/shared/device.h"
+#include "metaflux/contracts/shared/device.h"
 #include <memory>
 #include <span>
 #include <stop_token>

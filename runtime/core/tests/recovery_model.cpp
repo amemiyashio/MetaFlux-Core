@@ -1,6 +1,6 @@
 #include "metaflux/runtime/recovery_model.hpp"
 
-#include "metaflux/shared/device.h"
+#include "metaflux/contracts/shared/device.h"
 
 #include <algorithm>
 #include <cstdint>

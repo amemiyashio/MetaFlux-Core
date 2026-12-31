@@ -1,7 +1,7 @@
-#include "metaflux/runtime/amd.h"
-#include "metaflux/compute/amd/rdna3/dispatch.h"
-#include "kfd_driver_bridge.h"
-#include "metaflux_queue.h"
+#include "metaflux/runtime/client/amd_direct.h"
+#include "metaflux/compute/kernels/amd_rdna3/dispatch.h"
+#include "metaflux/hal/gpu/amd_kfd/bridge.h"
+#include "metaflux/hal/binding/queue.h"
 #include "kfd-kernels-blob.h"
 
 const void* mf_runtime_amd_code(size_t* size) {

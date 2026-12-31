@@ -1,2 +1,7 @@
 metaflux_enforce_c_only_directory("${CMAKE_CURRENT_SOURCE_DIR}")
-add_subdirectory(fastpath)
+if(METAFLUX_BUILD_CLIENT_FASTPATH)
+  add_subdirectory(fastpath)
+endif()
+if(METAFLUX_BUILD_LLAMA_BACKEND OR METAFLUX_BUILD_RDNA3_COMPUTE_DISPATCH OR METAFLUX_BUILD_CUDA_DRIVER_PROVIDER)
+  add_subdirectory(amd-direct)
+endif()

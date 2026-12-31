@@ -3,8 +3,8 @@
 
 #include <stdint.h>
 
-#include "metaflux/client/protocol.h"
-#include "metaflux/shared/device.h"
+#include "metaflux/contracts/protocol/client.h"
+#include "metaflux/contracts/shared/device.h"
 
 #ifdef __cplusplus
 extern "C" {
