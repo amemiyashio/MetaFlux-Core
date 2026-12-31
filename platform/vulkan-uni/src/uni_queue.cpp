@@ -129,7 +129,6 @@ inline void mark_bloom_u64(std::array<std::uint64_t, 4>& bloom, std::uint64_t bu
   std::array<VkWriteDescriptorSet, kMaxSsboBindings> changed_writes;
   std::uint32_t changed_count = 0U;
   for (std::uint32_t j = 0U; j < ssbo_count; ++j) {
-    mark_bloom_u64(used_buf_bloom, ssbo_bindings[j].vk_buffer);
     VkBuffer buf_h = VK_NULL_HANDLE;
     std::memcpy(&buf_h, &ssbo_bindings[j].vk_buffer, sizeof(buf_h));
     const VkDescriptorBufferInfo info{buf_h, ssbo_bindings[j].offset, ssbo_bindings[j].range};
@@ -140,6 +139,7 @@ inline void mark_bloom_u64(std::array<std::uint64_t, 4>& bloom, std::uint64_t bu
         continue;
       }
     }
+    mark_bloom_u64(used_buf_bloom, ssbo_bindings[j].vk_buffer);
     cached_infos[j] = info;
     cached_mask |= bit;
     changed_writes[changed_count++] = VkWriteDescriptorSet{
