@@ -1,6 +1,6 @@
-#include "metaflux/backend/vulkan_target.hpp"
+#include "metaflux/contracts/hal/vulkan_target.hpp"
 
-#include "metaflux/backend/vulkan_arguments.h"
+#include "metaflux/contracts/hal/vulkan_arguments.h"
 
 #include <algorithm>
 #include <cstddef>

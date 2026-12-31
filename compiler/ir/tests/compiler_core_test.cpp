@@ -1,6 +1,6 @@
-#include "metaflux/compiler/cache.hpp"
-#include "metaflux/compiler/kernel_ir.hpp"
-#include "metaflux/compiler/reference.hpp"
+#include "metaflux/compiler/ir/cache.hpp"
+#include "metaflux/compiler/ir/kernel_ir.hpp"
+#include "metaflux/compiler/ir/reference.hpp"
 
 #include <array>
 #include <cstdint>

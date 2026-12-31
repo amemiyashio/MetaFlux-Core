@@ -1,5 +1,5 @@
 if(METAFLUX_BUILD_COMPILER)
-  add_subdirectory(core)
+  add_subdirectory(ir)
 endif()
 metaflux_add_component(
   ID compiler.frontends.ptx ROLE compiler-frontend

@@ -1,4 +1,4 @@
-#include "metaflux/compiler/cache.hpp"
+#include "metaflux/compiler/ir/cache.hpp"
 
 #include <algorithm>
 #include <array>

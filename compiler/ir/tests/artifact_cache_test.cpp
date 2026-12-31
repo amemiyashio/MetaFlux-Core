@@ -1,10 +1,10 @@
-#include "metaflux/compiler/artifact_cache.hpp"
-#include "metaflux/compiler/cache.hpp"
-#include "metaflux/compiler/io_executor.hpp"
-#include "metaflux/compiler/kernel_ir.hpp"
-#include "metaflux/compiler/perf_cache.hpp"
-#include "metaflux/compiler/precompiler.hpp"
-#include "metaflux/compiler/relocatable_key.hpp"
+#include "metaflux/compiler/ir/artifact_cache.hpp"
+#include "metaflux/compiler/ir/cache.hpp"
+#include "metaflux/compiler/ir/io_executor.hpp"
+#include "metaflux/compiler/ir/kernel_ir.hpp"
+#include "metaflux/compiler/ir/perf_cache.hpp"
+#include "metaflux/compiler/ir/precompiler.hpp"
+#include "metaflux/compiler/ir/relocatable_key.hpp"
 
 #include <algorithm>
 #include <array>

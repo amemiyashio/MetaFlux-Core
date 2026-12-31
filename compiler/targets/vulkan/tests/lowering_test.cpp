@@ -1,4 +1,4 @@
-#include "metaflux/backend/vulkan_lowering.hpp"
+#include "metaflux/compiler/targets/vulkan/lowering.hpp"
 
 #include <algorithm>
 #include <array>

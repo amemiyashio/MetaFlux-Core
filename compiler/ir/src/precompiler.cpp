@@ -1,4 +1,4 @@
-#include "metaflux/compiler/precompiler.hpp"
+#include "metaflux/compiler/ir/precompiler.hpp"
 
 #include <algorithm>
 #include <atomic>

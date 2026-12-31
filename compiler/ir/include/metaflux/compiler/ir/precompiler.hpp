@@ -1,7 +1,7 @@
 #ifndef METAFLUX_COMPILER_PRECOMPILER_HPP
 #define METAFLUX_COMPILER_PRECOMPILER_HPP
 
-#include "metaflux/compiler/artifact_cache.hpp"
+#include "metaflux/compiler/ir/artifact_cache.hpp"
 
 #include <cstddef>
 #include <cstdint>

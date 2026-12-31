@@ -1,4 +1,4 @@
-#include "metaflux/compiler/core.hpp"
+#include "metaflux/compiler/ir/core.hpp"
 
 namespace metaflux::compiler {
 

@@ -1,8 +1,8 @@
-#include "metaflux/backend/cpu/compiled_kernel.hpp"
-#include "metaflux/backend/cpu/compiler.hpp"
-#include "metaflux/backend/cpu/executor.hpp"
-#include "metaflux/compiler/kernel_ir.hpp"
-#include "metaflux/compiler/ptx_frontend.hpp"
+#include "metaflux/hal/cpu/compiled_kernel.hpp"
+#include "metaflux/compiler/targets/cpu/compiler.hpp"
+#include "metaflux/hal/cpu/executor.hpp"
+#include "metaflux/compiler/ir/kernel_ir.hpp"
+#include "metaflux/compiler/frontends/ptx.hpp"
 
 #include <algorithm>
 #include <array>

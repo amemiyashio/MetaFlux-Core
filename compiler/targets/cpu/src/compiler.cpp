@@ -1,5 +1,5 @@
-#include "metaflux/backend/cpu/compiler.hpp"
-#include "metaflux/backend/cpu/compiled_kernel.hpp"
+#include "metaflux/compiler/targets/cpu/compiler.hpp"
+#include "metaflux/hal/cpu/compiled_kernel.hpp"
 
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/IR/BuiltinOps.h"

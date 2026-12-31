@@ -1,4 +1,4 @@
-#include "metaflux/compiler/reference.hpp"
+#include "metaflux/compiler/ir/reference.hpp"
 
 #include <cstddef>
 #include <limits>

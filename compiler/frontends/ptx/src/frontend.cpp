@@ -1,6 +1,6 @@
-#include "metaflux/compiler/ptx_frontend.hpp"
+#include "metaflux/compiler/frontends/ptx.hpp"
 
-#include "metaflux/compiler/core.hpp"
+#include "metaflux/compiler/ir/core.hpp"
 
 namespace metaflux::compiler::ptx {
 

@@ -1,4 +1,4 @@
-#include "metaflux/compiler/compute.hpp"
+#include "metaflux/compiler/ir/compute.hpp"
 #include <array>
 namespace metaflux::compiler {
 std::optional<mf_compute_semantic_v1> recognize_compute(const Kernel& kernel) {

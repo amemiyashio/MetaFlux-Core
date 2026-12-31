@@ -1,6 +1,6 @@
-#include "metaflux/compiler/relocatable_key.hpp"
+#include "metaflux/compiler/ir/relocatable_key.hpp"
 
-#include "metaflux/compiler/cache.hpp"
+#include "metaflux/compiler/ir/cache.hpp"
 
 #include <algorithm>
 #include <cctype>

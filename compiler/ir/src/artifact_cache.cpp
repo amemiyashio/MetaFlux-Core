@@ -1,7 +1,7 @@
-#include "metaflux/compiler/artifact_cache.hpp"
+#include "metaflux/compiler/ir/artifact_cache.hpp"
 
-#include "metaflux/compiler/cache.hpp"
-#include "metaflux/compiler/io_executor.hpp"
+#include "metaflux/compiler/ir/cache.hpp"
+#include "metaflux/compiler/ir/io_executor.hpp"
 
 #include <algorithm>
 #include <array>

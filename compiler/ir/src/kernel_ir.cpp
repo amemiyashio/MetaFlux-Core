@@ -1,4 +1,4 @@
-#include "metaflux/compiler/kernel_ir.hpp"
+#include "metaflux/compiler/ir/kernel_ir.hpp"
 
 #include <algorithm>
 #include <cctype>

@@ -11,6 +11,7 @@ add_library(
   src/reference.cpp
 )
 add_library(MetaFlux::CompilerCore ALIAS metaflux_compiler_core)
+add_library(MetaFlux::CompilerIr ALIAS metaflux_compiler_core)
 target_link_libraries(metaflux_compiler_core PUBLIC MetaFlux::OperatorContract)
 
 target_include_directories(
@@ -31,6 +32,4 @@ metaflux_register_component_graph_entry(
   CXX
 )
 
-if(BUILD_TESTING AND METAFLUX_BUILD_TESTS)
-  add_subdirectory(tests)
-endif()
+# Cross-layer tests registered via compiler/tests.cmake after compute/runtime.

@@ -1,6 +1,6 @@
 #ifndef METAFLUX_COMPILER_COMPUTE_HPP
 #define METAFLUX_COMPILER_COMPUTE_HPP
-#include "metaflux/compiler/kernel_ir.hpp"
+#include "metaflux/compiler/ir/kernel_ir.hpp"
 #include "metaflux/contracts/operator/semantic.h"
 #include <optional>
 namespace metaflux::compiler {
