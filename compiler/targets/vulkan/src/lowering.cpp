@@ -2819,6 +2819,12 @@ enum class GeneralStructuredKind {
   bool_reduce_lds,
   unary_pred,
   cast_u8_num,
+  argmax_min_lds,
+  strided_copy_v2,
+  index_put_scatter,
+  logcumsumexp_lds,
+  diag_tri_repeat,
+  rng_philox,
   fused_adam,
   rnn_cell,
   cdist,
@@ -4384,6 +4390,84 @@ GeneralStructuredKind classify_general_structured_kernel(const compiler::Kernel&
     }
     return kernel.name == "metaflux_general_cast_u8_num" ? GeneralStructuredKind::cast_u8_num
                                                          : GeneralStructuredKind::unary_pred;
+  }
+  if (kernel.name == "metaflux_general_argmax_min_lds" && kernel.parameters.size() == 11U) {
+    for (std::size_t i = 0U; i < 4U; ++i) {
+      if (kernel.parameters[i].kind != ParameterKind::BufferU32) {
+        return GeneralStructuredKind::none;
+      }
+    }
+    for (std::size_t i = 4U; i < 11U; ++i) {
+      if (kernel.parameters[i].kind != ParameterKind::ScalarU32) {
+        return GeneralStructuredKind::none;
+      }
+    }
+    return GeneralStructuredKind::argmax_min_lds;
+  }
+  if (kernel.name == "metaflux_general_strided_copy_v2" && kernel.parameters.size() == 16U) {
+    for (std::size_t i = 0U; i < 2U; ++i) {
+      if (kernel.parameters[i].kind != ParameterKind::BufferU32) {
+        return GeneralStructuredKind::none;
+      }
+    }
+    for (std::size_t i = 2U; i < 16U; ++i) {
+      if (kernel.parameters[i].kind != ParameterKind::ScalarU32) {
+        return GeneralStructuredKind::none;
+      }
+    }
+    return GeneralStructuredKind::strided_copy_v2;
+  }
+  if (kernel.name == "metaflux_general_index_put_scatter" && kernel.parameters.size() == 16U) {
+    for (std::size_t i = 0U; i < 4U; ++i) {
+      if (kernel.parameters[i].kind != ParameterKind::BufferU32) {
+        return GeneralStructuredKind::none;
+      }
+    }
+    for (std::size_t i = 4U; i < 16U; ++i) {
+      if (kernel.parameters[i].kind != ParameterKind::ScalarU32) {
+        return GeneralStructuredKind::none;
+      }
+    }
+    return GeneralStructuredKind::index_put_scatter;
+  }
+  if (kernel.name == "metaflux_general_logcumsumexp_lds" && kernel.parameters.size() == 10U) {
+    for (std::size_t i = 0U; i < 3U; ++i) {
+      if (kernel.parameters[i].kind != ParameterKind::BufferU32) {
+        return GeneralStructuredKind::none;
+      }
+    }
+    for (std::size_t i = 3U; i < 10U; ++i) {
+      if (kernel.parameters[i].kind != ParameterKind::ScalarU32) {
+        return GeneralStructuredKind::none;
+      }
+    }
+    return GeneralStructuredKind::logcumsumexp_lds;
+  }
+  if (kernel.name == "metaflux_general_diag_tri_repeat" && kernel.parameters.size() == 10U) {
+    for (std::size_t i = 0U; i < 2U; ++i) {
+      if (kernel.parameters[i].kind != ParameterKind::BufferU32) {
+        return GeneralStructuredKind::none;
+      }
+    }
+    for (std::size_t i = 2U; i < 10U; ++i) {
+      if (kernel.parameters[i].kind != ParameterKind::ScalarU32) {
+        return GeneralStructuredKind::none;
+      }
+    }
+    return GeneralStructuredKind::diag_tri_repeat;
+  }
+  if (kernel.name == "metaflux_general_rng_philox" && kernel.parameters.size() == 15U) {
+    for (std::size_t i = 0U; i < 4U; ++i) {
+      if (kernel.parameters[i].kind != ParameterKind::BufferU32) {
+        return GeneralStructuredKind::none;
+      }
+    }
+    for (std::size_t i = 4U; i < 15U; ++i) {
+      if (kernel.parameters[i].kind != ParameterKind::ScalarU32) {
+        return GeneralStructuredKind::none;
+      }
+    }
+    return GeneralStructuredKind::rng_philox;
   }
   if ((kernel.name == "metaflux_general_fused_adam" ||
        kernel.name == "metaflux_general_fused_adam_bda") &&
@@ -47365,6 +47449,7 @@ void emit_compact_dw7_halo3_right(std::ostringstream& out, const std::string& ta
 #include "b212_specializations.hpp"
 #include "b213_specializations.hpp"
 #include "b214_specializations.hpp"
+#include "b215_specializations.hpp"
 
 std::string build_general_maxpool2d_3x3s2_spirv_mlir(const compiler::Kernel& kernel, bool is_bwd) {
   // Compact 7-param MaxPool2d 3x3 s=2 p=1 d=1 fwd/bwd (0 B LDS, 0 atomics, no loops):
@@ -111306,6 +111391,28 @@ LoweringResult emit_general_structured_spirv(const compiler::Kernel& kernel,
   const bool direct_cast_u8_num =
       kind == GeneralStructuredKind::cast_u8_num &&
       workgroup_size[0] == 128U && workgroup_size[1] == 1U && workgroup_size[2] == 1U;
+  const bool direct_embedding =
+      (kind == GeneralStructuredKind::embedding_f32 ||
+       kind == GeneralStructuredKind::embedding_f16) &&
+      workgroup_size[0] == 128U && workgroup_size[1] == 1U && workgroup_size[2] == 1U;
+  const bool direct_argmax_min_lds =
+      kind == GeneralStructuredKind::argmax_min_lds &&
+      workgroup_size[0] == 128U && workgroup_size[1] == 1U && workgroup_size[2] == 1U;
+  const bool direct_strided_copy_v2 =
+      kind == GeneralStructuredKind::strided_copy_v2 &&
+      workgroup_size[0] == 128U && workgroup_size[1] == 1U && workgroup_size[2] == 1U;
+  const bool direct_index_put_scatter =
+      kind == GeneralStructuredKind::index_put_scatter &&
+      workgroup_size[0] == 128U && workgroup_size[1] == 1U && workgroup_size[2] == 1U;
+  const bool direct_logcumsumexp_lds =
+      kind == GeneralStructuredKind::logcumsumexp_lds &&
+      workgroup_size[0] == 128U && workgroup_size[1] == 1U && workgroup_size[2] == 1U;
+  const bool direct_diag_tri_repeat =
+      kind == GeneralStructuredKind::diag_tri_repeat &&
+      workgroup_size[0] == 128U && workgroup_size[1] == 1U && workgroup_size[2] == 1U;
+  const bool direct_rng_philox =
+      kind == GeneralStructuredKind::rng_philox &&
+      workgroup_size[0] == 128U && workgroup_size[1] == 1U && workgroup_size[2] == 1U;
   const bool direct_lpnorm_f32 =
       kind == GeneralStructuredKind::lpnorm_f32 &&
       workgroup_size[0] == 128U && workgroup_size[1] == 1U && workgroup_size[2] == 1U;
@@ -111495,6 +111602,9 @@ LoweringResult emit_general_structured_spirv(const compiler::Kernel& kernel,
       direct_col2im_3x3s1 || direct_avgpool2d_s2_fwd || direct_avgpool2d_s2_bwd ||
       direct_radix_sort_lds || direct_logical_bitwise || direct_nan_to_num ||
       direct_bool_reduce_lds || direct_unary_pred || direct_cast_u8_num ||
+      direct_embedding || direct_argmax_min_lds || direct_strided_copy_v2 ||
+      direct_index_put_scatter || direct_logcumsumexp_lds || direct_diag_tri_repeat ||
+      direct_rng_philox ||
       direct_lpnorm_f32 ||
       direct_reduce_fused ||
       direct_fused_adam || direct_bwd_elem || direct_norm || direct_norm_d1024 ||
@@ -111510,7 +111620,21 @@ LoweringResult emit_general_structured_spirv(const compiler::Kernel& kernel,
       direct_cusolver_dense_f32 ||
       direct_cufft_f32) {
     const auto source =
-        direct_radix_sort_lds
+        direct_embedding
+            ? build_b215_embedding_spirv_mlir(kernel, kind == GeneralStructuredKind::embedding_f16)
+            : direct_argmax_min_lds
+                  ? build_b215_argmax_min_lds_spirv_mlir(kernel)
+                  : direct_strided_copy_v2
+                        ? build_b215_strided_copy_v2_spirv_mlir(kernel)
+                        : direct_index_put_scatter
+                              ? build_b215_index_put_scatter_spirv_mlir(kernel)
+                              : direct_logcumsumexp_lds
+                                    ? build_b215_logcumsumexp_lds_spirv_mlir(kernel)
+                                    : direct_diag_tri_repeat
+                                          ? build_b215_diag_tri_repeat_spirv_mlir(kernel)
+                                          : direct_rng_philox
+                                                ? build_b215_rng_philox_spirv_mlir(kernel)
+                                                : direct_radix_sort_lds
             ? build_b214_radix_sort_lds_spirv_mlir(kernel)
             : direct_logical_bitwise
                   ? build_b214_logical_bitwise_spirv_mlir(kernel)
@@ -111895,7 +112019,7 @@ LoweringResult emit_general_structured_spirv(const compiler::Kernel& kernel,
           direct_maxpool1d_fwd || direct_nonzero_lds || direct_masked_select_lds ||
           direct_kth_radix_lds ||
           direct_rng || direct_topk || direct_sort_kv_lds || direct_cummax_lds ||
-          direct_radix_sort_lds ||
+          direct_radix_sort_lds || direct_argmax_min_lds || direct_rng_philox ||
           direct_nll_loss || direct_norm_bwd ||
           direct_amp_gradscaler_f32 || direct_add_inplace_cast_16b || direct_add_cast_16b) {
         module->reflection.argument_roles[1] = kBindingRoleWrite;
