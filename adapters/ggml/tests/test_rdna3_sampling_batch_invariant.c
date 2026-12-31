@@ -8,10 +8,10 @@
  *      - 1-way vs 7-way vs 16-way vs 64-way vs reversed-64-way invariance
  *      - p == q 100% accept + 4096-position lossless marginal distribution verification
  */
-#include "metaflux/compute/amd/rdna3/dispatch.h"
-#include "metaflux/runtime/amd.h"
-#include "kfd_driver_bridge.h"
-#include "metaflux_queue.h"
+#include "metaflux/compute/kernels/amd_rdna3/dispatch.h"
+#include "metaflux/runtime/client/amd_direct.h"
+#include "metaflux/hal/gpu/amd_kfd/bridge.h"
+#include "metaflux/hal/binding/queue.h"
 
 #include <assert.h>
 #include <math.h>

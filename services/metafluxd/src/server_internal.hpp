@@ -9,17 +9,17 @@
 #include "metaflux/storage/tiering/nvme_spiller.hpp"
 #include "metaflux/storage/tiering/slab_pool.hpp"
 
-#include "metaflux/backend/cpu.h"
-#include "metaflux/backend/slot_table.hpp"
-#include "metaflux/client/fastpath.h"
-#include "metaflux/compiler/kernel_ir.hpp"
-#include "metaflux/compiler/ptx_frontend.hpp"
+#include "metaflux/hal/cpu.h"
+#include "metaflux/contracts/hal/slot_table.hpp"
+#include "metaflux/runtime/client/fastpath.h"
+#include "metaflux/compiler/ir/kernel_ir.hpp"
+#include "metaflux/compiler/frontends/ptx.hpp"
 #include "metaflux/runtime/assembly.hpp"
 #include "metaflux/runtime/core.hpp"
 #include "metaflux/runtime/lifecycle_dispatch.hpp"
 #include "metaflux/runtime/session.hpp"
 #include "metaflux/transport/cdev_worker.hpp"
-#include "metaflux/uapi/transport.h"
+#include "metaflux/contracts/driver/linux/transport.h"
 
 #include <algorithm>
 #include <array>
@@ -72,7 +72,7 @@
 #endif
 
 #if METAFLUX_DAEMON_VULKAN_EXECUTION
-#include "metaflux/backend/vulkan_worker.hpp"
+#include "metaflux/compute/engines/vulkan/worker.hpp"
 #endif
 
 namespace metaflux::service {

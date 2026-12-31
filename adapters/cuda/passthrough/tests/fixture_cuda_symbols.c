@@ -1,5 +1,5 @@
 #define METAFLUX_CUDA_ABI_INTERNAL 1
-#include "metaflux/cuda/abi.h"
+#include "metaflux/adapters/cuda/driver/abi.h"
 
 extern void mf_fixture_cuda_record_call(const char* name);
 

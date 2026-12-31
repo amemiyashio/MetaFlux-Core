@@ -1,5 +1,5 @@
-#include "metaflux/backend/api.h"
-#include "metaflux/compute/vulkan_uni/dispatcher.hpp"
+#include "metaflux/contracts/hal/api.h"
+#include "metaflux/compute/kernels/vulkan/dispatcher.hpp"
 
 #include <dlfcn.h>
 

@@ -13,12 +13,12 @@
  * throughput only. A placement mode is adopted only when strictly better
  * across repeated interleaved rounds - equivalent variants are dropped.
  */
-#include "metaflux/backend/amdgpu_rdna3_kfd_direct/device.hpp"
-#include "metaflux/backend/amdgpu_rdna3_kfd_direct/fence.hpp"
-#include "metaflux/backend/amdgpu_rdna3_kfd_direct/kernel.hpp"
-#include "metaflux/backend/amdgpu_rdna3_kfd_direct/memory.hpp"
-#include "metaflux/backend/amdgpu_rdna3_kfd_direct/queue.hpp"
-#include "metaflux/backend/amdgpu_rdna3_kfd_direct/types.hpp"
+#include "metaflux/hal/gpu/amd_kfd/device.hpp"
+#include "metaflux/hal/gpu/amd_kfd/fence.hpp"
+#include "metaflux/hal/gpu/amd_kfd/kernel.hpp"
+#include "metaflux/hal/gpu/amd_kfd/memory.hpp"
+#include "metaflux/hal/gpu/amd_kfd/queue.hpp"
+#include "metaflux/hal/gpu/amd_kfd/types.hpp"
 #include "dpm_guard.hpp"
 #include "../common/power_telemetry.hpp"
 

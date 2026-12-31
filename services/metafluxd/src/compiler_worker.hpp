@@ -1,8 +1,8 @@
 #ifndef METAFLUX_SERVICE_COMPILER_WORKER_HPP
 #define METAFLUX_SERVICE_COMPILER_WORKER_HPP
 
-#include "metaflux/backend/cpu/compiler.hpp"
-#include "metaflux/compiler/kernel_ir.hpp"
+#include "metaflux/compiler/targets/cpu/compiler.hpp"
+#include "metaflux/compiler/ir/kernel_ir.hpp"
 
 #include <chrono>
 #include <cstdint>

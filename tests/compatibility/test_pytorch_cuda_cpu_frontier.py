@@ -304,35 +304,35 @@ class CpuFrontierEvidenceTests(unittest.TestCase):
                 next(entry for entry in corpus["cases"] if entry["id"] == "matmul-f32")
             ),
             frontier.ROOT
-            / "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/matmul-f32.ptx",
+            / "adapters/cuda/driver/profiles/pytorch-cuda-v1/matmul-f32.ptx",
         )
         self.assertEqual(
             frontier.compiled_ptx(
                 next(entry for entry in corpus["cases"] if entry["id"] == "matmul-rect-f32")
             ),
             frontier.ROOT
-            / "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/matmul-rect-f32.ptx",
+            / "adapters/cuda/driver/profiles/pytorch-cuda-v1/matmul-rect-f32.ptx",
         )
         self.assertEqual(
             frontier.compiled_ptx(
                 next(entry for entry in corpus["cases"] if entry["id"] == "linear-no-bias-f32")
             ),
             frontier.ROOT
-            / "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/linear-f32.ptx",
+            / "adapters/cuda/driver/profiles/pytorch-cuda-v1/linear-f32.ptx",
         )
         self.assertEqual(
             frontier.compiled_ptx(
                 next(entry for entry in corpus["cases"] if entry["id"] == "addmm-f32")
             ),
             frontier.ROOT
-            / "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/addmm-f32.ptx",
+            / "adapters/cuda/driver/profiles/pytorch-cuda-v1/addmm-f32.ptx",
         )
         self.assertEqual(
             frontier.compiled_ptx(
                 next(entry for entry in corpus["cases"] if entry["id"] == "linear-bias-f32")
             ),
             frontier.ROOT
-            / "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/linear-bias-f32.ptx",
+            / "adapters/cuda/driver/profiles/pytorch-cuda-v1/linear-bias-f32.ptx",
         )
         self.assertEqual(corpus["cases"][-37]["id"], "clamp-min-negative-f32")
         self.assertEqual(len(corpus["gaps"]), 0)
@@ -357,13 +357,13 @@ class CpuFrontierEvidenceTests(unittest.TestCase):
                     next(entry for entry in corpus["cases"] if entry["id"] == case_id)
                 ),
                 frontier.ROOT
-                / f"adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/{case_id}.ptx",
+                / f"adapters/cuda/driver/profiles/pytorch-cuda-v1/{case_id}.ptx",
             )
         sqrt = next(entry for entry in compiled_entries if entry["id"] == "sqrt-f32")
         self.assertEqual(
             frontier.compiled_ptx(sqrt),
             frontier.ROOT
-            / "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/sqrt-f32.ptx",
+            / "adapters/cuda/driver/profiles/pytorch-cuda-v1/sqrt-f32.ptx",
         )
 
     def test_transformer_operator_oracles_match_scalar_reference(self) -> None:

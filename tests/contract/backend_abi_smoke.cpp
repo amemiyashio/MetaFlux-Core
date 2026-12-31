@@ -1,4 +1,4 @@
-#include "metaflux/backend/cpu.h"
+#include "metaflux/hal/cpu.h"
 
 #include <array>
 #include <cstddef>

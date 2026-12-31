@@ -1,8 +1,8 @@
 #ifndef METAFLUX_CUBLAS_INTERNAL_H
 #define METAFLUX_CUBLAS_INTERNAL_H
 
-#include "metaflux/cublas/abi.h"
-#include "metaflux/cublas/provider.h"
+#include "metaflux/adapters/cuda/cublas/abi.h"
+#include "metaflux/adapters/cuda/cublas/provider.h"
 
 #include <pthread.h>
 #include <stddef.h>

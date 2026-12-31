@@ -21,10 +21,10 @@
 
 #include <vulkan/vulkan.h>
 
-#include "metaflux/backend/vulkan.h"
+#include "metaflux/contracts/hal/vulkan.h"
 
-#include "metaflux/backend/vulkan_lowering.hpp"
-#include "metaflux/compiler/kernel_ir.hpp"
+#include "metaflux/compiler/targets/vulkan/lowering.hpp"
+#include "metaflux/compiler/ir/kernel_ir.hpp"
 
 #include <algorithm>
 #include <array>

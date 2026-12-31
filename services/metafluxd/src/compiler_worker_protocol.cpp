@@ -1,6 +1,6 @@
 #include "compiler_worker_protocol.hpp"
 
-#include "metaflux/compiler/cache.hpp"
+#include "metaflux/compiler/ir/cache.hpp"
 
 #include <algorithm>
 #include <array>

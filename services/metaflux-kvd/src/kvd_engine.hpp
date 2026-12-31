@@ -5,8 +5,8 @@
 #include <string_view>
 #include <vector>
 
-#include "metaflux/contracts/kvtier/kvtier.h"
-#include "metaflux/transports/kvstore.h"
+#include "metaflux/contracts/storage/storage.h"
+#include "metaflux/storage/kvstore/kvstore.h"
 
 namespace metaflux::kvd {
 

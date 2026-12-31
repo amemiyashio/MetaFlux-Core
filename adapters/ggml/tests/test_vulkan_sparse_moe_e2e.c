@@ -16,11 +16,11 @@
 #include <time.h>
 #include <unistd.h>
 
-#include "metaflux/compute/vulkan_uni/direct_dispatch.h"
-#include "metaflux/transports/kv_pager.h"
-#include "metaflux/transports/kv_sparse_router.h"
-#include "metaflux/transports/moe_tier.h"
-#include "metaflux/transports/nvme_selfcheck.h"
+#include "metaflux/compute/kernels/vulkan/direct_dispatch.h"
+#include "metaflux/storage/kvstore/kv_pager.h"
+#include "metaflux/storage/kvstore/kv_sparse_router.h"
+#include "metaflux/storage/kvstore/moe_tier.h"
+#include "metaflux/storage/blockio/nvme_selfcheck.h"
 
 static int vk_gpu_reg(void* ctx, const void* ptr, size_t bytes,
                       uint64_t* out_va) {

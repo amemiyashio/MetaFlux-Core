@@ -2,7 +2,7 @@
 
 #include "../common/bench.h"
 #include "../../tests/performance/milestone_0_1_0_0_ring_audit.h"
-#include "metaflux/client/fastpath.h"
+#include "metaflux/runtime/client/fastpath.h"
 
 #include <stdint.h>
 #include <stdio.h>

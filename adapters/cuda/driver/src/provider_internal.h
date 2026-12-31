@@ -11,10 +11,10 @@
 #define METAFLUX_CUDA_ABI_INTERNAL 1
 #endif
 
-#include "metaflux/cuda/provider.h"
+#include "metaflux/adapters/cuda/driver/provider.h"
 
-#include "metaflux/client/fastpath.h"
-#include "metaflux/client/protocol.h"
+#include "metaflux/runtime/client/fastpath.h"
+#include "metaflux/contracts/protocol/client.h"
 #ifndef METAFLUX_PROVIDER_CDEV
 #define METAFLUX_PROVIDER_CDEV 0
 #endif

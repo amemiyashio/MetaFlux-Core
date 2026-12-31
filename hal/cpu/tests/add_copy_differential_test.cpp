@@ -1,8 +1,8 @@
 #include "metaflux/hal/cpu/interpreter.hpp"
-#include "metaflux/compiler/cache.hpp"
-#include "metaflux/compiler/kernel_ir.hpp"
-#include "metaflux/compiler/ptx_frontend.hpp"
-#include "metaflux/compiler/reference.hpp"
+#include "metaflux/compiler/ir/cache.hpp"
+#include "metaflux/compiler/ir/kernel_ir.hpp"
+#include "metaflux/compiler/frontends/ptx.hpp"
+#include "metaflux/compiler/ir/reference.hpp"
 
 #include <algorithm>
 #include <cstddef>

@@ -1,5 +1,5 @@
-#include "metaflux/cublas/abi.h"
-#include "metaflux/cublas/provider.h"
+#include "metaflux/adapters/cuda/cublas/abi.h"
+#include "metaflux/adapters/cuda/cublas/provider.h"
 
 #include <dlfcn.h>
 #include <stdint.h>

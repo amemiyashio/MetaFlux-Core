@@ -2,8 +2,8 @@
 #undef NDEBUG
 #endif
 
-#include "metaflux/backend/amdgpu_rdna3_kfd_direct/native_kernels_blob.hpp"
-#include "metaflux/compiler/kernel_ir.hpp"
+#include "metaflux/compute/kernels/amd_rdna3/native_kernels_blob.hpp"
+#include "metaflux/compiler/ir/kernel_ir.hpp"
 #include "metaflux/runtime/assembly.hpp"
 #include "metaflux/runtime/backend_plugin.hpp"
 #include "metaflux/runtime/session.hpp"

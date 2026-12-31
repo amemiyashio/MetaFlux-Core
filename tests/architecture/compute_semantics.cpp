@@ -1,17 +1,17 @@
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
-#include "metaflux/compiler/compute.hpp"
-#include "metaflux/compiler/ptx_frontend.hpp"
+#include "metaflux/compiler/ir/compute.hpp"
+#include "metaflux/compiler/frontends/ptx.hpp"
 #include "metaflux/compute/dispatch.h"
 #ifdef METAFLUX_TEST_NATIVE_COMPUTE
-#include "metaflux/compute/amd/rdna3/worker.hpp"
-#include "metaflux/execution/amd/kfd/session.hpp"
+#include "metaflux/compute/engines/amd_rdna3/worker.hpp"
+#include "metaflux/hal/gpu/amd_kfd/session.hpp"
 #endif
 #ifdef METAFLUX_TEST_VULKAN_COMPUTE
-#include "metaflux/backend/vulkan_lowering.hpp"
-#include "metaflux/backend/vulkan_worker.hpp"
-#include "metaflux/runtime/execution.h"
+#include "metaflux/compiler/targets/vulkan/lowering.hpp"
+#include "metaflux/compute/engines/vulkan/worker.hpp"
+#include "metaflux/hal/binding/execution.h"
 #endif
 #ifdef METAFLUX_TEST_RUNTIME_SESSION
 #include "metaflux/runtime/session.hpp"

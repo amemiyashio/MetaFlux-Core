@@ -8,6 +8,6 @@
 
 #include METAFLUX_PROVIDER_HEADER
 
-#include "metaflux/client/protocol.h"
+#include "metaflux/contracts/protocol/client.h"
 
 int main(void) { return METAFLUX_PROVIDER_BOOTSTRAP() == MF_CLIENT_PROTOCOL_ABI_VERSION_1 ? 0 : 1; }

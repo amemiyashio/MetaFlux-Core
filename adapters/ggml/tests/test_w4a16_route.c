@@ -26,7 +26,7 @@
 #include <assert.h>
 #include <float.h>
 #include <time.h>
-#include "metaflux/compute/amd/rdna3/w4.h"
+#include "metaflux/compute/kernels/amd_rdna3/w4.h"
 
 static const char * (*support_reason)(const struct ggml_tensor *);
 static float act_multiplier = 1.0f;

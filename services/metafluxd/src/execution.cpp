@@ -1,6 +1,6 @@
 #include "execution.hpp"
 
-#include "metaflux/compiler/ptx_frontend.hpp"
+#include "metaflux/compiler/frontends/ptx.hpp"
 
 #include <charconv>
 #include <cstdlib>

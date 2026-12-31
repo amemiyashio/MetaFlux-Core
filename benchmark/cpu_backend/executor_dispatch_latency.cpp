@@ -1,5 +1,5 @@
 #include "../common/bench.h"
-#include "metaflux/backend/cpu/executor.hpp"
+#include "metaflux/hal/cpu/executor.hpp"
 
 #include <cstdint>
 #include <cstdio>

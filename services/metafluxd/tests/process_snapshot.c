@@ -1,7 +1,7 @@
 #define _GNU_SOURCE
 
 #include "daemon_limits.h"
-#include "metaflux/client/fastpath.h"
+#include "metaflux/runtime/client/fastpath.h"
 
 #include <errno.h>
 #include <fcntl.h>

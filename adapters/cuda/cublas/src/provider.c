@@ -2,7 +2,7 @@
 
 #include "internal.h"
 
-#include "metaflux/client/protocol.h"
+#include "metaflux/contracts/protocol/client.h"
 #include "metaflux/contracts/operator/operator.h"
 
 #include <dlfcn.h>

@@ -3,8 +3,8 @@
 #define METAFLUX_NVML_ABI_INTERNAL 1
 #define METAFLUX_PROVIDER_TESTING 1
 
-#include "metaflux/cuda/provider.h"
-#include "metaflux/nvml/provider.h"
+#include "metaflux/adapters/cuda/driver/provider.h"
+#include "metaflux/adapters/cuda/nvml/provider.h"
 
 #include "passthrough_internal.h"
 

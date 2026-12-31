@@ -1,9 +1,9 @@
 #include "vulkan_spirv_cache.hpp"
 
-#include "metaflux/backend/vulkan_lowering.hpp"
-#include "metaflux/backend/vulkan_worker.hpp"
-#include "metaflux/compiler/kernel_ir.hpp"
-#include "metaflux/runtime/execution.h"
+#include "metaflux/compiler/targets/vulkan/lowering.hpp"
+#include "metaflux/compute/engines/vulkan/worker.hpp"
+#include "metaflux/compiler/ir/kernel_ir.hpp"
+#include "metaflux/hal/binding/execution.h"
 
 #include <algorithm>
 #include <array>

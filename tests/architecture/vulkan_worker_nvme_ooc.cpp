@@ -13,12 +13,12 @@
 #undef NDEBUG
 #endif
 
-#include "metaflux/backend/vulkan_lowering.hpp"
-#include "metaflux/backend/vulkan_worker.hpp"
-#include "metaflux/compiler/ptx_frontend.hpp"
-#include "metaflux/runtime/execution.h"
-#include "metaflux/transports/moe_tier.h"
-#include "metaflux/transports/nvme_selfcheck.h"
+#include "metaflux/compiler/targets/vulkan/lowering.hpp"
+#include "metaflux/compute/engines/vulkan/worker.hpp"
+#include "metaflux/compiler/frontends/ptx.hpp"
+#include "metaflux/hal/binding/execution.h"
+#include "metaflux/storage/kvstore/moe_tier.h"
+#include "metaflux/storage/blockio/nvme_selfcheck.h"
 
 #include <cassert>
 #include <cmath>

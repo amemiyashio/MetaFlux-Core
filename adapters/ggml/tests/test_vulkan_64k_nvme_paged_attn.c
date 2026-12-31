@@ -31,10 +31,10 @@
 #include <time.h>
 #include <unistd.h>
 
-#include "metaflux/compute/vulkan_uni/direct_dispatch.h"
-#include "metaflux/transports/kv_pager.h"
-#include "metaflux/transports/kv_sparse_router.h"
-#include "metaflux/transports/nvme_selfcheck.h"
+#include "metaflux/compute/kernels/vulkan/direct_dispatch.h"
+#include "metaflux/storage/kvstore/kv_pager.h"
+#include "metaflux/storage/kvstore/kv_sparse_router.h"
+#include "metaflux/storage/blockio/nvme_selfcheck.h"
 
 enum {
   N_LAYERS = 28U,

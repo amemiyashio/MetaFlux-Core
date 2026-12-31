@@ -5,7 +5,7 @@
    in provider.c through work-item-0.2.0.1. Regenerate the list from a
    METAFLUX_TRACE_GETPROCADDRESS run when the surface changes. */
 
-#include "metaflux/cuda/abi.h"
+#include "metaflux/adapters/cuda/driver/abi.h"
 #include <stddef.h>
 #include <string.h>
 

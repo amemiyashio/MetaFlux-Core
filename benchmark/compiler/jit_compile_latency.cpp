@@ -1,7 +1,7 @@
 #include "../common/bench.h"
-#include "metaflux/backend/cpu/compiler.hpp"
-#include "metaflux/compiler/kernel_ir.hpp"
-#include "metaflux/compiler/ptx_frontend.hpp"
+#include "metaflux/compiler/targets/cpu/compiler.hpp"
+#include "metaflux/compiler/ir/kernel_ir.hpp"
+#include "metaflux/compiler/frontends/ptx.hpp"
 
 #include <cstdint>
 #include <cstdio>

@@ -10,9 +10,9 @@
 #include <string.h>
 #include <unistd.h>
 
-#include "metaflux/compute/vulkan_uni/direct_dispatch.h"
-#include "metaflux/transports/kv_pager.h"
-#include "metaflux/transports/nvme_selfcheck.h"
+#include "metaflux/compute/kernels/vulkan/direct_dispatch.h"
+#include "metaflux/storage/kvstore/kv_pager.h"
+#include "metaflux/storage/blockio/nvme_selfcheck.h"
 
 static int vk_gpu_register_cb(void* ctx, const void* host_ptr, size_t bytes,
                               uint64_t* out_va) {

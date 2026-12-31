@@ -1,6 +1,6 @@
-#include "metaflux/client/fastpath.h"
+#include "metaflux/runtime/client/fastpath.h"
 
-#include "metaflux/client/protocol.h"
+#include "metaflux/contracts/protocol/client.h"
 
 int main(void) {
   uint32_t observed = 0;

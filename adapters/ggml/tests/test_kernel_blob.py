@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[3]
-spec = importlib.util.spec_from_file_location("kernel_generator", ROOT / "compute/targets/amd/rdna3/tools/generate_kernel_blob.py")
+spec = importlib.util.spec_from_file_location("kernel_generator", ROOT / "compute/kernels/amd-rdna3/tools/generate_kernel_blob.py")
 generator = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(generator)
 

@@ -4,7 +4,7 @@
 #include <fstream>
 #include <iterator>
 
-#include "metaflux/transports/nvme_selfcheck.h"
+#include "metaflux/storage/blockio/nvme_selfcheck.h"
 
 namespace metaflux::kvd {
 

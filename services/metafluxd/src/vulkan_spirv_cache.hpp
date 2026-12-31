@@ -15,9 +15,9 @@
 #include <unordered_map>
 
 #if METAFLUX_DAEMON_VULKAN_EXECUTION
-#include "metaflux/backend/vulkan_program.hpp"
-#include "metaflux/backend/vulkan_target.hpp"
-#include "metaflux/backend/vulkan_worker.hpp"
+#include "metaflux/contracts/hal/vulkan_program.hpp"
+#include "metaflux/contracts/hal/vulkan_target.hpp"
+#include "metaflux/compute/engines/vulkan/worker.hpp"
 #endif
 
 namespace metaflux::service {

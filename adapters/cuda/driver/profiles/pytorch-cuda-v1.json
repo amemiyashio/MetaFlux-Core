@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "profile_id": "pytorch-cuda-cpu-v1",
+  "profile_id": "pytorch-cuda-v1",
   "client": {
     "distribution": "torch",
     "version": "2.11.0+cu126",

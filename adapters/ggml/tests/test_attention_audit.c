@@ -3,7 +3,7 @@
 #include "metaflux_ops.h"
 #include "metaflux_compute.h"
 #include "metaflux_quant.h"
-#include "kfd_driver_bridge.h"
+#include "metaflux/hal/gpu/amd_kfd/bridge.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

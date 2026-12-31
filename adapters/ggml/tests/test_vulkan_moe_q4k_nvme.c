@@ -23,9 +23,9 @@
 #include <time.h>
 #include <unistd.h>
 
-#include "metaflux/compute/vulkan_uni/direct_dispatch.h"
-#include "metaflux/transports/moe_tier.h"
-#include "metaflux/transports/nvme_selfcheck.h"
+#include "metaflux/compute/kernels/vulkan/direct_dispatch.h"
+#include "metaflux/storage/kvstore/moe_tier.h"
+#include "metaflux/storage/blockio/nvme_selfcheck.h"
 
 enum {
   MOE_LAYERS = 4U,

@@ -69,7 +69,7 @@ def parse_args() -> argparse.Namespace:
 def main() -> int:
     args = parse_args()
     root = (args.root or Path(__file__).resolve().parents[4]).resolve()
-    profile_path = args.profile or root / "adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1.json"
+    profile_path = args.profile or root / "adapters/cuda/driver/profiles/pytorch-cuda-v1.json"
     profile = json.loads(profile_path.read_text(encoding="utf-8"))
     if profile.get("schema_version") != 1:
         fail("profile schema_version must be 1")

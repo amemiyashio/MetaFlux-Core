@@ -1,7 +1,7 @@
 #ifndef METAFLUX_CONTRACTS_OPERATOR_COMPUTE_H
 #define METAFLUX_CONTRACTS_OPERATOR_COMPUTE_H
-#include "metaflux/backend/api.h"
-#include "metaflux/backend/buffer.h"
+#include "metaflux/contracts/hal/api.h"
+#include "metaflux/contracts/hal/buffer.h"
 #include <stdbool.h>
 #include <stddef.h>
 #ifdef __cplusplus

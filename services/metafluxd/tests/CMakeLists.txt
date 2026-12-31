@@ -153,8 +153,8 @@ target_compile_definitions(
   metafluxd_compiler_worker_test
   PRIVATE
     METAFLUX_DAEMON_ADD_PTX="${CMAKE_CURRENT_SOURCE_DIR}/../../../compiler/frontends/ptx/corpus/fixtures/positive-add-copy.ptx"
-    METAFLUX_DAEMON_CAST_PTX="${CMAKE_CURRENT_SOURCE_DIR}/../../../adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/cast-i32-f32.ptx"
-    METAFLUX_DAEMON_EXP_PTX="${CMAKE_CURRENT_SOURCE_DIR}/../../../adapters/cuda/driver/profiles/pytorch-cuda-cpu-v1/exp-f32.ptx"
+    METAFLUX_DAEMON_CAST_PTX="${CMAKE_CURRENT_SOURCE_DIR}/../../../adapters/cuda/driver/profiles/pytorch-cuda-v1/cast-i32-f32.ptx"
+    METAFLUX_DAEMON_EXP_PTX="${CMAKE_CURRENT_SOURCE_DIR}/../../../adapters/cuda/driver/profiles/pytorch-cuda-v1/exp-f32.ptx"
     METAFLUX_DAEMON_EXECUTABLE="$<TARGET_FILE:metafluxd>"
 )
 target_link_libraries(

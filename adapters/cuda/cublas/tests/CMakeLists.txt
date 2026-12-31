@@ -35,17 +35,3 @@ set_tests_properties(
   metaflux.unit.provider.cublas-install-layout
   PROPERTIES LABELS "abi;cublas;packaging;provider"
 )
-
-add_test(
-  NAME metaflux.unit.provider.cufft-install-layout
-  COMMAND
-    "${CMAKE_COMMAND}"
-    "-DINSTALL_SCRIPT=${CMAKE_CURRENT_BINARY_DIR}/../cmake_install.cmake"
-    "-DINSTALL_LIBDIR=${CMAKE_INSTALL_LIBDIR}"
-    "-DLIBRARY_STEM=libcufft"
-    -P "${CMAKE_CURRENT_SOURCE_DIR}/check_install_layout.cmake"
-)
-set_tests_properties(
-  metaflux.unit.provider.cufft-install-layout
-  PROPERTIES LABELS "abi;cufft;packaging;provider"
-)

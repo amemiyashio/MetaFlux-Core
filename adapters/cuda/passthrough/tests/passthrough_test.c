@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
 
-#include "metaflux/cuda/passthrough.h"
+#include "metaflux/adapters/cuda/passthrough.h"
 
 #include "passthrough_internal.h"
 

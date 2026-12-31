@@ -64,7 +64,7 @@ else()
 endif()
 target_include_directories(
   metafluxd
-  PRIVATE "${PROJECT_SOURCE_DIR}/transports/cdev/worker/include"
+  PRIVATE "${PROJECT_SOURCE_DIR}/transport/cdev/worker/include"
 )
 if(TARGET MetaFlux::TransportCdevWorker)
   target_link_libraries(metafluxd PRIVATE MetaFlux::TransportCdevWorker)

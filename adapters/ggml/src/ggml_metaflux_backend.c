@@ -8,7 +8,7 @@
 #include "metaflux_ops.h"
 #include "metaflux_quant.h"
 #include "metaflux_tensor.h"
-#include "metaflux/platform/amd_power.h"
+#include "metaflux/hal/power/amd.h"
 
 #include <stdio.h>
 #include <stdlib.h>

@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
 
-#include "metaflux/client/protocol.h"
+#include "metaflux/contracts/protocol/client.h"
 #include "metaflux/transport/cdev.h"
 
 #include <errno.h>

@@ -5,7 +5,7 @@
 #ifdef METAFLUX_GGML_BACKEND_VULKAN
 #include "metaflux_backend_bridge.h"
 #else
-#include "kfd_driver_bridge.h"
+#include "metaflux/hal/gpu/amd_kfd/bridge.h"
 #endif
 #include <stdbool.h>
 #include <stdint.h>

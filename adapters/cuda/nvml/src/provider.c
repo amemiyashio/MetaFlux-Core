@@ -1,9 +1,9 @@
 #include "managed-renames.h"
 
 #define METAFLUX_NVML_ABI_INTERNAL 1
-#include "metaflux/nvml/provider.h"
+#include "metaflux/adapters/cuda/nvml/provider.h"
 
-#include "metaflux/client/fastpath.h"
+#include "metaflux/runtime/client/fastpath.h"
 
 #include <stdatomic.h>
 #include <stddef.h>

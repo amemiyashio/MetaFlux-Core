@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
 
-#include "metaflux/client/fastpath.h"
+#include "metaflux/runtime/client/fastpath.h"
 
 #include <dirent.h>
 #include <errno.h>

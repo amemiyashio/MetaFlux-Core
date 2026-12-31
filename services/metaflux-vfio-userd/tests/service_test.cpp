@@ -1,4 +1,4 @@
-#include <metaflux/shared/device.h>
+#include <metaflux/contracts/shared/device.h>
 #include <metaflux/transport/vfio_user_guest.h>
 #include <metaflux/transport/vfio_user_profile.h>
 

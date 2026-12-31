@@ -1,7 +1,7 @@
 #define METAFLUX_NVML_ABI_INTERNAL 1
-#include "metaflux/nvml/provider.h"
+#include "metaflux/adapters/cuda/nvml/provider.h"
 
-#include "metaflux/cuda/passthrough.h"
+#include "metaflux/adapters/cuda/passthrough.h"
 #if defined(METAFLUX_PROVIDER_TESTING)
 #include "passthrough_internal.h"
 #endif

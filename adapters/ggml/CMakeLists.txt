@@ -137,7 +137,7 @@ if(METAFLUX_BUILD_LLAMA_BACKEND)
     MetaFlux::ComputeAmdRdna3Dispatch MetaFlux::RuntimeAmd MetaFlux::RuntimeExecution
     MetaFlux::ExecutionAmdKfdBridge m)
   target_include_directories(metaflux_ggml_w4a16_parity PRIVATE
-    "${PROJECT_SOURCE_DIR}/compute/targets/amd/rdna3/dispatch/include"
+    "${PROJECT_SOURCE_DIR}/compute/kernels/amd-rdna3/dispatch/include"
     "${METAFLUX_LLAMA_CPP_SOURCE}/ggml/include"
     "${METAFLUX_LLAMA_CPP_SOURCE}/ggml/src"
   )
@@ -194,7 +194,7 @@ if(METAFLUX_BUILD_LLAMA_BACKEND)
       COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_kernel_blob.py")
     set_tests_properties(metaflux.kver PROPERTIES LABELS "check:serving-baseline")
     add_test(NAME metaflux.ksrc
-      COMMAND python3 "${PROJECT_SOURCE_DIR}/compute/targets/amd/rdna3/tools/generate_kernel_blob.py" --check)
+      COMMAND python3 "${PROJECT_SOURCE_DIR}/compute/kernels/amd-rdna3/tools/generate_kernel_blob.py" --check)
     set_tests_properties(metaflux.ksrc PROPERTIES LABELS "check:serving-baseline")
     add_test(NAME metaflux.kfd COMMAND metaflux_kfd_bridge_regression)
     set_tests_properties(metaflux.kfd PROPERTIES LABELS "check:serving-baseline")
@@ -358,7 +358,7 @@ if(METAFLUX_BUILD_LLAMA_VULKAN_BACKEND)
     if(NOT TARGET metaflux_ggml_w4a16_parity)
       add_executable(metaflux_ggml_w4a16_parity tests/test_w4a16_route.c)
       target_include_directories(metaflux_ggml_w4a16_parity PRIVATE
-        "${PROJECT_SOURCE_DIR}/compute/targets/amd/rdna3/dispatch/include"
+        "${PROJECT_SOURCE_DIR}/compute/kernels/amd-rdna3/dispatch/include"
         "${METAFLUX_LLAMA_CPP_SOURCE}/ggml/include"
         "${METAFLUX_LLAMA_CPP_SOURCE}/ggml/src"
       )

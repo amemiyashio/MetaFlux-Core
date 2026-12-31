@@ -1,8 +1,8 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "../common/bench.h"
-#include "metaflux/client/fastpath.h"
-#include "metaflux/shared/device.h"
+#include "metaflux/runtime/client/fastpath.h"
+#include "metaflux/contracts/shared/device.h"
 
 #include <stdalign.h>
 #include <stdint.h>

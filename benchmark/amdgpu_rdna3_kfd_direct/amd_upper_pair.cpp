@@ -1,13 +1,13 @@
-#include "metaflux/backend/amdgpu_rdna3_kfd_direct/native_kernels_blob.hpp"
-#include "metaflux/compiler/compute.hpp"
-#include "metaflux/compiler/ptx_frontend.hpp"
-#include "metaflux/compute/amd/rdna3/worker.hpp"
-#include "metaflux/execution/amd/kfd/session.hpp"
+#include "metaflux/compute/kernels/amd_rdna3/native_kernels_blob.hpp"
+#include "metaflux/compiler/ir/compute.hpp"
+#include "metaflux/compiler/frontends/ptx.hpp"
+#include "metaflux/compute/engines/amd_rdna3/worker.hpp"
+#include "metaflux/hal/gpu/amd_kfd/session.hpp"
 #include "metaflux/runtime/assembly.hpp"
 #include "metaflux/runtime/session.hpp"
 
 #ifdef METAFLUX_AMD_UPPER_VULKAN_UNI
-#include "metaflux/compute/vulkan_uni/spirv_kernels_blob.hpp"
+#include "metaflux/compute/kernels/vulkan/spirv_kernels_blob.hpp"
 #endif
 
 #ifdef METAFLUX_AMD_UPPER_MANAGED

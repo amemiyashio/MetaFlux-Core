@@ -15,13 +15,13 @@
  * Launch geometry (from the kernel source): workgroup (32, gqa_ratio, 1),
  * grid (32, num_q_heads, batch_size).
  */
-#include "metaflux/backend/amdgpu_rdna3_kfd_direct/device.hpp"
-#include "metaflux/backend/amdgpu_rdna3_kfd_direct/fence.hpp"
-#include "metaflux/backend/amdgpu_rdna3_kfd_direct/kernel.hpp"
-#include "metaflux/backend/amdgpu_rdna3_kfd_direct/memory.hpp"
-#include "metaflux/backend/amdgpu_rdna3_kfd_direct/native_kernels_blob.hpp"
-#include "metaflux/backend/amdgpu_rdna3_kfd_direct/queue.hpp"
-#include "metaflux/backend/amdgpu_rdna3_kfd_direct/types.hpp"
+#include "metaflux/hal/gpu/amd_kfd/device.hpp"
+#include "metaflux/hal/gpu/amd_kfd/fence.hpp"
+#include "metaflux/hal/gpu/amd_kfd/kernel.hpp"
+#include "metaflux/hal/gpu/amd_kfd/memory.hpp"
+#include "metaflux/compute/kernels/amd_rdna3/native_kernels_blob.hpp"
+#include "metaflux/hal/gpu/amd_kfd/queue.hpp"
+#include "metaflux/hal/gpu/amd_kfd/types.hpp"
 #include "dpm_guard.hpp"
 
 #include <algorithm>

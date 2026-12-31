@@ -1,7 +1,7 @@
 #define _GNU_SOURCE
 
-#include "kfd_driver_bridge.h"
-#include "metaflux/runtime/amd.h"
+#include "metaflux/hal/gpu/amd_kfd/bridge.h"
+#include "metaflux/runtime/client/amd_direct.h"
 
 #include <errno.h>
 #include <fcntl.h>

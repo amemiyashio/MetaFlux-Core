@@ -2,12 +2,12 @@
 #undef NDEBUG
 #endif
 
-#include "metaflux/compiler/kernel_ir.hpp"
+#include "metaflux/compiler/ir/kernel_ir.hpp"
 #ifdef METAFLUX_TEST_PTX_TO_VULKAN_UNI
-#include "metaflux/backend/vulkan_lowering.hpp"
-#include "metaflux/compiler/ptx_frontend.hpp"
+#include "metaflux/compiler/targets/vulkan/lowering.hpp"
+#include "metaflux/compiler/frontends/ptx.hpp"
 #endif
-#include "metaflux/compute/vulkan_uni/spirv_kernels_blob.hpp"
+#include "metaflux/compute/kernels/vulkan/spirv_kernels_blob.hpp"
 #include "metaflux/runtime/assembly.hpp"
 #include "metaflux/runtime/backend_plugin.hpp"
 #include "metaflux/runtime/session.hpp"

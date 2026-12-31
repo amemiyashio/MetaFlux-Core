@@ -2,12 +2,12 @@
 #define METAFLUX_SERVICE_EXECUTION_HPP
 
 #include "compiler_worker.hpp"
-#include "metaflux/backend/launch.hpp"
+#include "metaflux/contracts/hal/launch.hpp"
 
-#include "metaflux/backend/cpu/compiled_kernel.hpp"
-#include "metaflux/backend/cpu/executor.hpp"
-#include "metaflux/compiler/artifact_cache.hpp"
-#include "metaflux/compiler/kernel_ir.hpp"
+#include "metaflux/hal/cpu/compiled_kernel.hpp"
+#include "metaflux/hal/cpu/executor.hpp"
+#include "metaflux/compiler/ir/artifact_cache.hpp"
+#include "metaflux/compiler/ir/kernel_ir.hpp"
 
 #include <atomic>
 #include <cstdint>

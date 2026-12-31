@@ -1,8 +1,8 @@
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
-#include "metaflux/execution/amd/kfd/session.hpp"
-#include "metaflux/runtime/execution.h"
+#include "metaflux/hal/gpu/amd_kfd/session.hpp"
+#include "metaflux/hal/binding/execution.h"
 #include "test_kernel_fixture.hpp"
 #include <array>
 #include <cassert>

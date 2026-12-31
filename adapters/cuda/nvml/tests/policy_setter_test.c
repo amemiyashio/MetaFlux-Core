@@ -1,7 +1,7 @@
 #define _GNU_SOURCE
 
-#include "metaflux/client/fastpath.h"
-#include "metaflux/nvml/abi.h"
+#include "metaflux/runtime/client/fastpath.h"
+#include "metaflux/adapters/cuda/nvml/abi.h"
 
 #include <limits.h>
 #include <signal.h>

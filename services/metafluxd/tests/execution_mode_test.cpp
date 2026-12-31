@@ -1,7 +1,7 @@
 #include "execution.hpp"
 
-#include "metaflux/compiler/kernel_ir.hpp"
-#include "metaflux/compiler/ptx_frontend.hpp"
+#include "metaflux/compiler/ir/kernel_ir.hpp"
+#include "metaflux/compiler/frontends/ptx.hpp"
 
 #include <algorithm>
 #include <array>

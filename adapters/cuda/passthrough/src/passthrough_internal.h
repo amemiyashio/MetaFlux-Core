@@ -1,7 +1,7 @@
 #ifndef METAFLUX_CUDA_PASSTHROUGH_INTERNAL_H
 #define METAFLUX_CUDA_PASSTHROUGH_INTERNAL_H
 
-#include "metaflux/cuda/passthrough.h"
+#include "metaflux/adapters/cuda/passthrough.h"
 
 #include <stddef.h>
 #include <stdint.h>

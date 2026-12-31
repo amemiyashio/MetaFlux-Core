@@ -4,15 +4,14 @@ set(METAFLUX_SOURCE_ROOTS
     os
     hal
     storage
-    runtime
     compiler
-    adapters
     compute
-    execution
+    runtime
+    transport
+    adapters
     services
     tests
     tools
-    transports
 )
 
 set(METAFLUX_FORBIDDEN_LANGUAGE_SOURCES)

@@ -11,7 +11,7 @@
 #include <hsa/hsa.h>
 #include "metaflux/contracts/operator/dispatch.h"
 #include "metaflux/contracts/operator/compute.h"
-#include "metaflux/execution/amd/kfd/core.h"
+#include "metaflux/hal/gpu/amd_kfd/core.h"
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr,"FAIL line %d: %s\n",__LINE__,#x); return 1; } } while(0)
 #define LOAD(h,n) do { *(void **)(&p_##n)=dlsym(h,#n); CHECK(p_##n); } while(0)

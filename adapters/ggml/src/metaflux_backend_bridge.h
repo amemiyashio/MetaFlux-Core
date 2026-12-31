@@ -9,7 +9,7 @@
 
 #ifdef METAFLUX_GGML_BACKEND_VULKAN
 
-#include "metaflux/compute/vulkan_uni/direct_dispatch.h"
+#include "metaflux/compute/kernels/vulkan/direct_dispatch.h"
 
 #define METAFLUX_DEVICE_DESC_IMPL "MetaFlux universal Vulkan-Uni execution"
 
@@ -68,10 +68,10 @@
 
 #else
 
-#include "kfd_driver_bridge.h"
-#include "metaflux_queue.h"
-#include "metaflux/compute/amd/rdna3/dispatch.h"
-#include "metaflux/runtime/amd.h"
+#include "metaflux/hal/gpu/amd_kfd/bridge.h"
+#include "metaflux/hal/binding/queue.h"
+#include "metaflux/compute/kernels/amd_rdna3/dispatch.h"
+#include "metaflux/runtime/client/amd_direct.h"
 
 #define METAFLUX_DEVICE_DESC_IMPL "MetaFlux direct KFD execution on gfx1103"
 

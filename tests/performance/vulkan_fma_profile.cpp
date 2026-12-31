@@ -3,8 +3,8 @@
 // verifies results bit-exactly against the scalar fmaf reference.
 #include "benchmark_common.h"
 
-#include "metaflux/backend/api.h"
-#include "metaflux/platform/vulkan_uni.h"
+#include "metaflux/contracts/hal/api.h"
+#include "metaflux/hal/gpu/vulkan.h"
 
 #include <algorithm>
 #include <array>

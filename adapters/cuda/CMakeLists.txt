@@ -30,6 +30,11 @@ metaflux_add_component(
   LANGUAGE C
 )
 
+if(METAFLUX_BUILD_CUBLAS_PROVIDER)
+  add_subdirectory(cufft)
+  add_subdirectory(cusolver)
+endif()
+
 metaflux_add_component(
   ID adapters.cuda.nvml
   ROLE management-provider

@@ -1,11 +1,11 @@
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
-#include "metaflux/operators/targets/amd_rdna3/gemm_wmma.hpp"
-#include "metaflux/operators/targets/amd_rdna3/flash_attention.hpp"
-#include "metaflux/compute/amd/rdna3/dispatch.h"
-#include "kfd_driver_bridge.h"
-#include "metaflux/runtime/amd.h"
+#include "metaflux/compute/kernels/amd_rdna3/gemm_wmma.hpp"
+#include "metaflux/compute/kernels/amd_rdna3/flash_attention.hpp"
+#include "metaflux/compute/kernels/amd_rdna3/dispatch.h"
+#include "metaflux/hal/gpu/amd_kfd/bridge.h"
+#include "metaflux/runtime/client/amd_direct.h"
 #include <cassert>
 #include <cmath>
 #include <cstring>

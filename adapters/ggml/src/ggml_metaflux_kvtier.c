@@ -6,8 +6,8 @@
 #include "ggml_metaflux_internal.h"
 #include "metaflux_compute.h"
 #include "metaflux_tensor.h"
-#include "metaflux/transports/kvstore.h"
-#include "metaflux/transports/nvme_selfcheck.h"
+#include "metaflux/storage/kvstore/kvstore.h"
+#include "metaflux/storage/blockio/nvme_selfcheck.h"
 
 #include <pthread.h>
 #include <stdio.h>

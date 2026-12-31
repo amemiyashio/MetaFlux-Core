@@ -4,10 +4,10 @@
 
 #include "ggml-backend-impl.h"
 #include "metaflux_backend_bridge.h"
-#include "metaflux/contracts/kvtier/kvtier.h"
-#include "metaflux/transports/kv_pager.h"
-#include "metaflux/transports/kv_sparse_router.h"
-#include "metaflux/transports/moe_tier.h"
+#include "metaflux/contracts/storage/storage.h"
+#include "metaflux/storage/kvstore/kv_pager.h"
+#include "metaflux/storage/kvstore/kv_sparse_router.h"
+#include "metaflux/storage/kvstore/moe_tier.h"
 
 #include <stdbool.h>
 #include <stddef.h>

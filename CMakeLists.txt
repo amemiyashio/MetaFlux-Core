@@ -65,15 +65,21 @@ include(MetaFluxTargets)
 include(MetaFluxBuildManifest)
 include(MetaFluxComponentGraph)
 
-add_subdirectory(contracts)
-add_subdirectory(os)
+# Strict 11-Layer DAG order (L00 -> L10)
+add_subdirectory(contracts)  # L00
+if(METAFLUX_BUILD_VROOT_MODEL)
+  add_subdirectory(kernel)   # L01
+endif()
+add_subdirectory(os)         # L02
 
 if(METAFLUX_BUILD_VULKAN_BACKEND OR METAFLUX_BUILD_VULKAN_UNI_PLATFORM)
   include(MetaFluxVulkan)
 endif()
 
-add_subdirectory(hal)
-add_subdirectory(storage)
+add_subdirectory(hal)        # L03
+add_subdirectory(storage)    # L04
+add_subdirectory(compiler)   # L05
+add_subdirectory(compute)    # L06
 
 if(
   METAFLUX_BUILD_RUNTIME_CORE
@@ -86,28 +92,21 @@ if(
   OR METAFLUX_BUILD_AMDGPU_RDNA3_KFD_DIRECT_BACKEND
   OR METAFLUX_BUILD_RDNA3_COMPUTE_DISPATCH
 )
-  add_subdirectory(runtime)
+  add_subdirectory(runtime)  # L07
 endif()
-
-add_subdirectory(compute)
-add_subdirectory(execution)
-add_subdirectory(compiler)
-add_subdirectory(adapters)
 
 if(
   METAFLUX_BUILD_MEMFD_TRANSPORT
   OR METAFLUX_BUILD_CDEV_TRANSPORT
   OR METAFLUX_BUILD_VFIO_USER_TRANSPORT
 )
-  add_subdirectory(transports)
+  add_subdirectory(transport) # L08
 endif()
 
-if(METAFLUX_BUILD_VROOT_MODEL)
-  add_subdirectory(kernel)
-endif()
+add_subdirectory(adapters)   # L09
 
 if(METAFLUX_BUILD_DAEMON)
-  add_subdirectory(services)
+  add_subdirectory(services) # L10
 endif()
 
 if(METAFLUX_BUILD_BENCHMARKS)
@@ -119,6 +118,8 @@ include(MetaFluxInstall)
 
 if(BUILD_TESTING AND METAFLUX_BUILD_TESTS)
   include(hal/tests.cmake)
+  include(compiler/tests.cmake)
+  include(compute/tests.cmake)
   add_subdirectory(tests)
 endif()
 

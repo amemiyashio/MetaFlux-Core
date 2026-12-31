@@ -10,7 +10,7 @@
 // (cpu_executor_audit_wrappers.c); calls that resolve entirely inside the
 // shared C++ runtime are outside interposition, as for the client ring audit.
 
-#include "metaflux/backend/cpu/executor.hpp"
+#include "metaflux/hal/cpu/executor.hpp"
 
 #include <cstdint>
 #include <cstdio>

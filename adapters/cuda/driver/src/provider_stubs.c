@@ -10,8 +10,8 @@
    Generated against the R610 frozen signatures. */
 
 #define METAFLUX_CUDA_ABI_INTERNAL 1
-#include "metaflux/cuda/abi.h"
-#include "metaflux/cuda/provider.h"
+#include "metaflux/adapters/cuda/driver/abi.h"
+#include "metaflux/adapters/cuda/driver/provider.h"
 
 #include "managed-renames.h"
 

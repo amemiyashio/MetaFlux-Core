@@ -1,4 +1,4 @@
-#include "metaflux/client/protocol.h"
+#include "metaflux/contracts/protocol/client.h"
 
 #include <stdint.h>
 #include <string.h>

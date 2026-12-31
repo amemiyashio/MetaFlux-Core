@@ -9,7 +9,7 @@
 #include <string.h>
 #include <hsa/hsa.h>
 #include "metaflux/contracts/operator/dispatch.h"
-#include "metaflux/execution/amd/kfd/core.h"
+#include "metaflux/hal/gpu/amd_kfd/core.h"
 
 typedef struct Entry { mf_compute_weight original;uint64_t packed,scales;struct Entry *next; } Entry;
 static Entry *entries;

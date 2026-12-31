@@ -4,7 +4,7 @@
 
 #include "metaflux/contracts/hal/api.h"
 #include "metaflux/contracts/hal/execution.h"
-#include "metaflux/compute/vulkan_uni/spirv_kernels_blob.hpp"
+#include "metaflux/compute/kernels/vulkan/spirv_kernels_blob.hpp"
 #include "metaflux/hal/gpu/vulkan.h"
 #include "uni_hazard.hpp"
 #include "uni_push_cache.hpp"

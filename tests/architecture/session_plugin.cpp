@@ -2,7 +2,7 @@
 #undef NDEBUG
 #endif
 
-#include "metaflux/compiler/kernel_ir.hpp"
+#include "metaflux/compiler/ir/kernel_ir.hpp"
 #include "metaflux/runtime/assembly.hpp"
 #include "metaflux/runtime/backend_plugin.hpp"
 #include "metaflux/runtime/session.hpp"

@@ -1,5 +1,5 @@
 #define METAFLUX_NVML_ABI_INTERNAL 1
-#include "metaflux/nvml/abi.h"
+#include "metaflux/adapters/cuda/nvml/abi.h"
 
 #include <stdatomic.h>
 #include <stddef.h>

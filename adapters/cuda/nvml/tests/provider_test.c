@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
 
-#include "metaflux/nvml/provider.h"
+#include "metaflux/adapters/cuda/nvml/provider.h"
 
 #include <linux/memfd.h>
 #include <pthread.h>

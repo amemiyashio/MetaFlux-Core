@@ -1,5 +1,5 @@
 #define METAFLUX_NVML_ABI_INTERNAL 1
-#include "metaflux/nvml/abi.h"
+#include "metaflux/adapters/cuda/nvml/abi.h"
 
 extern void mf_fixture_nvml_record_call(const char* name);
 

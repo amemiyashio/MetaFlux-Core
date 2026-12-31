@@ -1,5 +1,5 @@
 #define METAFLUX_CUDA_ABI_INTERNAL 1
-#include "metaflux/cuda/abi.h"
+#include "metaflux/adapters/cuda/driver/abi.h"
 
 #include <dlfcn.h>
 #include <stdatomic.h>
