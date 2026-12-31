@@ -1734,7 +1734,8 @@ bool NvmeSpiller::promote_borrowed_to_evict(std::uint64_t object_id, std::uint32
                                             AnonymousHostSlab* out_comp_slab,
                                             bool* out_stale_drained,
                                             void (*before_wait)(void*) noexcept,
-                                            void* before_wait_ctx) noexcept {
+                                            void* before_wait_ctx,
+                                            bool allow_wait) noexcept {
   out_already_done = false;
   out_wrote_ok = false;
   if (out_stored_bytes != nullptr) {
@@ -1786,6 +1787,9 @@ bool NvmeSpiller::promote_borrowed_to_evict(std::uint64_t object_id, std::uint32
         }
       }
       if (s.state == SpillState::kWriting) {
+        if (!allow_wait) {
+          return false;
+        }
         if (before_wait != nullptr) {
           lock.unlock();
           before_wait(before_wait_ctx);
@@ -3111,8 +3115,7 @@ mf_shared_status_v1 validate_argument_block_v1(
 }
 
 void Session::unpin_launch_objects(const SmallPinIds& ids) noexcept {
-  ids.for_each([this](std::uint64_t id) noexcept {
-    Object* obj = find(id);
+  ids.for_each([](Object* obj) noexcept {
     if (obj != nullptr && obj->tier_pin_count > 0U) {
       --obj->tier_pin_count;
     }
@@ -4629,7 +4632,7 @@ void Session::enqueue_prefetch_candidates(
           } else if (small_clean == nullptr || obj->tier_lru_tick < small_clean->tier_lru_tick) {
             small_clean = obj;
           }
-        } else if (can_promote_borrowed && obj->nvme_spill_in_flight &&
+        } else if (can_promote_borrowed && obj->nvme_spill_in_flight && !obj->nvme_spill_stale &&
                    obj->logical_byte_size >= rem_needed && !is_in_keep(obj->id)) {
           if (sized_borrowed == nullptr || obj->tier_lru_tick < sized_borrowed->tier_lru_tick) {
             sized_borrowed = obj;
@@ -4666,7 +4669,7 @@ void Session::enqueue_prefetch_candidates(
                 sized_borrowed->id, static_cast<std::uint32_t>(sized_borrowed->generation),
                 spill_entry, already_done, wrote_ok, &stored_bytes, can_keep_spill_registered(),
                 &reclaimed_comp_slab, &stale_drained, &Session::flush_gpu_before_nvme_wait,
-                this)) {
+                this, /*allow_wait=*/false)) {
           if (reclaimed_comp_slab.valid()) {
             L2SlabPool::Entry unreg_rec;
             unreg_rec.slab = std::move(reclaimed_comp_slab);
@@ -4676,6 +4679,7 @@ void Session::enqueue_prefetch_candidates(
             sized_borrowed->l2_host_slab = std::move(spill_entry.slab);
             sized_borrowed->device_buffer = std::move(spill_entry.device_buffer);
             sized_borrowed->nvme_spill_in_flight = false;
+            sized_borrowed->nvme_spill_stale = false;
             sized_borrowed->nvme_dirty = true;
             continue;
           }
@@ -4686,6 +4690,7 @@ void Session::enqueue_prefetch_candidates(
             record_first_spill_markov(*sized_borrowed);
             sized_borrowed->memory_tier = MemoryTier::kL3Nvme;
             sized_borrowed->nvme_spill_in_flight = true;
+            sized_borrowed->nvme_spill_stale = false;
             track_l2_exit(sized_borrowed);
             l2_used_bytes_ = (l2_used_bytes_ >= vsz) ? (l2_used_bytes_ - vsz) : 0U;
             l3_used_bytes_ += vsz;
@@ -4695,6 +4700,7 @@ void Session::enqueue_prefetch_candidates(
           if (wrote_ok) {
             record_first_spill_markov(*sized_borrowed);
             sized_borrowed->nvme_spill_in_flight = false;
+            sized_borrowed->nvme_spill_stale = false;
             sized_borrowed->nvme_spilled = true;
             sized_borrowed->nvme_dirty = false;
             sized_borrowed->nvme_zero_backed = false;
@@ -4712,6 +4718,7 @@ void Session::enqueue_prefetch_candidates(
           sized_borrowed->l2_host_slab = std::move(spill_entry.slab);
           sized_borrowed->device_buffer = std::move(spill_entry.device_buffer);
           sized_borrowed->nvme_spill_in_flight = false;
+          sized_borrowed->nvme_spill_stale = false;
           sized_borrowed->nvme_dirty = true;
           continue;
         }
@@ -4859,6 +4866,9 @@ void Session::enqueue_prefetch_candidates(
                 fallback_clean_v = obj;
               }
             } else if (obj->nvme_spill_in_flight) {
+              if (obj->nvme_spill_stale) {
+                continue;
+              }
               if (meets_size) {
                 if (sized_borrowed_v == nullptr ||
                     obj->tier_lru_tick < sized_borrowed_v->tier_lru_tick) {
@@ -4944,7 +4954,7 @@ void Session::enqueue_prefetch_candidates(
                   victim->id, static_cast<std::uint32_t>(victim->generation), spill_entry,
                   already_done, wrote_ok, &stored_bytes, can_keep_spill_registered(),
                   &reclaimed_comp_slab, &stale_drained, &Session::flush_gpu_before_nvme_wait,
-                  this)) {
+                  this, /*allow_wait=*/false)) {
             if (reclaimed_comp_slab.valid()) {
               L2SlabPool::Entry unreg_rec;
               unreg_rec.slab = std::move(reclaimed_comp_slab);
@@ -4954,6 +4964,7 @@ void Session::enqueue_prefetch_candidates(
               victim->l2_host_slab = std::move(spill_entry.slab);
               victim->device_buffer = std::move(spill_entry.device_buffer);
               victim->nvme_spill_in_flight = false;
+              victim->nvme_spill_stale = false;
               victim->nvme_dirty = true;
               continue;
             }
@@ -4964,6 +4975,7 @@ void Session::enqueue_prefetch_candidates(
               record_first_spill_markov(*victim);
               victim->memory_tier = MemoryTier::kL3Nvme;
               victim->nvme_spill_in_flight = true;
+              victim->nvme_spill_stale = false;
               track_l2_exit(victim);
               l2_used_bytes_ = (l2_used_bytes_ >= vsz) ? (l2_used_bytes_ - vsz) : 0U;
               l3_used_bytes_ += vsz;
@@ -4973,6 +4985,7 @@ void Session::enqueue_prefetch_candidates(
             if (wrote_ok) {
               record_first_spill_markov(*victim);
               victim->nvme_spill_in_flight = false;
+              victim->nvme_spill_stale = false;
               victim->nvme_spilled = true;
               victim->nvme_dirty = false;
               victim->nvme_zero_backed = false;
@@ -4990,6 +5003,7 @@ void Session::enqueue_prefetch_candidates(
             victim->l2_host_slab = std::move(spill_entry.slab);
             victim->device_buffer = std::move(spill_entry.device_buffer);
             victim->nvme_spill_in_flight = false;
+            victim->nvme_spill_stale = false;
             victim->nvme_dirty = true;
             break;
           }
@@ -5035,6 +5049,7 @@ void Session::enqueue_prefetch_candidates(
           record_first_spill_markov(*victim);
           victim->memory_tier = MemoryTier::kL3Nvme;
           victim->nvme_spill_in_flight = true;
+          victim->nvme_spill_stale = false;
           track_l2_exit(victim);
           l2_used_bytes_ = (l2_used_bytes_ >= vsz) ? (l2_used_bytes_ - vsz) : 0U;
           l3_used_bytes_ += vsz;
@@ -5799,6 +5814,7 @@ void Session::apply_completed_spill(CompletedSpill& cs, bool* out_any_failed) no
   if (obj != nullptr && obj->alive &&
       static_cast<std::uint32_t>(obj->generation) == cs.object_generation) {
     obj->nvme_spill_in_flight = false;
+    obj->nvme_spill_stale = false;
     if (cs.was_borrowed_comp) {
       if (cs.entry.slab.valid() || cs.entry.device_buffer.valid()) {
         recycle_l2_entry(std::move(cs.entry));
@@ -6074,6 +6090,8 @@ void Session::evict_l2_to_l3(std::uint64_t needed_bytes, std::uint64_t exclude_i
     Object* sized_dirty_victim = nullptr;
     Object* borrowed_victim = nullptr;
     Object* sized_borrowed_victim = nullptr;
+    Object* stale_borrowed_victim = nullptr;
+    Object* sized_stale_borrowed_victim = nullptr;
     Object* clean_victim = nullptr;
     Object* sized_clean_victim = nullptr;
     for (Object* obj : l2_resident_objects_) {
@@ -6098,7 +6116,7 @@ void Session::evict_l2_to_l3(std::uint64_t needed_bytes, std::uint64_t exclude_i
              obj->tier_lru_tick < sized_clean_victim->tier_lru_tick)) {
           sized_clean_victim = obj;
         }
-      } else if (obj->nvme_spill_in_flight) {
+      } else if (obj->nvme_spill_in_flight && !obj->nvme_spill_stale) {
         if (borrowed_victim == nullptr || obj->tier_lru_tick < borrowed_victim->tier_lru_tick) {
           borrowed_victim = obj;
         }
@@ -6106,6 +6124,16 @@ void Session::evict_l2_to_l3(std::uint64_t needed_bytes, std::uint64_t exclude_i
             (sized_borrowed_victim == nullptr ||
              obj->tier_lru_tick < sized_borrowed_victim->tier_lru_tick)) {
           sized_borrowed_victim = obj;
+        }
+      } else if (obj->nvme_spill_in_flight) {
+        if (stale_borrowed_victim == nullptr ||
+            obj->tier_lru_tick < stale_borrowed_victim->tier_lru_tick) {
+          stale_borrowed_victim = obj;
+        }
+        if (meets_size &&
+            (sized_stale_borrowed_victim == nullptr ||
+             obj->tier_lru_tick < sized_stale_borrowed_victim->tier_lru_tick)) {
+          sized_stale_borrowed_victim = obj;
         }
       } else {
         if (meets_size &&
@@ -6128,8 +6156,13 @@ void Session::evict_l2_to_l3(std::uint64_t needed_bytes, std::uint64_t exclude_i
                           ? clean_victim
                           : ((borrowed_victim != nullptr)
                                  ? borrowed_victim
-                                 : ((sized_dirty_victim != nullptr) ? sized_dirty_victim
-                                                                    : lru_victim))));
+                                 : ((sized_dirty_victim != nullptr)
+                                        ? sized_dirty_victim
+                                        : ((lru_victim != nullptr)
+                                               ? lru_victim
+                                               : ((sized_stale_borrowed_victim != nullptr)
+                                                      ? sized_stale_borrowed_victim
+                                                      : stale_borrowed_victim))))));
     if (victim == nullptr) {
       if (!in_flight_launches_.empty() && retire_oldest_in_flight_launch()) {
         synced_for_victim = true;
@@ -6194,6 +6227,7 @@ void Session::evict_l2_to_l3(std::uint64_t needed_bytes, std::uint64_t exclude_i
           victim->l2_host_slab = std::move(spill_entry.slab);
           victim->device_buffer = std::move(spill_entry.device_buffer);
           victim->nvme_spill_in_flight = false;
+          victim->nvme_spill_stale = false;
           victim->nvme_dirty = true;
           continue;
         }
@@ -6204,6 +6238,7 @@ void Session::evict_l2_to_l3(std::uint64_t needed_bytes, std::uint64_t exclude_i
           record_first_spill_markov(*victim);
           victim->memory_tier = MemoryTier::kL3Nvme;
           victim->nvme_spill_in_flight = true;
+          victim->nvme_spill_stale = false;
           track_l2_exit(victim);
           l2_used_bytes_ = (l2_used_bytes_ >= sz) ? (l2_used_bytes_ - sz) : 0U;
           l3_used_bytes_ += sz;
@@ -6212,6 +6247,7 @@ void Session::evict_l2_to_l3(std::uint64_t needed_bytes, std::uint64_t exclude_i
         if (wrote_ok) {
           record_first_spill_markov(*victim);
           victim->nvme_spill_in_flight = false;
+          victim->nvme_spill_stale = false;
           victim->nvme_spilled = true;
           victim->nvme_dirty = false;
           victim->nvme_zero_backed = false;
@@ -6229,6 +6265,7 @@ void Session::evict_l2_to_l3(std::uint64_t needed_bytes, std::uint64_t exclude_i
         victim->l2_host_slab = std::move(spill_entry.slab);
         victim->device_buffer = std::move(spill_entry.device_buffer);
         victim->nvme_spill_in_flight = false;
+        victim->nvme_spill_stale = false;
         victim->nvme_dirty = true;
         saw_spill_failure = true;
         continue;
@@ -6288,6 +6325,7 @@ void Session::evict_l2_to_l3(std::uint64_t needed_bytes, std::uint64_t exclude_i
           record_first_spill_markov(*victim);
           victim->memory_tier = MemoryTier::kL3Nvme;
           victim->nvme_spill_in_flight = true;
+          victim->nvme_spill_stale = false;
           track_l2_exit(victim);
           l2_used_bytes_ = (l2_used_bytes_ >= sz) ? (l2_used_bytes_ - sz) : 0U;
           l3_used_bytes_ += sz;
@@ -6467,6 +6505,7 @@ void Session::proactive_writeback_cold_dirty_l2(std::span<const std::uint64_t> e
                                         obj->l2_host_slab.data())) {
       record_first_spill_markov(*obj);
       obj->nvme_spill_in_flight = true;
+      obj->nvme_spill_stale = false;
     }
   }
 }
@@ -6511,6 +6550,7 @@ mf_shared_status_v1 Session::ensure_object_resident(
           recycle_l2_entry(std::move(unreg_rec));
         }
         object.nvme_spill_in_flight = still_in_flight;
+        object.nvme_spill_stale = still_in_flight;
         if (!still_in_flight && wrote_ok) {
           object.nvme_spilled = true;
           object.nvme_stored_bytes = stored_bytes;
@@ -6786,6 +6826,7 @@ mf_shared_status_v1 Session::ensure_object_resident(
             }
           }
           object.nvme_spill_in_flight = borrowed_unused;
+          object.nvme_spill_stale = borrowed_unused;
           if (!borrowed_unused && wrote_ok) {
             object.nvme_spilled = true;
             object.nvme_stored_bytes = stored_bytes;
@@ -6923,6 +6964,7 @@ mf_shared_status_v1 Session::ensure_object_resident(
             recycle_l2_entry(std::move(unreg_rec));
           }
           object.nvme_spill_in_flight = still_in_flight;
+          object.nvme_spill_stale = still_in_flight && for_write;
           if (!still_in_flight) {
             if (wrote_ok) {
               object.nvme_spilled = true;
@@ -7067,6 +7109,7 @@ mf_shared_status_v1 Session::ensure_object_resident(
         object.memory_tier = MemoryTier::kL2ZeroCopy;
         object.tier_touch_count = 1U;
         object.nvme_spill_in_flight = borrowed;
+        object.nvme_spill_stale = borrowed && for_write;
         if (!borrowed) {
           if (wrote_ok) {
             object.nvme_spilled = true;
@@ -7612,6 +7655,7 @@ mf_shared_status_v1 Session::release_object(std::uint64_t id, std::uint64_t gene
                                           already_on_nvme, borrowed_slab, reclaimed_entry,
                                           reclaimed_comp_slab, wrote_ok, deferred_nvme_erase)) {
         object->nvme_spill_in_flight = false;
+        object->nvme_spill_stale = false;
         if (wrote_ok) {
           object->nvme_spilled = true;
           object->nvme_zero_backed = false;
@@ -7637,6 +7681,7 @@ mf_shared_status_v1 Session::release_object(std::uint64_t id, std::uint64_t gene
                 object->id, static_cast<std::uint32_t>(object->generation), wrote_ok,
                 &Session::flush_gpu_before_nvme_wait, this)) {
           object->nvme_spill_in_flight = false;
+          object->nvme_spill_stale = false;
           if (wrote_ok) {
             object->nvme_spilled = true;
             ++tier_stats_.l3_spills;
@@ -8709,6 +8754,15 @@ mf_shared_status_v1 Session::pump_once() noexcept {
     if (trace_execution_) {
       flush_trace_buffer();
     }
+    const bool single_l1_sync =
+        (in_flight_launches_.size() == 1U && unflushed_l2_launches_ == 0U &&
+         in_flight_launches_.front().async_ticket != 0U);
+    if (single_l1_sync) {
+      last_pump_single_sync_ = true;
+      if (sync_pingpong_streak_ < 16U) {
+        ++sync_pingpong_streak_;
+      }
+    }
     mf_ring_descriptor_v1 sync_comp{};
     sync_comp.opcode = MF_RING_OPCODE_COMPLETION;
     sync_comp.flags = command.flags;
@@ -8718,6 +8772,108 @@ mf_shared_status_v1 Session::pump_once() noexcept {
     sync_comp.arguments[1] = MF_CLIENT_QUEUE_GENERATION_V1;
     sync_comp.arguments[2] = 0U;
     sync_comp.arguments[3] = 0U;
+#if METAFLUX_DAEMON_VULKAN_EXECUTION
+    if (single_l1_sync && !pending_completion_.has_value() && !terminate_after_response_ &&
+        vulkan_host_fence_ptr_ != nullptr) {
+      flush_gpu_batch_if_dirty();
+      std::uint32_t fast_target_tl32 = 0U;
+      if (backend::vulkan::VulkanExecutionRoute::fast_ticket_timeline_u32(
+              in_flight_launches_.front().async_ticket, fast_target_tl32) &&
+          fast_target_tl32 != 0U && fast_target_tl32 < UINT32_C(0x70000000)) {
+        const std::uint32_t* const fence_ptr = vulkan_host_fence_ptr_;
+        const std::uint32_t hint_next = (vulkan_host_fence_hint_slot_ + 1U) & 15U;
+        const std::uint32_t hint_cur = vulkan_host_fence_hint_slot_ & 15U;
+        bool gpu_ready = false;
+        for (std::uint32_t spin = 0U; spin < 10240U; ++spin) {
+          const std::uint32_t vn = __atomic_load_n(fence_ptr + hint_next, __ATOMIC_ACQUIRE);
+          if (__builtin_expect(vn >= fast_target_tl32 && vn < UINT32_C(0x80000000), 0)) {
+            vulkan_host_fence_hint_slot_ = hint_next;
+            gpu_ready = true;
+            break;
+          }
+          const std::uint32_t vc = __atomic_load_n(fence_ptr + hint_cur, __ATOMIC_ACQUIRE);
+          if (__builtin_expect(vc >= fast_target_tl32 && vc < UINT32_C(0x80000000), 0)) {
+            gpu_ready = true;
+            break;
+          }
+          if (__builtin_expect((spin & 7U) == 0U, 0)) {
+            for (std::uint32_t s = 0U; s < 16U; ++s) {
+              const std::uint32_t v = __atomic_load_n(fence_ptr + s, __ATOMIC_ACQUIRE);
+              if (v >= fast_target_tl32 && v < UINT32_C(0x80000000)) {
+                vulkan_host_fence_hint_slot_ = s;
+                gpu_ready = true;
+                break;
+              }
+            }
+            if (gpu_ready) {
+              break;
+            }
+          }
+#if defined(__x86_64__) || defined(_M_X64)
+          __builtin_ia32_pause();
+#elif defined(__aarch64__)
+          __asm__ __volatile__("yield");
+#endif
+        }
+        if (__builtin_expect(gpu_ready, 1)) {
+          PendingGpuLaunch done_launch = std::move(in_flight_launches_.front());
+          in_flight_launches_.pop_front();
+          unpin_launch_objects(done_launch.pinned_ids);
+          recycle_pinned_ids(done_launch.pinned_ids);
+          std::array<mf_ring_descriptor_v1, 2U> comp2{done_launch.completion, sync_comp};
+          const mf_shared_status_v1 bsub =
+              mf_client_ring_try_submit_batch_v1(&completion_, comp2.data(), 2U);
+          burst_flushes_since_idle_ = 0U;
+          // Overlap telemetry update + UniQueue fence sync & next-slot preopen with client wake-up.
+          const std::uint64_t end_ns = monotonic_time_ns_coarse();
+          const std::uint64_t min_start =
+              done_launch.work_start_ns != 0U ? done_launch.work_start_ns : end_ns;
+          const std::uint64_t work_end = end_ns >= min_start ? end_ns : min_start;
+          (void)registry_authority_->record_work_batch(
+              2U, min_start, work_end,
+              done_launch.memory_active ? min_start : UINT64_MAX, done_launch.memory_active);
+          if (vulkan_route_ref_ != nullptr) {
+            vulkan_route_ref_->poll_and_preopen_next_slot();
+          } else {
+            bool synced_done = false;
+            (void)runtime_session_.poll_launch(done_launch.async_ticket, synced_done);
+          }
+          if (__builtin_expect(bsub == MF_SHARED_SUCCESS, 1)) {
+            return MF_SHARED_SUCCESS;
+          }
+          if (bsub == MF_SHARED_WOULD_BLOCK) {
+            const mf_shared_status_v1 s0 =
+                mf_client_ring_try_submit_v1(&completion_, &comp2[0]);
+            if (s0 == MF_SHARED_SUCCESS) {
+              const mf_shared_status_v1 s1 =
+                  mf_client_ring_try_submit_v1(&completion_, &comp2[1]);
+              if (s1 == MF_SHARED_SUCCESS) {
+                return MF_SHARED_SUCCESS;
+              }
+              if (s1 == MF_SHARED_WOULD_BLOCK) {
+                pending_completion_ = comp2[1];
+              }
+              return s1;
+            }
+            if (s0 == MF_SHARED_WOULD_BLOCK) {
+              pending_completion_ = comp2[0];
+              in_flight_launches_.push_front(PendingGpuLaunch{
+                  .completion = comp2[1],
+                  .async_ticket = 0U,
+                  .work_start_ns = 0U,
+                  .memory_active = false,
+                  .flushed = true,
+                  .writes_host_memory = false,
+                  .pinned_ids = {},
+              });
+            }
+            return s0;
+          }
+          return bsub;
+        }
+      }
+    }
+#endif
     in_flight_launches_.push_back(PendingGpuLaunch{
         .completion = sync_comp,
         .async_ticket = 0U,
@@ -8943,6 +9099,9 @@ std::uint32_t Session::pump_launch_burst(bool& fatal_error) noexcept {
     }
     return slot;
   };
+  std::uint64_t mru_ab_id = 0U;
+  std::uint64_t mru_ab_gen = 0U;
+  Object* mru_ab_ptr = nullptr;
   auto slot_is_batch_safe = [&](const mf_ring_descriptor_v1* s, Object*& out_mod,
                                 Object*& out_ab) noexcept -> bool {
     out_mod = nullptr;
@@ -8951,10 +9110,20 @@ std::uint32_t Session::pump_launch_burst(bool& fatal_error) noexcept {
         s->target_id == 0U || s->arguments[1] != MF_KERNEL_PRIMARY_ENTRY_ID) {
       return false;
     }
-    Object* ab = find(s->arguments[2]);
-    if (ab == nullptr || !ab->alive || ab->kind != ObjectKind::kArgumentBlock ||
-        ab->generation != s->arguments[3] || !ab->arg_block_validated || ab->arg_block_has_bda) {
-      return false;
+    Object* ab = nullptr;
+    if (__builtin_expect(s->arguments[2] == mru_ab_id && s->arguments[3] == mru_ab_gen &&
+                             mru_ab_ptr != nullptr && mru_ab_ptr->alive,
+                         1)) {
+      ab = mru_ab_ptr;
+    } else {
+      ab = find(s->arguments[2]);
+      if (ab == nullptr || !ab->alive || ab->kind != ObjectKind::kArgumentBlock ||
+          ab->generation != s->arguments[3] || !ab->arg_block_validated || ab->arg_block_has_bda) {
+        return false;
+      }
+      mru_ab_id = s->arguments[2];
+      mru_ab_gen = s->arguments[3];
+      mru_ab_ptr = ab;
     }
     if (!nvme_tier_enabled_) {
       if (ab->cached_launch != nullptr) {
@@ -9429,7 +9598,96 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
       return;
     }
     bool did_work = false;
+    last_pump_single_sync_ = false;
     const bool had_in_flight_before_pump = !in_flight_launches_.empty();
+#if METAFLUX_DAEMON_VULKAN_EXECUTION
+    // Single-lock direct pingpong launch+flush fast path: when proven isolated single-op
+    // pingpong is active, submit + host-visible flush in ONE lock on a pre-opened cmdbuf
+    // without entering/exiting ActiveVulkanBatchScope or bouncing through serve().
+    if (sync_pingpong_streak_ >= 2U && in_flight_launches_.empty() && !gpu_batch_dirty_ &&
+        !observer_ && !pending_completion_.has_value() && !deferred_ring_command_.has_value() &&
+        !nvme_tier_enabled_ && daemon_async_launch_ && !process_tombstoned() &&
+        !cached_stop_token_.stop_requested()
+#if METAFLUX_DAEMON_CDEV_BACKEND
+        && cdev_worker_ == nullptr
+#endif
+    ) {
+      const std::uint64_t ppos =
+          __atomic_load_n(&submission_.header->consumer.position, __ATOMIC_RELAXED);
+      const std::uint32_t pmask = submission_.capacity - UINT32_C(1);
+      const mf_ring_descriptor_v1* pslot =
+          &submission_.descriptors[ppos & static_cast<std::uint64_t>(pmask)];
+      const mf_ring_descriptor_v1* nslot =
+          &submission_.descriptors[(ppos + UINT64_C(1)) & static_cast<std::uint64_t>(pmask)];
+      if (__atomic_load_n(&pslot->sequence, __ATOMIC_ACQUIRE) == ppos + UINT64_C(1) &&
+          __atomic_load_n(&nslot->sequence, __ATOMIC_ACQUIRE) != ppos + UINT64_C(2) &&
+          pslot->opcode == MF_RING_OPCODE_LAUNCH && pslot->request_id != 0U &&
+          pslot->target_id != 0U && pslot->arguments[1] == MF_KERNEL_PRIMARY_ENTRY_ID) {
+        Object* ab = find(pslot->arguments[2]);
+        if (ab != nullptr && ab->alive && ab->kind == ObjectKind::kArgumentBlock &&
+            ab->generation == pslot->arguments[3] && ab->arg_block_validated &&
+            !ab->arg_block_has_bda && ab->cached_launch != nullptr) {
+          const CachedLaunchPlan& plan = *ab->cached_launch;
+          if (__builtin_expect(plan.vk_direct_ready && plan.vk_prepared.valid &&
+                                   plan.vk_route != nullptr && plan.vk_module != nullptr &&
+                                   plan.mutation_epoch == objects_mutation_epoch_ &&
+                                   plan.module != nullptr &&
+                                   plan.module->id == pslot->target_id &&
+                                   plan.module_generation == pslot->arguments[0] &&
+                                   plan.module->alive && plan.module->runtime_kernel != nullptr &&
+                                   process_admitted(),
+                               1)) {
+            mf_ring_descriptor_v1 cmd{};
+            if (__builtin_expect(mf_client_ring_try_consume_v1(&submission_, &cmd) ==
+                                     MF_SHARED_SUCCESS,
+                                 1)) {
+              const std::uint64_t work_start_ns = monotonic_time_ns_coarse();
+              backend::vulkan::VulkanAsyncTicket ticket{};
+              if (__builtin_expect(
+                      plan.vk_route->submit_prepared_async(plan.vk_prepared, ticket,
+                                                           /*flush_now=*/true),
+                      1)) {
+                SmallPinIds pins{};
+                for (std::uint8_t i = 0U; i < plan.pin_count; ++i) {
+                  ++plan.pin_objects[i]->tier_pin_count;
+                  pins.push_back(plan.pin_objects[i]);
+                }
+                ++tier_stats_.async_launches;
+                ++tier_stats_.async_flushes;
+                last_async_flushes = tier_stats_.async_flushes;
+                if (__builtin_expect(trace_execution_, 0)) {
+                  emit_execution_trace(runtime::BackendKind::Vulkan, "vulkan-native", cmd,
+                                       plan.module->kernel_operation);
+                }
+                mf_ring_descriptor_v1 completion{};
+                completion.opcode = MF_RING_OPCODE_COMPLETION;
+                completion.flags = cmd.flags;
+                completion.request_id = cmd.request_id;
+                completion.target_id = cmd.target_id;
+                completion.arguments[0] = static_cast<std::uint32_t>(MF_SHARED_SUCCESS);
+                completion.arguments[1] = cmd.arguments[0];
+                completion.arguments[2] = 0U;
+                completion.arguments[3] = 0U;
+                in_flight_launches_.push_back(PendingGpuLaunch{
+                    .completion = completion,
+                    .async_ticket = ticket.event_handle,
+                    .work_start_ns = work_start_ns,
+                    .memory_active = true,
+                    .flushed = true,
+                    .writes_host_memory = plan.writes_host_memory,
+                    .pinned_ids = std::move(pins),
+                });
+                did_work = true;
+              } else {
+                deferred_ring_command_ = cmd;
+              }
+            }
+          }
+        }
+      }
+    }
+    if (!did_work)
+#endif
     for (std::uint32_t count = 0; count < kRingCapacity; ++count) {
       bool burst_fatal = false;
       const std::uint32_t burst_count = pump_launch_burst(burst_fatal);
@@ -9482,7 +9740,7 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
       }
       break;
     }
-    if (did_work && had_in_flight_before_pump) {
+    if (did_work && had_in_flight_before_pump && !last_pump_single_sync_) {
       sync_pingpong_streak_ = 0U;
     }
 
@@ -9594,7 +9852,18 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
           const std::uint32_t coalesce_ctrl_mask =
               (hot_ctrl_streak > 0U) ? UINT32_C(3) : UINT32_C(15);
           if (wait_ring_or_ctrl(coalesce_wait_ns, coalesce_ctrl_mask, &coalesce_ctrl_ready)) {
-            sync_pingpong_streak_ = 0U;
+            const std::uint64_t arr_pos =
+                __atomic_load_n(&submission_.header->consumer.position, __ATOMIC_RELAXED);
+            const mf_ring_descriptor_v1& arr_slot =
+                submission_.descriptors[arr_pos & static_cast<std::uint64_t>(submission_.capacity - UINT32_C(1))];
+            if (is_single_isolated_launch &&
+                arr_slot.opcode == MF_RING_OPCODE_QUEUE_SYNCHRONIZE) {
+              if (sync_pingpong_streak_ < 16U) {
+                ++sync_pingpong_streak_;
+              }
+            } else {
+              sync_pingpong_streak_ = 0U;
+            }
             ++gpu_coalesce_rounds;
             continue;
           }
@@ -9675,18 +9944,33 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
 #if METAFLUX_DAEMON_VULKAN_EXECUTION
         if (use_lockfree_fence) {
           const std::uint32_t* const fence_ptr = vulkan_host_fence_ptr_;
+          const std::uint32_t hint_next = (vulkan_host_fence_hint_slot_ + 1U) & 15U;
+          const std::uint32_t hint_cur = vulkan_host_fence_hint_slot_ & 15U;
           bool gpu_ready = false;
           for (std::uint32_t spin = 0U; spin < 12288U; ++spin) {
-            std::uint32_t max_obs = 0U;
-            for (std::uint32_t s = 0U; s < 16U; ++s) {
-              const std::uint32_t v = __atomic_load_n(fence_ptr + s, __ATOMIC_ACQUIRE);
-              if (v > max_obs) {
-                max_obs = v;
-              }
-            }
-            if (__builtin_expect(max_obs >= fast_target_tl32, 0)) {
+            const std::uint32_t vn = __atomic_load_n(fence_ptr + hint_next, __ATOMIC_ACQUIRE);
+            if (__builtin_expect(vn >= fast_target_tl32 && vn < UINT32_C(0x80000000), 0)) {
+              vulkan_host_fence_hint_slot_ = hint_next;
               gpu_ready = true;
               break;
+            }
+            if (__builtin_expect((spin & 31U) == 31U, 0)) {
+              const std::uint32_t vc = __atomic_load_n(fence_ptr + hint_cur, __ATOMIC_ACQUIRE);
+              if (vc >= fast_target_tl32 && vc < UINT32_C(0x80000000)) {
+                gpu_ready = true;
+                break;
+              }
+              for (std::uint32_t s = 0U; s < 16U; ++s) {
+                const std::uint32_t v = __atomic_load_n(fence_ptr + s, __ATOMIC_ACQUIRE);
+                if (v >= fast_target_tl32 && v < UINT32_C(0x80000000)) {
+                  vulkan_host_fence_hint_slot_ = s;
+                  gpu_ready = true;
+                  break;
+                }
+              }
+              if (gpu_ready) {
+                break;
+              }
             }
             if (__builtin_expect(__atomic_load_n(slot_seq, __ATOMIC_ACQUIRE) == target_seq, 0)) {
               ring_arrived = true;
@@ -9699,15 +9983,24 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
 #endif
           }
           if (ring_arrived) {
-            sync_pingpong_streak_ = 0U;
+            const mf_ring_descriptor_v1& arr_slot =
+                submission_.descriptors[pos & static_cast<std::uint64_t>(mask)];
+            if (arr_slot.opcode != MF_RING_OPCODE_QUEUE_SYNCHRONIZE) {
+              sync_pingpong_streak_ = 0U;
+            }
             continue;
           }
           if (gpu_ready) {
             if (!pending_completion_.has_value() && !terminate_after_response_ &&
-                in_flight_launches_.size() == 1U && in_flight_launches_.front().pinned_ids.empty() &&
-                process_admitted()) {
-              const PendingGpuLaunch done_launch = std::move(in_flight_launches_.front());
+                in_flight_launches_.size() == 1U && process_admitted()) {
+              PendingGpuLaunch done_launch = std::move(in_flight_launches_.front());
               in_flight_launches_.pop_front();
+              unpin_launch_objects(done_launch.pinned_ids);
+              recycle_pinned_ids(done_launch.pinned_ids);
+              burst_flushes_since_idle_ = 0U;
+              const mf_shared_status_v1 sub_st =
+                  mf_client_ring_try_submit_v1(&completion_, &done_launch.completion);
+              // Overlap telemetry + UniQueue fence sync & next-slot preopen with client wake-up.
               const std::uint64_t end_ns = monotonic_time_ns_coarse();
               const std::uint64_t work_end =
                   end_ns >= done_launch.work_start_ns ? end_ns : done_launch.work_start_ns;
@@ -9715,11 +10008,12 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
                   1U, done_launch.work_start_ns, work_end,
                   done_launch.memory_active ? done_launch.work_start_ns : UINT64_MAX,
                   done_launch.memory_active);
-              const mf_shared_status_v1 sub_st =
-                  mf_client_ring_try_submit_v1(&completion_, &done_launch.completion);
-              // Overlap UniQueue completed_timeline_ sync with the client's wake-up window.
-              bool synced_done = false;
-              (void)runtime_session_.poll_launch(done_launch.async_ticket, synced_done);
+              if (vulkan_route_ref_ != nullptr) {
+                vulkan_route_ref_->poll_and_preopen_next_slot();
+              } else {
+                bool synced_done = false;
+                (void)runtime_session_.poll_launch(done_launch.async_ticket, synced_done);
+              }
               if (sub_st == MF_SHARED_SUCCESS) {
                 did_work = true;
               } else if (sub_st == MF_SHARED_WOULD_BLOCK) {
@@ -9792,8 +10086,17 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
     }
     if (can_ring_wait && (did_work || has_in_flight) &&
         (did_work || hot_ring_streak < 32U)) {
+      const std::uint64_t rpos =
+          __atomic_load_n(&submission_.header->consumer.position, __ATOMIC_RELAXED);
+      const std::uint32_t rmask = submission_.capacity - UINT32_C(1);
+      if (__atomic_load_n(
+              &submission_.descriptors[rpos & static_cast<std::uint64_t>(rmask)].sequence,
+              __ATOMIC_ACQUIRE) == rpos + UINT64_C(1)) {
+        ++hot_ring_streak;
+        continue;
+      }
       int hot_ctrl_ready = 0;
-      if ((hot_ring_streak & 15U) == 0U) {
+      if ((hot_ring_streak & 15U) == 0U && !(sync_pingpong_streak_ >= 2U && !has_in_flight)) {
         pollfd hot_ctrl{.fd = peer_.get(), .events = POLLIN, .revents = 0};
         do {
           hot_ctrl_ready = poll(&hot_ctrl, 1U, 0);
@@ -9802,7 +10105,10 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
       if (hot_ctrl_ready == 0) {
         ++hot_ring_streak;
         bool ctrl_arrived = false;
-        const std::uint32_t hot_ctrl_mask = (hot_ctrl_streak > 0U) ? UINT32_C(3) : UINT32_C(15);
+        const std::uint32_t hot_ctrl_mask =
+            (sync_pingpong_streak_ >= 2U && !has_in_flight)
+                ? UINT32_C(31)
+                : ((hot_ctrl_streak > 0U) ? UINT32_C(3) : UINT32_C(15));
         if (!has_in_flight) {
           if (wait_ring_or_ctrl(UINT64_C(50000), hot_ctrl_mask, &ctrl_arrived)) {
             continue;

@@ -131,7 +131,7 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
     return MF_SHARED_INVALID_ARGUMENT;
   }
   if (__builtin_expect(daemon_async_launch_ && argument_block->cached_launch != nullptr, 1)) {
-    const CachedLaunchPlan& plan = *argument_block->cached_launch;
+    CachedLaunchPlan& plan = *argument_block->cached_launch;
     if (__builtin_expect(plan.mutation_epoch == objects_mutation_epoch_ &&
                              plan.module == module &&
                              plan.module_generation == command.arguments[0] &&
@@ -160,21 +160,52 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
       last_launch_writes_host_memory_ = plan.writes_host_memory;
       for (std::uint8_t i = 0U; i < plan.pin_count; ++i) {
         ++plan.pin_objects[i]->tier_pin_count;
-        out_pinned_ids.push_back(plan.pin_ids[i]);
+        out_pinned_ids.push_back(plan.pin_objects[i]);
       }
 #if METAFLUX_DAEMON_VULKAN_EXECUTION
       if (__builtin_expect(plan.vk_direct_ready && plan.vk_route != nullptr &&
                                plan.vk_module != nullptr,
                            1)) {
         backend::vulkan::VulkanAsyncTicket ticket{};
+        if (__builtin_expect(plan.vk_prepared.valid &&
+                                 plan.vk_route->submit_prepared_async(plan.vk_prepared, ticket),
+                             1)) {
+          memory_active = true;
+          out_async_ticket = ticket.event_handle;
+          gpu_batch_dirty_ = true;
+          ++tier_stats_.async_launches;
+          ++unflushed_async_launches_;
+          if (__builtin_expect(trace_execution_, 0)) {
+            emit_execution_trace(runtime::BackendKind::Vulkan, "vulkan-native", command,
+                                 module->kernel_operation);
+          }
+          return MF_SHARED_SUCCESS;
+        }
+        const auto view_span = std::span<const backend::vulkan::VulkanLaunchBuffer>(
+            plan.vk_views.data(), plan.vk_view_count);
+        if (plan.vk_prepared.valid || !plan.vk_prepared_attempted) {
+          plan.vk_prepared_attempted = true;
+          if (plan.vk_route->prepare_fast_dispatch(*plan.vk_module, view_span,
+                                                   plan.vk_dispatch_threads, 0U, plan.vk_prepared,
+                                                   plan.dimensions.grid_y, plan.grid_z) &&
+              plan.vk_route->submit_prepared_async(plan.vk_prepared, ticket)) {
+            memory_active = true;
+            out_async_ticket = ticket.event_handle;
+            gpu_batch_dirty_ = true;
+            ++tier_stats_.async_launches;
+            ++unflushed_async_launches_;
+            if (__builtin_expect(trace_execution_, 0)) {
+              emit_execution_trace(runtime::BackendKind::Vulkan, "vulkan-native", command,
+                                   module->kernel_operation);
+            }
+            return MF_SHARED_SUCCESS;
+          }
+        }
         std::string vk_diag;
         if (__builtin_expect(
-                plan.vk_route->submit_async(
-                    *plan.vk_module,
-                    std::span<const backend::vulkan::VulkanLaunchBuffer>(plan.vk_views.data(),
-                                                                         plan.vk_view_count),
-                    plan.vk_dispatch_threads, 0U, ticket, vk_diag, plan.dimensions.grid_y,
-                    plan.grid_z),
+                plan.vk_route->submit_async(*plan.vk_module, view_span, plan.vk_dispatch_threads,
+                                            0U, ticket, vk_diag, plan.dimensions.grid_y,
+                                            plan.grid_z),
                 1)) {
           memory_active = true;
           out_async_ticket = ticket.event_handle;
@@ -503,7 +534,7 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
         }
       }
       ++ref.object->tier_pin_count;
-      out_pinned_ids.push_back(ref.object->id);
+      out_pinned_ids.push_back(ref.object);
       ref.resolved = true;
       return MF_SHARED_SUCCESS;
     };
@@ -893,7 +924,6 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
     }
   }
   std::array<Object*, CachedLaunchPlan::kMaxPins> cache_pin_objects{};
-  std::array<std::uint64_t, CachedLaunchPlan::kMaxPins> cache_pin_ids{};
   std::uint8_t cache_pin_count = 0U;
   bool cache_pin_overflow = false;
   if (try_async) {
@@ -907,8 +937,8 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
     }
     const std::uint64_t epoch = pin_dedup_clock_;
     if (nvme_tier_enabled_ && !nvme_fast_l1_only) {
-      out_pinned_ids.for_each([&](std::uint64_t already_id) {
-        if (Object* existing = find(already_id); existing != nullptr) {
+      out_pinned_ids.for_each([&](Object* existing) noexcept {
+        if (existing != nullptr) {
           existing->pin_dedup_epoch = epoch;
         }
       });
@@ -918,10 +948,9 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
       if (pin_obj->pin_dedup_epoch != epoch) {
         pin_obj->pin_dedup_epoch = epoch;
         ++pin_obj->tier_pin_count;
-        out_pinned_ids.push_back(pin_obj->id);
+        out_pinned_ids.push_back(pin_obj);
         if (cache_pin_count < CachedLaunchPlan::kMaxPins) {
           cache_pin_objects[cache_pin_count] = pin_obj;
-          cache_pin_ids[cache_pin_count] = pin_obj->id;
           ++cache_pin_count;
         } else {
           cache_pin_overflow = true;
@@ -953,6 +982,7 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
 #if METAFLUX_DAEMON_VULKAN_EXECUTION
   if (vk_capture.info.captured && vk_capture.info.route != nullptr &&
       vulkan_host_fence_ptr_ == nullptr) {
+    vulkan_route_ref_ = vk_capture.info.route;
     vulkan_host_fence_ptr_ = vk_capture.info.route->host_fence_ptr();
   }
 #endif
@@ -1095,7 +1125,6 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
         plan.block_z = block_z;
         plan.arguments = arguments;
         plan.pin_objects = cache_pin_objects;
-        plan.pin_ids = cache_pin_ids;
         plan.pin_count = cache_pin_count;
         plan.l1_objects = l1_objs;
         plan.l1_write_mask = l1_wmask;
@@ -1105,6 +1134,8 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
         plan.l1_fast_eligible = (!nvme_tier_enabled_ || all_untiered_buffers || nvme_fast_l1_only);
 #if METAFLUX_DAEMON_VULKAN_EXECUTION
         plan.vk_direct_ready = false;
+        plan.vk_prepared.valid = false;
+        plan.vk_prepared_attempted = false;
         plan.vk_route.reset();
         plan.vk_module.reset();
         plan.vk_dispatch_threads = 0U;
@@ -1157,6 +1188,9 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
             plan.vk_dispatch_threads = vk_capture.info.dispatch_threads;
             plan.vk_view_count = static_cast<std::uint8_t>(plan.arguments.size());
             plan.vk_direct_ready = true;
+            // Defer prepare_fast_dispatch() until launch #2 so 1-shot argument blocks pay zero
+            // extra route lock / buffer lookup cost.
+            plan.vk_prepared_attempted = false;
           }
         }
 #endif

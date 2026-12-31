@@ -1101,7 +1101,8 @@ public:
                                                AnonymousHostSlab* out_comp_slab = nullptr,
                                                bool* out_stale_drained = nullptr,
                                                void (*before_wait)(void*) noexcept = nullptr,
-                                               void* before_wait_ctx = nullptr) noexcept;
+                                               void* before_wait_ctx = nullptr,
+                                               bool allow_wait = true) noexcept;
   void unpin_borrowed_comp(std::size_t slot_idx) noexcept;
   [[nodiscard]] bool can_prefetch_comp(std::uint64_t object_id,
                                        std::uint32_t generation) noexcept;
@@ -1646,14 +1647,15 @@ struct CachedLaunchPlan final {
 #if METAFLUX_DAEMON_VULKAN_EXECUTION
   std::shared_ptr<backend::vulkan::VulkanExecutionRoute> vk_route;
   std::shared_ptr<backend::vulkan::VulkanKernelModule> vk_module;
+  backend::vulkan::VulkanPreparedFastDispatch vk_prepared{};
   std::uint32_t vk_dispatch_threads = 0U;
   std::array<std::uint64_t, kMaxDirectViews> vk_scalar_storage{};
   std::array<backend::vulkan::VulkanLaunchBuffer, kMaxDirectViews> vk_views{};
   std::uint8_t vk_view_count = 0U;
   bool vk_direct_ready = false;
+  bool vk_prepared_attempted = false;
 #endif
   std::array<Object*, kMaxPins> pin_objects{};
-  std::array<std::uint64_t, kMaxPins> pin_ids{};
   std::array<Object*, kMaxPins> l1_objects{};
   std::uint16_t l1_write_mask = 0U;
   std::uint8_t pin_count = 0U;
@@ -1665,9 +1667,9 @@ struct CachedLaunchPlan final {
 
 struct SmallPinIds final {
   static constexpr std::size_t kInlineCap = 8U;
-  std::array<std::uint64_t, kInlineCap> inline_ids{};
+  std::array<Object*, kInlineCap> inline_ptrs{};
   std::uint8_t inline_count = 0U;
-  std::vector<std::uint64_t> overflow;
+  std::vector<Object*> overflow;
 
   [[nodiscard]] bool empty() const noexcept { return inline_count == 0U && overflow.empty(); }
   [[nodiscard]] std::size_t size() const noexcept {
@@ -1677,20 +1679,20 @@ struct SmallPinIds final {
     inline_count = 0U;
     overflow.clear();
   }
-  void push_back(std::uint64_t id) {
+  void push_back(Object* obj) {
     if (__builtin_expect(inline_count < kInlineCap && overflow.empty(), 1)) {
-      inline_ids[inline_count++] = id;
+      inline_ptrs[inline_count++] = obj;
       return;
     }
-    overflow.push_back(id);
+    overflow.push_back(obj);
   }
   template <typename Fn>
   void for_each(Fn&& fn) const noexcept {
     for (std::uint8_t i = 0U; i < inline_count; ++i) {
-      fn(inline_ids[i]);
+      fn(inline_ptrs[i]);
     }
-    for (std::uint64_t id : overflow) {
-      fn(id);
+    for (Object* obj : overflow) {
+      fn(obj);
     }
   }
 };
@@ -1724,6 +1726,7 @@ struct Object final {
   bool nvme_zero_backed = false;
   bool nvme_lazy_alloc = false;
   bool nvme_spill_in_flight = false;
+  bool nvme_spill_stale = false;
   bool nvme_mutated_after_spill = false;
   bool l3_first_spill_recorded = false;
   bool nvme_discard_suppressed = false;
@@ -2217,7 +2220,7 @@ private:
   std::vector<MarkovTargetCand> launch_markov_cands_;
   std::vector<Object*> launch_extra_pin_objects_;
   SmallPinIds scratch_pinned_ids_;
-  std::vector<std::vector<std::uint64_t>> pinned_ids_pool_;
+  std::vector<std::vector<Object*>> pinned_ids_pool_;
   std::uint64_t objects_mutation_epoch_ = 1U;
   std::optional<mf_ring_descriptor_v1> pending_completion_;
   std::optional<mf_ring_descriptor_v1> deferred_ring_command_;
@@ -2231,8 +2234,11 @@ private:
   std::uint32_t unflushed_async_launches_ = 0U;
   std::uint32_t burst_flushes_since_idle_ = 0U;
   std::uint32_t sync_pingpong_streak_ = 0U;
+  bool last_pump_single_sync_ = false;
 #if METAFLUX_DAEMON_VULKAN_EXECUTION
+  std::shared_ptr<backend::vulkan::VulkanExecutionRoute> vulkan_route_ref_;
   const std::uint32_t* vulkan_host_fence_ptr_ = nullptr;
+  std::uint32_t vulkan_host_fence_hint_slot_ = 0U;
 #endif
   bool daemon_async_launch_ = true;
   NvmeTierSupervisor* nvme_supervisor_ = nullptr;
