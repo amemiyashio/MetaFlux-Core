@@ -1,0 +1,31 @@
+.version 9.0
+.target sm_70
+.address_size 64
+.visible .entry metaflux_general_mixed_bcast_v2(
+  .param .u64 dst,
+  .param .u64 src_a,
+  .param .u64 src_b,
+  .param .u32 count,
+  .param .u32 alpha_bits,
+  .param .u32 pack0,
+  .param .u32 pack1,
+  .param .u32 s2,
+  .param .u32 a_st0,
+  .param .u32 a_st1,
+  .param .u32 a_st2,
+  .param .u32 a_st3,
+  .param .u32 b_st0,
+  .param .u32 b_st1,
+  .param .u32 b_st2,
+  .param .u32 b_st3
+)
+{
+  .reg .u32 %r0;
+  .reg .u64 %rd<3>;
+  ld.param.u64 %rd0, [dst];
+  ld.param.u64 %rd1, [src_a];
+  ld.param.u64 %rd2, [src_b];
+  ld.global.u32 %r0, [%rd1];
+  st.global.u32 [%rd0], %r0;
+  ret;
+}

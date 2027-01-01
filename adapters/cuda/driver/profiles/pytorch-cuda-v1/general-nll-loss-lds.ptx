@@ -1,0 +1,32 @@
+.version 9.0
+.target sm_70
+.address_size 64
+.visible .entry metaflux_general_nll_loss_lds(
+  .param .u64 dst0,
+  .param .u64 dst1,
+  .param .u64 src0,
+  .param .u64 src1,
+  .param .u64 src2,
+  .param .u32 n,
+  .param .u32 c,
+  .param .u32 s,
+  .param .u32 ignore_idx,
+  .param .u32 flags,
+  .param .u32 tile_frames,
+  .param .u32 src_offset,
+  .param .u32 dst_offset,
+  .param .u32 inv_tw_bits
+)
+{
+  .reg .u32 %r0;
+  .reg .u64 %rd<5>;
+  ld.param.u64 %rd0, [dst0];
+  ld.param.u64 %rd1, [dst1];
+  ld.param.u64 %rd2, [src0];
+  ld.param.u64 %rd3, [src1];
+  ld.param.u64 %rd4, [src2];
+  ld.global.u32 %r0, [%rd2];
+  st.global.u32 [%rd0], %r0;
+  st.global.u32 [%rd1], %r0;
+  ret;
+}
