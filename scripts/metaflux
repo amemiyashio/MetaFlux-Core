@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+"""Unified CLI entrypoint for MetaFlux-Core project control plane."""
+
+from __future__ import annotations
+
+import argparse
+import importlib
+from pathlib import Path
+import sys
+import time
+from typing import Any
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from mfctl import __version__
+from mfctl.core import (
+    CliError,
+    add_common_flags,
+    emit_json,
+    format_kv_lines,
+    make_envelope,
+    opt,
+)
+
+SUBMODULES: tuple[str, ...] = (
+    "mfctl.doctor",
+    "mfctl.build",
+    "mfctl.verify",
+    "mfctl.runtime",
+    "mfctl.bench",
+    "mfctl.ops",
+)
+
+
+def build_parser() -> tuple[argparse.ArgumentParser, list[str]]:
+    """Construct root parser and register all available mfctl command modules."""
+    parser = argparse.ArgumentParser(
+        prog="metaflux",
+        description="MetaFlux-Core unified project control plane and CLI.",
+    )
+    add_common_flags(parser)
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"metaflux {__version__}",
+    )
+    subparsers = parser.add_subparsers(dest="subcommand", metavar="<command>")
+    missing_modules: list[str] = []
+    for mod_name in SUBMODULES:
+        try:
+            module = importlib.import_module(mod_name)
+        except ModuleNotFoundError as exc:
+            if exc.name == mod_name:
+                missing_modules.append(mod_name)
+                continue
+            raise
+        register = getattr(module, "register", None)
+        if callable(register):
+            register(subparsers)
+    return parser, missing_modules
+
+
+def _normalize_result(raw: Any) -> tuple[int, dict[str, Any]]:
+    if isinstance(raw, tuple) and len(raw) == 2:
+        rc, payload = raw
+        data = dict(payload) if isinstance(payload, dict) else {"value": payload}
+        return int(rc), data
+    if isinstance(raw, dict):
+        return 0, dict(raw)
+    if isinstance(raw, int):
+        return int(raw), {}
+    if raw is None:
+        return 0, {}
+    return 0, {"value": raw}
+
+
+def _emit_result(
+    command: str,
+    rc: int,
+    duration_ms: int,
+    data: dict[str, Any],
+    errors: list[str],
+    *,
+    as_json: bool,
+) -> None:
+    if as_json:
+        emit_json(make_envelope(command, rc == 0, rc, duration_ms, data, errors))
+        return
+    summary = data.get("summary")
+    if isinstance(summary, str) and summary:
+        sys.stdout.write(summary + "\n")
+    elif data:
+        sys.stdout.write(format_kv_lines(data) + "\n")
+    sys.stdout.flush()
+    for err in errors:
+        sys.stderr.write(f"error: {err}\n")
+    if errors:
+        sys.stderr.flush()
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI main function returning an integer exit code."""
+    started = time.monotonic()
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    as_json_hint = "--json" in raw_argv
+    parser, missing_modules = build_parser()
+    try:
+        args = parser.parse_args(raw_argv)
+    except SystemExit as exc:
+        code = int(exc.code) if isinstance(exc.code, int) else 2
+        if as_json_hint and code != 0:
+            duration_ms = int((time.monotonic() - started) * 1000)
+            emit_json(
+                make_envelope(
+                    "metaflux",
+                    False,
+                    code,
+                    duration_ms,
+                    {},
+                    ["invalid or incomplete command arguments"],
+                )
+            )
+        return code
+
+    as_json = bool(opt(args, "json", False))
+    verbose = bool(opt(args, "verbose", False))
+    if verbose and missing_modules:
+        sys.stderr.write(f"note: optional modules not present: {', '.join(missing_modules)}\n")
+        sys.stderr.flush()
+
+    handler = getattr(args, "handler", None)
+    command_name = str(getattr(args, "command_name", getattr(args, "subcommand", None) or "metaflux"))
+    if not callable(handler):
+        duration_ms = int((time.monotonic() - started) * 1000)
+        if as_json:
+            emit_json(make_envelope("metaflux", False, 2, duration_ms, {}, ["missing subcommand"]))
+        else:
+            parser.print_help(sys.stderr)
+        return 2
+
+    try:
+        rc, data = _normalize_result(handler(args))
+        errors: list[str] = []
+        raw_errors = data.get("errors")
+        if isinstance(raw_errors, list):
+            errors = [str(item) for item in raw_errors]
+        elif rc != 0 and data.get("error"):
+            errors = [str(data["error"])]
+    except CliError as exc:
+        rc = exc.exit_code
+        data = dict(exc.details)
+        errors = [exc.message]
+    except KeyboardInterrupt:
+        rc = 130
+        data = {}
+        errors = ["interrupted"]
+    except Exception as exc:  # pragma: no cover - defensive top-level boundary
+        rc = 1
+        data = {}
+        errors = [f"{type(exc).__name__}: {exc}"]
+
+    duration_ms = int((time.monotonic() - started) * 1000)
+    _emit_result(command_name, rc, duration_ms, data, errors, as_json=as_json)
+    return rc
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
