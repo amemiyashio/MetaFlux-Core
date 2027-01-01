@@ -180,6 +180,18 @@ python3 -B .agent/repo_entry/repo_write_hook.py -- \
   nix develop . --ignore-environment --keep HOME --keep USER --command ctest --preset dev
 ```
 
+For daily single-device workflows (diagnostics, builds, tests, layer graph,
+SyncVal, daemon control, NVMe checks, benchmarks, and Nix hygiene), the
+unified pure-stdlib CLI in [scripts/README.md](scripts/README.md) wraps these
+commands:
+
+```sh
+./scripts/metaflux doctor --quick
+./scripts/metaflux status
+./scripts/metaflux --dry-run build all
+./scripts/metaflux test cli
+```
+
 These are development build/test commands. Formal product acceptance runs
 through Harness `run --repo-execute` and parent `settle` under the approved
 environment and live task context.

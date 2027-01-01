@@ -109,6 +109,7 @@ link graph alone does not prove all source boundaries are enforced.
 | Cross-component qualification | `tests/` |
 | Performance and device probe executables | `tests/performance/` (one source per probe; SPIR-V and device fixtures stay component-owned under the backend's `tests/fixtures/`) |
 | Performance micro-benchmarks (latency, throughput, overhead) | `benchmark/` (device-optional; correctness-gated; separate from milestone evidence harnesses in `tests/performance/`) |
+| Unified project control plane and CLI (pure Python stdlib; outside the 11-layer DAG) | `scripts/` (`metaflux`, `mfctl/`, `tests/`); delegates to `tools/`, `packaging/`, CMake/CTest, and existing binaries |
 | Physical device (ICD/driver) selection for the Nix toolchain | pinned Nix output ICDs, recipe in [`toolchains/README.md`](../../toolchains/README.md) |
 | Research-only upstream source pointers | `references/` manifests, notes, and on-demand exact submodule gitlinks (decision-0047); never a build or release dependency |
 | Workspace scratch (CMake trees, debug-kernel overlay, measurement dumps, retained work dirs) | `tmp/` under the repository root (decision-0042); gitignored except [`tmp/README.md`](../../tmp/README.md) |
