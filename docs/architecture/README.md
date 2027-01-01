@@ -15,10 +15,6 @@ passing tests remain stronger evidence than prose.
 - [`control-and-data-plane.md`](control-and-data-plane.md): proposed registry
   authority, leased workers and guest lifecycle ownership; maturity remains
   separate from implemented local execution.
-- [`agent-execution.md`](agent-execution.md): decision-0033 Epoch/Batch/Iteration
-  execution and destructive governance.
-- [`agent-tool-detection.md`](agent-tool-detection.md): decision-0034
-  conversation-emitted harness name and dynamic commit identity.
 - [`host-privilege-escalation.md`](host-privilege-escalation.md): bounded,
   non-secret host privilege and driver-debug helpers.
 

@@ -123,13 +123,13 @@ build and test semantics remain here:
 
 ```sh
 nix develop . --command python3 \
-  .agent/repo_entry/repo_host_privilege.py driver load \
+  <host-privilege-helper> driver load \
   /absolute/repository/tmp/build/<preset>/metaflux_core.ko
 nix develop . --command python3 \
-  .agent/repo_entry/repo_host_privilege.py driver live \
+  <host-privilege-helper> driver live \
   /absolute/repository/tmp/build/<preset>/metaflux_transport_cdev_live_qualification
 nix develop . --command python3 \
-  .agent/repo_entry/repo_host_privilege.py driver logs
+  <host-privilege-helper> driver logs
 ```
 
 The root helper validates canonical artifact names and the configured repository

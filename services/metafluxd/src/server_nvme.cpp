@@ -104,6 +104,8 @@ struct CodecModeEntry {
   std::atomic<std::uint64_t> stored_bytes{0U};
   std::atomic<std::uint64_t> enc_ns{0U};
   std::atomic<std::uint64_t> dec_ns{0U};
+  std::atomic<std::uint64_t> reclaim_dec_calls{0U};
+  std::atomic<std::uint64_t> reclaim_dec_ns{0U};
 };
 
 static std::string resolve_default_nvme_dir() {
@@ -531,6 +533,22 @@ void NvmeTierSupervisor::stop_locked() {
         std::cerr << " none";
       }
       std::cerr << '\n';
+      std::cerr << "metafluxd: nvme-codec-reclaim-modes";
+      bool any_rec = false;
+      for (std::size_t i = 0U; i < kCodecModeCount; ++i) {
+        const auto& e = codec_mode_stats_->entries[i];
+        const std::uint64_t rcalls = e.reclaim_dec_calls.load(std::memory_order_relaxed);
+        const std::uint64_t rns = e.reclaim_dec_ns.load(std::memory_order_relaxed);
+        if ((rcalls | rns) == 0U) {
+          continue;
+        }
+        any_rec = true;
+        std::cerr << " m" << i << ":calls=" << rcalls << ",dec_ns=" << rns;
+      }
+      if (!any_rec) {
+        std::cerr << " none";
+      }
+      std::cerr << '\n';
     }
     engine_->shutdown();
     engine_.reset();
@@ -697,6 +715,11 @@ bool NvmeTierSupervisor::decompress_chunk_with_optional_parallel(
     if (prc >= 0) {
       return prc == 1;
     }
+    const int sprc = nvme_codec::try_decompress_s224_parallel(
+        comp_data, comp_bytes, dst, logical_bytes, std::size_t{3U}, run_parallel);
+    if (sprc >= 0) {
+      return sprc == 1;
+    }
   }
   return nvme_codec::decompress(comp_data, comp_bytes, dst, logical_bytes);
 }
@@ -712,7 +735,17 @@ bool NvmeTierSupervisor::decompress_chunk(const void* comp_data, std::uint32_t c
   const bool ok = decompress_chunk_with_optional_parallel(comp_data, comp_bytes, dst,
                                                           logical_bytes, allow_parallel);
   if (timing) {
-    codec_dec_ns_.fetch_add(codec_now_ns() - t0, std::memory_order_relaxed);
+    const std::uint64_t elapsed = codec_now_ns() - t0;
+    codec_dec_ns_.fetch_add(elapsed, std::memory_order_relaxed);
+    if (__builtin_expect(mode_stats_enabled_ && codec_mode_stats_ != nullptr &&
+                             comp_bytes >= sizeof(nvme_codec::Header),
+                         0)) {
+      const std::uint8_t hdr_mode =
+          static_cast<const std::uint8_t*>(comp_data)[offsetof(nvme_codec::Header, mode)];
+      auto& entry = codec_mode_stats_->at(hdr_mode);
+      entry.reclaim_dec_calls.fetch_add(1U, std::memory_order_relaxed);
+      entry.reclaim_dec_ns.fetch_add(elapsed, std::memory_order_relaxed);
+    }
   }
   return ok;
 }

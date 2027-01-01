@@ -1,9 +1,7 @@
 # Workspace Scratch
 
 This directory owns build and product-test scratch (decision-0042).
-Current Agent operation state, receipts, and pending transactions have the
-narrow ignored home `.agent/agent_tmp/main/` (decision-0054); they are not build outputs
-or product authority. Git tracks this README so the directory exists; every other
+Git tracks this README so the directory exists; every other
 path under `tmp/` is host state and stays gitignored.
 
 | Kind | Home |

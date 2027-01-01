@@ -5,7 +5,7 @@
 直连优化后的实际代码与回归状态。扫描覆盖 adapters、runtime、
 compiler、compute、execution、contracts、transports、services、linux-kernel-drivers
 的源码入口、CMake 注册、测试和说明。本页解释能力，不建立第二份任务进度账本；
-产品目标与正式验收仍由 [Goal](../../.agent/repo-goal.json)及其证据管理。
+产品目标与正式验收仍由内部产品目标及其证据管理。
 
 2026-11-27/28 的 P0–P2 RDNA3/ggml 直连优化（含 O(1) LDS bitmap `top_k_f32` /
 `top_k_f32_batch`、WMMA16/32 Affine I6B GEMM、图 epoch 扫描缓存与并行 1 MiB 拷贝）
@@ -94,8 +94,8 @@ contracts 提供跨边界记录，不是顺序执行节点。ggml 直连不经�
 
 ### 兼容 API
 
-[Driver symbols.def](../../adapters/cuda/driver/symbols.def)有 151 项 IMPLEMENTED、
-49 项 TYPED_STUB；[NVML symbols.def](../../adapters/cuda/nvml/symbols.def)
+[Driver symbols.def](../../adapters/cuda/driver/symbols.def)有 161 项 IMPLEMENTED、
+39 项 TYPED_STUB；[NVML symbols.def](../../adapters/cuda/nvml/symbols.def)
 有 50 项 IMPLEMENTED、81 项 TYPED_STUB。这是两个文件的分类计数，非支持率，
 也不涵盖全部辅助导出和内部表。IMPLEMENTED 仍受参数/profile 限制；stub 返回值
 应看包装实现，部分查询使用默认值。以

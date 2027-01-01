@@ -1,0 +1,221 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="814" viewBox="0 0 1200 814" role="img" aria-labelledby="title desc">
+  <title id="title">MetaFlux Core — execution paths and shared infrastructure</title>
+  <desc id="desc">Managed CUDA requests reach metafluxd over IPC and use the runtime session and assembly. The ggml adapter dispatches in process through AMD direct or Vulkan Uni. The lower section maps compute, hardware plugins, storage, OS, kernel and shared ABI contracts. Arrows show runtime flow, not build dependencies.</desc>
+  <!-- Render from repository root with rsvg-convert -w 2400 -o docs/architecture/metaflux-core.png docs/architecture/metaflux-core.svg -->
+  <defs>
+    <style>
+      text { font-family: Roboto, sans-serif; fill: #142c45; font-size: 21px; }
+      .label { font-size: 24px; font-weight: 700; }
+      .heading { font-size: 27px; font-weight: 700; }
+      .detail { font-size: 20px; fill: #425975; }
+      .mono { font-family: 'JetBrainsMono Nerd Font', monospace; font-size: 18px; font-weight: 600; }
+      .tag { font-family: 'JetBrainsMono Nerd Font', monospace; font-size: 18px; font-weight: 700; text-anchor: middle; }
+      .blue { fill: #1558b4; }
+      .violet { fill: #6437aa; }
+      .mint { fill: #067063; }
+      .white { fill: #fff; }
+      .box { fill: #fff; stroke-width: 1.7; }
+      .flow { fill: none; stroke-width: 3.4; stroke-linejoin: round; stroke-linecap: round; }
+      .glyph { fill: none; stroke-width: 2.6; stroke-linecap: round; stroke-linejoin: round; }
+    </style>
+    <marker id="blue-arrow" markerUnits="userSpaceOnUse" markerWidth="14" markerHeight="14" refX="12" refY="7" orient="auto">
+      <path d="M0 0L13 7 0 14Z" fill="#2266bd"/>
+    </marker>
+    <marker id="violet-arrow" markerUnits="userSpaceOnUse" markerWidth="14" markerHeight="14" refX="12" refY="7" orient="auto">
+      <path d="M0 0L13 7 0 14Z" fill="#8051bf"/>
+    </marker>
+    <marker id="green-arrow" markerUnits="userSpaceOnUse" markerWidth="14" markerHeight="14" refX="12" refY="7" orient="auto">
+      <path d="M0 0L13 7 0 14Z" fill="#087c72"/>
+    </marker>
+    <g id="chip" class="glyph">
+      <rect x="9" y="9" width="36" height="36" rx="5"/>
+      <rect x="18" y="18" width="18" height="18" rx="2"/>
+      <path d="M17 2v7m10-7v7m10-7v7M17 45v7m10-7v7m10-7v7M2 17h7m-7 10h7m-7 10h7M45 17h7m-7 10h7m-7 10h7"/>
+    </g>
+    <g id="layers" class="glyph">
+      <path d="M2 16L27 3l25 13-25 13Z" fill="#e9dfff"/>
+      <path d="M2 27l25 13 25-13M2 38l25 13 25-13"/>
+    </g>
+    <g id="disk" class="glyph">
+      <ellipse cx="22" cy="10" rx="18" ry="7"/>
+      <path d="M4 10v25a18 7 0 0 0 36 0V10M4 22a18 7 0 0 0 36 0"/>
+    </g>
+  </defs>
+  <rect width="1200" height="814" fill="#f5f8fc"/>
+  <!-- Reading key -->
+  <rect width="1200" height="64" fill="#10283f"/>
+  <g transform="translate(37 10) scale(.78)">
+    <path d="M0 33l28 14 28-14v9L28 56 0 42Z" fill="#548fff"/>
+    <path d="M0 19l28 14 28-14v9L28 42 0 28Z" fill="#63d3c3"/>
+    <path d="M0 14L28 0l28 14-28 14Z" fill="#c6faf1"/>
+  </g>
+  <text x="100" y="44" class="white" style="font-size:35px;font-weight:700">MetaFlux Core</text>
+  <path d="M363 15v34" stroke="#557084" stroke-width="2"/>
+  <text x="387" y="42" style="font-size:29px;fill:#dceaf6">System architecture</text>
+  <path d="M717 32h38m-10-8 10 8-10 8" class="flow" stroke="#9adad7"/>
+  <text x="769" y="39" style="fill:#e4effa;font-size:20px">Runtime flow</text>
+  <rect x="923" y="16" width="96" height="32" rx="6" fill="#314c65"/>
+  <text x="971" y="39" class="tag white">L00–L10</text>
+  <text x="1031" y="39" style="fill:#e4effa;font-size:20px">Source layer</text>
+
+  <!-- Managed path. The compiler is an optional branch, not a mandatory stage. -->
+  <g id="managed">
+    <rect x="30" y="78" width="686" height="374" rx="19" fill="#e7f1ff" stroke="#bfd6f6" stroke-width="1.5"/>
+    <text x="54" y="110" class="heading blue">Managed CUDA</text>
+    <text x="692" y="109" text-anchor="end" class="blue">PyTorch · CUDA applications</text>
+    <g class="box" stroke="#adc9ed">
+      <rect x="52" y="124" width="298" height="66" rx="11"/>
+      <rect x="396" y="124" width="298" height="66" rx="11"/>
+      <rect x="52" y="214" width="642" height="44" rx="11"/>
+      <rect x="52" y="282" width="298" height="66" rx="11"/>
+      <rect x="52" y="372" width="298" height="66" rx="11"/>
+      <rect x="396" y="282" width="298" height="156" rx="11" stroke-dasharray="7 5" fill="#f7fbff"/>
+    </g>
+    <g class="flow" stroke="#2266bd" marker-end="url(#blue-arrow)">
+      <path d="M352 157H391"/>
+      <path d="M545 192v18"/>
+      <path d="M201 260v18"/>
+      <path d="M201 350v18"/>
+      <path d="M352 315h39" stroke-dasharray="5 6"/>
+      <path d="M201 440v34"/>
+    </g>
+    <g fill="#dfedff">
+      <rect x="68" y="132" width="56" height="28" rx="5"/>
+      <rect x="412" y="132" width="56" height="28" rx="5"/>
+      <rect x="68" y="222" width="56" height="28" rx="5"/>
+      <rect x="68" y="290" width="56" height="28" rx="5"/>
+      <rect x="68" y="380" width="56" height="28" rx="5"/>
+      <rect x="412" y="290" width="56" height="28" rx="5"/>
+    </g>
+    <g>
+      <text x="96" y="152" class="tag blue">L09</text>
+      <text x="440" y="152" class="tag blue">L07</text>
+      <text x="96" y="242" class="tag blue">L08</text>
+      <text x="96" y="310" class="tag blue">L10</text>
+      <text x="96" y="400" class="tag blue">L07</text>
+      <text x="440" y="310" class="tag blue">L05</text>
+    </g>
+    <text x="135" y="154" class="label">CUDA adapters</text>
+    <text x="68" y="179" class="detail">Driver · cuBLAS · NVML</text>
+    <text x="479" y="154" class="label">Runtime client</text>
+    <text x="412" y="179" class="detail">C17 fast path · ring queues</text>
+    <text x="135" y="244" class="label">Transport</text>
+    <text x="674" y="243" class="detail" text-anchor="end">Local IPC · shared memory / cdev</text>
+    <text x="135" y="312" class="label">metafluxd</text>
+    <text x="68" y="337" class="detail">Objects · command dispatch</text>
+    <text x="135" y="402" class="label">Runtime</text>
+    <text x="68" y="427" class="detail">Session + provider assembly</text>
+    <text x="479" y="312" class="label">Compiler</text>
+    <text x="412" y="337" class="detail">On demand · artifact cache</text>
+    <path d="M414 348h262" stroke="#d2e2f6" stroke-width="1.5"/>
+    <text x="545" y="373" text-anchor="middle" class="mono blue">PTX → Kernel IR</text>
+    <path d="M545 381v8M469 399v-5q0-5 5-5h142q5 0 5 5v6" class="glyph" stroke="#6d98d0"/>
+    <text x="469" y="422" class="detail" text-anchor="middle">CPU code</text>
+    <text x="621" y="422" class="detail" text-anchor="middle">SPIR-V</text>
+  </g>
+
+  <!-- Direct path. ggml selects one of two in-process backends. -->
+  <g id="direct">
+    <rect x="740" y="78" width="430" height="374" rx="19" fill="#f0ebfc" stroke="#d8c9f4" stroke-width="1.5"/>
+    <text x="762" y="110" class="heading violet">Direct ggml</text>
+    <text x="1148" y="109" text-anchor="end" class="violet">llama.cpp</text>
+    <g class="box" stroke="#cab5ed">
+      <rect x="762" y="124" width="386" height="66" rx="11"/>
+      <rect x="762" y="258" width="183" height="180" rx="11"/>
+      <rect x="965" y="258" width="183" height="180" rx="11"/>
+    </g>
+    <rect x="778" y="132" width="56" height="28" rx="5" fill="#ede5ff"/>
+    <text x="806" y="152" class="tag violet">L09</text>
+    <text x="846" y="154" class="label">ggml adapter</text>
+    <text x="778" y="179" class="detail">Tensor mapping · operator selection</text>
+    <g class="flow" stroke="#8051bf">
+      <path d="M955 192v40M854 252v-10q0-10 10-10h182q10 0 10 10v10"/>
+      <path d="M854 240v14" marker-end="url(#violet-arrow)"/>
+      <path d="M1056 240v14" marker-end="url(#violet-arrow)"/>
+      <path d="M854 440v34" marker-end="url(#violet-arrow)"/>
+      <path d="M1056 440v34" marker-end="url(#violet-arrow)"/>
+    </g>
+    <rect x="846" y="197" width="218" height="29" rx="6" fill="#f0ebfc"/>
+    <text x="955" y="219" text-anchor="middle" class="violet" style="font-size:20px;font-weight:500">In-process dispatch</text>
+    <g fill="#ede5ff">
+      <rect x="826" y="270" width="56" height="28" rx="5"/>
+      <rect x="1028" y="270" width="56" height="28" rx="5"/>
+    </g>
+    <text x="854" y="290" class="tag violet">L07</text>
+    <text x="1056" y="290" class="tag violet">L06</text>
+    <use href="#chip" transform="translate(832 306) scale(.82)" stroke="#7247b5"/>
+    <use href="#layers" transform="translate(1034 306) scale(.82)" stroke="#7247b5"/>
+    <g text-anchor="middle">
+      <text x="854" y="378" class="label">AMD direct</text>
+      <text x="854" y="403" class="detail">RDNA 3</text>
+      <text x="854" y="426" class="detail">KFD bridge</text>
+      <text x="1056" y="378" class="label">Vulkan Uni</text>
+      <text x="1056" y="403" class="detail">Direct kernels</text>
+      <text x="1056" y="426" class="detail">SPIR-V</text>
+    </g>
+  </g>
+
+  <!-- Shared capabilities, grouped by source ownership. -->
+  <g id="compute">
+    <rect x="30" y="478" width="1140" height="72" rx="15" fill="#103e4b"/>
+    <rect x="53" y="498" width="61" height="32" rx="6" fill="#a4eee2"/>
+    <text x="83.5" y="521" class="tag" style="fill:#103e4b">L06</text>
+    <text x="130" y="524" class="heading white">Compute</text>
+    <path d="M284 491v46M552 491v46M819 491v46" stroke="#42717a" stroke-width="1.7"/>
+    <text x="315" y="510" class="label white">Planning</text>
+    <text x="315" y="536" style="font-size:20px;fill:#c2e5e7">Tiling · fusion · packing</text>
+    <text x="582" y="510" class="label white">Kernel libraries</text>
+    <text x="582" y="536" style="font-size:20px;fill:#c2e5e7">CPU · RDNA 3 · Vulkan</text>
+    <text x="849" y="510" class="label white">Execution engines</text>
+    <text x="849" y="536" style="font-size:20px;fill:#c2e5e7">Native · Vulkan · CUDA · AMD</text>
+    <path d="M296 551v21" stroke="#087c72" class="flow" marker-end="url(#green-arrow)"/>
+  </g>
+  <g id="platform">
+    <rect x="30" y="576" width="532" height="106" rx="14" fill="#e1f5f0" stroke="#a4d9ce" stroke-width="1.7"/>
+    <rect x="52" y="587" width="56" height="28" rx="5" fill="#beeadf"/>
+    <text x="80" y="607" class="tag mint">L03</text>
+    <text x="122" y="609" class="label">Hardware abstraction</text>
+    <g class="glyph" stroke="#117d71" transform="translate(493 585)">
+      <path d="M9 2v10m14-10v10M3 12h26v3a13 13 0 0 1-26 0ZM16 28v7"/>
+    </g>
+    <text x="52" y="637" class="mono mint">mf_backend_api_v1</text>
+    <text x="251" y="637" class="detail">·  dlopen</text>
+    <text x="52" y="665" style="font-weight:500">CPU reference   ·   AMD KFD   ·   Vulkan Uni</text>
+  </g>
+  <g id="storage">
+    <rect x="582" y="576" width="588" height="106" rx="14" fill="#fff4df" stroke="#e7ce99" stroke-width="1.7"/>
+    <rect x="604" y="587" width="56" height="28" rx="5" fill="#ffe1a7"/>
+    <text x="632" y="607" class="tag" style="fill:#8b4a00">L04</text>
+    <text x="674" y="609" class="label">Tiered storage</text>
+    <text x="1084" y="609" text-anchor="end" style="fill:#895119;font-size:19px;font-weight:500">metafluxd · ggml</text>
+    <use href="#disk" x="1108" y="582" stroke="#a3610d"/>
+    <text x="604" y="637" class="detail">KV paging · block I/O · compression</text>
+    <g style="font-weight:700">
+      <text x="604" y="665">GPU pool</text>
+      <text x="803" y="665">Host DRAM</text>
+      <text x="1052" y="665">NVMe</text>
+    </g>
+    <g class="glyph" stroke="#aa6b11">
+      <path d="M723 658h53m-45-7-8 7 8 7m37-14 8 7-8 7M948 658h74m-66-7-8 7 8 7m58-14 8 7-8 7"/>
+    </g>
+  </g>
+  <g id="host">
+    <rect x="30" y="694" width="532" height="48" rx="12" fill="#fff" stroke="#cbd8e5" stroke-width="1.6"/>
+    <rect x="582" y="694" width="588" height="48" rx="12" fill="#fff" stroke="#cbd8e5" stroke-width="1.6"/>
+    <rect x="52" y="704" width="56" height="28" rx="5" fill="#e6edf5"/>
+    <text x="80" y="724" class="tag">L02</text>
+    <text x="122" y="726" class="label">OS primitives</text>
+    <text x="538" y="725" text-anchor="end" class="detail">io_uring · privilege</text>
+    <rect x="604" y="704" width="56" height="28" rx="5" fill="#e6edf5"/>
+    <text x="632" y="724" class="tag">L01</text>
+    <text x="674" y="726" class="label">Linux kernel</text>
+    <text x="1145" y="725" text-anchor="end" class="detail">cdev · vPCI · vroot</text>
+  </g>
+  <g id="contracts">
+    <rect x="30" y="754" width="1140" height="48" rx="12" fill="#162f47"/>
+    <rect x="52" y="764" width="56" height="28" rx="5" fill="#395873"/>
+    <text x="80" y="784" class="tag white">L00</text>
+    <text x="122" y="786" class="label white">Shared contracts</text>
+    <text x="1146" y="785" text-anchor="end" style="fill:#dfeef7">Versioned C ABI   ·   operator descriptors   ·   wire protocol   ·   shared layouts</text>
+  </g>
+</svg>

@@ -116,7 +116,7 @@ L2 命中/DRAM 事务计数，确定收益来自缓存、访存还是调度，�
 
 - 代码及命令：benchmark/gpu_weight_cache/README.md、probe.c、run.py、weight_shim.c、run_model.py、analyze.py。
 - 正式算子原始数据：tmp/bench/20261110-gpu-cache/v2/；模型：同级 model-v1/。
-- 保留失败：同级 v1/、diagnostic/；旧源码与二进制：.agent/agent_tmp/gpu-cache/。
+- 保留失败：同级 v1/、diagnostic/；旧源码与二进制保留于本地忽略暂存目录。
 - 结果清单：tmp/bench/20261110-gpu-cache/v2/results.json，SHA256 **a78f87b32433b59cbc4f8021d1d40999701ec11af29758b69d5a4425ffe9cb85**。
   清单绑定原始 stdout、stderr、健康状态、功率采样、源文件、后端、客户端和模型 hashes。
 - 原始大文件保留在本地忽略目录；Git 提交复现代码和报告。正式接受状态以 Goal 与交付回执为准。

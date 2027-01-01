@@ -851,6 +851,7 @@ void mf_cuda_module_reset_test_state_locked(void);
 /* Foreach AdamW peephole fusion & lazy temp guards (provider_launch.c). */
 int mf_cuda_adam_ph_has_pending(void);
 int mf_cuda_adam_ph_has_any(void);
+void mf_cuda_norm_rstd_invalidate_range(uint64_t addr, uint64_t bytes);
 CUresult mf_cuda_adam_ph_flush_locked(uint32_t context_index, mf_cuda_object* context);
 CUresult mf_cuda_adam_ph_flush_for_sync_locked(uint32_t context_index, mf_cuda_object* context);
 CUresult mf_cuda_adam_ph_flush_all_locked(uint32_t context_index, mf_cuda_object* context);

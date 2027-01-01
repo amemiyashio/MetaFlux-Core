@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate the MetaFlux v0.3 11-layer (L00..L10) component dependency graph.
+"""Validate the MetaFlux 11-layer (L00..L10) component dependency graph.
 
 Consumes the JSON written by cmake/MetaFluxComponentGraph.cmake at configure
 time and enforces six strict architectural invariants:
@@ -151,7 +151,7 @@ def main() -> int:
         role = entry.get("role", "")
         layer_num = ROLE_TO_LAYER.get(role)
         if layer_num is None:
-            errors.append(f"component {comp_id} has unknown v0.3 role '{role}'")
+            errors.append(f"component {comp_id} has unknown layer role '{role}'")
             continue
 
         expected_layer = f"L{layer_num:02d}"

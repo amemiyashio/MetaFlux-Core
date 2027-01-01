@@ -49,8 +49,7 @@ for maximum and exponential-sum reductions.
 UI downloads, and builds the backend with declared ROCm tools:
 
 ```sh
-python3 -B .agent/repo_entry/repo_write_hook.py -- \
-  nix develop .#rocm --ignore-environment --keep HOME --keep USER \
+nix develop .#rocm --ignore-environment --keep HOME --keep USER \
   --command bash adapters/ggml/build.sh
 ```
 
@@ -60,8 +59,7 @@ For enumeration, point `GGML_BACKEND_PATH` at that module and
 `LD_LIBRARY_PATH` at the client library directory:
 
 ```sh
-python3 -B .agent/repo_entry/repo_write_hook.py -- \
-  nix develop .#rocm --ignore-environment --keep HOME --keep USER --command \
+nix develop .#rocm --ignore-environment --keep HOME --keep USER --command \
   env GGML_BACKEND_PATH="$PWD/tmp/build/release/adapters/ggml/libggml-metaflux.so" \
   LD_LIBRARY_PATH="$PWD/tmp/build/llama.cpp-client/bin" \
   tmp/build/llama.cpp-client/bin/llama-cli --list-devices
@@ -88,8 +86,7 @@ slots sharing a 4,096-token context. Pass the first shard of the model to the
 launcher and keep both GGUF shards in the same directory.
 
 ```sh
-python3 -B .agent/repo_entry/repo_write_hook.py -- \
-  nix develop .#rocm --ignore-environment --keep HOME --keep USER --command \
+nix develop .#rocm --ignore-environment --keep HOME --keep USER --command \
   env MF_METAFLUX_ATTN_WAVE8=1 bash adapters/ggml/serve-qwen-history.sh \
   benchmark/models/qwen2.5-7b/qwen2.5-7b-instruct-q4_k_m-00001-of-00002.gguf \
   -np 16 -c 4096

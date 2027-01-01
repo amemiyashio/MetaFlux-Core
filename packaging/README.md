@@ -50,7 +50,7 @@ Packaged Add/Copy and socket-activation fixtures do not qualify ordinary
 PyTorch applications. The declared corpus's process entry belongs to
 work-item-0.2.0.3; the installed launcher, backend selection, render-node/socket
 permissions, upgrade, environment restoration and removal journey belong to
-[the current project roadmap](../.agent/repo_project/repo_roadmap/repo-readme.md).
+the project roadmap.
 
 Complete DEB and RPM packages apply `metaflux` sysusers and tmpfiles metadata,
 with `useradd`/`groupadd` and explicit directory creation as the minimal-image
@@ -85,5 +85,5 @@ The default emits one DEB, RPM, and deterministic gzip-compressed tar archive.
 Use repeated `--format deb`, `--format rpm`, or `--format tar` for a subset.
 The provider-only package uses `--kind provider` and does not require the
 generic target inputs. Set `SOURCE_DATE_EPOCH` or `--source-date-epoch` to
-rebuild byte-identical artifacts. See [RELEASE-NOTES-v0.2.0.md](RELEASE-NOTES-v0.2.0.md)
+rebuild byte-identical artifacts. See [RELEASE-NOTES-v0.1.0.md](RELEASE-NOTES-v0.1.0.md)
 for the frozen public compatibility commitment and release manifests.

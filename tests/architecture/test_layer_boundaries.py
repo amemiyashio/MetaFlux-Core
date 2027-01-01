@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the configured v0.3 11-layer production edges and the implementation they connect."""
+"""Check the configured 11-layer production edges and the implementation they connect."""
 from __future__ import annotations
 
 import argparse
@@ -140,7 +140,7 @@ def main() -> None:
         "ctest", "--test-dir", str(build), "-R",
         "^metaflux.architecture-integration.(vulkan-worker|session-cpu|session-vulkan)$", "--verbose",
         "--output-on-failure", "--no-tests=error"]))
-    print("Actual v0.3 11-layer ownership, isolation, and Vulkan output/lifetime verified")
+    print("Actual 11-layer ownership, isolation, and Vulkan output/lifetime verified")
 
 
 if __name__ == "__main__":

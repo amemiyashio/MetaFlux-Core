@@ -1,220 +1,136 @@
 # MetaFlux Core
 
-MetaFlux Core is a compatibility and execution substrate for accelerator
-applications. It provides bounded CUDA Driver, NVML and cuBLAS interfaces,
-PTX compilation and CPU execution, and Vulkan compute. The product architecture
-aims to connect existing accelerator applications to native execution with
-minimal steady-state overhead. On AMD, a pinned llama.cpp/ggml adapter currently
-exercises the native KFD path as a temporary performance validation harness.
-CUDA and model workloads are supported within the qualified API, input-format,
-device and application profiles.
+**English** | [简体中文](docs/i18n/README.zh-CN.md) | [繁體中文](docs/i18n/README.zh-TW.md) | [日本語](docs/i18n/README.ja.md) | [한국어](docs/i18n/README.ko.md) | [Deutsch](docs/i18n/README.de.md) | [Français](docs/i18n/README.fr.md) | [Español](docs/i18n/README.es.md) | [Русский](docs/i18n/README.ru.md)
 
-Start with the [capability scan](docs/architecture/module-capabilities.md),
-[architecture index](docs/architecture/README.md),
-[module layout](docs/architecture/module-layout.md) and
-[plugin design](docs/architecture/plugin-architecture.md).
+> **A general-purpose foundation for compute compatibility and execution**\
+> A stable C ABI lets applications run across hardware platforms. The focus is high single-node throughput and storage oversubscription across three tiers (`L1 ↔ L2 ↔ NVMe`).
+
+[v0.1.0](VERSION) · [Quickstart](#quickstart) · [Execution paths and compatibility](#execution-paths-and-compatibility) · [Architecture](#architecture) · [Benchmarks](#benchmarks) · [Milestones](#milestones-and-progress) · [Documentation](docs/README.md) · [MITNC-1.1](https://github.com/the-shop/mitnc/blob/main/LICENSE)
+
+MetaFlux Core is designed for **heterogeneous computing across multiple devices, vendors and architectures**. It decouples application interfaces from hardware backends so PyTorch and `llama.cpp` can keep using CUDA and `ggml`, respectively. The goal is to run supported operations on CPUs, integrated GPUs and discrete GPUs with the same application code and minimal runtime overhead.
+
+The native execution engine dynamically loads multiple hardware plugins through a stable C ABI and lists their devices together. The [multi-device integration test](tests/architecture/session_native_exec.cpp) submits work to both a CPU and an AMD RDNA 3 GPU in one session and checks the results on each device. Vulkan-Uni has also been tested on a Radeon 780M. The [plugin interface](docs/architecture/plugin-architecture.md) allows for future ARM64, RISC-V, FPGA and NPU backends.
+
+When model weights and KV caches exceed available GPU memory, the storage engine migrates and prefetches data on demand across **GPU buffers, host memory and NVMe**. This tiered design aims to make full use of compute resources and bandwidth at each tier to maximize end-to-end throughput.
+
+## Quickstart
+
+The provider tests run on x86-64 Linux. Install Nix with `nix-command` and `flakes` enabled, then open the development shell from the repository root.
+
+```sh
+nix develop .
+```
+
+Build and test the provider inside the development shell.
+
+```sh
+cmake --preset provider -DMETAFLUX_NVIDIA_HEADER_DIR="$METAFLUX_NVIDIA_HEADER_DIR"
+cmake --build --preset provider --parallel 4
+ctest --preset provider -R 'provider[.]cuda' --no-tests=error
+```
+
+Build artifacts are in `tmp/build/provider/`. Check that CTest found tests and reports `100% tests passed`. These tests cover library loading, exported symbols and selected CUDA API behavior. Run the backend tests separately to verify GPU execution.
+
+## Execution paths and compatibility
+
+| Application | How it runs | Tested scope |
+| --- | --- | --- |
+| [PyTorch / CUDA](adapters/cuda/README.md) | The CUDA adapter sends requests over IPC to `metafluxd`. The runtime selects a backend. | Stock PyTorch `2.11.0+cu126` passed 19 end-to-end inference and training tests on Vulkan. |
+| [llama.cpp / ggml](adapters/ggml/README.md) | `ggml` calls AMD or Vulkan in the application process, without `metafluxd`. | Qwen2.5 inference on Radeon 780M. GPU execution depends on the operator, tensor shape, data type and memory layout. |
+
+The symbol manifests mark 161 of 200 [CUDA Driver](adapters/cuda/driver/symbols.def) entries and 50 of 131 [NVML](adapters/cuda/nvml/symbols.def) entries as implemented. The remaining entries are stubs. Support for cuDNN, Triton and `torch.compile` (Inductor) is incomplete. [Compatibility details](docs/architecture/module-capabilities.md)
 
 ## Architecture
 
-```mermaid
-flowchart TD
-    CUDA[L09: CUDA / NVML / cuBLAS / cuFFT / cuSOLVER adapters] --> Client[L07: runtime/client]
-    Client --> Transport[L08: transport/shm, cdev, vfio-user]
-    Transport --> Service[L10: services/metafluxd + L04: storage/tiering]
-    Service --> Compiler[L05: compiler/frontends, ir, targets]
-    Service --> Assembly[L07: runtime/assembly]
-    Compiler --> Assembly
-    Plugin[Explicit backend C ABI plugin] -. host adaptation .-> Assembly
-    Assembly --> Session[L07: runtime/session · L00-only]
-    Session --> Compute[L06: compute/core, kernels, engines]
-    Compute -. dlopen via mf_backend_api_v1 .-> HAL[L03: hal/cpu, gpu/amd-kfd, gpu/vulkan, power, binding]
-    GGML[L09: adapters/ggml] --> Direct[L07: runtime/client/amd-direct]
-    Direct --> Compute
-    Compute --> HAL
-    HAL --> OS[L02: os/ · libc-only]
-    HAL --> Device[Hardware devices, queues and completion]
-```
+![MetaFlux Core architecture showing the managed CUDA and direct ggml paths, compute engines, hardware plugins and tiered storage](docs/architecture/metaflux-core.png)
 
-The CUDA service route is part of the product architecture and has bounded CPU
-PTX/JIT/AOT qualification. Physical Vulkan component execution has its own
-qualification scope. The temporary ggml validation path uses the AMD C17 host
-and KFD execution, bypassing the daemon and C++ Provider selection so a real
-model can exercise the native driver path directly. The reusable pieces are
-device resource handling, submission, completion and their performance baselines.
+Arrows show runtime calls. `L00` through `L10` identify source layers. The storage tiers `L1`, `L2` and `L3` refer to the GPU buffer pool, host memory and NVMe, respectively.
 
-For the integrated AMD path, the zero-overhead target means that steady-state
-software overhead added above native submission is near zero within measurement
-uncertainty under equivalent execution and completion semantics. The existing
-ggml results establish a direct-path reference for the tested workloads. The
-paired comparison against the integrated upper stack remains open. See the
-[AMD integration target and evidence boundaries](docs/architecture/module-layout.md#amd-直连与上层接入).
+The runtime loads hardware plugins through a versioned C ABI. The compiler lowers supported PTX to Kernel IR and generates code for CPU or Vulkan. Execution engines and hardware plugins can evolve independently.
 
-| Layer | Module | Responsibility |
+| Layer | Directory | Responsibility |
 | --- | --- | --- |
-| **L00** | [contracts](contracts/README.md) | Cross-boundary C ABI (`hal`, `operator`, `storage`, `protocol`, `shared`, `driver/linux`), `Deps = ∅` |
+| **L00** | [contracts](contracts/README.md) | Versioned cross-boundary C ABI (`hal`, `operator`, `storage`, `protocol`, `shared`, `driver/linux`), `Deps = ∅` |
 | **L01** | [kernel](kernel/README.md) | Ring-0 host kernel modules & virtual PCI/vroot models (`kernel/linux/{cdev,vpci,vroot,tests}`) |
 | **L02** | [os](os/README.md) | Pure-C17 `libc`-only host OS primitives (`metaflux/os/{async_io,privilege}.h`, `os/linux/{privilege,uring}`) |
-| **L03** | [hal](hal/README.md) | Hardware platform plugins (`cpu`, `gpu/amd-kfd`, `gpu/vulkan`, `power/amd`) and C17 `hal/binding` |
-| **L04** | [storage](storage/README.md) | Tiered memory & NVMe engine (`blockio`, `kvstore/{pager,sparse,moe}`, multi-ISA `tiering`) |
-| **L05** | [compiler](compiler/README.md) | PTX frontend, Kernel IR (`ir`), artifact cache, and CPU/Vulkan target codegen |
-| **L06** | [compute](compute/README.md) | Mathematical planners (`core`), kernel libraries (`kernels/*`), and execution engines (`engines/*`) |
-| **L07** | [runtime](runtime/README.md) | Neutral `core`, vendor-free `session`, `assembly` (plugin loader, fast dispatch), and C17 `client/` |
-| **L08** | [transport](transport/README.md) | Pure IPC & remote fabric (`shm`, `cdev`, `vfio-user` split client/worker halves) |
+| **L03** | [hal](hal/README.md) | Hardware platform plugins (`cpu`, `gpu/amd-kfd`, `gpu/vulkan`, `power/amd`) and pure-C17 `hal/binding` |
+| **L04** | [storage](storage/README.md) | Tiered memory & NVMe engine (`blockio`, `kvstore/{pager,sparse,moe}`, multi-ISA `tiering` codec & spiller) |
+| **L05** | [compiler](compiler/README.md) | PTX frontend, Kernel IR (`ir`), persistent artifact cache, and CPU/Vulkan SPIR-V target codegen |
+| **L06** | [compute](compute/README.md) | Math planners (`core`), kernel libraries (`kernels/*`), and execution engines (`engines/{native,vulkan,amd-rdna3,cuda}`) |
+| **L07** | [runtime](runtime/README.md) | Neutral `core`, vendor-free `session`, `assembly` (plugin loader & fast dispatch), and pure-C17 `client/` |
+| **L08** | [transport](transport/README.md) | Pure IPC & remote fabric (`shm`, `cdev`, `vfio-user`, split into `client/` and `worker/`) |
 | **L09** | [adapters](adapters/README.md) | Pure-C17 ecosystem frontends (`cuda/{driver,cublas,cufft,cusolver,nvml,passthrough}`, `ggml`) |
-| **L10** | [services](services/README.md) | Long-lived host daemons (`metafluxd`, `metaflux-kvd`, `metaflux-vfio-userd`) |
+| **L10** | [services](services/README.md) | Long-lived host daemons (`metafluxd`, `metaflux-kvd`, `metaflux-vfio-userd`; forbidden from linking `L06`/`L09`) |
 
-Plugins attach at their owning boundary using a 2-tier double-plugin model over
-`mf_backend_api_v1` + self-describing `mf_backend_descriptor_ext_v1`
-(`backend_class`, `device_kind`, `target_arch`, `artifact_formats`,
-`argument_format`):
-- **L06 execution engine plugins (`compute/engines/`)**:
-  `libmetaflux_exec_native.so` (`exec-native`, zero compile-time HAL links;
-  dynamically loads L03 HALs via `METAFLUX_NATIVE_PLATFORMS`),
-  `libmetaflux_exec_cuda.so` (`nvidia-cuda`, `GPU / NVIDIA_CUDA`), and
-  `libmetaflux_exec_vulkan.so` / `libmetaflux_vulkan_backend.so`
-  (`vulkan-portable`, `GPU / VULKAN_SPIRV`).
-- **L03 hardware HAL plugins (`hal/`)**:
-  `libmetaflux_platform_amd_kfd.so` (`amd-kfd`, `GPU / AMD_RDNA3`),
-  `libmetaflux_platform_vulkan_uni.so` (`vulkan-uni`, `GPU / VULKAN_SPIRV`,
-  pure `dlopen("libvulkan.so.1")` with Async Compute, ReBAR slab pool, BDA +
-  256B push constants, Wave32 CoopMat, and 16-slot command batching), and
-  `libmetaflux_platform_cpu.so` (`cpu-reference`, `CPU / GENERIC`), loadable
-  either directly into `runtime::Session`, via `compute/engines/vulkan`, or
-  underneath `exec-native`.
-Hosts assemble plugins via `make_registry_from_plugins()` or
-`METAFLUX_BACKEND_PLUGINS`. Physical NVIDIA qualification, automatic discovery
-and hot upgrades remain separate work.
-See the [plugin design](docs/architecture/plugin-architecture.md) and
-[remaining plugin work](docs/architecture/module-capabilities.md#插件化剩余工作).
+## Benchmarks
 
-## Direct-path full-model measurements
+**Test system** · AMD Ryzen 7 H 255 · Radeon 780M (`gfx1103`) · 30 GiB RAM · WD_BLACK SN7100 1 TB
 
-In the November 27–28 P0–P2 RDNA3/ggml direct-path optimization waves on Radeon
-780M (`gfx1103`) — introducing O(1) LDS bitmap `top_k_f32` / `top_k_f32_batch`,
-WMMA16/32 Affine I6B GEMM, graph-epoch scan caching and parallel 1 MiB host
-transfers — aggregate throughput on `64way-bsamp1` reached **388.82 tokens/s**
-and `16way-equal` sustained **248.5–249.1 tokens/s**, with 100% SHA-256
-bit-exact outputs and zero kernel spills (`TOTAL_SPILLS_OR_PRIV=0`). The
-single-stream `>50 token/s` goal and paired upper-stack AMD zero-overhead
-comparison remain open.
+| Workload | Configuration | Measured result |
+| --- | --- | --- |
+| Qwen2.5-7B | Single RAG request, speculative decoding with Qwen2.5-0.5B | `54.35 tok/s` |
+| Qwen2.5-7B | Aggregate across 64 concurrent requests | `388.82 tok/s` |
+| ResNet-50 | Total for four 3×3 FP16 convolutions | `2.843 ms` |
+| 32 GiB · NVMe | Standalone run, third pass | `7.791 GB/s` |
+| 80 GiB · NVMe | Cold load | `6.06 GB/s` |
+| 80 GiB · NVMe | Third pass | `7.206 GB/s` |
 
-On November 19, the native KFD path on Radeon 780M delivered **43.90 aggregate
-output tokens/s** for eight Qwen2.5-7B-Instruct Q4_K_M requests generating
-16 to 128 tokens each, up from 42.56. All six paired runs improved, with a
-median gain of 3.25%. When all eight requests generated 128 tokens, throughput
-rose from **56.63 to 59.61 tokens/s** across two pairs (5.26% paired gain). Both workloads used
-40-token prompts and timed the whole request group, including prefill.
-The 1.5B variable-length workload gained 0.44% by paired median, with mixed
-results across its three pairs. [Split I8 decode measurements](docs/performance/2026-11-19-i8-decode-study.md#无插桩服务对照)
+Storage throughput counts the data processed by the workload. Compression changes how many bytes the drive reads. Single-stream and aggregate generation rates come from different configurations. See the [model results](docs/architecture/module-capabilities.md) and [kernel and storage measurements](docs/performance/2026-12-10-kv-nvme-e2e-serving.md).
 
-In the November 18 attention study on Radeon 780M, Qwen2.5-7B-Instruct Q4_K_M reached **53.50 output tokens/s
-at eight concurrent requests and 55.26 at sixteen** with wave-lane attention
-enabled. All six matched runs gained throughput. The median paired gains were
-1.45% and 1.64%, respectively, for 40-token prompts and 128-token responses.
-See the [adapter instructions](adapters/ggml/README.md#enable-wave-lane-attention-on-radeon-780m)
-and the [paired measurements](docs/performance/2026-11-18-qwen-history-width.md#gfx1103-注意力的-wave-内归约).
+## Milestones and progress
 
-In the earlier 2026-11-18 energy comparison on the same model, the Radeon 780M
-delivered **53.01 output tokens/s at 0.905 tokens/J** across eight simultaneous
-requests. At sixteen requests, throughput reached 53.66 tokens/s and median
-time to first content rose from 2.65 to 4.93 seconds. Energy uses the SoC power
-sensor over the request window. [Measurements and public comparisons](docs/performance/2026-11-18-qwen-history-width.md#并发能效复测)
+Current work focuses on **PyTorch compatibility (M4)** and **single-node throughput (M5)**. Batch 221 has passed verification. Batch 222 is next. The table summarizes [roadmap progress](docs/roadmap.md) and [target versions](docs/release-versioning.md).
 
-The [2026-11-10 GPU report](docs/performance/2026-11-10-gpu-midsize.md)
-records the delivered Radeon 780M / gfx1103 result for Qwen2.5-7B-Instruct
-Q4_K_M, with pinned llama.cpp revision
-`b29c606e28a01b1bc8c1351026a0fa6e616bf6c4`.
-Both sides use the same attention stability repair; their W4 M16–31 dispatch
-differs. Results below are three alternating baseline/candidate pairs per load.
+| Milestone | Release Line | Core Scope & Deliverables | Status | Adaptation Progress |
+| --- | --- | --- | --- | --- |
+| **M1 — Foundation & Core ABI** | `v0.1.0` | Versioned `L00` C ABI, pure-C17 CUDA/cuBLAS/NVML providers, CPU Kernel IR `interpreter`/`jit`/`aot`, `metafluxd` memfd transport, packaging for `nixos`/`deb`/`rpm`/`tar` | **Completed** | `100%` — pure-C17 `libcuda.so.1` closure & `v0.1.0` foundation verified |
+| **M2 — Transport, Kernel & Lifecycle** | `v0.1.1` – `v0.1.2` | Local `cdev` & guest `vfio-user` transports, generation/epoch lifecycle model, Ring-0 `cdev`/`vpci`/`vroot` kernel modules | **Mostly Completed** | `90%` — lifecycle model & local transports verified · production `vfio-userd` assembly open |
+| **M3 — Vulkan Execution & 11-Layer Convergence** | `v0.1.3` | Strict 11-layer DAG `L00 → L10`, 2-tier self-describing plugin ABI `mf_backend_api_v1`, MLIR → SPIR-V 1.6 zero-spill compiler, `L02 os/` & `L03 hal/` split | **Completed** | `100%` — `check-component-graph` `3/3`, zero static Vulkan/HSA in `metafluxd`, `249` zero-spill SPIR-V kernels |
+| **M4 — Stock PyTorch CUDA-on-Vulkan E2E** | `v0.1.4` | Unmodified Stock PyTorch `2.11.0+cu126` inference & training: eager, CUDA Graph, Transformer, GPT-2/Llama, AMP FP16/BF16, SDPA/GQA, direct CoopMat Conv2D | **In Progress** | `85%` — `19/19` E2E tests with `0` CPU fallback, SyncVal `3/3` incl. Conv2D, `161/200` CUDA & `50/131` NVML symbols · `cuDNN`/Inductor/remaining stubs open |
+| **M5 — Single-Device Throughput Optimization & 3-Tier NVMe Engine** | `v0.1.5` | Throughput tuning for native AMD RDNA3 `gfx1103` and Vulkan-Uni, rate-first `L1 ↔ L2 ↔ NVMe` `io_uring` tiering, parallel codec/spiller, unified `./scripts/metaflux` CLI | **In Progress** | `85%` — `32 GiB` Pass 3 `7.791 GB/s`, `80 GiB` Pass 2–3 `7.19–7.21 GB/s`, `Qwen2.5-7B` `54.35 / 253.1 / 388.8 tok/s`, CLI `39/39` tests · Batch 222 `#244..#249` & `soak` next |
+| **M6 — Stability, Packaging Matrix & Release Readiness** | `v0.1.6` / `v0.1.8` | Full 19-workload SyncVal, 4–24h mixed `soak` & pSLC-fold resilience, reproducible package/VM matrix, long-running 30B+ MoE serving | **Planned** | `20%` — `soak` CLI & packaging pipeline ready · `v0.1.8` deferred pending full readiness & explicit sign-off |
+| **M7 — Multi-Vendor & Heterogeneous Expansion** | `v0.1.9+` / `v0.2` | Discrete AMD, Intel/NVIDIA physical Vulkan matrix, ARM/RISC-V/FPGA/NPU HAL plugins via stable C ABI, broader ecosystem frontends | **Planned** | `10%` — plugin ABI & neutral `L00–L07` boundaries frozen · multi-vendor physical matrix open |
 
-| Concurrent requests | Repaired control, token/s | Candidate, token/s | Median paired speed ratio |
-| ---: | ---: | ---: | ---: |
-| 1 | 15.290 | 15.287 | 0.99933 |
-| 4 | 44.425 | 44.385 | 0.99927 |
-| 8 | 48.131 | 48.064 | 0.99939 |
-| 16 | 21.158 | 50.334 | 2.37982 |
+## Development and contributions
 
-Single-request numbers measure decode; concurrent numbers measure total
-throughput including prefill. Inputs contain 40 tokens and each request generates
-128 tokens. Sixteen-request capacity is 256 tokens per slot, so these results
-do not qualify long-context serving. The recipe uses one CPU thread, W4 GPU
-compute, synchronous execution and disabled attention audit scans.
+If you find MetaFlux Core useful, consider giving it a star on GitHub. We welcome pull requests for bug fixes, new features and documentation improvements.
 
-At sixteen requests, candidate GPU busy averages 92.80–93.20% and process CPU
-usage is about 1.02 core equivalents. Busy time is not effective FLOP utilization
-or proof of a hardware ceiling. Core model mathematics ran on GPU in the
-recorded route; CPU work still includes GET_ROWS, client scheduling, sampling,
-submission/waiting and output handling.
+When submitting a change, include the affected execution path, reproduction steps and test results. For performance changes, report hardware, drivers, input sizes and a baseline measured on the same system.
 
-Validation includes 8,687 scored tokens with PPL/CPU-reference ratio 0.993184614,
-complete logits comparisons, independent CPU operator references, 38,400
-attention stability executions and 250 checked generation requests.
-The report preserves the rejected v1 run and reproduced old-kernel NaNs.
-The retained **single-stream >50 token/s goal remains open**; aggregate
-sixteen-request throughput does not close it.
+[Source layout](docs/architecture/repo-layout.md) · [Plugin API](docs/architecture/plugin-architecture.md) · [Testing](tests/README.md) · [Developer tools](tools/README.md)
 
-Historical operator and logical-bandwidth measurements are documented in the
-[system baseline](docs/performance/2026-11-09-system-baseline.md).
-Kernel TFLOP/s, cache-equivalent bandwidth and matrix-only prefill estimates
-remain separate from full-model generation and physical DRAM traffic.
+[Roadmap](docs/roadmap.md) · [Packaging and deployment](packaging/README.md) · [Versioning](docs/release-versioning.md) · [Research references](references/README.md)
 
-The [GPU draft experiment](docs/performance/2026-11-18-gpu-draft.md) separately
-measures a Vulkan draft model paired with the native MetaFlux target. Its gains
-apply to the tested inference configuration and measure a different effect from
-the overhead of connecting the upper stack to native execution.
+## Open-Source Acknowledgments
 
-## Build and contribute
+The following projects provide development tools, compatibility targets and algorithm design references for MetaFlux Core.
 
-Start with the
-[Agent entry guide](.agent/repo-readme.md) and
-[project-specific guide](.agent/repo_project/repo-readme.md).
-Use the repository hook and pinned Nix environment:
+| Project | Role / Reference |
+| --- | --- |
+| [DeepSeek FlashMLA](https://github.com/deepseek-ai/FlashMLA) | Design reference for efficient Multi-head Latent Attention (MLA) decoding and paged KV-cache kernels |
+| [MiniMax MFlashKV](https://github.com/MiniMax-AI/MFlashKV) | Design reference for sparse attention (MSA2) and asynchronous 4 KiB NVMe-backed KV-cache tiering co-design |
+| [FlashAttention](https://github.com/Dao-AILab/flash-attention) | Design reference for IO-aware tiled exact attention algorithms |
+| [PyTorch](https://github.com/pytorch/pytorch) | Primary compute and CUDA compatibility target ecosystem (`2.11.0+cu126`) |
+| [llama.cpp](https://github.com/ggml-org/llama.cpp) · [ggml](https://github.com/ggml-org/ggml) | Inference frontend, cross-platform tensor runtime, and quantization ecosystem |
+| [LLVM / MLIR](https://github.com/llvm/llvm-project) | Compiler infrastructure, MLIR dialect stack, and CPU code generation toolchain |
+| [Khronos Vulkan-Headers](https://github.com/KhronosGroup/Vulkan-Headers) · [SPIRV-Tools](https://github.com/KhronosGroup/SPIRV-Tools) | Portable GPU compute headers, validation tooling, and SPIR-V ecosystem |
+| [Mesa / RADV](https://gitlab.freedesktop.org/mesa/mesa) | Open-source Vulkan driver (`gfx1103` / PHOENIX) and layered driver architecture prior art |
+| [Nix / Nixpkgs](https://github.com/NixOS/nixpkgs) | Reproducible build environment and pinned toolchain packaging |
 
-```sh
-python3 -B .agent/repo_entry/repo_write_hook.py -- git config core.hooksPath .githooks
-python3 -B .agent/repo_entry/repo_write_hook.py -- \
-  nix develop . --ignore-environment --keep HOME --keep USER --command cmake --preset dev
-python3 -B .agent/repo_entry/repo_write_hook.py -- \
-  nix develop . --ignore-environment --keep HOME --keep USER --command cmake --build --preset dev
-python3 -B .agent/repo_entry/repo_write_hook.py -- \
-  nix develop . --ignore-environment --keep HOME --keep USER --command ctest --preset dev
-```
+## License
 
-For daily single-device workflows (diagnostics, builds, tests, layer graph,
-SyncVal, daemon control, NVMe checks, benchmarks, and Nix hygiene), the
-unified pure-stdlib CLI in [scripts/README.md](scripts/README.md) wraps these
-commands:
+MetaFlux Core is distributed under the [MIT + No Capture License (MITNC-1.1)](https://github.com/the-shop/mitnc/blob/main/LICENSE). Materials with separate licenses retain their own terms.
 
-```sh
-./scripts/metaflux doctor --quick
-./scripts/metaflux status
-./scripts/metaflux --dry-run build all
-./scripts/metaflux test cli
-```
+The source code is publicly available. Section 2 defines exclusions based on conduct. Users outside those exclusions may use, modify, redistribute and sell the work under the license terms.
 
-These are development build/test commands. Formal product acceptance runs
-through Harness `run --repo-execute` and parent `settle` under the approved
-environment and live task context.
+## Acknowledgments
 
-Nix pins tools; CMake, Ninja and CTest own build and tests; Clang/LLD compile
-userspace. Presets write below `tmp/build/<preset>`. Use the `vulkan` Nix profile
-and CMake preset for Vulkan, or the `rocm` profile and
-[ggml build recipe](adapters/ggml/README.md) for the measured AMD route.
-[Generic Linux releases](tools/build-generic-release.sh) select a target SDK;
-kernel drivers use the target kernel's Kbuild separately.
+Presented by **Funcity Mushroom Robot Team**.
 
-## Status and evidence
+Special thanks to my manager for giving me “20% time” to explore my own ideas and for setting aside an R&D budget for the MetaFlux Core project.
 
-[Goal](.agent/repo-goal.json) owns product objectives and accepted progress.
-The [plan](.agent/repo_project/repo-plan.json) orchestrates tasks;
-ignored evidence and delivery receipts live under `.agent/agent_tmp/`.
-Generated builds, models and raw measurements live under [tmp](tmp/README.md).
-Git history retains previous source and documentation.
+Thanks also to Google DeepMind, DeepSeek, MiniMax, and Z.ai for their technical support.
 
-The [capability scan](docs/architecture/module-capabilities.md) distinguishes
-working bounded routes from planning interfaces, experimental passthrough,
-unfinished dynamic packages and pending VFIO/PCI/vroot deployment qualification.
-The [PyTorch roadmap](.agent/repo_project/repo_roadmap/repo-readme.md) and
-[product facts](.agent/repo_project/repo-product-facts.md) define that separate
-application profile. [Research references](references/README.md) are pinned
-on-demand source links, not ordinary build dependencies.
+## Contact
+
+For questions or feedback about MetaFlux Core, email <siliconwanderer@icloud.com>.

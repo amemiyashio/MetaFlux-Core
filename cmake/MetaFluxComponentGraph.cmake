@@ -1,5 +1,5 @@
 # Component registry and 11-layer (L00..L10) dependency-graph export for
-# architecture checks (decision-0011, v0.3 11-layer redesign). Every boundary
+# architecture checks (decision-0011, 11-layer redesign). Every boundary
 # target registers itself with a stable component id, layer-prefixed role
 # (l00-*..l10-*), and language; the generated JSON is validated by
 # tools/check-component-graph.py so that illegal dependency directions, cycles,
@@ -11,7 +11,7 @@ function(metaflux_role_to_layer role out_var)
   else()
     message(
       FATAL_ERROR
-      "component graph role '${role}' must start with a canonical v0.3 layer prefix 'l00-'..'l10-'"
+      "component graph role '${role}' must start with a canonical 11-layer prefix 'l00-'..'l10-'"
     )
   endif()
 endfunction()

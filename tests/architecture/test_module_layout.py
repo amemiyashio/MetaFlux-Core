@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise configured v0.3 11-layer module ownership, C17 closures and optional builds."""
+"""Exercise configured 11-layer module ownership, C17 closures and optional builds."""
 from __future__ import annotations
 
 import argparse
@@ -113,7 +113,7 @@ def source_graph(build: Path) -> None:
             '1588870c101bb37a04ee53fe9cf07851f7d35215a0e014284299993bbb03629e',
     }.items():
         assert hashlib.sha256((ROOT / relative).read_bytes()).hexdigest() == expected, relative
-    print('Configured v0.3 11-layer ownership, transitive C17 closure and original kernel bytes verified')
+    print('Configured 11-layer ownership, transitive C17 closure and original kernel bytes verified')
 
 
 def provider() -> None:

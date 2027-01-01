@@ -63,7 +63,7 @@ SoC 功耗用相同请求窗口内的 PPT 采样积分，包含 CPU 和 GPU。
   模块、客户端、模型分片、源文件、原始输出和遥测都绑定到结果清单。
 - 十六行初次失败和正式筛选位于 `tmp/bench/20261118-gpu-tile16/v1/`、同级 `v2/`。
   v2 清单 SHA256 `11c5457e00bd6470f1a8ab87c353e220e356443c84399aca36705d0f645f5763`。
-  候选源码补丁和 runner 位于 `.agent/agent_tmp/gpu-tile16/`，
+  候选源码补丁和 runner 保留于本地忽略暂存目录，
   补丁 SHA256 `b72638652ac83c489db63e95417b479270f085d3a8a79f7ac72452099327604f`。
 - 复现八路测试时使用 pinned ROCm release 构建及已有的
   `benchmark/gpu_weight_cache/probe.c`，从仓库工作树运行

@@ -8,3 +8,6 @@
 
 # Unified diffs encode blank context lines with a leading space.
 toolchains/patches/**/*.patch -whitespace
+
+# Exclude repository-internal agent harness and skills from release source archives.
+.agent export-ignore

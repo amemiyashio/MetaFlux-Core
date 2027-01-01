@@ -368,8 +368,17 @@ CUresult cuMemFree_v2(CUdeviceptr device_pointer) {
         mf_cuda_current_locked(&context_index, &context) == CUDA_SUCCESS &&
         mf_cuda_memory_locked(device_pointer, (size_t)0, &memory, &offset) == CUDA_SUCCESS &&
         offset == UINT64_C(0)) {
+      mf_cuda_norm_rstd_invalidate_range((uint64_t)device_pointer, memory->size);
       (void)mf_cuda_adam_ph_on_free_locked(context_index, context, (uint64_t)device_pointer,
                                            memory->size);
+    }
+    mf_cuda_queue_unlock();
+  } else if (mf_cuda_queue_lock(UINT32_C(0)) == CUDA_SUCCESS) {
+    if (mf_cuda_require_locked() == CUDA_SUCCESS &&
+        mf_cuda_current_locked(&context_index, &context) == CUDA_SUCCESS &&
+        mf_cuda_memory_locked(device_pointer, (size_t)0, &memory, &offset) == CUDA_SUCCESS &&
+        offset == UINT64_C(0)) {
+      mf_cuda_norm_rstd_invalidate_range((uint64_t)device_pointer, memory->size);
     }
     mf_cuda_queue_unlock();
   }
@@ -1212,6 +1221,9 @@ static CUresult mf_cuda_copy_impl_core_locked(
     (void)stream_last_request;
     return CUDA_SUCCESS;
   }
+  if (result == CUDA_SUCCESS && direction != MF_CUDA_COPY_D2H && bytes > (size_t)0) {
+    mf_cuda_norm_rstd_invalidate_range((uint64_t)destination_device, (uint64_t)bytes);
+  }
   if (result == CUDA_SUCCESS && mf_cuda_adam_ph_has_any() != 0) {
     result = mf_cuda_adam_ph_sync_copy_locked(context_index, context, (uint32_t)direction,
                                               (uint64_t)destination_device,
@@ -1914,6 +1926,9 @@ static CUresult mf_cuda_memset_d8(CUdeviceptr dst_device, unsigned char value, s
   int can_stage_fill = 0;
   if (result == CUDA_SUCCESS && !mf_cuda_memory_accessible_in_context(memory, context_index)) {
     result = CUDA_ERROR_INVALID_CONTEXT;
+  }
+  if (result == CUDA_SUCCESS && count > (size_t)0) {
+    mf_cuda_norm_rstd_invalidate_range((uint64_t)dst_device, (uint64_t)count);
   }
   if (result == CUDA_SUCCESS && mf_cuda_adam_ph_has_any() != 0) {
     result = mf_cuda_adam_ph_sync_copy_locked(context_index, context, MF_CUDA_COPY_H2D,

@@ -68,7 +68,7 @@ The first three components equal the owning product release. The fourth
 component is `0` for a milestone and the positive local work ordinal for a work
 item. The dotted coordinate is authoritative and is never compacted.
 
-The current product objective and plan live in [`.agent/repo-goal.json`](../.agent/repo-goal.json).
+The current product objective and plan live in the repository's internal goal record.
 That document separates `repo_release` (the product release gate),
 `repo_initiative` (the product direction), `repo_work_items` (executable slices),
 and the product work-item records. Runtime execution state belongs to the
@@ -90,6 +90,6 @@ when a product release advances:
 - Decision and experience IDs, which are durable knowledge identities rather
   than product delivery scopes.
 
-This policy follows [Semantic Versioning 2.0.0](https://semver.org/spec/v0.1.9.html)
+This policy follows [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html)
 for product versions. The fourth delivery component is repository trace
 metadata and never appears in product package versions.

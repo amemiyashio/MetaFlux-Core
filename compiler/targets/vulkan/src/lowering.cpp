@@ -2542,6 +2542,12 @@ void apply_general_binding_roles(const compiler::Kernel& kernel, SpirvLoweredMod
     roles[1] = kBindingRoleWrite;
     roles[2] = kBindingRoleWrite;
   }
+  if (kernel.name == "metaflux_general_layernorm_fwd_stats_v2_d4096" &&
+      module.reflection.argument_count >= 3U) {
+    roles[0] = kBindingRoleWrite;
+    roles[1] = kBindingRoleWrite;
+    roles[2] = kBindingRoleWrite;
+  }
   if (kernel.name == "metaflux_general_foreach_opt_v2" &&
       module.reflection.argument_count >= 3U) {
     roles[0] = kBindingRoleWrite;
@@ -2870,6 +2876,12 @@ enum class GeneralStructuredKind {
   softmax_dim_v2_lds,
   foreach_opt_v2,
   conv2d_3x3_dgrad_f16_coopmat,
+  conv2d_3x3_wgrad_f16_coopmat,
+  conv2d_1x1_f16_coopmat,
+  bwd_trig_erf_v2,
+  bwd_bessel_gamma_v2,
+  layernorm_fwd_stats_v2_d4096,
+  norm_bwd_v2_d4096,
   fused_adam,
   rnn_cell,
   cdist,
@@ -4896,6 +4908,87 @@ GeneralStructuredKind classify_general_structured_kernel(const compiler::Kernel&
       }
     }
     return GeneralStructuredKind::foreach_opt_v2;
+  }
+  if (kernel.name == "metaflux_general_conv2d_3x3_wgrad_f16_coopmat" &&
+      kernel.parameters.size() == 16U) {
+    for (std::size_t i = 0U; i < 4U; ++i) {
+      if (kernel.parameters[i].kind != ParameterKind::BufferU32) {
+        return GeneralStructuredKind::none;
+      }
+    }
+    for (std::size_t i = 4U; i < 16U; ++i) {
+      if (kernel.parameters[i].kind != ParameterKind::ScalarU32) {
+        return GeneralStructuredKind::none;
+      }
+    }
+    return GeneralStructuredKind::conv2d_3x3_wgrad_f16_coopmat;
+  }
+  if (kernel.name == "metaflux_general_conv2d_1x1_f16_coopmat" &&
+      kernel.parameters.size() == 16U) {
+    for (std::size_t i = 0U; i < 4U; ++i) {
+      if (kernel.parameters[i].kind != ParameterKind::BufferU32) {
+        return GeneralStructuredKind::none;
+      }
+    }
+    for (std::size_t i = 4U; i < 16U; ++i) {
+      if (kernel.parameters[i].kind != ParameterKind::ScalarU32) {
+        return GeneralStructuredKind::none;
+      }
+    }
+    return GeneralStructuredKind::conv2d_1x1_f16_coopmat;
+  }
+  if (kernel.name == "metaflux_general_bwd_trig_erf_v2" && kernel.parameters.size() == 10U) {
+    for (std::size_t i = 0U; i < 4U; ++i) {
+      if (kernel.parameters[i].kind != ParameterKind::BufferU32) {
+        return GeneralStructuredKind::none;
+      }
+    }
+    for (std::size_t i = 4U; i < 10U; ++i) {
+      if (kernel.parameters[i].kind != ParameterKind::ScalarU32) {
+        return GeneralStructuredKind::none;
+      }
+    }
+    return GeneralStructuredKind::bwd_trig_erf_v2;
+  }
+  if (kernel.name == "metaflux_general_bwd_bessel_gamma_v2" && kernel.parameters.size() == 10U) {
+    for (std::size_t i = 0U; i < 4U; ++i) {
+      if (kernel.parameters[i].kind != ParameterKind::BufferU32) {
+        return GeneralStructuredKind::none;
+      }
+    }
+    for (std::size_t i = 4U; i < 10U; ++i) {
+      if (kernel.parameters[i].kind != ParameterKind::ScalarU32) {
+        return GeneralStructuredKind::none;
+      }
+    }
+    return GeneralStructuredKind::bwd_bessel_gamma_v2;
+  }
+  if (kernel.name == "metaflux_general_layernorm_fwd_stats_v2_d4096" &&
+      kernel.parameters.size() == 11U) {
+    for (std::size_t i = 0U; i < 6U; ++i) {
+      if (kernel.parameters[i].kind != ParameterKind::BufferU32) {
+        return GeneralStructuredKind::none;
+      }
+    }
+    for (std::size_t i = 6U; i < 11U; ++i) {
+      if (kernel.parameters[i].kind != ParameterKind::ScalarU32) {
+        return GeneralStructuredKind::none;
+      }
+    }
+    return GeneralStructuredKind::layernorm_fwd_stats_v2_d4096;
+  }
+  if (kernel.name == "metaflux_general_norm_bwd_v2_d4096" && kernel.parameters.size() == 11U) {
+    for (std::size_t i = 0U; i < 6U; ++i) {
+      if (kernel.parameters[i].kind != ParameterKind::BufferU32) {
+        return GeneralStructuredKind::none;
+      }
+    }
+    for (std::size_t i = 6U; i < 11U; ++i) {
+      if (kernel.parameters[i].kind != ParameterKind::ScalarU32) {
+        return GeneralStructuredKind::none;
+      }
+    }
+    return GeneralStructuredKind::norm_bwd_v2_d4096;
   }
   if ((kernel.name == "metaflux_general_fused_adam" ||
        kernel.name == "metaflux_general_fused_adam_bda") &&
@@ -47883,6 +47976,7 @@ void emit_compact_dw7_halo3_right(std::ostringstream& out, const std::string& ta
 #include "b218_specializations.hpp"
 #include "b219_specializations.hpp"
 #include "b220_specializations.hpp"
+#include "b221_specializations.hpp"
 
 std::string build_general_maxpool2d_3x3s2_spirv_mlir(const compiler::Kernel& kernel, bool is_bwd) {
   // Compact 7-param MaxPool2d 3x3 s=2 p=1 d=1 fwd/bwd (0 B LDS, 0 atomics, no loops):
@@ -99308,6 +99402,24 @@ LoweringResult emit_general_structured_spirv(const compiler::Kernel& kernel,
   const bool direct_foreach_opt_v2 =
       kind == GeneralStructuredKind::foreach_opt_v2 &&
       workgroup_size[0] == 128U && workgroup_size[1] == 1U && workgroup_size[2] == 1U;
+  const bool direct_conv2d_3x3_wgrad_f16_coopmat =
+      kind == GeneralStructuredKind::conv2d_3x3_wgrad_f16_coopmat &&
+      workgroup_size[0] == 128U && workgroup_size[1] == 1U && workgroup_size[2] == 1U;
+  const bool direct_conv2d_1x1_f16_coopmat =
+      kind == GeneralStructuredKind::conv2d_1x1_f16_coopmat &&
+      workgroup_size[0] == 128U && workgroup_size[1] == 1U && workgroup_size[2] == 1U;
+  const bool direct_bwd_trig_erf_v2 =
+      kind == GeneralStructuredKind::bwd_trig_erf_v2 &&
+      workgroup_size[0] == 128U && workgroup_size[1] == 1U && workgroup_size[2] == 1U;
+  const bool direct_bwd_bessel_gamma_v2 =
+      kind == GeneralStructuredKind::bwd_bessel_gamma_v2 &&
+      workgroup_size[0] == 128U && workgroup_size[1] == 1U && workgroup_size[2] == 1U;
+  const bool direct_layernorm_fwd_stats_v2_d4096 =
+      kind == GeneralStructuredKind::layernorm_fwd_stats_v2_d4096 &&
+      workgroup_size[0] == 128U && workgroup_size[1] == 1U && workgroup_size[2] == 1U;
+  const bool direct_norm_bwd_v2_d4096 =
+      kind == GeneralStructuredKind::norm_bwd_v2_d4096 &&
+      workgroup_size[0] == 128U && workgroup_size[1] == 1U && workgroup_size[2] == 1U;
   const bool direct_lpnorm_f32 =
       kind == GeneralStructuredKind::lpnorm_f32 &&
       workgroup_size[0] == 128U && workgroup_size[1] == 1U && workgroup_size[2] == 1U;
@@ -99511,6 +99623,9 @@ LoweringResult emit_general_structured_spirv(const compiler::Kernel& kernel,
       direct_conv2d_3x3_f16_coopmat || direct_conv2d_3x3_dgrad_f16_coopmat ||
       direct_layernorm_fwd_stats_v2_d1024 || direct_bwd_math_special_v2 ||
       direct_softmax_dim_v2_lds || direct_foreach_opt_v2 ||
+      direct_conv2d_3x3_wgrad_f16_coopmat || direct_conv2d_1x1_f16_coopmat ||
+      direct_bwd_trig_erf_v2 || direct_bwd_bessel_gamma_v2 ||
+      direct_layernorm_fwd_stats_v2_d4096 || direct_norm_bwd_v2_d4096 ||
       direct_lpnorm_f32 ||
       direct_reduce_fused ||
       direct_fused_adam || direct_bwd_elem || direct_norm || direct_norm_d1024 ||
@@ -99526,7 +99641,19 @@ LoweringResult emit_general_structured_spirv(const compiler::Kernel& kernel,
       direct_cusolver_dense_f32 ||
       direct_cufft_f32) {
     const auto source =
-        direct_conv2d_3x3_f16_coopmat
+        direct_conv2d_3x3_wgrad_f16_coopmat
+            ? build_b221_conv2d_3x3_wgrad_coopmat_spirv_mlir(kernel)
+            : direct_conv2d_1x1_f16_coopmat
+                  ? build_b221_conv2d_1x1_coopmat_spirv_mlir(kernel)
+                  : direct_bwd_trig_erf_v2
+                        ? build_b221_bwd_trig_erf_v2_spirv_mlir(kernel)
+                        : direct_bwd_bessel_gamma_v2
+                              ? build_b221_bwd_bessel_gamma_v2_spirv_mlir(kernel)
+                              : direct_layernorm_fwd_stats_v2_d4096
+                                    ? build_b221_layernorm_fwd_stats_v2_d4096_spirv_mlir(kernel)
+                                    : direct_norm_bwd_v2_d4096
+                                          ? build_b221_norm_bwd_v2_d4096_spirv_mlir(kernel)
+                                          : direct_conv2d_3x3_f16_coopmat
             ? build_b220_conv2d_3x3_coopmat_spirv_mlir(kernel, false)
             : direct_conv2d_3x3_dgrad_f16_coopmat
                   ? build_b220_conv2d_3x3_coopmat_spirv_mlir(kernel, true)
@@ -101141,6 +101268,10 @@ LoweringResult lower_kernel(const compiler::Kernel& kernel,
       structured_kind == GeneralStructuredKind::index_acc_mode_lds ||
       structured_kind == GeneralStructuredKind::conv2d_3x3_f16_coopmat ||
       structured_kind == GeneralStructuredKind::conv2d_3x3_dgrad_f16_coopmat ||
+      structured_kind == GeneralStructuredKind::conv2d_3x3_wgrad_f16_coopmat ||
+      structured_kind == GeneralStructuredKind::conv2d_1x1_f16_coopmat ||
+      structured_kind == GeneralStructuredKind::layernorm_fwd_stats_v2_d4096 ||
+      structured_kind == GeneralStructuredKind::norm_bwd_v2_d4096 ||
       structured_kind == GeneralStructuredKind::sort_kv_lds ||
       structured_kind == GeneralStructuredKind::scan_lds ||
       structured_kind == GeneralStructuredKind::cummax_lds ||

@@ -400,6 +400,9 @@ def install_stage(
             "package-set-sha256"
         ):
             raise ValueError("generic toolchain and target SDK package sets do not match")
+    copyright_file = stage / "usr/share/doc" / package_stem(kind) / "copyright"
+    copyright_file.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(PROJECT_ROOT / "LICENSE", copyright_file)
     normalize_timestamps(stage, epoch)
     validate_payload(stage, kind, readelf)
     return stage
@@ -497,7 +500,7 @@ def build_deb(
     )
 
 
-def rpm_files(stage: Path) -> list[str]:
+def rpm_files(stage: Path, stem: str) -> list[str]:
     private_directory_roots = (
         "usr/include/metaflux",
         "usr/lib/cmake/MetaFlux",
@@ -505,6 +508,7 @@ def rpm_files(stage: Path) -> list[str]:
         "usr/libexec/metaflux",
         "usr/share/doc/metaflux",
         "usr/share/doc/metaflux-backend-vulkan",
+        "usr/share/doc/metaflux-provider",
         "usr/share/metaflux",
     )
     paths: list[str] = []
@@ -517,6 +521,8 @@ def rpm_files(stage: Path) -> list[str]:
                 for root in private_directory_roots
             ):
                 paths.append(f"%dir {relative}")
+        elif path == stage / "usr/share/doc" / stem / "copyright":
+            paths.append(f"%license {relative}")
         else:
             paths.append(relative)
     return paths
@@ -550,13 +556,13 @@ def rpm_spec(stage: Path, kind: str, version: str, release: str) -> str:
             + package_script("rpm", "postun")
         )
     stage_shell = "'" + str(stage).replace("'", "'\\''") + "'"
-    files = "\n".join(rpm_files(stage))
+    files = "\n".join(rpm_files(stage, stem))
     return (
         f"Name: {stem}\n"
         f"Version: {version}\n"
         f"Release: {release}\n"
         f"Summary: {description}\n"
-        "License: NOASSERTION\n"
+        "License: LicenseRef-MITNC-1.1\n"
         "BuildArch: x86_64\n"
         f"{requires}"
         f"{relationships}"

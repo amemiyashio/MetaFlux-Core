@@ -460,6 +460,64 @@ void test_codec_rans7_parallel_roundtrip() {
   assert(overlap_rc == -1);
 }
 
+void test_codec_s224_parallel_roundtrip() {
+  namespace codec = metaflux::storage::tiering::codec;
+  constexpr std::size_t kRawBytes = std::size_t{4U} * 1024U * 1024U;
+  constexpr std::size_t kElems = kRawBytes / sizeof(float);
+  auto run_threads = [](std::size_t n_shards, std::size_t n_chunks,
+                        auto&& decode_range) noexcept -> bool {
+    std::vector<std::thread> threads;
+    std::vector<int> shard_ok(n_shards, 0);
+    threads.reserve(n_shards - 1U);
+    for (std::size_t s = 1U; s < n_shards; ++s) {
+      const std::size_t b = (n_chunks * s) / n_shards;
+      const std::size_t e = (n_chunks * (s + 1U)) / n_shards;
+      threads.emplace_back([&, s, b, e]() { shard_ok[s] = decode_range(b, e) ? 1 : 0; });
+    }
+    shard_ok[0] = decode_range(0U, n_chunks / n_shards) ? 1 : 0;
+    for (auto& t : threads) {
+      t.join();
+    }
+    for (int ok : shard_ok) {
+      if (ok == 0) return false;
+    }
+    return true;
+  };
+  codec::CompSlab comp_slab;
+  codec::CompSlab dst_slab;
+  assert(comp_slab.ensure(kRawBytes + 8192U));
+  assert(dst_slab.ensure(kRawBytes));
+  std::uint32_t rng = 0x2468ACE1U;
+  for (int variant = 0; variant < 2; ++variant) {
+    std::vector<float> src(kElems, 0.0f);
+    for (std::size_t i = 0U; i < kElems; ++i) {
+      rng = rng * 1664525U + 1013904223U;
+      if (variant == 1 && (rng & 3U) == 0U) {
+        src[i] = 0.0f;
+        continue;
+      }
+      // Uniform [-0.02, 0.02] FP32 deterministically selects m26 kFp32Exp8S224.
+      const float u = static_cast<float>(rng >> 8U) * (1.0f / 16777216.0f);
+      src[i] = (u * 2.0f - 1.0f) * 0.02f;
+    }
+    const auto cr = codec::compress(src.data(), kRawBytes, comp_slab.data(), comp_slab.capacity(),
+                                    /*prefer_fast=*/true);
+    assert(cr.compressed && cr.stored_bytes < kRawBytes);
+    assert(cr.mode == codec::Mode::kFp32Exp8S224);
+    std::memset(dst_slab.data(), 0x55, kRawBytes);
+    const int rc = codec::try_decompress_s224_parallel(comp_slab.data(), cr.stored_bytes,
+                                                       dst_slab.data(), kRawBytes, 3U, run_threads);
+    assert(rc == 1);
+    assert(std::memcmp(src.data(), dst_slab.data(), kRawBytes) == 0);
+    // Overlap must fall back (-1).
+    assert(codec::try_decompress_s224_parallel(comp_slab.data(), cr.stored_bytes, comp_slab.data(),
+                                               kRawBytes, 3U, run_threads) == -1);
+    // Truncated comp_cap must report corrupt (0).
+    assert(codec::try_decompress_s224_parallel(comp_slab.data(), cr.exact_comp_bytes - 1U,
+                                               dst_slab.data(), kRawBytes, 3U, run_threads) == 0);
+  }
+}
+
 void test_spiller_seq_batch_and_lazy_ram_compress() {
   using Spiller = metaflux::storage::tiering::NvmeSpiller<FakeDeviceHandle, BatchFakeSupervisor>;
   setenv("METAFLUX_NVME_MAX_SPILL_MIB", "1024", 1);
@@ -552,6 +610,7 @@ int main() {
   test_slab_pool_ordering_and_recycle();
   test_codec_roundtrip();
   test_codec_rans7_parallel_roundtrip();
+  test_codec_s224_parallel_roundtrip();
   test_spiller_async_lifecycle();
   test_spiller_precompressed_and_working_set_prio();
   test_spiller_seq_batch_and_lazy_ram_compress();

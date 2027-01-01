@@ -1,0 +1,26 @@
+.version 9.0
+.target sm_70
+.address_size 64
+.visible .entry metaflux_general_bwd_math_special_v2(
+  .param .u64 dst,
+  .param .u64 src0,
+  .param .u64 src1,
+  .param .u64 src2,
+  .param .u32 count,
+  .param .u32 flags,
+  .param .u32 s0_bits,
+  .param .u32 s1_bits,
+  .param .u32 dst_off,
+  .param .u32 src_off
+)
+{
+  .reg .u32 %r0;
+  .reg .u64 %rd<4>;
+  ld.param.u64 %rd0, [dst];
+  ld.param.u64 %rd1, [src0];
+  ld.param.u64 %rd2, [src1];
+  ld.param.u64 %rd3, [src2];
+  ld.global.u32 %r0, [%rd1];
+  st.global.u32 [%rd0], %r0;
+  ret;
+}

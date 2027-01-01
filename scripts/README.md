@@ -1,6 +1,6 @@
 # `scripts/` — MetaFlux 统一项目控制面与 CLI (`metaflux` / `mfctl`)
 
-`scripts/metaflux` 是面向日常单机研发与运维的统一命令行入口，底层实现位于 `scripts/mfctl/`。它将仓库既有的脚本、构建预设、测试目标、守护进程、NVMe 控制工具、Nix GC 与只读 Harness 查询收口到一致的 CLI 契约、JSON 输出信封与退出码中。
+`scripts/metaflux` 是单机开发与运维的命令行入口，支持构建、测试、守护进程管理、NVMe 管理和 Nix 垃圾回收。各子命令采用统一的 JSON 输出格式和退出码，实现在 `scripts/mfctl/` 中。
 
 ---
 
@@ -12,7 +12,6 @@
   - `packaging/build.py` 与 `packaging/launcher/metaflux-run`
   - `metaflux_nvme_ctl` 等已构建原生二进制
   - `cmake` / `ctest`（统一驱动 `tmp/build/*` 预设）
-  - 只读 `.agent/repo_entry/repo_agentctl.py`（仅 `inspect`、`index`、`--verify` 等只读查询；不绕过 Harness 准入或修改 `.agent/repo-goal.json`）
 - **独立于构建图与 11 层 DAG**：`scripts/` 不参与 CMake 构建，不属于 `L00 -> L10` 分层 DAG，也不注册或修改 `tests/architecture/registration.cmake`。
 - **默认安全**：破坏性目录清理默认 dry-run，需显式 `--apply`，且强制拒绝受保护目录。
 
@@ -64,7 +63,6 @@
 | `nix` | `nix <status\|doctor\|pin\|prune\|run>` | 委派 `tools/nix-gc.sh` 与 Nix GC 工具执行状态检查、固定 GC root 与清理 |
 | `git` | `git <status\|check-identity\|commit\|push-all>` | 仓库 Git 状态、提交者身份校验、规范化提交与多远端推送 |
 | `package` | `package <complete\|provider>` | 委派 `packaging/build.py` 构建完整包或 provider 包 |
-| `harness` | `harness <inspect\|index\|verify-index>` | 只读委派 `.agent/repo_entry/repo_agentctl.py` 查看 Harness 状态、索引与索引一致性校验 |
 
 ---
 
@@ -108,17 +106,15 @@
 
 ---
 
-## Agent Hook 包装说明 / `repo_write_hook.py` Note
+## 工具链与执行说明 / Execution Note
 
-在仓库 Agent 会话中执行任何 shell 命令时，必须经由 `.agent/repo_entry/repo_write_hook.py` 包装（Codex/Claude 的 `PreToolUse` hook 会自动改写；直接终端调用需手动加上前缀）：
+在固定 Nix 开发环境中可直接调用 `./scripts/metaflux`：
 
 ```sh
-python3 -B .agent/repo_entry/repo_write_hook.py -- ./scripts/metaflux --json status
-python3 -B .agent/repo_entry/repo_write_hook.py -- ./scripts/metaflux --json doctor --quick
-python3 -B .agent/repo_entry/repo_write_hook.py -- ./scripts/metaflux --dry-run --json build all
+./scripts/metaflux --json status
+./scripts/metaflux --json doctor --quick
+./scripts/metaflux --dry-run --json build all
 ```
-
-`scripts/metaflux harness ...` 仅执行只读查询（`inspect`、`index`、`verify-index`）；正式产品任务执行与交付仍须通过 Harness `run --repo-execute`、`settle` 与 `deliver`。
 
 ---
 
@@ -158,12 +154,10 @@ python3 -B .agent/repo_entry/repo_write_hook.py -- ./scripts/metaflux --dry-run 
 ./scripts/metaflux bench 215 --out tmp/bench-215.json
 ./scripts/metaflux --dry-run soak --duration 60 --workload mixed --interval 5
 
-# 7. Nix 卫生、Git 身份检查、打包与只读 Harness
+# 7. Nix 垃圾回收状态、Git 身份检查与打包
 ./scripts/metaflux nix status
 ./scripts/metaflux git check-identity
 ./scripts/metaflux --dry-run package provider
-./scripts/metaflux harness inspect
-./scripts/metaflux harness verify-index
 
 # 8. 交互式控制台、实时看板、快捷别名、补全与全局安装
 ./scripts/metaflux                     # 在 TTY 下直接进入交互控制控制台
@@ -185,6 +179,5 @@ eval "$(./scripts/metaflux completion bash)"   # 或 zsh / fish
 ## 验证 / Verification
 
 ```sh
-python3 -B .agent/repo_entry/repo_write_hook.py -- \
-  python3 -B -m unittest discover -s scripts/tests -p 'test_mfctl_*.py' -v
+python3 -B -m unittest discover -s scripts/tests -p 'test_mfctl_*.py' -v
 ```

@@ -60,11 +60,9 @@
 在已具备[上一轮原生草稿输入](2026-11-18-gpu-native-draft.md)的项目目录下运行。
 
 ```sh
-python3 -B .agent/repo_entry/repo_write_hook.py -- \
-  nix develop .#rocm --ignore-environment --keep HOME --keep USER --command \
+nix develop .#rocm --ignore-environment --keep HOME --keep USER --command \
   bash adapters/ggml/adaptive_draft/build.sh
 
-python3 -B .agent/repo_entry/repo_write_hook.py -- \
-  nix develop .#rocm --ignore-environment --keep HOME --keep USER --command \
+nix develop .#rocm --ignore-environment --keep HOME --keep USER --command \
   python3 -B benchmark/gpu_weight_cache/adaptive_draft.py --run --output tmp/bench/qwen-new-adaptive-run
 ```

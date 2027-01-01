@@ -1,8 +1,8 @@
-# MetaFlux Core v0.2.0 Release Notes
+# MetaFlux Core v0.1.0 Release Notes
 
 ## Overview
 
-MetaFlux Core `v0.2.0` establishes the frozen public compatibility commitment,
+MetaFlux Core `v0.1.0` establishes the frozen public compatibility commitment,
 delivers 100% byte-for-byte reproducible Linux distribution packages (`.deb`,
 `.rpm`, `.tar.gz`) without Nix runtime dependencies, and provides zero-overhead
 transparent execution for unmodified stock PyTorch CUDA workloads on native
@@ -83,10 +83,10 @@ AMD hardware.
 
 ## Out-of-Scope & Future Milestones
 
-- **1.0 Release Qualification**:
+- **v0.1.8 Release Qualification**:
   Deferred indefinitely pending an exhaustive task completion check across all repository
   capabilities and explicit user sign-off (decision-0073).
 - **Intel Host Qualification & Physical NVIDIA Dual-Driver**:
-  Explicitly designated to `milestone-2.0.0.0` / `v2.0.0` under decision-0040.
+  Explicitly designated to `milestone-0.1.9.0` / `v0.1.9` under decision-0040.
 - **Native NixOS VM/Packaging Qualification**:
-  Reserved for the `v0.4.0` support-expansion line under decision-0012 and decision-0073.
+  Reserved for the `v0.1.6` support-expansion line under decision-0012 and decision-0073.
