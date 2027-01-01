@@ -1,0 +1,33 @@
+.version 9.0
+.target sm_70
+.address_size 64
+.visible .entry metaflux_general_pool3d_gen(
+  .param .u64 buf0,
+  .param .u64 buf1,
+  .param .u64 buf2,
+  .param .u64 buf3,
+  .param .u32 nc,
+  .param .u32 flags,
+  .param .u32 p_idh,
+  .param .u32 p_iwod,
+  .param .u32 p_ohw,
+  .param .u32 pk_k,
+  .param .u32 pk_s,
+  .param .u32 pk_p,
+  .param .u32 pk_d,
+  .param .u32 div_ov,
+  .param .u32 in_off,
+  .param .u32 out_off
+)
+{
+  .reg .u32 %r0;
+  .reg .u64 %rd<4>;
+  ld.param.u64 %rd0, [buf0];
+  ld.param.u64 %rd1, [buf1];
+  ld.param.u64 %rd2, [buf2];
+  ld.param.u64 %rd3, [buf3];
+  ld.global.u32 %r0, [%rd2];
+  st.global.u32 [%rd0], %r0;
+  st.global.u32 [%rd1], %r0;
+  ret;
+}
