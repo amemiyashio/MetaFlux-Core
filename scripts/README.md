@@ -164,7 +164,21 @@ python3 -B .agent/repo_entry/repo_write_hook.py -- ./scripts/metaflux --dry-run 
 ./scripts/metaflux --dry-run package provider
 ./scripts/metaflux harness inspect
 ./scripts/metaflux harness verify-index
+
+# 8. 交互式控制台、实时看板、快捷别名、补全与全局安装
+./scripts/metaflux                     # 在 TTY 下直接进入交互控制控制台
+./scripts/metaflux shell               # 显式打开交互控制台（支持 Tab 补全与数字菜单 1..9）
+./scripts/metaflux watch --interval 2  # 实时刷新状态、磁盘条与温度看板
+./scripts/metaflux check               # 一键快检（doctor + graph all + audit elf + git）
+./scripts/metaflux up                  # 快捷启动 metafluxd（down 停止，ps 查看状态）
+./scripts/metaflux --no-color doctor   # 关闭 ANSI 彩色输出
+./scripts/metaflux install-cli         # 预览安装软链到 ~/.local/bin/metaflux（加 --apply 生效）
+eval "$(./scripts/metaflux completion bash)"   # 或 zsh / fish
 ```
+
+### 可选配置文件 / Optional CLI Config
+
+可按需在仓库根目录 `.metaflux.toml` 或 `${XDG_CONFIG_HOME:-~/.config}/metaflux/cli.toml` 存放本地默认项（纯 stdlib `tomllib` 解析，缺失时零影响）。
 
 ---
 

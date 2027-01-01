@@ -331,6 +331,12 @@ def add_common_flags(parser: argparse.ArgumentParser) -> None:
         default=argparse.SUPPRESS,
         help="Execute commands inside the pinned Nix devShell.",
     )
+    parser.add_argument(
+        "--no-color",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Disable ANSI colors in human-readable output.",
+    )
 
 
 def opt(args: argparse.Namespace, name: str, default: Any = False) -> Any:

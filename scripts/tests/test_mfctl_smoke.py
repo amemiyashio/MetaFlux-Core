@@ -202,6 +202,58 @@ class TestMfctlSmoke(unittest.TestCase):
         self.assertIn("Shion Amamiya", serialized)
         self.assertIn("amamiyashion@local.com", serialized)
 
+    def test_completion_and_console_commands(self) -> None:
+        for shell_name, marker in (
+            ("bash", "_metaflux_completions"),
+            ("zsh", "#compdef metaflux"),
+            ("fish", "complete -c metaflux"),
+        ):
+            with self.subTest(shell=shell_name):
+                proc = _run_cli("completion", shell_name)
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                self.assertIn(marker, proc.stdout)
+
+        proc_inst = _run_cli("--dry-run", "--json", "install-cli")
+        payload_inst = _parse_and_assert_envelope(
+            self, proc_inst, expected_exit_code=0, expected_ok=True
+        )
+        self.assertTrue(payload_inst["data"]["dry_run"])
+
+        proc_check = _run_cli("--json", "check")
+        payload_check = _parse_and_assert_envelope(
+            self, proc_check, expected_exit_code=0, expected_ok=True
+        )
+        self.assertEqual(payload_check["data"]["passed"], 4)
+
+        proc_watch = _run_cli("--json", "watch", "--count", "1")
+        payload_watch = _parse_and_assert_envelope(
+            self, proc_watch, expected_exit_code=0, expected_ok=True
+        )
+        self.assertEqual(payload_watch["data"]["iterations"], 1)
+
+        for alias_args in (("up", "--dry-run"), ("down", "--dry-run"), ("ps",)):
+            with self.subTest(alias=" ".join(alias_args)):
+                proc = _run_cli("--json", *alias_args)
+                _parse_and_assert_envelope(
+                    self, proc, expected_exit_code=0, expected_ok=True
+                )
+
+    def test_shell_scripted_menu_and_quit(self) -> None:
+        proc = subprocess.run(
+            [str(CLI_PATH), "shell", "--no-color"],
+            cwd=str(REPO_ROOT),
+            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+            input="menu\nquit\n",
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertIn("MetaFlux Control Menu", proc.stdout)
+        self.assertIn("shell exited", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

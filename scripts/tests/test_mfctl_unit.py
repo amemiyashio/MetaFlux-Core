@@ -515,5 +515,71 @@ class TestOptionalS2Modules(unittest.TestCase):
                 self.assertFalse(payload["ok"])
 
 
+class TestUiAndConsole(unittest.TestCase):
+    def test_color_theme_no_color_and_table_and_config(self) -> None:
+        mf_ui = importlib.import_module("mfctl.ui")
+        self.assertFalse(mf_ui.detect_color(no_color=True))
+        theme = mf_ui.ColorTheme(enabled=False)
+        self.assertEqual(theme.badge("OK", "ok"), "[OK]")
+        tbl = mf_ui.render_table(("Name", "Val"), [("alpha", "1"), ("b", "22")], theme)
+        self.assertIn("alpha", tbl)
+        self.assertIn("22", tbl)
+        bar = mf_ui.progress_bar(0.5, width=10, theme=theme)
+        self.assertIn("#####.....", bar)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".metaflux.toml").write_text('[defaults]\njobs = 4\n', encoding="utf-8")
+            with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(root / "xdg")}):
+                cfg = mf_ui.load_cli_config(root)
+            self.assertEqual(cfg["defaults"]["jobs"], 4)
+
+    def test_completion_generation_bash_zsh_fish(self) -> None:
+        cli = _load_metaflux_module()
+        mf_console = importlib.import_module("mfctl.console")
+        parser, _ = cli.build_parser()
+        tree = mf_console.extract_command_tree(parser)
+        for cmd in ("doctor", "build", "test", "soak", "shell", "watch", "completion", "install-cli", "check", "up", "down", "ps"):
+            self.assertIn(cmd, tree["subcommands"])
+        self.assertIn("_metaflux_completions", mf_console.generate_completion("bash", tree))
+        self.assertIn("#compdef metaflux", mf_console.generate_completion("zsh", tree))
+        self.assertIn("complete -c metaflux", mf_console.generate_completion("fish", tree))
+
+    def test_install_cli_dry_run_apply_conflict_and_uninstall(self) -> None:
+        mf_console = importlib.import_module("mfctl.console")
+        with tempfile.TemporaryDirectory() as tmp:
+            prefix = Path(tmp) / "bin"
+            # Dry-run creates nothing.
+            rc, d = mf_console.cmd_install_cli(
+                argparse.Namespace(prefix=str(prefix), name="metaflux", apply=False, uninstall=False, force=False, dry_run=True)
+            )
+            self.assertEqual(rc, 0)
+            self.assertFalse((prefix / "metaflux").exists())
+            self.assertTrue(d["dry_run"])
+
+            # Apply creates symlink.
+            rc, d = mf_console.cmd_install_cli(
+                argparse.Namespace(prefix=str(prefix), name="metaflux", apply=True, uninstall=False, force=False, dry_run=False)
+            )
+            self.assertEqual(rc, 0)
+            self.assertTrue((prefix / "metaflux").is_symlink())
+
+            # Uninstall removes symlink.
+            rc, d = mf_console.cmd_install_cli(
+                argparse.Namespace(prefix=str(prefix), name="metaflux", apply=True, uninstall=True, force=False, dry_run=False)
+            )
+            self.assertEqual(rc, 0)
+            self.assertTrue(d["removed"])
+            self.assertFalse((prefix / "metaflux").exists())
+
+            # Refuse overwriting unrelated regular file without --force.
+            prefix.mkdir(parents=True, exist_ok=True)
+            (prefix / "metaflux").write_text("#!/bin/sh\n", encoding="utf-8")
+            with self.assertRaises(mf_core.CliError) as ctx:
+                mf_console.cmd_install_cli(
+                    argparse.Namespace(prefix=str(prefix), name="metaflux", apply=True, uninstall=False, force=False, dry_run=False)
+                )
+            self.assertEqual(ctx.exception.exit_code, 2)
+
+
 if __name__ == "__main__":
     unittest.main()

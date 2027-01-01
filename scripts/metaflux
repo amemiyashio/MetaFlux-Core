@@ -19,10 +19,10 @@ from mfctl.core import (
     CliError,
     add_common_flags,
     emit_json,
-    format_kv_lines,
     make_envelope,
     opt,
 )
+from mfctl.ui import make_theme, render_human
 
 SUBMODULES: tuple[str, ...] = (
     "mfctl.doctor",
@@ -31,6 +31,7 @@ SUBMODULES: tuple[str, ...] = (
     "mfctl.runtime",
     "mfctl.bench",
     "mfctl.ops",
+    "mfctl.console",
 )
 
 
@@ -84,20 +85,25 @@ def _emit_result(
     errors: list[str],
     *,
     as_json: bool,
+    no_color: bool = False,
 ) -> None:
     if as_json:
         emit_json(make_envelope(command, rc == 0, rc, duration_ms, data, errors))
         return
-    summary = data.get("summary")
-    if isinstance(summary, str) and summary:
-        sys.stdout.write(summary + "\n")
-    elif data:
-        sys.stdout.write(format_kv_lines(data) + "\n")
-    sys.stdout.flush()
-    for err in errors:
-        sys.stderr.write(f"error: {err}\n")
-    if errors:
-        sys.stderr.flush()
+    if command == "watch" and not data.get("summary"):
+        for err in errors:
+            sys.stderr.write(f"error: {err}\n")
+        return
+    theme = make_theme(no_color=no_color)
+    rendered = render_human(command, rc, data, errors, theme=theme)
+    if rendered:
+        # Errors are appended inside render_human; split cleanly only if stdout/stderr separated.
+        if errors and not data:
+            sys.stderr.write(rendered)
+            sys.stderr.flush()
+        else:
+            sys.stdout.write(rendered)
+            sys.stdout.flush()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -125,6 +131,7 @@ def main(argv: list[str] | None = None) -> int:
         return code
 
     as_json = bool(opt(args, "json", False))
+    no_color = bool(opt(args, "no_color", False))
     verbose = bool(opt(args, "verbose", False))
     if verbose and missing_modules:
         sys.stderr.write(f"note: optional modules not present: {', '.join(missing_modules)}\n")
@@ -133,12 +140,24 @@ def main(argv: list[str] | None = None) -> int:
     handler = getattr(args, "handler", None)
     command_name = str(getattr(args, "command_name", getattr(args, "subcommand", None) or "metaflux"))
     if not callable(handler):
+        # Enter interactive console automatically when run bare on a TTY.
+        if not raw_argv and not as_json and sys.stdin.isatty() and sys.stdout.isatty():
+            from mfctl.console import cmd_shell
+
+            setattr(args, "_parser_factory", build_parser)
+            rc, data = _normalize_result(cmd_shell(args))
+            duration_ms = int((time.monotonic() - started) * 1000)
+            _emit_result("shell", rc, duration_ms, data, [], as_json=False, no_color=no_color)
+            return rc
         duration_ms = int((time.monotonic() - started) * 1000)
         if as_json:
             emit_json(make_envelope("metaflux", False, 2, duration_ms, {}, ["missing subcommand"]))
         else:
             parser.print_help(sys.stderr)
         return 2
+
+    if command_name in {"completion", "shell"}:
+        setattr(args, "_parser_factory", build_parser)
 
     try:
         rc, data = _normalize_result(handler(args))
@@ -162,7 +181,7 @@ def main(argv: list[str] | None = None) -> int:
         errors = [f"{type(exc).__name__}: {exc}"]
 
     duration_ms = int((time.monotonic() - started) * 1000)
-    _emit_result(command_name, rc, duration_ms, data, errors, as_json=as_json)
+    _emit_result(command_name, rc, duration_ms, data, errors, as_json=as_json, no_color=no_color)
     return rc
 
 
