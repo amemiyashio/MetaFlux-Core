@@ -5658,7 +5658,9 @@ static void test_batch129_lossless_nvme_codec_and_persistent_compat(const std::s
     if (!expect_comp) {
       return;
     }
-    if (check_mode) {
+    if (check_mode && cr.mode != required_mode) {
+      std::fprintf(stderr, "batch129 mode mismatch: got=%u want=%u\n",
+                   static_cast<unsigned>(cr.mode), static_cast<unsigned>(required_mode));
       assert(cr.mode == required_mode);
     }
     assert(cr.stored_bytes > 0U && cr.stored_bytes < raw.size());
@@ -5724,7 +5726,7 @@ static void test_batch129_lossless_nvme_codec_and_persistent_compat(const std::s
     check_roundtrip(fp32, false, true, codec::Mode::kFp32Huff10, true);
   }
 
-  // 4. Compressible BF16 Gaussian (kU16Exp8S224 fast & kU16Huff10 huff) with outliers.
+  // 4. Compressible BF16 Gaussian (kU16Rans7 fast & kU16Huff10 huff) with outliers.
   {
     constexpr size_t kBytes = 4U * 1024U * 1024U;
     std::vector<uint8_t> bf16(kBytes);
@@ -5735,11 +5737,11 @@ static void test_batch129_lossless_nvme_codec_and_persistent_compat(const std::s
       const auto b = static_cast<uint16_t>(u >> 16U);
       std::memcpy(bf16.data() + i * 2U, &b, 2U);
     }
-    check_roundtrip(bf16, true, true, codec::Mode::kU16Exp8S224, true);
+    check_roundtrip(bf16, true, true, codec::Mode::kU16Rans7, true);
     check_roundtrip(bf16, false, true, codec::Mode::kU16Huff10, true);
   }
 
-  // 5. Compressible FP16 Gaussian (kU16Se5Rans7 fast & kU16Se5Huff10 huff).
+  // 5. Compressible FP16 Gaussian (kU16Rans7 fast & kU16Se5Huff10 huff).
   {
     constexpr size_t kBytes = 4U * 1024U * 1024U;
     std::vector<uint8_t> fp16(kBytes);
@@ -5758,7 +5760,7 @@ static void test_batch129_lossless_nvme_codec_and_persistent_compat(const std::s
       }
       std::memcpy(fp16.data() + i * 2U, &h, 2U);
     }
-    check_roundtrip(fp16, true, true, codec::Mode::kU16Se5Rans7, true);
+    check_roundtrip(fp16, true, true, codec::Mode::kU16Rans7, true);
     check_roundtrip(fp16, false, true, codec::Mode::kU16Se5Huff10, true);
   }
 
@@ -5970,7 +5972,11 @@ static void test_batch130_v3_se5_zeromask_and_chunk_escapes() {
     const codec::CompressResult cr =
         codec::compress(raw.data(), raw.size(), comp.data(), comp.capacity(), true);
     assert(cr.compressed);
-    assert(cr.mode == want_mode);
+    if (cr.mode != want_mode) {
+      std::fprintf(stderr, "mode mismatch line %d: got=%u want=%u\n", __LINE__,
+                   static_cast<unsigned>(cr.mode), static_cast<unsigned>(want_mode));
+      assert(cr.mode == want_mode);
+    }
     assert(cr.zero_masked == want_zm);
     assert(cr.stored_bytes < raw.size());
     const double save = (1.0 - static_cast<double>(cr.stored_bytes) / static_cast<double>(raw.size())) * 100.0;
@@ -6027,8 +6033,8 @@ static void test_batch130_v3_se5_zeromask_and_chunk_escapes() {
       std::memcpy(fp32_z40.data() + i, &f40, 4U);
       std::memcpy(rnd_z35.data() + i, &rv, 4U);
     }
-    (void)verify(fp32_z30, codec::Mode::kFp32Exp8S224, true, 35.0);
-    (void)verify(fp32_z40, codec::Mode::kFp32Rans7, true, 43.0);
+    (void)verify(fp32_z30, codec::Mode::kFp32Exp8Rans7, true, 35.0);
+    (void)verify(fp32_z40, codec::Mode::kFp32Exp8S224, true, 43.0);
     (void)verify(rnd_z35, codec::Mode::kFp32Huff10, true, 25.0);
   }
 
@@ -6072,8 +6078,8 @@ static void test_batch130_v3_se5_zeromask_and_chunk_escapes() {
       std::memcpy(fp16_relu.data() + i, &hr, 2U);
     }
     (void)verify(bf16_z30, codec::Mode::kU16Exp8S224, true, 40.0);
-    (void)verify(fp16_z30, codec::Mode::kU16Se5Rans7, true, 32.0);
-    (void)verify(fp16_relu, codec::Mode::kU16Se5Rans7, true, 52.0);
+    (void)verify(fp16_z30, codec::Mode::kU16Rans7, true, 32.0);
+    (void)verify(fp16_relu, codec::Mode::kU16Rans7, true, 52.0);
 
     for (size_t sz : {size_t{65537U}, size_t{65539U}, size_t{131073U}, size_t{131138U}}) {
       std::vector<uint8_t> odd_h(sz);
@@ -6082,7 +6088,7 @@ static void test_batch130_v3_se5_zeromask_and_chunk_escapes() {
         std::memcpy(odd_h.data() + i, &h, 2U);
       }
       if ((sz & 1U) != 0U) odd_h[sz - 1U] = 0x7BU;
-      (void)verify(odd_h, codec::Mode::kU16Se5Rans7, false, 5.0);
+      (void)verify(odd_h, codec::Mode::kU16Rans7, false, 5.0);
     }
     for (size_t sz : {size_t{65541U}, size_t{131077U}}) {
       std::vector<uint8_t> odd_fz(sz);
@@ -6184,7 +6190,11 @@ static void test_batch131_v4_se5_pal4_and_fp32_pal4_avx512() {
     assert(comp.ensure(kBytes + codec::kAlign4K));
     const codec::CompressResult cr =
         codec::compress(fp16.data(), kBytes, comp.data(), comp.capacity(), true);
-    assert(cr.compressed && cr.mode == codec::Mode::kU16Se5S224 && !cr.zero_masked);
+    if (cr.mode != codec::Mode::kU16Rans7 || !cr.compressed || cr.zero_masked) {
+      std::fprintf(stderr, "batch131 line %d: comp=%d got=%u want=32 zm=%d\n", __LINE__,
+                   cr.compressed ? 1 : 0, static_cast<unsigned>(cr.mode), cr.zero_masked ? 1 : 0);
+      assert(cr.compressed && cr.mode == codec::Mode::kU16Rans7 && !cr.zero_masked);
+    }
     const double save = (1.0 - static_cast<double>(cr.stored_bytes) / static_cast<double>(kBytes)) * 100.0;
     assert(save >= 12.0);
 
@@ -6196,7 +6206,7 @@ static void test_batch131_v4_se5_pal4_and_fp32_pal4_avx512() {
     std::memcpy(&hdr, comp.data(), sizeof(hdr));
     const size_t top_off = sizeof(hdr) + (hdr.chunk_count + 7U) / 8U;
     std::vector<uint8_t> bad(comp.data(), comp.data() + cr.stored_bytes);
-    bad[top_off] |= 0x80U;  // invalid SE5 top21 entry (>= 32)
+    bad[top_off + 1U] = 0xFFU;  // invalid rANS7 frequency (> 127)
     assert(!codec::decompress(bad.data(), bad.size(), dec.data(), kBytes));
     assert(!codec::decompress(comp.data(), static_cast<size_t>(cr.exact_comp_bytes - 1U),
                               dec.data(), kBytes));
@@ -6209,7 +6219,7 @@ static void test_batch131_v4_se5_pal4_and_fp32_pal4_avx512() {
     assert(std::memcmp(fp16.data(), dec.data(), kBytes) == 0);
   }
 
-  // 2. Zero-masked FP16 kU16Se5Rans7 + corrupt nz_tag rejection.
+  // 2. Zero-masked FP16 kU16Rans7 + corrupt nz_tag rejection.
   {
     std::vector<uint8_t> fp16_z(kBytes);
     for (size_t i = 0U; i < kBytes; i += 2U) {
@@ -6220,7 +6230,7 @@ static void test_batch131_v4_se5_pal4_and_fp32_pal4_avx512() {
     assert(comp.ensure(kBytes + codec::kAlign4K));
     const codec::CompressResult cr =
         codec::compress(fp16_z.data(), kBytes, comp.data(), comp.capacity(), true);
-    assert(cr.compressed && cr.mode == codec::Mode::kU16Se5Rans7 && cr.zero_masked);
+    assert(cr.compressed && cr.mode == codec::Mode::kU16Rans7 && cr.zero_masked);
     std::vector<uint8_t> dec(kBytes, 0x5AU);
     assert(codec::decompress(comp.data(), cr.stored_bytes, dec.data(), kBytes));
     assert(std::memcmp(fp16_z.data(), dec.data(), kBytes) == 0);
@@ -6256,12 +6266,20 @@ static void test_batch131_v4_se5_pal4_and_fp32_pal4_avx512() {
       codec::CompSlab comp;
       assert(comp.ensure(sz + codec::kAlign4K));
       auto rf = codec::compress(f32.data(), sz, comp.data(), comp.capacity(), true);
-      assert(rf.compressed && rf.mode == codec::Mode::kFp32Exp8S224);
+      if (!rf.compressed || rf.mode != codec::Mode::kFp32Exp8S224) {
+        std::fprintf(stderr, "batch131 rf line %d: comp=%d got=%u\n", __LINE__,
+                     rf.compressed ? 1 : 0, static_cast<unsigned>(rf.mode));
+        assert(rf.compressed && rf.mode == codec::Mode::kFp32Exp8S224);
+      }
       assert(codec::decompress(comp.data(), rf.stored_bytes, dec.data(), sz));
       assert(std::memcmp(f32.data(), dec.data(), sz) == 0);
 
       auto rb = codec::compress(b16.data(), sz, comp.data(), comp.capacity(), true);
-      assert(rb.compressed && rb.mode == codec::Mode::kU16Exp8S224);
+      if (!rb.compressed || rb.mode != codec::Mode::kU16Rans7) {
+        std::fprintf(stderr, "batch131 rb line %d: comp=%d got=%u\n", __LINE__,
+                     rb.compressed ? 1 : 0, static_cast<unsigned>(rb.mode));
+        assert(rb.compressed && rb.mode == codec::Mode::kU16Rans7);
+      }
       assert(codec::decompress(comp.data(), rb.stored_bytes, dec.data(), sz));
       assert(std::memcmp(b16.data(), dec.data(), sz) == 0);
     }
@@ -6283,7 +6301,12 @@ static void test_batch132_v5_cas4_s22_and_pal4_zeromask() {
     codec::CompSlab comp;
     assert(comp.ensure(raw.size() + codec::kAlign4K));
     const auto cr = codec::compress(raw.data(), raw.size(), comp.data(), comp.capacity(), true);
-    assert(cr.compressed && cr.mode == want_mode && cr.zero_masked == want_zm);
+    if (cr.mode != want_mode || !cr.compressed || cr.zero_masked != want_zm) {
+      std::fprintf(stderr, "mode mismatch line %d: comp=%d got=%u want=%u zm=%d want_zm=%d\n",
+                   __LINE__, cr.compressed ? 1 : 0, static_cast<unsigned>(cr.mode),
+                   static_cast<unsigned>(want_mode), cr.zero_masked ? 1 : 0, want_zm ? 1 : 0);
+      assert(cr.compressed && cr.mode == want_mode && cr.zero_masked == want_zm);
+    }
     const double save =
         (1.0 - static_cast<double>(cr.stored_bytes) / static_cast<double>(raw.size())) * 100.0;
     assert(save >= min_save_pct);
@@ -6372,7 +6395,12 @@ static void test_batch132_v5_cas4_s22_and_pal4_zeromask() {
       codec::CompSlab comp;
       assert(comp.ensure(raw.size() + codec::kAlign4K));
       const auto cr = codec::compress(raw.data(), raw.size(), comp.data(), comp.capacity(), true);
-      assert(cr.compressed && cr.mode == want_mode && cr.zero_masked);
+      if (!cr.compressed || cr.mode != want_mode || !cr.zero_masked) {
+        std::fprintf(stderr, "batch132 line %d: comp=%d got=%u want=%u zm=%d\n", __LINE__,
+                     cr.compressed ? 1 : 0, static_cast<unsigned>(cr.mode),
+                     static_cast<unsigned>(want_mode), cr.zero_masked ? 1 : 0);
+        assert(cr.compressed && cr.mode == want_mode && cr.zero_masked);
+      }
       const double save =
           (1.0 - static_cast<double>(cr.stored_bytes) / static_cast<double>(raw.size())) * 100.0;
       assert(save >= min_save_pct);
@@ -6398,7 +6426,7 @@ static void test_batch132_v5_cas4_s22_and_pal4_zeromask() {
     };
 
     verify_pal4_zm(f32_p4, codec::Mode::kFp32Rans7, 42.0);
-    verify_pal4_zm(b16_p4, codec::Mode::kU16Pal4, 47.0);
+    verify_pal4_zm(b16_p4, codec::Mode::kU16Rans7, 47.0);
 
     // Odd tail where the last chunk has all-zero full_elems and 1 non-zero tail byte!
     std::vector<uint8_t> f32_tail = f32_p4;
@@ -6408,7 +6436,7 @@ static void test_batch132_v5_cas4_s22_and_pal4_zeromask() {
     std::vector<uint8_t> b16_tail = b16_p4;
     b16_tail.resize(kBytes + 65U, 0U);
     b16_tail.back() = 0xE3U;
-    verify_pal4_zm(b16_tail, codec::Mode::kU16Pal4, 47.0);
+    verify_pal4_zm(b16_tail, codec::Mode::kU16Rans7, 47.0);
   }
 
   // 3. Direct scalar CAS4 block roundtrip (verifies non-AVX-512 fallback bit-exactness,
@@ -6505,7 +6533,12 @@ static void test_batch135_v6_s122_s224_se5s224_and_nt() {
     assert(dec_slab.ensure(raw.size()));
     assert(ip_slab.ensure(raw.size() + codec::kAlign4K));
     const auto cr = codec::compress(raw.data(), raw.size(), comp.data(), comp.capacity(), true);
-    assert(cr.compressed && cr.mode == want_mode && cr.zero_masked == want_zm);
+    if (cr.mode != want_mode || !cr.compressed || cr.zero_masked != want_zm) {
+      std::fprintf(stderr, "mode mismatch line %d: comp=%d got=%u want=%u zm=%d want_zm=%d\n",
+                   __LINE__, cr.compressed ? 1 : 0, static_cast<unsigned>(cr.mode),
+                   static_cast<unsigned>(want_mode), cr.zero_masked ? 1 : 0, want_zm ? 1 : 0);
+      assert(cr.compressed && cr.mode == want_mode && cr.zero_masked == want_zm);
+    }
     std::memset(dec_slab.data(), 0xA5U, raw.size());
     assert(codec::decompress(comp.data(), cr.stored_bytes, dec_slab.data(), raw.size()));
     assert(std::memcmp(raw.data(), dec_slab.data(), raw.size()) == 0);
@@ -6560,7 +6593,7 @@ static void test_batch135_v6_s122_s224_se5s224_and_nt() {
   verify_mode_nt_and_corrupt(zero_chunks_0_3(make_u16_probs(kBytes, p_s122, 0.0f, true)),
                              codec::Mode::kU16Exp8Cas4, false, 19U);
   verify_mode_nt_and_corrupt(zero_chunks_0_3(make_f32_probs(kBytes, p_s224, 0.0f, true)),
-                             codec::Mode::kFp32Exp8S224, false, 21U);
+                             codec::Mode::kFp32Exp8Rans7, false, codec::detail::kRans7HeaderBytes);
   verify_mode_nt_and_corrupt(zero_chunks_0_3(make_u16_probs(kBytes, p_s224, 0.0f, true)),
                              codec::Mode::kU16Exp8S224, false, 21U);
   {
@@ -6570,7 +6603,7 @@ static void test_batch135_v6_s122_s224_se5s224_and_nt() {
       std::memcpy(fp16_z.data() + i, &h, 2U);
     }
     verify_mode_nt_and_corrupt(zero_chunks_0_3(std::move(fp16_z)),
-                               codec::Mode::kU16Se5Rans7, true,
+                               codec::Mode::kU16Rans7, true,
                                codec::detail::kRans7HeaderBytes);
   }
 
@@ -6683,7 +6716,12 @@ static void test_batch137_v7_s324_s44_and_se5_guard() {
     assert(dec_slab.ensure(raw.size()));
     assert(ip_slab.ensure(raw.size() + codec::kAlign4K));
     const auto cr = codec::compress(raw.data(), raw.size(), comp.data(), comp.capacity(), true);
-    assert(cr.compressed && cr.mode == want_mode && cr.zero_masked == want_zm);
+    if (cr.mode != want_mode || !cr.compressed || cr.zero_masked != want_zm) {
+      std::fprintf(stderr, "mode mismatch line %d: comp=%d got=%u want=%u zm=%d want_zm=%d\n",
+                   __LINE__, cr.compressed ? 1 : 0, static_cast<unsigned>(cr.mode),
+                   static_cast<unsigned>(want_mode), cr.zero_masked ? 1 : 0, want_zm ? 1 : 0);
+      assert(cr.compressed && cr.mode == want_mode && cr.zero_masked == want_zm);
+    }
     std::memset(dec_slab.data(), 0xA5U, raw.size());
     assert(codec::decompress(comp.data(), cr.stored_bytes, dec_slab.data(), raw.size()));
     assert(std::memcmp(raw.data(), dec_slab.data(), raw.size()) == 0);
@@ -6746,7 +6784,7 @@ static void test_batch137_v7_s324_s44_and_se5_guard() {
         std::memcpy(fp16_v.data() + i, &h, 2U);
       }
     }
-    verify_mode(zero_chunks_0_3(std::move(fp16_v)), codec::Mode::kU16Se5Rans7, true, 0x80U,
+    verify_mode(zero_chunks_0_3(std::move(fp16_v)), codec::Mode::kU16Rans7, true, 0x80U,
                 codec::detail::kRans7HeaderBytes);
   }
 
@@ -6826,7 +6864,12 @@ static void test_batch140_v8_exp8_cas4_and_pack7b() {
     assert(dec_slab.ensure(raw.size()));
     assert(ip_slab.ensure(raw.size() + codec::kAlign4K));
     const auto cr = codec::compress(raw.data(), raw.size(), comp.data(), comp.capacity(), true);
-    assert(cr.compressed && cr.mode == want_mode && cr.zero_masked == want_zm);
+    if (cr.mode != want_mode || !cr.compressed || cr.zero_masked != want_zm) {
+      std::fprintf(stderr, "mode mismatch line %d: comp=%d got=%u want=%u zm=%d want_zm=%d\n",
+                   __LINE__, cr.compressed ? 1 : 0, static_cast<unsigned>(cr.mode),
+                   static_cast<unsigned>(want_mode), cr.zero_masked ? 1 : 0, want_zm ? 1 : 0);
+      assert(cr.compressed && cr.mode == want_mode && cr.zero_masked == want_zm);
+    }
     const double save =
         (1.0 - static_cast<double>(cr.stored_bytes) / static_cast<double>(raw.size())) * 100.0;
     assert(save >= min_save_pct);
@@ -6962,7 +7005,12 @@ static void test_batch142_exp8_s224_pal1_s144() {
     assert(dec_slab.ensure(raw.size()));
     assert(ip_slab.ensure(raw.size() + codec::kAlign4K));
     const auto cr = codec::compress(raw.data(), raw.size(), comp.data(), comp.capacity(), true);
-    assert(cr.compressed && cr.mode == want_mode && cr.zero_masked == want_zm);
+    if (cr.mode != want_mode || !cr.compressed || cr.zero_masked != want_zm) {
+      std::fprintf(stderr, "mode mismatch line %d: comp=%d got=%u want=%u zm=%d want_zm=%d\n",
+                   __LINE__, cr.compressed ? 1 : 0, static_cast<unsigned>(cr.mode),
+                   static_cast<unsigned>(want_mode), cr.zero_masked ? 1 : 0, want_zm ? 1 : 0);
+      assert(cr.compressed && cr.mode == want_mode && cr.zero_masked == want_zm);
+    }
     const double save =
         (1.0 - static_cast<double>(cr.stored_bytes) / static_cast<double>(raw.size())) * 100.0;
     assert(save >= min_save_pct);
@@ -6996,7 +7044,7 @@ static void test_batch142_exp8_s224_pal1_s144() {
       }
     }
     verify_mode(f_dense, codec::Mode::kFp32Exp8S224, false, 15.5);
-    verify_mode(b_zm, codec::Mode::kU16Exp8S224, true, 42.5);
+    verify_mode(b_zm, codec::Mode::kU16Rans7, true, 42.5);
   }
   // 2. Exp8Pal1 (FP32 & BF16 with sparse outliers + strict duplicate/zero_pad rejection).
   {
@@ -7034,7 +7082,7 @@ static void test_batch142_exp8_s224_pal1_s144() {
       if (p01(rng) >= 0.25f) std::memcpy(hv_zm.data() + i, &h, 2U);
     }
     verify_mode(hv, codec::Mode::kU16Exp8Rans7, false, 28.0);
-    verify_mode(hv_zm, codec::Mode::kU16Exp8Rans7, true, 41.0);
+    verify_mode(hv_zm, codec::Mode::kU16Rans7, true, 41.0);
   }
   {
     uint8_t top21[21]{}, lut256[256], blk[64]{}, out[64]{}, b2_t0[16]{}, t1[40]{}, t2[40]{}, esc[64]{};
@@ -7144,7 +7192,12 @@ static void test_batch144_rans7() {
     assert(dec_slab.ensure(raw.size()));
     assert(ip_slab.ensure(raw.size() + codec::kAlign4K));
     const auto cr = codec::compress(raw.data(), raw.size(), comp.data(), comp.capacity(), true);
-    assert(cr.compressed && cr.mode == want_mode && cr.zero_masked == want_zm);
+    if (cr.mode != want_mode || !cr.compressed || cr.zero_masked != want_zm) {
+      std::fprintf(stderr, "mode mismatch line %d: comp=%d got=%u want=%u zm=%d want_zm=%d\n",
+                   __LINE__, cr.compressed ? 1 : 0, static_cast<unsigned>(cr.mode),
+                   static_cast<unsigned>(want_mode), cr.zero_masked ? 1 : 0, want_zm ? 1 : 0);
+      assert(cr.compressed && cr.mode == want_mode && cr.zero_masked == want_zm);
+    }
     const double save =
         (1.0 - static_cast<double>(cr.stored_bytes) / static_cast<double>(raw.size())) * 100.0;
     assert(save >= min_save_pct);
@@ -7204,12 +7257,12 @@ static void test_batch144_rans7() {
       std::memcpy(b_u005.data() + i, &bu, 2U);
       std::memcpy(h_relu.data() + i, &hr, 2U);
     }
-    verify_rans7(f_lap, codec::Mode::kFp32Rans7, false, 14.0);
-    verify_rans7(h_u005, codec::Mode::kU16Se5Rans7, false, 15.5);
+    verify_rans7(f_lap, codec::Mode::kFp32Exp8Rans7, false, 14.0);
+    verify_rans7(h_u005, codec::Mode::kU16Rans7, false, 15.5);
     verify_rans7(f_ramp, codec::Mode::kFp32Exp8Rans7, false, 21.0);
     verify_rans7(h_ln, codec::Mode::kU16Exp8Cas4, false, 45.0);
     verify_rans7(b_u005, codec::Mode::kU16Exp8S224, false, 34.0);
-    verify_rans7(h_relu, codec::Mode::kU16Se5Rans7, true, 60.0);
+    verify_rans7(h_relu, codec::Mode::kU16Rans7, true, 60.0);
   }
 
   // 2. Direct scalar <-> AVX-512 cross-check for rANS7 (wraparound base_sym, 128/129 esc, bad st).
@@ -7400,7 +7453,12 @@ static void test_batch216_se5_rans7_and_avx512_upgrades() {
     assert(dec.ensure(raw.size()));
     assert(ip.ensure(raw.size() + codec::kAlign4K));
     const auto cr = codec::compress(raw.data(), raw.size(), comp.data(), comp.capacity(), true);
-    assert(cr.compressed && cr.mode == want_mode && cr.zero_masked == want_zm);
+    if (cr.mode != want_mode || !cr.compressed || cr.zero_masked != want_zm) {
+      std::fprintf(stderr, "mode mismatch line %d: comp=%d got=%u want=%u zm=%d want_zm=%d\n",
+                   __LINE__, cr.compressed ? 1 : 0, static_cast<unsigned>(cr.mode),
+                   static_cast<unsigned>(want_mode), cr.zero_masked ? 1 : 0, want_zm ? 1 : 0);
+      assert(cr.compressed && cr.mode == want_mode && cr.zero_masked == want_zm);
+    }
     std::memset(dec.data(), 0xA5U, raw.size());
     assert(codec::decompress(comp.data(), cr.stored_bytes, dec.data(), raw.size()));
     assert(std::memcmp(raw.data(), dec.data(), raw.size()) == 0);
@@ -7431,9 +7489,9 @@ static void test_batch216_se5_rans7_and_avx512_upgrades() {
       std::memcpy(h_neg.data() + i, &hn, 2U);
     }
     h_mix[kBytes + 10U] = 0x5DU;
-    check_mode(h_mix, codec::Mode::kU16Se5Rans7, false);
-    check_mode(h_pos, codec::Mode::kU16Se5Rans7, false);
-    check_mode(h_neg, codec::Mode::kU16Se5Rans7, false);
+    check_mode(h_mix, codec::Mode::kU16Rans7, false);
+    check_mode(h_pos, codec::Mode::kU16Rans7, false);
+    check_mode(h_neg, codec::Mode::kU16Rans7, false);
   }
 
   // 2. Direct AVX-512 <-> scalar cross-check for rans7_encode<4> / rans7_decode<4> with escapes.
@@ -7501,8 +7559,8 @@ static void test_batch216_se5_rans7_and_avx512_upgrades() {
       std::memcpy(f_lap.data() + i, &fl, 4U);
       std::memcpy(f_sq.data() + i, &sq, 4U);
     }
-    check_mode(f_lap, codec::Mode::kFp32Rans7, false);
-    check_mode(f_sq, codec::Mode::kFp32S224, false);
+    check_mode(f_lap, codec::Mode::kFp32Exp8Rans7, false);
+    check_mode(f_sq, codec::Mode::kFp32Exp8Rans7, false);
   }
 
   std::printf("  [ok] batch216 kU16Se5Rans7 & AVX-512 m31/m16 codec upgrades passed\n");

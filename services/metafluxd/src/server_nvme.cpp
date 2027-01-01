@@ -646,14 +646,71 @@ bool NvmeTierSupervisor::compress_chunk_into(const void* data, std::uint64_t byt
   return true;
 }
 
+bool NvmeTierSupervisor::decompress_chunk_with_optional_parallel(
+    const void* comp_data, std::uint32_t comp_bytes, void* dst, std::uint64_t logical_bytes,
+    bool allow_parallel) noexcept {
+  if (allow_parallel && codec_pool_ != nullptr &&
+      logical_bytes >= (UINT64_C(4) * UINT64_C(1024) * UINT64_C(1024))) {
+    auto run_parallel = [pool = codec_pool_.get()](std::size_t n_shards, std::size_t n_chunks,
+                                                   auto&& decode_range) noexcept -> bool {
+      using FnT = std::remove_reference_t<decltype(decode_range)>;
+      struct ShardCtx final {
+        FnT* fn = nullptr;
+        std::size_t begin = 0U;
+        std::size_t end = 0U;
+        bool ok = false;
+        static void exec(void* raw) noexcept {
+          auto* s = static_cast<ShardCtx*>(raw);
+          s->ok = (*s->fn)(s->begin, s->end);
+        }
+      };
+      constexpr std::size_t kMaxShards = 4U;
+      const std::size_t shards = std::min<std::size_t>(n_shards, kMaxShards);
+      std::array<ShardCtx, kMaxShards> ctxs{};
+      std::array<MultiChunkCodecPool::Job, kMaxShards> jobs{};
+      std::array<bool, kMaxShards> submitted{};
+      for (std::size_t s = 1U; s < shards; ++s) {
+        ctxs[s].fn = &decode_range;
+        ctxs[s].begin = (n_chunks * s) / shards;
+        ctxs[s].end = (n_chunks * (s + 1U)) / shards;
+        jobs[s].kind = MultiChunkCodecPool::Job::Kind::kCallback;
+        jobs[s].callback = &ShardCtx::exec;
+        jobs[s].callback_ctx = &ctxs[s];
+        submitted[s] = pool->submit(&jobs[s]);
+      }
+      bool all_ok = decode_range(0U, n_chunks / shards);
+      for (std::size_t s = 1U; s < shards; ++s) {
+        if (!submitted[s]) {
+          ctxs[s].ok = decode_range(ctxs[s].begin, ctxs[s].end);
+        }
+      }
+      for (std::size_t s = 1U; s < shards; ++s) {
+        if (submitted[s]) {
+          pool->wait(jobs[s]);
+        }
+        all_ok = all_ok && ctxs[s].ok;
+      }
+      return all_ok;
+    };
+    const int prc = nvme_codec::try_decompress_rans7_parallel(
+        comp_data, comp_bytes, dst, logical_bytes, std::size_t{3U}, run_parallel);
+    if (prc >= 0) {
+      return prc == 1;
+    }
+  }
+  return nvme_codec::decompress(comp_data, comp_bytes, dst, logical_bytes);
+}
+
 bool NvmeTierSupervisor::decompress_chunk(const void* comp_data, std::uint32_t comp_bytes,
-                                          void* dst, std::uint64_t logical_bytes) noexcept {
+                                          void* dst, std::uint64_t logical_bytes,
+                                          bool allow_parallel) noexcept {
   if (comp_data == nullptr || comp_bytes == 0U || dst == nullptr || logical_bytes == 0U) {
     return false;
   }
   const bool timing = __builtin_expect(codec_timing_enabled_, 0);
   const std::uint64_t t0 = timing ? codec_now_ns() : 0U;
-  const bool ok = nvme_codec::decompress(comp_data, comp_bytes, dst, logical_bytes);
+  const bool ok = decompress_chunk_with_optional_parallel(comp_data, comp_bytes, dst,
+                                                          logical_bytes, allow_parallel);
   if (timing) {
     codec_dec_ns_.fetch_add(codec_now_ns() - t0, std::memory_order_relaxed);
   }
@@ -1490,59 +1547,8 @@ bool NvmeTierSupervisor::get_tensor(std::uint64_t incarnation, std::uint64_t ses
       }
       const bool timing = __builtin_expect(codec_timing_enabled_, 0);
       const std::uint64_t t0 = timing ? codec_now_ns() : 0U;
-      bool ok = false;
-      if (want_parallel_decomp && codec_pool_ != nullptr) {
-        auto run_parallel = [pool = codec_pool_.get()](std::size_t n_shards, std::size_t n_chunks,
-                                                       auto&& decode_range) noexcept -> bool {
-          using FnT = std::remove_reference_t<decltype(decode_range)>;
-          struct ShardCtx final {
-            FnT* fn = nullptr;
-            std::size_t begin = 0U;
-            std::size_t end = 0U;
-            bool ok = false;
-            static void exec(void* raw) noexcept {
-              auto* s = static_cast<ShardCtx*>(raw);
-              s->ok = (*s->fn)(s->begin, s->end);
-            }
-          };
-          constexpr std::size_t kMaxShards = 4U;
-          const std::size_t shards = std::min<std::size_t>(n_shards, kMaxShards);
-          std::array<ShardCtx, kMaxShards> ctxs{};
-          std::array<MultiChunkCodecPool::Job, kMaxShards> jobs{};
-          std::array<bool, kMaxShards> submitted{};
-          for (std::size_t s = 1U; s < shards; ++s) {
-            ctxs[s].fn = &decode_range;
-            ctxs[s].begin = (n_chunks * s) / shards;
-            ctxs[s].end = (n_chunks * (s + 1U)) / shards;
-            jobs[s].kind = MultiChunkCodecPool::Job::Kind::kCallback;
-            jobs[s].callback = &ShardCtx::exec;
-            jobs[s].callback_ctx = &ctxs[s];
-            submitted[s] = pool->submit(&jobs[s]);
-          }
-          bool all_ok = decode_range(0U, n_chunks / shards);
-          for (std::size_t s = 1U; s < shards; ++s) {
-            if (!submitted[s]) {
-              ctxs[s].ok = decode_range(ctxs[s].begin, ctxs[s].end);
-            }
-          }
-          for (std::size_t s = 1U; s < shards; ++s) {
-            if (submitted[s]) {
-              pool->wait(jobs[s]);
-            }
-            all_ok = all_ok && ctxs[s].ok;
-          }
-          return all_ok;
-        };
-        const int prc = nvme_codec::try_decompress_rans7_parallel(
-            slab.data(), got_len, bytes + offset, chunk_len, std::size_t{3U}, run_parallel);
-        if (prc >= 0) {
-          ok = (prc == 1);
-        } else {
-          ok = nvme_codec::decompress(slab.data(), got_len, bytes + offset, chunk_len);
-        }
-      } else {
-        ok = nvme_codec::decompress(slab.data(), got_len, bytes + offset, chunk_len);
-      }
+      bool ok = decompress_chunk_with_optional_parallel(slab.data(), got_len, bytes + offset,
+                                                        chunk_len, want_parallel_decomp);
       const std::uint64_t dec_elapsed = timing ? (codec_now_ns() - t0) : 0U;
       if (timing) {
         codec_dec_ns_.fetch_add(dec_elapsed, std::memory_order_relaxed);

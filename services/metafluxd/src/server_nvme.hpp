@@ -52,7 +52,7 @@ class NvmeTierSupervisor {
   bool compress_chunk_into(const void* data, std::uint64_t byte_count, void* dst,
                            std::size_t dst_cap, std::uint32_t& out_stored_bytes) noexcept;
   bool decompress_chunk(const void* comp_data, std::uint32_t comp_bytes, void* dst,
-                        std::uint64_t logical_bytes) noexcept;
+                        std::uint64_t logical_bytes, bool allow_parallel = false) noexcept;
 
   /* Thread-safe 3-tier CUDA tensor spill / restore / erase over io_uring NVMe. */
   struct BatchPutItem final {
@@ -89,6 +89,9 @@ class NvmeTierSupervisor {
  private:
   struct CodecModeStats;
   struct MultiChunkCodecPool;
+  bool decompress_chunk_with_optional_parallel(const void* comp_data, std::uint32_t comp_bytes,
+                                               void* dst, std::uint64_t logical_bytes,
+                                               bool allow_parallel) noexcept;
   void stop_locked();
 
   mutable std::mutex lifecycle_mutex_;

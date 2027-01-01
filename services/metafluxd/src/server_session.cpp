@@ -5226,7 +5226,8 @@ mf_shared_status_v1 Session::ensure_object_resident(
             flush_gpu_batch_if_dirty();
             if (!nvme_supervisor_->decompress_chunk(reclaimed_comp.borrowed_comp_ptr,
                                                     reclaimed_comp.comp_bytes,
-                                                    reclaimed_entry.slab.data(), sz)) {
+                                                    reclaimed_entry.slab.data(), sz,
+                                                    /*allow_parallel=*/true)) {
               recycle_l2_entry(std::move(reclaimed_entry));
               return MF_SHARED_SYSTEM_ERROR;
             }
@@ -5251,7 +5252,8 @@ mf_shared_status_v1 Session::ensure_object_resident(
             flush_gpu_batch_if_dirty();
             if (!nvme_supervisor_->decompress_chunk(reclaimed_comp.comp_slab.data(),
                                                     reclaimed_comp.comp_bytes,
-                                                    reclaimed_entry.slab.data(), sz)) {
+                                                    reclaimed_entry.slab.data(), sz,
+                                                    /*allow_parallel=*/true)) {
               L2SlabPool::Entry unreg_rec;
               unreg_rec.slab = std::move(reclaimed_comp.comp_slab);
               recycle_l2_entry(std::move(unreg_rec));

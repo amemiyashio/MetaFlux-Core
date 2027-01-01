@@ -1746,6 +1746,7 @@ class NvmeSpiller final {
       std::size_t chosen = kMaxSlots;
       const void* src_ptr = nullptr;
       std::uint64_t logical_bytes = 0U;
+      std::uint8_t slot_prio = 1U;
       AnonymousHostSlab comp_buf;
       {
         std::unique_lock<std::mutex> lock(mu_);
@@ -1780,6 +1781,7 @@ class NvmeSpiller final {
         ++compressing_count_;
         src_ptr = slot.raw_src_ptr;
         logical_bytes = slot.logical_bytes;
+        slot_prio = slot.spill_prio;
         comp_buf = std::move(slot.comp_slab);
       }
       bool precomp_ok = false;
@@ -1792,14 +1794,20 @@ class NvmeSpiller final {
         if (comp_buf.valid() && src_ptr != nullptr && logical_bytes > 0U) {
           const std::uint64_t ws_now = l3_working_set_bytes_.load(std::memory_order_relaxed);
           const std::uint64_t act_now = active_bytes_.load(std::memory_order_relaxed);
-          // Bypass Stage-1 CPU compression when the working set comfortably fits uncompressed
-          // in the RAM spill queue (0.4 ms memcpy vs 11 ms compress + 3 ms RAM-reclaim decode).
-          // Leaving precomp_attempted=false lets worker_loop() still compress before NVMe DMA
-          // if the working set later grows and spills to disk.
+          // Bypass Stage-1 CPU compression whenever the spill queue has ample RAM headroom
+          // (0.4 ms memcpy vs ~3-11 ms compress + ~2.5 ms synchronous RAM-reclaim decode).
+          // Keep p2 (W) and p3 (dW) uncompressed up to 5/8 capacity (the critical flush
+          // threshold), then compress above 5/8 so accounted_bytes shrinks and avoids forcing
+          // W/dW onto NVMe. Keep p0/p1 gated by ws_now <= 3/4 so likely-spilled m/v slabs
+          // still precompress in Stage-1 background workers. Leaving precomp_attempted=false
+          // lets worker_loop() compress 100% of slabs that actually spill to NVMe.
           const bool skip_ram_compress =
               allow_read_deferral_ &&
-              (ws_now <= (max_queued_spill_bytes_ * UINT64_C(3)) / UINT64_C(4)) &&
-              (act_now <= (max_queued_spill_bytes_ * UINT64_C(5)) / UINT64_C(8));
+              ((slot_prio >= 2U &&
+                act_now <= (max_queued_spill_bytes_ * UINT64_C(5)) / UINT64_C(8)) ||
+               (slot_prio < 2U &&
+                ws_now <= (max_queued_spill_bytes_ * UINT64_C(3)) / UINT64_C(4) &&
+                act_now <= (max_queued_spill_bytes_ * UINT64_C(5)) / UINT64_C(8)));
           if (!skip_ram_compress && supervisor_ != nullptr && supervisor_->compress_enabled()) {
             precomp_attempted = true;
             if (supervisor_->compress_chunk_into(src_ptr, logical_bytes, comp_buf.data(),
