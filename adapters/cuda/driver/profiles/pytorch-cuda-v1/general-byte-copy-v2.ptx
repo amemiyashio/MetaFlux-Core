@@ -1,0 +1,32 @@
+.version 9.0
+.target sm_70
+.address_size 64
+.visible .entry metaflux_general_byte_copy_v2(
+  .param .u64 dst,
+  .param .u64 src,
+  .param .u64 aux0,
+  .param .u64 aux1,
+  .param .u32 count,
+  .param .u32 flags,
+  .param .u32 dst_base,
+  .param .u32 src_base,
+  .param .u32 s0,
+  .param .u32 s1,
+  .param .u32 s2,
+  .param .u32 st0,
+  .param .u32 st1,
+  .param .u32 st2,
+  .param .u32 st3,
+  .param .u32 dst_st
+)
+{
+  .reg .u32 %r0;
+  .reg .u64 %rd<4>;
+  ld.param.u64 %rd0, [dst];
+  ld.param.u64 %rd1, [src];
+  ld.param.u64 %rd2, [aux0];
+  ld.param.u64 %rd3, [aux1];
+  ld.global.u32 %r0, [%rd1];
+  st.global.u32 [%rd0], %r0;
+  ret;
+}

@@ -1,0 +1,29 @@
+.version 9.0
+.target sm_70
+.address_size 64
+.visible .entry metaflux_general_norm_bwd_v2_d1024(
+  .param .u64 dx_or_stats,
+  .param .u64 saved_mean,
+  .param .u64 dy,
+  .param .u64 x,
+  .param .u64 gamma,
+  .param .u64 saved_rstd,
+  .param .u32 rows,
+  .param .u32 cols,
+  .param .u32 eps_bits,
+  .param .u32 flags,
+  .param .u32 aux
+)
+{
+  .reg .u32 %r0;
+  .reg .u64 %rd<6>;
+  ld.param.u64 %rd0, [dx_or_stats];
+  ld.param.u64 %rd1, [saved_mean];
+  ld.param.u64 %rd2, [dy];
+  ld.param.u64 %rd3, [x];
+  ld.param.u64 %rd4, [gamma];
+  ld.param.u64 %rd5, [saved_rstd];
+  ld.global.u32 %r0, [%rd3];
+  st.global.u32 [%rd0], %r0;
+  ret;
+}
