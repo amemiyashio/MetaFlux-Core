@@ -2536,6 +2536,17 @@ void apply_general_binding_roles(const compiler::Kernel& kernel, SpirvLoweredMod
       module.reflection.argument_count >= 2U) {
     roles[1] = kBindingRoleWrite;
   }
+  if (kernel.name == "metaflux_general_layernorm_fwd_stats_v2_d1024" &&
+      module.reflection.argument_count >= 3U) {
+    roles[0] = kBindingRoleWrite;
+    roles[1] = kBindingRoleWrite;
+    roles[2] = kBindingRoleWrite;
+  }
+  if (kernel.name == "metaflux_general_foreach_opt_v2" &&
+      module.reflection.argument_count >= 3U) {
+    roles[0] = kBindingRoleWrite;
+    roles[2] = kBindingRoleWrite;
+  }
 }
 
 LoweringResult emit_general_spirv(const compiler::Kernel& kernel,
@@ -2853,6 +2864,12 @@ enum class GeneralStructuredKind {
   embedding_bag_v2,
   index_acc_mode_lds,
   pointwise_math_v2,
+  conv2d_3x3_f16_coopmat,
+  layernorm_fwd_stats_v2_d1024,
+  bwd_math_special_v2,
+  softmax_dim_v2_lds,
+  foreach_opt_v2,
+  conv2d_3x3_dgrad_f16_coopmat,
   fused_adam,
   rnn_cell,
   cdist,
@@ -4798,6 +4815,87 @@ GeneralStructuredKind classify_general_structured_kernel(const compiler::Kernel&
       }
     }
     return GeneralStructuredKind::pointwise_math_v2;
+  }
+  if (kernel.name == "metaflux_general_conv2d_3x3_f16_coopmat" &&
+      kernel.parameters.size() == 16U) {
+    for (std::size_t i = 0U; i < 4U; ++i) {
+      if (kernel.parameters[i].kind != ParameterKind::BufferU32) {
+        return GeneralStructuredKind::none;
+      }
+    }
+    for (std::size_t i = 4U; i < 16U; ++i) {
+      if (kernel.parameters[i].kind != ParameterKind::ScalarU32) {
+        return GeneralStructuredKind::none;
+      }
+    }
+    return GeneralStructuredKind::conv2d_3x3_f16_coopmat;
+  }
+  if (kernel.name == "metaflux_general_conv2d_3x3_dgrad_f16_coopmat" &&
+      kernel.parameters.size() == 16U) {
+    for (std::size_t i = 0U; i < 4U; ++i) {
+      if (kernel.parameters[i].kind != ParameterKind::BufferU32) {
+        return GeneralStructuredKind::none;
+      }
+    }
+    for (std::size_t i = 4U; i < 16U; ++i) {
+      if (kernel.parameters[i].kind != ParameterKind::ScalarU32) {
+        return GeneralStructuredKind::none;
+      }
+    }
+    return GeneralStructuredKind::conv2d_3x3_dgrad_f16_coopmat;
+  }
+  if (kernel.name == "metaflux_general_layernorm_fwd_stats_v2_d1024" &&
+      kernel.parameters.size() == 11U) {
+    for (std::size_t i = 0U; i < 6U; ++i) {
+      if (kernel.parameters[i].kind != ParameterKind::BufferU32) {
+        return GeneralStructuredKind::none;
+      }
+    }
+    for (std::size_t i = 6U; i < 11U; ++i) {
+      if (kernel.parameters[i].kind != ParameterKind::ScalarU32) {
+        return GeneralStructuredKind::none;
+      }
+    }
+    return GeneralStructuredKind::layernorm_fwd_stats_v2_d1024;
+  }
+  if (kernel.name == "metaflux_general_bwd_math_special_v2" && kernel.parameters.size() == 10U) {
+    for (std::size_t i = 0U; i < 4U; ++i) {
+      if (kernel.parameters[i].kind != ParameterKind::BufferU32) {
+        return GeneralStructuredKind::none;
+      }
+    }
+    for (std::size_t i = 4U; i < 10U; ++i) {
+      if (kernel.parameters[i].kind != ParameterKind::ScalarU32) {
+        return GeneralStructuredKind::none;
+      }
+    }
+    return GeneralStructuredKind::bwd_math_special_v2;
+  }
+  if (kernel.name == "metaflux_general_softmax_dim_v2_lds" && kernel.parameters.size() == 10U) {
+    for (std::size_t i = 0U; i < 3U; ++i) {
+      if (kernel.parameters[i].kind != ParameterKind::BufferU32) {
+        return GeneralStructuredKind::none;
+      }
+    }
+    for (std::size_t i = 3U; i < 10U; ++i) {
+      if (kernel.parameters[i].kind != ParameterKind::ScalarU32) {
+        return GeneralStructuredKind::none;
+      }
+    }
+    return GeneralStructuredKind::softmax_dim_v2_lds;
+  }
+  if (kernel.name == "metaflux_general_foreach_opt_v2" && kernel.parameters.size() == 12U) {
+    for (std::size_t i = 0U; i < 6U; ++i) {
+      if (kernel.parameters[i].kind != ParameterKind::BufferU32) {
+        return GeneralStructuredKind::none;
+      }
+    }
+    for (std::size_t i = 6U; i < 12U; ++i) {
+      if (kernel.parameters[i].kind != ParameterKind::ScalarU32) {
+        return GeneralStructuredKind::none;
+      }
+    }
+    return GeneralStructuredKind::foreach_opt_v2;
   }
   if ((kernel.name == "metaflux_general_fused_adam" ||
        kernel.name == "metaflux_general_fused_adam_bda") &&
@@ -47784,6 +47882,7 @@ void emit_compact_dw7_halo3_right(std::ostringstream& out, const std::string& ta
 #include "b217_specializations.hpp"
 #include "b218_specializations.hpp"
 #include "b219_specializations.hpp"
+#include "b220_specializations.hpp"
 
 std::string build_general_maxpool2d_3x3s2_spirv_mlir(const compiler::Kernel& kernel, bool is_bwd) {
   // Compact 7-param MaxPool2d 3x3 s=2 p=1 d=1 fwd/bwd (0 B LDS, 0 atomics, no loops):
@@ -69464,14 +69563,24 @@ std::string build_general_fused_adam_spirv_mlir(const compiler::Kernel& kernel) 
   const char* const pbV4 = "!spirv.ptr<vector<4xf32>, PhysicalStorageBuffer>";
   const char* const pbV4I = "!spirv.ptr<vector<4xi32>, PhysicalStorageBuffer>";
 
+  const bool allow_bda = (kernel.name == "metaflux_general_fused_adam_bda");
   std::ostringstream out;
-  out << "spirv.module PhysicalStorageBuffer64 Vulkan requires #spirv.vce<v1.6, ["
-      << "Shader, Float16, Int16, Int64, StorageBuffer16BitAccess, "
-      << "GroupNonUniform, GroupNonUniformBallot, PhysicalStorageBufferAddresses, "
-      << "VulkanMemoryModel, VulkanMemoryModelDeviceScope], ["
-      << "SPV_KHR_storage_buffer_storage_class, SPV_KHR_16bit_storage, "
-      << "SPV_KHR_vulkan_memory_model, SPV_KHR_physical_storage_buffer]> {\n"
-      << "  spirv.GlobalVariable @__builtin_var_LocalInvocationId__ built_in(\"LocalInvocationId\") : !spirv.ptr<vector<3xi32>, Input>\n"
+  if (allow_bda) {
+    out << "spirv.module PhysicalStorageBuffer64 Vulkan requires #spirv.vce<v1.6, ["
+        << "Shader, Float16, Int16, Int64, StorageBuffer16BitAccess, "
+        << "GroupNonUniform, GroupNonUniformBallot, PhysicalStorageBufferAddresses, "
+        << "VulkanMemoryModel, VulkanMemoryModelDeviceScope], ["
+        << "SPV_KHR_storage_buffer_storage_class, SPV_KHR_16bit_storage, "
+        << "SPV_KHR_vulkan_memory_model, SPV_KHR_physical_storage_buffer]> {\n";
+  } else {
+    out << "spirv.module Logical Vulkan requires #spirv.vce<v1.6, ["
+        << "Shader, Float16, Int16, StorageBuffer16BitAccess, "
+        << "GroupNonUniform, GroupNonUniformBallot, "
+        << "VulkanMemoryModel, VulkanMemoryModelDeviceScope], ["
+        << "SPV_KHR_storage_buffer_storage_class, SPV_KHR_16bit_storage, "
+        << "SPV_KHR_vulkan_memory_model]> {\n";
+  }
+  out << "  spirv.GlobalVariable @__builtin_var_LocalInvocationId__ built_in(\"LocalInvocationId\") : !spirv.ptr<vector<3xi32>, Input>\n"
       << "  spirv.GlobalVariable @__builtin_var_WorkgroupId__ built_in(\"WorkgroupId\") : !spirv.ptr<vector<3xi32>, Input>\n"
       << "  spirv.GlobalVariable @__builtin_var_NumWorkgroups__ built_in(\"NumWorkgroups\") : !spirv.ptr<vector<3xi32>, Input>\n";
   for (std::size_t i = 0U; i < 9U; ++i) {
@@ -69554,11 +69663,13 @@ std::string build_general_fused_adam_spirv_mlir(const compiler::Kernel& kernel) 
       << "    %c13_ad = spirv.Constant 13 : i32\n"
       << "    %c14_ad = spirv.Constant 14 : i32\n"
       << "    %c15_ad = spirv.Constant 15 : i32\n"
-      << "    %c16 = spirv.Constant 16 : i32\n"
-      << "    %c1_64 = spirv.Constant 1 : i64\n"
-      << "    %c2_64 = spirv.Constant 2 : i64\n"
-      << "    %c4_64 = spirv.Constant 4 : i64\n"
-      << "    %cm1 = spirv.Constant -1 : i32\n"
+      << "    %c16 = spirv.Constant 16 : i32\n";
+  if (allow_bda) {
+    out << "    %c1_64 = spirv.Constant 1 : i64\n"
+        << "    %c2_64 = spirv.Constant 2 : i64\n"
+        << "    %c4_64 = spirv.Constant 4 : i64\n";
+  }
+  out << "    %cm1 = spirv.Constant -1 : i32\n"
       << "    %c_7fff = spirv.Constant 32767 : i32\n"
       << "    %c_hi16 = spirv.Constant -65536 : i32\n"
       << "    %false_b = spirv.Constant false\n"
@@ -69738,6 +69849,7 @@ std::string build_general_fused_adam_spirv_mlir(const compiler::Kernel& kernel) 
   auto emit_bda_ptr = [&](const std::string& pfx, const std::string& base_va,
                           const std::string& idx_ssa, const char* shift64,
                           const char* ptr_ty, const std::string& out_ptr) {
+    if (!allow_bda) return;
     out << "          %bix_" << pfx << " = spirv.UConvert " << idx_ssa << " : i32 to i64\n"
         << "          %bof_" << pfx << " = spirv.ShiftLeftLogical %bix_" << pfx << ", " << shift64 << " : i64, i64\n"
         << "          %bad_" << pfx << " = spirv.IAdd " << base_va << ", %bof_" << pfx << " : i64\n"
@@ -69808,7 +69920,8 @@ std::string build_general_fused_adam_spirv_mlir(const compiler::Kernel& kernel) 
       << "    %is_b10 = spirv.INotEqual %f_b10_b, %c0 : i32\n"
       << "    %f_b11_sh = spirv.ShiftRightLogical %flags, %c11_ad : i32, i32\n"
       << "    %f_b11_b = spirv.BitwiseAnd %f_b11_sh, %c1 : i32\n"
-      << "    %is_bda = spirv.INotEqual %f_b11_b, %c0 : i32\n"
+      << "    %is_bda = " << (allow_bda ? "spirv.INotEqual %f_b11_b, %c0 : i32\n"
+                                        : "spirv.Constant false\n")
       << "    %is_mt = spirv.LogicalOr %is_b10, %is_bda : i1\n"
       << "    %not_mt = spirv.LogicalNot %is_mt : i1\n"
       << "    %f_pwd_sh = spirv.ShiftRightLogical %flags, %c12_ad : i32, i32\n"
@@ -69938,29 +70051,35 @@ std::string build_general_fused_adam_spirv_mlir(const compiler::Kernel& kernel) 
       << "          spirv.Store \"Function\" %v_b1pl, %z_f : f32\n"
       << "          spirv.mlir.selection {\n"
       << "            spirv.BranchConditional %has_grad_scale, ^gs_inv, ^gs_inv_d\n"
-      << "          ^gs_inv:\n"
-      << "            spirv.mlir.selection {\n"
-      << "              spirv.BranchConditional %has_arg7_bda, ^gs_inv_p, ^gs_inv_d0\n"
-      << "            ^gs_inv_p:\n"
-      << "              %gsp_lo_p = spirv.AccessChain %b7_u32[%c0, %c0] : " << sbI32R << ", i32, i32 -> !spirv.ptr<i32, StorageBuffer>\n"
-      << "              %gsp_hi_p = spirv.AccessChain %b7_u32[%c0, %c1] : " << sbI32R << ", i32, i32 -> !spirv.ptr<i32, StorageBuffer>\n"
-      << "              %gsp_lo = spirv.Load \"StorageBuffer\" %gsp_lo_p : i32\n"
-      << "              %gsp_hi = spirv.Load \"StorageBuffer\" %gsp_hi_p : i32\n"
-      << "              %gsp_v2 = spirv.CompositeConstruct %gsp_lo, %gsp_hi : (i32, i32) -> vector<2xi32>\n"
-      << "              %gsp_va = spirv.Bitcast %gsp_v2 : vector<2xi32> to i64\n"
-      << "              %gsp_ptr = spirv.ConvertUToPtr %gsp_va : i64 to " << pbF32 << "\n"
-      << "              %gsp_v = spirv.Load \"PhysicalStorageBuffer\" %gsp_ptr [\"Aligned\", 4] : f32\n"
-      << "              spirv.Store \"Function\" %v_ld, %gsp_v : f32\n"
-      << "              spirv.Branch ^gs_inv_m\n"
-      << "            ^gs_inv_d0:\n"
-      << "              %gsp = spirv.AccessChain %b7_f32[%c0, %c0] : " << sbF32 << ", i32, i32 -> !spirv.ptr<f32, StorageBuffer>\n"
-      << "              %gsv_d0 = spirv.Load \"StorageBuffer\" %gsp : f32\n"
-      << "              spirv.Store \"Function\" %v_ld, %gsv_d0 : f32\n"
-      << "              spirv.Branch ^gs_inv_m\n"
-      << "            ^gs_inv_m:\n"
-      << "              spirv.mlir.merge\n"
-      << "            }\n"
-      << "            %gsv = spirv.Load \"Function\" %v_ld : f32\n";
+      << "          ^gs_inv:\n";
+  if (allow_bda) {
+    out << "            spirv.mlir.selection {\n"
+        << "              spirv.BranchConditional %has_arg7_bda, ^gs_inv_p, ^gs_inv_d0\n"
+        << "            ^gs_inv_p:\n"
+        << "              %gsp_lo_p = spirv.AccessChain %b7_u32[%c0, %c0] : " << sbI32R << ", i32, i32 -> !spirv.ptr<i32, StorageBuffer>\n"
+        << "              %gsp_hi_p = spirv.AccessChain %b7_u32[%c0, %c1] : " << sbI32R << ", i32, i32 -> !spirv.ptr<i32, StorageBuffer>\n"
+        << "              %gsp_lo = spirv.Load \"StorageBuffer\" %gsp_lo_p : i32\n"
+        << "              %gsp_hi = spirv.Load \"StorageBuffer\" %gsp_hi_p : i32\n"
+        << "              %gsp_v2 = spirv.CompositeConstruct %gsp_lo, %gsp_hi : (i32, i32) -> vector<2xi32>\n"
+        << "              %gsp_va = spirv.Bitcast %gsp_v2 : vector<2xi32> to i64\n"
+        << "              %gsp_ptr = spirv.ConvertUToPtr %gsp_va : i64 to " << pbF32 << "\n"
+        << "              %gsp_v = spirv.Load \"PhysicalStorageBuffer\" %gsp_ptr [\"Aligned\", 4] : f32\n"
+        << "              spirv.Store \"Function\" %v_ld, %gsp_v : f32\n"
+        << "              spirv.Branch ^gs_inv_m\n"
+        << "            ^gs_inv_d0:\n"
+        << "              %gsp = spirv.AccessChain %b7_f32[%c0, %c0] : " << sbF32 << ", i32, i32 -> !spirv.ptr<f32, StorageBuffer>\n"
+        << "              %gsv_d0 = spirv.Load \"StorageBuffer\" %gsp : f32\n"
+        << "              spirv.Store \"Function\" %v_ld, %gsv_d0 : f32\n"
+        << "              spirv.Branch ^gs_inv_m\n"
+        << "            ^gs_inv_m:\n"
+        << "              spirv.mlir.merge\n"
+        << "            }\n";
+  } else {
+    out << "            %gsp = spirv.AccessChain %b7_f32[%c0, %c0] : " << sbF32 << ", i32, i32 -> !spirv.ptr<f32, StorageBuffer>\n"
+        << "            %gsv_d0 = spirv.Load \"StorageBuffer\" %gsp : f32\n"
+        << "            spirv.Store \"Function\" %v_ld, %gsv_d0 : f32\n";
+  }
+  out << "            %gsv = spirv.Load \"Function\" %v_ld : f32\n";
   b219::emit_dd_inv(out, "gs", "%gsv", "%z_f", "%igs_dh0", "%igs_dl0");
   out << "            spirv.Store \"Function\" %v_b1ph, %igs_dh0 : f32\n"
       << "            spirv.Store \"Function\" %v_b1pl, %igs_dl0 : f32\n"
@@ -69976,30 +70095,36 @@ std::string build_general_fused_adam_spirv_mlir(const compiler::Kernel& kernel) 
       << "            %cl_stride = spirv.Select %has_arg7_bda, %c2, %c1 : i1, i32\n"
       << "            %cl_base = spirv.Select %has_grad_scale, %cl_stride, %c0 : i1, i32\n"
       << "            %cl_i1 = spirv.IAdd %cl_base, %cl_stride : i32\n"
-      << "            %cl_i2 = spirv.IAdd %cl_i1, %c1 : i32\n"
-      << "            spirv.mlir.selection {\n"
-      << "              spirv.BranchConditional %has_arg7_bda, ^cl_np, ^cl_nd\n"
-      << "            ^cl_np:\n"
-      << "              %cl_b1 = spirv.IAdd %cl_base, %c1 : i32\n"
-      << "              %cl_lo_p = spirv.AccessChain %b7_u32[%c0, %cl_base] : " << sbI32R << ", i32, i32 -> !spirv.ptr<i32, StorageBuffer>\n"
-      << "              %cl_hi_p = spirv.AccessChain %b7_u32[%c0, %cl_b1] : " << sbI32R << ", i32, i32 -> !spirv.ptr<i32, StorageBuffer>\n"
-      << "              %cl_lo = spirv.Load \"StorageBuffer\" %cl_lo_p : i32\n"
-      << "              %cl_hi = spirv.Load \"StorageBuffer\" %cl_hi_p : i32\n"
-      << "              %cl_v2 = spirv.CompositeConstruct %cl_lo, %cl_hi : (i32, i32) -> vector<2xi32>\n"
-      << "              %cl_va = spirv.Bitcast %cl_v2 : vector<2xi32> to i64\n"
-      << "              %cl_nptr = spirv.ConvertUToPtr %cl_va : i64 to " << pbF32 << "\n"
-      << "              %cl_nv = spirv.Load \"PhysicalStorageBuffer\" %cl_nptr [\"Aligned\", 4] : f32\n"
-      << "              spirv.Store \"Function\" %v_ld, %cl_nv : f32\n"
-      << "              spirv.Branch ^cl_nm\n"
-      << "            ^cl_nd:\n"
-      << "              %cl_pn = spirv.AccessChain %b7_f32[%c0, %cl_base] : " << sbF32 << ", i32, i32 -> !spirv.ptr<f32, StorageBuffer>\n"
-      << "              %cl_ndv = spirv.Load \"StorageBuffer\" %cl_pn : f32\n"
-      << "              spirv.Store \"Function\" %v_ld, %cl_ndv : f32\n"
-      << "              spirv.Branch ^cl_nm\n"
-      << "            ^cl_nm:\n"
-      << "              spirv.mlir.merge\n"
-      << "            }\n"
-      << "            %cl_norm = spirv.Load \"Function\" %v_ld : f32\n"
+      << "            %cl_i2 = spirv.IAdd %cl_i1, %c1 : i32\n";
+  if (allow_bda) {
+    out << "            spirv.mlir.selection {\n"
+        << "              spirv.BranchConditional %has_arg7_bda, ^cl_np, ^cl_nd\n"
+        << "            ^cl_np:\n"
+        << "              %cl_b1 = spirv.IAdd %cl_base, %c1 : i32\n"
+        << "              %cl_lo_p = spirv.AccessChain %b7_u32[%c0, %cl_base] : " << sbI32R << ", i32, i32 -> !spirv.ptr<i32, StorageBuffer>\n"
+        << "              %cl_hi_p = spirv.AccessChain %b7_u32[%c0, %cl_b1] : " << sbI32R << ", i32, i32 -> !spirv.ptr<i32, StorageBuffer>\n"
+        << "              %cl_lo = spirv.Load \"StorageBuffer\" %cl_lo_p : i32\n"
+        << "              %cl_hi = spirv.Load \"StorageBuffer\" %cl_hi_p : i32\n"
+        << "              %cl_v2 = spirv.CompositeConstruct %cl_lo, %cl_hi : (i32, i32) -> vector<2xi32>\n"
+        << "              %cl_va = spirv.Bitcast %cl_v2 : vector<2xi32> to i64\n"
+        << "              %cl_nptr = spirv.ConvertUToPtr %cl_va : i64 to " << pbF32 << "\n"
+        << "              %cl_nv = spirv.Load \"PhysicalStorageBuffer\" %cl_nptr [\"Aligned\", 4] : f32\n"
+        << "              spirv.Store \"Function\" %v_ld, %cl_nv : f32\n"
+        << "              spirv.Branch ^cl_nm\n"
+        << "            ^cl_nd:\n"
+        << "              %cl_pn = spirv.AccessChain %b7_f32[%c0, %cl_base] : " << sbF32 << ", i32, i32 -> !spirv.ptr<f32, StorageBuffer>\n"
+        << "              %cl_ndv = spirv.Load \"StorageBuffer\" %cl_pn : f32\n"
+        << "              spirv.Store \"Function\" %v_ld, %cl_ndv : f32\n"
+        << "              spirv.Branch ^cl_nm\n"
+        << "            ^cl_nm:\n"
+        << "              spirv.mlir.merge\n"
+        << "            }\n";
+  } else {
+    out << "            %cl_pn = spirv.AccessChain %b7_f32[%c0, %cl_base] : " << sbF32 << ", i32, i32 -> !spirv.ptr<f32, StorageBuffer>\n"
+        << "            %cl_ndv = spirv.Load \"StorageBuffer\" %cl_pn : f32\n"
+        << "            spirv.Store \"Function\" %v_ld, %cl_ndv : f32\n";
+  }
+  out << "            %cl_norm = spirv.Load \"Function\" %v_ld : f32\n"
       << "            %cl_pm = spirv.AccessChain %b7_f32[%c0, %cl_i1] : " << sbF32 << ", i32, i32 -> !spirv.ptr<f32, StorageBuffer>\n"
       << "            %cl_pe = spirv.AccessChain %b7_f32[%c0, %cl_i2] : " << sbF32 << ", i32, i32 -> !spirv.ptr<f32, StorageBuffer>\n"
       << "            %cl_max = spirv.Load \"StorageBuffer\" %cl_pm : f32\n"
@@ -70154,6 +70279,7 @@ std::string build_general_fused_adam_spirv_mlir(const compiler::Kernel& kernel) 
       << "              spirv.mlir.selection {\n"
       << "                spirv.BranchConditional %is_bda, ^bs_ld_bda, ^bs_ld_b10\n"
       << "              ^bs_ld_bda:\n";
+  if (allow_bda) {
   static const char* const bda_vars[10] = {
       "%v_mt_wlo", "%v_mt_whi", "%v_mt_glo", "%v_mt_ghi",
       "%v_mt_mlo", "%v_mt_mhi", "%v_mt_vlo", "%v_mt_vhi",
@@ -70218,6 +70344,10 @@ std::string build_general_fused_adam_spirv_mlir(const compiler::Kernel& kernel) 
       << "                }\n"
       << "                spirv.Branch ^bs_ld_d\n"
       << "              ^bs_ld_b10:\n";
+  } else {
+    out << "                spirv.Branch ^bs_ld_d\n"
+        << "              ^bs_ld_b10:\n";
+  }
   static const char* const mt_vars[7] = {
       "%v_mt_wo", "%v_mt_go", "%v_mt_mo", "%v_mt_vo", "%v_mt_cnt", "%v_mt_wge", "%v_mt_si"};
   for (int mi = 0; mi < 7; ++mi) {
@@ -70250,14 +70380,16 @@ std::string build_general_fused_adam_spirv_mlir(const compiler::Kernel& kernel) 
       << "            spirv.mlir.selection {\n"
       << "              spirv.BranchConditional %is_bda, ^mt_bc_bda, ^mt_bc_b10\n"
       << "            ^mt_bc_bda:\n";
-  static const char* const bda_bc_vars[10] = {
-      "%v_mt_wlo", "%v_mt_whi", "%v_mt_glo", "%v_mt_ghi",
-      "%v_mt_mlo", "%v_mt_mhi", "%v_mt_vlo", "%v_mt_vhi",
-      "%v_mt_wdb", "%v_mt_lrb"};
-  for (int bi = 0; bi < 10; ++bi) {
-    out << "              %bbcl_" << bi << " = spirv.Load \"Function\" " << bda_bc_vars[bi] << " : i32\n"
-        << "              %bbcb_" << bi << " = spirv.GroupNonUniformBroadcast <Subgroup> %bbcl_" << bi << ", %c0 : i32, i32\n"
-        << "              spirv.Store \"Function\" " << bda_bc_vars[bi] << ", %bbcb_" << bi << " : i32\n";
+  if (allow_bda) {
+    static const char* const bda_bc_vars[10] = {
+        "%v_mt_wlo", "%v_mt_whi", "%v_mt_glo", "%v_mt_ghi",
+        "%v_mt_mlo", "%v_mt_mhi", "%v_mt_vlo", "%v_mt_vhi",
+        "%v_mt_wdb", "%v_mt_lrb"};
+    for (int bi = 0; bi < 10; ++bi) {
+      out << "              %bbcl_" << bi << " = spirv.Load \"Function\" " << bda_bc_vars[bi] << " : i32\n"
+          << "              %bbcb_" << bi << " = spirv.GroupNonUniformBroadcast <Subgroup> %bbcl_" << bi << ", %c0 : i32, i32\n"
+          << "              spirv.Store \"Function\" " << bda_bc_vars[bi] << ", %bbcb_" << bi << " : i32\n";
+    }
   }
   out << "              spirv.Branch ^mt_bc_d\n"
       << "            ^mt_bc_b10:\n"
@@ -70463,14 +70595,15 @@ std::string build_general_fused_adam_spirv_mlir(const compiler::Kernel& kernel) 
       << "        %wb_p32 = spirv.IAdd %wave_base_ad, %c32_ad : i32\n"
       << "        %wave_full_v = spirv.ULessThanEqual %wb_p32, %vcount : i32\n"
       << "        %wb2_ad = spirv.ShiftLeftLogical %wave_base_ad, %c1 : i32, i32\n"
-      << "        %wc_idx0 = spirv.IAdd %wb2_ad, %lane_ad : i32\n"
-      << "        spirv.mlir.selection {\n"
-      << "          spirv.BranchConditional %is_bda, ^bda_run, ^sb_run\n"
-      // =========================================================================
-      // bit11 (0x800): Multi-base 64-bit BDA (PhysicalStorageBuffer64) fast path
-      // =========================================================================
-      << "        ^bda_run:\n"
-      << "          %bw_lo = spirv.Load \"Function\" %v_mt_wlo : i32\n"
+      << "        %wc_idx0 = spirv.IAdd %wb2_ad, %lane_ad : i32\n";
+  if (allow_bda) {
+    out << "        spirv.mlir.selection {\n"
+        << "          spirv.BranchConditional %is_bda, ^bda_run, ^sb_run\n"
+        // =========================================================================
+        // bit11 (0x800): Multi-base 64-bit BDA (PhysicalStorageBuffer64) fast path
+        // =========================================================================
+        << "        ^bda_run:\n";
+    out << "          %bw_lo = spirv.Load \"Function\" %v_mt_wlo : i32\n"
       << "          %bw_hi = spirv.Load \"Function\" %v_mt_whi : i32\n"
       << "          %bg_lo = spirv.Load \"Function\" %v_mt_glo : i32\n"
       << "          %bg_hi = spirv.Load \"Function\" %v_mt_ghi : i32\n"
@@ -70744,13 +70877,14 @@ std::string build_general_fused_adam_spirv_mlir(const compiler::Kernel& kernel) 
       << "            spirv.Branch ^b_done\n"
       << "          ^b_done:\n"
       << "            spirv.mlir.merge\n"
-      << "          }\n"
-      << "          spirv.Branch ^mt_body_done\n"
-      // =========================================================================
-      // StorageBuffer path (single-tensor & bit10 slab table mode — untouched!)
-      // =========================================================================
-      << "        ^sb_run:\n"
-      << "        %t_wo = spirv.Load \"Function\" %v_mt_wo : i32\n"
+          << "          }\n"
+          << "          spirv.Branch ^mt_body_done\n"
+          // =========================================================================
+          // StorageBuffer path (single-tensor & bit10 slab table mode — untouched!)
+          // =========================================================================
+          << "        ^sb_run:\n";
+  }
+  out << "        %t_wo = spirv.Load \"Function\" %v_mt_wo : i32\n"
       << "        %t_go = spirv.Load \"Function\" %v_mt_go : i32\n"
       << "        %t_mo = spirv.Load \"Function\" %v_mt_mo : i32\n"
       << "        %t_vo = spirv.Load \"Function\" %v_mt_vo : i32\n"
@@ -71256,12 +71390,14 @@ std::string build_general_fused_adam_spirv_mlir(const compiler::Kernel& kernel) 
       << "      spirv.Branch ^done\n"
       << "    ^done:\n"
       << "      spirv.mlir.merge\n"
-      << "    }\n"
-      << "        spirv.Branch ^mt_body_done\n"
-      << "      ^mt_body_done:\n"
-      << "        spirv.mlir.merge\n"
-      << "      }\n"
-      << "        spirv.Branch ^mt_lc\n"
+      << "    }\n";
+  if (allow_bda) {
+    out << "        spirv.Branch ^mt_body_done\n"
+        << "      ^mt_body_done:\n"
+        << "        spirv.mlir.merge\n"
+        << "      }\n";
+  }
+  out << "        spirv.Branch ^mt_lc\n"
       << "      ^mt_lc:\n"
       << "        %wid_inc = spirv.IAdd %cur_wid, %c1 : i32\n"
       << "        spirv.Store \"Function\" %v_mt_wid, %wid_inc : i32\n"
@@ -99154,6 +99290,24 @@ LoweringResult emit_general_structured_spirv(const compiler::Kernel& kernel,
   const bool direct_pointwise_math_v2 =
       kind == GeneralStructuredKind::pointwise_math_v2 &&
       workgroup_size[0] == 128U && workgroup_size[1] == 1U && workgroup_size[2] == 1U;
+  const bool direct_conv2d_3x3_f16_coopmat =
+      kind == GeneralStructuredKind::conv2d_3x3_f16_coopmat &&
+      workgroup_size[0] == 128U && workgroup_size[1] == 1U && workgroup_size[2] == 1U;
+  const bool direct_conv2d_3x3_dgrad_f16_coopmat =
+      kind == GeneralStructuredKind::conv2d_3x3_dgrad_f16_coopmat &&
+      workgroup_size[0] == 128U && workgroup_size[1] == 1U && workgroup_size[2] == 1U;
+  const bool direct_layernorm_fwd_stats_v2_d1024 =
+      kind == GeneralStructuredKind::layernorm_fwd_stats_v2_d1024 &&
+      workgroup_size[0] == 128U && workgroup_size[1] == 1U && workgroup_size[2] == 1U;
+  const bool direct_bwd_math_special_v2 =
+      kind == GeneralStructuredKind::bwd_math_special_v2 &&
+      workgroup_size[0] == 128U && workgroup_size[1] == 1U && workgroup_size[2] == 1U;
+  const bool direct_softmax_dim_v2_lds =
+      kind == GeneralStructuredKind::softmax_dim_v2_lds &&
+      workgroup_size[0] == 128U && workgroup_size[1] == 1U && workgroup_size[2] == 1U;
+  const bool direct_foreach_opt_v2 =
+      kind == GeneralStructuredKind::foreach_opt_v2 &&
+      workgroup_size[0] == 128U && workgroup_size[1] == 1U && workgroup_size[2] == 1U;
   const bool direct_lpnorm_f32 =
       kind == GeneralStructuredKind::lpnorm_f32 &&
       workgroup_size[0] == 128U && workgroup_size[1] == 1U && workgroup_size[2] == 1U;
@@ -99354,6 +99508,9 @@ LoweringResult emit_general_structured_spirv(const compiler::Kernel& kernel,
       direct_cast_64b_v2 || direct_norm_bwd_v2_d1024 || direct_byte_copy_v2 ||
       direct_pool3d_gen || direct_dwconv2d_gen || direct_margin_ctc_loss ||
       direct_embedding_bag_v2 || direct_index_acc_mode_lds || direct_pointwise_math_v2 ||
+      direct_conv2d_3x3_f16_coopmat || direct_conv2d_3x3_dgrad_f16_coopmat ||
+      direct_layernorm_fwd_stats_v2_d1024 || direct_bwd_math_special_v2 ||
+      direct_softmax_dim_v2_lds || direct_foreach_opt_v2 ||
       direct_lpnorm_f32 ||
       direct_reduce_fused ||
       direct_fused_adam || direct_bwd_elem || direct_norm || direct_norm_d1024 ||
@@ -99369,7 +99526,19 @@ LoweringResult emit_general_structured_spirv(const compiler::Kernel& kernel,
       direct_cusolver_dense_f32 ||
       direct_cufft_f32) {
     const auto source =
-        direct_pool3d_gen
+        direct_conv2d_3x3_f16_coopmat
+            ? build_b220_conv2d_3x3_coopmat_spirv_mlir(kernel, false)
+            : direct_conv2d_3x3_dgrad_f16_coopmat
+                  ? build_b220_conv2d_3x3_coopmat_spirv_mlir(kernel, true)
+                  : direct_layernorm_fwd_stats_v2_d1024
+                        ? build_b220_layernorm_fwd_stats_v2_d1024_spirv_mlir(kernel)
+                        : direct_bwd_math_special_v2
+                              ? build_b220_bwd_math_special_v2_spirv_mlir(kernel)
+                              : direct_softmax_dim_v2_lds
+                                    ? build_b220_softmax_dim_v2_lds_spirv_mlir(kernel)
+                                    : direct_foreach_opt_v2
+                                          ? build_b220_foreach_opt_v2_spirv_mlir(kernel)
+                                          : direct_pool3d_gen
             ? build_b219_pool3d_gen_spirv_mlir(kernel)
             : direct_dwconv2d_gen
                   ? build_b219_dwconv2d_gen_spirv_mlir(kernel)
@@ -100970,6 +101139,8 @@ LoweringResult lower_kernel(const compiler::Kernel& kernel,
       structured_kind == GeneralStructuredKind::byte_copy_v2 ||
       structured_kind == GeneralStructuredKind::margin_ctc_loss ||
       structured_kind == GeneralStructuredKind::index_acc_mode_lds ||
+      structured_kind == GeneralStructuredKind::conv2d_3x3_f16_coopmat ||
+      structured_kind == GeneralStructuredKind::conv2d_3x3_dgrad_f16_coopmat ||
       structured_kind == GeneralStructuredKind::sort_kv_lds ||
       structured_kind == GeneralStructuredKind::scan_lds ||
       structured_kind == GeneralStructuredKind::cummax_lds ||
