@@ -167,6 +167,31 @@ int mf_kvstore_hotpool_lookup(const mf_kvstore_t* store,
 void mf_kvstore_get_stats(const mf_kvstore_t* store,
                           mf_kvstore_stats_t* out_stats);
 
+typedef struct mf_kvstore_extent_stats_s {
+  uint64_t peak_seg_prealloc_bytes;
+  uint64_t peak_write_head_bytes;
+  uint64_t peak_max_extent_end_bytes;
+  uint64_t peak_live_bytes;
+  uint64_t bytes_written_total;
+  uint64_t lba_recycled_bytes;
+  uint64_t put_reuse_exact;
+  uint64_t put_reuse_shrink;
+  uint64_t put_reuse_grow;
+  uint64_t put_reuse_free_extent;
+  uint64_t put_append_new;
+  uint64_t free_extent_splits;
+  uint64_t prealloc_calls;
+  uint64_t prealloc_bytes_total;
+  uint64_t truncate_calls;
+  uint64_t seq_writes;
+  uint64_t rand_jumps;
+  uint32_t peak_free_extent_count;
+  uint32_t current_free_extent_count;
+} mf_kvstore_extent_stats_t;
+
+void mf_kvstore_get_extent_stats(const mf_kvstore_t* store,
+                                 mf_kvstore_extent_stats_t* out_stats);
+
 /* Returns 1 when store was opened with ephemeral_no_crc != 0, else 0. */
 int mf_kvstore_is_ephemeral(const mf_kvstore_t* store);
 

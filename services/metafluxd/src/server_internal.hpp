@@ -1068,6 +1068,9 @@ struct Object final {
   // VK_EXT_external_memory_host BEFORE munmap().
   PayloadMapping mapped_bytes;
   AnonymousHostSlab l2_host_slab;
+  AnonymousHostSlab nvme_cached_comp_slab;
+  std::uint32_t nvme_cached_comp_bytes = 0U;
+  bool nvme_cached_precomp_ready = false;
   std::vector<std::uint8_t> owned_bytes;
   runtime::DeviceBuffer device_buffer;
   MemoryTier memory_tier = MemoryTier::kNone;
@@ -1419,6 +1422,7 @@ private:
   [[nodiscard]] bool register_l2_slab(AnonymousHostSlab& slab,
                                       runtime::DeviceBuffer& out_buf) noexcept;
   [[nodiscard]] bool ensure_l2_gpu_registered(Object& obj) noexcept;
+  void clear_cached_comp_slab(Object& obj) noexcept;
   [[nodiscard]] bool enqueue_dirty_l2_spill(Object& victim, std::uint64_t sz) noexcept;
   void recycle_l2_entry(L2SlabPool::Entry&& entry) noexcept;
   [[nodiscard]] bool can_keep_spill_registered() const noexcept { return false; }

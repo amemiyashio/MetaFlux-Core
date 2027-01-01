@@ -475,6 +475,29 @@ void NvmeTierSupervisor::stop_locked() {
               << " live-bytes=" << st.live_bytes << " hits=" << st.hit_count
               << " misses=" << st.miss_count << " puts=" << st.put_count
               << '\n';
+    if (mf_kvstore_t* store = engine_->raw_store(); store != nullptr) {
+      mf_kvstore_extent_stats_t est{};
+      mf_kvstore_get_extent_stats(store, &est);
+      std::cerr << "metafluxd: nvme-kvstore-extents peak_seg=" << est.peak_seg_prealloc_bytes
+                << " peak_head=" << est.peak_write_head_bytes
+                << " peak_end=" << est.peak_max_extent_end_bytes
+                << " peak_live=" << est.peak_live_bytes
+                << " written=" << est.bytes_written_total
+                << " lba_recycled=" << est.lba_recycled_bytes
+                << " reuse_exact=" << est.put_reuse_exact
+                << " reuse_shrink=" << est.put_reuse_shrink
+                << " reuse_grow=" << est.put_reuse_grow
+                << " reuse_free=" << est.put_reuse_free_extent
+                << " append=" << est.put_append_new
+                << " splits=" << est.free_extent_splits
+                << " preallocs=" << est.prealloc_calls
+                << " prealloc_bytes=" << est.prealloc_bytes_total
+                << " truncs=" << est.truncate_calls
+                << " seq_writes=" << est.seq_writes
+                << " rand_jumps=" << est.rand_jumps
+                << " peak_free_ext=" << est.peak_free_extent_count
+                << '\n';
+    }
     std::cerr << "metafluxd: nvme-codec enabled=" << (compress_enabled_ ? 1 : 0)
               << " raw_in=" << codec_raw_in_bytes_.load(std::memory_order_relaxed)
               << " stored_out=" << codec_stored_out_bytes_.load(std::memory_order_relaxed)

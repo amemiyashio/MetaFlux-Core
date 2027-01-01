@@ -51,7 +51,7 @@ Session::Session(UniqueFd peer, ucred credentials, std::shared_ptr<CpuExecutionE
     const std::uint64_t pool_cap = std::clamp<std::uint64_t>(
         std::max<std::uint64_t>(oct_l2, pool_floor),
         UINT64_C(128) * UINT64_C(1024) * UINT64_C(1024),
-        UINT64_C(6144) * UINT64_C(1024) * UINT64_C(1024));
+        UINT64_C(8192) * UINT64_C(1024) * UINT64_C(1024));
     const std::size_t pool_entries =
         (pool_cap > UINT64_C(1024) * UINT64_C(1024) * UINT64_C(1024)) ? std::size_t{1024U}
                                                                       : std::size_t{256U};
@@ -147,6 +147,7 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
           obj->tier_last_touch_tick = tier_clock_;
           if (writable) {
             obj->nvme_dirty = true;
+            clear_cached_comp_slab(*obj);
           }
           ++tier_stats_.l1_hits;
           if (obj->tier_touch_count < std::numeric_limits<std::uint32_t>::max()) {
@@ -303,6 +304,7 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
             if (writable) {
               memory->tier_lru_tick = std::max(memory->tier_lru_tick, tier_clock_ + UINT64_C(8));
               memory->nvme_dirty = true;
+              clear_cached_comp_slab(*memory);
             }
             continue;
           }
@@ -311,6 +313,7 @@ mf_shared_status_v1 Session::process_launch(const mf_ring_descriptor_v1& command
           memory->tier_last_touch_tick = tier_clock_;
           if (writable) {
             memory->nvme_dirty = true;
+            clear_cached_comp_slab(*memory);
           }
           ++tier_stats_.l1_hits;
           if (memory->tier_touch_count < std::numeric_limits<std::uint32_t>::max()) {

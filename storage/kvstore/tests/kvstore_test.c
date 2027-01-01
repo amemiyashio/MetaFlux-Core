@@ -5090,6 +5090,185 @@ static void test_batch208_ephemeral_reuse_floor_and_trim_empty(void) {
   }
 }
 
+static void test_batch218_ephemeral_ring_recycling_and_extent_stats(void) {
+  char dir[256];
+  assert(make_temp_dir(dir, sizeof(dir), "b218rng") != NULL);
+
+  const uint64_t kCap1G = 1024ULL * 1024ULL * 1024ULL;
+  const uint64_t kFloor256M = 256ULL * 1024ULL * 1024ULL;
+  mf_nvme_optimal_config_v1 cfg =
+      make_test_cfg(MF_NVME_HEALTH_HEALTHY, MF_NVME_TIER_FULL_TIERED);
+  cfg.disk_quota_bytes = kCap1G;
+  cfg.daily_write_budget_bytes = 8192ULL * 1024ULL * 1024ULL;
+  mf_kvstore_opts_t opts;
+  mf_kvstore_opts_init_default(&opts, dir);
+  opts.explicit_config = &cfg;
+  opts.override_disk_quota_bytes = kCap1G;
+  opts.segment_cap_bytes = kCap1G;
+  opts.override_daily_write_budget_bytes = 8192ULL * 1024ULL * 1024ULL;
+  opts.ephemeral_no_crc = 1U;
+
+  mf_kvstore_t* store = NULL;
+  assert(mf_kvstore_open(&opts, &store) == MF_KV_OK);
+  mf_kvstore_set_ephemeral_reuse_floor(store, kFloor256M);
+
+  const uint32_t kNumKeys = 32U;
+  const uint32_t kMaxSz = 5U * 1024U * 1024U;
+  void* src = NULL;
+  void* dst = NULL;
+  assert(posix_memalign(&src, 4096U, kMaxSz) == 0 && src != NULL);
+  assert(posix_memalign(&dst, 4096U, kMaxSz) == 0 && dst != NULL);
+
+  mf_kv_key_v1 keys[32];
+  uint32_t last_sz[32];
+  uint8_t last_pat[32];
+  for (uint32_t i = 0U; i < kNumKeys; ++i) {
+    keys[i] = mf_kvstore_make_key(MF_KV_NS_MOE_EXPERT, 0xB2181ULL, "rng", 3, i, 0, 0);
+    last_sz[i] = 0U;
+    last_pat[i] = 0U;
+  }
+
+  /* 6 waves of 32 variable-size (3 MiB..5 MiB, ~128 MiB/wave -> ~768 MiB total) overwrites
+   * inside a 256 MiB reuse floor (1 GiB segment cap): bounded sequential ring recycling
+   * must keep max_extent_end bounded inside the 256 MiB floor, with 0 evictions, dominant
+   * sequential writes, and 100% bit-exact readback integrity. */
+  const uint32_t sz_table[4] = {
+      3U * 1024U * 1024U,
+      4U * 1024U * 1024U,
+      4U * 1024U * 1024U + 512U * 1024U,
+      3U * 1024U * 1024U + 512U * 1024U,
+  };
+  for (uint32_t wave = 0U; wave < 6U; ++wave) {
+    for (uint32_t i = 0U; i < kNumKeys; ++i) {
+      const uint32_t sz = sz_table[(wave + i) & 3U];
+      const uint8_t pat = (uint8_t)(0x20U + wave * 19U + i);
+      fill_gen_pattern((uint8_t*)src, sz, pat);
+      assert(mf_kvstore_put_aligned(store, &keys[i], src, sz) == MF_KV_OK);
+      last_sz[i] = sz;
+      last_pat[i] = pat;
+    }
+    /* Verify mid-sweep live integrity on a stride of keys. */
+    for (uint32_t i = 0U; i < kNumKeys; i += 5U) {
+      uint32_t got = 0U;
+      assert(mf_kvstore_get_aligned(store, &keys[i], dst, kMaxSz, &got) == MF_KV_OK);
+      fill_gen_pattern((uint8_t*)src, last_sz[i], last_pat[i]);
+      assert(got == last_sz[i] && memcmp(src, dst, got) == 0);
+    }
+  }
+
+  for (uint32_t i = 0U; i < kNumKeys; ++i) {
+    uint32_t got = 0U;
+    assert(mf_kvstore_get_aligned(store, &keys[i], dst, kMaxSz, &got) == MF_KV_OK);
+    fill_gen_pattern((uint8_t*)src, last_sz[i], last_pat[i]);
+    assert(got == last_sz[i] && memcmp(src, dst, got) == 0);
+  }
+
+  mf_kvstore_stats_t st;
+  mf_kvstore_get_stats(store, &st);
+  assert(st.entry_count == kNumKeys);
+  assert(st.eviction_count == 0U);
+
+  mf_kvstore_extent_stats_t est;
+  mf_kvstore_get_extent_stats(store, &est);
+  assert(est.bytes_written_total >= 650ULL * 1024ULL * 1024ULL);
+  assert(est.lba_recycled_bytes >= 400ULL * 1024ULL * 1024ULL);
+  assert(est.peak_max_extent_end_bytes <= kFloor256M);
+  assert(est.truncate_calls == 0U);
+  assert(est.seq_writes > est.rand_jumps * 4ULL);
+  assert(est.free_extent_splits == 0U);
+
+  /* Erase all keys and confirm segment stays warm at reuse floor without extra truncates. */
+  for (uint32_t i = 0U; i < kNumKeys; ++i) {
+    assert(mf_kvstore_erase(store, &keys[i]) == MF_KV_OK);
+  }
+  mf_kvstore_get_stats(store, &st);
+  assert(st.entry_count == 0U && st.live_bytes == 0U);
+
+  free(dst);
+  free(src);
+  mf_kvstore_close(store);
+  cleanup_dir(dir);
+
+  /* Phase 2: 6R+4W concurrent variable-size overwrite stress under ephemeral_ring_mode=1. */
+  {
+    char cdir[256];
+    assert(make_temp_dir(cdir, sizeof(cdir), "b218r64") != NULL);
+
+    const uint64_t kCap512M = 512ULL * 1024ULL * 1024ULL;
+    const uint64_t kFloor = 256ULL * 1024ULL * 1024ULL;
+    mf_nvme_optimal_config_v1 ccfg =
+        make_test_cfg(MF_NVME_HEALTH_HEALTHY, MF_NVME_TIER_FULL_TIERED);
+    ccfg.disk_quota_bytes = kCap512M;
+    ccfg.daily_write_budget_bytes = 8192ULL * 1024ULL * 1024ULL;
+    mf_kvstore_opts_t copts;
+    mf_kvstore_opts_init_default(&copts, cdir);
+    copts.explicit_config = &ccfg;
+    copts.override_disk_quota_bytes = kCap512M;
+    copts.segment_cap_bytes = kCap512M;
+    copts.override_daily_write_budget_bytes = 8192ULL * 1024ULL * 1024ULL;
+    copts.ephemeral_no_crc = 1U;
+
+    mf_kvstore_t* cstore = NULL;
+    assert(mf_kvstore_open(&copts, &cstore) == MF_KV_OK);
+    mf_kvstore_set_ephemeral_reuse_floor(cstore, kFloor);
+
+    const uint32_t kCKeys = 32U;
+    mf_kv_key_v1 ckeys[32];
+    uint8_t* init_buf = NULL;
+    assert(posix_memalign((void**)&init_buf, 4096U, 4096U) == 0 && init_buf != NULL);
+    memset(init_buf, 0x33, 4096U);
+    for (uint32_t i = 0U; i < kCKeys; ++i) {
+      ckeys[i] = mf_kvstore_make_key(MF_KV_NS_MOE_EXPERT, 21800ULL, &i, sizeof(i), 0U, i, 0U);
+      assert(mf_kvstore_put_aligned(cstore, &ckeys[i], init_buf, 4096U) == MF_KV_OK);
+    }
+    free(init_buf);
+
+    _Atomic int stop_flag = 0;
+    pthread_t rth[6];
+    pthread_t wth[4];
+    b205_seqlock_ctx_t rctx[6];
+    b205_seqlock_ctx_t wctx[4];
+    for (uint32_t i = 0U; i < 6U; ++i) {
+      memset(&rctx[i], 0, sizeof(rctx[i]));
+      rctx[i].store = cstore;
+      rctx[i].keys = ckeys;
+      rctx[i].num_keys = kCKeys;
+      rctx[i].tid = i;
+      rctx[i].stop_flag = &stop_flag;
+      assert(pthread_create(&rth[i], NULL, b205_seqlock_reader_fn, &rctx[i]) == 0);
+    }
+    for (uint32_t i = 0U; i < 4U; ++i) {
+      memset(&wctx[i], 0, sizeof(wctx[i]));
+      wctx[i].store = cstore;
+      wctx[i].keys = ckeys;
+      wctx[i].num_keys = kCKeys;
+      wctx[i].tid = i;
+      wctx[i].stop_flag = &stop_flag;
+      assert(pthread_create(&wth[i], NULL, b205_seqlock_writer_fn, &wctx[i]) == 0);
+    }
+    usleep(200000);
+    atomic_store_explicit(&stop_flag, 1, memory_order_release);
+
+    uint64_t total_r = 0ULL, total_w = 0ULL;
+    for (uint32_t i = 0U; i < 6U; ++i) {
+      pthread_join(rth[i], NULL);
+      total_r += rctx[i].ok_ops;
+    }
+    for (uint32_t i = 0U; i < 4U; ++i) {
+      pthread_join(wth[i], NULL);
+      total_w += wctx[i].ok_ops;
+    }
+    assert(total_r > 0ULL && total_w > 0ULL);
+    mf_kvstore_extent_stats_t cest;
+    mf_kvstore_get_extent_stats(cstore, &cest);
+    assert(cest.bytes_written_total > 0ULL);
+    assert(cest.peak_max_extent_end_bytes <= kFloor);
+
+    mf_kvstore_close(cstore);
+    cleanup_dir(cdir);
+  }
+}
+
 int main(void) {
   test_roundtrip_and_restart_persistence();
   test_quota_lru_and_tbw_budget_trip();
@@ -5121,6 +5300,7 @@ int main(void) {
   test_batch135_ephemeral_shrink_grow_in_place_and_coalesce();
   test_batch205_seqlock_8r6w_concurrent_integrity();
   test_batch208_ephemeral_reuse_floor_and_trim_empty();
+  test_batch218_ephemeral_ring_recycling_and_extent_stats();
   printf("metaflux.transport.kvstore.unit: ALL PASSED\n");
   return 0;
 }

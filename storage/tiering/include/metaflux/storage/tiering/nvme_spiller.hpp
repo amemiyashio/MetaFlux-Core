@@ -183,7 +183,7 @@ struct SpillSlot final {
   bool detached_comp = false;
   bool precomp_ready = false;
   bool precomp_attempted = false;
-  std::uint8_t spill_prio = 1U;  // 0=RMW-only state (write first), 1=normal/weights, 2=GPU transient (keep in RAM)
+  std::uint8_t spill_prio = 1U;  // 0=GPU RMW-only (m/v), 1=cold H2D, 2=GPU-updated reusable (W), 3=GPU transient (dW)
   bool discard_on_done = false;
   bool erase_on_discard = false;
   std::atomic<bool> discard_requested{false};
@@ -245,10 +245,10 @@ class NvmeSpiller final {
           static_cast<std::uint64_t>(pages) * static_cast<std::uint64_t>(page_size);
       constexpr std::uint64_t kMiB = UINT64_C(1024) * UINT64_C(1024);
       if (total_ram >= UINT64_C(28) * UINT64_C(1024) * kMiB) {
-        return UINT64_C(4096) * kMiB;
+        return UINT64_C(6144) * kMiB;
       }
-      return std::clamp<std::uint64_t>(total_ram / UINT64_C(8), UINT64_C(256) * kMiB,
-                                       kMaxQueuedSpillBytes);
+      return std::clamp<std::uint64_t>(total_ram / UINT64_C(6), UINT64_C(256) * kMiB,
+                                       UINT64_C(4096) * kMiB);
     }
     return kMaxQueuedSpillBytes;
   }
@@ -283,7 +283,7 @@ class NvmeSpiller final {
         "METAFLUX_NVME_MAX_ACTIVE_WRITERS", kDefaultMaxDmaWriters, kDefaultMaxDmaWriters);
     max_queued_spill_bytes_ = detail::parse_nvme_mib_env(
         "METAFLUX_NVME_MAX_SPILL_MIB", default_max_queued_spill_bytes(), UINT64_C(1),
-        UINT64_C(4096));
+        UINT64_C(8192));
     allow_read_deferral_ =
         allow_read_deferral &&
         (max_queued_spill_bytes_ >= UINT64_C(1024) * UINT64_C(1024) * UINT64_C(1024));
@@ -293,6 +293,12 @@ class NvmeSpiller final {
     next_dispatch_seq_ = 0U;
     next_reserve_seq_ = 0U;
     dma_active_ = 0U;
+    l3_working_set_bytes_.store(0U, std::memory_order_relaxed);
+    last_activity_ns_.store(0U, std::memory_order_relaxed);
+    precomp_reuse_count_.store(0U, std::memory_order_relaxed);
+    for (auto& c : prio_spills_) {
+      c.store(0U, std::memory_order_relaxed);
+    }
     allowed_dma_writers_.store(max_active_writers_, std::memory_order_release);
     stop_ = false;
     const std::size_t extra_precomp =
@@ -414,8 +420,10 @@ class NvmeSpiller final {
     registered_bytes_.store(0U, std::memory_order_release);
     comp_queued_count_ = 0U;
     compressing_count_ = 0U;
+    comp_non_transient_count_ = 0U;
     queued_count_ = 0U;
     writing_count_ = 0U;
+    writing_non_transient_count_ = 0U;
     pending_bytes_ = 0U;
     high_water_slot_ = 0U;
     slot_hash_.fill(kHashEmpty);
@@ -467,6 +475,15 @@ class NvmeSpiller final {
   }
   [[nodiscard]] const std::atomic<std::size_t>* spill_waiter_counter() const noexcept {
     return &spill_waiter_active_;
+  }
+  void set_l3_working_set_bytes(std::uint64_t bytes) noexcept {
+    l3_working_set_bytes_.store(bytes, std::memory_order_relaxed);
+  }
+  [[nodiscard]] std::uint64_t prio_spill_count(std::size_t prio) const noexcept {
+    return (prio < prio_spills_.size()) ? prio_spills_[prio].load(std::memory_order_relaxed) : 0U;
+  }
+  [[nodiscard]] std::uint64_t precomp_reuse_count() const noexcept {
+    return precomp_reuse_count_.load(std::memory_order_relaxed);
   }
   [[nodiscard]] bool has_free_slot(std::uint64_t next_bytes = 0U) const noexcept {
     const std::size_t active = active_slots_.load(std::memory_order_acquire);
@@ -552,6 +569,9 @@ class NvmeSpiller final {
         slot.state = SpillState::kCompQueued;
         set_bitmap_bit(comp_queued_bitmap_, free_idx);
         ++comp_queued_count_;
+        if (spill_prio < 3U) {
+          ++comp_non_transient_count_;
+        }
         comp_in_flight_.fetch_add(1U, std::memory_order_release);
         routed_to_comp = true;
       } else {
@@ -567,9 +587,86 @@ class NvmeSpiller final {
                           std::memory_order_release);
       new_active = active_slots_.fetch_add(1U, std::memory_order_release) + 1U;
     }
+    last_activity_ns_.store(detail::monotonic_time_ns_coarse(), std::memory_order_relaxed);
     if (routed_to_comp) {
       cv_comp_.notify_one();
     } else if (new_active >= 2U) {
+      cv_worker_.notify_all();
+    } else {
+      cv_worker_.notify_one();
+    }
+    return true;
+  }
+
+  [[nodiscard]] bool enqueue_precompressed(std::uint64_t object_id, std::uint32_t generation,
+                                           std::uint64_t logical_bytes,
+                                           AnonymousHostSlab& comp_slab,
+                                           std::uint32_t comp_bytes, bool precomp_ready,
+                                           std::uint8_t spill_prio = 1U) noexcept {
+    if (!running_ || max_slots_ == 0U || !comp_slab.valid() || logical_bytes == 0U) {
+      return false;
+    }
+    const std::uint64_t accounted =
+        (precomp_ready && comp_bytes > 0U && comp_bytes < logical_bytes)
+            ? static_cast<std::uint64_t>(comp_bytes)
+            : logical_bytes;
+    std::size_t new_active = 0U;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      if (stop_) {
+        return false;
+      }
+      const std::size_t cur_active = active_slots_.load(std::memory_order_relaxed);
+      if (cur_active > 0U &&
+          active_bytes_.load(std::memory_order_relaxed) + accounted > max_queued_spill_bytes_) {
+        return false;
+      }
+      if (slot_hash_find_locked(object_id, generation) < max_slots_) {
+        return false;
+      }
+      const std::size_t free_idx = find_empty_slot_locked();
+      if (free_idx >= max_slots_) {
+        return false;
+      }
+      Slot& slot = slots_[free_idx];
+      slot.object_id = object_id;
+      slot.object_generation = generation;
+      slot.stored_bytes = 0U;
+      slot.comp_bytes = precomp_ready ? comp_bytes : 0U;
+      slot.logical_bytes = logical_bytes;
+      slot.accounted_bytes = accounted;
+      slot.registered_bytes = 0U;
+      slot.enqueue_seq = ++next_seq_;
+      slot.borrowed = false;
+      slot.borrowed_comp = false;
+      slot.stale_write = false;
+      slot.decompress_pins = 0U;
+      slot.detached_comp = true;
+      slot.precomp_ready = precomp_ready;
+      slot.precomp_attempted = true;
+      slot.spill_prio = spill_prio;
+      slot.discard_on_done = false;
+      slot.erase_on_discard = false;
+      slot.discard_requested.store(false, std::memory_order_relaxed);
+      slot.entry.reset();
+      slot.comp_slab = std::move(comp_slab);
+      slot.raw_src_ptr = slot.comp_slab.data();
+      slot.state = SpillState::kQueued;
+      clear_bitmap_bit(empty_bitmap_, free_idx);
+      set_bitmap_bit(queued_bitmap_, free_idx);
+      slot_hash_insert_locked(free_idx);
+      ++queued_count_;
+      pending_bytes_ += accounted;
+      if (free_idx + 1U > high_water_slot_) {
+        high_water_slot_ = free_idx + 1U;
+      }
+      active_bytes_.store(active_bytes_.load(std::memory_order_relaxed) + accounted,
+                          std::memory_order_release);
+      new_active = active_slots_.fetch_add(1U, std::memory_order_release) + 1U;
+    }
+    last_activity_ns_.store(detail::monotonic_time_ns_coarse(), std::memory_order_relaxed);
+    precomp_reuse_count_.fetch_add(1U, std::memory_order_relaxed);
+    if (new_active >= 2U) {
       cv_worker_.notify_all();
     } else {
       cv_worker_.notify_one();
@@ -762,14 +859,27 @@ class NvmeSpiller final {
                                                bool for_write, bool& out_still_in_flight,
                                                bool& out_wrote_ok,
                                                std::uint32_t& out_stored_bytes,
-                                               AnonymousHostSlab& out_comp_slab) noexcept {
+                                               AnonymousHostSlab& out_comp_slab,
+                                               std::uint32_t* out_comp_bytes = nullptr,
+                                               bool* out_detached_comp = nullptr,
+                                               bool* out_precomp_ready = nullptr) noexcept {
     out_still_in_flight = false;
     out_wrote_ok = false;
     out_stored_bytes = 0U;
     out_comp_slab.reset();
+    if (out_comp_bytes != nullptr) {
+      *out_comp_bytes = 0U;
+    }
+    if (out_detached_comp != nullptr) {
+      *out_detached_comp = false;
+    }
+    if (out_precomp_ready != nullptr) {
+      *out_precomp_ready = false;
+    }
     if (active_slots_.load(std::memory_order_acquire) == 0U) {
       return false;
     }
+    last_activity_ns_.store(detail::monotonic_time_ns_coarse(), std::memory_order_relaxed);
     bool wake_reserve = false;
     {
       std::unique_lock<std::mutex> lock(mu_);
@@ -786,6 +896,15 @@ class NvmeSpiller final {
         }
         if (s.state == SpillState::kQueued) {
           const std::uint64_t freed_bytes = s.accounted_bytes;
+          if (out_comp_bytes != nullptr) {
+            *out_comp_bytes = s.comp_bytes;
+          }
+          if (out_detached_comp != nullptr) {
+            *out_detached_comp = s.detached_comp;
+          }
+          if (out_precomp_ready != nullptr) {
+            *out_precomp_ready = s.precomp_ready;
+          }
           out_comp_slab = std::move(s.comp_slab);
           s.entry.reset();
           release_slot_to_empty_locked(idx);
@@ -1172,6 +1291,7 @@ class NvmeSpiller final {
     if (active_slots_.load(std::memory_order_acquire) == 0U) {
       return false;
     }
+    last_activity_ns_.store(detail::monotonic_time_ns_coarse(), std::memory_order_relaxed);
     std::unique_lock<std::mutex> lock(mu_);
     const std::size_t idx = slot_hash_find_locked(object_id, generation);
     if (idx >= max_slots_) {
@@ -1180,6 +1300,7 @@ class NvmeSpiller final {
     Slot& s = slots_[idx];
     if (s.state == SpillState::kCompQueued) {
       const std::uint64_t freed_bytes = s.accounted_bytes;
+      const bool was_non_transient = (s.spill_prio < 3U);
       out_entry = std::move(s.entry);
       if (out_comp_data != nullptr && s.comp_slab.valid()) {
         out_comp_data->comp_slab = std::move(s.comp_slab);
@@ -1190,6 +1311,9 @@ class NvmeSpiller final {
       release_slot_to_empty_locked(idx);
       if (comp_queued_count_ > 0U) {
         --comp_queued_count_;
+      }
+      if (was_non_transient && comp_non_transient_count_ > 0U) {
+        --comp_non_transient_count_;
       }
       comp_in_flight_.fetch_sub(1U, std::memory_order_release);
       release_pending_bytes_locked(freed_bytes);
@@ -1474,6 +1598,7 @@ class NvmeSpiller final {
     if (active_slots_.load(std::memory_order_acquire) == 0U) {
       return false;
     }
+    last_activity_ns_.store(detail::monotonic_time_ns_coarse(), std::memory_order_relaxed);
     bool wake_reserve = false;
     {
       std::unique_lock<std::mutex> lock(mu_);
@@ -1484,11 +1609,15 @@ class NvmeSpiller final {
       Slot& s = slots_[idx];
       if (s.state == SpillState::kCompQueued) {
         const std::uint64_t freed_bytes = s.accounted_bytes;
+        const bool was_non_transient = (s.spill_prio < 3U);
         out_entry = std::move(s.entry);
         out_comp_slab = std::move(s.comp_slab);
         release_slot_to_empty_locked(idx);
         if (comp_queued_count_ > 0U) {
           --comp_queued_count_;
+        }
+        if (was_non_transient && comp_non_transient_count_ > 0U) {
+          --comp_non_transient_count_;
         }
         comp_in_flight_.fetch_sub(1U, std::memory_order_release);
         release_pending_bytes_locked(freed_bytes);
@@ -1690,6 +1819,9 @@ class NvmeSpiller final {
           if (compressing_count_ > 0U) {
             --compressing_count_;
           }
+          if (slot.spill_prio < 3U && comp_non_transient_count_ > 0U) {
+            --comp_non_transient_count_;
+          }
           slot.state = SpillState::kFailed;
           set_bitmap_bit(done_bitmap_, chosen);
           release_pending_bytes_locked(slot.accounted_bytes);
@@ -1700,6 +1832,9 @@ class NvmeSpiller final {
         } else {
           if (compressing_count_ > 0U) {
             --compressing_count_;
+          }
+          if (slot.spill_prio < 3U && comp_non_transient_count_ > 0U) {
+            --comp_non_transient_count_;
           }
           if (comp_buf.valid()) {
             slot.comp_slab = std::move(comp_buf);
@@ -1756,6 +1891,7 @@ class NvmeSpiller final {
       bool slot_precomp_ready = false;
       bool slot_precomp_attempted = false;
       std::uint32_t slot_comp_bytes = 0U;
+      std::uint8_t slot_prio = 1U;
       {
         std::unique_lock<std::mutex> lock(mu_);
         for (;;) {
@@ -1778,18 +1914,20 @@ class NvmeSpiller final {
                prefetch_in_flight_->load(std::memory_order_acquire) > 0U);
           bool recent_read = prefetch_reading;
           bool transient_recent_read = prefetch_reading;
+          const std::uint64_t now_coarse =
+              (!recent_read && (last_read_ns_ != nullptr ||
+                                last_activity_ns_.load(std::memory_order_relaxed) != 0U))
+                  ? detail::monotonic_time_ns_coarse()
+                  : UINT64_C(0);
           if (!recent_read && last_read_ns_ != nullptr) {
             const std::uint64_t lr = last_read_ns_->load(std::memory_order_relaxed);
-            if (lr != 0U) {
-              const std::uint64_t now = detail::monotonic_time_ns_coarse();
-              if (now >= lr) {
-                const std::uint64_t dt = now - lr;
-                if (dt < UINT64_C(5000000)) {
-                  recent_read = true;
-                  transient_recent_read = true;
-                } else if (dt < UINT64_C(50000000)) {
-                  transient_recent_read = true;
-                }
+            if (lr != 0U && now_coarse >= lr) {
+              const std::uint64_t dt = now_coarse - lr;
+              if (dt < UINT64_C(5000000)) {
+                recent_read = true;
+                transient_recent_read = true;
+              } else if (dt < UINT64_C(50000000)) {
+                transient_recent_read = true;
               }
             }
           }
@@ -1799,11 +1937,40 @@ class NvmeSpiller final {
           const bool spill_waiter =
               (spill_waiter_active_.load(std::memory_order_acquire) > 0U);
           const bool large_spill_queue = allow_read_deferral_;
-          const std::uint64_t defer_p0_bytes_thr = max_queued_spill_bytes_ / UINT64_C(2);
+          const std::uint64_t ws_bytes = l3_working_set_bytes_.load(std::memory_order_relaxed);
+          const std::uint64_t la = last_activity_ns_.load(std::memory_order_relaxed);
+          const bool session_active =
+              recent_read || transient_recent_read ||
+              (la != 0U && now_coarse >= la && (now_coarse - la) < UINT64_C(500000000));
+          // 4-priority working-set-aware Belady deferral:
+          // - prio 0 (GPU RMW-only m/v):
+          //   - ws <= 1.25x max_spill (<= 5 GiB): stays in RAM up to 7/8 capacity while active!
+          //   - ws > 1.25x max_spill (> 5 GiB): drains immediately (thr = 0) so W and dW stay in RAM.
+          // - prio 1 (cold H2D / host-written weights):
+          //   - ONLY deferred by real NVMe reads (never by session_active), so 32/80 GiB cold load
+          //     streams to NVMe at full 6-writer bandwidth.
+          // - prio 2 (GPU-updated reusable weights W):
+          //   - ws <= 2.25x max_spill (<= 13.5 GiB at 6 GiB queue): stays in RAM up to 7/8 capacity!
+          //   - ws > 2.25x max_spill (> 13.5 GiB): drains right behind prio 0 (thr = 0).
+          // - prio 3 (GPU-transient gradients dW):
+          //   - Always deferred up to 15/16 capacity while active AND never spilled while any
+          //     higher-priority prio 0..2 slab is in Stage-1 compression or actively writing.
+          const bool large_ws_p0 =
+              large_spill_queue &&
+              (ws_bytes > (max_queued_spill_bytes_ * UINT64_C(5)) / UINT64_C(4));
+          const bool large_ws_p1 =
+              large_spill_queue && (ws_bytes > max_queued_spill_bytes_ * UINT64_C(2));
+          const bool large_ws_p2 =
+              large_spill_queue &&
+              (ws_bytes > (max_queued_spill_bytes_ * UINT64_C(9)) / UINT64_C(4));
+          const std::uint64_t defer_p0_bytes_thr =
+              large_ws_p0 ? UINT64_C(0) : ((max_queued_spill_bytes_ * UINT64_C(7)) / UINT64_C(8));
           const std::uint64_t defer_p1_bytes_thr =
-              (max_queued_spill_bytes_ * UINT64_C(3)) / UINT64_C(4);
+              large_ws_p1 ? UINT64_C(0) : ((max_queued_spill_bytes_ * UINT64_C(3)) / UINT64_C(4));
           const std::uint64_t defer_p2_bytes_thr =
-              (max_queued_spill_bytes_ * UINT64_C(7)) / UINT64_C(8);
+              large_ws_p2 ? UINT64_C(0) : ((max_queued_spill_bytes_ * UINT64_C(7)) / UINT64_C(8));
+          const std::uint64_t defer_p3_bytes_thr =
+              (max_queued_spill_bytes_ * UINT64_C(15)) / UINT64_C(16);
           const std::uint64_t crit_bytes_thr =
               large_spill_queue
                   ? ((max_queued_spill_bytes_ * UINT64_C(3)) / UINT64_C(4))
@@ -1813,8 +1980,9 @@ class NvmeSpiller final {
               large_spill_queue
                   ? ((max_slots_ * std::size_t{3U}) / std::size_t{4U})
                   : std::min<std::size_t>(max_slots_ / std::size_t{2U}, std::size_t{32U});
-          std::array<std::size_t, 3U> best_idx{kMaxSlots, kMaxSlots, kMaxSlots};
-          std::array<std::uint64_t, 3U> best_seq{
+          std::array<std::size_t, 4U> best_idx{kMaxSlots, kMaxSlots, kMaxSlots, kMaxSlots};
+          std::array<std::uint64_t, 4U> best_seq{
+              std::numeric_limits<std::uint64_t>::max(),
               std::numeric_limits<std::uint64_t>::max(),
               std::numeric_limits<std::uint64_t>::max(),
               std::numeric_limits<std::uint64_t>::max(),
@@ -1824,7 +1992,7 @@ class NvmeSpiller final {
             while (bits != 0U) {
               const std::size_t idx = (w << 6U) + static_cast<std::size_t>(__builtin_ctzll(bits));
               bits &= (bits - 1U);
-              const std::uint8_t p = (slots_[idx].spill_prio <= 2U) ? slots_[idx].spill_prio : 1U;
+              const std::uint8_t p = (slots_[idx].spill_prio <= 3U) ? slots_[idx].spill_prio : 1U;
               const std::uint64_t seq = slots_[idx].enqueue_seq;
               if (seq < best_seq[p]) {
                 best_seq[p] = seq;
@@ -1833,14 +2001,19 @@ class NvmeSpiller final {
             }
           }
           const bool defer_p0 =
-              large_spill_queue && !spill_waiter && (prefetch_reading || recent_read) &&
+              large_spill_queue && !spill_waiter && session_active &&
               pending_bytes < defer_p0_bytes_thr && pending_total < crit_slots_thr;
           const bool defer_p1 =
               large_spill_queue && !spill_waiter && (prefetch_reading || recent_read) &&
               pending_bytes < defer_p1_bytes_thr && pending_total < crit_slots_thr;
           const bool defer_p2 =
-              large_spill_queue && !spill_waiter && transient_recent_read &&
+              large_spill_queue && !spill_waiter && session_active &&
               pending_bytes < defer_p2_bytes_thr && pending_total < crit_slots_thr;
+          const bool defer_p3 =
+              large_spill_queue &&
+              (comp_non_transient_count_ > 0U || writing_non_transient_count_ > 0U ||
+               (!spill_waiter && session_active && pending_bytes < defer_p3_bytes_thr &&
+                pending_total < crit_slots_thr));
           std::size_t candidate = kMaxSlots;
           if (best_idx[0] < max_slots_ && !defer_p0) {
             candidate = best_idx[0];
@@ -1848,6 +2021,8 @@ class NvmeSpiller final {
             candidate = best_idx[1];
           } else if (best_idx[2] < max_slots_ && !defer_p2) {
             candidate = best_idx[2];
+          } else if (best_idx[3] < max_slots_ && !defer_p3) {
+            candidate = best_idx[3];
           }
           const bool critical_write_backlog =
               (pending_bytes >= crit_bytes_thr) || (pending_total >= crit_slots_thr);
@@ -1912,6 +2087,10 @@ class NvmeSpiller final {
         slot_precomp_ready = slot.precomp_ready;
         slot_precomp_attempted = slot.precomp_attempted;
         slot_comp_bytes = slot.comp_bytes;
+        slot_prio = (slot.spill_prio <= 3U) ? slot.spill_prio : 1U;
+        if (slot_prio < 3U) {
+          ++writing_non_transient_count_;
+        }
         my_seq = next_dispatch_seq_++;
       }
       std::uint32_t precomp_bytes = slot_precomp_ready ? slot_comp_bytes : 0U;
@@ -2048,12 +2227,18 @@ class NvmeSpiller final {
           slots_[chosen].stored_bytes = 0U;
           slots_[chosen].state = SpillState::kFailed;
         } else {
+          if (ok) {
+            prio_spills_[slot_prio].fetch_add(1U, std::memory_order_relaxed);
+          }
           slots_[chosen].stored_bytes = ok ? stored_bytes : 0U;
           slots_[chosen].state = ok ? SpillState::kDone : SpillState::kFailed;
         }
         set_bitmap_bit(done_bitmap_, chosen);
         if (writing_count_ > 0U) {
           --writing_count_;
+        }
+        if (slot_prio < 3U && writing_non_transient_count_ > 0U) {
+          --writing_non_transient_count_;
         }
         release_pending_bytes_locked(slots_[chosen].accounted_bytes);
         completed_slots_.fetch_add(1U, std::memory_order_release);
@@ -2248,6 +2433,10 @@ class NvmeSpiller final {
   std::atomic<std::uint64_t> registered_bytes_{0U};
   std::atomic<std::uint64_t> wait_ns_{0U};
   std::atomic<std::uint64_t> write_ns_{0U};
+  std::atomic<std::uint64_t> l3_working_set_bytes_{0U};
+  std::atomic<std::uint64_t> last_activity_ns_{0U};
+  std::atomic<std::uint64_t> precomp_reuse_count_{0U};
+  std::array<std::atomic<std::uint64_t>, 4U> prio_spills_{};
   std::atomic<std::size_t> spill_waiter_active_{0U};
   const std::atomic<std::uint64_t>* last_read_ns_ = nullptr;
   const std::atomic<std::size_t>* prefetch_in_flight_ = nullptr;
@@ -2260,8 +2449,10 @@ class NvmeSpiller final {
   std::size_t session_waiters_ = 0U;
   std::size_t comp_queued_count_ = 0U;
   std::size_t compressing_count_ = 0U;
+  std::size_t comp_non_transient_count_ = 0U;
   std::size_t queued_count_ = 0U;
   std::size_t writing_count_ = 0U;
+  std::size_t writing_non_transient_count_ = 0U;
   std::uint64_t pending_bytes_ = 0U;
   std::size_t high_water_slot_ = 0U;
   std::mutex reserve_mu_;

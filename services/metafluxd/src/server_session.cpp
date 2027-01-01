@@ -999,6 +999,16 @@ Session::~Session() {
               << " nvme_read_ns=" << (tier_stats_.nvme_read_ns + nvme_prefetcher_.read_ns())
               << " nvme_write_ns=" << (tier_stats_.nvme_write_ns + nvme_spiller_.write_ns())
               << '\n';
+    const std::uint64_t sp_p0 = nvme_spiller_.prio_spill_count(0U);
+    const std::uint64_t sp_p1 = nvme_spiller_.prio_spill_count(1U);
+    const std::uint64_t sp_p2 = nvme_spiller_.prio_spill_count(2U);
+    const std::uint64_t sp_p3 = nvme_spiller_.prio_spill_count(3U);
+    const std::uint64_t sp_pre = nvme_spiller_.precomp_reuse_count();
+    if (sp_p0 > 0U || sp_p1 > 0U || sp_p2 > 0U || sp_p3 > 0U || sp_pre > 0U) {
+      std::cerr << "metafluxd: nvme-spiller-stats session=" << process_session_id_
+                << " p0_rmw=" << sp_p0 << " p1_cold=" << sp_p1 << " p2_w=" << sp_p2
+                << " p3_dw=" << sp_p3 << " precomp_reuse=" << sp_pre << '\n';
+    }
   }
   l1_resident_objects_.clear();
   l2_resident_objects_.clear();
@@ -1679,8 +1689,39 @@ bool Session::ensure_l2_gpu_registered(Object& obj) noexcept {
   return false;
 }
 
+void Session::clear_cached_comp_slab(Object& obj) noexcept {
+  if (obj.nvme_cached_comp_slab.valid()) {
+    L2SlabPool::Entry unreg_rec;
+    unreg_rec.slab = std::move(obj.nvme_cached_comp_slab);
+    recycle_l2_entry(std::move(unreg_rec));
+  }
+  obj.nvme_cached_comp_bytes = 0U;
+  obj.nvme_cached_precomp_ready = false;
+}
+
 bool Session::enqueue_dirty_l2_spill(Object& victim, std::uint64_t sz) noexcept {
   const std::uint32_t gen = static_cast<std::uint32_t>(victim.generation);
+  nvme_spiller_.set_l3_working_set_bytes(l3_used_bytes_ + sz);
+  const std::uint8_t spill_prio =
+      victim.nvme_gpu_transient
+          ? UINT8_C(3)
+          : (victim.nvme_in_place_updated
+                 ? (victim.nvme_seen_readonly_gpu ? UINT8_C(2) : UINT8_C(0))
+                 : UINT8_C(1));
+  if (victim.nvme_cached_comp_slab.valid() && sz <= NvmeTierSupervisor::kTensorChunkBytes) {
+    if (nvme_spiller_.enqueue_precompressed(
+            victim.id, gen, sz, victim.nvme_cached_comp_slab, victim.nvme_cached_comp_bytes,
+            victim.nvme_cached_precomp_ready, spill_prio)) {
+      victim.nvme_cached_comp_bytes = 0U;
+      victim.nvme_cached_precomp_ready = false;
+      L2SlabPool::Entry recycled;
+      recycled.slab = std::move(victim.l2_host_slab);
+      recycled.device_buffer = std::move(victim.device_buffer);
+      recycle_l2_entry(std::move(recycled));
+      return true;
+    }
+  }
+  clear_cached_comp_slab(victim);
   const bool detach_registered =
       victim.device_buffer.valid() && victim.l2_host_slab.valid() &&
       nvme_policy_.l2_budget_bytes >= UINT64_C(64) * UINT64_C(1024) * UINT64_C(1024) &&
@@ -1698,11 +1739,6 @@ bool Session::enqueue_dirty_l2_spill(Object& victim, std::uint64_t sz) noexcept 
   L2SlabPool::Entry spill_entry;
   spill_entry.slab = std::move(victim.l2_host_slab);
   spill_entry.device_buffer = std::move(victim.device_buffer);
-  const std::uint8_t spill_prio =
-      victim.nvme_gpu_transient
-          ? UINT8_C(2)
-          : ((victim.nvme_in_place_updated && !victim.nvme_seen_readonly_gpu) ? UINT8_C(0)
-                                                                              : UINT8_C(1));
   if (nvme_spiller_.enqueue(victim.id, gen, sz, spill_entry,
                             /*keep_device_buffer=*/detach_registered || can_keep_spill_registered(),
                             /*detach_after_compress=*/detach_registered,
@@ -3073,6 +3109,7 @@ void Session::enqueue_prefetch_candidates(
           victim->nvme_spilled = true;
           victim->nvme_dirty = false;
           victim->nvme_stored_bytes = 0U;
+          clear_cached_comp_slab(*victim);
           ++tier_stats_.nvme_zero_elided_writes;
           L2SlabPool::Entry recycled;
           recycled.slab = std::move(victim->l2_host_slab);
@@ -3085,11 +3122,16 @@ void Session::enqueue_prefetch_candidates(
           recycle_l2_entry(std::move(recycled));
           continue;
         }
-        if (!nvme_spiller_.has_free_slot(vsz) &&
+        const std::uint64_t spill_need =
+            (victim->nvme_cached_comp_slab.valid() && victim->nvme_cached_precomp_ready &&
+             victim->nvme_cached_comp_bytes > 0U && victim->nvme_cached_comp_bytes < vsz)
+                ? static_cast<std::uint64_t>(victim->nvme_cached_comp_bytes)
+                : vsz;
+        if (!nvme_spiller_.has_free_slot(spill_need) &&
             nvme_prefetcher_.active_slot_count() < min_pf_wait) {
-          (void)wait_and_reap_one_spill();
+          (void)wait_and_reap_one_spill(nullptr, spill_need);
         }
-        if (!nvme_spiller_.has_free_slot(vsz)) {
+        if (!nvme_spiller_.has_free_slot(spill_need)) {
           break;
         }
         invalidate_object_prefetch(victim->id, static_cast<std::uint32_t>(victim->generation));
@@ -3880,6 +3922,7 @@ void Session::apply_completed_spill(CompletedSpill& cs, bool* out_any_failed) no
           obj->nvme_dirty = false;
           obj->nvme_zero_backed = false;
           obj->nvme_stored_bytes = cs.stored_bytes;
+          clear_cached_comp_slab(*obj);
           ++tier_stats_.l3_spills;
           ++tier_stats_.async_spills;
         } else {
@@ -3900,6 +3943,7 @@ void Session::apply_completed_spill(CompletedSpill& cs, bool* out_any_failed) no
         obj->nvme_dirty = false;
         obj->nvme_zero_backed = false;
         obj->nvme_stored_bytes = cs.stored_bytes;
+        clear_cached_comp_slab(*obj);
         ++tier_stats_.l3_spills;
         ++tier_stats_.async_spills;
       } else {
@@ -3915,6 +3959,7 @@ void Session::apply_completed_spill(CompletedSpill& cs, bool* out_any_failed) no
       obj->nvme_dirty = false;
       obj->nvme_zero_backed = false;
       obj->nvme_stored_bytes = cs.stored_bytes;
+      clear_cached_comp_slab(*obj);
       ++tier_stats_.l3_spills;
       ++tier_stats_.async_spills;
       if (cs.detached_comp) {
@@ -4356,6 +4401,7 @@ void Session::evict_l2_to_l3(std::uint64_t needed_bytes, std::uint64_t exclude_i
       victim->nvme_spilled = true;
       victim->nvme_dirty = false;
       victim->nvme_stored_bytes = 0U;
+      clear_cached_comp_slab(*victim);
       ++tier_stats_.nvme_zero_elided_writes;
       L2SlabPool::Entry recycled;
       recycled.slab = std::move(victim->l2_host_slab);
@@ -4364,6 +4410,7 @@ void Session::evict_l2_to_l3(std::uint64_t needed_bytes, std::uint64_t exclude_i
       track_l2_exit(victim);
       l2_used_bytes_ = (l2_used_bytes_ >= sz) ? (l2_used_bytes_ - sz) : 0U;
       l3_used_bytes_ += sz;
+      nvme_spiller_.set_l3_working_set_bytes(l3_used_bytes_);
       recycle_l2_entry(std::move(recycled));
       continue;
     }
@@ -4376,12 +4423,18 @@ void Session::evict_l2_to_l3(std::uint64_t needed_bytes, std::uint64_t exclude_i
                             nvme_policy_.l2_budget_bytes >= kLargeL2BudgetThresholdBytes);
       }
       if (nvme_spiller_.enabled()) {
-        while (!nvme_spiller_.has_free_slot(sz)) {
+        nvme_spiller_.set_l3_working_set_bytes(l3_used_bytes_ + sz);
+        const std::uint64_t spill_need =
+            (victim->nvme_cached_comp_slab.valid() && victim->nvme_cached_precomp_ready &&
+             victim->nvme_cached_comp_bytes > 0U && victim->nvme_cached_comp_bytes < sz)
+                ? static_cast<std::uint64_t>(victim->nvme_cached_comp_bytes)
+                : sz;
+        while (!nvme_spiller_.has_free_slot(spill_need)) {
           reap_completed_spills(&saw_spill_failure);
-          if (nvme_spiller_.has_free_slot(sz)) {
+          if (nvme_spiller_.has_free_slot(spill_need)) {
             break;
           }
-          if (!wait_and_reap_one_spill(&saw_spill_failure, sz)) {
+          if (!wait_and_reap_one_spill(&saw_spill_failure, spill_need)) {
             break;
           }
         }
@@ -4396,6 +4449,7 @@ void Session::evict_l2_to_l3(std::uint64_t needed_bytes, std::uint64_t exclude_i
           track_l2_exit(victim);
           l2_used_bytes_ = (l2_used_bytes_ >= sz) ? (l2_used_bytes_ - sz) : 0U;
           l3_used_bytes_ += sz;
+          nvme_spiller_.set_l3_working_set_bytes(l3_used_bytes_);
           continue;
         }
       }
@@ -4417,6 +4471,7 @@ void Session::evict_l2_to_l3(std::uint64_t needed_bytes, std::uint64_t exclude_i
     victim->nvme_dirty = false;
     victim->nvme_zero_backed = false;
     victim->nvme_stored_bytes = stored_bytes;
+    clear_cached_comp_slab(*victim);
     ++tier_stats_.l3_spills;
     L2SlabPool::Entry recycled;
     recycled.slab = std::move(victim->l2_host_slab);
@@ -4544,6 +4599,7 @@ void Session::proactive_writeback_cold_dirty_l2(std::span<const std::uint64_t> e
       obj->nvme_spilled = true;
       obj->nvme_dirty = false;
       obj->nvme_stored_bytes = 0U;
+      clear_cached_comp_slab(*obj);
       ++tier_stats_.nvme_zero_elided_writes;
       continue;
     }
@@ -4557,6 +4613,7 @@ void Session::proactive_writeback_cold_dirty_l2(std::span<const std::uint64_t> e
         return;
       }
     }
+    nvme_spiller_.set_l3_working_set_bytes(l3_used_bytes_);
     const std::uint64_t max_spill_bytes = nvme_spiller_.max_queued_spill_bytes();
     const std::uint64_t reserved_urgent_bytes = std::min<std::uint64_t>(
         UINT64_C(256) * UINT64_C(1024) * UINT64_C(1024),
@@ -4601,6 +4658,7 @@ mf_shared_status_v1 Session::ensure_object_resident(
           ? object.l3_markov_next_id
           : UINT64_C(0);
   if (for_write) {
+    clear_cached_comp_slab(object);
     if (object.nvme_spill_in_flight && object.memory_tier == MemoryTier::kL2ZeroCopy) {
       // Wait for borrowed background O_DIRECT spill write to finish reading slab before mutating
       // (or mark borrowed_comp stale with 0 wait since object.l2_host_slab is disjoint!).
@@ -5040,13 +5098,25 @@ mf_shared_status_v1 Session::ensure_object_resident(
         bool still_in_flight = false;
         bool wrote_ok = false;
         std::uint32_t stored_bytes = 0U;
+        std::uint32_t reclaimed_comp_bytes = 0U;
+        bool reclaimed_detached_comp = false;
+        bool reclaimed_precomp_ready = false;
         AnonymousHostSlab reclaimed_comp_slab;
-        if (nvme_spiller_.handle_prefetched_reclaim(object.id, obj_gen, for_write, still_in_flight,
-                                                    wrote_ok, stored_bytes, reclaimed_comp_slab)) {
+        if (nvme_spiller_.handle_prefetched_reclaim(
+                object.id, obj_gen, for_write, still_in_flight, wrote_ok, stored_bytes,
+                reclaimed_comp_slab, &reclaimed_comp_bytes, &reclaimed_detached_comp,
+                &reclaimed_precomp_ready)) {
           if (reclaimed_comp_slab.valid()) {
-            L2SlabPool::Entry unreg_rec;
-            unreg_rec.slab = std::move(reclaimed_comp_slab);
-            recycle_l2_entry(std::move(unreg_rec));
+            if (!for_write && !still_in_flight && !wrote_ok && reclaimed_detached_comp) {
+              clear_cached_comp_slab(object);
+              object.nvme_cached_comp_slab = std::move(reclaimed_comp_slab);
+              object.nvme_cached_comp_bytes = reclaimed_comp_bytes;
+              object.nvme_cached_precomp_ready = reclaimed_precomp_ready;
+            } else {
+              L2SlabPool::Entry unreg_rec;
+              unreg_rec.slab = std::move(reclaimed_comp_slab);
+              recycle_l2_entry(std::move(unreg_rec));
+            }
           }
           object.nvme_spill_in_flight = still_in_flight;
           object.nvme_spill_stale = still_in_flight && for_write;
@@ -5193,9 +5263,16 @@ mf_shared_status_v1 Session::ensure_object_resident(
                                        reclaimed_comp.comp_slab.data(),
                                        static_cast<std::size_t>(sz), std::size_t{1U});
           }
-          L2SlabPool::Entry unreg_rec;
-          unreg_rec.slab = std::move(reclaimed_comp.comp_slab);
-          recycle_l2_entry(std::move(unreg_rec));
+          if (!for_write && !borrowed && !wrote_ok) {
+            clear_cached_comp_slab(object);
+            object.nvme_cached_comp_slab = std::move(reclaimed_comp.comp_slab);
+            object.nvme_cached_comp_bytes = reclaimed_comp.comp_bytes;
+            object.nvme_cached_precomp_ready = reclaimed_comp.precomp_ready;
+          } else {
+            L2SlabPool::Entry unreg_rec;
+            unreg_rec.slab = std::move(reclaimed_comp.comp_slab);
+            recycle_l2_entry(std::move(unreg_rec));
+          }
         } else if (reclaimed_comp.comp_slab.valid()) {
           L2SlabPool::Entry unreg_rec;
           unreg_rec.slab = std::move(reclaimed_comp.comp_slab);
@@ -5810,6 +5887,8 @@ mf_shared_status_v1 Session::release_object(std::uint64_t id, std::uint64_t gene
       erase_object_nvme(*object);
     }
     account_tier_release(*object);
+    nvme_spiller_.set_l3_working_set_bytes(l3_used_bytes_);
+    clear_cached_comp_slab(*object);
     if (l3_used_bytes_ == 0U && l2_used_bytes_ == 0U) {
       has_large_tiered_objects_ = false;
       stride_streams_ = {};
@@ -7410,6 +7489,7 @@ std::uint32_t Session::pump_launch_burst(bool& fatal_error) noexcept {
                   obj->tier_last_touch_tick = tier_clock_;
                   if (writable) {
                     obj->nvme_dirty = true;
+                    clear_cached_comp_slab(*obj);
                   }
                   ++tier_stats_.l1_hits;
                   if (obj->tier_touch_count < std::numeric_limits<std::uint32_t>::max()) {
@@ -7827,6 +7907,7 @@ void Session::serve(const mf_client_negotiation_request_v1& request,
                     obj->tier_last_touch_tick = tier_clock_;
                     if (writable) {
                       obj->nvme_dirty = true;
+                      clear_cached_comp_slab(*obj);
                     }
                     ++tier_stats_.l1_hits;
                     if (obj->tier_touch_count < std::numeric_limits<std::uint32_t>::max()) {
