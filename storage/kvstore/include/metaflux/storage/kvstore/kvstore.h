@@ -129,6 +129,21 @@ int mf_kvstore_put_aligned_ex(mf_kvstore_t* store, const mf_kv_key_v1* key,
                               mf_kvstore_reserved_fn on_reserved,
                               void* on_reserved_ctx);
 
+typedef struct mf_kv_put_item_v1 {
+  const mf_kv_key_v1* key;
+  const void*         aligned_data;
+  uint32_t            len;
+} mf_kv_put_item_v1;
+
+/* Strictly-sequential single-ring batched aligned put: in ephemeral_no_crc mode,
+ * reserves contiguous ascending offsets for items[0..count-1] on ONE write lane and
+ * submits all stripes in a single ascending-LBA io_uring wave to avoid multi-writer
+ * FTL interleaving while sustaining full NVMe write QD. Transparently falls back to
+ * per-item mf_kvstore_put_aligned() for non-ephemeral stores or edge cases. */
+int mf_kvstore_put_aligned_batch(mf_kvstore_t* store,
+                                 const mf_kv_put_item_v1* items,
+                                 uint32_t count);
+
 int mf_kvstore_get_aligned(mf_kvstore_t* store, const mf_kv_key_v1* key,
                            void* aligned_out_buf, uint32_t out_cap,
                            uint32_t* out_len);

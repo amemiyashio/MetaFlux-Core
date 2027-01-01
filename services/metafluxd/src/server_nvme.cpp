@@ -1172,6 +1172,114 @@ bool NvmeTierSupervisor::put_tensor(std::uint64_t incarnation, std::uint64_t ses
                             nullptr, nullptr, nullptr, 0U, out_stored_bytes);
 }
 
+bool NvmeTierSupervisor::put_tensors_batch(std::uint64_t incarnation, std::uint64_t session_id,
+                                           BatchPutItem* items, std::size_t count) {
+  if (!active_ || !engine_ || items == nullptr || count == 0U) {
+    return false;
+  }
+  for (std::size_t i = 0U; i < count; ++i) {
+    items[i].out_stored_bytes = 0U;
+  }
+  if (count == 1U) {
+    return put_tensor_ordered(incarnation, session_id, items[0].object_id, items[0].generation,
+                              items[0].data, items[0].byte_count, nullptr, nullptr,
+                              items[0].precomp_data, items[0].precomp_bytes,
+                              &items[0].out_stored_bytes, items[0].precomp_attempted);
+  }
+  mf_kvstore_t* store = engine_->raw_store();
+  if (store == nullptr) {
+    return false;
+  }
+  constexpr std::size_t kMaxBatch = 8U;
+  bool can_batch = (count <= kMaxBatch && mf_kvstore_is_ephemeral(store) != 0);
+  for (std::size_t i = 0U; i < count && can_batch; ++i) {
+    if (items[i].data == nullptr || items[i].byte_count == 0U ||
+        items[i].byte_count > kNvmeTensorChunkBytes) {
+      can_batch = false;
+    } else if (compress_enabled_ && !items[i].precomp_attempted &&
+               items[i].precomp_data == nullptr &&
+               items[i].byte_count >= nvme_codec::kMinCompressBytes) {
+      can_batch = false;
+    }
+  }
+  if (can_batch) {
+    std::array<mf_kv_key_v1, kMaxBatch> keys{};
+    std::array<mf_kv_put_item_v1, kMaxBatch> kv_items{};
+    std::array<bool, kMaxBatch> chunk_compressed{};
+    std::array<std::uint8_t, kMaxBatch> chunk_mode{};
+    const bool mode_stats = __builtin_expect(mode_stats_enabled_ && codec_mode_stats_ != nullptr, 0);
+    for (std::size_t i = 0U; i < count; ++i) {
+      keys[i] = make_tensor_chunk_key(incarnation, session_id, items[i].object_id,
+                                      items[i].generation, 0U);
+      const void* write_ptr = items[i].data;
+      auto write_len = static_cast<std::uint32_t>(items[i].byte_count);
+      chunk_compressed[i] = false;
+      chunk_mode[i] = static_cast<std::uint8_t>(nvme_codec::Mode::kRaw);
+      if (compress_enabled_ && items[i].precomp_data != nullptr &&
+          items[i].precomp_bytes > 0U && items[i].precomp_bytes < items[i].byte_count) {
+        write_ptr = items[i].precomp_data;
+        write_len = items[i].precomp_bytes;
+        chunk_compressed[i] = true;
+        if (mode_stats && items[i].precomp_bytes >= sizeof(nvme_codec::Header)) {
+          chunk_mode[i] = static_cast<const std::uint8_t*>(
+              items[i].precomp_data)[offsetof(nvme_codec::Header, mode)];
+        }
+      }
+      kv_items[i].key = &keys[i];
+      kv_items[i].aligned_data = write_ptr;
+      kv_items[i].len = write_len;
+    }
+    if (mf_kvstore_put_aligned_batch(store, kv_items.data(),
+                                     static_cast<std::uint32_t>(count)) != MF_KV_OK) {
+      return false;
+    }
+    std::uint64_t raw_in = 0U;
+    std::uint64_t stored_out = 0U;
+    std::uint64_t comp_puts = 0U;
+    std::uint64_t raw_puts = 0U;
+    for (std::size_t i = 0U; i < count; ++i) {
+      raw_in += items[i].byte_count;
+      stored_out += kv_items[i].len;
+      if (chunk_compressed[i]) {
+        ++comp_puts;
+        items[i].out_stored_bytes = kv_items[i].len;
+      } else {
+        ++raw_puts;
+      }
+      if (mode_stats) {
+        auto& entry = codec_mode_stats_->at(chunk_mode[i]);
+        entry.puts.fetch_add(1U, std::memory_order_relaxed);
+        entry.raw_bytes.fetch_add(items[i].byte_count, std::memory_order_relaxed);
+        entry.stored_bytes.fetch_add(kv_items[i].len, std::memory_order_relaxed);
+      }
+    }
+    codec_raw_in_bytes_.fetch_add(raw_in, std::memory_order_relaxed);
+    codec_stored_out_bytes_.fetch_add(stored_out, std::memory_order_relaxed);
+    if (comp_puts > 0U) {
+      codec_comp_puts_.fetch_add(comp_puts, std::memory_order_relaxed);
+    }
+    if (raw_puts > 0U) {
+      codec_raw_puts_.fetch_add(raw_puts, std::memory_order_relaxed);
+    }
+    return true;
+  }
+
+  for (std::size_t i = 0U; i < count; ++i) {
+    if (!put_tensor_ordered(incarnation, session_id, items[i].object_id, items[i].generation,
+                            items[i].data, items[i].byte_count, nullptr, nullptr,
+                            items[i].precomp_data, items[i].precomp_bytes,
+                            &items[i].out_stored_bytes, items[i].precomp_attempted)) {
+      for (std::size_t prev = 0U; prev < i; ++prev) {
+        erase_tensor(incarnation, session_id, items[prev].object_id, items[prev].generation,
+                     items[prev].byte_count);
+        items[prev].out_stored_bytes = 0U;
+      }
+      return false;
+    }
+  }
+  return true;
+}
+
 bool NvmeTierSupervisor::get_tensor(std::uint64_t incarnation, std::uint64_t session_id,
                                     std::uint64_t object_id, std::uint32_t generation,
                                     void* out_data, std::uint64_t byte_count,
@@ -1278,7 +1386,15 @@ bool NvmeTierSupervisor::get_tensor(std::uint64_t incarnation, std::uint64_t ses
     if (compress_enabled_ && effective_hint > 0U && effective_hint < chunk_len) {
       const std::uint64_t aligned_hint =
           nvme_codec::detail::align_up_u64(effective_hint, nvme_codec::kAlign4K);
+      // On small L2 budgets (<= 64 MiB, 2 prefetch slots), decode latency directly gates
+      // NVMe DMA concurrency: read into thread-local CompSlab and run 3-way parallel Rans7
+      // chunk decode across caller + MultiChunkCodecPool (~0.75 ms vs 2.22 ms!).
+      const bool want_parallel_decomp =
+          single_chunk && codec_pool_ != nullptr &&
+          policy_.l2_budget_bytes <= (UINT64_C(64) * UINT64_C(1024) * UINT64_C(1024)) &&
+          chunk_len >= (UINT64_C(4) * UINT64_C(1024) * UINT64_C(1024));
       const bool can_inplace =
+          !want_parallel_decomp &&
           ((reinterpret_cast<std::uintptr_t>(bytes + offset) &
             (nvme_codec::kAlign4K - 1U)) == 0U) &&
           ((chunk_len & (nvme_codec::kAlign4K - 1U)) == 0U) &&
@@ -1374,7 +1490,59 @@ bool NvmeTierSupervisor::get_tensor(std::uint64_t incarnation, std::uint64_t ses
       }
       const bool timing = __builtin_expect(codec_timing_enabled_, 0);
       const std::uint64_t t0 = timing ? codec_now_ns() : 0U;
-      const bool ok = nvme_codec::decompress(slab.data(), got_len, bytes + offset, chunk_len);
+      bool ok = false;
+      if (want_parallel_decomp && codec_pool_ != nullptr) {
+        auto run_parallel = [pool = codec_pool_.get()](std::size_t n_shards, std::size_t n_chunks,
+                                                       auto&& decode_range) noexcept -> bool {
+          using FnT = std::remove_reference_t<decltype(decode_range)>;
+          struct ShardCtx final {
+            FnT* fn = nullptr;
+            std::size_t begin = 0U;
+            std::size_t end = 0U;
+            bool ok = false;
+            static void exec(void* raw) noexcept {
+              auto* s = static_cast<ShardCtx*>(raw);
+              s->ok = (*s->fn)(s->begin, s->end);
+            }
+          };
+          constexpr std::size_t kMaxShards = 4U;
+          const std::size_t shards = std::min<std::size_t>(n_shards, kMaxShards);
+          std::array<ShardCtx, kMaxShards> ctxs{};
+          std::array<MultiChunkCodecPool::Job, kMaxShards> jobs{};
+          std::array<bool, kMaxShards> submitted{};
+          for (std::size_t s = 1U; s < shards; ++s) {
+            ctxs[s].fn = &decode_range;
+            ctxs[s].begin = (n_chunks * s) / shards;
+            ctxs[s].end = (n_chunks * (s + 1U)) / shards;
+            jobs[s].kind = MultiChunkCodecPool::Job::Kind::kCallback;
+            jobs[s].callback = &ShardCtx::exec;
+            jobs[s].callback_ctx = &ctxs[s];
+            submitted[s] = pool->submit(&jobs[s]);
+          }
+          bool all_ok = decode_range(0U, n_chunks / shards);
+          for (std::size_t s = 1U; s < shards; ++s) {
+            if (!submitted[s]) {
+              ctxs[s].ok = decode_range(ctxs[s].begin, ctxs[s].end);
+            }
+          }
+          for (std::size_t s = 1U; s < shards; ++s) {
+            if (submitted[s]) {
+              pool->wait(jobs[s]);
+            }
+            all_ok = all_ok && ctxs[s].ok;
+          }
+          return all_ok;
+        };
+        const int prc = nvme_codec::try_decompress_rans7_parallel(
+            slab.data(), got_len, bytes + offset, chunk_len, std::size_t{3U}, run_parallel);
+        if (prc >= 0) {
+          ok = (prc == 1);
+        } else {
+          ok = nvme_codec::decompress(slab.data(), got_len, bytes + offset, chunk_len);
+        }
+      } else {
+        ok = nvme_codec::decompress(slab.data(), got_len, bytes + offset, chunk_len);
+      }
       const std::uint64_t dec_elapsed = timing ? (codec_now_ns() - t0) : 0U;
       if (timing) {
         codec_dec_ns_.fetch_add(dec_elapsed, std::memory_order_relaxed);

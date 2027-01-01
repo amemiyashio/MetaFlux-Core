@@ -5269,6 +5269,225 @@ static void test_batch218_ephemeral_ring_recycling_and_extent_stats(void) {
   }
 }
 
+typedef struct {
+  mf_kvstore_t* store;
+  const mf_kv_key_v1* keys;
+  uint32_t num_keys;
+  uint32_t item_len;
+  _Atomic int* stop_flag;
+  _Atomic int* failed;
+  uint64_t ok_reads;
+} b219_batch_reader_ctx_t;
+
+static void* b219_batch_reader_fn(void* arg) {
+  b219_batch_reader_ctx_t* c = (b219_batch_reader_ctx_t*)arg;
+  void* dst = NULL;
+  if (posix_memalign(&dst, 4096U, c->item_len) != 0 || dst == NULL) {
+    atomic_store(c->failed, 1);
+    return NULL;
+  }
+  while (!atomic_load_explicit(c->stop_flag, memory_order_acquire) &&
+         !atomic_load_explicit(c->failed, memory_order_acquire)) {
+    for (uint32_t i = 0U; i < c->num_keys; ++i) {
+      uint32_t got = 0U;
+      int rc = mf_kvstore_get_aligned(c->store, &c->keys[i], dst, c->item_len, &got);
+      if (rc == MF_KV_OK) {
+        if (got != c->item_len || !verify_gen_pattern((const uint8_t*)dst, got)) {
+          atomic_store(c->failed, 1);
+          break;
+        }
+        c->ok_reads++;
+      } else if (rc != MF_KV_ERR_NOT_FOUND) {
+        atomic_store(c->failed, 1);
+        break;
+      }
+    }
+  }
+  free(dst);
+  return NULL;
+}
+
+static void test_batch219_put_aligned_batch_and_concurrent_readers(void) {
+  /* Phase 1: Ephemeral contiguous 4-item single-wave batch + edge-case fallbacks. */
+  {
+    char dir[256];
+    assert(make_temp_dir(dir, sizeof(dir), "b219bat") != NULL);
+
+    const uint64_t kCap256M = 256ULL * 1024ULL * 1024ULL;
+    mf_nvme_optimal_config_v1 cfg =
+        make_test_cfg(MF_NVME_HEALTH_HEALTHY, MF_NVME_TIER_FULL_TIERED);
+    cfg.disk_quota_bytes = kCap256M;
+    cfg.daily_write_budget_bytes = 2048ULL * 1024ULL * 1024ULL;
+    mf_kvstore_opts_t opts;
+    mf_kvstore_opts_init_default(&opts, dir);
+    opts.explicit_config = &cfg;
+    opts.override_disk_quota_bytes = kCap256M;
+    opts.segment_cap_bytes = kCap256M;
+    opts.override_daily_write_budget_bytes = 2048ULL * 1024ULL * 1024ULL;
+    opts.ephemeral_no_crc = 1U;
+
+    mf_kvstore_t* store = NULL;
+    assert(mf_kvstore_open(&opts, &store) == MF_KV_OK);
+
+    const uint32_t lens[4] = {
+        4U * 1024U * 1024U,
+        1U * 1024U * 1024U,
+        4U * 1024U * 1024U,
+        2U * 1024U * 1024U,
+    };
+    mf_kv_key_v1 keys[4];
+    uint8_t* bufs[4] = {NULL, NULL, NULL, NULL};
+    mf_kv_put_item_v1 items[4];
+    for (uint32_t i = 0U; i < 4U; ++i) {
+      keys[i] = mf_kvstore_make_key(MF_KV_NS_MOE_EXPERT, 21901ULL, &i, sizeof(i), 0U, i, 0U);
+      void* p = NULL;
+      assert(posix_memalign(&p, 4096U, lens[i]) == 0 && p != NULL);
+      bufs[i] = (uint8_t*)p;
+      fill_gen_pattern(bufs[i], lens[i], (uint8_t)(0x21U + i));
+      items[i].key = &keys[i];
+      items[i].aligned_data = bufs[i];
+      items[i].len = lens[i];
+    }
+
+    assert(mf_kvstore_put_aligned_batch(store, items, 4U) == MF_KV_OK);
+    mf_kvstore_extent_stats_t est;
+    mf_kvstore_get_extent_stats(store, &est);
+    assert(est.put_append_new == 4ULL);
+    assert(est.seq_writes == 4ULL && est.rand_jumps == 0ULL);
+
+    void* dst = NULL;
+    assert(posix_memalign(&dst, 4096U, 4U * 1024U * 1024U) == 0 && dst != NULL);
+    for (uint32_t i = 0U; i < 4U; ++i) {
+      uint32_t got = 0U;
+      assert(mf_kvstore_get_aligned(store, &keys[i], dst, lens[i], &got) == MF_KV_OK);
+      assert(got == lens[i] && memcmp(bufs[i], dst, lens[i]) == 0);
+    }
+
+    /* Fallback 1: overwrite existing keys in a batch. */
+    for (uint32_t i = 0U; i < 4U; ++i) {
+      fill_gen_pattern(bufs[i], lens[i], (uint8_t)(0x61U + i));
+    }
+    assert(mf_kvstore_put_aligned_batch(store, items, 4U) == MF_KV_OK);
+    for (uint32_t i = 0U; i < 4U; ++i) {
+      uint32_t got = 0U;
+      assert(mf_kvstore_get_aligned(store, &keys[i], dst, lens[i], &got) == MF_KV_OK);
+      assert(got == lens[i] && memcmp(bufs[i], dst, lens[i]) == 0);
+    }
+
+    /* Fallback 2: duplicate key + unaligned length in a batch. */
+    mf_kv_key_v1 k_unaligned =
+        mf_kvstore_make_key(MF_KV_NS_MOE_EXPERT, 21902ULL, "unal", 4, 0U, 0U, 0U);
+    const uint32_t ulen = 65536U + 777U;
+    fill_gen_pattern(bufs[1], ulen, 0x99U);
+    mf_kv_put_item_v1 edge_items[2];
+    edge_items[0].key = &k_unaligned;
+    edge_items[0].aligned_data = bufs[1];
+    edge_items[0].len = ulen;
+    edge_items[1].key = &k_unaligned;
+    edge_items[1].aligned_data = bufs[0];
+    edge_items[1].len = 65536U;
+    fill_gen_pattern(bufs[0], 65536U, 0xA5U);
+    assert(mf_kvstore_put_aligned_batch(store, edge_items, 2U) == MF_KV_OK);
+    uint32_t got_u = 0U;
+    assert(mf_kvstore_get_aligned(store, &k_unaligned, dst, 4U * 1024U * 1024U, &got_u) ==
+           MF_KV_OK);
+    assert(got_u == 65536U && memcmp(bufs[0], dst, 65536U) == 0);
+
+    /* Phase 2: Concurrent readers vs 4-item batch writer + erasers on fresh batches. */
+    const uint32_t kBatchKeys = 16U;
+    const uint32_t kItemSz = 512U * 1024U;
+    mf_kv_key_v1 ckeys[16];
+    for (uint32_t i = 0U; i < kBatchKeys; ++i) {
+      ckeys[i] = mf_kvstore_make_key(MF_KV_NS_MOE_EXPERT, 21903ULL, &i, sizeof(i), 0U, i, 0U);
+    }
+    _Atomic int stop_flag = 0;
+    _Atomic int failed = 0;
+    pthread_t rth[4];
+    b219_batch_reader_ctx_t rctx[4];
+    for (uint32_t t = 0U; t < 4U; ++t) {
+      memset(&rctx[t], 0, sizeof(rctx[t]));
+      rctx[t].store = store;
+      rctx[t].keys = ckeys;
+      rctx[t].num_keys = kBatchKeys;
+      rctx[t].item_len = kItemSz;
+      rctx[t].stop_flag = &stop_flag;
+      rctx[t].failed = &failed;
+      assert(pthread_create(&rth[t], NULL, b219_batch_reader_fn, &rctx[t]) == 0);
+    }
+    for (uint32_t round = 0U; round < 12U && !atomic_load(&failed); ++round) {
+      for (uint32_t base = 0U; base < kBatchKeys; base += 4U) {
+        mf_kv_put_item_v1 bi[4];
+        for (uint32_t k = 0U; k < 4U; ++k) {
+          fill_gen_pattern(bufs[k], kItemSz, (uint8_t)(1U + ((round * 17U + base + k) % 240U)));
+          bi[k].key = &ckeys[base + k];
+          bi[k].aligned_data = bufs[k];
+          bi[k].len = kItemSz;
+        }
+        assert(mf_kvstore_put_aligned_batch(store, bi, 4U) == MF_KV_OK);
+      }
+      for (uint32_t i = 0U; i < kBatchKeys; ++i) {
+        assert(mf_kvstore_erase(store, &ckeys[i]) == MF_KV_OK);
+      }
+    }
+    atomic_store_explicit(&stop_flag, 1, memory_order_release);
+    uint64_t total_reads = 0ULL;
+    for (uint32_t t = 0U; t < 4U; ++t) {
+      pthread_join(rth[t], NULL);
+      total_reads += rctx[t].ok_reads;
+    }
+    assert(atomic_load(&failed) == 0);
+    assert(total_reads > 0ULL);
+
+    free(dst);
+    for (uint32_t i = 0U; i < 4U; ++i) free(bufs[i]);
+    mf_kvstore_close(store);
+    cleanup_dir(dir);
+  }
+
+  /* Phase 3: Persistent (non-ephemeral) store transparently delegates to per-item CRC puts. */
+  {
+    char pdir[256];
+    assert(make_temp_dir(pdir, sizeof(pdir), "b219per") != NULL);
+    mf_nvme_optimal_config_v1 pcfg =
+        make_test_cfg(MF_NVME_HEALTH_HEALTHY, MF_NVME_TIER_FULL_TIERED);
+    pcfg.disk_quota_bytes = 64ULL * 1024ULL * 1024ULL;
+    pcfg.daily_write_budget_bytes = 512ULL * 1024ULL * 1024ULL;
+    mf_kvstore_opts_t popts;
+    mf_kvstore_opts_init_default(&popts, pdir);
+    popts.explicit_config = &pcfg;
+    popts.override_disk_quota_bytes = 64ULL * 1024ULL * 1024ULL;
+    popts.segment_cap_bytes = 64ULL * 1024ULL * 1024ULL;
+    popts.override_daily_write_budget_bytes = 512ULL * 1024ULL * 1024ULL;
+    popts.ephemeral_no_crc = 0U;
+
+    mf_kvstore_t* pstore = NULL;
+    assert(mf_kvstore_open(&popts, &pstore) == MF_KV_OK);
+    mf_kv_key_v1 pkeys[2];
+    void* pbuf[2] = {NULL, NULL};
+    mf_kv_put_item_v1 pitems[2];
+    for (uint32_t i = 0U; i < 2U; ++i) {
+      pkeys[i] = mf_kvstore_make_key(MF_KV_NS_MOE_EXPERT, 21904ULL, &i, sizeof(i), 0U, i, 0U);
+      assert(posix_memalign(&pbuf[i], 4096U, 262144U) == 0 && pbuf[i] != NULL);
+      fill_gen_pattern((uint8_t*)pbuf[i], 262144U, (uint8_t)(0x40U + i));
+      pitems[i].key = &pkeys[i];
+      pitems[i].aligned_data = pbuf[i];
+      pitems[i].len = 262144U;
+    }
+    assert(mf_kvstore_put_aligned_batch(pstore, pitems, 2U) == MF_KV_OK);
+    void* pdst = NULL;
+    assert(posix_memalign(&pdst, 4096U, 262144U) == 0 && pdst != NULL);
+    for (uint32_t i = 0U; i < 2U; ++i) {
+      uint32_t got = 0U;
+      assert(mf_kvstore_get_aligned(pstore, &pkeys[i], pdst, 262144U, &got) == MF_KV_OK);
+      assert(got == 262144U && memcmp(pbuf[i], pdst, 262144U) == 0);
+      free(pbuf[i]);
+    }
+    free(pdst);
+    mf_kvstore_close(pstore);
+    cleanup_dir(pdir);
+  }
+}
+
 int main(void) {
   test_roundtrip_and_restart_persistence();
   test_quota_lru_and_tbw_budget_trip();
@@ -5301,6 +5520,7 @@ int main(void) {
   test_batch205_seqlock_8r6w_concurrent_integrity();
   test_batch208_ephemeral_reuse_floor_and_trim_empty();
   test_batch218_ephemeral_ring_recycling_and_extent_stats();
+  test_batch219_put_aligned_batch_and_concurrent_readers();
   printf("metaflux.transport.kvstore.unit: ALL PASSED\n");
   return 0;
 }

@@ -55,6 +55,16 @@ class NvmeTierSupervisor {
                         std::uint64_t logical_bytes) noexcept;
 
   /* Thread-safe 3-tier CUDA tensor spill / restore / erase over io_uring NVMe. */
+  struct BatchPutItem final {
+    std::uint64_t object_id = 0U;
+    std::uint32_t generation = 0U;
+    const void* data = nullptr;
+    std::uint64_t byte_count = 0U;
+    const void* precomp_data = nullptr;
+    std::uint32_t precomp_bytes = 0U;
+    bool precomp_attempted = false;
+    std::uint32_t out_stored_bytes = 0U;
+  };
   bool put_tensor(std::uint64_t incarnation, std::uint64_t session_id, std::uint64_t object_id,
                   std::uint32_t generation, const void* data, std::uint64_t byte_count,
                   std::uint32_t* out_stored_bytes = nullptr);
@@ -65,6 +75,8 @@ class NvmeTierSupervisor {
                           std::uint32_t precomp_bytes = 0U,
                           std::uint32_t* out_stored_bytes = nullptr,
                           bool precomp_attempted = false);
+  bool put_tensors_batch(std::uint64_t incarnation, std::uint64_t session_id,
+                         BatchPutItem* items, std::size_t count);
   bool get_tensor(std::uint64_t incarnation, std::uint64_t session_id, std::uint64_t object_id,
                   std::uint32_t generation, void* out_data, std::uint64_t byte_count,
                   std::uint64_t out_buffer_cap = 0U, std::uint32_t hint_stored_bytes = 0U,

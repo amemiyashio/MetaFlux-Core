@@ -27,10 +27,11 @@
 #define MF_KVSTORE_IO_TIMEOUT_NS (15000ULL * 1000ULL * 1000ULL)
 #define MF_KVSTORE_STRIPE_BYTES (1024U * 1024U) /* 1 MiB parallel io_uring stripe */
 #define MF_KVSTORE_EPHEMERAL_READ_STRIPE_BYTES (2U * 1024U * 1024U) /* 2 MiB ephemeral read stripe (8 SQEs / 16 MiB, peak 6.37 GB/s) */
-#define MF_KVSTORE_EPHEMERAL_WRITE_STRIPE_BYTES (4U * 1024U * 1024U) /* 4 MiB ephemeral write stripe (4 SQEs / 16 MiB) */
+#define MF_KVSTORE_EPHEMERAL_WRITE_STRIPE_BYTES (4U * 1024U * 1024U) /* 4 MiB ephemeral write stripe (4 SQEs / 16 MiB, 16 SQEs / 4-tensor batch) */
 #define MF_KVSTORE_WAVE_MAX_SQES 128U /* 128-SQE stack-fast sliding-window io_uring batch */
 #define MF_KVSTORE_READ_LANES 8U
 #define MF_KVSTORE_WRITE_LANES 6U
+#define MF_KVSTORE_MAX_BATCH_PUT 8U
 #define MF_KVSTORE_MAX_FREE_EXTENTS 16384U
 
 static uint32_t crc32c_update(uint32_t acc, const void* data, size_t len);
@@ -527,6 +528,9 @@ struct mf_kvstore {
   uint64_t write_active_new_live[MF_KVSTORE_WRITE_LANES];
   mf_kv_key_v1 write_active_key[MF_KVSTORE_WRITE_LANES];
   int32_t write_active_slot[MF_KVSTORE_WRITE_LANES]; /* -1 when none */
+  mf_kv_key_v1 write_active_extra_keys[MF_KVSTORE_WRITE_LANES][MF_KVSTORE_MAX_BATCH_PUT - 1U];
+  int32_t write_active_extra_slots[MF_KVSTORE_WRITE_LANES][MF_KVSTORE_MAX_BATCH_PUT - 1U];
+  uint8_t write_active_extra_count[MF_KVSTORE_WRITE_LANES];
   uint32_t read_waiters;
   uint32_t write_waiters;
   uint32_t active_write_count;
@@ -781,7 +785,12 @@ static int kv_any_read_active_locked(const mf_kvstore_t* s) {
 static int kv_is_slot_write_active_locked(const mf_kvstore_t* s, int slot) {
   if (s->active_write_count == 0U) return 0;
   for (uint32_t w = 0U; w < MF_KVSTORE_WRITE_LANES; ++w) {
-    if (s->write_active[w] && s->write_active_slot[w] == slot) return 1;
+    if (!s->write_active[w]) continue;
+    if (s->write_active_slot[w] == slot) return 1;
+    const uint8_t ec = s->write_active_extra_count[w];
+    for (uint8_t k = 0U; k < ec; ++k) {
+      if (s->write_active_extra_slots[w][k] == slot) return 1;
+    }
   }
   return 0;
 }
@@ -809,6 +818,13 @@ static int kv_write_conflicts_key_relaxed(const mf_kvstore_t* s, const mf_kv_key
       if (kv_key_equal(&wk, key)) {
         return 1;
       }
+      const uint8_t ec = __atomic_load_n(&s->write_active_extra_count[w], __ATOMIC_RELAXED);
+      for (uint8_t k = 0U; k < ec && k < (MF_KVSTORE_MAX_BATCH_PUT - 1U); ++k) {
+        kv_key_load_relaxed(&s->write_active_extra_keys[w][k], &wk);
+        if (kv_key_equal(&wk, key)) {
+          return 1;
+        }
+      }
     }
   }
   return 0;
@@ -825,6 +841,12 @@ static int kv_write_conflicts_entry_relaxed(const mf_kvstore_t* s, int idx,
     mf_kv_key_v1 wk;
     kv_key_load_relaxed(&s->write_active_key[w], &wk);
     if (kv_key_equal(&wk, key)) return 1;
+    const uint8_t ec = __atomic_load_n(&s->write_active_extra_count[w], __ATOMIC_RELAXED);
+    for (uint8_t k = 0U; k < ec && k < (MF_KVSTORE_MAX_BATCH_PUT - 1U); ++k) {
+      if (idx == __atomic_load_n(&s->write_active_extra_slots[w][k], __ATOMIC_RELAXED)) return 1;
+      kv_key_load_relaxed(&s->write_active_extra_keys[w][k], &wk);
+      if (kv_key_equal(&wk, key)) return 1;
+    }
     const uint64_t woff = __atomic_load_n(&s->write_active_off[w], __ATOMIC_RELAXED);
     const uint64_t wlen = __atomic_load_n(&s->write_active_len[w], __ATOMIC_RELAXED);
     if (ranges_overlap(snap->offset, (uint64_t)snap->aligned_len, woff, wlen)) {
@@ -848,8 +870,15 @@ static int kv_write_overlaps_locked(const mf_kvstore_t* s, uint64_t off, uint64_
 static int kv_write_conflicts_key_locked(const mf_kvstore_t* s, const mf_kv_key_v1* key) {
   if (s->active_write_count == 0U) return 0;
   for (uint32_t w = 0U; w < MF_KVSTORE_WRITE_LANES; ++w) {
-    if (s->write_active[w] && kv_key_equal(&s->write_active_key[w], key)) {
+    if (!s->write_active[w]) continue;
+    if (kv_key_equal(&s->write_active_key[w], key)) {
       return 1;
+    }
+    const uint8_t ec = s->write_active_extra_count[w];
+    for (uint8_t k = 0U; k < ec; ++k) {
+      if (kv_key_equal(&s->write_active_extra_keys[w][k], key)) {
+        return 1;
+      }
     }
   }
   return 0;
@@ -864,6 +893,13 @@ static int kv_write_conflicts_entry_locked(const mf_kvstore_t* s, int idx,
         ranges_overlap(s->entries[idx].offset, s->entries[idx].aligned_len,
                        s->write_active_off[w], s->write_active_len[w])) {
       return 1;
+    }
+    const uint8_t ec = s->write_active_extra_count[w];
+    for (uint8_t k = 0U; k < ec; ++k) {
+      if (idx == s->write_active_extra_slots[w][k] ||
+          kv_key_equal(&s->write_active_extra_keys[w][k], key)) {
+        return 1;
+      }
     }
   }
   return 0;
@@ -1397,6 +1433,11 @@ static void kv_begin_write_dma_locked(mf_kvstore_t* s, uint32_t wlane,
 
 static int kv_end_write_dma_locked(mf_kvstore_t* s, uint32_t wlane) {
   const int done_slot = s->write_active_slot[wlane];
+  int32_t done_extra_slots[MF_KVSTORE_MAX_BATCH_PUT - 1U];
+  const uint8_t done_extra_count = s->write_active_extra_count[wlane];
+  for (uint8_t k = 0U; k < done_extra_count; ++k) {
+    done_extra_slots[k] = s->write_active_extra_slots[wlane][k];
+  }
   if (s->write_active[wlane]) {
     if (s->active_write_count > 0U) {
       __atomic_store_n(&s->active_write_count, s->active_write_count - 1U, __ATOMIC_RELAXED);
@@ -1416,6 +1457,11 @@ static int kv_end_write_dma_locked(mf_kvstore_t* s, uint32_t wlane) {
   memset(&zero_key, 0, sizeof(zero_key));
   kv_key_store_relaxed(&s->write_active_key[wlane], &zero_key);
   __atomic_store_n(&s->write_active_slot[wlane], -1, __ATOMIC_RELAXED);
+  __atomic_store_n(&s->write_active_extra_count[wlane], 0U, __ATOMIC_RELAXED);
+  for (uint8_t k = 0U; k < done_extra_count; ++k) {
+    kv_key_store_relaxed(&s->write_active_extra_keys[wlane][k], &zero_key);
+    __atomic_store_n(&s->write_active_extra_slots[wlane][k], -1, __ATOMIC_RELAXED);
+  }
   while (s->high_water_idx > 0U && !s->entries[s->high_water_idx - 1U].occupied &&
          !kv_is_slot_write_active_locked(s, (int)(s->high_water_idx - 1U))) {
     s->high_water_idx--;
@@ -1423,6 +1469,13 @@ static int kv_end_write_dma_locked(mf_kvstore_t* s, uint32_t wlane) {
   if (done_slot >= 0 && (uint32_t)done_slot < s->max_entries &&
       !s->entries[done_slot].occupied && (uint32_t)done_slot < s->free_slot_hint) {
     s->free_slot_hint = (uint32_t)done_slot;
+  }
+  for (uint8_t k = 0U; k < done_extra_count; ++k) {
+    const int32_t es = done_extra_slots[k];
+    if (es >= 0 && (uint32_t)es < s->max_entries &&
+        !s->entries[es].occupied && (uint32_t)es < s->free_slot_hint) {
+      s->free_slot_hint = (uint32_t)es;
+    }
   }
   if (s->free_slot_hint > s->high_water_idx) {
     s->free_slot_hint = s->high_water_idx;
@@ -2426,6 +2479,10 @@ int mf_kvstore_open(const mf_kvstore_opts_t* opts, mf_kvstore_t** out_store) {
   for (uint32_t i = 0U; i < MF_KVSTORE_WRITE_LANES; ++i) {
     pthread_mutex_init(&s->write_io_mu[i].mu, NULL);
     s->write_active_slot[i] = -1;
+    s->write_active_extra_count[i] = 0U;
+    for (uint32_t k = 0U; k < MF_KVSTORE_MAX_BATCH_PUT - 1U; ++k) {
+      s->write_active_extra_slots[i][k] = -1;
+    }
   }
   for (uint32_t i = 0U; i < MF_KVSTORE_READ_LANES; ++i) {
     pthread_mutex_init(&s->read_io_mu[i].mu, NULL);
@@ -4407,6 +4464,330 @@ int mf_kvstore_put_aligned_ex(mf_kvstore_t* store, const mf_kv_key_v1* key,
 int mf_kvstore_put_aligned(mf_kvstore_t* store, const mf_kv_key_v1* key,
                            const void* aligned_data, uint32_t len) {
   return mf_kvstore_put_aligned_ex(store, key, aligned_data, len, NULL, NULL);
+}
+
+int mf_kvstore_put_aligned_batch(mf_kvstore_t* store,
+                                 const mf_kv_put_item_v1* items,
+                                 uint32_t count) {
+  if (store == NULL || (items == NULL && count > 0U)) {
+    return MF_KV_ERR_INVALID_ARG;
+  }
+  if (count == 0U) {
+    return MF_KV_OK;
+  }
+  if (count == 1U) {
+    return mf_kvstore_put_aligned(store, items[0].key, items[0].aligned_data,
+                                  items[0].len);
+  }
+
+  /* Validate fast-path preconditions for single-wave contiguous ephemeral batch. */
+  int can_batch = (store->ephemeral_no_crc != 0U && count <= MF_KVSTORE_MAX_BATCH_PUT) ? 1 : 0;
+  uint64_t rel_off[MF_KVSTORE_MAX_BATCH_PUT];
+  uint64_t total_aligned = 0ULL;
+  uint32_t total_sqes = 0U;
+  if (can_batch) {
+    for (uint32_t i = 0U; i < count; ++i) {
+      if (items[i].key == NULL || items[i].aligned_data == NULL || items[i].len == 0U ||
+          items[i].len > (64U * 1024U * 1024U) ||
+          (((uintptr_t)items[i].aligned_data & (uintptr_t)(MF_KVSTORE_ALIGN - 1U)) != 0U) ||
+          ((items[i].len & (MF_KVSTORE_ALIGN - 1U)) != 0U)) {
+        can_batch = 0;
+        break;
+      }
+      for (uint32_t j = 0U; j < i; ++j) {
+        if (kv_key_equal(items[i].key, items[j].key)) {
+          can_batch = 0;
+          break;
+        }
+      }
+      if (!can_batch) break;
+      rel_off[i] = total_aligned;
+      total_aligned += (uint64_t)items[i].len;
+      total_sqes += (uint32_t)(((uint64_t)items[i].len +
+                                MF_KVSTORE_EPHEMERAL_WRITE_STRIPE_BYTES - 1ULL) /
+                               MF_KVSTORE_EPHEMERAL_WRITE_STRIPE_BYTES);
+    }
+    if (total_aligned == 0ULL || total_aligned > (128ULL * 1024ULL * 1024ULL) ||
+        total_sqes == 0U || total_sqes > 64U) {
+      can_batch = 0;
+    }
+  }
+
+  if (can_batch) {
+    const uint64_t today = current_day_epoch();
+    uint32_t wlane = kv_acquire_write_lane(store);
+    pthread_mutex_lock(&store->mu);
+
+    if (today != store->day_epoch) {
+      store->day_epoch = today;
+      store->bytes_written_today = 0;
+      if (store->tbw_budget_tripped &&
+          store->config.health_state != MF_NVME_HEALTH_READ_ONLY_ONLY) {
+        store->tbw_budget_tripped = 0;
+        store->read_only_active = 0;
+      }
+    }
+    if (store->read_only_active) {
+      int rc = store->tbw_budget_tripped ? MF_KV_ERR_QUOTA : MF_KV_ERR_READ_ONLY;
+      pthread_mutex_unlock(&store->mu);
+      kv_release_write_lane(store, wlane);
+      return rc;
+    }
+    if (total_aligned > store->segment_cap_bytes ||
+        total_aligned > store->disk_quota_bytes) {
+      can_batch = 0;
+    } else if (store->daily_write_budget_bytes > 0ULL &&
+               store->bytes_written_today + store->inflight_write_bytes + total_aligned >
+                   store->daily_write_budget_bytes) {
+      can_batch = 0;
+    } else if (store->live_bytes + store->inflight_new_live_bytes + total_aligned >
+               store->disk_quota_bytes) {
+      can_batch = 0;
+    }
+
+    int slots[MF_KVSTORE_MAX_BATCH_PUT];
+    if (can_batch) {
+      for (uint32_t i = 0U; i < count; ++i) {
+        if (kv_write_conflicts_key_locked(store, items[i].key) ||
+            find_entry_locked(store, items[i].key) >= 0) {
+          can_batch = 0;
+          break;
+        }
+      }
+    }
+    if (can_batch) {
+      uint32_t found = 0U;
+      uint32_t scan_start = store->free_slot_hint;
+      if (scan_start > store->high_water_idx) scan_start = store->high_water_idx;
+      for (uint32_t idx = scan_start; idx < store->max_entries && found < count; ++idx) {
+        if (!store->entries[idx].occupied &&
+            !kv_is_slot_write_active_locked(store, (int)idx)) {
+          slots[found++] = (int)idx;
+        }
+      }
+      for (uint32_t idx = 0U; idx < scan_start && found < count; ++idx) {
+        if (!store->entries[idx].occupied &&
+            !kv_is_slot_write_active_locked(store, (int)idx)) {
+          slots[found++] = (int)idx;
+        }
+      }
+      if (found < count) {
+        can_batch = 0;
+      }
+    }
+
+    uint64_t base_off = 0ULL;
+    int reused_free_extent = 0;
+    if (can_batch) {
+      int placed = 0;
+      if (store->ephemeral_ring_mode &&
+          store->ephemeral_reuse_floor_bytes >= (256ULL * 1024ULL * 1024ULL) &&
+          kv_alloc_ephemeral_ring_locked(store, total_aligned, &base_off,
+                                         &reused_free_extent)) {
+        placed = 1;
+      } else if (kv_find_free_extent_locked(store, total_aligned, &base_off)) {
+        reused_free_extent = 1;
+        placed = 1;
+      } else if (store->write_head <= store->segment_cap_bytes &&
+                 total_aligned <= store->segment_cap_bytes - store->write_head) {
+        base_off = store->write_head;
+        reused_free_extent = 0;
+        placed = 1;
+      }
+      if (!placed ||
+          kv_write_overlaps_locked(store, base_off, total_aligned) ||
+          (!reused_free_extent && kv_entry_overlaps_locked(store, base_off, total_aligned))) {
+        can_batch = 0;
+      }
+    }
+
+    if (can_batch) {
+      kv_seqlock_write_begin(store);
+      if (kv_read_overlaps_locked(store, base_off, total_aligned)) {
+        kv_seqlock_write_end(store);
+        can_batch = 0;
+      }
+    }
+
+    if (!can_batch) {
+      pthread_mutex_unlock(&store->mu);
+      kv_release_write_lane(store, wlane);
+    } else {
+      const uint64_t prev_peak_extent_end = store->stat_peak_max_extent_end_bytes;
+      if (reused_free_extent) {
+        store->stat_put_reuse_free_extent += count;
+        const uint32_t fe_before = store->free_extent_count;
+        kv_free_extents_invalidate_range_locked(store, base_off, total_aligned);
+        if (store->free_extent_count > fe_before) {
+          store->stat_free_extent_splits++;
+        }
+        if (base_off <= store->write_head &&
+            store->write_head < base_off + total_aligned) {
+          store->write_head = base_off + total_aligned;
+          if (store->write_head >= store->segment_cap_bytes) {
+            store->write_head = 0ULL;
+          }
+        }
+      } else {
+        store->stat_put_append_new += count;
+        store->write_head = base_off + total_aligned;
+        if (store->write_head >= store->segment_cap_bytes) {
+          store->write_head = 0ULL;
+        }
+      }
+      if (store->write_head > store->stat_peak_write_head_bytes) {
+        store->stat_peak_write_head_bytes = store->write_head;
+      }
+      store->ring_cursor = base_off + total_aligned;
+      if (store->ring_cursor >= store->segment_cap_bytes) {
+        store->ring_cursor = 0ULL;
+      }
+      if (store->last_write_end == 0ULL || base_off == 0ULL ||
+          (base_off >= store->last_write_end &&
+           base_off - store->last_write_end <= (64ULL * 1024ULL * 1024ULL))) {
+        store->stat_seq_writes += count;
+      } else {
+        store->stat_rand_jumps++;
+        if (count > 1U) {
+          store->stat_seq_writes += (count - 1U);
+        }
+      }
+      store->last_write_end = base_off + total_aligned;
+      if (reused_free_extent || (base_off + total_aligned <= prev_peak_extent_end)) {
+        store->stat_lba_recycled_bytes += total_aligned;
+      } else if (base_off < prev_peak_extent_end) {
+        store->stat_lba_recycled_bytes += (prev_peak_extent_end - base_off);
+      }
+
+      kv_begin_write_dma_locked(store, wlane, items[0].key, base_off, total_aligned,
+                                total_aligned, slots[0]);
+      for (uint32_t i = 1U; i < count; ++i) {
+        kv_key_store_relaxed(&store->write_active_extra_keys[wlane][i - 1U], items[i].key);
+        __atomic_store_n(&store->write_active_extra_slots[wlane][i - 1U],
+                         (int32_t)slots[i], __ATOMIC_RELAXED);
+        if ((uint32_t)slots[i] + 1U > store->high_water_idx) {
+          store->high_water_idx = (uint32_t)slots[i] + 1U;
+        }
+        if ((uint32_t)slots[i] == store->free_slot_hint &&
+            store->free_slot_hint < store->max_entries) {
+          store->free_slot_hint = (uint32_t)slots[i] + 1U;
+        }
+      }
+      __atomic_store_n(&store->write_active_extra_count[wlane],
+                       (uint8_t)(count - 1U), __ATOMIC_RELAXED);
+      kv_seqlock_write_end(store);
+      pthread_mutex_unlock(&store->mu);
+
+      kv_maybe_preallocate_seg(store, wlane, base_off + total_aligned);
+
+      mf_kv_chunk_req_v1 reqs[64];
+      mf_kv_status_v1 statuses[64];
+      uint32_t sqe_n = 0U;
+      for (uint32_t i = 0U; i < count; ++i) {
+        uint8_t* base = (uint8_t*)(uintptr_t)items[i].aligned_data;
+        uint64_t off = 0ULL;
+        const uint64_t ilen = (uint64_t)items[i].len;
+        while (off < ilen) {
+          const uint64_t rem = ilen - off;
+          const uint32_t chunk = (rem > MF_KVSTORE_EPHEMERAL_WRITE_STRIPE_BYTES)
+                                     ? MF_KVSTORE_EPHEMERAL_WRITE_STRIPE_BYTES
+                                     : (uint32_t)rem;
+          reqs[sqe_n].file_offset = base_off + rel_off[i] + off;
+          reqs[sqe_n].buffer = base + off;
+          reqs[sqe_n].byte_len = chunk;
+          reqs[sqe_n].flags = 0U;
+          reqs[sqe_n].user_tag = sqe_n;
+          off += chunk;
+          sqe_n++;
+        }
+      }
+      mf_kv_batch_v1 pay_batch;
+      pay_batch.items = reqs;
+      pay_batch.count_ptr = &sqe_n;
+      pay_batch.capacity = sqe_n;
+      pay_batch.op = (uint32_t)MF_KV_IO_WRITE;
+      pay_batch.results = statuses;
+      pay_batch.deadline_ns = 0ULL;
+
+      int io_rc = mf_blockio_exec_sync(store->write_bio[wlane], &pay_batch);
+      if (io_rc == 0) {
+        for (uint32_t i = 0U; i < sqe_n; ++i) {
+          if (statuses[i].code != MF_KV_IO_SUCCESS ||
+              statuses[i].bytes_transferred != reqs[i].byte_len) {
+            io_rc = -1;
+            break;
+          }
+        }
+      }
+
+      const uint64_t lru_base =
+          (io_rc == 0)
+              ? (atomic_fetch_add_explicit(&store->lru_seq, (uint64_t)count,
+                                           memory_order_relaxed) +
+                 1ULL)
+              : 0ULL;
+      pthread_mutex_lock(&store->mu);
+      kv_seqlock_write_begin_nofence(store);
+      if (io_rc != 0) {
+        atomic_thread_fence(memory_order_seq_cst);
+        const int wake = kv_end_write_dma_locked(store, wlane);
+        if (reused_free_extent &&
+            !(store->entry_count == 0U && store->write_head == 0ULL &&
+              store->max_extent_end == 0ULL)) {
+          for (uint32_t i = 0U; i < count; ++i) {
+            kv_free_extents_push_locked(store, base_off + rel_off[i], items[i].len);
+          }
+        }
+        kv_seqlock_write_end(store);
+        pthread_mutex_unlock(&store->mu);
+        if (wake) {
+          pthread_cond_broadcast(&store->write_drain_cv);
+        }
+        kv_release_write_lane(store, wlane);
+        return MF_KV_ERR_IO;
+      }
+
+      for (uint32_t i = 0U; i < count; ++i) {
+        mf_kv_index_entry_t* e = &store->entries[slots[i]];
+        kv_entry_publish_relaxed(e, items[i].key, base_off + rel_off[i],
+                                 lru_base + (uint64_t)i, items[i].len, items[i].len,
+                                 0U, 1U, 0U, 0U, 0U);
+        if ((uint32_t)slots[i] + 1U > store->high_water_idx) {
+          store->high_water_idx = (uint32_t)slots[i] + 1U;
+        }
+        store->entry_count++;
+        kv_hash_insert_locked(store, (uint32_t)slots[i]);
+      }
+      atomic_store_explicit(&store->entry_count_atomic, store->entry_count,
+                            memory_order_release);
+      store->live_bytes += total_aligned;
+      store->bytes_written_today += total_aligned;
+      store->stat_bytes_written_total += total_aligned;
+      if (store->live_bytes > store->stat_peak_live_bytes) {
+        store->stat_peak_live_bytes = store->live_bytes;
+      }
+      const int wake = kv_end_write_dma_locked(store, wlane);
+      kv_seqlock_write_end(store);
+      pthread_mutex_unlock(&store->mu);
+      if (wake) {
+        pthread_cond_broadcast(&store->write_drain_cv);
+      }
+      kv_release_write_lane(store, wlane);
+      atomic_fetch_add_explicit(&store->put_count, (uint64_t)count,
+                                memory_order_relaxed);
+      return MF_KV_OK;
+    }
+  }
+
+  /* Clean fallback: per-item sequential aligned put. */
+  for (uint32_t i = 0U; i < count; ++i) {
+    int rc = mf_kvstore_put_aligned(store, items[i].key, items[i].aligned_data,
+                                    items[i].len);
+    if (rc != MF_KV_OK) {
+      return rc;
+    }
+  }
+  return MF_KV_OK;
 }
 
 int mf_kvstore_get_aligned(mf_kvstore_t* store, const mf_kv_key_v1* key,

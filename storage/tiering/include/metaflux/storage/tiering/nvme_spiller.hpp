@@ -245,7 +245,7 @@ class NvmeSpiller final {
           static_cast<std::uint64_t>(pages) * static_cast<std::uint64_t>(page_size);
       constexpr std::uint64_t kMiB = UINT64_C(1024) * UINT64_C(1024);
       if (total_ram >= UINT64_C(28) * UINT64_C(1024) * kMiB) {
-        return UINT64_C(6144) * kMiB;
+        return UINT64_C(8192) * kMiB;
       }
       return std::clamp<std::uint64_t>(total_ram / UINT64_C(6), UINT64_C(256) * kMiB,
                                        UINT64_C(4096) * kMiB);
@@ -257,6 +257,10 @@ class NvmeSpiller final {
   static constexpr std::size_t kExtraPrecompWorkers = 3U;
   static constexpr std::size_t kWorkerCount = kDefaultMaxDmaWriters + kExtraPrecompWorkers;
   static constexpr std::size_t kCompWorkerCount = 6U;
+  static constexpr std::size_t kMaxSeqBatch = 4U;
+  static constexpr std::size_t kPendingSeqRing = 32U;
+  static constexpr std::size_t kPendingSeqMask = kPendingSeqRing - 1U;
+  static_assert((kPendingSeqRing & kPendingSeqMask) == 0U && kPendingSeqRing >= kWorkerCount * 2U);
 
   NvmeSpiller() noexcept {
     slot_hash_.fill(kHashEmpty);
@@ -281,6 +285,13 @@ class NvmeSpiller final {
     max_slots_ = std::min<std::size_t>(max_slots, kMaxSlots);
     max_active_writers_ = detail::parse_nvme_concurrency_env(
         "METAFLUX_NVME_MAX_ACTIVE_WRITERS", kDefaultMaxDmaWriters, kDefaultMaxDmaWriters);
+    const std::size_t default_seq_batch =
+        (max_active_writers_ >= std::size_t{2U}) ? std::size_t{2U} : std::size_t{1U};
+    seq_batch_size_ = detail::parse_nvme_concurrency_env(
+        "METAFLUX_NVME_SEQ_BATCH_SIZE", default_seq_batch, kMaxSeqBatch);
+    if (max_active_writers_ < std::size_t{2U}) {
+      seq_batch_size_ = std::size_t{1U};
+    }
     max_queued_spill_bytes_ = detail::parse_nvme_mib_env(
         "METAFLUX_NVME_MAX_SPILL_MIB", default_max_queued_spill_bytes(), UINT64_C(1),
         UINT64_C(8192));
@@ -293,6 +304,8 @@ class NvmeSpiller final {
     next_dispatch_seq_ = 0U;
     next_reserve_seq_ = 0U;
     dma_active_ = 0U;
+    seq_batch_active_ = false;
+    pending_seq_.fill(nullptr);
     l3_working_set_bytes_.store(0U, std::memory_order_relaxed);
     last_activity_ns_.store(0U, std::memory_order_relaxed);
     precomp_reuse_count_.store(0U, std::memory_order_relaxed);
@@ -434,6 +447,8 @@ class NvmeSpiller final {
     comp_workers_started_ = false;
     running_ = false;
     stop_ = false;
+    seq_batch_active_ = false;
+    pending_seq_.fill(nullptr);
   }
 
   void shutdown() noexcept {
@@ -643,7 +658,7 @@ class NvmeSpiller final {
       slot.decompress_pins = 0U;
       slot.detached_comp = true;
       slot.precomp_ready = precomp_ready;
-      slot.precomp_attempted = true;
+      slot.precomp_attempted = precomp_ready;
       slot.spill_prio = spill_prio;
       slot.discard_on_done = false;
       slot.erase_on_discard = false;
@@ -1768,16 +1783,33 @@ class NvmeSpiller final {
         comp_buf = std::move(slot.comp_slab);
       }
       bool precomp_ok = false;
+      bool precomp_attempted = false;
       std::uint32_t comp_bytes = 0U;
       if (!slots_[chosen].discard_requested.load(std::memory_order_acquire)) {
         if (!comp_buf.valid()) {
           (void)comp_buf.allocate(logical_bytes, /*huge_align=*/false);
         }
         if (comp_buf.valid() && src_ptr != nullptr && logical_bytes > 0U) {
-          if (supervisor_ != nullptr && supervisor_->compress_enabled() &&
-              supervisor_->compress_chunk_into(src_ptr, logical_bytes, comp_buf.data(),
-                                               comp_buf.mapped_size(), comp_bytes)) {
-            precomp_ok = true;
+          const std::uint64_t ws_now = l3_working_set_bytes_.load(std::memory_order_relaxed);
+          const std::uint64_t act_now = active_bytes_.load(std::memory_order_relaxed);
+          // Bypass Stage-1 CPU compression when the working set comfortably fits uncompressed
+          // in the RAM spill queue (0.4 ms memcpy vs 11 ms compress + 3 ms RAM-reclaim decode).
+          // Leaving precomp_attempted=false lets worker_loop() still compress before NVMe DMA
+          // if the working set later grows and spills to disk.
+          const bool skip_ram_compress =
+              allow_read_deferral_ &&
+              (ws_now <= (max_queued_spill_bytes_ * UINT64_C(3)) / UINT64_C(4)) &&
+              (act_now <= (max_queued_spill_bytes_ * UINT64_C(5)) / UINT64_C(8));
+          if (!skip_ram_compress && supervisor_ != nullptr && supervisor_->compress_enabled()) {
+            precomp_attempted = true;
+            if (supervisor_->compress_chunk_into(src_ptr, logical_bytes, comp_buf.data(),
+                                                 comp_buf.mapped_size(), comp_bytes)) {
+              precomp_ok = true;
+            } else {
+              std::memcpy(comp_buf.data(), src_ptr, static_cast<std::size_t>(logical_bytes));
+              precomp_ok = false;
+              comp_bytes = 0U;
+            }
           } else {
             std::memcpy(comp_buf.data(), src_ptr, static_cast<std::size_t>(logical_bytes));
             precomp_ok = false;
@@ -1840,7 +1872,7 @@ class NvmeSpiller final {
             slot.comp_slab = std::move(comp_buf);
             slot.comp_bytes = comp_bytes;
             slot.precomp_ready = precomp_ok;
-            slot.precomp_attempted = true;
+            slot.precomp_attempted = precomp_attempted;
             slot.raw_src_ptr = slot.comp_slab.data();
             if (precomp_ok && comp_bytes > 0U && comp_bytes < slot.accounted_bytes) {
               const std::uint64_t saved = slot.accounted_bytes - comp_bytes;
@@ -1973,7 +2005,8 @@ class NvmeSpiller final {
               (max_queued_spill_bytes_ * UINT64_C(15)) / UINT64_C(16);
           const std::uint64_t crit_bytes_thr =
               large_spill_queue
-                  ? ((max_queued_spill_bytes_ * UINT64_C(3)) / UINT64_C(4))
+                  ? ((max_queued_spill_bytes_ * (large_ws_p0 ? UINT64_C(5) : UINT64_C(6))) /
+                     UINT64_C(8))
                   : std::min<std::uint64_t>(max_queued_spill_bytes_ / UINT64_C(2),
                                             UINT64_C(512) * UINT64_C(1024) * UINT64_C(1024));
           const std::size_t crit_slots_thr =
@@ -2026,6 +2059,15 @@ class NvmeSpiller final {
           }
           const bool critical_write_backlog =
               (pending_bytes >= crit_bytes_thr) || (pending_total >= crit_slots_thr);
+          constexpr bool kHasBatchPut =
+              requires(SupervisorT* s) { s->put_tensors_batch(UINT64_C(0), UINT64_C(0), nullptr, 0U); };
+          const bool candidate_seq_batch =
+              kHasBatchPut && (seq_batch_size_ >= std::size_t{2U}) &&
+              (candidate < max_slots_) && (slots_[candidate].spill_prio == 1U) &&
+              (slots_[candidate].logical_bytes <= SupervisorT::kTensorChunkBytes);
+          const bool proactive_p0_drain =
+              large_ws_p0 && (candidate < max_slots_) && (slots_[candidate].spill_prio == 0U) &&
+              (pending_bytes >= max_queued_spill_bytes_ / UINT64_C(2));
           std::size_t allowed_writers = max_active_writers_;
           if (candidate >= max_slots_) {
             allowed_writers = 0U;
@@ -2035,11 +2077,13 @@ class NvmeSpiller final {
           } else if (spill_waiter || critical_write_backlog) {
           } else if (prefetch_reading) {
             const std::size_t read_active_cap =
-                high_write_backlog ? std::size_t{3U} : std::size_t{2U};
+                proactive_p0_drain ? std::size_t{4U}
+                                   : (high_write_backlog ? std::size_t{3U} : std::size_t{2U});
             allowed_writers = std::min<std::size_t>(allowed_writers, read_active_cap);
           } else if (recent_read) {
             const std::size_t recent_cap =
-                (pending_bytes >= UINT64_C(384) * UINT64_C(1024) * UINT64_C(1024))
+                (proactive_p0_drain ||
+                 pending_bytes >= UINT64_C(384) * UINT64_C(1024) * UINT64_C(1024))
                     ? std::size_t{4U}
                     : (high_write_backlog ? std::size_t{3U} : std::size_t{2U});
             allowed_writers = std::min<std::size_t>(allowed_writers, recent_cap);
@@ -2050,16 +2094,30 @@ class NvmeSpiller final {
                (spill_waiter || critical_write_backlog))
                   ? max_active_writers_
                   : allowed_writers;
-          const bool needs_inline_comp =
-              (candidate < max_slots_) && !slots_[candidate].precomp_ready &&
-              !slots_[candidate].precomp_attempted && supervisor_ != nullptr &&
-              supervisor_->compress_enabled();
-          const std::size_t precomp_slack =
-              (needs_inline_comp && allowed_dispatch >= std::size_t{2U} && !demand_read_waiter)
-                  ? kExtraPrecompWorkers
-                  : std::size_t{0U};
-          const std::size_t effective_dispatch =
-              std::min<std::size_t>(allowed_dispatch + precomp_slack, kWorkerCount);
+          std::size_t effective_dispatch = allowed_dispatch;
+          if (candidate_seq_batch) {
+            if (demand_read_waiter) {
+              effective_dispatch = std::size_t{1U};
+            } else if (prefetch_reading || recent_read) {
+              effective_dispatch = std::min<std::size_t>(seq_batch_size_, kWorkerCount);
+            } else {
+              // Pin up to seq_batch_size_ workers in the active single-wave NVMe batch while
+              // up to seq_batch_size_ sibling workers precompress the next batch in parallel.
+              effective_dispatch =
+                  std::min<std::size_t>(seq_batch_size_ * std::size_t{2U}, kWorkerCount);
+            }
+          } else {
+            const bool needs_inline_comp =
+                (candidate < max_slots_) && !slots_[candidate].precomp_ready &&
+                !slots_[candidate].precomp_attempted && supervisor_ != nullptr &&
+                supervisor_->compress_enabled();
+            const std::size_t precomp_slack =
+                (needs_inline_comp && allowed_dispatch >= std::size_t{2U} && !demand_read_waiter)
+                    ? kExtraPrecompWorkers
+                    : std::size_t{0U};
+            effective_dispatch =
+                std::min<std::size_t>(allowed_dispatch + precomp_slack, kWorkerCount);
+          }
           if (candidate < max_slots_ && writing < effective_dispatch) {
             chosen = candidate;
             break;
@@ -2092,6 +2150,9 @@ class NvmeSpiller final {
           ++writing_non_transient_count_;
         }
         my_seq = next_dispatch_seq_++;
+        if (queued_count_ > 0U && writing_count_ < kWorkerCount) {
+          cv_worker_.notify_all();
+        }
       }
       std::uint32_t precomp_bytes = slot_precomp_ready ? slot_comp_bytes : 0U;
       const void* precomp_ptr = slot_precomp_ready ? src_ptr : nullptr;
@@ -2104,15 +2165,76 @@ class NvmeSpiller final {
         precomp_ptr = supervisor_->try_compress_chunk(src_ptr, precomp_len, precomp_bytes);
         precomp_attempted = true;
       }
+      constexpr bool kHasBatchPut =
+          requires(SupervisorT* s) { s->put_tensors_batch(UINT64_C(0), UINT64_C(0), nullptr, 0U); };
+      const bool item_can_batch =
+          kHasBatchPut && (seq_batch_size_ >= std::size_t{2U}) && (slot_prio == 1U) &&
+          (supervisor_ != nullptr) && (src_ptr != nullptr) && (logical_bytes > 0U) &&
+          (logical_bytes <= SupervisorT::kTensorChunkBytes);
+      PendingSeqItem local_item{};
+      local_item.seq = my_seq;
+      local_item.slot_idx = chosen;
+      local_item.obj_id = obj_id;
+      local_item.obj_gen = obj_gen;
+      local_item.src_ptr = src_ptr;
+      local_item.logical_bytes = logical_bytes;
+      local_item.precomp_ptr = precomp_ptr;
+      local_item.precomp_bytes = precomp_bytes;
+      local_item.precomp_attempted = precomp_attempted;
+      local_item.can_batch = item_can_batch;
+
       bool skipped_put = false;
+      bool handled_by_batch = false;
+      bool ok = false;
+      std::uint32_t stored_bytes = 0U;
+      std::array<PendingSeqItem*, kMaxSeqBatch> batch_ptrs{};
+      std::size_t batch_n = 0U;
       {
         std::unique_lock<std::mutex> rlock(reserve_mu_);
-        reserve_cv_.wait(rlock, [this, my_seq, chosen]() {
-          if (next_reserve_seq_ != my_seq) {
+        const std::size_t ring_idx = static_cast<std::size_t>(my_seq & kPendingSeqMask);
+        if (pending_seq_[ring_idx] != nullptr) {
+          reserve_cv_.wait(rlock, [this, ring_idx]() { return pending_seq_[ring_idx] == nullptr; });
+        }
+        pending_seq_[ring_idx] = &local_item;
+        if (local_item.can_batch && my_seq > next_reserve_seq_ &&
+            my_seq < next_reserve_seq_ + seq_batch_size_) {
+          reserve_cv_.notify_all();
+        }
+        auto read_or_waiter_active = [this]() noexcept -> bool {
+          if (demand_read_waiter_ != nullptr &&
+              demand_read_waiter_->load(std::memory_order_acquire) > 0U) {
+            return true;
+          }
+          if (prefetch_in_flight_ != nullptr &&
+              prefetch_in_flight_->load(std::memory_order_acquire) > 0U) {
+            return true;
+          }
+          if (last_read_ns_ != nullptr) {
+            const std::uint64_t lr = last_read_ns_->load(std::memory_order_relaxed);
+            if (lr != 0U) {
+              const std::uint64_t now = detail::monotonic_time_ns_coarse();
+              if (now >= lr && (now - lr) < UINT64_C(5000000)) {
+                return true;
+              }
+            }
+          }
+          return false;
+        };
+        reserve_cv_.wait(rlock, [this, my_seq, chosen, &local_item]() {
+          if (local_item.done) {
+            return true;
+          }
+          if (local_item.claimed || next_reserve_seq_ != my_seq) {
             return false;
           }
           if (slots_[chosen].discard_requested.load(std::memory_order_acquire)) {
             return true;
+          }
+          if (seq_batch_active_) {
+            return false;
+          }
+          if (local_item.can_batch) {
+            return dma_active_ == 0U;
           }
           const std::size_t act_slots = active_slots_.load(std::memory_order_acquire);
           const std::size_t done_slots = completed_slots_.load(std::memory_order_acquire);
@@ -2120,9 +2242,14 @@ class NvmeSpiller final {
               (act_slots > done_slots) ? (act_slots - done_slots) : 0U;
           const std::uint64_t pending_bytes = active_bytes_.load(std::memory_order_acquire);
           const bool large_spill_queue = allow_read_deferral_;
+          const std::uint64_t ws_now = l3_working_set_bytes_.load(std::memory_order_relaxed);
+          const bool large_ws_p0_now =
+              large_spill_queue &&
+              (ws_now > (max_queued_spill_bytes_ * UINT64_C(5)) / UINT64_C(4));
           const std::uint64_t crit_bytes_thr =
               large_spill_queue
-                  ? ((max_queued_spill_bytes_ * UINT64_C(3)) / UINT64_C(4))
+                  ? ((max_queued_spill_bytes_ * (large_ws_p0_now ? UINT64_C(5) : UINT64_C(6))) /
+                     UINT64_C(8))
                   : std::min<std::uint64_t>(max_queued_spill_bytes_ / UINT64_C(2),
                                             UINT64_C(512) * UINT64_C(1024) * UINT64_C(1024));
           const std::size_t crit_slots_thr =
@@ -2152,6 +2279,9 @@ class NvmeSpiller final {
               }
             }
           }
+          const bool proactive_p0 =
+              large_ws_p0_now && (slots_[chosen].spill_prio == 0U) &&
+              (pending_bytes >= max_queued_spill_bytes_ / UINT64_C(2));
           std::size_t dma_cap = max_active_writers_;
           if (demand_waiter) {
             dma_cap = std::min<std::size_t>(
@@ -2159,10 +2289,12 @@ class NvmeSpiller final {
           } else if (spill_waiter || critical_backlog) {
           } else if (pf_reading) {
             dma_cap = std::min<std::size_t>(
-                dma_cap, high_backlog ? std::size_t{3U} : std::size_t{2U});
+                dma_cap, proactive_p0 ? std::size_t{4U}
+                                      : (high_backlog ? std::size_t{3U} : std::size_t{2U}));
           } else if (recent_read) {
             const std::size_t recent_cap =
-                (pending_bytes >= UINT64_C(384) * UINT64_C(1024) * UINT64_C(1024))
+                (proactive_p0 ||
+                 pending_bytes >= UINT64_C(384) * UINT64_C(1024) * UINT64_C(1024))
                     ? std::size_t{4U}
                     : (high_backlog ? std::size_t{3U} : std::size_t{2U});
             dma_cap = std::min<std::size_t>(dma_cap, recent_cap);
@@ -2170,19 +2302,119 @@ class NvmeSpiller final {
           dma_cap = std::max<std::size_t>(std::size_t{1U}, dma_cap);
           return dma_active_ < dma_cap;
         });
-        if (slots_[chosen].discard_requested.load(std::memory_order_acquire)) {
-          ++next_reserve_seq_;
-          skipped_put = true;
+        if (local_item.done) {
+          ok = local_item.ok;
+          stored_bytes = local_item.stored_bytes;
+          handled_by_batch = true;
         } else {
-          ++dma_active_;
+          pending_seq_[ring_idx] = nullptr;
+          if (slots_[chosen].discard_requested.load(std::memory_order_acquire)) {
+            ++next_reserve_seq_;
+            skipped_put = true;
+          } else if (local_item.can_batch) {
+            if (!read_or_waiter_active() &&
+                spill_waiter_active_.load(std::memory_order_acquire) == 0U) {
+              const std::size_t act_s = active_slots_.load(std::memory_order_acquire);
+              const std::size_t done_s = completed_slots_.load(std::memory_order_acquire);
+              const std::size_t avail_s = (act_s > done_s) ? (act_s - done_s) : std::size_t{1U};
+              const std::size_t target_batch = std::min<std::size_t>(seq_batch_size_, avail_s);
+              if (target_batch >= std::size_t{2U}) {
+                auto batch_ready_or_blocked = [this, my_seq, chosen, target_batch,
+                                               &read_or_waiter_active]() noexcept -> bool {
+                  if (read_or_waiter_active() ||
+                      spill_waiter_active_.load(std::memory_order_acquire) > 0U ||
+                      slots_[chosen].discard_requested.load(std::memory_order_acquire)) {
+                    return true;
+                  }
+                  for (std::size_t k = 1U; k < target_batch; ++k) {
+                    const std::uint64_t ns = my_seq + k;
+                    PendingSeqItem* np =
+                        pending_seq_[static_cast<std::size_t>(ns & kPendingSeqMask)];
+                    if (np == nullptr || np->seq != ns) {
+                      return false;
+                    }
+                    if (np->claimed || !np->can_batch ||
+                        slots_[np->slot_idx].discard_requested.load(std::memory_order_acquire)) {
+                      return true;
+                    }
+                  }
+                  return true;
+                };
+                if (!batch_ready_or_blocked()) {
+                  (void)reserve_cv_.wait_for(rlock, std::chrono::milliseconds(2),
+                                             batch_ready_or_blocked);
+                }
+              }
+            }
+            if (slots_[chosen].discard_requested.load(std::memory_order_acquire)) {
+              ++next_reserve_seq_;
+              skipped_put = true;
+            } else {
+              const std::size_t max_take =
+                  read_or_waiter_active() ? std::size_t{1U} : seq_batch_size_;
+              batch_ptrs[0] = &local_item;
+              batch_n = 1U;
+              while (batch_n < max_take) {
+                const std::uint64_t next_s = my_seq + batch_n;
+                const std::size_t next_idx = static_cast<std::size_t>(next_s & kPendingSeqMask);
+                PendingSeqItem* next_p = pending_seq_[next_idx];
+                if (next_p == nullptr || next_p->seq != next_s || next_p->claimed ||
+                    !next_p->can_batch ||
+                    slots_[next_p->slot_idx].discard_requested.load(std::memory_order_acquire)) {
+                  break;
+                }
+                next_p->claimed = true;
+                pending_seq_[next_idx] = nullptr;
+                batch_ptrs[batch_n++] = next_p;
+              }
+              next_reserve_seq_ += batch_n;
+              seq_batch_active_ = true;
+              ++dma_active_;
+              handled_by_batch = true;
+            }
+          } else {
+            ++dma_active_;
+          }
         }
       }
       if (skipped_put) {
         reserve_cv_.notify_all();
       }
-      bool ok = false;
-      std::uint32_t stored_bytes = 0U;
-      if (!skipped_put) {
+      if (batch_n > 0U) {
+        if constexpr (kHasBatchPut) {
+          std::array<typename SupervisorT::BatchPutItem, kMaxSeqBatch> batch_items{};
+          for (std::size_t i = 0U; i < batch_n; ++i) {
+            const PendingSeqItem* p = batch_ptrs[i];
+            batch_items[i].object_id = p->obj_id;
+            batch_items[i].generation = p->obj_gen;
+            batch_items[i].data = p->src_ptr;
+            batch_items[i].byte_count = p->logical_bytes;
+            batch_items[i].precomp_data = p->precomp_ptr;
+            batch_items[i].precomp_bytes = p->precomp_bytes;
+            batch_items[i].precomp_attempted = p->precomp_attempted;
+            batch_items[i].out_stored_bytes = 0U;
+          }
+          const std::uint64_t write_t0 = detail::monotonic_time_ns();
+          const bool batch_ok = supervisor_->put_tensors_batch(incarnation_, session_id_,
+                                                               batch_items.data(), batch_n);
+          write_ns_.fetch_add(detail::monotonic_time_ns() - write_t0, std::memory_order_relaxed);
+          ok = batch_ok;
+          stored_bytes = batch_ok ? batch_items[0].out_stored_bytes : 0U;
+          {
+            std::lock_guard<std::mutex> rlock(reserve_mu_);
+            seq_batch_active_ = false;
+            if (dma_active_ > 0U) {
+              --dma_active_;
+            }
+            for (std::size_t i = 1U; i < batch_n; ++i) {
+              batch_ptrs[i]->ok = batch_ok;
+              batch_ptrs[i]->stored_bytes = batch_ok ? batch_items[i].out_stored_bytes : 0U;
+              batch_ptrs[i]->done = true;
+            }
+          }
+          reserve_cv_.notify_all();
+        }
+      } else if (!skipped_put && !handled_by_batch) {
         const std::uint64_t write_t0 = detail::monotonic_time_ns();
         {
           detail::NvmeSpillerDmaGuard dma_guard{&reserve_mu_, &reserve_cv_, &dma_active_};
@@ -2416,11 +2648,29 @@ class NvmeSpiller final {
     pending_bytes_ = (pending_bytes_ >= bytes) ? (pending_bytes_ - bytes) : 0U;
   }
 
+  struct PendingSeqItem final {
+    std::uint64_t seq = 0U;
+    std::size_t slot_idx = 0U;
+    std::uint64_t obj_id = 0U;
+    std::uint32_t obj_gen = 0U;
+    const void* src_ptr = nullptr;
+    std::uint64_t logical_bytes = 0U;
+    const void* precomp_ptr = nullptr;
+    std::uint32_t precomp_bytes = 0U;
+    std::uint32_t stored_bytes = 0U;
+    bool precomp_attempted = false;
+    bool can_batch = false;
+    bool claimed = false;
+    bool done = false;
+    bool ok = false;
+  };
+
   SupervisorT* supervisor_ = nullptr;
   std::uint64_t incarnation_ = 0U;
   std::uint64_t session_id_ = 0U;
   std::size_t max_slots_ = 0U;
   std::size_t max_active_writers_ = kDefaultMaxDmaWriters;
+  std::size_t seq_batch_size_ = kMaxSeqBatch;
   std::uint64_t max_queued_spill_bytes_ = kMaxQueuedSpillBytes;
   bool running_ = false;
   std::uint64_t next_seq_ = 0U;
@@ -2460,6 +2710,8 @@ class NvmeSpiller final {
   std::uint64_t next_dispatch_seq_ = 0U;
   std::uint64_t next_reserve_seq_ = 0U;
   std::size_t dma_active_ = 0U;
+  bool seq_batch_active_ = false;
+  std::array<PendingSeqItem*, kPendingSeqRing> pending_seq_{};
   std::atomic<std::size_t> allowed_dma_writers_{kDefaultMaxDmaWriters};
   bool stop_ = false;
   bool comp_workers_started_ = false;

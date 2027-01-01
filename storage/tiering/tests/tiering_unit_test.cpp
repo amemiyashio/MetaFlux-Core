@@ -300,6 +300,250 @@ void test_spiller_precompressed_and_working_set_prio() {
   unsetenv("METAFLUX_NVME_MAX_SPILL_MIB");
 }
 
+struct BatchFakeSupervisor final {
+  static constexpr std::uint64_t kTensorChunkBytes = UINT64_C(32) * UINT64_C(1024) * UINT64_C(1024);
+
+  struct BatchPutItem final {
+    std::uint64_t object_id = 0U;
+    std::uint32_t generation = 0U;
+    const void* data = nullptr;
+    std::uint64_t byte_count = 0U;
+    const void* precomp_data = nullptr;
+    std::uint32_t precomp_bytes = 0U;
+    bool precomp_attempted = false;
+    std::uint32_t out_stored_bytes = 0U;
+  };
+
+  std::mutex mu;
+  std::unordered_map<std::uint64_t, std::vector<std::uint8_t>> store;
+  std::atomic<int> active_batches{0};
+  std::atomic<std::uint64_t> batch_calls{0U};
+  std::atomic<std::size_t> max_batch_seen{0U};
+  std::atomic<bool> saw_overlap{false};
+  std::atomic<std::uint64_t> try_comp_calls{0U};
+
+  [[nodiscard]] bool compress_enabled() const noexcept { return true; }
+
+  const void* try_compress_chunk(const void* data, std::uint64_t byte_count,
+                                 std::uint32_t& out_stored_bytes) noexcept {
+    try_comp_calls.fetch_add(1U, std::memory_order_relaxed);
+    thread_local metaflux::storage::tiering::codec::CompSlab slab;
+    if (!slab.ensure(static_cast<std::size_t>(byte_count))) {
+      out_stored_bytes = 0U;
+      return nullptr;
+    }
+    const auto cr = metaflux::storage::tiering::codec::compress(
+        data, byte_count, slab.data(), slab.capacity(), /*prefer_fast=*/true);
+    if (!cr.compressed || cr.stored_bytes == 0U || cr.stored_bytes >= byte_count) {
+      out_stored_bytes = 0U;
+      return nullptr;
+    }
+    out_stored_bytes = static_cast<std::uint32_t>(cr.stored_bytes);
+    return slab.data();
+  }
+
+  bool compress_chunk_into(const void* data, std::uint64_t byte_count, void* dst,
+                           std::size_t dst_cap, std::uint32_t& out_stored_bytes) noexcept {
+    const auto cr = metaflux::storage::tiering::codec::compress(
+        data, byte_count, static_cast<std::uint8_t*>(dst), dst_cap, /*prefer_fast=*/true);
+    if (!cr.compressed || cr.stored_bytes == 0U || cr.stored_bytes >= byte_count) {
+      out_stored_bytes = 0U;
+      return false;
+    }
+    out_stored_bytes = static_cast<std::uint32_t>(cr.stored_bytes);
+    return true;
+  }
+
+  bool put_tensor_ordered(std::uint64_t, std::uint64_t, std::uint64_t object_id, std::uint32_t,
+                          const void* data, std::uint64_t byte_count, void (*on_reserved)(void*),
+                          void* on_reserved_ctx, const void* precomp_data,
+                          std::uint32_t precomp_bytes, std::uint32_t* out_stored_bytes,
+                          bool) noexcept {
+    if (on_reserved != nullptr) {
+      on_reserved(on_reserved_ctx);
+    }
+    std::lock_guard<std::mutex> lock(mu);
+    const bool use_pc = (precomp_data != nullptr && precomp_bytes > 0U);
+    const std::uint8_t* src = static_cast<const std::uint8_t*>(use_pc ? precomp_data : data);
+    const std::size_t sz = use_pc ? precomp_bytes : static_cast<std::size_t>(byte_count);
+    store[object_id].assign(src, src + sz);
+    if (out_stored_bytes != nullptr) {
+      *out_stored_bytes = use_pc ? precomp_bytes : 0U;
+    }
+    return true;
+  }
+
+  bool put_tensors_batch(std::uint64_t, std::uint64_t, BatchPutItem* items,
+                         std::size_t count) noexcept {
+    if (active_batches.fetch_add(1, std::memory_order_acq_rel) != 0) {
+      saw_overlap.store(true, std::memory_order_release);
+    }
+    batch_calls.fetch_add(1U, std::memory_order_relaxed);
+    std::size_t prev_max = max_batch_seen.load(std::memory_order_relaxed);
+    while (count > prev_max && !max_batch_seen.compare_exchange_weak(prev_max, count)) {
+    }
+    usleep(1000);
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      for (std::size_t i = 0U; i < count; ++i) {
+        const bool use_pc = (items[i].precomp_data != nullptr && items[i].precomp_bytes > 0U);
+        const auto* src =
+            static_cast<const std::uint8_t*>(use_pc ? items[i].precomp_data : items[i].data);
+        const std::size_t sz =
+            use_pc ? items[i].precomp_bytes : static_cast<std::size_t>(items[i].byte_count);
+        store[items[i].object_id].assign(src, src + sz);
+        items[i].out_stored_bytes = use_pc ? items[i].precomp_bytes : 0U;
+      }
+    }
+    active_batches.fetch_sub(1, std::memory_order_release);
+    return true;
+  }
+
+  void erase_tensor(std::uint64_t, std::uint64_t, std::uint64_t object_id, std::uint32_t,
+                    std::uint64_t) noexcept {
+    std::lock_guard<std::mutex> lock(mu);
+    store.erase(object_id);
+  }
+};
+
+void test_codec_rans7_parallel_roundtrip() {
+  namespace codec = metaflux::storage::tiering::codec;
+  // 4 MiB FP16 normal-like weights (64 chunks of 64 KiB) -> exercises m35 kU16Se5Rans7 parallel decode.
+  constexpr std::size_t kRawBytes = std::size_t{4U} * 1024U * 1024U;
+  constexpr std::size_t kElems = kRawBytes / sizeof(std::uint16_t);
+  std::vector<std::uint16_t> src(kElems);
+  std::uint32_t rng = 0x13579BDFU;
+  for (std::size_t i = 0U; i < kElems; ++i) {
+    rng = rng * 1664525U + 1013904223U;
+    const std::uint16_t sign = static_cast<std::uint16_t>((rng >> 31U) << 15U);
+    const std::uint16_t exp = static_cast<std::uint16_t>((10U + ((rng >> 24U) & 3U)) << 10U);
+    const std::uint16_t mant = static_cast<std::uint16_t>((rng >> 10U) & 0x3FFU);
+    src[i] = static_cast<std::uint16_t>(sign | exp | mant);
+  }
+  codec::CompSlab comp_slab;
+  assert(comp_slab.ensure(kRawBytes + 8192U));
+  const auto cr = codec::compress(src.data(), kRawBytes, comp_slab.data(), comp_slab.capacity(),
+                                  /*prefer_fast=*/true);
+  assert(cr.compressed && cr.stored_bytes < kRawBytes);
+  assert(cr.mode == codec::Mode::kU16Se5Rans7);
+
+  codec::CompSlab dst_slab;
+  assert(dst_slab.ensure(kRawBytes));
+  std::memset(dst_slab.data(), 0xAA, kRawBytes);
+  auto run_threads = [](std::size_t n_shards, std::size_t n_chunks,
+                        auto&& decode_range) noexcept -> bool {
+    std::vector<std::thread> threads;
+    std::vector<int> shard_ok(n_shards, 0);
+    threads.reserve(n_shards - 1U);
+    for (std::size_t s = 1U; s < n_shards; ++s) {
+      const std::size_t b = (n_chunks * s) / n_shards;
+      const std::size_t e = (n_chunks * (s + 1U)) / n_shards;
+      threads.emplace_back([&, s, b, e]() { shard_ok[s] = decode_range(b, e) ? 1 : 0; });
+    }
+    shard_ok[0] = decode_range(0U, n_chunks / n_shards) ? 1 : 0;
+    for (auto& t : threads) {
+      t.join();
+    }
+    for (int ok : shard_ok) {
+      if (ok == 0) return false;
+    }
+    return true;
+  };
+  const int rc = codec::try_decompress_rans7_parallel(comp_slab.data(), cr.stored_bytes,
+                                                      dst_slab.data(), kRawBytes, 3U, run_threads);
+  assert(rc == 1);
+  assert(std::memcmp(src.data(), dst_slab.data(), kRawBytes) == 0);
+
+  // Overlapping (in-place) buffers must return -1 (clean single-thread fallback).
+  const int overlap_rc = codec::try_decompress_rans7_parallel(
+      comp_slab.data(), cr.stored_bytes, comp_slab.data(), kRawBytes, 3U, run_threads);
+  assert(overlap_rc == -1);
+}
+
+void test_spiller_seq_batch_and_lazy_ram_compress() {
+  using Spiller = metaflux::storage::tiering::NvmeSpiller<FakeDeviceHandle, BatchFakeSupervisor>;
+  setenv("METAFLUX_NVME_MAX_SPILL_MIB", "1024", 1);
+  BatchFakeSupervisor sup;
+  Spiller spiller;
+  spiller.start(&sup, 1U, 1U, 32U, nullptr, nullptr, nullptr, /*allow_read_deferral=*/true);
+  assert(spiller.enabled());
+
+  // 1. Enqueue 8 x 128 KiB p1_cold slabs -> strictly-sequential batching with zero overlap.
+  constexpr std::size_t kSlabs = 8U;
+  constexpr std::size_t kRawBytes = 131072U;
+  std::vector<std::vector<float>> orig(kSlabs, std::vector<float>(kRawBytes / sizeof(float)));
+  for (std::size_t s = 0U; s < kSlabs; ++s) {
+    Spiller::Entry entry;
+    assert(entry.slab.allocate(kRawBytes));
+    float* p = static_cast<float*>(entry.slab.data());
+    for (std::size_t i = 0U; i < orig[s].size(); ++i) {
+      orig[s][i] = static_cast<float>((i + s * 13U) % 97U) * 0.125f;
+      p[i] = orig[s][i];
+    }
+    assert(spiller.enqueue(500U + s, 1U, kRawBytes, entry, /*keep_device_buffer=*/false,
+                           /*detach_after_compress=*/false, nullptr, /*spill_prio=*/1U));
+  }
+  std::size_t reaped = 0U;
+  while (reaped < kSlabs) {
+    Spiller::Completed done;
+    assert(spiller.wait_one_completed(done));
+    assert(done.succeeded && done.stored_bytes > 0U && done.stored_bytes < kRawBytes);
+    ++reaped;
+  }
+  assert(!sup.saw_overlap.load(std::memory_order_acquire));
+  assert(sup.batch_calls.load(std::memory_order_acquire) > 0U);
+  assert(sup.max_batch_seen.load(std::memory_order_acquire) >= 2U);
+  for (std::size_t s = 0U; s < kSlabs; ++s) {
+    std::lock_guard<std::mutex> lock(sup.mu);
+    assert(sup.store.count(500U + s) == 1U);
+    std::vector<float> dec(orig[s].size(), 0.0f);
+    assert(metaflux::storage::tiering::codec::decompress(
+        sup.store[500U + s].data(), sup.store[500U + s].size(), dec.data(), kRawBytes));
+    assert(std::memcmp(orig[s].data(), dec.data(), kRawBytes) == 0);
+  }
+
+  // 2. Small working set Stage-1 detach skips RAM compression (precomp_ready=false, raw memcpy)
+  //    while still compressing lazily if later flushed to NVMe.
+  spiller.set_l3_working_set_bytes(UINT64_C(64) * UINT64_C(1024) * UINT64_C(1024));
+  int resets = 0;
+  Spiller::Entry det_entry;
+  assert(det_entry.slab.allocate(kRawBytes));
+  std::memcpy(det_entry.slab.data(), orig[0].data(), kRawBytes);
+  det_entry.device_buffer =
+      FakeDeviceHandle(det_entry.slab.data(), det_entry.slab.mapped_size(), &resets);
+  assert(spiller.enqueue(900U, 1U, kRawBytes, det_entry, /*keep_device_buffer=*/true,
+                         /*detach_after_compress=*/true, nullptr, /*spill_prio=*/2U));
+  Spiller::Entry detached;
+  assert(spiller.wait_one_detached_entry(detached));
+  detached.reset();
+  assert(resets == 1);
+
+  Spiller::Entry unused;
+  metaflux::storage::tiering::ReclaimedCompData rdata;
+  bool wrote_ok = false;
+  bool borrowed = false;
+  assert(spiller.reclaim_object(900U, 1U, unused, wrote_ok, /*allow_borrow=*/true, borrowed,
+                                nullptr, nullptr, nullptr, &rdata));
+  assert(!wrote_ok && !borrowed && rdata.detached_comp && !rdata.precomp_ready &&
+         rdata.comp_slab.valid() &&
+         std::memcmp(rdata.comp_slab.data(), orig[0].data(), kRawBytes) == 0);
+
+  // Re-enqueue via enqueue_precompressed(..., precomp_ready=false) and grow working set so it
+  // actually spills: worker_loop must compress lazily via try_compress_chunk before storing!
+  spiller.set_l3_working_set_bytes(UINT64_C(2) * UINT64_C(1024) * UINT64_C(1024) * UINT64_C(1024));
+  const std::uint64_t tc_before = sup.try_comp_calls.load(std::memory_order_relaxed);
+  assert(spiller.enqueue_precompressed(901U, 1U, kRawBytes, rdata.comp_slab, 0U,
+                                       /*precomp_ready=*/false, /*spill_prio=*/0U));
+  Spiller::Completed done901;
+  assert(spiller.wait_one_completed(done901));
+  assert(done901.object_id == 901U && done901.succeeded && done901.stored_bytes > 0U &&
+         done901.stored_bytes < kRawBytes);
+  assert(sup.try_comp_calls.load(std::memory_order_relaxed) > tc_before);
+
+  spiller.shutdown();
+  unsetenv("METAFLUX_NVME_MAX_SPILL_MIB");
+}
+
 }  // namespace
 
 int main() {
@@ -307,8 +551,10 @@ int main() {
   assert(isa != nullptr && isa[0] != '\0');
   test_slab_pool_ordering_and_recycle();
   test_codec_roundtrip();
+  test_codec_rans7_parallel_roundtrip();
   test_spiller_async_lifecycle();
   test_spiller_precompressed_and_working_set_prio();
+  test_spiller_seq_batch_and_lazy_ram_compress();
   std::printf("[PASS] metaflux.storage.tiering.unit (isa=%s)\n", isa);
   return 0;
 }

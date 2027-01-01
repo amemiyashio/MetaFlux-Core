@@ -18441,6 +18441,271 @@ template <int kKind>
   return in_off == comp_end;
 }
 
+// Out-of-place multi-shard chunk-parallel decode for Rans7 modes (m31..m35).
+// Strictly requires disjoint comp/out_dst buffers and 32 <= n_chunks <= 512.
+// Pre-scans chunk byte boundaries in ~2 us, then invokes:
+//   run_parallel(num_shards, decode_range)
+// where decode_range(std::size_t c_begin, std::size_t c_end) -> bool decodes
+// chunks [c_begin, c_end) into disjoint 64 KiB slices of out_dst.
+// Returns: -1 = not eligible (caller should call decompress()), 1 = ok, 0 = corrupt.
+template <typename RunParallelFn>
+[[nodiscard]] inline int try_decompress_rans7_parallel(
+    const void* comp, std::size_t comp_cap, void* out_dst, std::uint64_t expected_raw_bytes,
+    std::size_t num_shards, RunParallelFn&& run_parallel,
+    std::uint64_t* out_zero_chunks = nullptr) noexcept {
+  if (num_shards < 2U || comp == nullptr || out_dst == nullptr || comp_cap < sizeof(Header)) {
+    return -1;
+  }
+  Header hdr{};
+  std::memcpy(&hdr, comp, sizeof(hdr));
+  if (hdr.magic != kMagic || hdr.version != kVersion || hdr.chunk_shift != kChunkShift ||
+      hdr.raw_bytes != expected_raw_bytes || hdr.comp_bytes < sizeof(Header) ||
+      hdr.comp_bytes > static_cast<std::uint64_t>(comp_cap) || hdr.raw_bytes == 0U ||
+      hdr.raw_bytes > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())) {
+    return 0;
+  }
+  if ((hdr.flags & ~(kFlagHasEscapes | kFlagZeroMask)) != 0U ||
+      (hdr.flags & kFlagHasEscapes) != 0U) {
+    return 0;
+  }
+  const auto mode = static_cast<Mode>(hdr.mode);
+  if (mode != Mode::kFp32Rans7 && mode != Mode::kU16Rans7 && mode != Mode::kFp32Exp8Rans7 &&
+      mode != Mode::kU16Exp8Rans7 && mode != Mode::kU16Se5Rans7) {
+    return -1;
+  }
+  const std::size_t n = static_cast<std::size_t>(hdr.raw_bytes);
+  const std::size_t n_chunks = (n + kChunkBytes - 1U) / kChunkBytes;
+  constexpr std::size_t kMaxParallelChunks = 512U;
+  if (hdr.chunk_count != static_cast<std::uint32_t>(n_chunks)) {
+    return 0;
+  }
+  if (n_chunks < 32U || n_chunks > kMaxParallelChunks) {
+    return -1;
+  }
+  const std::size_t comp_end = static_cast<std::size_t>(hdr.comp_bytes);
+  const auto in_addr = reinterpret_cast<std::uintptr_t>(comp);
+  const auto dst_addr = reinterpret_cast<std::uintptr_t>(out_dst);
+  if (!(in_addr + comp_end <= dst_addr || dst_addr + n <= in_addr)) {
+    return -1;
+  }
+  const std::size_t bitmap_bytes = (n_chunks + 7U) / 8U;
+  if (sizeof(Header) + bitmap_bytes + detail::kRans7HeaderBytes > comp_end) {
+    return 0;
+  }
+  const auto* in = static_cast<const std::uint8_t*>(comp);
+  auto* dst = static_cast<std::uint8_t*>(out_dst);
+  const std::uint8_t* bitmap = in + sizeof(Header);
+  std::size_t in_off = sizeof(Header) + bitmap_bytes;
+
+  const bool use_zero_mask = (hdr.flags & kFlagZeroMask) != 0U;
+  const bool is_fp32 = (mode == Mode::kFp32Rans7 || mode == Mode::kFp32Exp8Rans7);
+  const bool is_exp8 = (mode == Mode::kFp32Exp8Rans7 || mode == Mode::kU16Exp8Rans7);
+  const bool is_se5 = (mode == Mode::kU16Se5Rans7);
+  const std::size_t elem_size = is_fp32 ? 4U : 2U;
+
+  detail::Rans7Table tbl{};
+  if (!detail::build_rans7_decode_luts(in[in_off], in + in_off + 1U, tbl)) {
+    return 0;
+  }
+  in_off += detail::kRans7HeaderBytes;
+
+  std::array<std::size_t, kMaxParallelChunks> chunk_in_offs{};
+  for (std::size_t c = 0U; c < n_chunks; ++c) {
+    chunk_in_offs[c] = in_off;
+    const std::size_t off = c * kChunkBytes;
+    const std::size_t cbytes = std::min<std::size_t>(kChunkBytes, n - off);
+    if ((bitmap[c >> 3U] & (1U << (c & 7U))) != 0U) {
+      continue;
+    }
+    std::size_t full_elems = cbytes / elem_size;
+    std::size_t tail_bytes = cbytes - full_elems * elem_size;
+    std::size_t work_elems = full_elems;
+    if (use_zero_mask) {
+      full_elems = ((cbytes / elem_size) / 32U) * 32U;
+      tail_bytes = cbytes - full_elems * elem_size;
+      if (4U > comp_end - in_off) return 0;
+      std::uint32_t nz_tag = 0U;
+      std::memcpy(&nz_tag, in + in_off, 4U);
+      in_off += 4U;
+      if (full_elems == 0U) {
+        if (nz_tag != kChunkDenseNoMask || cbytes > comp_end - in_off) return 0;
+        in_off += cbytes;
+        continue;
+      }
+      if (nz_tag != kChunkDenseNoMask) {
+        work_elems = static_cast<std::size_t>(nz_tag);
+        if (work_elems > full_elems) return 0;
+        const std::size_t mask_bytes = full_elems / 8U;
+        if (mask_bytes > comp_end - in_off) return 0;
+        in_off += mask_bytes;
+      } else {
+        work_elems = full_elems;
+      }
+    }
+    const std::size_t cas_elems = work_elems & ~std::size_t{127U};
+    const std::size_t rem_bytes = (work_elems - cas_elems) * elem_size;
+    if (cas_elems < 128U) {
+      const std::size_t raw_chunk = work_elems * elem_size + tail_bytes;
+      if (raw_chunk > comp_end - in_off) return 0;
+      in_off += raw_chunk;
+    } else {
+      const std::size_t lo_bytes = is_fp32 ? (cas_elems * 2U) : (is_exp8 ? 0U : cas_elems);
+      const std::size_t p1_bytes = is_exp8 ? ((cas_elems / 64U) * 56U)
+                                           : (is_fp32 ? cas_elems
+                                                      : (is_se5 ? (cas_elems / 4U) : 0U));
+      const std::size_t plane_sz = lo_bytes + p1_bytes;
+      if (8U + plane_sz + rem_bytes + tail_bytes > comp_end - in_off) return 0;
+      std::uint32_t rsz32 = 0U;
+      std::uint32_t esc_word = 0U;
+      std::memcpy(&rsz32, in + in_off, 4U);
+      std::memcpy(&esc_word, in + in_off + 4U, 4U);
+      const std::size_t rans_sz = static_cast<std::size_t>(rsz32);
+      const std::uint32_t sign_mode = esc_word >> kSignModeShift;
+      const std::size_t esc_n = static_cast<std::size_t>(esc_word & kChunkSizeMask);
+      if (sign_mode > kSignModeMixed || esc_n > cas_elems || rans_sz > cas_elems) {
+        return 0;
+      }
+      const std::size_t sgn_bytes = (sign_mode == kSignModeMixed) ? (cas_elems / 8U) : 0U;
+      const std::size_t avail = comp_end - in_off - 8U - plane_sz - rem_bytes - tail_bytes;
+      if (sgn_bytes + detail::kRans7StateBytes > avail) return 0;
+      if (rans_sz > avail - sgn_bytes - detail::kRans7StateBytes) return 0;
+      if (esc_n > avail - sgn_bytes - detail::kRans7StateBytes - rans_sz) return 0;
+      in_off += 8U + plane_sz + sgn_bytes + detail::kRans7StateBytes + rans_sz + esc_n +
+                rem_bytes + tail_bytes;
+    }
+  }
+  if (in_off != comp_end) {
+    return 0;
+  }
+  if (out_zero_chunks != nullptr) {
+    *out_zero_chunks = hdr.zero_chunks;
+  }
+
+  const bool use_nt =
+#if METAFLUX_NVME_CODEC_X86_SIMD
+      (n >= (std::size_t{2U} * 1024U * 1024U)) && ((dst_addr & 63U) == 0U) &&
+      detail::has_avx512bw();
+#else
+      false;
+#endif
+
+  auto decode_range = [&](std::size_t c_begin, std::size_t c_end) noexcept -> bool {
+    detail::NtSfenceGuard nt_guard{use_nt};
+    alignas(64) std::uint8_t nz_tmp[kChunkBytes + 64U];
+    std::uint16_t init_st[detail::kRans7Lanes];
+    for (std::size_t c = c_begin; c < c_end; ++c) {
+      std::size_t pos = chunk_in_offs[c];
+      const std::size_t off = c * kChunkBytes;
+      const std::size_t cbytes = std::min<std::size_t>(kChunkBytes, n - off);
+      if ((bitmap[c >> 3U] & (1U << (c & 7U))) != 0U) {
+        if (use_nt && (cbytes & 63U) == 0U) detail::nt_zero_bytes(dst + off, cbytes);
+        else std::memset(dst + off, 0, cbytes);
+        continue;
+      }
+      std::size_t full_elems = cbytes / elem_size;
+      std::size_t tail_bytes = cbytes - full_elems * elem_size;
+      std::size_t work_elems = full_elems;
+      const std::uint8_t* mask_ptr = nullptr;
+      std::uint8_t* work_dst = dst + off;
+      if (use_zero_mask) {
+        full_elems = ((cbytes / elem_size) / 32U) * 32U;
+        tail_bytes = cbytes - full_elems * elem_size;
+        std::uint32_t nz_tag = 0U;
+        std::memcpy(&nz_tag, in + pos, 4U);
+        pos += 4U;
+        if (full_elems == 0U) {
+          std::memcpy(dst + off, in + pos, cbytes);
+          continue;
+        }
+        if (nz_tag != kChunkDenseNoMask) {
+          work_elems = static_cast<std::size_t>(nz_tag);
+          mask_ptr = in + pos;
+          pos += full_elems / 8U;
+          work_dst = nz_tmp;
+        } else {
+          work_elems = full_elems;
+        }
+      }
+      const std::size_t cas_elems = work_elems & ~std::size_t{127U};
+      const std::size_t rem_bytes = (work_elems - cas_elems) * elem_size;
+      if (cas_elems < 128U) {
+        if (work_elems > 0U) std::memcpy(work_dst, in + pos, work_elems * elem_size);
+        if (tail_bytes > 0U) {
+          std::memcpy(dst + off + full_elems * elem_size, in + pos + work_elems * elem_size,
+                      tail_bytes);
+        }
+      } else {
+        const std::size_t lo_bytes = is_fp32 ? (cas_elems * 2U) : (is_exp8 ? 0U : cas_elems);
+        const std::size_t p1_bytes = is_exp8 ? ((cas_elems / 64U) * 56U)
+                                             : (is_fp32 ? cas_elems
+                                                        : (is_se5 ? (cas_elems / 4U) : 0U));
+        const std::size_t plane_sz = lo_bytes + p1_bytes;
+        std::uint32_t rsz32 = 0U;
+        std::uint32_t esc_word = 0U;
+        std::memcpy(&rsz32, in + pos, 4U);
+        std::memcpy(&esc_word, in + pos + 4U, 4U);
+        const std::size_t rans_sz = static_cast<std::size_t>(rsz32);
+        const std::uint32_t sign_mode = esc_word >> kSignModeShift;
+        const std::size_t esc_n = static_cast<std::size_t>(esc_word & kChunkSizeMask);
+        const std::size_t sgn_bytes = (sign_mode == kSignModeMixed) ? (cas_elems / 8U) : 0U;
+        const std::uint8_t* p0 = in + pos + 8U;
+        const std::uint8_t* sgn_in = p0 + plane_sz;
+        const std::uint8_t* st_in = sgn_in + sgn_bytes;
+        std::memcpy(init_st, st_in, detail::kRans7StateBytes);
+        const std::uint8_t* rans_in = st_in + detail::kRans7StateBytes;
+        const std::uint8_t* esc_in = rans_in + rans_sz;
+        const bool can_nt = use_nt && (mask_ptr == nullptr) && ((cbytes & 63U) == 0U);
+        bool ok = false;
+        if (mode == Mode::kFp32Rans7) {
+          ok = detail::rans7_decode<0>(p0, p0 + lo_bytes, sgn_in, sign_mode, init_st, rans_in,
+                                       rans_sz, esc_in, esc_n, tbl, cas_elems, work_dst, can_nt);
+        } else if (mode == Mode::kU16Rans7) {
+          ok = detail::rans7_decode<1>(p0, nullptr, sgn_in, sign_mode, init_st, rans_in, rans_sz,
+                                       esc_in, esc_n, tbl, cas_elems, work_dst, can_nt);
+        } else if (mode == Mode::kFp32Exp8Rans7) {
+          ok = detail::rans7_decode<2>(p0, p0 + lo_bytes, sgn_in, sign_mode, init_st, rans_in,
+                                       rans_sz, esc_in, esc_n, tbl, cas_elems, work_dst, can_nt);
+        } else if (mode == Mode::kU16Se5Rans7) {
+          ok = detail::rans7_decode<4>(p0, p0 + lo_bytes, sgn_in, sign_mode, init_st, rans_in,
+                                       rans_sz, esc_in, esc_n, tbl, cas_elems, work_dst, can_nt);
+        } else {
+          ok = detail::rans7_decode<3>(nullptr, p0, sgn_in, sign_mode, init_st, rans_in, rans_sz,
+                                       esc_in, esc_n, tbl, cas_elems, work_dst, can_nt);
+        }
+        if (!ok) return false;
+        std::size_t rd = pos + 8U + plane_sz + sgn_bytes + detail::kRans7StateBytes + rans_sz +
+                         esc_n;
+        if (rem_bytes > 0U) {
+          std::memcpy(work_dst + cas_elems * elem_size, in + rd, rem_bytes);
+          rd += rem_bytes;
+        }
+        if (tail_bytes > 0U) {
+          std::memcpy(dst + off + full_elems * elem_size, in + rd, tail_bytes);
+        }
+      }
+      if (mask_ptr != nullptr) {
+        std::memset(nz_tmp + work_elems * elem_size, 0, 64U);
+        const bool can_nt_z =
+            use_nt && (tail_bytes == 0U) && ((full_elems * elem_size & 63U) == 0U);
+        const bool ok =
+            (elem_size == 4U)
+                ? detail::fp32_zero_expand(mask_ptr, nz_tmp, work_elems, full_elems, dst + off,
+                                           can_nt_z)
+                : detail::u16_zero_expand(mask_ptr, nz_tmp, work_elems, full_elems, dst + off,
+                                          can_nt_z);
+        if (!ok) return false;
+      }
+    }
+    return true;
+  };
+
+  const std::size_t eff_shards = std::min<std::size_t>(num_shards, n_chunks / 16U);
+  if (eff_shards < 2U) {
+    return decode_range(0U, n_chunks) ? 1 : 0;
+  }
+  return run_parallel(eff_shards, n_chunks, decode_range) ? 1 : 0;
+}
+
 }  // namespace metaflux::storage::tiering::codec
 
 #endif
